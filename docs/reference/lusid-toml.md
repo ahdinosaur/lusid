@@ -94,7 +94,7 @@ vm = { cpu_count = 4, memory_size = 4294967296, graphics = true }
 | `cpu_count` | integer | backend default | Number of vCPUs. |
 | `memory_size` | integer (bytes) | backend default | RAM in bytes (e.g. `4294967296` = 4 GiB). |
 | `disk_size` | integer (bytes) | backend default | Virtual size of the guest root disk overlay. Raise this when the plan installs a lot of software - cloud images ship with a small partition. |
-| `graphics` | bool | `false` | Open a QEMU display window. Set true for desktop-environment plans. |
+| `graphics` | bool | `true` | Open a QEMU display window. Set false for a VM with no desktop. |
 
 ## ⚠️ Don't put secrets in `params`
 
