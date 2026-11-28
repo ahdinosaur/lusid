@@ -25,7 +25,7 @@ mod sync;
 mod terminal;
 
 pub use crate::command::{SshCommandError, SshCommandHandle};
-pub use crate::connect::{SshConnectError, SshConnectOptions};
+pub use crate::connect::{SshConnectError, SshConnectOptions, SshConnectRetry};
 pub use crate::keypair::{SshKeypair, SshKeypairError, load_private_key};
 pub use crate::session::HostKeyVerification;
 pub use crate::sync::{SshSyncError, SshVolume};
@@ -69,7 +69,7 @@ pub struct Ssh {
 }
 
 impl Ssh {
-    /// Connect to the SSH server with retry/backoff and public key auth.
+    /// Connect to the SSH server with retry and public key auth.
     #[tracing::instrument(skip(options))]
     pub async fn connect<Addrs>(options: SshConnectOptions<Addrs>) -> Result<Self, SshError>
     where

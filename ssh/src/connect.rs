@@ -19,6 +19,8 @@ where
     pub username: String,
     pub config: Arc<Config>,
     pub timeout: Duration,
+    /// Which failed attempts are tried again until `timeout` passes.
+    pub retry: SshConnectRetry,
     /// Strategy for verifying the server's host key. Pick
     /// [`HostKeyVerification::Tofu`] for real remote machines and
     /// [`HostKeyVerification::Disabled`] only for ephemeral local targets
@@ -26,18 +28,37 @@ where
     pub host_key_verification: HostKeyVerification,
 }
 
+/// Which failed connection attempts [`Ssh::connect`](crate::Ssh::connect)
+/// tries again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SshConnectRetry {
+    /// A connection that is refused, reset, timed out or has no address
+    /// yet. For a machine that is already up, where a server that drops the
+    /// connection means it.
+    Transient,
+
+    /// Also a connection the server drops before the key exchange ends. For a VM
+    /// that is still booting: QEMU's port forward accepts the connection
+    /// and closes it until the guest's SSH server listens.
+    Booting,
+}
+
 #[derive(Error, Debug)]
 pub enum SshConnectError {
-    #[error("timed out connecting to SSH server")]
-    Timeout,
+    #[error("timed out after {timeout:?} waiting for the SSH server, last error: {last}")]
+    Timeout {
+        timeout: Duration,
+        last: russh::Error,
+    },
 
     #[error("SSH protocol error: {0}")]
     Russh(#[from] russh::Error),
 }
 
-/// Connect with retry/backoff using the AsyncSession abstraction.
+/// Connect with retry using the AsyncSession abstraction.
 ///
-/// - Retries transient IO errors until timeout is exceeded.
+/// - Retries the errors [`SshConnectOptions::retry`] names until timeout is
+///   exceeded.
 /// - Authenticates via public key.
 /// - Verifies the host key according to
 ///   [`SshConnectOptions::host_key_verification`].
@@ -54,6 +75,7 @@ where
         username,
         config,
         timeout,
+        retry,
         host_key_verification,
     } = options;
 
@@ -67,23 +89,18 @@ where
                 tracing::trace!("SSH transport established");
                 break session;
             }
-            Err(russh::Error::IO(ref error))
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::TimedOut
-                        | std::io::ErrorKind::ConnectionRefused
-                        | std::io::ErrorKind::ConnectionReset
-                        | std::io::ErrorKind::NotFound
-                ) =>
-            {
+            Err(error) if is_retryable(&error, retry) => {
                 if start.elapsed() > timeout {
-                    tracing::warn!("Connect retry timeout exceeded");
-                    return Err(SshConnectError::Timeout);
+                    tracing::warn!(err = %error, "Connect retry timeout exceeded");
+                    return Err(SshConnectError::Timeout {
+                        timeout,
+                        last: error,
+                    });
                 }
                 tracing::debug!(
                     err = %error,
                     elapsed_ms = start.elapsed().as_millis(),
-                    "SSH transport not ready; will retry"
+                    "SSH server not ready; will retry"
                 );
             }
             Err(error) => {
@@ -100,4 +117,141 @@ where
     session.auth_publickey(username, private_key).await?;
 
     Ok(session)
+}
+
+/// Whether a failed connection attempt is tried again.
+fn is_retryable(error: &russh::Error, retry: SshConnectRetry) -> bool {
+    match error {
+        russh::Error::IO(error) => matches!(
+            error.kind(),
+            std::io::ErrorKind::TimedOut
+                | std::io::ErrorKind::ConnectionRefused
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::NotFound
+        ),
+        russh::Error::Disconnect => retry == SshConnectRetry::Booting,
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::*;
+    use crate::SshKeypair;
+
+    fn io_error(kind: io::ErrorKind) -> russh::Error {
+        russh::Error::IO(io::Error::from(kind))
+    }
+
+    #[test]
+    fn a_refused_reset_or_timed_out_connection_is_retried_either_way() {
+        for retry in [SshConnectRetry::Transient, SshConnectRetry::Booting] {
+            assert!(is_retryable(
+                &io_error(io::ErrorKind::ConnectionRefused),
+                retry
+            ));
+            assert!(is_retryable(
+                &io_error(io::ErrorKind::ConnectionReset),
+                retry
+            ));
+            assert!(is_retryable(&io_error(io::ErrorKind::TimedOut), retry));
+        }
+    }
+
+    #[test]
+    fn a_dropped_connection_is_retried_only_while_booting() {
+        assert!(is_retryable(
+            &russh::Error::Disconnect,
+            SshConnectRetry::Booting
+        ));
+        assert!(!is_retryable(
+            &russh::Error::Disconnect,
+            SshConnectRetry::Transient
+        ));
+    }
+
+    #[test]
+    fn a_server_that_answers_wrongly_is_final_even_while_booting() {
+        for retry in [SshConnectRetry::Transient, SshConnectRetry::Booting] {
+            assert!(!is_retryable(&russh::Error::UnknownKey, retry));
+            assert!(!is_retryable(&russh::Error::Version, retry));
+            assert!(!is_retryable(
+                &io_error(io::ErrorKind::PermissionDenied),
+                retry
+            ));
+        }
+    }
+
+    /// A listener that accepts each connection and closes it before it says
+    /// hello, as QEMU's port forward does before the guest's SSH server
+    /// listens. It reads what the client sends, so the close is a clean end
+    /// of stream and not a reset.
+    async fn dropping_listener() -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let _ = stream.shutdown().await;
+                    let _ = stream.read_to_end(&mut Vec::new()).await;
+                });
+            }
+        });
+        port
+    }
+
+    fn options(port: u16, retry: SshConnectRetry) -> SshConnectOptions<(&'static str, u16)> {
+        SshConnectOptions {
+            private_key: SshKeypair::create().unwrap().private_key,
+            addrs: ("127.0.0.1", port),
+            username: "test".to_owned(),
+            config: Arc::new(Default::default()),
+            timeout: Duration::from_millis(300),
+            retry,
+            host_key_verification: HostKeyVerification::Disabled,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_booting_connect_waits_through_drops_and_names_the_last_error() {
+        let port = dropping_listener().await;
+        let start = Instant::now();
+        let err = connect_with_retry(options(port, SshConnectRetry::Booting))
+            .await
+            .err()
+            .expect("a server that only drops must not connect");
+        assert!(start.elapsed() >= Duration::from_millis(300));
+        assert!(
+            matches!(
+                err,
+                SshConnectError::Timeout {
+                    last: russh::Error::Disconnect,
+                    ..
+                }
+            ),
+            "expected a timeout naming the drop, got: {err:?}"
+        );
+        assert_eq!(
+            err.to_string(),
+            "timed out after 300ms waiting for the SSH server, last error: Disconnected"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_transient_connect_gives_up_on_the_first_drop() {
+        let port = dropping_listener().await;
+        let err = connect_with_retry(options(port, SshConnectRetry::Transient))
+            .await
+            .err()
+            .expect("a server that only drops must not connect");
+        assert!(
+            matches!(err, SshConnectError::Russh(russh::Error::Disconnect)),
+            "expected the drop itself, got: {err:?}"
+        );
+    }
 }

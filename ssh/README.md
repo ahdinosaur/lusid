@@ -4,7 +4,7 @@ Async SSH client for lusid's VM provisioning pipeline.
 
 Built on [`russh`]. The public surface is [`Ssh`]:
 
-- `Ssh::connect` - retry/backoff on transient IO errors, then ed25519 public-key auth.
+- `Ssh::connect` - retry on transient IO errors, and on a dropped connection while a VM boots, then ed25519 public-key auth.
 - `Ssh::command` - start a remote command; returns `SshCommandHandle` with stdout/stderr as [`tokio::io::AsyncRead`], stdin as `AsyncWrite`, and the exit code as an `async_promise::Promise`.
 - `Ssh::sync` - SFTP upload (directory, file, or raw bytes). Symlinks are skipped with a `warn!`.
 - `Ssh::terminal` - forward the current TTY (with `SIGWINCH` for window resize) to a remote interactive shell.

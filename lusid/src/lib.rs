@@ -27,8 +27,8 @@ use lusid_secrets::{
     RecipientsError, ReencryptForTargetError, reencrypt_for_declared_machine, reencrypt_for_target,
 };
 use lusid_ssh::{
-    HostKeyVerification, Ssh, SshConnectOptions, SshError, SshKeypairError, SshVolume,
-    load_private_key,
+    HostKeyVerification, Ssh, SshConnectOptions, SshConnectRetry, SshError, SshKeypairError,
+    SshVolume, load_private_key,
 };
 use lusid_system::Arch;
 use lusid_vm::{Vm, VmError, VmOptions};
@@ -765,6 +765,7 @@ async fn connect_remote(remote: &Remote) -> Result<Ssh, AppError> {
         username: remote.user().to_owned(),
         config: Arc::new(Default::default()),
         timeout: Duration::from_secs(10),
+        retry: SshConnectRetry::Transient,
         host_key_verification: HostKeyVerification::Tofu {
             host,
             port,
@@ -965,6 +966,11 @@ async fn clear_remote_secrets_dir(ssh: &mut Ssh, dir: &str, is_root: bool) -> Re
     Ok(())
 }
 
+/// How long `dev apply` and `dev ssh` wait for a dev VM's SSH server. A new
+/// VM's first boot runs cloud-init before SSH listens, which took under a
+/// minute for a Debian 13 cloud image under KVM.
+const DEV_VM_SSH_TIMEOUT: Duration = Duration::from_secs(180);
+
 // `dev apply`: boot a local QEMU VM matching the machine spec, upload the
 // plan directory and a prebuilt `lusid-apply` binary over SFTP, then run
 // apply remotely and stream its stdout/stderr through the TUI just like
@@ -1012,7 +1018,8 @@ async fn cmd_dev_apply(
         addrs: (Ipv4Addr::LOCALHOST, vm.ssh_port),
         username: vm.user.clone(),
         config: Arc::new(Default::default()),
-        timeout: Duration::from_secs(10),
+        timeout: DEV_VM_SSH_TIMEOUT,
+        retry: SshConnectRetry::Booting,
         // Dev VM: ephemeral host key regenerated each boot, no point pinning.
         host_key_verification: HostKeyVerification::Disabled,
     })
@@ -1174,7 +1181,8 @@ async fn cmd_dev_ssh(config: Config, machine_id: String) -> Result<(), AppError>
         addrs: (Ipv4Addr::LOCALHOST, vm.ssh_port),
         username: vm.user.clone(),
         config: Arc::new(Default::default()),
-        timeout: Duration::from_secs(10),
+        timeout: DEV_VM_SSH_TIMEOUT,
+        retry: SshConnectRetry::Booting,
         // Dev VM: ephemeral host key regenerated each boot, no point pinning.
         host_key_verification: HostKeyVerification::Disabled,
     })
