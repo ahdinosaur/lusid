@@ -141,9 +141,8 @@ Create / source / link / remove a directory.
 `sudo: true` runs the create/copy/symlink/remove and any follow-up chmod/chown
 under `sudo -n` so a `local apply` (which runs as the calling user) can land
 target paths under `/etc/`, `/var/`, etc. Requires passwordless sudo. The state
-probe stays as the calling user, so the parent directory must still be
-readable to you - this works for the common case (root-owned `0755` parents)
-and not for restricted ones (e.g. `/root/`).
+probes run under `sudo -n` too, so a path under a parent you cannot read
+(e.g. `/root/`) is still observed.
 
 See the [files-and-directories guide](../guides/files-and-directories.md) for `sourced` vs `linked`.
 
@@ -175,8 +174,7 @@ Create / source / link / remove a file. Same state vocabulary as `@resource/dire
 `sudo: true` semantics match `@resource/directory`: writes via stage-and-`sudo
 install` (mode pinned to `0644` by the install; any explicit `mode:` then
 applies through a follow-up `chmod`), symlinks via stage-temp-then-atomic-`mv`,
-removes via `sudo rm -f`. Probes stay user-mode; `path` must still be readable
-to you.
+removes via `sudo rm -f`. Probes run under `sudo -n` too.
 
 ---
 
