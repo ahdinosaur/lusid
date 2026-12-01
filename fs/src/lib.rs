@@ -317,6 +317,28 @@ pub async fn remove_dir<P: AsRef<Path>>(path: P) -> Result<(), FsError> {
         })
 }
 
+/// Remove whatever is at `path`: a regular file, a symlink or a directory
+/// tree. A symlink is removed itself and never followed, so its target
+/// stays. A path that is already missing is success, like `rm -rf`.
+pub async fn remove_path<P: AsRef<Path>>(path: P) -> Result<(), FsError> {
+    let p = path.as_ref();
+    let metadata = match fs::symlink_metadata(p).await {
+        Ok(metadata) => metadata,
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(source) => {
+            return Err(FsError::Metadata {
+                path: p.to_path_buf(),
+                source,
+            });
+        }
+    };
+    if metadata.is_dir() {
+        remove_dir(p).await
+    } else {
+        remove_file(p).await
+    }
+}
+
 pub async fn setup_directory_access<P: AsRef<Path>>(path: P) -> Result<(), FsError> {
     let p = path.as_ref();
     create_dir(p).await?;
@@ -810,6 +832,66 @@ fn temporary_path_for(path: &Path) -> PathBuf {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn remove_path_removes_a_file_and_a_directory_tree() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("file");
+        write_file(&file, b"x").await.unwrap();
+        let tree = dir.path().join("tree");
+        create_dir(tree.join("nested")).await.unwrap();
+        write_file(&tree.join("nested/inner"), b"x").await.unwrap();
+
+        remove_path(&file).await.unwrap();
+        remove_path(&tree).await.unwrap();
+
+        assert!(!path_exists(&file).await.unwrap());
+        assert!(!path_exists(&tree).await.unwrap());
+    }
+
+    /// A symlink to a directory is unlinked, and the directory it points at
+    /// keeps its contents.
+    #[tokio::test]
+    async fn remove_path_removes_a_symlink_and_leaves_its_target() {
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("target");
+        create_dir(&target).await.unwrap();
+        write_file(&target.join("inner"), b"x").await.unwrap();
+        let link = dir.path().join("link");
+        fs::symlink(&target, &link).await.unwrap();
+
+        remove_path(&link).await.unwrap();
+
+        assert!(matches!(
+            probe_symlink(&link).await.unwrap(),
+            SymlinkTarget::Missing
+        ));
+        assert!(path_exists(&target.join("inner")).await.unwrap());
+    }
+
+    /// A dangling symlink is an entry too: it is there to remove, though
+    /// following it finds nothing.
+    #[tokio::test]
+    async fn remove_path_removes_a_dangling_symlink() {
+        let dir = tempdir().unwrap();
+        let link = dir.path().join("link");
+        fs::symlink(dir.path().join("nowhere"), &link)
+            .await
+            .unwrap();
+
+        remove_path(&link).await.unwrap();
+
+        assert!(matches!(
+            probe_symlink(&link).await.unwrap(),
+            SymlinkTarget::Missing
+        ));
+    }
+
+    #[tokio::test]
+    async fn remove_path_accepts_a_missing_path() {
+        let dir = tempdir().unwrap();
+        remove_path(dir.path().join("missing")).await.unwrap();
+    }
 
     #[tokio::test]
     async fn create_symlink_atomic_creates_when_destination_is_missing() {

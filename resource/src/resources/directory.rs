@@ -7,11 +7,11 @@ use lusid_fs::SymlinkTarget;
 use lusid_operation::{
     Operation,
     operations::{
-        directory::DirectoryOperation,
+        directory::{DirectoryOperation, is_valid_entry_name},
         file::{FileGroup, FileMode, FilePath, FileUser},
     },
 };
-use lusid_params::{ParseError, ParseParams, StructFields};
+use lusid_params::{ParseError, ParseParams, StructFields, parse_list, parse_string};
 use rimu::{Span, Spanned, Value};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -69,6 +69,11 @@ pub enum DirectoryParams {
         mode: Option<FileMode>,
         user: Option<FileUser>,
         group: Option<FileGroup>,
+        /// The names of the entries `path` keeps. When set, every other
+        /// entry of the directory is removed, whatever it is, so an empty
+        /// list empties it. `None` leaves the entries alone.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        keep_only: Option<Vec<String>>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         sudo: bool,
     },
@@ -77,6 +82,24 @@ pub enum DirectoryParams {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         sudo: bool,
     },
+}
+
+/// Parse one name of `keep_only`. A name that is not a single path
+/// component is refused here, at plan load, so no apply starts with one.
+fn parse_entry_name(value: Spanned<Value>) -> Result<String, Spanned<ParseError>> {
+    let span = value.span();
+    let name = parse_string(value)?;
+    if is_valid_entry_name(&name) {
+        Ok(name)
+    } else {
+        Err(Spanned::new(
+            ParseError::InvalidValue {
+                reason: "an entry name must be a single path component: not empty, not `.` or `..`, and with no `/` or NUL byte",
+                got: Box::new(Value::String(name)),
+            },
+            span,
+        ))
+    }
 }
 
 impl ParseParams for DirectoryParams {
@@ -113,6 +136,8 @@ impl ParseParams for DirectoryParams {
                 mode: fields.optional_u32("mode")?.map(FileMode::new),
                 user: fields.optional_string("user")?.map(FileUser::new),
                 group: fields.optional_string("group")?.map(FileGroup::new),
+                keep_only: fields
+                    .optional("keep_only", |value| parse_list(value, parse_entry_name))?,
                 sudo: fields.optional_bool("sudo")?.unwrap_or(false),
             },
             "absent" => DirectoryParams::Absent {
@@ -135,6 +160,15 @@ impl Display for DirectoryParams {
             DirectoryParams::Linked { source, path, .. } => {
                 write!(f, "Directory::Linked(source = {source}, path = {path})")
             }
+            DirectoryParams::Present {
+                path,
+                keep_only: Some(entries),
+                ..
+            } => write!(
+                f,
+                "Directory::Present(path = {path}, keep_only = [{}])",
+                entries.join(", ")
+            ),
             DirectoryParams::Present { path, .. } => write!(f, "Directory::Present(path = {path})"),
             DirectoryParams::Absent { path, .. } => write!(f, "Directory::Absent(path = {path})"),
         }
@@ -162,6 +196,14 @@ pub enum DirectoryResource {
     },
     Absent {
         path: FilePath,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        sudo: bool,
+    },
+    /// `path` holds no entry beyond `entries`. An entry the list names and
+    /// the directory lacks is not this atom's to make.
+    KeepOnly {
+        path: FilePath,
+        entries: Vec<String>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         sudo: bool,
     },
@@ -196,6 +238,9 @@ impl Display for DirectoryResource {
             }
             DirectoryResource::Present { path, .. } => write!(f, "DirectoryPresent({path})"),
             DirectoryResource::Absent { path, .. } => write!(f, "DirectoryAbsent({path})"),
+            DirectoryResource::KeepOnly { path, entries, .. } => {
+                write!(f, "DirectoryKeepOnly({path}, [{}])", entries.join(", "))
+            }
             DirectoryResource::Mode { path, mode, .. } => {
                 write!(f, "DirectoryMode({path}, mode = {mode})")
             }
@@ -217,6 +262,10 @@ pub enum DirectoryState {
     NotLinked,
     Present,
     Absent,
+    /// The directory holds no entry beyond the kept names.
+    OnlyKept,
+    /// The directory holds these entries beyond the kept names, sorted.
+    Extra(Vec<String>),
     ModeCorrect,
     ModeIncorrect,
     UserCorrect,
@@ -229,6 +278,8 @@ impl Display for DirectoryState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         use DirectoryState::*;
         let text = match self {
+            Extra(entries) => return write!(f, "Extra([{}])", entries.join(", ")),
+            OnlyKept => "OnlyKept",
             Sourced => "Sourced",
             NotSourced => "NotSourced",
             Linked => "Linked",
@@ -279,6 +330,14 @@ pub enum DirectoryChange {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         sudo: bool,
     },
+    /// Remove the entries of `path` that `keep_only` does not name. One
+    /// change per directory, naming every entry it removes.
+    RemoveEntries {
+        path: FilePath,
+        entries: Vec<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        sudo: bool,
+    },
     ChangeMode {
         path: FilePath,
         mode: FileMode,
@@ -312,6 +371,13 @@ impl Display for DirectoryChange {
             DirectoryChange::Remove { path, .. } => {
                 write!(f, "Directory::Remove(path = {path})")
             }
+            DirectoryChange::RemoveEntries { path, entries, .. } => {
+                write!(
+                    f,
+                    "Directory::RemoveEntries(path = {path}, entries = [{}])",
+                    entries.join(", ")
+                )
+            }
             DirectoryChange::ChangeMode { path, mode, .. } => {
                 write!(f, "Directory::ChangeMode(path = {path}, mode = {mode})")
             }
@@ -333,7 +399,9 @@ impl ResourceChangeTrait for DirectoryChange {
             DirectoryChange::Create { .. }
             | DirectoryChange::CreateSymlink { .. }
             | DirectoryChange::CopyTree { .. } => ChangeKind::Added,
-            DirectoryChange::Remove { .. } => ChangeKind::Removed,
+            DirectoryChange::Remove { .. } | DirectoryChange::RemoveEntries { .. } => {
+                ChangeKind::Removed
+            }
             DirectoryChange::ChangeMode { .. } | DirectoryChange::ChangeOwner { .. } => {
                 ChangeKind::Modified
             }
@@ -435,6 +503,7 @@ impl ResourceType for Directory {
                 mode,
                 user,
                 group,
+                keep_only,
                 sudo,
             } => {
                 let mut nodes = vec![CausalityTree::leaf(
@@ -444,6 +513,16 @@ impl ResourceType for Directory {
                         sudo,
                     },
                 )];
+                if let Some(entries) = keep_only {
+                    nodes.push(CausalityTree::leaf(
+                        CausalityMeta::requires(vec!["directory".into()]),
+                        DirectoryResource::KeepOnly {
+                            path: path.clone(),
+                            entries,
+                            sudo,
+                        },
+                    ));
+                }
                 nodes.extend(permission_atoms(&path, mode, user, group, sudo));
                 nodes
             }
@@ -486,6 +565,28 @@ impl ResourceType for Directory {
                     DirectoryState::Present
                 } else {
                     DirectoryState::Absent
+                }
+            }
+
+            DirectoryResource::KeepOnly {
+                path,
+                entries,
+                sudo,
+            } => {
+                // A missing directory holds no entry to remove.
+                if !probe::path_exists(path.as_path(), *sudo).await? {
+                    DirectoryState::OnlyKept
+                } else {
+                    let extra: Vec<String> = probe::list_dir(path.as_path(), *sudo)
+                        .await?
+                        .into_iter()
+                        .filter(|name| !entries.contains(name))
+                        .collect();
+                    if extra.is_empty() {
+                        DirectoryState::OnlyKept
+                    } else {
+                        DirectoryState::Extra(extra)
+                    }
                 }
             }
 
@@ -577,6 +678,16 @@ impl ResourceType for Directory {
 
             (DirectoryResource::Absent { .. }, DirectoryState::Absent) => None,
 
+            (DirectoryResource::KeepOnly { path, sudo, .. }, DirectoryState::Extra(extra)) => {
+                Some(DirectoryChange::RemoveEntries {
+                    path: path.clone(),
+                    entries: extra.clone(),
+                    sudo: *sudo,
+                })
+            }
+
+            (DirectoryResource::KeepOnly { .. }, DirectoryState::OnlyKept) => None,
+
             (DirectoryResource::Mode { path, mode, sudo }, DirectoryState::ModeIncorrect) => {
                 Some(DirectoryChange::ChangeMode {
                     path: path.clone(),
@@ -632,6 +743,15 @@ impl ResourceType for Directory {
             DirectoryChange::Remove { path, sudo } => {
                 Operation::Directory(DirectoryOperation::Remove { path, sudo })
             }
+            DirectoryChange::RemoveEntries {
+                path,
+                entries,
+                sudo,
+            } => Operation::Directory(DirectoryOperation::RemoveEntries {
+                path,
+                entries,
+                sudo,
+            }),
             DirectoryChange::ChangeMode { path, mode, sudo } => {
                 Operation::Directory(DirectoryOperation::ChangeMode { path, mode, sudo })
             }
@@ -776,6 +896,108 @@ mod tests {
         assert!(matches!(state, DirectoryState::NotLinked));
     }
 
+    // --- Entries held to a list (`keep_only`) ----------------------------
+
+    fn keep_only(path: &std::path::Path, entries: &[&str]) -> DirectoryResource {
+        DirectoryResource::KeepOnly {
+            path: file_path(path),
+            entries: entries.iter().map(|name| name.to_string()).collect(),
+            sudo: false,
+        }
+    }
+
+    /// One pass of what an apply does with the atom: probe, change,
+    /// operation. Returns whether anything changed.
+    async fn apply_once(ctx: &mut lusid_ctx::Context, resource: &DirectoryResource) -> bool {
+        let state = Directory::state(ctx, resource).await.unwrap();
+        let Some(change) = Directory::change(resource, &state) else {
+            return false;
+        };
+        assert!(matches!(change.kind(), ChangeKind::Removed));
+        for tree in Directory::operations(change) {
+            let CausalityTree::Leaf { node, .. } = tree else {
+                panic!("expected leaf");
+            };
+            let (output, _stdout, _stderr) = node.apply(ctx).await.unwrap();
+            output.await.unwrap();
+        }
+        true
+    }
+
+    #[tokio::test]
+    async fn keep_only_removes_each_unnamed_entry_and_a_second_apply_changes_nothing() {
+        let dir = tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        tokio::fs::create_dir(&outside).await.unwrap();
+        tokio::fs::write(outside.join("kept-by-being-elsewhere"), b"x")
+            .await
+            .unwrap();
+        let held = dir.path().join("held");
+        tokio::fs::create_dir(&held).await.unwrap();
+        tokio::fs::write(held.join("ada"), b"ada's key")
+            .await
+            .unwrap();
+        tokio::fs::write(held.join("grace"), b"x").await.unwrap();
+        tokio::fs::write(held.join(".hidden"), b"x").await.unwrap();
+        tokio::fs::create_dir(held.join("tree")).await.unwrap();
+        tokio::fs::write(held.join("tree/inner"), b"x")
+            .await
+            .unwrap();
+        tokio::fs::symlink(&outside, held.join("link"))
+            .await
+            .unwrap();
+
+        // `absent-name` is kept and not there: the atom makes no entry.
+        let resource = keep_only(&held, &["ada", "absent-name"]);
+        let mut ctx = lusid_ctx::Context::create(dir.path()).unwrap();
+
+        let state = Directory::state(&mut ctx, &resource).await.unwrap();
+        match &state {
+            DirectoryState::Extra(extra) => {
+                assert_eq!(extra, &[".hidden", "grace", "link", "tree"])
+            }
+            other => panic!("expected Extra, got {other:?}"),
+        }
+
+        assert!(apply_once(&mut ctx, &resource).await);
+
+        let left = probe::list_dir(&held, false).await.unwrap();
+        assert_eq!(left, ["ada"]);
+        assert_eq!(
+            tokio::fs::read(held.join("ada")).await.unwrap(),
+            b"ada's key"
+        );
+        // The symlink went, and what it pointed at stayed.
+        assert!(outside.join("kept-by-being-elsewhere").exists());
+
+        assert!(!apply_once(&mut ctx, &resource).await);
+    }
+
+    #[tokio::test]
+    async fn keep_only_with_an_empty_list_empties_the_directory() {
+        let dir = tempdir().unwrap();
+        let held = dir.path().join("held");
+        tokio::fs::create_dir(&held).await.unwrap();
+        tokio::fs::write(held.join("ada"), b"x").await.unwrap();
+
+        let resource = keep_only(&held, &[]);
+        let mut ctx = lusid_ctx::Context::create(dir.path()).unwrap();
+
+        assert!(apply_once(&mut ctx, &resource).await);
+        assert!(held.is_dir());
+        assert!(probe::list_dir(&held, false).await.unwrap().is_empty());
+        assert!(!apply_once(&mut ctx, &resource).await);
+    }
+
+    #[tokio::test]
+    async fn keep_only_on_a_missing_directory_has_nothing_to_remove() {
+        let dir = tempdir().unwrap();
+        let resource = keep_only(&dir.path().join("missing"), &["ada"]);
+        let mut ctx = lusid_ctx::Context::create(dir.path()).unwrap();
+        let state = Directory::state(&mut ctx, &resource).await.unwrap();
+        assert!(matches!(state, DirectoryState::OnlyKept));
+    }
+
     // --- Change-emission table -----------------------------------------
 
     #[test]
@@ -883,5 +1105,116 @@ mod sudo_tests {
             }
             other => panic!("expected Directory(CopyTree), got {other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod keep_only_parse_tests {
+    use super::*;
+    use indexmap::IndexMap;
+    use rimu::SourceId;
+
+    fn s(value: Value) -> Spanned<Value> {
+        Spanned::new(value, Span::new(SourceId::empty(), 0, 0))
+    }
+
+    fn present(extra: Vec<(&str, Value)>) -> Spanned<Value> {
+        let mut map: IndexMap<String, Spanned<Value>> = IndexMap::new();
+        map.insert("state".into(), s(Value::String("present".into())));
+        map.insert("path".into(), s(Value::String("/etc/held".into())));
+        for (key, value) in extra {
+            map.insert(key.to_string(), s(value));
+        }
+        s(Value::Object(map))
+    }
+
+    fn names(names: &[&str]) -> Value {
+        Value::List(
+            names
+                .iter()
+                .map(|name| s(Value::String(name.to_string())))
+                .collect(),
+        )
+    }
+
+    fn kept(params: DirectoryParams) -> Option<Vec<String>> {
+        match params {
+            DirectoryParams::Present { keep_only, .. } => keep_only,
+            other => panic!("expected Present, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn present_without_keep_only_leaves_the_entries_alone() {
+        let params = DirectoryParams::parse_params(present(vec![])).unwrap();
+        assert_eq!(kept(params.clone()), None);
+        // Directory alone: no atom that could remove an entry.
+        assert_eq!(Directory::resources(params).len(), 1);
+    }
+
+    #[test]
+    fn present_with_an_empty_keep_only_is_a_list_and_not_an_absent_field() {
+        let params =
+            DirectoryParams::parse_params(present(vec![("keep_only", names(&[]))])).unwrap();
+        assert_eq!(kept(params), Some(vec![]));
+    }
+
+    /// The holding atom waits for the directory and carries its `sudo`.
+    #[test]
+    fn present_with_keep_only_emits_an_atom_that_requires_the_directory() {
+        let params = DirectoryParams::parse_params(present(vec![
+            ("keep_only", names(&["ada", "grace"])),
+            ("sudo", Value::Boolean(true)),
+        ]))
+        .unwrap();
+        let trees = Directory::resources(params);
+        assert_eq!(trees.len(), 2);
+        match &trees[1] {
+            CausalityTree::Leaf {
+                node:
+                    DirectoryResource::KeepOnly {
+                        path,
+                        entries,
+                        sudo,
+                    },
+                meta,
+            } => {
+                assert_eq!(path.as_path(), std::path::Path::new("/etc/held"));
+                assert_eq!(entries, &["ada", "grace"]);
+                assert!(*sudo);
+                assert_eq!(meta.requires, vec!["directory".to_string()]);
+            }
+            other => panic!("expected a KeepOnly leaf, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn keep_only_refuses_a_name_that_is_not_a_single_path_component() {
+        for bad in ["", ".", "..", "a/b", "/etc"] {
+            let err =
+                DirectoryParams::parse_params(present(vec![("keep_only", names(&["ada", bad]))]))
+                    .expect_err("an unsafe name should be refused");
+            let ParseError::Field { key, error } = err.inner() else {
+                panic!("expected Field, got {err:?}");
+            };
+            assert_eq!(key, "keep_only");
+            let ParseError::ListItem { index, error } = error.inner() else {
+                panic!("expected ListItem, got {error:?}");
+            };
+            assert_eq!(*index, 1, "the refusal names the bad entry, {bad:?}");
+            assert!(matches!(error.inner(), ParseError::InvalidValue { .. }));
+        }
+    }
+
+    /// Only `present` holds its entries. On another state the field is an
+    /// unknown one, never silently ignored.
+    #[test]
+    fn keep_only_is_refused_on_a_state_that_does_not_hold_entries() {
+        let mut map: IndexMap<String, Spanned<Value>> = IndexMap::new();
+        map.insert("state".into(), s(Value::String("absent".into())));
+        map.insert("path".into(), s(Value::String("/etc/held".into())));
+        map.insert("keep_only".into(), s(names(&["ada"])));
+        let err = DirectoryParams::parse_params(s(Value::Object(map))).unwrap_err();
+        assert!(matches!(err.inner(), ParseError::UnknownField { key, .. } if key == "keep_only"));
     }
 }

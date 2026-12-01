@@ -64,6 +64,8 @@ For files/directories you don't need to source:
 
 `present` ensures the path exists with the given attributes. `absent` removes it.
 
+A `present` directory can also be held to a list of entries with `keep_only`: every entry the list does not name is removed. See the [resource reference](../reference/resources.md).
+
 ## Sourced vs. linked: when to use what
 
 | Situation | State |

@@ -11,8 +11,9 @@
 //!
 //! These helpers cover exactly the primitives the file and directory
 //! resources need: existence check, byte read, mode and ownership lookup,
-//! and the symlink probe. Each probe is a thin wrapper that picks the
-//! right shell-out (`test`, `cat`, `stat`, `readlink`) - the cost is one
+//! the symlink probe and a directory's listing. Each probe is a thin
+//! wrapper that picks the right shell-out (`test`, `cat`, `stat`,
+//! `readlink`, `find`) - the cost is one
 //! `sudo` invocation per probe, which is acceptable given probes only
 //! run once per epoch and never on a hot path.
 //!
@@ -61,6 +62,12 @@ pub enum ProbeError {
         #[source]
         source: nix::Error,
     },
+
+    /// A directory holds an entry whose name is not UTF-8. Plans name
+    /// entries as strings, so such a name can be neither kept nor named
+    /// for removal; the operator removes or renames it by hand.
+    #[error("entry {name:?} of '{path}' has a name that is not UTF-8")]
+    NonUtf8EntryName { path: PathBuf, name: String },
 }
 
 /// Does `path` exist?
@@ -184,6 +191,76 @@ pub async fn probe_symlink(path: &Path, sudo: bool) -> Result<SymlinkTarget, Pro
         .arg(path);
     let out = stat_cmd.sudo().run().await?;
     parse_symlink_probe(path, &out)
+}
+
+/// List the names of the entries of the directory at `path`, sorted. A
+/// symlink to a directory is followed, a name starting with `.` is an
+/// entry like any other, and a `path` that is not a directory is an error.
+///
+/// Sudo path uses `sudo -n find <path>/ -mindepth 1 -maxdepth 1 -print0`.
+/// NUL-separated output keeps a name with a newline in it whole. The
+/// trailing slash makes the kernel resolve `path` as a directory, so a
+/// symlink to one is followed and a regular file fails with `ENOTDIR`,
+/// both as `readdir(3)` does on the user-mode path.
+pub async fn list_dir(path: &Path, sudo: bool) -> Result<Vec<String>, ProbeError> {
+    let mut names = if sudo {
+        let out = list_dir_command(path).sudo().run().await?;
+        parse_find_entries(path, &out)?
+    } else {
+        fs::read_dir(path)
+            .await?
+            .iter()
+            .map(|entry| {
+                let name = entry.file_name();
+                debug_assert!(name.is_some(), "a directory entry has a name");
+                entry_name(path, name.unwrap_or_default().as_encoded_bytes())
+            })
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    names.sort();
+    Ok(names)
+}
+
+/// The listing behind [`list_dir`]'s sudo path, before it is wrapped in
+/// `sudo -n`. Split out so a test can run it as the calling user.
+fn list_dir_command(path: &Path) -> Command {
+    let mut cmd = Command::new("find");
+    // Joining the empty component appends the trailing slash.
+    cmd.arg(path.join(""))
+        .args(["-mindepth", "1", "-maxdepth", "1", "-print0"]);
+    cmd
+}
+
+/// Split `find -print0` output into entry names. `find` prints each entry
+/// as `<path>/<name>`, and a name holds no `/`, so the name is whatever
+/// follows the last one.
+fn parse_find_entries(path: &Path, out: &[u8]) -> Result<Vec<String>, ProbeError> {
+    out.split(|byte| *byte == 0)
+        .filter(|record| !record.is_empty())
+        .map(|record| {
+            let name = record.rsplit(|byte| *byte == b'/').next().unwrap_or(record);
+            if name.is_empty() {
+                return Err(ProbeError::UnexpectedOutput {
+                    path: path.to_path_buf(),
+                    detail: format!(
+                        "expected <path>/<name> from directory listing, got {:?}",
+                        String::from_utf8_lossy(record)
+                    ),
+                });
+            }
+            entry_name(path, name)
+        })
+        .collect()
+}
+
+fn entry_name(path: &Path, name: &[u8]) -> Result<String, ProbeError> {
+    match std::str::from_utf8(name) {
+        Ok(name) => Ok(name.to_string()),
+        Err(_) => Err(ProbeError::NonUtf8EntryName {
+            path: path.to_path_buf(),
+            name: String::from_utf8_lossy(name).into_owned(),
+        }),
+    }
 }
 
 fn parse_yes_no(path: &Path, out: &[u8]) -> Result<bool, ProbeError> {
@@ -371,6 +448,36 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn parse_find_entries_takes_the_name_after_the_last_slash() {
+        // A name with a newline in it stays one entry, and a trailing
+        // slash on the listed path changes nothing.
+        let names =
+            parse_find_entries(p(), b"/probe/target/ada\0/probe/target//two\nlines\0").unwrap();
+        assert_eq!(names, vec!["ada".to_string(), "two\nlines".to_string()]);
+    }
+
+    #[test]
+    fn parse_find_entries_of_an_empty_directory_is_empty() {
+        assert!(parse_find_entries(p(), b"").unwrap().is_empty());
+    }
+
+    #[test]
+    fn parse_find_entries_rejects_a_record_with_no_name() {
+        assert!(matches!(
+            parse_find_entries(p(), b"/probe/target/\0"),
+            Err(ProbeError::UnexpectedOutput { .. })
+        ));
+    }
+
+    #[test]
+    fn parse_find_entries_names_a_non_utf8_entry() {
+        match parse_find_entries(p(), b"/probe/target/caf\xe9\0") {
+            Err(ProbeError::NonUtf8EntryName { name, .. }) => assert_eq!(name, "caf\u{fffd}"),
+            other => panic!("expected NonUtf8EntryName, got {other:?}"),
+        }
+    }
+
     // --- Behavioural tests for the non-sudo path (sudo=false) ----------
     //
     // These cover the most common cases - the sudo=true path is exercised
@@ -429,6 +536,89 @@ mod tests {
         assert!(matches!(
             probe_symlink(&missing, false).await.unwrap(),
             SymlinkTarget::Missing
+        ));
+    }
+
+    async fn listed_fixture() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        tokio::fs::write(dir.path().join("zeta"), b"x")
+            .await
+            .unwrap();
+        tokio::fs::write(dir.path().join(".hidden"), b"x")
+            .await
+            .unwrap();
+        tokio::fs::create_dir(dir.path().join("nested"))
+            .await
+            .unwrap();
+        tokio::fs::write(dir.path().join("nested/inner"), b"x")
+            .await
+            .unwrap();
+        tokio::fs::symlink("/nowhere", dir.path().join("dangling"))
+            .await
+            .unwrap();
+        dir
+    }
+
+    const LISTED: [&str; 4] = [".hidden", "dangling", "nested", "zeta"];
+
+    /// The sudo path's own listing, run here as the calling user: the same
+    /// `find` and the same parser, without the `sudo -n` in front.
+    async fn list_dir_by_command(path: &Path) -> Result<Vec<String>, ProbeError> {
+        let out = list_dir_command(path).run().await?;
+        let mut names = parse_find_entries(path, &out)?;
+        names.sort();
+        Ok(names)
+    }
+
+    #[tokio::test]
+    async fn list_dir_names_every_entry_sorted_on_both_paths() {
+        let dir = listed_fixture().await;
+        assert_eq!(list_dir(dir.path(), false).await.unwrap(), LISTED);
+        assert_eq!(list_dir_by_command(dir.path()).await.unwrap(), LISTED);
+    }
+
+    #[tokio::test]
+    async fn list_dir_follows_a_symlink_to_the_directory_on_both_paths() {
+        let dir = listed_fixture().await;
+        let outer = tempfile::tempdir().unwrap();
+        let link = outer.path().join("link");
+        tokio::fs::symlink(dir.path(), &link).await.unwrap();
+
+        assert_eq!(list_dir(&link, false).await.unwrap(), LISTED);
+        assert_eq!(list_dir_by_command(&link).await.unwrap(), LISTED);
+    }
+
+    /// A regular file at the path is an error on both paths, never an
+    /// empty listing that would read as a directory with nothing in it.
+    #[tokio::test]
+    async fn list_dir_refuses_a_path_that_is_not_a_directory_on_both_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file");
+        tokio::fs::write(&file, b"x").await.unwrap();
+
+        assert!(matches!(
+            list_dir(&file, false).await,
+            Err(ProbeError::Fs(_))
+        ));
+        assert!(matches!(
+            list_dir_by_command(&file).await,
+            Err(ProbeError::Command(CommandError::Failure { .. }))
+        ));
+    }
+
+    #[tokio::test]
+    async fn list_dir_refuses_a_non_utf8_entry_by_name() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        tokio::fs::write(dir.path().join(OsStr::from_bytes(b"caf\xe9")), b"x")
+            .await
+            .unwrap();
+
+        assert!(matches!(
+            list_dir(dir.path(), false).await,
+            Err(ProbeError::NonUtf8EntryName { .. })
         ));
     }
 }

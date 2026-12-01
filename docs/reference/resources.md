@@ -129,11 +129,18 @@ Create / source / link / remove a directory.
   params:
     state: "absent"
     path: "/etc/old-app"
+
+# Hold it to the entries a list names
+- module: "@resource/directory"
+  params:
+    state: "present"
+    path: "/etc/myapp/conf.d"
+    keep_only: ["base.conf", "tls.conf"]
 ```
 
 | State | Extra fields |
 | --- | --- |
-| `"present"` | `path` (target-path, required), `mode`/`user`/`group` (optional), `sudo` (optional bool, default `false`). |
+| `"present"` | `path` (target-path, required), `mode`/`user`/`group` (optional), `keep_only` (optional list of strings), `sudo` (optional bool, default `false`). |
 | `"sourced"` | `source` (host-path, required), `path` (target-path, required), `mode`/`user`/`group` (optional), `sudo` (optional bool, default `false`). |
 | `"linked"` | `source` (host-path, required), `path` (target-path, required), `sudo` (optional bool, default `false`). No `mode`/`user`/`group`. |
 | `"absent"` | `path` (target-path, required), `sudo` (optional bool, default `false`). |
@@ -143,6 +150,26 @@ under `sudo -n` so a `local apply` (which runs as the calling user) can land
 target paths under `/etc/`, `/var/`, etc. Requires passwordless sudo. The state
 probes run under `sudo -n` too, so a path under a parent you cannot read
 (e.g. `/root/`) is still observed.
+
+`keep_only` holds a `present` directory to the entries it names. Every other
+entry is removed: a file, a symlink (never what it points at) or a whole
+directory tree, a name starting with `.` included.
+
+- An empty list empties the directory. With the field left out, no entry is
+  touched.
+- It makes no entry. A name the directory lacks is another resource's to
+  write, before or after: a named entry is never removed.
+- Each name is one path component. An empty name, `.`, `..` and a name with a
+  `/` or a NUL byte in it are refused when the plan loads, before anything is
+  applied.
+- A `path` that is not a directory fails the apply.
+- The removals of one directory are one change, which names each entry it
+  removes. A second apply changes nothing.
+- An entry whose name is not UTF-8 fails the apply and is named in the error:
+  remove or rename it by hand.
+
+A list of strings from the plan's params fits as it is, e.g.
+`keep_only: params.people` for a directory with one file per person.
 
 See the [files-and-directories guide](../guides/files-and-directories.md) for `sourced` vs `linked`.
 

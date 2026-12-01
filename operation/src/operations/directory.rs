@@ -4,7 +4,7 @@ use lusid_cmd::{Command, CommandError};
 use lusid_ctx::Context;
 use lusid_fs::{self as fs, FsError};
 use serde::{Deserialize, Serialize};
-use std::{fmt::Display, pin::Pin, time::SystemTime};
+use std::{fmt::Display, path::PathBuf, pin::Pin, time::SystemTime};
 use thiserror::Error;
 use tokio::io::AsyncRead;
 use tracing::info;
@@ -54,6 +54,17 @@ pub enum DirectoryOperation {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         sudo: bool,
     },
+
+    /// Remove the named entries of the directory at `path`, each a file, a
+    /// symlink or a directory tree. Emitted by `@resource/directory
+    /// state: "present"` with `keep_only`, which names every entry the probe
+    /// found beyond the list. Each name must pass [`is_valid_entry_name`].
+    RemoveEntries {
+        path: FilePath,
+        entries: Vec<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        sudo: bool,
+    },
     ChangeMode {
         path: FilePath,
         mode: FileMode,
@@ -67,6 +78,18 @@ pub enum DirectoryOperation {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         sudo: bool,
     },
+}
+
+/// Is `name` one entry of a directory: a single path component that is
+/// neither empty, `.` nor `..`, and holds no `/` and no NUL byte?
+///
+/// The one rule for a name that gets joined onto a directory's path and
+/// removed. A name that fails it would reach outside the directory (`..`,
+/// `a/b`) or be the directory itself (the empty name, `.`), so the plan
+/// parser refuses it and [`DirectoryOperation::RemoveEntries`] checks it
+/// again before it removes anything.
+pub fn is_valid_entry_name(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\0'])
 }
 
 /// Errors from applying a [`DirectoryOperation`]: filesystem I/O or a sudo
@@ -84,6 +107,9 @@ pub enum DirectoryApplyError {
 
     /// refusing to operate on '/' under sudo
     RootSlashUnderSudo,
+
+    /// refusing to remove entry {name:?} of '{path}': not a single path component
+    UnsafeEntryName { path: FilePath, name: String },
 }
 
 impl From<UnsafeSudoPath> for DirectoryApplyError {
@@ -118,6 +144,18 @@ impl Display for DirectoryOperation {
             }
             DirectoryOperation::Remove { path, sudo } => {
                 write!(f, "{}Directory::Remove(path = {path})", prefix(*sudo))
+            }
+            DirectoryOperation::RemoveEntries {
+                path,
+                entries,
+                sudo,
+            } => {
+                write!(
+                    f,
+                    "{}Directory::RemoveEntries(path = {path}, entries = [{}])",
+                    prefix(*sudo),
+                    entries.join(", ")
+                )
             }
             DirectoryOperation::ChangeMode { path, mode, sudo } => {
                 write!(
@@ -217,6 +255,28 @@ impl OperationType for Directory {
                     Ok((
                         Box::pin(async move {
                             fs::remove_dir(path.as_path()).await?;
+                            Ok(())
+                        }),
+                        empty_stdout(),
+                        empty_stderr(),
+                    ))
+                }
+            }
+            DirectoryOperation::RemoveEntries {
+                path,
+                entries,
+                sudo,
+            } => {
+                info!(sudo, "[directory] remove entries: {} {:?}", path, entries);
+                let targets = entry_paths(&path, &entries)?;
+                if sudo {
+                    apply_remove_entries_sudo(path, targets).await
+                } else {
+                    Ok((
+                        Box::pin(async move {
+                            for target in targets {
+                                fs::remove_path(&target).await?;
+                            }
                             Ok(())
                         }),
                         empty_stdout(),
@@ -361,6 +421,49 @@ async fn apply_remove_sudo(
     run_sudo_apply(cmd.sudo(), None).await
 }
 
+/// Join each entry name onto `path`, refusing the whole operation on the
+/// first name that is not a single path component, before anything is
+/// removed.
+fn entry_paths(path: &FilePath, entries: &[String]) -> Result<Vec<PathBuf>, DirectoryApplyError> {
+    entries
+        .iter()
+        .map(|name| {
+            if is_valid_entry_name(name) {
+                Ok(path.as_path().join(name))
+            } else {
+                Err(DirectoryApplyError::UnsafeEntryName {
+                    path: path.clone(),
+                    name: name.clone(),
+                })
+            }
+        })
+        .collect()
+}
+
+/// `rm -rf` unlinks a symlink and never follows it, as
+/// [`fs::remove_path`] does on the user-mode path.
+///
+/// Note(cc): every target is one argument of a single `rm`, so a removal of
+/// tens of thousands of entries fails whole with `E2BIG` and removes
+/// nothing. If a directory that large is ever held to a list, feed the
+/// targets to `xargs -0` on stdin instead.
+async fn apply_remove_entries_sudo(
+    path: FilePath,
+    targets: Vec<PathBuf>,
+) -> Result<
+    (
+        Pin<Box<dyn Future<Output = Result<(), DirectoryApplyError>> + Send + 'static>>,
+        Pin<Box<dyn AsyncRead + Send + 'static>>,
+        Pin<Box<dyn AsyncRead + Send + 'static>>,
+    ),
+    DirectoryApplyError,
+> {
+    check_path_under_sudo(&path)?;
+    let mut cmd = Command::new("rm");
+    cmd.arg("-rf").arg("--").args(targets);
+    run_sudo_apply(cmd.sudo(), None).await
+}
+
 async fn apply_change_mode_sudo(
     path: FilePath,
     mode: FileMode,
@@ -396,4 +499,51 @@ async fn apply_change_owner_sudo(
     let mut cmd = Command::new("chown");
     cmd.arg(&spec).arg("--").arg(path.as_path());
     run_sudo_apply(cmd.sudo(), None).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn entry_name_must_be_a_single_path_component() {
+        for name in ["ada", ".hidden", "a b", "-rf", "..."] {
+            assert!(is_valid_entry_name(name), "{name:?} should be accepted");
+        }
+        for name in ["", ".", "..", "a/b", "/", "/etc", "a/", "a\0b"] {
+            assert!(!is_valid_entry_name(name), "{name:?} should be refused");
+        }
+    }
+
+    /// One unsafe name refuses the whole operation: the entry beside the
+    /// directory survives, and so does the safe name listed before it.
+    #[tokio::test]
+    async fn remove_entries_with_an_unsafe_name_removes_nothing() {
+        let dir = tempdir().unwrap();
+        let held = dir.path().join("held");
+        tokio::fs::create_dir(&held).await.unwrap();
+        tokio::fs::write(held.join("extra"), b"x").await.unwrap();
+        tokio::fs::write(dir.path().join("outside"), b"x")
+            .await
+            .unwrap();
+
+        let operation = DirectoryOperation::RemoveEntries {
+            path: FilePath::new(held.to_string_lossy().into_owned()),
+            entries: vec!["extra".into(), "../outside".into()],
+            sudo: false,
+        };
+        let mut ctx = Context::create(dir.path()).unwrap();
+        let result = Directory::apply(&mut ctx, &operation).await;
+
+        match result {
+            Err(DirectoryApplyError::UnsafeEntryName { name, .. }) => {
+                assert_eq!(name, "../outside")
+            }
+            Err(other) => panic!("expected UnsafeEntryName, got {other:?}"),
+            Ok(_) => panic!("expected UnsafeEntryName, got a running operation"),
+        }
+        assert!(held.join("extra").exists());
+        assert!(dir.path().join("outside").exists());
+    }
 }
