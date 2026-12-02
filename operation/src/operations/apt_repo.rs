@@ -11,6 +11,7 @@ use tokio::process::{ChildStderr, ChildStdout};
 use tracing::info;
 
 use crate::OperationType;
+use crate::openpgp::{Fingerprint, KeyNotHeld, check_holds_exactly};
 use crate::operations::file::FilePath;
 
 const STAGE_SUBDIR: &str = "apt-repo";
@@ -22,11 +23,15 @@ pub enum AptRepoOperation {
     EnsureKeyringsDir { path: FilePath },
 
     /// Stream `url` into a user-writable cache, then `sudo install` it to `path`
-    /// with mode 0644 so apt can read it under any sudo umask.
+    /// with mode 0644 so apt can read it under any sudo umask. With
+    /// `fingerprints`, a download that does not hold exactly those primary
+    /// keys is refused before anything is installed.
     DownloadKey {
         name: String,
         url: String,
         path: FilePath,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fingerprints: Option<Vec<Fingerprint>>,
     },
 
     /// Stage `content` to a user-writable cache, then `sudo install` it to
@@ -44,10 +49,21 @@ impl Display for AptRepoOperation {
             AptRepoOperation::EnsureKeyringsDir { path } => {
                 write!(f, "AptRepo::EnsureKeyringsDir(path = {path})")
             }
-            AptRepoOperation::DownloadKey { name, url, path } => write!(
-                f,
-                "AptRepo::DownloadKey(name = {name}, url = {url}, path = {path})"
-            ),
+            AptRepoOperation::DownloadKey {
+                name,
+                url,
+                path,
+                fingerprints,
+            } => {
+                write!(
+                    f,
+                    "AptRepo::DownloadKey(name = {name}, url = {url}, path = {path}"
+                )?;
+                if let Some(fingerprints) = fingerprints {
+                    write!(f, ", fingerprints = [{}]", Fingerprint::join(fingerprints))?;
+                }
+                write!(f, ")")
+            }
             AptRepoOperation::WriteSources {
                 name,
                 path,
@@ -71,6 +87,14 @@ pub enum AptRepoApplyError {
 
     #[error(transparent)]
     Http(#[from] HttpError),
+
+    /// The download is not the key the plan holds. Nothing was installed.
+    #[error("the key downloaded from {url} is refused: {source}")]
+    KeyNotHeld {
+        url: String,
+        #[source]
+        source: KeyNotHeld,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -113,7 +137,12 @@ impl OperationType for AptRepo {
                     output.stderr,
                 ))
             }
-            AptRepoOperation::DownloadKey { name, url, path } => {
+            AptRepoOperation::DownloadKey {
+                name,
+                url,
+                path,
+                fingerprints,
+            } => {
                 info!(name = %name, url = %url, path = %path, "[apt-repo] download key");
 
                 let stage_path = stage_path_for(ctx, name, "asc").await?;
@@ -124,6 +153,21 @@ impl OperationType for AptRepo {
                     fs::remove_file(&stage_path).await?;
                 }
                 ctx.http_client().download_file(url, &stage_path).await?;
+
+                if let Some(held) = fingerprints {
+                    // Note(cc): the whole download is read into memory, and
+                    // `download_file` bounds neither its size nor its time.
+                    let key = fs::read_file_to_bytes(&stage_path).await?;
+                    if let Err(source) = check_holds_exactly(&key, held) {
+                        // Best-effort, so a failed removal never hides the
+                        // refusal. The next run clears a stale stage.
+                        let _ = tokio::fs::remove_file(&stage_path).await;
+                        return Err(AptRepoApplyError::KeyNotHeld {
+                            url: url.clone(),
+                            source,
+                        });
+                    }
+                }
 
                 let mut cmd = Command::new("install");
                 cmd.arg("-m")
@@ -186,4 +230,71 @@ async fn stage_path_for(
     let stage_dir = ctx.paths().cache_dir().join(STAGE_SUBDIR);
     fs::create_dir(&stage_dir).await?;
     Ok(stage_dir.join(format!("{name}.{extension}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::path::Path;
+
+    use tempfile::tempdir;
+
+    use lusid_ctx::Paths;
+
+    use super::*;
+    use crate::openpgp::test_keys::{KEY_TWO, ONE, TWO};
+
+    /// Answer one HTTP request on a local port with `body`, and give the
+    /// URL to ask.
+    fn serve_once(body: &'static str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/key.asc", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 4096];
+            let _ = stream.read(&mut request).unwrap();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        });
+        url
+    }
+
+    /// A context whose cache, where a download is staged, is under `dir`.
+    fn context(dir: &Path) -> Context {
+        let paths = Paths::new(dir.join("data"), dir.join("cache"), dir.join("runtime"));
+        Context::with_paths(dir, paths).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_download_that_is_not_the_key_held_is_refused_and_writes_no_file() {
+        let dir = tempdir().unwrap();
+        let key_path = dir.path().join("keyrings").join("repo.asc");
+        let operation = AptRepoOperation::DownloadKey {
+            name: "repo".into(),
+            url: serve_once(KEY_TWO),
+            path: FilePath::new(key_path.to_string_lossy().into_owned()),
+            fingerprints: Some(vec![Fingerprint::parse(ONE).unwrap()]),
+        };
+        let mut ctx = context(dir.path());
+
+        let result = AptRepo::apply(&mut ctx, &operation).await;
+
+        match result {
+            Err(AptRepoApplyError::KeyNotHeld {
+                source: KeyNotHeld::OtherKeys { found, .. },
+                ..
+            }) => assert_eq!(found, [Fingerprint::parse(TWO).unwrap()]),
+            Err(other) => panic!("expected KeyNotHeld, got {other:?}"),
+            Ok(_) => panic!("expected KeyNotHeld, got a running install"),
+        }
+        assert!(!key_path.exists());
+        // Nothing stays staged for a later run to install.
+        let staged = std::fs::read_dir(dir.path().join("cache").join(STAGE_SUBDIR)).unwrap();
+        assert_eq!(staged.count(), 0);
+    }
 }

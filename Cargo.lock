@@ -2730,6 +2730,7 @@ name = "lusid-operation"
 version = "0.2.0"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "displaydoc",
  "indexmap",
  "lusid-cmd",
@@ -2742,6 +2743,8 @@ dependencies = [
  "secrecy",
  "serde",
  "serde_json",
+ "sha1 0.11.0",
+ "sha2 0.11.0",
  "tempfile",
  "thiserror 2.0.18",
  "tokio",

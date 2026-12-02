@@ -36,7 +36,12 @@ pub struct Context {
 
 impl Context {
     pub fn create(root: &Path) -> Result<Self, ContextError> {
-        let paths = Paths::create()?;
+        Self::with_paths(root, Paths::create()?)
+    }
+
+    /// A context over directories the caller picks, where the user's own
+    /// must stay untouched: a test of an operation that stages a file.
+    pub fn with_paths(root: &Path, paths: Paths) -> Result<Self, ContextError> {
         let http = HttpClient::new()?;
         Ok(Self {
             root: root.to_path_buf(),

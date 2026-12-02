@@ -7,12 +7,14 @@ use lusid_ctx::Context;
 use lusid_fs::{self as fs, FsError};
 use lusid_operation::{
     Operation,
+    openpgp::{Fingerprint, check_holds_exactly},
     operations::{apt_repo::AptRepoOperation, file::FilePath},
 };
 use lusid_params::{ParseError, ParseParams, StructFields, parse_list, parse_string};
 use rimu::{Span, Spanned, Value};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use tracing::warn;
 
 use crate::{ChangeKind, ResourceChangeTrait, ResourceType};
 
@@ -44,6 +46,10 @@ pub struct AptRepoParams {
 
     pub key_url: String,
 
+    /// The primary keys the key file is held to. `None` trusts the key
+    /// as `key_url` served it.
+    pub key_fingerprints: Option<Vec<Fingerprint>>,
+
     pub types: Option<Vec<String>>,
 
     pub architectures: Option<Vec<String>>,
@@ -60,6 +66,7 @@ impl ParseParams for AptRepoParams {
         let suites = fields.required("suites", parse_string_list_spanned)?;
         let components = fields.optional("components", parse_string_list_spanned)?;
         let key_url = fields.required_string("key_url")?;
+        let key_fingerprints = fields.optional("key_fingerprints", parse_fingerprints)?;
         let types = fields.optional_string_list("types")?;
         let architectures = fields.optional_string_list("architectures")?;
         let enabled = fields.optional_bool("enabled")?;
@@ -72,6 +79,7 @@ impl ParseParams for AptRepoParams {
             suites,
             components,
             key_url,
+            key_fingerprints,
             types,
             architectures,
             enabled,
@@ -138,17 +146,56 @@ fn check_components(
     }
 }
 
+fn parse_fingerprint(value: Spanned<Value>) -> Result<Fingerprint, Spanned<ParseError>> {
+    let span = value.span();
+    let text = parse_string(value)?;
+    Fingerprint::parse(&text).ok_or_else(|| {
+        Spanned::new(
+            ParseError::InvalidValue {
+                reason: "a key fingerprint is 40 hex digits, or 64 for a version 6 key, with spaces allowed between groups",
+                got: Box::new(Value::String(text)),
+            },
+            span,
+        )
+    })
+}
+
+/// Parse `key_fingerprints`. An empty list is refused: no key file holds
+/// no key, so it could only ever fail at the download.
+fn parse_fingerprints(value: Spanned<Value>) -> Result<Vec<Fingerprint>, Spanned<ParseError>> {
+    let span = value.span();
+    let fingerprints = parse_list(value, parse_fingerprint)?;
+    if fingerprints.is_empty() {
+        return Err(Spanned::new(
+            ParseError::InvalidValue {
+                reason: "`key_fingerprints` needs at least one fingerprint: leave the field out to trust the key as downloaded",
+                got: Box::new(Value::List(Vec::new())),
+            },
+            span,
+        ));
+    }
+    Ok(fingerprints)
+}
+
 impl Display for AptRepoParams {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "AptRepo(name = {}, uris = [{}], suites = [{}], components = [{}], key_url = {})",
+            "AptRepo(name = {}, uris = [{}], suites = [{}], components = [{}], key_url = {}",
             self.name,
             self.uris.join(", "),
             self.suites.join(", "),
             self.components.join(", "),
             self.key_url
-        )
+        )?;
+        if let Some(fingerprints) = &self.key_fingerprints {
+            write!(
+                f,
+                ", key_fingerprints = [{}]",
+                Fingerprint::join(fingerprints)
+            )?;
+        }
+        write!(f, ")")
     }
 }
 
@@ -159,6 +206,8 @@ pub struct AptRepoResource {
     pub sources_content: String,
     pub key_url: String,
     pub key_path: FilePath,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_fingerprints: Option<Vec<Fingerprint>>,
 }
 
 impl Display for AptRepoResource {
@@ -176,7 +225,9 @@ pub enum AptRepoState {
     Absent,
     Present {
         sources_matches: bool,
-        key_present: bool,
+        /// The key file is there and, where the resource holds
+        /// fingerprints, holds exactly those primary keys.
+        key_matches: bool,
     },
 }
 
@@ -186,10 +237,10 @@ impl Display for AptRepoState {
             AptRepoState::Absent => write!(f, "AptRepo::Absent"),
             AptRepoState::Present {
                 sources_matches,
-                key_present,
+                key_matches,
             } => write!(
                 f,
-                "AptRepo::Present(sources_matches = {sources_matches}, key_present = {key_present})"
+                "AptRepo::Present(sources_matches = {sources_matches}, key_matches = {key_matches})"
             ),
         }
     }
@@ -209,6 +260,9 @@ pub enum AptRepoChange {
         name: String,
         ensure_dir: bool,
         key: Option<(String, FilePath)>,
+        /// The fingerprints a downloaded key is held to.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key_fingerprints: Option<Vec<Fingerprint>>,
         sources: Option<(FilePath, String)>,
     },
 }
@@ -221,6 +275,7 @@ impl Display for AptRepoChange {
                 ensure_dir,
                 key,
                 sources,
+                ..
             } => write!(
                 f,
                 "AptRepo::Install(name = {name}, ensure_dir = {ensure_dir}, key = {}, sources = {})",
@@ -256,6 +311,7 @@ impl ResourceType for AptRepo {
             suites,
             components,
             key_url,
+            key_fingerprints,
             types,
             architectures,
             enabled,
@@ -283,6 +339,7 @@ impl ResourceType for AptRepo {
                 sources_content,
                 key_url,
                 key_path,
+                key_fingerprints,
             },
         )]
     }
@@ -301,30 +358,34 @@ impl ResourceType for AptRepo {
         let on_disk = fs::read_file_to_string(resource.sources_path.as_path()).await?;
         let sources_matches = on_disk == resource.sources_content;
 
-        let key_present = key_file_present(resource.key_path.as_path()).await?;
+        let key_matches = key_matches(
+            resource.key_path.as_path(),
+            resource.key_fingerprints.as_deref(),
+        )
+        .await?;
 
         Ok(AptRepoState::Present {
             sources_matches,
-            key_present,
+            key_matches,
         })
     }
 
     type Change = AptRepoChange;
 
     fn change(resource: &Self::Resource, state: &Self::State) -> Option<Self::Change> {
-        let (sources_matches, key_present) = match state {
+        let (sources_matches, key_matches) = match state {
             AptRepoState::Absent => (false, false),
             AptRepoState::Present {
                 sources_matches,
-                key_present,
-            } => (*sources_matches, *key_present),
+                key_matches,
+            } => (*sources_matches, *key_matches),
         };
 
-        if sources_matches && key_present {
+        if sources_matches && key_matches {
             return None;
         }
 
-        let key = if key_present {
+        let key = if key_matches {
             None
         } else {
             Some((resource.key_url.clone(), resource.key_path.clone()))
@@ -343,6 +404,7 @@ impl ResourceType for AptRepo {
             name: resource.name.clone(),
             ensure_dir,
             key,
+            key_fingerprints: resource.key_fingerprints.clone(),
             sources,
         })
     }
@@ -353,6 +415,7 @@ impl ResourceType for AptRepo {
                 name,
                 ensure_dir,
                 key,
+                key_fingerprints,
                 sources,
             } => {
                 let mut ops: Vec<CausalityTree<Operation>> = Vec::new();
@@ -383,6 +446,7 @@ impl ResourceType for AptRepo {
                             name: name.clone(),
                             url,
                             path,
+                            fingerprints: key_fingerprints,
                         }),
                     ));
                 }
@@ -464,6 +528,30 @@ fn render_deb822_content(inputs: Deb822Inputs<'_>) -> String {
         out.push_str("Enabled: no\n");
     }
     out
+}
+
+/// Whether the key file is the one the resource wants: there and, where
+/// the resource holds fingerprints, holding exactly those primary keys.
+/// A file that does not read as a key is no match, and the change
+/// downloads the key again.
+async fn key_matches(
+    path: &std::path::Path,
+    held: Option<&[Fingerprint]>,
+) -> Result<bool, FsError> {
+    if !key_file_present(path).await? {
+        return Ok(false);
+    }
+    let Some(held) = held else {
+        return Ok(true);
+    };
+    let key = fs::read_file_to_bytes(path).await?;
+    match check_holds_exactly(&key, held) {
+        Ok(()) => Ok(true),
+        Err(reason) => {
+            warn!(path = %path.display(), %reason, "[apt-repo] the key on the target is not the key held");
+            Ok(false)
+        }
+    }
 }
 
 async fn key_file_present(path: &std::path::Path) -> Result<bool, FsError> {
@@ -579,6 +667,7 @@ Enabled: no
             sources_content: content.to_string(),
             key_url: "https://download.docker.com/linux/debian/gpg".into(),
             key_path: key_path(),
+            key_fingerprints: None,
         }
     }
 
@@ -587,7 +676,7 @@ Enabled: no
         let resource = resource_with_content("Types: deb\n");
         let state = AptRepoState::Present {
             sources_matches: true,
-            key_present: true,
+            key_matches: true,
         };
         assert!(AptRepo::change(&resource, &state).is_none());
     }
@@ -602,6 +691,7 @@ Enabled: no
                 ensure_dir,
                 key,
                 sources,
+                ..
             } => {
                 assert!(ensure_dir);
                 assert!(key.is_some());
@@ -615,7 +705,7 @@ Enabled: no
         let resource = resource_with_content("Types: deb\n");
         let state = AptRepoState::Present {
             sources_matches: false,
-            key_present: true,
+            key_matches: true,
         };
         let change = AptRepo::change(&resource, &state).expect("change");
         match change {
@@ -624,6 +714,7 @@ Enabled: no
                 ensure_dir,
                 key,
                 sources,
+                ..
             } => {
                 assert!(!ensure_dir);
                 assert!(key.is_none());
@@ -637,7 +728,7 @@ Enabled: no
         let resource = resource_with_content("Types: deb\n");
         let state = AptRepoState::Present {
             sources_matches: true,
-            key_present: false,
+            key_matches: false,
         };
         let change = AptRepo::change(&resource, &state).expect("change");
         match change {
@@ -646,12 +737,108 @@ Enabled: no
                 ensure_dir,
                 key,
                 sources,
+                ..
             } => {
                 assert!(ensure_dir);
                 assert!(key.is_some());
                 assert!(sources.is_none());
             }
         }
+    }
+
+    // The first of the two keys `lusid_operation::openpgp`'s tests read,
+    // with its fingerprint and the second key's.
+    const KEY_ONE: &str = "\
+-----BEGIN PGP PUBLIC KEY BLOCK-----
+
+mDMEaw93PhYJKwYBBAHaRw8BAQdAyrtjFgJvOi2btfuO06TKoh2ZVd0Spyt0Px2e
+2a6PrxK0Emx1c2lkIHRlc3Qga2V5IG9uZYiQBBMWCAA4FiEEmycqF/urjDNt9Bkt
+gBtFa8ImCeoFAmsPdz4CGwMFCwkIBwIGFQoJCAsCBBYCAwECHgECF4AACgkQgBtF
+a8ImCepfoAD/YpL9JVMeVbj4T8n76g6+dbZjVuHmPx3Mj8wU41AW2oIBAL6F3mRh
+7SSj+40Nf7mLjjxyy/fiAlnbeabacum7r8MO
+=Bvgw
+-----END PGP PUBLIC KEY BLOCK-----
+";
+    const ONE: &str = "9B272A17FBAB8C336DF4192D801B456BC22609EA";
+    const TWO: &str = "E39D74E82B424B81E879A6F03BE97156206FA8E8";
+
+    fn held(fingerprint: &str) -> Option<Vec<Fingerprint>> {
+        Some(vec![Fingerprint::parse(fingerprint).unwrap()])
+    }
+
+    /// A resource whose two files are under `dir`, its sources file
+    /// already as the resource wants it.
+    async fn resource_in(
+        dir: &std::path::Path,
+        key_fingerprints: Option<Vec<Fingerprint>>,
+    ) -> AptRepoResource {
+        let sources = dir.join("repo.sources");
+        tokio::fs::write(&sources, "Types: deb\n").await.unwrap();
+        AptRepoResource {
+            name: "repo".into(),
+            sources_path: FilePath::new(sources.to_string_lossy().into_owned()),
+            sources_content: "Types: deb\n".into(),
+            key_url: "https://example.com/key.asc".into(),
+            key_path: FilePath::new(dir.join("repo.asc").to_string_lossy().into_owned()),
+            key_fingerprints,
+        }
+    }
+
+    async fn probed_key_matches(resource: &AptRepoResource) -> bool {
+        let mut ctx = lusid_ctx::Context::create(std::path::Path::new("/")).unwrap();
+        match AptRepo::state(&mut ctx, resource).await.unwrap() {
+            AptRepoState::Present { key_matches, .. } => key_matches,
+            AptRepoState::Absent => panic!("the sources file is there"),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_key_on_the_target_matches_only_where_it_is_the_key_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let key_path = dir.path().join("repo.asc");
+
+        // No key file yet.
+        let holds_one = resource_in(dir.path(), held(ONE)).await;
+        assert!(!probed_key_matches(&holds_one).await);
+
+        tokio::fs::write(&key_path, KEY_ONE).await.unwrap();
+        assert!(probed_key_matches(&holds_one).await);
+
+        // Another key is held: the file is a change.
+        let holds_two = resource_in(dir.path(), held(TWO)).await;
+        assert!(!probed_key_matches(&holds_two).await);
+
+        // A file that is no key matches nothing held, and matches where
+        // nothing is held, as any file that is there does.
+        tokio::fs::write(&key_path, "not a key\n").await.unwrap();
+        assert!(!probed_key_matches(&holds_one).await);
+        let holds_nothing = resource_in(dir.path(), None).await;
+        assert!(probed_key_matches(&holds_nothing).await);
+    }
+
+    #[test]
+    fn a_key_that_does_not_match_is_downloaded_again_under_its_fingerprints() {
+        let mut resource = resource_with_content("Types: deb\n");
+        resource.key_fingerprints = held(ONE);
+        let state = AptRepoState::Present {
+            sources_matches: true,
+            key_matches: false,
+        };
+
+        let change = AptRepo::change(&resource, &state).expect("change");
+        let operations = AptRepo::operations(change);
+
+        let downloads: Vec<_> = operations
+            .iter()
+            .filter_map(|tree| match tree {
+                lusid_tree::Tree::Leaf {
+                    node: Operation::AptRepo(AptRepoOperation::DownloadKey { fingerprints, .. }),
+                    ..
+                } => Some(fingerprints.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(downloads, [held(ONE)]);
     }
 }
 
@@ -755,6 +942,48 @@ Signed-By: /etc/apt/keyrings/repo.asc
                 matches!(error, ParseError::InvalidValue { .. }),
                 "{error:?}"
             );
+        }
+    }
+
+    #[test]
+    fn fingerprints_are_read_as_printed_and_reach_the_resource() {
+        let params = AptRepoParams::parse_params(params(vec![
+            ("suites", list(&["/"])),
+            (
+                "key_fingerprints",
+                list(&["0218 2e60 104f cdc2 6eae  1b85 97a5 d4cb 8793 f200"]),
+            ),
+        ]))
+        .unwrap();
+
+        let resources = AptRepo::resources(params);
+
+        let lusid_tree::Tree::Leaf { node, .. } = &resources[0] else {
+            panic!("expected one leaf");
+        };
+        let held: Vec<String> = node
+            .key_fingerprints
+            .iter()
+            .flatten()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(held, ["02182E60104FCDC26EAE1B8597A5D4CB8793F200"]);
+    }
+
+    #[test]
+    fn a_key_id_and_an_empty_list_are_refused_when_the_plan_loads() {
+        // A key ID names a key too loosely to hold one by, and a list of
+        // no fingerprint could never pass.
+        for (fingerprints, says) in [
+            (list(&["97A5D4CB8793F200"]), "40 hex digits"),
+            (list(&[]), "at least one fingerprint"),
+        ] {
+            let error = parse_error(vec![
+                ("suites", list(&["/"])),
+                ("key_fingerprints", fingerprints),
+            ]);
+            let reason = error.to_string();
+            assert!(reason.contains(says), "{reason}");
         }
     }
 }

@@ -1513,6 +1513,7 @@ mod dispatch_tests {
                     sources_content: "deb https://example".into(),
                     key_url: "https://example/key.gpg".into(),
                     key_path: FilePath::new("/etc/apt/keyrings/nginx.gpg"),
+                    key_fingerprints: None,
                 }),
                 "apt_repo",
             ),

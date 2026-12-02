@@ -49,10 +49,34 @@ Manage a third-party APT repository.
 | `uris` | list of string | yes | Repository URIs. |
 | `suites` | list of string | yes | Distribution suites (e.g. `["bookworm"]`), or exact paths ending in `/` for a flat repository. |
 | `components` | list of string | unless flat | Components (e.g. `["main", "contrib"]`). A flat repository takes none. |
-| `key_url` | string | yes | URL of the signing key. |
+| `key_url` | string | yes | URL of the signing key, ASCII-armored: it is installed as `<name>.asc`, which apt reads as armor. |
+| `key_fingerprints` | list of string | optional | The fingerprints the key is held to. Without it, the key is trusted as `key_url` serves it. |
 | `types` | list of string | optional | Defaults to `["deb"]`. |
 | `architectures` | list of string | optional | e.g. `["amd64"]`. |
 | `enabled` | boolean | optional | Defaults to `true`. |
+
+### Holding the key to its fingerprints
+
+apt trusts every key in the key file for every package the repository serves. `key_fingerprints` names the keys that file may hold:
+
+```yaml
+- module: "@resource/apt-repo"
+  params:
+    name: "docker"
+    uris: ["https://download.docker.com/linux/debian"]
+    suites: ["bookworm"]
+    components: ["stable"]
+    key_url: "https://download.docker.com/linux/debian/gpg"
+    key_fingerprints: ["9DC8 5822 9FC7 DD38 854A  E2D8 8D81 803C 0EBF CD88"]
+```
+
+- A fingerprint is the 40 hex digits `gpg --show-keys <file>` prints for a primary key, or 64 for a version 6 key. Case and spaces do not matter. A short key ID is refused.
+- The download must hold every primary key the list names and no other. Any other download is refused before a key is installed, and the error names the fingerprints it found.
+- A key file on the target that holds other keys is a change: the key is downloaded again, under the same check.
+- When the publisher adds, replaces or removes a key, the list in the plan changes with it.
+- The key must be ASCII-armored. A key served as bare packets, as a `.gpg` file is, is refused.
+
+lusid checks which keys the file holds, and apt verifies the signatures.
 
 ### Flat repositories
 

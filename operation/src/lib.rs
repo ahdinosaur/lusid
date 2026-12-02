@@ -16,6 +16,7 @@ use std::{
 use thiserror::Error;
 use tokio::io::AsyncRead;
 
+pub mod openpgp;
 pub mod operations;
 pub mod sudo;
 
