@@ -47,12 +47,27 @@ Manage a third-party APT repository.
 | --- | --- | --- | --- |
 | `name` | string | yes | Filesystem-safe basename for `/etc/apt/sources.list.d/<name>.sources` and `/etc/apt/keyrings/<name>.asc`. |
 | `uris` | list of string | yes | Repository URIs. |
-| `suites` | list of string | yes | Distribution suites (e.g. `["bookworm"]`). |
-| `components` | list of string | yes | Components (e.g. `["main", "contrib"]`). |
+| `suites` | list of string | yes | Distribution suites (e.g. `["bookworm"]`), or exact paths ending in `/` for a flat repository. |
+| `components` | list of string | unless flat | Components (e.g. `["main", "contrib"]`). A flat repository takes none. |
 | `key_url` | string | yes | URL of the signing key. |
 | `types` | list of string | optional | Defaults to `["deb"]`. |
 | `architectures` | list of string | optional | e.g. `["amd64"]`. |
 | `enabled` | boolean | optional | Defaults to `true`. |
+
+### Flat repositories
+
+A flat repository's suite is an exact path under the URI, ending in `/`, and it has no components.
+
+```yaml
+- module: "@resource/apt-repo"
+  params:
+    name: "example"
+    uris: ["https://example.com/debian13/x86_64/"]
+    suites: ["/"]
+    key_url: "https://example.com/debian13/x86_64/key.asc"
+```
+
+`components` on a flat repository is refused, and so is an exact path beside a named suite.
 
 ---
 

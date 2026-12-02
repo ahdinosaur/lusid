@@ -9,8 +9,8 @@ use lusid_operation::{
     Operation,
     operations::{apt_repo::AptRepoOperation, file::FilePath},
 };
-use lusid_params::{ParseError, ParseParams, StructFields};
-use rimu::{Spanned, Value};
+use lusid_params::{ParseError, ParseParams, StructFields, parse_list, parse_string};
+use rimu::{Span, Spanned, Value};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -38,6 +38,8 @@ pub struct AptRepoParams {
 
     pub suites: Vec<String>,
 
+    /// Empty for a flat repository, whose suites are exact paths ending
+    /// in `/`.
     pub components: Vec<String>,
 
     pub key_url: String,
@@ -51,16 +53,19 @@ pub struct AptRepoParams {
 
 impl ParseParams for AptRepoParams {
     fn parse_params(value: Spanned<Value>) -> Result<Self, Spanned<ParseError>> {
+        let params_span = value.span();
         let mut fields = StructFields::new(value)?;
         let name = fields.required_string("name")?;
         let uris = fields.required_string_list("uris")?;
-        let suites = fields.required_string_list("suites")?;
-        let components = fields.required_string_list("components")?;
+        let suites = fields.required("suites", parse_string_list_spanned)?;
+        let components = fields.optional("components", parse_string_list_spanned)?;
         let key_url = fields.required_string("key_url")?;
         let types = fields.optional_string_list("types")?;
         let architectures = fields.optional_string_list("architectures")?;
         let enabled = fields.optional_bool("enabled")?;
         fields.finish()?;
+        let components = check_components(&suites, components, params_span)?;
+        let suites = suites.into_inner();
         Ok(AptRepoParams {
             name,
             uris,
@@ -71,6 +76,65 @@ impl ParseParams for AptRepoParams {
             architectures,
             enabled,
         })
+    }
+}
+
+fn parse_string_list_spanned(
+    value: Spanned<Value>,
+) -> Result<Spanned<Vec<String>>, Spanned<ParseError>> {
+    let span = value.span();
+    Ok(Spanned::new(parse_list(value, parse_string)?, span))
+}
+
+/// Hold `components` to the rule of sources.list(5): a suite that ends
+/// in `/` is an exact path and takes no component, and any other suite
+/// takes at least one. One repository is all of one kind, since its
+/// suites share one `Components` line.
+fn check_components(
+    suites: &Spanned<Vec<String>>,
+    components: Option<Spanned<Vec<String>>>,
+    params_span: Span,
+) -> Result<Vec<String>, Spanned<ParseError>> {
+    let invalid = |reason, got: &Spanned<Vec<String>>| {
+        Spanned::new(
+            ParseError::InvalidValue {
+                reason,
+                got: Box::new(Value::String(got.inner().join(" "))),
+            },
+            got.span(),
+        )
+    };
+    let flat_count = suites
+        .inner()
+        .iter()
+        .filter(|suite| suite.ends_with('/'))
+        .count();
+
+    let flat = flat_count > 0;
+    if flat && flat_count < suites.inner().len() {
+        return Err(invalid(
+            "a suite that ends in `/` is an exact path, and cannot share a repository with a suite that does not",
+            suites,
+        ));
+    }
+
+    match components {
+        Some(components) if flat && !components.inner().is_empty() => Err(invalid(
+            "a suite that ends in `/` is an exact path, and its repository takes no components",
+            &components,
+        )),
+        Some(components) if !flat && components.inner().is_empty() => Err(invalid(
+            "`components` needs at least one entry, unless every suite is an exact path ending in `/`",
+            &components,
+        )),
+        None if !flat => Err(Spanned::new(
+            ParseError::MissingField {
+                key: "components".into(),
+            },
+            params_span,
+        )),
+        Some(components) => Ok(components.into_inner()),
+        None => Ok(Vec::new()),
     }
 }
 
@@ -358,6 +422,10 @@ struct Deb822Inputs<'a> {
 /// Render the deb822 sources file body. The output is fed verbatim to
 /// `/etc/apt/sources.list.d/<name>.sources`.
 ///
+/// A flat repository, whose suites are exact paths, has no components
+/// and so no `Components` line. `check_components` holds the two to each
+/// other when the plan loads.
+///
 /// Spec reference: <https://manpages.debian.org/bookworm/apt/sources.list.5.en.html>
 fn render_deb822_content(inputs: Deb822Inputs<'_>) -> String {
     if inputs.uris.is_empty() {
@@ -366,9 +434,11 @@ fn render_deb822_content(inputs: Deb822Inputs<'_>) -> String {
     if inputs.suites.is_empty() {
         panic!("apt-repo: `suites` must contain at least one entry");
     }
-    if inputs.components.is_empty() {
-        panic!("apt-repo: `components` must contain at least one entry");
-    }
+    debug_assert_eq!(
+        inputs.components.is_empty(),
+        inputs.suites.iter().all(|suite| suite.ends_with('/')),
+        "apt-repo: components go with named suites, and with no exact path"
+    );
 
     let types: Vec<&str> = if inputs.types.is_empty() {
         vec!["deb"]
@@ -380,7 +450,9 @@ fn render_deb822_content(inputs: Deb822Inputs<'_>) -> String {
     out.push_str(&format!("Types: {}\n", types.join(" ")));
     out.push_str(&format!("URIs: {}\n", inputs.uris.join(" ")));
     out.push_str(&format!("Suites: {}\n", inputs.suites.join(" ")));
-    out.push_str(&format!("Components: {}\n", inputs.components.join(" ")));
+    if !inputs.components.is_empty() {
+        out.push_str(&format!("Components: {}\n", inputs.components.join(" ")));
+    }
     out.push_str(&format!("Signed-By: {}\n", inputs.signed_by));
     if !inputs.architectures.is_empty() {
         out.push_str(&format!(
@@ -500,16 +572,6 @@ Enabled: no
         assert!(!out.contains(","));
     }
 
-    #[test]
-    #[should_panic(expected = "`components` must contain at least one entry")]
-    fn empty_components_panics() {
-        let key = key_path();
-        let uris = vec!["https://example.com/repo".into()];
-        let suites = vec!["bookworm".into()];
-        let components: Vec<String> = vec![];
-        let _ = render_deb822_content(minimal_inputs(&key, &suites, &components, &uris));
-    }
-
     fn resource_with_content(content: &str) -> AptRepoResource {
         AptRepoResource {
             name: "docker".into(),
@@ -589,6 +651,110 @@ Enabled: no
                 assert!(key.is_some());
                 assert!(sources.is_none());
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod parse_tests {
+    use indexmap::IndexMap;
+    use rimu::SourceId;
+
+    use super::*;
+
+    fn s(value: Value) -> Spanned<Value> {
+        Spanned::new(value, Span::new(SourceId::empty(), 0, 0))
+    }
+
+    fn list(items: &[&str]) -> Value {
+        Value::List(
+            items
+                .iter()
+                .map(|item| s(Value::String(item.to_string())))
+                .collect(),
+        )
+    }
+
+    /// The params of a repository: `fields` over a name, a URI and a
+    /// key's URL.
+    fn params(fields: Vec<(&str, Value)>) -> Spanned<Value> {
+        let mut map: IndexMap<String, Spanned<Value>> = IndexMap::new();
+        map.insert("name".into(), s(Value::String("repo".into())));
+        map.insert("uris".into(), s(list(&["https://example.com/debian13/"])));
+        map.insert(
+            "key_url".into(),
+            s(Value::String("https://example.com/key.asc".into())),
+        );
+        for (key, value) in fields {
+            map.insert(key.to_string(), s(value));
+        }
+        s(Value::Object(map))
+    }
+
+    fn parse_error(fields: Vec<(&str, Value)>) -> ParseError {
+        AptRepoParams::parse_params(params(fields))
+            .unwrap_err()
+            .into_inner()
+    }
+
+    #[test]
+    fn a_flat_repository_writes_sources_with_no_components_line() {
+        let params = AptRepoParams::parse_params(params(vec![("suites", list(&["/"]))])).unwrap();
+
+        let resources = AptRepo::resources(params);
+
+        let lusid_tree::Tree::Leaf { node, .. } = &resources[0] else {
+            panic!("expected one leaf");
+        };
+        let expected = "\
+Types: deb
+URIs: https://example.com/debian13/
+Suites: /
+Signed-By: /etc/apt/keyrings/repo.asc
+";
+        assert_eq!(node.sources_content, expected);
+    }
+
+    #[test]
+    fn components_on_a_flat_repository_are_refused() {
+        let error = parse_error(vec![
+            ("suites", list(&["/"])),
+            ("components", list(&["main"])),
+        ]);
+        assert!(
+            matches!(error, ParseError::InvalidValue { .. }),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn a_suite_that_is_no_exact_path_needs_a_component() {
+        let error = parse_error(vec![("suites", list(&["stable"]))]);
+        assert!(
+            matches!(&error, ParseError::MissingField { key } if key == "components"),
+            "{error:?}"
+        );
+
+        let error = parse_error(vec![
+            ("suites", list(&["stable"])),
+            ("components", list(&[])),
+        ]);
+        assert!(
+            matches!(error, ParseError::InvalidValue { .. }),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn an_exact_path_beside_a_named_suite_is_refused() {
+        for components in [None, Some(list(&["main"]))] {
+            let mut fields = vec![("suites", list(&["stable", "updates/"]))];
+            fields.extend(components.map(|components| ("components", components)));
+            let error = parse_error(fields);
+            assert!(
+                matches!(error, ParseError::InvalidValue { .. }),
+                "{error:?}"
+            );
         }
     }
 }
