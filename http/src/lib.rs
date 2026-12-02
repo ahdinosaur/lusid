@@ -73,7 +73,8 @@ impl HttpClient {
     /// If `file_path` already exists, this is a no-op - the URL is trusted to be
     /// content-stable. The download is staged to a `.tmp` sidecar and atomically
     /// renamed on success, so interrupted runs don't leave a half-written file
-    /// masquerading as complete.
+    /// masquerading as complete. A response with a client or server error status
+    /// (a 404, a 500) is an error, and its body is never written.
     ///
     /// Note(cc): no retry, resume, or content verification (checksum, etag) yet.
     /// If the URL changes under us, we'll silently use the stale local copy.
@@ -97,6 +98,7 @@ impl HttpClient {
             .get(url)
             .send()
             .await
+            .and_then(reqwest::Response::error_for_status)
             .map_err(HttpError::Request)?;
 
         let mut file = fs::create_file(&temp_file).await?;
@@ -143,4 +145,63 @@ fn with_added_extension(path: &Path, added: &str) -> PathBuf {
     }
     new_ext.push(added);
     path.with_extension(new_ext)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    use super::*;
+
+    /// Answer one HTTP request on a local port with `status` and `body`,
+    /// and give the URL to ask.
+    fn serve_once(status: &'static str, body: &'static str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/file", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 4096];
+            let _ = stream.read(&mut request).unwrap();
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        });
+        url
+    }
+
+    #[tokio::test]
+    async fn a_success_is_written_to_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+
+        let client = HttpClient::new().unwrap();
+        client
+            .download_file(&serve_once("200 OK", "the file"), &path)
+            .await
+            .unwrap();
+
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "the file");
+    }
+
+    /// An error page is not the file that was asked for.
+    #[tokio::test]
+    async fn an_error_status_is_an_error_and_writes_no_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+
+        let client = HttpClient::new().unwrap();
+        let result = client
+            .download_file(
+                &serve_once("404 Not Found", "<html>no such file</html>"),
+                &path,
+            )
+            .await;
+
+        assert!(matches!(result, Err(HttpError::Request(_))), "{result:?}");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
 }
