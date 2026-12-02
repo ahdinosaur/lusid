@@ -30,6 +30,13 @@ pub enum ConfigError {
     #[error("failed to get hostname: {0}")]
     GetHostname(#[source] io::Error),
 
+    #[error("failed to make the config path {path} absolute: {source}")]
+    Absolute {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+
     #[error("failed to read machines file {path}: {source}")]
     Read {
         path: PathBuf,
@@ -58,7 +65,7 @@ struct ConfigToml {
     pub log: Option<String>,
 }
 
-/// Resolved configuration. `path` is the original config file location
+/// Resolved configuration. `path` is the absolute config file location
 /// (used to derive `root()`, the plan-resolution base). `machines` map is
 /// keyed by the TOML section name.
 #[derive(Debug, Clone)]
@@ -88,14 +95,10 @@ pub struct MachineConfig {
 
 impl Config {
     pub async fn load(path: &Path, cli: &Cli) -> Result<Self, ConfigError> {
-        // Normalize once: callers may pass either the directory containing
-        // `lusid.toml` (e.g. CWD default) or the file itself. Storing the
-        // file path keeps `root()` and `resolve_plan_path` honest.
-        let path = if path.is_dir() {
-            path.join("lusid.toml")
-        } else {
-            path.to_owned()
-        };
+        let path = Self::file_path(path).map_err(|source| ConfigError::Absolute {
+            path: path.to_owned(),
+            source,
+        })?;
 
         let config = Self::load_config(&path).await?;
         let ConfigToml { machines, log } = config;
@@ -174,6 +177,19 @@ impl Config {
         self.path.parent().unwrap()
     }
 
+    /// The config file's absolute path. Callers may pass the directory
+    /// that holds `lusid.toml` or the file itself, either one relative.
+    /// The path is absolute so that its parent, `root()`, is a directory:
+    /// a bare file name's parent is the empty path.
+    fn file_path(path: &Path) -> io::Result<PathBuf> {
+        let path = std::path::absolute(path)?;
+        Ok(if path.is_dir() {
+            path.join("lusid.toml")
+        } else {
+            path
+        })
+    }
+
     async fn load_config(path: &Path) -> Result<ConfigToml, ConfigError> {
         let string = read_to_string(path)
             .await
@@ -224,5 +240,27 @@ impl Config {
                     plan_path: plan_path.to_owned(),
                 })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_bare_file_name_is_read_in_the_current_directory() {
+        // The parent of a bare file name is the empty path, which is no
+        // project root: `dev apply` would pass `--root` an empty value.
+        let path = Config::file_path(Path::new("system.toml")).unwrap();
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(path, cwd.join("system.toml"));
+        assert_eq!(path.parent(), Some(cwd.as_path()));
+    }
+
+    #[test]
+    fn a_directory_is_read_as_its_lusid_toml() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let path = Config::file_path(dir).unwrap();
+        assert_eq!(path, dir.join("lusid.toml"));
     }
 }

@@ -1099,6 +1099,9 @@ async fn cmd_dev_apply(
         false
     };
 
+    // TODO(cc): quote each word for the guest's shell, as `cmd_remote_apply`
+    // does. A root or a plan file name with a space splits into two
+    // arguments here.
     let log = &config.log;
     let mut command = format!(
         "{dev_dir}/lusid-apply --root {} --plan {dev_dir}/plan/{plan_filename} --log {log}",
