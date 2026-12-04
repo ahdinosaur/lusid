@@ -8,6 +8,7 @@ use tokio::process::{ChildStderr, ChildStdout};
 use tracing::info;
 
 use crate::OperationType;
+use crate::spawn::spawn_checked;
 
 use crate::operations::file::FilePath;
 
@@ -129,15 +130,7 @@ impl OperationType for User {
                     cmd.arg("-M");
                 }
                 cmd.arg("--").arg(name);
-                let output = cmd.sudo().output().await?;
-                Ok((
-                    Box::pin(async move {
-                        output.status.await?;
-                        Ok(())
-                    }),
-                    output.stdout,
-                    output.stderr,
-                ))
+                spawn_checked(cmd.sudo()).await
             }
             UserOperation::Modify {
                 name,
@@ -174,15 +167,7 @@ impl OperationType for User {
                     cmd.arg("-s").arg(shell);
                 }
                 cmd.arg("--").arg(name);
-                let output = cmd.sudo().output().await?;
-                Ok((
-                    Box::pin(async move {
-                        output.status.await?;
-                        Ok(())
-                    }),
-                    output.stdout,
-                    output.stderr,
-                ))
+                spawn_checked(cmd.sudo()).await
             }
             UserOperation::Delete { name, remove_home } => {
                 info!("[user] delete: {} (remove_home = {})", name, remove_home);
@@ -191,15 +176,7 @@ impl OperationType for User {
                     cmd.arg("-r");
                 }
                 cmd.arg("--").arg(name);
-                let output = cmd.sudo().output().await?;
-                Ok((
-                    Box::pin(async move {
-                        output.status.await?;
-                        Ok(())
-                    }),
-                    output.stdout,
-                    output.stderr,
-                ))
+                spawn_checked(cmd.sudo()).await
             }
         }
     }

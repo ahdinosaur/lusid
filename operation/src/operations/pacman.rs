@@ -8,6 +8,7 @@ use tokio::process::{ChildStderr, ChildStdout};
 use tracing::info;
 
 use crate::OperationType;
+use crate::spawn::spawn_checked;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum PacmanOperation {
@@ -82,15 +83,7 @@ impl OperationType for Pacman {
                 info!("[pacman] upgrade");
                 let mut cmd = Command::new("pacman");
                 cmd.arg("-Syu").arg("--noconfirm").arg("--color=never");
-                let output = cmd.sudo().output().await?;
-                Ok((
-                    Box::pin(async move {
-                        output.status.await?;
-                        Ok(())
-                    }),
-                    output.stdout,
-                    output.stderr,
-                ))
+                spawn_checked(cmd.sudo()).await
             }
             PacmanOperation::Install { packages } => {
                 info!("[pacman] install: {}", packages.join(", "));
@@ -101,15 +94,7 @@ impl OperationType for Pacman {
                     .arg("--color=never")
                     .arg("--")
                     .args(packages);
-                let output = cmd.sudo().output().await?;
-                Ok((
-                    Box::pin(async move {
-                        output.status.await?;
-                        Ok(())
-                    }),
-                    output.stdout,
-                    output.stderr,
-                ))
+                spawn_checked(cmd.sudo()).await
             }
         }
     }

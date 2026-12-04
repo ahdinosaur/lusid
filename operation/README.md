@@ -16,3 +16,7 @@ Every operation family implements [`OperationType`]:
 ## Streaming output
 
 Process-spawning families (apt, pacman, command, git) expose the child's `ChildStdout` / `ChildStderr` directly. Non-process families (`file`) return `tokio::io::empty()`.
+
+## Exit status
+
+Every family that shells out starts its command with `spawn::spawn_checked`, so a command that fails is an operation that fails. `src/spawn.rs` says what its future resolves to.

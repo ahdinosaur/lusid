@@ -37,14 +37,14 @@ use thiserror::Error;
 
 #[derive(Error, Debug)]
 pub enum CommandError {
-    #[error("failed to spawn command: {command}")]
+    #[error("failed to spawn command: {command}: {error}")]
     Spawn {
         command: String,
         #[source]
         error: tokio::io::Error,
     },
 
-    #[error("failed to get command output: {command}")]
+    #[error("failed to get command output: {command}: {error}")]
     Output {
         command: String,
         #[source]
@@ -53,6 +53,11 @@ pub enum CommandError {
 
     #[error("command failed: {command}\n{stderr}")]
     Failure { command: String, stderr: String },
+
+    /// A command whose stdio streamed live exited unsuccessfully, so there is
+    /// no captured stderr to attach, only the status.
+    #[error("command failed: {command} ({status})")]
+    Status { command: String, status: ExitStatus },
 
     #[error("unable to capture stdout")]
     NoStdout,
@@ -81,19 +86,14 @@ impl Display for Command {
     // Note(cc): `to_str().unwrap()` here will panic on non-UTF-8 program/args (rare on
     // modern Linux, impossible on strings that came in from Rimu, but still a sharp
     // edge). Switch to `to_string_lossy()` if this ever fires.
+    // Quoted as a shell would need it, so an error names the command that ran:
+    // `sh -c 'exit 1'`, not `sh -c exit 1`, which is another command.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let cmd = self.cmd.as_std();
-        let program = cmd.get_program().to_str().unwrap();
-        let args = cmd
-            .get_args()
-            .map(|a| a.to_str().unwrap())
-            .collect::<Vec<_>>()
-            .join(" ");
-        if args.is_empty() {
-            write!(f, "{program}",)
-        } else {
-            write!(f, "{program} {args}",)
-        }
+        let words = std::iter::once(cmd.get_program())
+            .chain(cmd.get_args())
+            .map(|word| word.to_str().unwrap());
+        write!(f, "{}", shell_words::join(words))
     }
 }
 
@@ -410,6 +410,14 @@ mod tests {
     #[test]
     fn test_get_command_with_one_arg() {
         assert_eq!(Command::new("lusid").arg("-a").to_string(), "lusid -a")
+    }
+
+    #[test]
+    fn test_get_command_quotes_an_arg_with_a_space() {
+        assert_eq!(
+            Command::new("sh").arg("-c").arg("exit 1").to_string(),
+            "sh -c 'exit 1'"
+        )
     }
 
     #[test]

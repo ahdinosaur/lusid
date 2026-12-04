@@ -8,6 +8,7 @@ use tokio::process::{ChildStderr, ChildStdout};
 use tracing::info;
 
 use crate::OperationType;
+use crate::spawn::{CommandFuture, spawn_checked};
 
 /// Operations against the `flatpak(1)` CLI.
 ///
@@ -230,15 +231,7 @@ impl OperationType for Flatpak {
                     .arg("--")
                     .arg(remote)
                     .args(names);
-                let output = run(cmd, *user).await?;
-                Ok((
-                    Box::pin(async move {
-                        output.status.await?;
-                        Ok(())
-                    }),
-                    output.stdout,
-                    output.stderr,
-                ))
+                run(cmd, *user).await
             }
             FlatpakOperation::Uninstall {
                 names,
@@ -265,30 +258,14 @@ impl OperationType for Flatpak {
                     cmd.arg("--delete-data");
                 }
                 cmd.arg("--").args(names);
-                let output = run(cmd, *user).await?;
-                Ok((
-                    Box::pin(async move {
-                        output.status.await?;
-                        Ok(())
-                    }),
-                    output.stdout,
-                    output.stderr,
-                ))
+                run(cmd, *user).await
             }
             FlatpakOperation::AddRemote { name, url, user } => {
                 info!(user, name = %name, url = %url, "[flatpak] add remote");
                 let mut cmd = Command::new("flatpak");
                 scope_arg(&mut cmd, *user);
                 cmd.arg("remote-add").arg("--").arg(name).arg(url);
-                let output = run(cmd, *user).await?;
-                Ok((
-                    Box::pin(async move {
-                        output.status.await?;
-                        Ok(())
-                    }),
-                    output.stdout,
-                    output.stderr,
-                ))
+                run(cmd, *user).await
             }
             FlatpakOperation::ModifyRemote { name, url, user } => {
                 info!(user, name = %name, url = %url, "[flatpak] modify remote");
@@ -298,30 +275,14 @@ impl OperationType for Flatpak {
                     .arg(format!("--url={url}"))
                     .arg("--")
                     .arg(name);
-                let output = run(cmd, *user).await?;
-                Ok((
-                    Box::pin(async move {
-                        output.status.await?;
-                        Ok(())
-                    }),
-                    output.stdout,
-                    output.stderr,
-                ))
+                run(cmd, *user).await
             }
             FlatpakOperation::RemoveRemote { name, user } => {
                 info!(user, name = %name, "[flatpak] remove remote");
                 let mut cmd = Command::new("flatpak");
                 scope_arg(&mut cmd, *user);
                 cmd.arg("remote-delete").arg("--").arg(name);
-                let output = run(cmd, *user).await?;
-                Ok((
-                    Box::pin(async move {
-                        output.status.await?;
-                        Ok(())
-                    }),
-                    output.stdout,
-                    output.stderr,
-                ))
+                run(cmd, *user).await
             }
         }
     }
@@ -337,9 +298,11 @@ fn scope_arg(cmd: &mut Command, user: bool) {
 /// Wrap in `sudo -n` for `--system` operations. `--user` operations run as
 /// the invoking operator and writing under `~/.local/share/flatpak` doesn't
 /// need privilege escalation.
-async fn run(cmd: Command, user: bool) -> Result<lusid_cmd::CommandOutput, CommandError> {
-    let mut cmd = if user { cmd } else { cmd.sudo() };
-    cmd.output().await
+async fn run(
+    cmd: Command,
+    user: bool,
+) -> Result<(CommandFuture<FlatpakApplyError>, ChildStdout, ChildStderr), FlatpakApplyError> {
+    spawn_checked(if user { cmd } else { cmd.sudo() }).await
 }
 
 #[cfg(test)]

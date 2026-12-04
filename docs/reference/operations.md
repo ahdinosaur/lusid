@@ -13,6 +13,8 @@ Operations are imperative actions invoked from a `@resource/*` plan item's `on_c
       params: { name: "nginx", action: "reload" }
 ```
 
+An operation whose command exits non-zero fails, and the apply stops there. See [Operations](../concepts/operations.md#when-an-operation-fails).
+
 Available operation modules are listed in `plan/src/operation.rs::AVAILABLE_OPERATION_MODULES`. Today:
 
 - [`@operation/command`](#operationcommand) - shell out to an arbitrary command.

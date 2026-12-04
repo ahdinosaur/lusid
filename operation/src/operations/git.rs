@@ -8,6 +8,7 @@ use tokio::process::{ChildStderr, ChildStdout};
 use tracing::info;
 
 use crate::OperationType;
+use crate::spawn::spawn_checked;
 
 use crate::operations::file::FilePath;
 
@@ -82,15 +83,7 @@ impl OperationType for Git {
                 info!("[git] clone: {} -> {}", repo, path);
                 let mut cmd = Command::new("git");
                 cmd.arg("clone").arg(repo).arg(path.as_path());
-                let output = cmd.output().await?;
-                Ok((
-                    Box::pin(async move {
-                        output.status.await?;
-                        Ok(())
-                    }),
-                    output.stdout,
-                    output.stderr,
-                ))
+                spawn_checked(cmd).await
             }
             GitOperation::Fetch { path } => {
                 info!("[git] fetch: {}", path);
@@ -98,15 +91,7 @@ impl OperationType for Git {
                 cmd.arg("-C")
                     .arg(path.as_path())
                     .args(["fetch", "--all", "--prune"]);
-                let output = cmd.output().await?;
-                Ok((
-                    Box::pin(async move {
-                        output.status.await?;
-                        Ok(())
-                    }),
-                    output.stdout,
-                    output.stderr,
-                ))
+                spawn_checked(cmd).await
             }
             GitOperation::Checkout {
                 path,
@@ -120,15 +105,7 @@ impl OperationType for Git {
                     cmd.arg("-f");
                 }
                 cmd.arg(version);
-                let output = cmd.output().await?;
-                Ok((
-                    Box::pin(async move {
-                        output.status.await?;
-                        Ok(())
-                    }),
-                    output.stdout,
-                    output.stderr,
-                ))
+                spawn_checked(cmd).await
             }
             GitOperation::Pull { path } => {
                 info!("[git] pull: {}", path);
@@ -136,15 +113,7 @@ impl OperationType for Git {
                 cmd.arg("-C")
                     .arg(path.as_path())
                     .args(["pull", "--ff-only"]);
-                let output = cmd.output().await?;
-                Ok((
-                    Box::pin(async move {
-                        output.status.await?;
-                        Ok(())
-                    }),
-                    output.stdout,
-                    output.stderr,
-                ))
+                spawn_checked(cmd).await
             }
         }
     }

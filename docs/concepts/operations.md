@@ -45,6 +45,12 @@ Two operation modules are currently exposed:
 
 More operation modules exist internally (the apt, file, git, etc. families) but they're produced *by resources*, not authored directly by plans.
 
+## When an operation fails
+
+An operation whose command exits non-zero fails. Lusid reports the operation failed, with the command and its exit status, marks the resources that fired it as failed, and stops the apply there: no later operation runs, the ones that need it included. The same holds for the operations a resource runs to make its own changes, such as an `apt-get install`.
+
+A hook that fails leaves its resource already changed, so a plain re-apply won't fire it again. See the [hook limitations](./dependencies.md#current-limitations) for how to recover.
+
 ## Why have operations at all?
 
 A common pattern is "edit a config file, then reload the service that uses it". The edit is declarative (config should look like X); the reload is imperative (run `systemctl reload` once, after the edit). Resources express the former; operations express the latter. [`on_change` hooks](./dependencies.md#on_change-hooks) connect them.

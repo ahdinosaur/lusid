@@ -8,6 +8,7 @@ use tokio::process::{ChildStderr, ChildStdout};
 use tracing::info;
 
 use crate::OperationType;
+use crate::spawn::spawn_checked;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum GroupOperation {
@@ -87,15 +88,7 @@ impl OperationType for Group {
                     cmd.arg("-r");
                 }
                 cmd.arg("--").arg(name);
-                let output = cmd.sudo().output().await?;
-                Ok((
-                    Box::pin(async move {
-                        output.status.await?;
-                        Ok(())
-                    }),
-                    output.stdout,
-                    output.stderr,
-                ))
+                spawn_checked(cmd.sudo()).await
             }
             GroupOperation::Modify { name, gid } => {
                 info!("[group] modify: {}", name);
@@ -104,43 +97,19 @@ impl OperationType for Group {
                     cmd.arg("-g").arg(gid.to_string());
                 }
                 cmd.arg("--").arg(name);
-                let output = cmd.sudo().output().await?;
-                Ok((
-                    Box::pin(async move {
-                        output.status.await?;
-                        Ok(())
-                    }),
-                    output.stdout,
-                    output.stderr,
-                ))
+                spawn_checked(cmd.sudo()).await
             }
             GroupOperation::AddUser { name, user } => {
                 info!("[group] add user: {} <- {}", name, user);
                 let mut cmd = Command::new("gpasswd");
                 cmd.arg("-a").arg(user).arg("--").arg(name);
-                let output = cmd.sudo().output().await?;
-                Ok((
-                    Box::pin(async move {
-                        output.status.await?;
-                        Ok(())
-                    }),
-                    output.stdout,
-                    output.stderr,
-                ))
+                spawn_checked(cmd.sudo()).await
             }
             GroupOperation::Delete { name } => {
                 info!("[group] delete: {}", name);
                 let mut cmd = Command::new("groupdel");
                 cmd.arg("--").arg(name);
-                let output = cmd.sudo().output().await?;
-                Ok((
-                    Box::pin(async move {
-                        output.status.await?;
-                        Ok(())
-                    }),
-                    output.stdout,
-                    output.stderr,
-                ))
+                spawn_checked(cmd.sudo()).await
             }
         }
     }

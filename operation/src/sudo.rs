@@ -16,6 +16,7 @@ use lusid_fs::{self as fs, FsError};
 use tokio::io::AsyncRead;
 
 use crate::operations::file::{FileGroup, FilePath, FileUser};
+use crate::spawn::{CommandFuture, spawn_checked};
 
 /// Default mode applied to staged byte-writes and to `install -m` when no
 /// explicit `mode:` is declared. `0644` avoids `install`'s default `0755`
@@ -112,16 +113,17 @@ pub fn chown_spec(user: Option<&FileUser>, group: Option<&FileGroup>) -> String 
 
 /// Drive a `sudo -n`-wrapped command to completion, streaming its stdio. The
 /// returned future awaits the child, best-effort removes `cleanup_path` if
-/// any, and surfaces a non-zero exit as [`CommandError::Failure`].
+/// any, and surfaces an unsuccessful exit as [`CommandError::Status`], by
+/// [`spawn_checked`].
 ///
 /// `E` is the caller's `ApplyError` family; the bound `From<CommandError>`
 /// lets each module map `CommandError` into its own enum variant.
 pub async fn run_sudo_apply<E>(
-    mut cmd: Command,
+    cmd: Command,
     cleanup_path: Option<PathBuf>,
 ) -> Result<
     (
-        Pin<Box<dyn Future<Output = Result<(), E>> + Send + 'static>>,
+        CommandFuture<E>,
         Pin<Box<dyn AsyncRead + Send + 'static>>,
         Pin<Box<dyn AsyncRead + Send + 'static>>,
     ),
@@ -130,26 +132,15 @@ pub async fn run_sudo_apply<E>(
 where
     E: From<CommandError> + Send + 'static,
 {
-    let cmd_display = cmd.to_string();
-    let output = cmd.output().await.map_err(E::from)?;
-    let stdout: Pin<Box<dyn AsyncRead + Send + 'static>> = Box::pin(output.stdout);
-    let stderr: Pin<Box<dyn AsyncRead + Send + 'static>> = Box::pin(output.stderr);
-    let future: Pin<Box<dyn Future<Output = Result<(), E>> + Send + 'static>> =
-        Box::pin(async move {
-            let result = output.status.await;
-            if let Some(path) = cleanup_path.as_ref() {
-                let _ = tokio::fs::remove_file(path).await;
-            }
-            let status = result.map_err(E::from)?;
-            if !status.success() {
-                return Err(E::from(CommandError::Failure {
-                    command: cmd_display,
-                    stderr: format!("exit status {status}"),
-                }));
-            }
-            Ok(())
-        });
-    Ok((future, stdout, stderr))
+    let (status, stdout, stderr) = spawn_checked::<E>(cmd).await?;
+    let future: CommandFuture<E> = Box::pin(async move {
+        let result = status.await;
+        if let Some(path) = cleanup_path.as_ref() {
+            let _ = tokio::fs::remove_file(path).await;
+        }
+        result
+    });
+    Ok((future, Box::pin(stdout), Box::pin(stderr)))
 }
 
 #[cfg(test)]

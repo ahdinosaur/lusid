@@ -598,7 +598,7 @@ async fn apply_op_phase(
                 }
             });
 
-            if let Err(error) = tokio::try_join!(output_task, stdout_task, stderr_task) {
+            if let Err(error) = drive_operation(output_task, stdout_task, stderr_task).await {
                 let error_message = error.to_string();
                 emit(AppUpdate::OperationApplyComplete {
                     index,
@@ -622,6 +622,25 @@ async fn apply_op_phase(
     }
 
     Ok(())
+}
+
+/// Drive an operation and both of its output streams to their ends, then
+/// return the first error, the operation's own ahead of a stream's. A
+/// failing command's last lines, such as apt's `E:` line, are often still
+/// in its pipes when it exits, so the streams finish before any error
+/// returns. A stream that fails drops its pipe, so the command cannot block
+/// on a full one while the operation is awaited.
+//
+// Note(cc): a command that leaves a background child holding its stdout or
+// stderr open keeps a stream from ending, so the apply waits on that child,
+// on success as on failure.
+async fn drive_operation(
+    output: impl Future<Output = Result<(), ApplyError>>,
+    stdout: impl Future<Output = Result<(), ApplyError>>,
+    stderr: impl Future<Output = Result<(), ApplyError>>,
+) -> Result<(), ApplyError> {
+    let (output, stdout, stderr) = tokio::join!(output, stdout, stderr);
+    output.and(stdout).and(stderr)
 }
 
 /// Read one operation pipe chunk-at-a-time as raw bytes, redact, and emit
@@ -988,6 +1007,39 @@ mod tests {
     use lusid_operation::operations::command::{CommandExecutor, CommandOperation};
     use lusid_operation::operations::file::FilePath;
     use lusid_resource::file::FileResource;
+
+    /// An operation that fails at once still has the rest of its output
+    /// streamed, so the line a failing command ends on reaches the stream.
+    #[tokio::test]
+    async fn a_failed_operation_drains_its_output_first() {
+        let streamed = std::sync::atomic::AtomicBool::new(false);
+        let output = async {
+            Err(ApplyError::ReadOperationStdio(std::io::Error::other(
+                "failed",
+            )))
+        };
+        let stdout = async {
+            tokio::task::yield_now().await;
+            streamed.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        };
+
+        let result = drive_operation(output, stdout, async { Ok(()) }).await;
+
+        assert!(matches!(result, Err(ApplyError::ReadOperationStdio(_))));
+        assert!(streamed.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    /// The operation's own error is the one reported, ahead of a stream's.
+    #[tokio::test]
+    async fn the_operation_error_comes_before_a_stream_error() {
+        let output = async { Err(ApplyError::ReadOperationStdio(std::io::Error::other("op"))) };
+        let stderr = async { Err(ApplyError::WriteStdout(std::io::Error::other("stream"))) };
+
+        let result = drive_operation(output, async { Ok(()) }, stderr).await;
+
+        assert!(matches!(result, Err(ApplyError::ReadOperationStdio(_))));
+    }
 
     fn handler_op() -> Operation {
         Operation::Command(CommandOperation {

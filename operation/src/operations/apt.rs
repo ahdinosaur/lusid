@@ -8,6 +8,7 @@ use tokio::process::{ChildStderr, ChildStdout};
 use tracing::info;
 
 use crate::OperationType;
+use crate::spawn::spawn_checked;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum AptOperation {
@@ -82,15 +83,7 @@ impl OperationType for Apt {
                 info!("[apt] update");
                 let mut cmd = Command::new("apt-get");
                 cmd.env("DEBIAN_FRONTEND", "noninteractive").arg("update");
-                let output = cmd.sudo().output().await?;
-                Ok((
-                    Box::pin(async move {
-                        output.status.await?;
-                        Ok(())
-                    }),
-                    output.stdout,
-                    output.stderr,
-                ))
+                spawn_checked(cmd.sudo()).await
             }
             AptOperation::Install { packages } => {
                 info!("[apt] install: {}", packages.join(", "));
@@ -99,15 +92,7 @@ impl OperationType for Apt {
                     .arg("install")
                     .arg("-y")
                     .args(packages);
-                let output = cmd.sudo().output().await?;
-                Ok((
-                    Box::pin(async move {
-                        output.status.await?;
-                        Ok(())
-                    }),
-                    output.stdout,
-                    output.stderr,
-                ))
+                spawn_checked(cmd.sudo()).await
             }
         }
     }

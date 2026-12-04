@@ -18,6 +18,7 @@ use tokio::io::AsyncRead;
 
 pub mod openpgp;
 pub mod operations;
+pub mod spawn;
 pub mod sudo;
 
 use crate::operations::{
@@ -145,46 +146,46 @@ impl Operation {
 /// Dispatcher over any per-family `ApplyError`.
 #[derive(Error, Debug)]
 pub enum OperationApplyError {
-    #[error("apt operation failed: {0:?}")]
+    #[error("apt operation failed: {0}")]
     Apt(<Apt as OperationType>::ApplyError),
 
-    #[error("apt-repo operation failed: {0:?}")]
+    #[error("apt-repo operation failed: {0}")]
     AptRepo(<AptRepo as OperationType>::ApplyError),
 
-    #[error("aur operation failed: {0:?}")]
+    #[error("aur operation failed: {0}")]
     Aur(<Aur as OperationType>::ApplyError),
 
-    #[error("pacman operation failed: {0:?}")]
+    #[error("pacman operation failed: {0}")]
     Pacman(<Pacman as OperationType>::ApplyError),
 
-    #[error("podman operation failed: {0:?}")]
+    #[error("podman operation failed: {0}")]
     Podman(<Podman as OperationType>::ApplyError),
 
-    #[error("podman-compose operation failed: {0:?}")]
+    #[error("podman-compose operation failed: {0}")]
     PodmanCompose(<PodmanCompose as OperationType>::ApplyError),
 
-    #[error("flatpak operation failed: {0:?}")]
+    #[error("flatpak operation failed: {0}")]
     Flatpak(<Flatpak as OperationType>::ApplyError),
 
-    #[error("file operation failed: {0:?}")]
+    #[error("file operation failed: {0}")]
     File(<File as OperationType>::ApplyError),
 
-    #[error("directory operation failed: {0:?}")]
+    #[error("directory operation failed: {0}")]
     Directory(<Directory as OperationType>::ApplyError),
 
-    #[error("command operation failed: {0:?}")]
+    #[error("command operation failed: {0}")]
     Command(<Command as OperationType>::ApplyError),
 
-    #[error("git operation failed: {0:?}")]
+    #[error("git operation failed: {0}")]
     Git(<Git as OperationType>::ApplyError),
 
-    #[error("systemd operation failed: {0:?}")]
+    #[error("systemd operation failed: {0}")]
     Systemd(<Systemd as OperationType>::ApplyError),
 
-    #[error("user operation failed: {0:?}")]
+    #[error("user operation failed: {0}")]
     User(<User as OperationType>::ApplyError),
 
-    #[error("group operation failed: {0:?}")]
+    #[error("group operation failed: {0}")]
     Group(<Group as OperationType>::ApplyError),
 }
 

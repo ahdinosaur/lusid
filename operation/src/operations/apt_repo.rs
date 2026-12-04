@@ -13,6 +13,7 @@ use tracing::info;
 use crate::OperationType;
 use crate::openpgp::{Fingerprint, KeyNotHeld, check_holds_exactly};
 use crate::operations::file::FilePath;
+use crate::spawn::spawn_checked;
 
 const STAGE_SUBDIR: &str = "apt-repo";
 
@@ -127,15 +128,7 @@ impl OperationType for AptRepo {
                 info!(path = %path, "[apt-repo] ensure keyrings dir");
                 let mut cmd = Command::new("install");
                 cmd.arg("-d").arg("-m").arg("0755").arg(path.as_path());
-                let output = cmd.sudo().output().await?;
-                Ok((
-                    Box::pin(async move {
-                        output.status.await?;
-                        Ok(())
-                    }),
-                    output.stdout,
-                    output.stderr,
-                ))
+                spawn_checked(cmd.sudo()).await
             }
             AptRepoOperation::DownloadKey {
                 name,
@@ -174,20 +167,20 @@ impl OperationType for AptRepo {
                     .arg("0644")
                     .arg(&stage_path)
                     .arg(path.as_path());
-                let output = cmd.sudo().output().await?;
+                let (status, stdout, stderr) =
+                    spawn_checked::<AptRepoApplyError>(cmd.sudo()).await?;
                 let cleanup_path = stage_path.clone();
                 Ok((
                     Box::pin(async move {
-                        let result = output.status.await;
+                        let result = status.await;
                         // Best-effort cleanup of the cache stage even if the
                         // sudo install failed - the stage is in a user-owned
                         // XDG dir and never references state another op needs.
                         let _ = tokio::fs::remove_file(&cleanup_path).await;
-                        result?;
-                        Ok(())
+                        result
                     }),
-                    output.stdout,
-                    output.stderr,
+                    stdout,
+                    stderr,
                 ))
             }
             AptRepoOperation::WriteSources {
@@ -205,17 +198,17 @@ impl OperationType for AptRepo {
                     .arg("0644")
                     .arg(&stage_path)
                     .arg(path.as_path());
-                let output = cmd.sudo().output().await?;
+                let (status, stdout, stderr) =
+                    spawn_checked::<AptRepoApplyError>(cmd.sudo()).await?;
                 let cleanup_path = stage_path.clone();
                 Ok((
                     Box::pin(async move {
-                        let result = output.status.await;
+                        let result = status.await;
                         let _ = tokio::fs::remove_file(&cleanup_path).await;
-                        result?;
-                        Ok(())
+                        result
                     }),
-                    output.stdout,
-                    output.stderr,
+                    stdout,
+                    stderr,
                 ))
             }
         }

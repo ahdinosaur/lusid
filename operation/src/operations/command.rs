@@ -10,6 +10,7 @@ use tokio::process::{ChildStderr, ChildStdout};
 use tracing::info;
 
 use crate::OperationType;
+use crate::spawn::spawn_checked;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -134,22 +135,81 @@ impl OperationType for Command {
             }
             CommandExecutor::Shell => Ok(RunCommand::new_sh(command)),
         }?;
-        let mut cmd = if *sudo { cmd.sudo() } else { cmd };
-        let output = cmd.output().await?;
-        Ok((
-            Box::pin(async move {
-                output.status.await?;
-                Ok(())
-            }),
-            output.stdout,
-            output.stderr,
-        ))
+        spawn_checked(if *sudo { cmd.sudo() } else { cmd }).await
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use tempfile::tempdir;
+
+    use lusid_ctx::Paths;
+
     use super::*;
+
+    /// Apply a command operation run as the test's own user, and await its
+    /// future to the end.
+    async fn apply_to_end(
+        command: &str,
+        executor: CommandExecutor,
+    ) -> Result<(), CommandApplyError> {
+        let dir = tempdir().unwrap();
+        let paths = Paths::new(
+            dir.path().join("data"),
+            dir.path().join("cache"),
+            dir.path().join("runtime"),
+        );
+        let mut ctx = Context::with_paths(dir.path(), paths).unwrap();
+        let operation = CommandOperation {
+            command: command.to_string(),
+            executor,
+            sudo: false,
+        };
+        let (output, _stdout, _stderr) = Command::apply(&mut ctx, &operation).await?;
+        tokio::time::timeout(std::time::Duration::from_secs(10), output)
+            .await
+            .expect("the command must exit")
+    }
+
+    #[tokio::test]
+    async fn a_command_that_exits_one_fails_naming_the_command_and_status() {
+        let cases = [
+            (CommandExecutor::Shell, "exit 1", "sh -c 'exit 1'"),
+            (CommandExecutor::Direct, "sh -c 'exit 1'", "sh -c 'exit 1'"),
+        ];
+        for (executor, command, shown) in cases {
+            let error = match apply_to_end(command, executor.clone()).await {
+                Err(error) => error,
+                Ok(()) => panic!("{executor:?}: expected a status error, got Ok"),
+            };
+            match &error {
+                CommandApplyError::RunCommand(RunCommandError::Status {
+                    command: named,
+                    status,
+                }) => {
+                    assert_eq!(named, shown, "{executor:?}");
+                    assert_eq!(status.code(), Some(1), "{executor:?}");
+                }
+                other => panic!("{executor:?}: expected a status error, got {other:?}"),
+            }
+            // The message the worker streams for the failed operation.
+            assert_eq!(
+                crate::OperationApplyError::Command(error).to_string(),
+                format!("command operation failed: command failed: {shown} (exit status: 1)"),
+                "{executor:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_command_that_exits_zero_succeeds() {
+        apply_to_end("exit 0", CommandExecutor::Shell)
+            .await
+            .unwrap();
+        apply_to_end("sh -c 'exit 0'", CommandExecutor::Direct)
+            .await
+            .unwrap();
+    }
 
     #[test]
     fn merge_dedups_identical_commands() {

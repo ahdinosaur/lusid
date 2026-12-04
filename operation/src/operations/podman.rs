@@ -10,6 +10,7 @@ use tokio::process::{ChildStderr, ChildStdout};
 use tracing::info;
 
 use crate::OperationType;
+use crate::spawn::spawn_checked;
 
 /// Label key written on every container lusid creates. Its value is the
 /// resource layer's `config_hash` of the declared spec, used by drift
@@ -193,61 +194,25 @@ impl OperationType for Podman {
                 if let Some(command) = command {
                     cmd.args(command);
                 }
-                let mut cmd = if *sudo { cmd.sudo() } else { cmd };
-                let output = cmd.output().await?;
-                Ok((
-                    Box::pin(async move {
-                        output.status.await?;
-                        Ok(())
-                    }),
-                    output.stdout,
-                    output.stderr,
-                ))
+                spawn_checked(if *sudo { cmd.sudo() } else { cmd }).await
             }
             PodmanOperation::Start { name, sudo } => {
                 info!(sudo, "[podman] start: {}", name);
                 let mut cmd = Command::new("podman");
                 cmd.arg("start").arg("--").arg(name);
-                let mut cmd = if *sudo { cmd.sudo() } else { cmd };
-                let output = cmd.output().await?;
-                Ok((
-                    Box::pin(async move {
-                        output.status.await?;
-                        Ok(())
-                    }),
-                    output.stdout,
-                    output.stderr,
-                ))
+                spawn_checked(if *sudo { cmd.sudo() } else { cmd }).await
             }
             PodmanOperation::Stop { name, sudo } => {
                 info!(sudo, "[podman] stop: {}", name);
                 let mut cmd = Command::new("podman");
                 cmd.arg("stop").arg("--").arg(name);
-                let mut cmd = if *sudo { cmd.sudo() } else { cmd };
-                let output = cmd.output().await?;
-                Ok((
-                    Box::pin(async move {
-                        output.status.await?;
-                        Ok(())
-                    }),
-                    output.stdout,
-                    output.stderr,
-                ))
+                spawn_checked(if *sudo { cmd.sudo() } else { cmd }).await
             }
             PodmanOperation::Remove { name, sudo } => {
                 info!(sudo, "[podman] remove: {}", name);
                 let mut cmd = Command::new("podman");
                 cmd.arg("rm").arg("--force").arg("--").arg(name);
-                let mut cmd = if *sudo { cmd.sudo() } else { cmd };
-                let output = cmd.output().await?;
-                Ok((
-                    Box::pin(async move {
-                        output.status.await?;
-                        Ok(())
-                    }),
-                    output.stdout,
-                    output.stderr,
-                ))
+                spawn_checked(if *sudo { cmd.sudo() } else { cmd }).await
             }
         }
     }

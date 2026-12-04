@@ -10,6 +10,7 @@ use tokio::process::{ChildStderr, ChildStdout};
 use tracing::info;
 
 use crate::OperationType;
+use crate::spawn::spawn_checked;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SystemdOperation {
@@ -126,16 +127,7 @@ impl OperationType for Systemd {
             cmd = cmd.sudo();
         }
 
-        let output = cmd.output().await?;
-
-        Ok((
-            Box::pin(async move {
-                output.status.await?;
-                Ok(())
-            }),
-            output.stdout,
-            output.stderr,
-        ))
+        spawn_checked(cmd).await
     }
 }
 

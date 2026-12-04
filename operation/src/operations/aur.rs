@@ -8,6 +8,7 @@ use tokio::process::{ChildStderr, ChildStdout};
 use tracing::info;
 
 use crate::OperationType;
+use crate::spawn::spawn_checked;
 
 // TODO(cc): the AUR helper command is hardcoded to `paru`. `yay` and
 // `pikaur` cover the same install surface, but their review-suppression
@@ -104,15 +105,7 @@ impl OperationType for Aur {
                     .arg("--color=never")
                     .arg("--")
                     .args(packages);
-                let output = cmd.output().await?;
-                Ok((
-                    Box::pin(async move {
-                        output.status.await?;
-                        Ok(())
-                    }),
-                    output.stdout,
-                    output.stderr,
-                ))
+                spawn_checked(cmd).await
             }
         }
     }

@@ -11,6 +11,7 @@ use tracing::info;
 
 use crate::OperationType;
 use crate::operations::file::FilePath;
+use crate::spawn::spawn_checked;
 
 /// Label key written on the lusid-owned marker network for a compose project.
 /// Its presence identifies the project as lusid-managed; the companion
@@ -175,7 +176,7 @@ impl OperationType for PodmanCompose {
                     "[podman-compose] up"
                 );
                 let cmd = build_up(project, files, working_dir, env_file.as_ref());
-                run(if *sudo { cmd.sudo() } else { cmd }).await
+                spawn_checked(if *sudo { cmd.sudo() } else { cmd }).await
             }
             PodmanComposeOperation::Down { project, sudo } => {
                 // Note(cc): teardown filter is `com.docker.compose.project`
@@ -186,7 +187,7 @@ impl OperationType for PodmanCompose {
                 // the marker out and breaks the causality ordering.
                 info!(sudo, project = %project, "[podman-compose] down");
                 let cmd = build_down(project);
-                run(if *sudo { cmd.sudo() } else { cmd }).await
+                spawn_checked(if *sudo { cmd.sudo() } else { cmd }).await
             }
             PodmanComposeOperation::Pull {
                 project,
@@ -197,7 +198,7 @@ impl OperationType for PodmanCompose {
             } => {
                 info!(sudo, project = %project, "[podman-compose] pull");
                 let cmd = build_pull(project, files, working_dir, env_file.as_ref());
-                run(if *sudo { cmd.sudo() } else { cmd }).await
+                spawn_checked(if *sudo { cmd.sudo() } else { cmd }).await
             }
             PodmanComposeOperation::MarkerInstall {
                 project,
@@ -211,7 +212,7 @@ impl OperationType for PodmanCompose {
                     "[podman-compose] marker install"
                 );
                 let cmd = build_marker_install(project, config_hash);
-                run(if *sudo { cmd.sudo() } else { cmd }).await
+                spawn_checked(if *sudo { cmd.sudo() } else { cmd }).await
             }
             PodmanComposeOperation::MarkerUninstall { project, sudo } => {
                 info!(
@@ -220,41 +221,10 @@ impl OperationType for PodmanCompose {
                     "[podman-compose] marker uninstall"
                 );
                 let cmd = build_marker_uninstall(project);
-                run(if *sudo { cmd.sudo() } else { cmd }).await
+                spawn_checked(if *sudo { cmd.sudo() } else { cmd }).await
             }
         }
     }
-}
-
-/// Run a podman / podman-compose command to completion and surface a
-/// non-zero exit as `CommandError::Failure`. Required for the compose
-/// causality chain: if `up` returns Ok despite a failed exit code, the
-/// subsequent `MarkerInstall` runs against a half-up project.
-async fn run(
-    mut cmd: Command,
-) -> Result<
-    (
-        <PodmanCompose as OperationType>::ApplyOutput,
-        <PodmanCompose as OperationType>::ApplyStdout,
-        <PodmanCompose as OperationType>::ApplyStderr,
-    ),
-    PodmanComposeApplyError,
-> {
-    let cmd_display = cmd.to_string();
-    let output = cmd.output().await?;
-    let future: Pin<
-        Box<dyn Future<Output = Result<(), PodmanComposeApplyError>> + Send + 'static>,
-    > = Box::pin(async move {
-        let status = output.status.await?;
-        if !status.success() {
-            return Err(PodmanComposeApplyError::Command(CommandError::Failure {
-                command: cmd_display,
-                stderr: format!("exit status {status}"),
-            }));
-        }
-        Ok(())
-    });
-    Ok((future, output.stdout, output.stderr))
 }
 
 /// Build the `podman-compose ... up -d` command. Pure: no I/O, no sudo wrap.
