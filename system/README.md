@@ -11,6 +11,6 @@ Detection covers:
 - **Arch**: `cfg(target_arch)` → `X86_64` / `Aarch64`.
 - **OS**: On Linux, parses `/etc/os-release` via `etc-os-release`; recognises Ubuntu / Debian / Arch. Unknown distros error rather than silently defaulting.
 - **Hostname**: via the `hostname` crate.
-- **User**: `$USER` / `$HOME` on Unix, `$USERNAME` / `$USERPROFILE` on Windows.
+- **User**: on Unix the name is `$USER`, else the real uid's entry in the user database, and the home is `$HOME`. On Windows, `$USERNAME` / `$USERPROFILE`.
 
 Types are `#[non_exhaustive]` where variant growth is expected, so adding a new OS variant is non-breaking.

@@ -45,3 +45,17 @@ fn plan_mistake_exits_1() {
         assert!(!project.target().exists(), "{args:?} made the target");
     }
 }
+
+#[test]
+fn clean_apply_needs_no_user_uid_or_runtime_dir() {
+    let project = ScratchProject::new();
+    project.write_plan(&directory_plan(&project.target()));
+
+    // As a system unit starts it: no login session set any of these.
+    let run = project.lusid_without(
+        &["USER", "UID", "XDG_RUNTIME_DIR"],
+        &["--no-tui", "local", "apply", "-y"],
+    );
+    assert_eq!(run.code, Some(0), "{run}");
+    assert!(project.target().is_dir(), "{run}");
+}

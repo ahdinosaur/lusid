@@ -51,7 +51,8 @@ setup: (params, system) =>
 | `hostname` | `hostname` syscall via the `hostname` crate. |
 | `arch` | Compile-time `cfg(target_arch)`. |
 | `os.type` / `os.linux` / version | `/etc/os-release` on Linux, via the `etc-os-release` crate. Unknown distros error rather than silently defaulting. |
-| `user.name` / `user.home` | `$USER` / `$HOME` on Unix, `$USERNAME` / `$USERPROFILE` on Windows. |
+| `user.name` | `$USER` on Unix, else the name of the real uid's entry in the user database. `$USERNAME` on Windows. |
+| `user.home` | `$HOME` on Unix, `$USERPROFILE` on Windows. |
 | `user.primary_group` | `getgid()` + NSS group lookup. |
 
 ## Caveat

@@ -1,16 +1,20 @@
-//! Current user info: `$USER` (or `$USERNAME` on Windows), `$HOME`, and the primary
-//! group of the running process.
+//! Current user info: the name, `$HOME`, and the primary group of the running process.
 //!
-//! Note(cc): trusts env vars for `name`/`home`, which can be unset or spoofed. On Unix,
-//! `nix::unistd` already in the workspace would give the real uid → username lookup
-//! without needing the env to be set. The `primary_group` lookup already takes that
-//! path: `Group::from_gid(getgid())` reads from the kernel-tracked process gid and the
-//! NSS group database, neither of which the user's environment can forge.
+//! On Unix the name is `$USER` where it is set, else the real uid's entry in the user
+//! database, so a process a system unit starts with no login session still has one.
+//! On Windows it is `$USERNAME`.
+//!
+//! Note(cc): trusts env vars for `name`/`home`, which can be spoofed. `$USER` wins
+//! over the uid's entry, so a caller may name the user. The `primary_group` lookup
+//! reads no env: `Group::from_gid(getgid())` reads from the kernel-tracked process
+//! gid and the NSS group database.
 
 use std::env;
 use std::path::PathBuf;
 
 use nix::unistd::{Group, getgid};
+#[cfg(unix)]
+use nix::unistd::{Uid, getuid};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -25,6 +29,16 @@ pub struct User {
 pub enum GetUserError {
     #[error("missing user")]
     MissingUser,
+
+    #[error("failed to look up user for uid {uid}: {source}")]
+    UserLookup {
+        uid: u32,
+        #[source]
+        source: nix::Error,
+    },
+
+    #[error("user not found for uid {uid}")]
+    UserNotFound { uid: u32 },
 
     #[error("missing home")]
     MissingHome,
@@ -42,7 +56,7 @@ pub enum GetUserError {
 
 impl User {
     pub fn get() -> Result<Self, GetUserError> {
-        let name = get_user().ok_or(GetUserError::MissingUser)?;
+        let name = get_user()?;
         let home = get_home().ok_or(GetUserError::MissingHome)?;
         let primary_group = get_primary_group()?;
 
@@ -74,16 +88,33 @@ fn get_home() -> Option<PathBuf> {
     }
 }
 
-fn get_user() -> Option<String> {
+fn get_user() -> Result<String, GetUserError> {
     #[cfg(unix)]
     {
-        env::var("USER").ok()
+        user_name(env::var("USER").ok(), getuid())
     }
 
     #[cfg(windows)]
     {
-        env::var("USERNAME").ok()
+        env::var("USERNAME").map_err(|_| GetUserError::MissingUser)
     }
+}
+
+/// The user's name: `user`, the value of `$USER`, where it is set, else the name
+/// of `uid`'s entry in the user database.
+#[cfg(unix)]
+fn user_name(user: Option<String>, uid: Uid) -> Result<String, GetUserError> {
+    if let Some(name) = user {
+        return Ok(name);
+    }
+    let raw_uid = uid.as_raw();
+    nix::unistd::User::from_uid(uid)
+        .map_err(|source| GetUserError::UserLookup {
+            uid: raw_uid,
+            source,
+        })?
+        .map(|entry| entry.name)
+        .ok_or(GetUserError::UserNotFound { uid: raw_uid })
 }
 
 fn get_primary_group() -> Result<String, GetUserError> {
@@ -96,4 +127,32 @@ fn get_primary_group() -> Result<String, GetUserError> {
         })?
         .map(|group| group.name)
         .ok_or(GetUserError::PrimaryGroupNotFound { gid: raw_gid })
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn found_with_user_unset() {
+        // uid 0's entry is root on the machines this suite runs on.
+        let name = user_name(None, Uid::from_raw(0)).unwrap();
+        assert_eq!(name, "root");
+    }
+
+    #[test]
+    fn a_set_user_wins_over_the_uid() {
+        let name = user_name(Some("alice".to_owned()), Uid::from_raw(0)).unwrap();
+        assert_eq!(name, "alice");
+    }
+
+    #[test]
+    fn a_uid_with_no_entry_is_refused_by_number() {
+        let uid = 4_000_000_000;
+        let error = user_name(None, Uid::from_raw(uid)).unwrap_err();
+        assert!(
+            matches!(error, GetUserError::UserNotFound { uid: found } if found == uid),
+            "{error:?}"
+        );
+    }
 }

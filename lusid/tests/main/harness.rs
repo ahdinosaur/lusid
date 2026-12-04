@@ -114,7 +114,16 @@ plan = "./plan.lusid"
     /// For a plain `#[test]`: it blocks on a runtime of its own, which
     /// panics inside another runtime.
     pub fn lusid(&self, args: &[&str]) -> Run {
+        self.lusid_without(&[], args)
+    }
+
+    /// As [`lusid`](Self::lusid), with each variable in `unset` left out of
+    /// the environment.
+    pub fn lusid_without(&self, unset: &[&str], args: &[&str]) -> Run {
         let mut command = self.command(args);
+        for name in unset {
+            command.env_remove(name);
+        }
         command.stdin(Stdio::null());
         let output = block_on(async { timeout(RUN_BUDGET, command.output()).await })
             .unwrap_or_else(|_| panic!("`lusid` with {args:?} had not ended after {RUN_BUDGET:?}"))
