@@ -234,6 +234,11 @@ impl ResourceType for Flatpak {
     type State = FlatpakState;
     type StateError = FlatpakStateError;
 
+    /// The probe starts `flatpak`.
+    fn cannot_probe_yet(error: &Self::StateError) -> bool {
+        matches!(error, FlatpakStateError::Command(error) if error.program_not_found())
+    }
+
     /// Probe via `flatpak info [--user|--system] <name>`:
     /// - exit 0: stdout has metadata - package is installed.
     /// - exit non-zero + stderr contains `"not installed"`: package is absent.
@@ -501,5 +506,17 @@ mod key_tests {
             agreement(absent(None), absent(Some(true))),
             [format!("{key} differs")]
         );
+    }
+}
+
+#[cfg(test)]
+mod unknown_tests {
+    use super::*;
+    use crate::probe::cannot_probe_yet_without_its_program;
+
+    #[tokio::test]
+    async fn a_flatpak_atom_cannot_be_probed_yet_where_flatpak_is_not_there() {
+        cannot_probe_yet_without_its_program(|error| Flatpak::cannot_probe_yet(&error.into()))
+            .await;
     }
 }

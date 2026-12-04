@@ -136,6 +136,12 @@ impl ResourceType for Aur {
 
     type State = AurState;
     type StateError = AurStateError;
+
+    /// The probe starts `pacman`.
+    fn cannot_probe_yet(error: &Self::StateError) -> bool {
+        matches!(error, AurStateError::Command(error) if error.program_not_found())
+    }
+
     async fn state(
         _ctx: &mut Context,
         resource: &Self::Resource,
@@ -242,5 +248,16 @@ mod key_tests {
             packages: vec!["git".into(), "curl".into()],
         });
         assert_eq!(agreement(one, other), ["aur:curl agrees"]);
+    }
+}
+
+#[cfg(test)]
+mod unknown_tests {
+    use super::*;
+    use crate::probe::cannot_probe_yet_without_its_program;
+
+    #[tokio::test]
+    async fn an_aur_atom_cannot_be_probed_yet_where_pacman_is_not_there() {
+        cannot_probe_yet_without_its_program(|error| Aur::cannot_probe_yet(&error.into())).await;
     }
 }

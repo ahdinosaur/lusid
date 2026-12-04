@@ -120,6 +120,18 @@ pub trait ResourceType {
         resource: &Self::Resource,
     ) -> Result<Self::State, Self::StateError>;
 
+    /// Whether a probe that failed with `error` met something the atom
+    /// rests on that is not on the machine, such as the program the probe
+    /// starts. Where something the atom requires is still to be applied,
+    /// the atom cannot be probed yet, and a preview answers unknown for
+    /// it. Where nothing is, the same error is a failed probe.
+    ///
+    /// The answer is read from what the probe met, as `error` holds it,
+    /// and never from a message's text. A probe that can answer for a
+    /// machine without the thing answers with a state, and returns no
+    /// error.
+    fn cannot_probe_yet(error: &Self::StateError) -> bool;
+
     /// The delta from `State` to the desired `Resource`.
     type Change: ResourceChangeTrait;
 
@@ -339,6 +351,31 @@ pub enum ResourceStateError {
 
     #[error("group state error: {0}")]
     Group(#[from] <Group as ResourceType>::StateError),
+}
+
+impl ResourceStateError {
+    /// Whether the probe met something its atom rests on that is not on
+    /// the machine: [`ResourceType::cannot_probe_yet`], asked of the type
+    /// whose probe failed.
+    pub fn cannot_probe_yet(&self) -> bool {
+        match self {
+            ResourceStateError::Apt(error) => Apt::cannot_probe_yet(error),
+            ResourceStateError::AptRepo(error) => AptRepo::cannot_probe_yet(error),
+            ResourceStateError::Aur(error) => Aur::cannot_probe_yet(error),
+            ResourceStateError::File(error) => File::cannot_probe_yet(error),
+            ResourceStateError::Directory(error) => Directory::cannot_probe_yet(error),
+            ResourceStateError::Flatpak(error) => Flatpak::cannot_probe_yet(error),
+            ResourceStateError::FlatpakRemote(error) => FlatpakRemote::cannot_probe_yet(error),
+            ResourceStateError::Pacman(error) => Pacman::cannot_probe_yet(error),
+            ResourceStateError::Podman(error) => Podman::cannot_probe_yet(error),
+            ResourceStateError::PodmanCompose(error) => PodmanCompose::cannot_probe_yet(error),
+            ResourceStateError::Command(error) => Command::cannot_probe_yet(error),
+            ResourceStateError::Git(error) => Git::cannot_probe_yet(error),
+            ResourceStateError::Systemd(error) => Systemd::cannot_probe_yet(error),
+            ResourceStateError::User(error) => User::cannot_probe_yet(error),
+            ResourceStateError::Group(error) => Group::cannot_probe_yet(error),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

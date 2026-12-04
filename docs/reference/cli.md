@@ -105,7 +105,7 @@ lusid --config ./lusid.toml dev preview --machine my-server
 lusid --config ./lusid.toml remote preview --machine my-server
 ```
 
-A preview reaches its machine as the `apply` beside it does, and starts the worker there in its preview mode, `lusid-apply --preview`. The worker probes every atom of every epoch and computes each change. It asks nothing and runs no operation, so a preview takes no `--yes` and needs no terminal. Its last word is the change set: for every atom whether it would change, each `on_change` handler that would fire, and a digest of both. See [Epochs](../concepts/dependencies.md#epochs) for what a preview predicts.
+A preview reaches its machine as the `apply` beside it does, and starts the worker there in its preview mode, `lusid-apply --preview`. The worker probes every atom of every epoch and computes each change. It asks nothing and runs no operation, so a preview takes no `--yes` and needs no terminal. Its last word is the change set: for every atom whether it would change, or that the preview could not know, each `on_change` handler that would fire, and a digest of both. See [Epochs](../concepts/dependencies.md#epochs) for what a preview predicts.
 
 - Reaching the machine writes lusid's own files, as for an apply. `dev preview` boots the machine's VM where it is not running. `remote preview` stages the worker, the plan directory and the plan's secrets under `/var/lib/lusid`, and clears the secrets afterwards. The table under [Tools](#tools) has each way in full.
 - A probe reads the machine, with one exception a preview cannot rule out: the probe of a `@resource/command` atom runs the command its plan gives as `is_installed`. The probe of an atom with `sudo: true` runs under `sudo -n`.
@@ -125,6 +125,15 @@ run succeeded: 2 atom(s) would change
 - `follows a change` marks a prediction: the atom is in a later epoch than an atom that would change, so an apply would probe it again after that change, and may find another answer.
 - Each plan item whose handlers would fire has a `[would fire]` line: the item's [path](./plan-syntax.md#paths), its `on_change` operations, and the atoms whose change fires them, each named as on its own line.
 - An atom that would not change has no line. Where nothing would change, the `[change set]` line stands alone and the final line reads `run succeeded: nothing would change`.
+- An atom that is unknown has an `[unknown]` line, at its key's place among the `[would change]` lines. The `[change set]` line and the final line then count those atoms too:
+
+```
+[change set] sha256:2f9a8b69...: 3 of 4 atom(s) would change, 1 unknown, 0 handler(s) would fire
+[unknown] command:check Command::Install(is_installed = Some("/scratch/target/tool"), install = Some("touch /scratch/target/installed"), uninstall = None): cannot be probed until what it requires is applied
+run succeeded: 3 atom(s) would change, 1 unknown
+```
+
+An atom is unknown where its probe needs something an earlier item of the plan is still to put on the machine, such as the program it runs. Nothing says whether it would change: an apply probes it once what it requires has been applied. [Probes a preview cannot make yet](./resources.md#probes-a-preview-cannot-make-yet) says when each resource's atom can be unknown.
 
 Under [`--json`](#--json) stdout is the worker's stream, and the change set is the event `ChangeSet`, on the line before the final event. The last two lines of the stream of another plan's preview, the digest cut short here:
 
@@ -133,7 +142,7 @@ Under [`--json`](#--json) stdout is the worker's stream, and the change set is t
 {"seq":15,"event":{"RunEnded":{"Succeeded":{"had_changes":false}}}}
 ```
 
-- `answers` holds one entry for every atom of the plan, in the order of the keys: its key under `atom`, the `paths` of the plan items that declare it, its `resource_type`, `follows_a_change`, and its `answer`, which is `NoChange` or a `Change` with its `kind` and the `change` itself.
+- `answers` holds one entry for every atom of the plan, in the order of the keys: its key under `atom`, the `paths` of the plan items that declare it, its `resource_type`, `follows_a_change`, and its `answer`. An `answer` is `NoChange`, a `Change` with its `kind` and the `change` itself, or `Unknown`, which holds neither.
 - `handlers` holds one entry for each plan item whose handlers would fire: its `item`, the `atoms` whose change fires it, and its `operations`.
 - The final event of a preview that succeeded says `had_changes` is `false`, since the run changed nothing. What would change is in the change set alone.
 - A preview that fails sends no change set.
@@ -356,7 +365,7 @@ Stdout is then the stream of the `lusid-apply` worker: one JSON object per line,
 Three lines of one run's fifteen:
 
 ```json
-{"seq":0,"event":{"StreamVersion":{"version":7}}}
+{"seq":0,"event":{"StreamVersion":{"version":8}}}
 {"seq":2,"event":{"ResourcesStart":{}}}
 {"seq":14,"event":{"RunEnded":{"Succeeded":{"had_changes":true}}}}
 ```

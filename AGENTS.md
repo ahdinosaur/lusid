@@ -17,7 +17,7 @@ Lusid takes a `.lusid` plan (written in the **Rimu** language), optionally a par
 7. For each epoch in order: probe state for atoms in that epoch, compute changes, then pause for an operator ack (skipped with `--yes` or when the epoch is empty) before applying the change operations (change phase, `Phase::Change`), then applying `on_change` ops for any plan item whose last atom is in this epoch and which had at least one atom change (on-change phase, `Phase::OnChange`). An atom that several items declare is an atom of each of them. Streams structured updates as JSON to stdout; reads `AckAction` JSON from stdin at each epoch boundary.
 8. The `lusid` CLI renders a TUI from those updates.
 
-A **preview** (`lusid-apply --preview`) is steps 1 to 6, then step 7 with the writes off: every epoch is probed and its changes computed, with no ack and no operation, so each atom is probed before any change is made. An atom of an epoch that follows a change is answered from what is there now, a prediction the change set marks as `follows_a_change`. The run ends by sending the **change set**, `ChangeSet` in `apply-stdio/src/change_set.rs`: for every atom whether it would change, the `on_change` handlers that would fire, and a digest of both. `lusid local preview`, `lusid dev preview` and `lusid remote preview` each start one, and print the change set at the end of the plain log (`change_set_lines` in `lusid/src/tui/plain.rs`), or pass the stream on under `--json`. The TUI has no flow over a preview, so none is drawn for one.
+A **preview** (`lusid-apply --preview`) is steps 1 to 6, then step 7 with the writes off: every epoch is probed and its changes computed, with no ack and no operation, so each atom is probed before any change is made. An atom of an epoch that follows a change is answered from what is there now, a prediction the change set marks as `follows_a_change`. An atom whose probe cannot be made until something it requires is applied is **unknown**. The run ends by sending the **change set**, `ChangeSet` in `apply-stdio/src/change_set.rs`: for every atom whether it would change, or that it is unknown, the `on_change` handlers that would fire, and a digest of both. `lusid local preview`, `lusid dev preview` and `lusid remote preview` each start one, and print the change set at the end of the plain log (`change_set_lines` in `lusid/src/tui/plain.rs`), or pass the stream on under `--json`. The TUI has no flow over a preview, so none is drawn for one.
 
 ## Principles
 
@@ -77,6 +77,15 @@ An atom's key (`AtomKey` in `resource/src/key.rs`) is its identity: what it is o
 ### A probe writes nothing a plan manages
 A preview probes every atom and applies nothing, so `ResourceType::state` must be a read. A command a probe runs is one that writes nothing: the git probe runs `git --no-optional-locks status`, since a plain `git status` may write the checkout's index. A new probe that runs a command gets a test that what it reads is byte for byte as it was. One probe cannot be made a free read: a `command` item's probe runs the plan's own `is_installed`, and the docs say so wherever they say a preview applies nothing.
 
+### A type says when its atom cannot be probed yet
+A preview probes an atom before what it requires is applied, so a probe may need something that is not there yet, such as the program it starts. `ResourceType::cannot_probe_yet` says so for a probe's error, and every type has one. `docs/reference/resources.md`, "Probes a preview cannot make yet", has each type's answer.
+
+- `resource/README.md`, "Adding a new resource", says what a type reads its answer from: the error's variants, never a message's text, and a probe that can answer keeps its answer.
+- The type says what the probe met, and the core decides (`Run::is_unknown` in `lusid-apply/src/run.rs`): the atom is unknown only in a preview, and only where something it requires is still to be applied, directly or through other atoms. With nothing still to be applied the probe has failed, and in an apply it always has.
+- An unknown atom has no event of its own: its probe starts, and the change set answers `Unknown` for it, which moves its leaf of the fold to `LeafState::Unknown`.
+- `CommandState::Unchecked` is another thing: the state of a `command` with no `is_installed`, which the probe read.
+- A new resource type gives its `cannot_probe_yet`, with a test for each case in which it says yes, and its row in that page's table.
+
 ### `state: "sourced"` vs `state: "linked"`
 
 `@resource/file` and `@resource/directory` both expose two ways to materialise a host-path source on the target:
@@ -104,7 +113,7 @@ Every line is a `Sequenced`: the event, and its sequence number, which counts th
 
 The first line is the version, `AppUpdate::StreamVersion`, which holds `STREAM_VERSION` (`apply-stdio/src/lib.rs`). Raise the constant by one with any change to the wire that a reader of the version before would misread or refuse: an event added, or an event or a field renamed, removed or given another meaning. A reader refuses an event it does not know, and skips a field it does not know. Every consumer in `lusid`, the three renderers and the reader of an MCP tool's run, reads through `StreamReader` (`apply-stdio/src/reader.rs`), which refuses a version it does not know, a line that is no event, and a stream that ends with no final event. A new consumer reads through it too.
 
-An event that names one atom holds its `AtomKey` in a field `atom`, and a new one does too. The fold looks the key up in the tree and refuses a key the tree does not hold (`AppViewError::UnknownAtom`). An operation is no atom, and keeps its `(epoch_index, n)` pair.
+An event that names one atom holds its `AtomKey` in a field `atom`, and a new one does too. The fold looks the key up in the tree and refuses a key the tree does not hold (`AppViewError::NoSuchAtom`). An operation is no atom, and keeps its `(epoch_index, n)` pair.
 
 `AppUpdate` variants carry the structured domain types directly (`ResourceParams`, `Atom`, `ResourceState`, `ResourceChange`, `Operation`, `PlanTree<...>`). The receiver lowers them to display text through `lusid-render`.
 
@@ -112,7 +121,7 @@ A preview sends `AppUpdate::ChangeSet` once, as its last event before the final 
 
 The last line of the stream is the final event, `AppUpdate::RunEnded`, written once on every ending `apply` returns from: succeeded, failed with the error's kind and message, or aborted at an epoch. A preview ends as succeeded with `had_changes: false`, since it changed nothing. A new `ApplyError` variant gets its kind in `run_ending` (`lusid-apply/src/lib.rs`). A stream that ends without it is a failed run to a consumer, and `lusid` exits non-zero over one even when its worker exited 0.
 
-A failed probe has no event of its own: the final event's error names its atom (`RunErrorKind::Probe`). The fold, `AppView::update` (`apply-stdio/src/lib.rs`), ends that atom as `ProbeFailed` and every other atom still probing as `ProbeCut`, so a new way for a probe to end goes through the final event too.
+A failed probe has no event of its own: the final event's error names its atom (`RunErrorKind::Probe`). The fold, `AppView::update` (`apply-stdio/src/lib.rs`), ends that atom as `ProbeFailed` and every other atom still probing as `ProbeCut`, so a new way for a probe to end goes through the final event too. One way goes through the change set: a preview's `ChangeSet` ends the probe of each atom it answers `Unknown` for, as `LeafState::Unknown`.
 
 A plan error's kind holds its plan file and its place there, found by `PlanError::span`, which walks to the innermost span: a new variant under `PlanError` gets an arm in its type's `span`.
 
@@ -187,7 +196,7 @@ The on-change phase's ordering inside K means handlers fire strictly after the r
 
 The first probe or operation that fails ends the run, and `Cancelled` ends it as aborted at the epoch it stands in. `lusid-apply/README.md` says when the driver sends one.
 
-A preview is the same core, started with `Writes::Off`: `Run::start` takes it beside the tree and the epochs. Each epoch is the probes alone. The core keeps an `AtomAnswer` for each atom as it diffs, goes straight on to the next epoch, and past the last epoch sends the change set and ends. It asks for no approval and no operation, which a test of the core holds. A change is still recorded under each branch whose handlers it fires, and the change set's handlers are those branches. A new decision of the per-epoch loop says what it does with the writes off.
+A preview is the same core, started with `Writes::Off`: `Run::start` takes it beside the tree, the epochs and what each atom requires. Each epoch is the probes alone. The core keeps an `AtomAnswer` for each atom as it diffs, goes straight on to the next epoch, and past the last epoch sends the change set and ends. It keeps the atoms that are still to be applied (`unsettled`), marks the probe of an atom that requires one (`Probe::may_be_unknown`), and answers unknown for such an atom where its probe cannot be made yet. It asks for no approval and no operation, which a test of the core holds. A change is still recorded under each branch whose handlers it fires, and the change set's handlers are those branches. A new decision of the per-epoch loop says what it does with the writes off.
 
 
 ## Build / run / test (agent checklist)

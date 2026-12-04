@@ -231,27 +231,41 @@ pub(crate) fn digest(update: &AppUpdate, app: &AppView) -> Option<String> {
 /// The lines for a preview's change set, its last word before the final
 /// event, and what a person reads a preview for.
 ///
-/// The first line holds the digest and the counts. Then each atom that
-/// would change has a `[would change]` line, in the order of the keys: the
+/// The first line holds the digest and the counts, with the count of the
+/// atoms that are unknown where there is one. Then each atom that would
+/// change has a `[would change]` line, in the order of the keys: the
 /// atom as every line names one, the kind of the change, `follows a change`
 /// where the atom would be probed again after a change of this plan's, and
-/// the change as its `[change]` line gave it. Then each plan item whose
-/// `on_change` handlers would fire has a `[would fire]` line: the item's
-/// path, its operations as the plan declares them, and the atoms whose
-/// change fires them, each named as every line names one.
+/// the change as its `[change]` line gave it. An atom that is unknown has
+/// an `[unknown]` line among them, at its key's place. Then each plan item
+/// whose `on_change` handlers would fire has a `[would fire]` line: the
+/// item's path, its operations as the plan declares them, and the atoms
+/// whose change fires them, each named as every line names one.
 fn change_set_lines(change_set: &ChangeSet, app: &AppView) -> String {
     let answers = change_set.answers();
     let handlers = change_set.handlers();
+    let unknown = match count_unknown(change_set) {
+        0 => String::new(),
+        n => format!(" {n} unknown,"),
+    };
     let mut lines = vec![format!(
-        "[change set] {}: {} of {} atom(s) would change, {} handler(s) would fire",
+        "[change set] {}: {} of {} atom(s) would change,{unknown} {} handler(s) would fire",
         change_set.digest(),
         count_changes(change_set),
         answers.len(),
         handlers.len(),
     )];
     for answer in answers {
-        let Answer::Change { kind, change } = &answer.answer else {
-            continue;
+        let (kind, change) = match &answer.answer {
+            Answer::NoChange {} => continue,
+            Answer::Change { kind, change } => (kind, change),
+            Answer::Unknown {} => {
+                lines.push(format!(
+                    "[unknown] {}: cannot be probed until what it requires is applied",
+                    atom_name(app, &answer.atom),
+                ));
+                continue;
+            }
         };
         let kind = match kind {
             ChangeKind::Added => "added",
@@ -296,6 +310,12 @@ fn count_changes(change_set: &ChangeSet) -> usize {
     answers.filter(|answer| answer.is_change()).count()
 }
 
+/// How many atoms `change_set` is unknown for.
+fn count_unknown(change_set: &ChangeSet) -> usize {
+    let answers = change_set.answers().iter();
+    answers.filter(|answer| answer.is_unknown()).count()
+}
+
 /// The `[failed]` line for the atom whose probe ended the run, as
 /// `ResourceApplyFailed` gives one to an atom whose operation failed. A
 /// failed probe has no event of its own: the final event's error names its
@@ -321,7 +341,8 @@ fn failed_probe_line(ending: &RunEnding, app: &AppView) -> Option<String> {
 /// through beside this one, before it or after.
 ///
 /// A preview that succeeded says what it found, from its change set: its
-/// run changed nothing, which is all its final event says.
+/// run changed nothing, which is all its final event says. Where an atom
+/// is unknown, the line counts those too.
 ///
 /// A failed operation names its atoms as a `[failed]` line does, by key
 /// and label, and so does a failed probe its one atom. A plan error says
@@ -330,9 +351,12 @@ fn failed_probe_line(ending: &RunEnding, app: &AppView) -> Option<String> {
 fn ending_line(ending: &RunEnding, app: &AppView) -> String {
     match ending {
         RunEnding::Succeeded { had_changes } => match &app.change_set {
-            Some(change_set) => match count_changes(change_set) {
-                0 => "run succeeded: nothing would change".to_string(),
-                n => format!("run succeeded: {n} atom(s) would change"),
+            Some(change_set) => match (count_changes(change_set), count_unknown(change_set)) {
+                (0, 0) => "run succeeded: nothing would change".to_string(),
+                (n, 0) => format!("run succeeded: {n} atom(s) would change"),
+                (n, unknown) => {
+                    format!("run succeeded: {n} atom(s) would change, {unknown} unknown")
+                }
             },
             None => {
                 let n = count_changed_leaves(app);
@@ -701,6 +725,50 @@ mod tests {
                 "[would change] file:/c FilePresent(/c): removed, follows a change: Group::Delete(name = web)",
                 "[would fire] web/conf: Systemd::Reload(nginx), on a change of file:/a FilePresent(/a), file:/c FilePresent(/c)",
             ]
+        );
+    }
+
+    /// An atom that is unknown is counted apart from those that would
+    /// change, and has a line of its own at its key's place.
+    #[test]
+    fn digest_change_set_gives_an_unknown_atom_its_line_and_counts_it() {
+        let PlanTree::Leaf { node: atom, .. } = resource_leaf("/b") else {
+            unreachable!("`resource_leaf` makes a leaf");
+        };
+        let change_set = ChangeSet::new(
+            vec![
+                answer("/a", false, Some(install_nginx())),
+                AtomAnswer::unknown(&atom, true),
+                answer("/c", true, Some(install_nginx())),
+            ],
+            vec![],
+        );
+        let digest_of_set = change_set.digest().to_string();
+        let app = three_leaf_view()
+            .update(AppUpdate::ResourceStatesNodeStart { atom: key("/b") })
+            .expect("the probe of `/b` starts");
+
+        let lines = digest(&AppUpdate::ChangeSet(change_set.clone()), &app).unwrap();
+
+        assert_eq!(
+            lines.lines().collect::<Vec<_>>(),
+            [
+                format!(
+                    "[change set] {digest_of_set}: 2 of 3 atom(s) would change, 1 unknown, 0 handler(s) would fire"
+                )
+                .as_str(),
+                "[would change] file:/a FilePresent(/a): added: Apt::Install(nginx)",
+                "[unknown] file:/b FilePresent(/b): cannot be probed until what it requires is applied",
+                "[would change] file:/c FilePresent(/c): added, follows a change: Apt::Install(nginx)",
+            ]
+        );
+
+        let app = app
+            .update(AppUpdate::ChangeSet(change_set))
+            .expect("the view takes the change set");
+        assert_eq!(
+            digest(&ended(RunEnding::Succeeded { had_changes: false }), &app).unwrap(),
+            "run succeeded: 2 atom(s) would change, 1 unknown"
         );
     }
 

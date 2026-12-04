@@ -10,8 +10,9 @@ use lusid_plan::{Atom, PlanPath};
 use lusid_resource::{AtomKey, ChangeKind, ResourceChange, ResourceChangeTrait};
 
 /// What a whole plan would change on a machine: for every atom whether it
-/// would change, and every `on_change` handler that would fire. A preview
-/// ends by sending one, as [`AppUpdate::ChangeSet`](crate::AppUpdate).
+/// would change, or that the preview could not know, and every `on_change`
+/// handler that would fire. A preview ends by sending one, as
+/// [`AppUpdate::ChangeSet`](crate::AppUpdate).
 ///
 /// A change set is a value with a digest. The digest is a pure function of
 /// what the change set holds: two previews that found the same give one
@@ -72,11 +73,12 @@ pub struct AtomAnswer {
     /// an apply would find, on a machine nothing else has moved.
     pub follows_a_change: bool,
 
-    /// Whether the atom would change, and how.
+    /// Whether the atom would change, and how, or that the preview could
+    /// not know.
     pub answer: Answer,
 }
 
-/// Whether an atom would change.
+/// Whether an atom would change, or that a preview could not know.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[expect(
     clippy::large_enum_variant,
@@ -93,6 +95,20 @@ pub enum Answer {
         kind: ChangeKind,
         change: ResourceChange,
     },
+
+    /// The atom cannot be probed until something it requires is there,
+    /// such as a program its probe starts, and what it requires is still
+    /// to be applied: an atom it requires would change or is unknown
+    /// itself, or requires one that is. So nothing says whether the atom
+    /// would change. It has no kind and no change, and an apply probes
+    /// the atom in its epoch, once what it requires has been applied.
+    ///
+    /// An atom whose probe can answer is never unknown: its change is
+    /// predicted, and marked `follows_a_change` where it rests on an
+    /// earlier one. An atom that cannot be probed, with nothing it
+    /// requires still to be applied, is a failed probe, and the preview
+    /// sends no change set.
+    Unknown {},
 }
 
 /// A plan item's `on_change` handlers that would fire: an atom the item
@@ -224,9 +240,22 @@ impl AtomAnswer {
         }
     }
 
+    /// The answer for `atom` where it cannot be probed yet: unknown.
+    pub fn unknown(atom: &Atom, follows_a_change: bool) -> Self {
+        Self {
+            answer: Answer::Unknown {},
+            ..Self::new(atom, follows_a_change, None)
+        }
+    }
+
     /// Whether the atom would change.
     pub fn is_change(&self) -> bool {
         matches!(self.answer, Answer::Change { .. })
+    }
+
+    /// Whether the preview could not know if the atom would change.
+    pub fn is_unknown(&self) -> bool {
+        matches!(self.answer, Answer::Unknown { .. })
     }
 }
 
@@ -391,6 +420,31 @@ mod tests {
         );
     }
 
+    /// The third answer holds the atom's key, its paths and its resource
+    /// type, as every answer does, and no kind.
+    #[test]
+    fn an_unknown_answer_goes_on_the_wire_with_its_atom_s_names_and_no_kind() {
+        let unknown = AtomAnswer::unknown(&atom("/etc/b", "web/b"), true);
+        assert!(unknown.is_unknown() && !unknown.is_change());
+        let change_set = ChangeSet::new(vec![unknown], vec![]);
+
+        let wire = serde_json::to_value(&change_set).expect("a change set encodes");
+
+        assert_eq!(
+            wire["answers"],
+            json!([{
+                "atom": "file:/etc/b",
+                "paths": ["web/b"],
+                "resource_type": "file",
+                "follows_a_change": true,
+                "answer": { "Unknown": {} },
+            }])
+        );
+        let read: ChangeSet = serde_json::from_value(wire).expect("a change set decodes");
+        assert_eq!(read.digest(), change_set.digest());
+        assert!(read.answers()[0].is_unknown());
+    }
+
     #[test]
     fn the_digest_is_one_for_what_was_found_and_another_where_an_answer_differs() {
         let found = || {
@@ -413,6 +467,16 @@ mod tests {
                 "an atom that would change stands",
                 ChangeSet::new(
                     vec![stands("/etc/a", "a"), stands("/etc/b", "b")],
+                    vec![reload("b", &["file:/etc/b"])],
+                ),
+            ),
+            (
+                "an atom that would change is unknown",
+                ChangeSet::new(
+                    vec![
+                        stands("/etc/a", "a"),
+                        AtomAnswer::unknown(&atom("/etc/b", "b"), true),
+                    ],
                     vec![reload("b", &["file:/etc/b"])],
                 ),
             ),

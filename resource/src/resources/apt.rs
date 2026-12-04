@@ -138,6 +138,12 @@ impl ResourceType for Apt {
 
     type State = AptState;
     type StateError = AptStateError;
+
+    /// The probe starts `dpkg-query`.
+    fn cannot_probe_yet(error: &Self::StateError) -> bool {
+        matches!(error, AptStateError::Command(error) if error.program_not_found())
+    }
+
     async fn state(
         _ctx: &mut Context,
         resource: &Self::Resource,
@@ -236,5 +242,16 @@ mod key_tests {
             packages: vec!["git".into(), "curl".into()],
         });
         assert_eq!(agreement(one, other), ["apt:curl agrees"]);
+    }
+}
+
+#[cfg(test)]
+mod unknown_tests {
+    use super::*;
+    use crate::probe::cannot_probe_yet_without_its_program;
+
+    #[tokio::test]
+    async fn an_apt_atom_cannot_be_probed_yet_where_dpkg_query_is_not_there() {
+        cannot_probe_yet_without_its_program(|error| Apt::cannot_probe_yet(&error.into())).await;
     }
 }

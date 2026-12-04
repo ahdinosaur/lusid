@@ -2134,6 +2134,12 @@ fn detail_for_leaf(
                 "Not probed (the run ended before its probe answered)",
             ));
         }
+        LeafState::Unknown { .. } => {
+            lines.push(blank_line());
+            lines.push(status_line(
+                "Unknown (cannot be probed until what it requires is applied)",
+            ));
+        }
     }
 
     Text::from(lines)
@@ -3121,9 +3127,12 @@ fn is_branch(view: &AppView, arena_index: usize) -> bool {
 
 fn badge_for_leaf(state: &LeafState) -> Badge {
     match state {
-        // A probe the run's end cut short gave no state: the atom is where
-        // one not yet started is.
-        LeafState::Planned { .. } | LeafState::ProbeCut { .. } => Badge::Planned,
+        // A probe the run's end cut short gave no state, and neither did
+        // one that cannot be made yet: the atom is where one not yet
+        // started is.
+        LeafState::Planned { .. } | LeafState::ProbeCut { .. } | LeafState::Unknown { .. } => {
+            Badge::Planned
+        }
         LeafState::Probing { .. } | LeafState::Probed { .. } => Badge::Running,
         LeafState::NoChange { .. } => Badge::Ok,
         LeafState::Changed { .. } => Badge::Changed,

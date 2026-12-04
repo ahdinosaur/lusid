@@ -213,6 +213,12 @@ impl ResourceType for FlatpakRemote {
     type State = FlatpakRemoteState;
     type StateError = FlatpakRemoteStateError;
 
+    /// The probe starts `flatpak`. An installation that is not set up is no
+    /// such case: the probe answers `Absent` for it.
+    fn cannot_probe_yet(error: &Self::StateError) -> bool {
+        matches!(error, FlatpakRemoteStateError::Command(error) if error.program_not_found())
+    }
+
     /// Probe via `flatpak remotes [--user|--system] --columns=name,url`.
     /// Output is tab-separated, no header when stdout is non-tty (which is
     /// always our case under `Command`). We parse line-by-line and look for
@@ -591,5 +597,19 @@ mod key_tests {
             agreement(present(url), absent()),
             [format!("{key} differs")]
         );
+    }
+}
+
+#[cfg(test)]
+mod unknown_tests {
+    use super::*;
+    use crate::probe::cannot_probe_yet_without_its_program;
+
+    #[tokio::test]
+    async fn a_flatpak_remote_atom_cannot_be_probed_yet_where_flatpak_is_not_there() {
+        cannot_probe_yet_without_its_program(|error| {
+            FlatpakRemote::cannot_probe_yet(&error.into())
+        })
+        .await;
     }
 }

@@ -129,10 +129,11 @@ Anything that needs root wraps its command in `Command::sudo()`. Only escalate w
 2. Implement `ResourceType` for a zero-sized marker (`struct MyResource;`).
 3. Give its atoms a [key](./reference/resources.md#keys) in `ResourceType::key`, with a test beside it that holds the key of each kind of atom the type makes. [`resource/README.md`](../resource/README.md) says what goes into one.
 4. Derive `PartialEq` and `Eq` on its atom, with a test that holds when two atoms of one key [agree](./reference/resources.md#two-items-one-key).
-5. Add a variant to each of `ResourceParams`, `Resource`, `ResourceState`, `ResourceStateError`, `ResourceChange` in `resource/src/lib.rs`.
-6. Thread it through the match arms in `resource/src/lib.rs`, `Resource::key` among them.
-7. Register the module in `plan/src/resource.rs` so plans can reference `@resource/<id>`.
-8. Document it in [`docs/reference/resources.md`](./reference/resources.md), with its row in the table of keys and in the table of what two atoms compare.
+5. Say when its atom [cannot be probed yet](./reference/resources.md#probes-a-preview-cannot-make-yet) in `ResourceType::cannot_probe_yet`, with a test for each case in which it says so. [`resource/README.md`](../resource/README.md) says what the answer is read from.
+6. Add a variant to each of `ResourceParams`, `Resource`, `ResourceState`, `ResourceStateError`, `ResourceChange` in `resource/src/lib.rs`.
+7. Thread it through the match arms in `resource/src/lib.rs`, `Resource::key` and `ResourceStateError::cannot_probe_yet` among them.
+8. Register the module in `plan/src/resource.rs` so plans can reference `@resource/<id>`.
+9. Document it in [`docs/reference/resources.md`](./reference/resources.md), with its row in the table of keys, in the table of what two atoms compare, and in the table of what each probe does where what it rests on is not there.
 
 If the resource needs new operation types, follow the same pattern in `operation/`.
 

@@ -554,6 +554,12 @@ impl ResourceType for Directory {
     type State = DirectoryState;
     type StateError = DirectoryStateError;
 
+    /// The probe reads the file system itself, and starts a program only
+    /// under `sudo: true`: `sudo`.
+    fn cannot_probe_yet(error: &Self::StateError) -> bool {
+        matches!(error, DirectoryStateError::Probe(error) if error.program_not_found())
+    }
+
     async fn state(
         _ctx: &mut Context,
         resource: &Self::Resource,
@@ -1371,5 +1377,19 @@ mod key_tests {
             agreement(sourced("/plan/www"), sourced("/plan/www")),
             ["directory:/srv/www agrees"]
         );
+    }
+}
+
+#[cfg(test)]
+mod unknown_tests {
+    use super::*;
+    use crate::probe::cannot_probe_yet_without_its_program;
+
+    #[tokio::test]
+    async fn a_directory_atom_under_sudo_cannot_be_probed_yet_where_sudo_is_not_there() {
+        cannot_probe_yet_without_its_program(|error| {
+            Directory::cannot_probe_yet(&ProbeError::from(error).into())
+        })
+        .await;
     }
 }

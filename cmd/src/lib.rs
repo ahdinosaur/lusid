@@ -75,6 +75,24 @@ pub enum CommandError {
     NoStdin,
 }
 
+impl CommandError {
+    /// Whether the command was never started because its program is not on
+    /// this machine: no file at its path, or none of its name on `PATH`.
+    /// The answer is read from the error the system gave the spawn, and
+    /// from no message. Two more starts fail the same way: a command told
+    /// to start in a directory that is not there, and a script whose `#!`
+    /// line names an interpreter that is not there.
+    ///
+    /// A command under `sudo` starts `sudo`, so this says whether `sudo` is
+    /// there, and nothing of the program `sudo` was to run.
+    pub fn program_not_found(&self) -> bool {
+        matches!(
+            self,
+            CommandError::Spawn { error, .. } if error.kind() == std::io::ErrorKind::NotFound
+        )
+    }
+}
+
 #[derive(Debug)]
 pub struct Command {
     cmd: BaseCommand,
@@ -426,6 +444,25 @@ mod tests {
             Command::new("lusid").arg("-a").arg("-b").to_string(),
             "lusid -a -b"
         )
+    }
+
+    #[tokio::test]
+    async fn a_program_that_is_not_there_is_told_from_one_that_ran_and_failed() {
+        for program in [
+            "lusid-test-no-such-program",
+            "/lusid-test-no-such-dir/program",
+        ] {
+            let error = Command::new(program).run().await.expect_err(program);
+            assert!(error.program_not_found(), "{program}: {error}");
+        }
+
+        let mut nowhere = Command::new("true");
+        nowhere.current_dir("/lusid-test-no-such-dir");
+        let error = nowhere.run().await.expect_err("it has nowhere to start");
+        assert!(error.program_not_found(), "{error}");
+
+        let failed = Command::new("false").run().await.expect_err("it exits 1");
+        assert!(!failed.program_not_found(), "{failed}");
     }
 
     /// Regression: pre-fix, `run`/`outcome`/`handle` awaited `child.wait()`

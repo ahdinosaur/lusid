@@ -201,6 +201,11 @@ impl ResourceType for Group {
     type State = GroupState;
     type StateError = GroupStateError;
 
+    /// The probe starts `getent`.
+    fn cannot_probe_yet(error: &Self::StateError) -> bool {
+        matches!(error, GroupStateError::Command(error) if error.program_not_found())
+    }
+
     async fn state(
         _ctx: &mut Context,
         resource: &Self::Resource,
@@ -469,5 +474,16 @@ mod key_tests {
             ["group:deploy differs"]
         );
         assert_eq!(agreement(plain(), absent), ["group:deploy differs"]);
+    }
+}
+
+#[cfg(test)]
+mod unknown_tests {
+    use super::*;
+    use crate::probe::cannot_probe_yet_without_its_program;
+
+    #[tokio::test]
+    async fn a_group_atom_cannot_be_probed_yet_where_getent_is_not_there() {
+        cannot_probe_yet_without_its_program(|error| Group::cannot_probe_yet(&error.into())).await;
     }
 }

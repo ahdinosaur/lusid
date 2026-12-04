@@ -157,6 +157,11 @@ impl ResourceType for Secret {
     type State = FileState;
     type StateError = FileStateError;
 
+    /// A secret's atoms are file atoms, probed as a file's are.
+    fn cannot_probe_yet(error: &Self::StateError) -> bool {
+        File::cannot_probe_yet(error)
+    }
+
     async fn state(
         ctx: &mut Context,
         resource: &Self::Resource,
@@ -250,5 +255,19 @@ mod key_tests {
             sudo: false,
         });
         assert_eq!(agreement(plain(), file), [format!("{content} differs")]);
+    }
+}
+
+#[cfg(test)]
+mod unknown_tests {
+    use super::*;
+    use crate::probe::{ProbeError, cannot_probe_yet_without_its_program};
+
+    #[tokio::test]
+    async fn a_secret_atom_under_sudo_cannot_be_probed_yet_where_sudo_is_not_there() {
+        cannot_probe_yet_without_its_program(|error| {
+            Secret::cannot_probe_yet(&ProbeError::from(error).into())
+        })
+        .await;
     }
 }

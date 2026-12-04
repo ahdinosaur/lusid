@@ -105,7 +105,7 @@ pub use reader::{StreamError, StreamReader};
 /// before would misread or refuse: an event added, or an event or a field
 /// renamed, removed or given another meaning. A [`StreamReader`] refuses an
 /// event it does not know, and skips a field it does not know.
-pub const STREAM_VERSION: u32 = 7;
+pub const STREAM_VERSION: u32 = 8;
 
 /// One line of the stream: an event, and its place in the run's stream.
 ///
@@ -517,9 +517,14 @@ impl OperationView {
 /// ```text
 /// Planned -> Probing -> Probed -> NoChange   (terminal)
 ///                  |         \-> Changed { ops: None } -> Changed { ops: Some } -> Failed   (terminal)
+///                  |-> Unknown       (terminal)
 ///                  |-> ProbeFailed   (terminal)
 ///                  \-> ProbeCut      (terminal)
 /// ```
+///
+/// An atom that cannot be probed yet has no event of its own either. A
+/// preview's [`AppUpdate::ChangeSet`] answers unknown for it, and that
+/// event moves it from `Probing` to `Unknown`.
 ///
 /// A probe has no event for its failure. The final event,
 /// [`AppUpdate::RunEnded`], ends every probe still out: the atom its error
@@ -579,6 +584,12 @@ pub enum LeafState {
     ProbeCut {
         resource: Resource,
     },
+    /// The atom cannot be probed until something it requires is there, and
+    /// a preview's change set answers unknown for it. No state was read,
+    /// so there is no change and no operation to show.
+    Unknown {
+        resource: Resource,
+    },
 }
 
 impl LeafState {
@@ -594,6 +605,7 @@ impl LeafState {
             LeafState::Failed { .. } => "Failed",
             LeafState::ProbeFailed { .. } => "ProbeFailed",
             LeafState::ProbeCut { .. } => "ProbeCut",
+            LeafState::Unknown { .. } => "Unknown",
         }
     }
 
@@ -606,7 +618,8 @@ impl LeafState {
             | LeafState::Changed { resource, .. }
             | LeafState::Failed { resource, .. }
             | LeafState::ProbeFailed { resource, .. }
-            | LeafState::ProbeCut { resource } => resource,
+            | LeafState::ProbeCut { resource }
+            | LeafState::Unknown { resource } => resource,
         }
     }
 }
@@ -922,7 +935,7 @@ pub enum AppViewError {
     #[error(
         "event {event} names the atom {atom}, but the resources tree holds no atom of that key"
     )]
-    UnknownAtom { event: &'static str, atom: AtomKey },
+    NoSuchAtom { event: &'static str, atom: AtomKey },
 
     /// An event asks of an atom a step that its state does not allow. See
     /// [`LeafState`].
@@ -1142,6 +1155,15 @@ impl AppView {
                 for atom in answered.chain(fired_by) {
                     self.leaf_index("ChangeSet", atom)?;
                 }
+                // An unknown answer is how the probe of its atom ended.
+                for answer in change_set.answers().iter().filter(|a| a.is_unknown()) {
+                    self.transition_leaf("ChangeSet", &answer.atom, |prev| match prev {
+                        LeafState::Probing { resource } => Ok(LeafState::Unknown {
+                            resource: resource.clone(),
+                        }),
+                        other => Err(other.name()),
+                    })?;
+                }
                 self.change_set = Some(change_set);
             }
 
@@ -1187,7 +1209,7 @@ impl AppView {
             })?;
         resources
             .index_of(atom)
-            .ok_or_else(|| AppViewError::UnknownAtom {
+            .ok_or_else(|| AppViewError::NoSuchAtom {
                 event,
                 atom: atom.clone(),
             })
@@ -1236,8 +1258,10 @@ impl AppView {
             | LeafState::ProbeFailed { .. } => {
                 self.last_activity_atom = Some(index);
             }
-            LeafState::Planned { .. } | LeafState::NoChange { .. } | LeafState::ProbeCut { .. } => {
-            }
+            LeafState::Planned { .. }
+            | LeafState::NoChange { .. }
+            | LeafState::ProbeCut { .. }
+            | LeafState::Unknown { .. } => {}
         }
         *state = next;
         Ok(())
@@ -1368,7 +1392,9 @@ impl AppView {
                 LeafState::Changed { ops: Some(_), .. } | LeafState::Failed { .. } => {
                     has_ops = true
                 }
-                LeafState::NoChange { .. } | LeafState::Changed { ops: None, .. } => {
+                LeafState::NoChange { .. }
+                | LeafState::Changed { ops: None, .. }
+                | LeafState::Unknown { .. } => {
                     has_resolved = true;
                 }
                 LeafState::Probing { .. } | LeafState::Probed { .. } => has_probing = true,
@@ -1400,14 +1426,15 @@ impl AppView {
     }
 
     /// Project per-leaf probe progress: `NotStarted` -> `Started` -> the
-    /// probed state value. A probe that failed or was cut short read no
-    /// state, and is `NotStarted` again.
+    /// probed state value. A probe that failed, was cut short or cannot be
+    /// made yet read no state, and is `NotStarted` again.
     pub fn resource_states_view(&self) -> Option<ProjectedTree<ResourceState>> {
         let tree = self.resources.as_ref()?;
         Some(project(tree, |state| match state {
             LeafState::Planned { .. }
             | LeafState::ProbeFailed { .. }
-            | LeafState::ProbeCut { .. } => Some(Lifecycle::NotStarted),
+            | LeafState::ProbeCut { .. }
+            | LeafState::Unknown { .. } => Some(Lifecycle::NotStarted),
             LeafState::Probing { .. } => Some(Lifecycle::Started),
             LeafState::Probed { state, .. }
             | LeafState::NoChange { state, .. }
@@ -1425,7 +1452,8 @@ impl AppView {
             | LeafState::Probing { .. }
             | LeafState::Probed { .. }
             | LeafState::ProbeFailed { .. }
-            | LeafState::ProbeCut { .. } => Some(Lifecycle::NotStarted),
+            | LeafState::ProbeCut { .. }
+            | LeafState::Unknown { .. } => Some(Lifecycle::NotStarted),
             LeafState::NoChange { .. } => None,
             LeafState::Changed { change, .. } | LeafState::Failed { change, .. } => {
                 Some(Lifecycle::Complete(change.clone()))
@@ -1815,7 +1843,7 @@ mod tests {
             })
             .unwrap_err();
         assert!(
-            matches!(&err, AppViewError::UnknownAtom { atom, .. } if *atom == key("/nowhere")),
+            matches!(&err, AppViewError::NoSuchAtom { atom, .. } if *atom == key("/nowhere")),
             "got {err:?}"
         );
         assert_eq!(
@@ -2643,7 +2671,7 @@ mod tests {
         assert!(
             matches!(
                 &err,
-                AppViewError::UnknownAtom { event: "PipelineInfo", atom } if *atom == key("/nowhere")
+                AppViewError::NoSuchAtom { event: "PipelineInfo", atom } if *atom == key("/nowhere")
             ),
             "got {err:?}"
         );
@@ -2657,10 +2685,15 @@ mod tests {
     /// The answer of a preview for the atom [`resource_leaf`] makes for
     /// `path`, which stands as the plan wants it.
     fn stands(path: &str) -> AtomAnswer {
+        AtomAnswer::new(&atom_of(path), false, None)
+    }
+
+    /// The atom [`resource_leaf`] makes for `path`.
+    fn atom_of(path: &str) -> Atom {
         let PlanTree::Leaf { node: atom, .. } = resource_leaf(path) else {
             unreachable!("`resource_leaf` makes a leaf");
         };
-        AtomAnswer::new(&atom, false, None)
+        atom
     }
 
     #[test]
@@ -2675,6 +2708,54 @@ mod tests {
         let kept = v.change_set.expect("the view keeps the change set");
         assert_eq!(kept.digest(), digest);
         assert_eq!(kept.answers().len(), 2);
+    }
+
+    /// The answer of a preview for the atom [`resource_leaf`] makes for
+    /// `path`, which cannot be probed yet.
+    fn unknown(path: &str) -> AtomAnswer {
+        AtomAnswer::unknown(&atom_of(path), true)
+    }
+
+    /// An atom that cannot be probed yet has no event of its own: its
+    /// probe starts, and the change set says how it ended.
+    #[test]
+    fn a_change_set_ends_the_probe_of_each_atom_it_answers_unknown_for() {
+        let v = app_view_with_two_leaves()
+            .update(AppUpdate::ResourceStatesNodeStart { atom: key("/b") })
+            .unwrap()
+            .update(AppUpdate::ChangeSet(ChangeSet::new(
+                vec![stands("/a"), unknown("/b")],
+                vec![],
+            )))
+            .unwrap();
+        assert!(matches!(leaf_state(&v, 2), LeafState::Unknown { .. }));
+
+        let v = v
+            .update(AppUpdate::RunEnded(RunEnding::Succeeded {
+                had_changes: false,
+            }))
+            .unwrap();
+        // The final event cuts no probe: none is still out.
+        assert!(matches!(leaf_state(&v, 2), LeafState::Unknown { .. }));
+
+        // A probe that never started did not end as unknown.
+        let err = app_view_with_two_leaves()
+            .update(AppUpdate::ChangeSet(ChangeSet::new(
+                vec![unknown("/b")],
+                vec![],
+            )))
+            .unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                AppViewError::InvalidLeafTransition {
+                    event: "ChangeSet",
+                    state: "Planned",
+                    ..
+                }
+            ),
+            "got {err:?}"
+        );
     }
 
     #[test]
@@ -2695,7 +2776,7 @@ mod tests {
             assert!(
                 matches!(
                     &err,
-                    AppViewError::UnknownAtom { event: "ChangeSet", atom } if *atom == key("/nowhere")
+                    AppViewError::NoSuchAtom { event: "ChangeSet", atom } if *atom == key("/nowhere")
                 ),
                 "got {err:?}"
             );

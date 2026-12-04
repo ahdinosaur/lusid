@@ -106,7 +106,40 @@ What the atoms of each type compare:
 | `systemd` | `enabled` and `active`. |
 | `user` | `state`, then every field of a present account, or `remove_home` where absent. |
 
-Two items that agree stay two atoms: each is probed, and each is applied where it differs from the machine.
+Two items that agree are one atom: it is probed once, and applied once where it differs from the machine.
+
+## Probes a preview cannot make yet
+
+A [preview](./cli.md#preview) probes every atom before anything is applied. A probe may then need something that an earlier item of the plan is still to put on the machine: a `flatpak` item's probe runs `flatpak`, which an `apt` item of the same plan installs.
+
+Such an atom is **unknown** in the preview's change set, where both of these hold:
+
+- Its resource type says so, from what the probe met: a program the probe starts is not on the machine. The table below has each type.
+- Something the atom [requires](../concepts/dependencies.md) is still to be applied: an atom it requires would change or is unknown itself, or requires one that is, however far back.
+
+So give the item its order: an item whose probe runs a program that another item installs `requires` that item.
+
+- An atom whose probe can answer is never unknown. Its change is predicted from what is on the machine now, and marked `follows_a_change`.
+- Where nothing the atom requires is still to be applied, nothing in the plan can put the missing thing there. The probe has failed, and the preview fails as an apply does.
+- A probe that fails any other way has failed, whatever its atom requires. A program that started and then failed is never read for why.
+- An apply probes an atom once what it requires has been applied, so no atom is unknown in an apply.
+
+What each type's probe does where what it rests on is not there:
+
+| Resource | Its probe | Its atom can be unknown where |
+| --- | --- | --- |
+| `apt` | Runs `dpkg-query`. A package that is not installed is an answer. | `dpkg-query` is not on the machine. |
+| `apt-repo` | Reads the sources file and the key file. A file that is not there is an answer. | Never. |
+| `aur`, `pacman` | Runs `pacman`. A package that is not installed is an answer. | `pacman` is not on the machine. |
+| `command` | Runs `is_installed`. A non-zero exit is an answer: not installed. With no `is_installed` it runs nothing. | The program `is_installed` names is not on the machine. Under `sudo: true` it is `sudo` that must be there, and a program that is not reads as not installed. |
+| `directory`, `file`, `secret` | Reads the file system. A path that is not there is an answer, for the thing and for its mode and its owners. Under `sudo: true` each read runs under `sudo`. | Under `sudo: true`, `sudo` is not on the machine. Otherwise never. |
+| `flatpak` | Runs `flatpak`. An application that is not installed is an answer. | `flatpak` is not on the machine. |
+| `flatpak-remote` | Runs `flatpak`. An installation that is not set up is an answer: the remote is absent. | `flatpak` is not on the machine. |
+| `git` | Where the checkout's directory is not there, answers absent and runs nothing. Otherwise runs `git`. | The directory is there, and `git` is not on the machine. |
+| `group` | Runs `getent`. A group that is not there is an answer. | `getent` is not on the machine. |
+| `podman`, `podman-compose` | Runs `podman`, and reads any non-zero exit as absent. Under `sudo: true` it runs under `sudo`, where a `podman` that is not there reads as absent too. | `podman` is not on the machine, or `sudo` under `sudo: true`. |
+| `systemd` | Runs `systemctl`. A unit that is not there is an answer: disabled and inactive. | `systemctl` is not on the machine. |
+| `user` | Runs `getent`, and `id` for an account that is there. An account that is not there is an answer. | `getent` or `id` is not on the machine. |
 
 ---
 

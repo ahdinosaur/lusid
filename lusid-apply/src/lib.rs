@@ -14,7 +14,7 @@
 //! sequence number, and the last line is the final event,
 //! [`AppUpdate::RunEnded`], on every ending.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::LazyLock;
 
@@ -22,7 +22,7 @@ use lusid_apply_stdio::{
     AckAction, AppUpdate, ConflictPlace, RunEnding, RunError, RunErrorKind, STREAM_VERSION,
     Sequenced, SourcePosition, SourceSpan,
 };
-use lusid_causality::{EpochError, compute_epochs};
+use lusid_causality::{EpochError, compute_epochs, compute_requirements};
 use lusid_ctx::{Context, ContextError};
 use lusid_operation::{Operation, OperationApplyError};
 use lusid_params::ParamsContext;
@@ -546,6 +546,18 @@ async fn run(options: ApplyOptions) -> Result<bool, ApplyError> {
     // index is the core's address for an atom and goes on no event: the
     // stream names an atom by its key.
     let indexed_atoms: PlanTree<(usize, Atom)> = enumerate_atoms(atoms.clone());
+    // What each atom requires directly, by the same edges as the epochs.
+    // A preview reads it to tell an atom that cannot be probed yet from
+    // one whose probe has failed.
+    let requires: HashMap<usize, BTreeSet<usize>> = compute_requirements(
+        indexed_atoms
+            .clone()
+            .map(|(index, _)| index)
+            .map_meta(PlanMeta::to_causality),
+    )?
+    .into_iter()
+    .map(|(atom, required)| (atom, required.into_iter().collect()))
+    .collect();
     let atom_epochs = compute_epochs(indexed_atoms.map(Some).map_meta(PlanMeta::to_causality))?;
     let epochs_count = atom_epochs.len();
     info!(epochs = epochs_count, "scheduled resource epochs");
@@ -577,7 +589,7 @@ async fn run(options: ApplyOptions) -> Result<bool, ApplyError> {
 
     // From here the core decides and the driver does. The plan is loaded
     // and planned, so nothing below reads a plan file.
-    let (run, opening) = Run::start(atoms, atom_epochs, writes);
+    let (run, opening) = Run::start(atoms, atom_epochs, requires, writes);
     // Per-epoch confirm: a reader over stdin that produces one [`AckAction`]
     // per `EpochReady`. With `yes` no line is read.
     let mut ack_reader = AckReader::new(yes);
@@ -701,11 +713,16 @@ where
 }
 
 /// Make the probes of one epoch together, and return what to feed the
-/// core: every atom's state, or the first failure alone. Each probe's start
+/// core: every atom's answer, or the first failure alone. Each probe's start
 /// event is written as that probe starts. The join returns at the first
 /// probe that fails and drops the rest, so the core hears of no other, and
 /// a probe the join never started is never said to have started. `Err` is
 /// a start event that could not be written.
+///
+/// One failure does not end the join: that of a probe the core marked
+/// [`Probe::may_be_unknown`], where the atom's type says the atom cannot
+/// be probed yet. It is an answer, fed back with the rest, and the core
+/// makes the atom unknown.
 async fn probe_together<F>(probes: Vec<Probe>, ctx: &Context) -> Result<Vec<Input<F>>, ApplyError> {
     /// Why one probe ended the join.
     enum Cut {
@@ -726,11 +743,20 @@ async fn probe_together<F>(probes: Vec<Probe>, ctx: &Context) -> Result<Vec<Inpu
             let Probe {
                 atom,
                 resource,
+                may_be_unknown,
                 started,
             } = probe;
             emit(started).await.map_err(Cut::Unsent)?;
             match resource.state(&mut ctx).await {
-                Ok(state) => Ok((atom, state)),
+                Ok(state) => Ok((atom, Ok(state))),
+                Err(error) if may_be_unknown && error.cannot_probe_yet() => {
+                    debug!(
+                        %resource,
+                        %error,
+                        "an atom cannot be probed until what it requires is applied"
+                    );
+                    Ok((atom, Err(error)))
+                }
                 Err(error) => Err(Cut::Failed { atom, error }),
             }
         }
@@ -738,10 +764,7 @@ async fn probe_together<F>(probes: Vec<Probe>, ctx: &Context) -> Result<Vec<Inpu
     match futures_util::future::try_join_all(probing).await {
         Ok(probed) => Ok(probed
             .into_iter()
-            .map(|(atom, state)| Input::Probed {
-                atom,
-                found: Ok(state),
-            })
+            .map(|(atom, found)| Input::Probed { atom, found })
             .collect()),
         Err(Cut::Failed { atom, error }) => Ok(vec![Input::Probed {
             atom,

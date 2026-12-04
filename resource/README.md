@@ -30,9 +30,14 @@ Every atom has a key, an [`AtomKey`](./src/key.rs): its resource type, what name
    - Each atom beyond the thing itself takes an aspect.
    - A location comes from a `target-path` field, which is spelled one way.
 4. Derive `PartialEq` and `Eq` on its atom, with a test beside the key's that holds when two atoms of one key agree. Two atoms of one key that are not equal are a key conflict, so an atom holds only what its item asks and how the thing is reached.
-5. Add a variant to each of: `ResourceParams`, `Resource`, `ResourceState`, `ResourceStateError`, `ResourceChange`.
-6. Thread it through the match arms in `src/lib.rs`, `Resource::key` among them.
-7. Register the module in [`lusid-plan`](../plan) so plans can reference `@resource/<id>`.
+5. Say when its atom cannot be probed yet, in `ResourceType::cannot_probe_yet`, with a test beside it for each case in which it says so:
+   - It is true of a probe's error that says something the atom rests on is not on the machine, such as the program the probe starts: `CommandError::program_not_found`.
+   - It reads the error's variants and never a message's text. Where only a message could tell, it says no, and the probe has failed.
+   - A probe that can answer for a machine without the thing answers, with a state, and returns no error.
+   - It decides nothing more. The run makes the atom unknown only in a preview, and only where something the atom requires is still to be applied.
+6. Add a variant to each of: `ResourceParams`, `Resource`, `ResourceState`, `ResourceStateError`, `ResourceChange`.
+7. Thread it through the match arms in `src/lib.rs`, `Resource::key` and `ResourceStateError::cannot_probe_yet` among them.
+8. Register the module in [`lusid-plan`](../plan) so plans can reference `@resource/<id>`.
 
 ## Notes
 

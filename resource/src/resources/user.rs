@@ -289,6 +289,11 @@ impl ResourceType for User {
     type State = UserState;
     type StateError = UserStateError;
 
+    /// The probe starts `getent`, and `id` for a user that is there.
+    fn cannot_probe_yet(error: &Self::StateError) -> bool {
+        matches!(error, UserStateError::Command(error) if error.program_not_found())
+    }
+
     async fn state(
         _ctx: &mut Context,
         resource: &Self::Resource,
@@ -655,5 +660,16 @@ mod key_tests {
             agreement(absent(None), absent(Some(true))),
             ["user:deploy differs"]
         );
+    }
+}
+
+#[cfg(test)]
+mod unknown_tests {
+    use super::*;
+    use crate::probe::cannot_probe_yet_without_its_program;
+
+    #[tokio::test]
+    async fn a_user_atom_cannot_be_probed_yet_where_getent_or_id_is_not_there() {
+        cannot_probe_yet_without_its_program(|error| User::cannot_probe_yet(&error.into())).await;
     }
 }

@@ -369,6 +369,12 @@ impl ResourceType for Podman {
     type State = PodmanState;
     type StateError = PodmanStateError;
 
+    /// The probe starts `podman`, or `sudo` under `sudo: true`. Under `sudo`
+    /// a `podman` that is not there reads as a container that is absent.
+    fn cannot_probe_yet(error: &Self::StateError) -> bool {
+        matches!(error, PodmanStateError::Command(error) if error.program_not_found())
+    }
+
     async fn state(
         _ctx: &mut Context,
         resource: &Self::Resource,
@@ -1295,5 +1301,16 @@ mod key_tests {
             [format!("{key} differs")]
         );
         assert_eq!(agreement(plain(), absent), [format!("{key} differs")]);
+    }
+}
+
+#[cfg(test)]
+mod unknown_tests {
+    use super::*;
+    use crate::probe::cannot_probe_yet_without_its_program;
+
+    #[tokio::test]
+    async fn a_podman_atom_cannot_be_probed_yet_where_podman_is_not_there() {
+        cannot_probe_yet_without_its_program(|error| Podman::cannot_probe_yet(&error.into())).await;
     }
 }

@@ -70,6 +70,32 @@ pub enum ProbeError {
     NonUtf8EntryName { path: PathBuf, name: String },
 }
 
+impl ProbeError {
+    /// Whether the probe's command was never started because its program
+    /// is not on this machine. A probe starts one only under `sudo`, and
+    /// that program is `sudo`.
+    pub fn program_not_found(&self) -> bool {
+        matches!(self, ProbeError::Command(error) if error.program_not_found())
+    }
+}
+
+/// Holds a type's `cannot_probe_yet` over the two ways a probe's command
+/// ends badly: `says` is true of a command whose program is on no machine,
+/// and false of one that ran and exited non-zero.
+#[cfg(test)]
+pub(crate) async fn cannot_probe_yet_without_its_program(says: impl Fn(CommandError) -> bool) {
+    let missing = Command::new("lusid-test-no-such-program")
+        .run()
+        .await
+        .expect_err("the program is on no machine");
+    assert!(says(missing), "a program that is not there");
+    let failed = Command::new("false")
+        .run()
+        .await
+        .expect_err("`false` exits 1");
+    assert!(!says(failed), "a program that ran and failed");
+}
+
 /// Does `path` exist?
 ///
 /// Sudo path uses `sudo -n sh -c 'if test -e "$0"; then printf Y; else

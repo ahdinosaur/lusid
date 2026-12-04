@@ -176,6 +176,12 @@ impl ResourceType for Systemd {
     type State = SystemdState;
     type StateError = SystemdStateError;
 
+    /// The probe starts `systemctl`. A unit that is not there is no such
+    /// case: the probe answers disabled and inactive for it.
+    fn cannot_probe_yet(error: &Self::StateError) -> bool {
+        matches!(error, SystemdStateError::Command(error) if error.program_not_found())
+    }
+
     async fn state(
         _ctx: &mut Context,
         resource: &Self::Resource,
@@ -400,5 +406,17 @@ mod key_tests {
             agreement(unit(Some(true), Some(true)), unit(Some(true), Some(false))),
             [format!("{key} differs")]
         );
+    }
+}
+
+#[cfg(test)]
+mod unknown_tests {
+    use super::*;
+    use crate::probe::cannot_probe_yet_without_its_program;
+
+    #[tokio::test]
+    async fn a_systemd_atom_cannot_be_probed_yet_where_systemctl_is_not_there() {
+        cannot_probe_yet_without_its_program(|error| Systemd::cannot_probe_yet(&error.into()))
+            .await;
     }
 }

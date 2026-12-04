@@ -32,7 +32,7 @@ The examples below show the `event` alone.
 The first line of every stream is the version:
 
 ```json
-{"seq":0,"event":{"StreamVersion":{"version":7}}}
+{"seq":0,"event":{"StreamVersion":{"version":8}}}
 ```
 
 `version` is [`STREAM_VERSION`](src/lib.rs), a whole number. It goes up by
@@ -189,6 +189,8 @@ Outline:
    [The change set](#the-change-set), and then the final event (5). A
    preview that fails sends no `ChangeSet`.
 
+   A preview's atom that cannot be probed yet is sent `ResourceStatesNodeStart` and no event more: it has no state, so (a) has no answer for it, and (b) and (c) nothing to say. The change set answers `Unknown` for it.
+
 5. `RunEnded`, the final event. It is the last line of every run's stream,
    written once, and says how the run ended:
 
@@ -284,11 +286,10 @@ keys:
 - `atom` is the atom's key and `paths` its paths, as the tree holds them.
 - `resource_type` is the type of the key, as a plan names it after
   `@resource/`.
-- `answer` is `{"NoChange":{}}` for an atom that is as the plan wants it,
-  and `{"Change":{"kind":...,"change":...}}` for one that would change.
-  `kind` is `Added`, `Removed` or `Modified`. `change` is the change
-  itself, as `ResourceChangesNode` (4b) holds it for the atom. A secret's
-  content is redacted in it, to its length and its hash.
+- `answer` is one of three:
+  - `{"NoChange":{}}` for an atom that is as the plan wants it.
+  - `{"Change":{"kind":...,"change":...}}` for one that would change. `kind` is `Added`, `Removed` or `Modified`. `change` is the change itself, as `ResourceChangesNode` (4b) holds it for the atom. A secret's content is redacted in it, to its length and its hash.
+  - `{"Unknown":{}}` for one the preview could not probe, with no kind and no change. The atom's probe needs something that is not on the machine yet, such as a program it starts, and something the atom requires is still to be applied: an atom it requires would change or is unknown itself, or requires one that is. An apply probes the atom once that is applied. The [resources reference](../docs/reference/resources.md#probes-a-preview-cannot-make-yet) says when each type's atom can be unknown.
 - `follows_a_change` says whether an apply would probe this atom
   after it has made a change: the atom is in a later resource epoch than an
   atom that would change. The preview probed it before that change, so its
@@ -300,6 +301,8 @@ keys:
 `handlers` holds one entry for each plan item whose `on_change` would
 fire, in the order of the items' paths. An item none of whose atoms would
 change has no entry.
+
+An atom that is unknown fires nothing here: whether its item's handlers fire is known once an apply has probed it.
 
 ```json
 {"item":"web/conf","atoms":["file:/etc/nginx/nginx.conf"],"operations":[{"Systemd":{"Reload":{"name":"nginx","user":false}}}]}
@@ -340,7 +343,7 @@ once.
 A leaf keeps its atom's key and its paths beside its state. The view looks
 each event's atom up by its key, and refuses, with an `AppViewError`:
 
-- `UnknownAtom`: an event that names a key the tree does not hold. The
+- `NoSuchAtom`: an event that names a key the tree does not hold. The
   error names the event and the key.
 - `KeyNamesTwoAtoms`: a tree in which one key names two leaves.
 - `NoResourcesTree`: an event that names an atom before the tree.
@@ -359,6 +362,8 @@ it is folded. Both of these are terminal and only reachable from `Probing`:
   probe was started and never answered, so its state is not known, and it
   is not failed.
 
+A preview's `ChangeSet` ends a probe too. An atom it answers `Unknown` for goes from `Probing` to `Unknown`, which is terminal: no state was read. A change set that answers `Unknown` for an atom in any other state is an invalid transition.
+
 The TUI navigates four per-stage projections (resources / states / changes /
 operations) of the leaf states, built on demand by
 [`AppView::resources_view`](src/lib.rs) and friends. Each projection is a
@@ -367,7 +372,7 @@ ratatui text by calling `lusid_render::Render::render`.
 
 `AppView::change_set` holds a preview's change set once `ChangeSet` is
 folded, and nothing in any other run. The view refuses a change set that
-names a key the tree does not hold, as `UnknownAtom`.
+names a key the tree does not hold, as `NoSuchAtom`.
 
 `AppView::ending` holds how the run ended once `RunEnded` is folded, with
 the error of a failed run. The view cannot see its stream end: the

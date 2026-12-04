@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
     fmt::Debug,
     hash::Hash,
 };
@@ -29,37 +29,28 @@ pub enum EpochError<NodeId> {
     },
 }
 
-/// Flatten a causality tree into topologically-sorted dependency layers (epochs).
-///
-/// Uses Kahn's algorithm. Each returned epoch is a `Vec<Node>` whose members have no
-/// remaining dependencies within the graph, so they can be applied concurrently.
-///
-/// # Semantics
-///
-/// - Branch-level `requires` / `required_by` / `id` / `answers_to` flow down to every
-///   descendant leaf.
-/// - An id names every leaf under the branch that has it, the leaf that has it, and
-///   every leaf that answers to it.
-/// - Leaves wrapped in `None` are carried through the dependency graph (for their id
-///   references) but dropped from the output - useful as pure "marker" nodes.
-/// - Returns an empty epoch-free output if the input tree has no leaves.
-///
-/// # Errors
-///
-/// - [`EpochError::DuplicateId`] if any `id` appears twice across the tree.
-/// - [`EpochError::UnknownRequiresRef`] / [`EpochError::UnknownRequiredByRef`] if a
-///   `requires` / `required_by` entry references an id that no node has or answers to.
-/// - [`EpochError::CycleDetected`] if the dependency graph contains a cycle.
-pub fn compute_epochs<Node, NodeId>(
-    tree: CausalityTree<Option<Node>, NodeId>,
-) -> Result<Vec<Vec<Node>>, EpochError<NodeId>>
+/// The dependency graph of a tree's leaves. A leaf is named by its place among
+/// the tree's leaves, counted from 0 in the tree's order.
+struct Graph<Leaf> {
+    leaves: Vec<Leaf>,
+    /// For each leaf, the leaves that wait on it, an edge listed once each time
+    /// it is declared.
+    outgoing: Vec<Vec<usize>>,
+    /// For each leaf, how many edges it waits on.
+    indegree: Vec<usize>,
+}
+
+/// Read the dependency graph off `tree`: resolve every `requires` and
+/// `required_by` to the leaves its id names.
+fn build_graph<Leaf, NodeId>(
+    tree: CausalityTree<Leaf, NodeId>,
+) -> Result<Graph<Leaf>, EpochError<NodeId>>
 where
-    Node: Debug + Clone,
-    NodeId: Debug + Clone + Eq + Hash,
+    NodeId: Clone + Eq + Hash,
 {
     #[derive(Debug)]
-    struct CollectedLeaf<Node, NodeId> {
-        node: Option<Node>,
+    struct CollectedLeaf<Leaf, NodeId> {
+        node: Leaf,
         requires: Vec<NodeId>,
         required_by: Vec<NodeId>,
     }
@@ -69,7 +60,7 @@ where
     // `id_to_leaves` records which leaf indices a given id refers to; for branch ids
     // this is the set of all descendant leaves. A leaf that answers to an id is in
     // that id's set too.
-    struct Walk<Node, NodeId> {
+    struct Walk<Leaf, NodeId> {
         // What holds where the walk stands, from the branches above.
         ancestor_requires: Vec<NodeId>,
         ancestor_required_by: Vec<NodeId>,
@@ -78,12 +69,12 @@ where
         // What the walk has gathered.
         seen_ids: HashSet<NodeId>,
         id_to_leaves: HashMap<NodeId, Vec<usize>>,
-        leaves: Vec<CollectedLeaf<Node, NodeId>>,
+        leaves: Vec<CollectedLeaf<Leaf, NodeId>>,
     }
 
-    fn collect_recursive<Node, NodeId>(
-        tree: CausalityTree<Option<Node>, NodeId>,
-        walk: &mut Walk<Node, NodeId>,
+    fn collect_recursive<Leaf, NodeId>(
+        tree: CausalityTree<Leaf, NodeId>,
+        walk: &mut Walk<Leaf, NodeId>,
     ) -> Result<(), EpochError<NodeId>>
     where
         NodeId: Clone + Eq + Hash,
@@ -217,6 +208,48 @@ where
         }
     }
 
+    Ok(Graph {
+        leaves: leaves.into_iter().map(|leaf| leaf.node).collect(),
+        outgoing,
+        indegree,
+    })
+}
+
+/// Flatten a causality tree into topologically-sorted dependency layers (epochs).
+///
+/// Uses Kahn's algorithm. Each returned epoch is a `Vec<Node>` whose members have no
+/// remaining dependencies within the graph, so they can be applied concurrently.
+///
+/// # Semantics
+///
+/// - Branch-level `requires` / `required_by` / `id` / `answers_to` flow down to every
+///   descendant leaf.
+/// - An id names every leaf under the branch that has it, the leaf that has it, and
+///   every leaf that answers to it.
+/// - Leaves wrapped in `None` are carried through the dependency graph (for their id
+///   references) but dropped from the output - useful as pure "marker" nodes.
+/// - Returns an empty epoch-free output if the input tree has no leaves.
+///
+/// # Errors
+///
+/// - [`EpochError::DuplicateId`] if any `id` appears twice across the tree.
+/// - [`EpochError::UnknownRequiresRef`] / [`EpochError::UnknownRequiredByRef`] if a
+///   `requires` / `required_by` entry references an id that no node has or answers to.
+/// - [`EpochError::CycleDetected`] if the dependency graph contains a cycle.
+pub fn compute_epochs<Node, NodeId>(
+    tree: CausalityTree<Option<Node>, NodeId>,
+) -> Result<Vec<Vec<Node>>, EpochError<NodeId>>
+where
+    Node: Debug + Clone,
+    NodeId: Debug + Clone + Eq + Hash,
+{
+    let Graph {
+        leaves,
+        outgoing,
+        indegree,
+    } = build_graph(tree)?;
+    let n = leaves.len();
+
     let mut queue: VecDeque<usize> = indegree
         .iter()
         .enumerate()
@@ -233,7 +266,7 @@ where
 
         let mut specs: Vec<Node> = Vec::new();
         for i in current_wave.iter().copied() {
-            if let Some(node) = leaves[i].node.as_ref() {
+            if let Some(node) = leaves[i].as_ref() {
                 specs.push(node.clone());
             }
         }
@@ -263,6 +296,44 @@ where
     }
 
     Ok(epochs)
+}
+
+/// What each leaf of a tree requires directly: every leaf, in the tree's order,
+/// with the leaves that come before it by an edge of the graph, in the tree's
+/// order and each once.
+///
+/// An edge is one `compute_epochs` orders by: a leaf requires each leaf that a
+/// `requires` of its own, or of a branch above it, names, and each leaf whose
+/// `required_by` names it. What a leaf requires only through another leaf is not
+/// listed with it.
+///
+/// # Errors
+///
+/// As [`compute_epochs`], but for a cycle, which this does not look for.
+pub fn compute_requirements<Node, NodeId>(
+    tree: CausalityTree<Node, NodeId>,
+) -> Result<Vec<(Node, Vec<Node>)>, EpochError<NodeId>>
+where
+    Node: Clone,
+    NodeId: Clone + Eq + Hash,
+{
+    let Graph {
+        leaves, outgoing, ..
+    } = build_graph(tree)?;
+    let mut required: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); leaves.len()];
+    for (before, after) in outgoing.iter().enumerate() {
+        for &leaf in after {
+            required[leaf].insert(before);
+        }
+    }
+    Ok(leaves
+        .iter()
+        .zip(required)
+        .map(|(leaf, required)| {
+            let required = required.into_iter().map(|i| leaves[i].clone()).collect();
+            (leaf.clone(), required)
+        })
+        .collect())
 }
 
 /// The leaves that stand on a cycle or between two, in rising order, of the leaves
@@ -375,6 +446,37 @@ mod tests {
         ]);
 
         assert_eq!(epochs(tree), [vec!["x", "y"], vec!["after b"]]);
+    }
+
+    /// `c` requires `a` twice over, by its own `requires` and by that of the
+    /// branch above it, and `b` by `b`'s `required_by`. `d` requires `c`,
+    /// and what `c` requires is not listed with it.
+    #[test]
+    fn a_leaf_s_requirements_are_the_leaves_an_edge_puts_before_it_each_once() {
+        let c = Meta {
+            id: Some("c"),
+            requires: vec!["a"],
+            ..Meta::default()
+        };
+        let tree = CausalityTree::branch(
+            Meta::default(),
+            [
+                CausalityTree::leaf(Meta::id("a"), "a"),
+                CausalityTree::leaf(Meta::required_by(vec!["c"]), "b"),
+                CausalityTree::branch(Meta::requires(vec!["a"]), [CausalityTree::leaf(c, "c")]),
+                CausalityTree::leaf(Meta::requires(vec!["c"]), "d"),
+            ],
+        );
+
+        assert_eq!(
+            compute_requirements(tree).expect("every id is some leaf's"),
+            [
+                ("a", vec![]),
+                ("b", vec![]),
+                ("c", vec!["a", "b"]),
+                ("d", vec!["c"]),
+            ]
+        );
     }
 
     /// `p` and `q` wait on each other. `between` stands on the way from

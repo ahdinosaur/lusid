@@ -351,6 +351,12 @@ impl ResourceType for AptRepo {
     type State = AptRepoState;
     type StateError = AptRepoStateError;
 
+    /// The probe reads the sources file and the key file, and starts no
+    /// program. A file that is not there is a state, `Absent`.
+    fn cannot_probe_yet(_error: &Self::StateError) -> bool {
+        false
+    }
+
     async fn state(
         _ctx: &mut Context,
         resource: &Self::Resource,

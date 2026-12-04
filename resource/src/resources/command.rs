@@ -158,7 +158,10 @@ impl Display for CommandResource {
 pub enum CommandState {
     Installed,
     NotInstalled,
-    Unknown,
+    /// The item has no `is_installed`, so nothing was run to find out. It
+    /// is a state the probe read, and not the unknown of a change set,
+    /// which is an atom whose probe could not be made.
+    Unchecked,
 }
 
 impl Display for CommandState {
@@ -166,7 +169,7 @@ impl Display for CommandState {
         match self {
             CommandState::NotInstalled => write!(f, "Command::NotInstalled"),
             CommandState::Installed => write!(f, "Command::Installed"),
-            CommandState::Unknown => write!(f, "Command::Unknown"),
+            CommandState::Unchecked => write!(f, "Command::Unchecked"),
         }
     }
 }
@@ -267,16 +270,25 @@ impl ResourceType for Command {
     type State = CommandState;
     type StateError = CommandStateError;
 
+    /// The probe starts the program `is_installed` names, which the plan may
+    /// itself put in place, or `sudo` under `sudo: true`. Under `sudo` a
+    /// program that is not there reads as not installed, since `sudo` starts
+    /// and exits non-zero: the type cannot tell that case without reading
+    /// `sudo`'s message.
+    fn cannot_probe_yet(error: &Self::StateError) -> bool {
+        matches!(error, CommandStateError::Command(error) if error.program_not_found())
+    }
+
     async fn state(
         _ctx: &mut Context,
         resource: &Self::Resource,
     ) -> Result<Self::State, Self::StateError> {
         let Some(ref is_installed) = resource.is_installed else {
-            return Ok(CommandState::Unknown);
+            return Ok(CommandState::Unchecked);
         };
 
         if is_installed.trim().is_empty() {
-            return Ok(CommandState::Unknown);
+            return Ok(CommandState::Unchecked);
         };
 
         let cmd = RunCommand::from_str(is_installed).map_err(CommandStateError::ParseCommand)?;
@@ -306,7 +318,7 @@ impl ResourceType for Command {
                 .uninstall
                 .clone()
                 .map(|command| CommandChange::Uninstall { command, sudo }),
-            (_, CommandState::Unknown) => None,
+            (_, CommandState::Unchecked) => None,
         }
     }
 
@@ -439,5 +451,59 @@ mod key_tests {
             agreement(touch(), install("touch /etc/foo", true)),
             ["command:web/item differs"]
         );
+    }
+}
+
+#[cfg(test)]
+mod unknown_tests {
+    use super::*;
+    use crate::probe::cannot_probe_yet_without_its_program;
+
+    #[tokio::test]
+    async fn a_command_atom_cannot_be_probed_yet_where_a_program_its_probe_starts_is_not_there() {
+        cannot_probe_yet_without_its_program(|error| Command::cannot_probe_yet(&error.into()))
+            .await;
+    }
+
+    /// The case a plan can make for itself: `is_installed` names a program
+    /// that an earlier item is still to write.
+    #[tokio::test]
+    async fn the_probe_of_a_command_whose_is_installed_program_is_not_written_yet_cannot_be_made_yet()
+     {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let resource = CommandResource {
+            status: CommandStatus::Install,
+            is_installed: Some(dir.path().join("tool").display().to_string()),
+            install: Some("true".into()),
+            uninstall: None,
+            sudo: false,
+        };
+        let mut ctx = lusid_ctx::Context::create(dir.path()).expect("a context");
+
+        let error = Command::state(&mut ctx, &resource)
+            .await
+            .expect_err("the program is not there");
+
+        assert!(Command::cannot_probe_yet(&error), "{error}");
+    }
+
+    /// An `is_installed` that is no command line is a mistake of the plan,
+    /// and nothing an earlier item can mend.
+    #[tokio::test]
+    async fn the_probe_of_a_command_whose_is_installed_does_not_parse_has_failed() {
+        let resource = CommandResource {
+            status: CommandStatus::Install,
+            is_installed: Some("sh -c 'unclosed".into()),
+            install: Some("true".into()),
+            uninstall: None,
+            sudo: false,
+        };
+        let mut ctx = lusid_ctx::Context::create(std::path::Path::new("/")).expect("a context");
+
+        let error = Command::state(&mut ctx, &resource)
+            .await
+            .expect_err("the quote is not closed");
+
+        assert!(!Command::cannot_probe_yet(&error), "{error}");
     }
 }

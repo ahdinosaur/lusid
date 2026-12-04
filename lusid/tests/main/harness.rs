@@ -64,7 +64,34 @@ impl ScratchProject {
             );
         }
 
-        let dir = TempDir::new().expect("create the scratch project's temp dir");
+        Self::in_temp_dir(TempDir::new().expect("create the scratch project's temp dir"))
+    }
+
+    /// As [`new`](Self::new), in a temp dir a program can be run from: the
+    /// system's, or cargo's own for these tests where the system's is
+    /// mounted `noexec`. For a plan that writes a program and then runs it.
+    ///
+    /// Panics where a program runs from neither: a test that needs one
+    /// would fail there for a reason that is not the code's.
+    pub fn where_a_program_runs() -> Self {
+        let project = Self::new();
+        if runs_a_program(project.dir.path()) {
+            return project;
+        }
+        let fallback = Path::new(env!("CARGO_TARGET_TMPDIR"));
+        let dir = TempDir::new_in(fallback).expect("create the scratch project's temp dir");
+        if runs_a_program(dir.path()) {
+            return Self::in_temp_dir(dir);
+        }
+        panic!(
+            "no scratch directory on this machine runs a program written into it: tried {} and \
+             {}, and each is mounted `noexec` or cannot be written",
+            std::env::temp_dir().display(),
+            fallback.display(),
+        );
+    }
+
+    fn in_temp_dir(dir: TempDir) -> Self {
         for name in ["project", "home", "cache", "data", "runtime"] {
             fs::create_dir(dir.path().join(name)).expect("create a scratch directory");
         }
@@ -259,6 +286,26 @@ plan = "./plan.lusid"
     }
 }
 
+/// Whether a program written into `dir` with mode `0755` can be run.
+///
+/// One `sh` writes the program and runs it, so no other process holds it
+/// open for writing as it starts: a test thread that started a child of its
+/// own meanwhile would, and the start would fail as "text file busy".
+fn runs_a_program(dir: &Path) -> bool {
+    let script = r#"printf '#!/bin/sh\nexit 0\n' > "$0" && chmod 0755 "$0" && "$0" && rm "$0""#;
+    let mut command = Command::new("sh");
+    command
+        .arg("-c")
+        .arg(script)
+        .arg(dir.join("program"))
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    block_on(async { timeout(RUN_BUDGET, command.status()).await })
+        .unwrap_or_else(|_| panic!("the program in {dir:?} had not ended after {RUN_BUDGET:?}"))
+        .is_ok_and(|status| status.success())
+}
+
 /// An MCP client connected to a `lusid mcp` under test.
 pub type McpClient = RunningService<RoleClient, ()>;
 
@@ -391,3 +438,58 @@ setup: (params, system) =>
       is_installed: "lusid-test-no-such-program"
       install: "true"
 "#;
+
+/// The program of [`program_then_command_plan`], as the project's source
+/// `tool`: it exits 0 once the file `installed` stands beside it, and
+/// non-zero until then.
+pub const TOOL: &str = "#!/bin/sh\ntest -e \"$(dirname \"$0\")/installed\"\n";
+
+/// A plan that puts a program in place and then manages something through
+/// it, for a project from [`ScratchProject::where_a_program_runs`] that
+/// holds [`TOOL`] as its source `tool`.
+///
+/// - `dir` holds the directory at `target` present.
+/// - `tool` requires `dir`, and writes the program to `<target>/tool` with
+///   mode `0755`.
+/// - `check` requires `tool`. It is a `command` whose probe is
+///   `is_installed`, and whose `install` makes the file
+///   `<target>/installed`.
+///
+/// With `<target>/tool` as `is_installed`, the probe of `check` cannot be
+/// started until `tool` is applied. Once it is, the probe answers: not
+/// installed, until `install` has run.
+///
+/// Note(cc): one module calls the three of them, this, [`TOOL`] and
+/// [`ScratchProject::where_a_program_runs`]: `preview`. They stand here,
+/// and not there, for the tests of the `lusid` binary that apply this
+/// plan against a change set: its unknown atom turns out to be a change.
+pub fn program_then_command_plan(target: &Path, is_installed: &str) -> String {
+    let target = target.display();
+    format!(
+        r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/directory"
+    id: "dir"
+    params:
+      state: "present"
+      path: "{target}"
+  - module: "@resource/file"
+    id: "tool"
+    params:
+      state: "sourced"
+      source: "./tool"
+      path: "{target}/tool"
+      mode: 0o755
+    requires: ["dir"]
+  - module: "@resource/command"
+    id: "check"
+    params:
+      status: "install"
+      is_installed: "{is_installed}"
+      install: "touch {target}/installed"
+    requires: ["tool"]
+"#
+    )
+}

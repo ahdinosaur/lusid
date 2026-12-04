@@ -5,9 +5,14 @@
 
 use std::path::Path;
 
-use lusid_apply_stdio::{Answer, AppUpdate, ChangeKind, ChangeSet, RunEnding};
+use lusid_apply_stdio::{
+    Answer, AppUpdate, AtomAnswer, ChangeKind, ChangeSet, RunEnding, RunErrorKind,
+};
 
-use crate::harness::{Run, ScratchProject, directory_plan, ending, events, final_line};
+use crate::harness::{
+    Run, ScratchProject, TOOL, directory_plan, ending, events, final_line,
+    program_then_command_plan,
+};
 
 /// A plan of two epochs: the directory at `target`, and a file in it,
 /// which requires the directory.
@@ -240,4 +245,262 @@ fn a_preview_takes_no_yes() {
     assert_eq!(run.code, Some(2), "{run}");
     assert!(run.stderr.contains("--yes"), "{run}");
     assert!(!project.target().exists(), "{run}");
+}
+
+/// A project that holds [`program_then_command_plan`], whose `check` item
+/// has `is_installed` as its probe. `{tool}` in it stands for the program
+/// the plan writes.
+fn program_then_command(is_installed: &str) -> ScratchProject {
+    let project = ScratchProject::where_a_program_runs();
+    project.write_source("tool", TOOL);
+    let tool = project.target().join("tool");
+    let is_installed = is_installed.replace("{tool}", &tool.display().to_string());
+    project.write_plan(&program_then_command_plan(&project.target(), &is_installed));
+    project
+}
+
+/// The answer of `change_set` for the atom of `key`.
+fn answer_for<'set>(change_set: &'set ChangeSet, key: &str) -> &'set AtomAnswer {
+    let mut answers = change_set.answers().iter();
+    answers
+        .find(|answer| answer.atom.to_string() == key)
+        .unwrap_or_else(|| panic!("no answer for {key}"))
+}
+
+/// The plan writes a program and then probes a command through it. A
+/// preview applies nothing, so the program is not there when the command
+/// is probed: the probe cannot be started, and what the command requires
+/// is still to be applied.
+#[test]
+fn a_preview_marks_a_command_unknown_whose_probe_runs_a_program_the_plan_is_still_to_write_and_leaves_the_target_as_it_was()
+ {
+    let project = program_then_command("{tool}");
+
+    let run = project.lusid(&["local", "preview", "--json"]);
+
+    assert_eq!(run.code, Some(0), "{run}");
+    let change_set = change_set(&run);
+    // The third answer holds the atom's key, its paths and its resource
+    // type, and no kind.
+    let check = answer_for(&change_set, "command:check");
+    assert!(matches!(check.answer, Answer::Unknown {}), "{run}");
+    assert_eq!(check.paths.len(), 1, "{run}");
+    assert_eq!(check.paths[0].to_string(), "check", "{run}");
+    assert_eq!(check.resource_type, "command", "{run}");
+    assert!(check.follows_a_change, "{run}");
+    // Every other atom was probed, and its change is predicted.
+    let others: Vec<&AtomAnswer> = change_set
+        .answers()
+        .iter()
+        .filter(|answer| answer.atom != check.atom)
+        .collect();
+    assert_eq!(others.len(), 3, "{run}");
+    for answer in others {
+        assert!(answer.is_change(), "{}: {run}", answer.atom);
+    }
+    assert!(
+        !project.target().exists(),
+        "a preview made the target: {run}"
+    );
+
+    // A person reads the same in the plain log.
+    let run = project.lusid(&["local", "preview"]);
+    assert_eq!(run.code, Some(0), "{run}");
+    let unknown: Vec<&str> = run
+        .stderr
+        .lines()
+        .filter(|line| line.starts_with("[unknown] "))
+        .collect();
+    assert_eq!(unknown.len(), 1, "{run}");
+    assert!(unknown[0].starts_with("[unknown] command:check "), "{run}");
+    assert!(
+        change_set_line(&run)
+            .ends_with(": 3 of 4 atom(s) would change, 1 unknown, 0 handler(s) would fire"),
+        "{run}"
+    );
+    assert_eq!(
+        final_line(&run),
+        "run succeeded: 3 atom(s) would change, 1 unknown",
+        "{run}"
+    );
+    assert!(
+        !project.target().exists(),
+        "a preview made the target: {run}"
+    );
+}
+
+/// An unknown atom does not end the probes of its epoch: another atom
+/// that requires the program too is probed with it, and is answered.
+#[test]
+fn a_preview_answers_for_an_atom_probed_in_one_epoch_with_an_atom_that_is_unknown() {
+    let project = program_then_command("{tool}");
+    let target = project.target();
+    let mut plan = program_then_command_plan(&target, &target.join("tool").display().to_string());
+    plan.push_str(&format!(
+        r#"  - module: "@resource/file"
+    id: "beside"
+    params:
+      state: "present"
+      path: "{}/beside"
+    requires: ["tool"]
+"#,
+        target.display()
+    ));
+    project.write_plan(&plan);
+
+    let run = project.lusid(&["local", "preview", "--json"]);
+
+    assert_eq!(run.code, Some(0), "{run}");
+    let change_set = change_set(&run);
+    let check = answer_for(&change_set, "command:check");
+    assert!(check.is_unknown(), "{run}");
+    let beside = answer_for(&change_set, &format!("file:{}/beside", target.display()));
+    let Answer::Change { kind, .. } = &beside.answer else {
+        panic!("the file beside the command would change: {run}");
+    };
+    assert_eq!(*kind, ChangeKind::Added, "{run}");
+    assert!(beside.follows_a_change, "{run}");
+    // The two were probed together: one epoch holds both.
+    let events = events(&run);
+    let atom_epoch = events
+        .iter()
+        .find_map(|event| match event {
+            AppUpdate::PipelineInfo { atom_epoch, .. } => Some(atom_epoch),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("the stream holds each atom's epoch: {run}"));
+    assert_eq!(atom_epoch[&check.atom], atom_epoch[&beside.atom], "{run}");
+    assert!(!target.exists(), "a preview made the target: {run}");
+}
+
+/// The same plan, but for the probe: `sh` is on the machine, so the probe
+/// starts, and finds no program to run. That is an answer, not installed,
+/// and the change it leads to is predicted though it rests on the write of
+/// the program.
+#[test]
+fn a_preview_predicts_the_change_of_an_atom_that_rests_on_an_earlier_change_and_can_be_probed() {
+    let project = program_then_command("sh {tool}");
+
+    let run = project.lusid(&["local", "preview", "--json"]);
+
+    assert_eq!(run.code, Some(0), "{run}");
+    let change_set = change_set(&run);
+    let check = answer_for(&change_set, "command:check");
+    let Answer::Change { kind, .. } = &check.answer else {
+        panic!("the command would change: {run}");
+    };
+    assert_eq!(*kind, ChangeKind::Added, "{run}");
+    assert!(check.follows_a_change, "{run}");
+    assert!(
+        !change_set.answers().iter().any(AtomAnswer::is_unknown),
+        "{run}"
+    );
+    assert!(
+        !project.target().exists(),
+        "a preview made the target: {run}"
+    );
+}
+
+/// A probe that cannot be started is unknown only where something its
+/// atom requires is still to be applied. Here `check` requires the
+/// directory alone, which is there already. Another item would change in
+/// the epoch before it, and `check` does not require that one.
+#[test]
+fn a_preview_fails_on_an_atom_whose_probe_cannot_run_with_nothing_it_requires_still_to_be_applied_and_names_it()
+ {
+    let project = ScratchProject::new();
+    let target = project.target();
+    std::fs::create_dir(&target).expect("make the directory the plan holds present");
+    let target = target.display();
+    project.write_plan(&format!(
+        r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/directory"
+    id: "dir"
+    params:
+      state: "present"
+      path: "{target}"
+  - module: "@resource/file"
+    id: "other"
+    params:
+      state: "present"
+      path: "{target}/other"
+  - module: "@resource/command"
+    id: "check"
+    params:
+      status: "install"
+      is_installed: "{target}/tool"
+      install: "touch {target}/installed"
+    requires: ["dir"]
+"#
+    ));
+
+    let run = project.lusid(&["local", "preview", "--json"]);
+
+    // 1 is the worker's code for a run that failed.
+    assert_eq!(run.code, Some(1), "{run}");
+    let RunEnding::Failed { error } = ending(&run) else {
+        panic!("the preview failed: {run}");
+    };
+    let RunErrorKind::Probe { atom } = &error.kind else {
+        panic!("the preview failed on a probe: {run}");
+    };
+    assert_eq!(atom.to_string(), "command:check", "{run}");
+    assert!(
+        !events(&run)
+            .iter()
+            .any(|event| matches!(event, AppUpdate::ChangeSet(_))),
+        "a failed preview sent a change set: {run}"
+    );
+    let holds = std::fs::read_dir(project.target()).expect("read the target");
+    assert_eq!(holds.count(), 0, "a preview wrote into the target: {run}");
+}
+
+/// An apply is as it was: it probes the command in its epoch, after the
+/// program is written, so the probe starts. Then a preview's probe starts
+/// too, and its answer is what the program says.
+#[test]
+fn once_the_program_is_written_the_command_s_probe_answers_and_a_program_that_exits_non_zero_is_a_change()
+ {
+    let project = program_then_command("{tool}");
+    let installed = project.target().join("installed");
+
+    let apply = project.lusid(&["--no-tui", "local", "apply", "-y"]);
+    assert_eq!(apply.code, Some(0), "{apply}");
+    // The probe ran the program, which found nothing installed, and the
+    // command was run.
+    assert!(installed.exists(), "{apply}");
+
+    let run = project.lusid(&["local", "preview"]);
+    assert_eq!(run.code, Some(0), "{run}");
+    assert_eq!(
+        final_line(&run),
+        "run succeeded: nothing would change",
+        "{run}"
+    );
+
+    // With the file gone the program exits non-zero again. Nothing the
+    // command requires would change, and its probe says what it found.
+    std::fs::remove_file(&installed).expect("remove what the command installed");
+    let run = project.lusid(&["local", "preview", "--json"]);
+    assert_eq!(run.code, Some(0), "{run}");
+    let change_set = change_set(&run);
+    let check = answer_for(&change_set, "command:check");
+    let Answer::Change { kind, .. } = &check.answer else {
+        panic!("the command would change: {run}");
+    };
+    assert_eq!(*kind, ChangeKind::Added, "{run}");
+    assert!(!check.follows_a_change, "{run}");
+    assert_eq!(
+        change_set
+            .answers()
+            .iter()
+            .filter(|a| a.is_change())
+            .count(),
+        1,
+        "{run}"
+    );
+    assert!(!installed.exists(), "a preview ran the command: {run}");
 }

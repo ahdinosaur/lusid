@@ -24,7 +24,8 @@ Within each epoch, [`Operation::merge`] coalesces like-typed operations (e.g. mu
 
 `--preview` goes the same road with the writes off. It is step 5 with no ask and no operation: every epoch is probed and diffed, in order, and nothing is changed. So every atom is probed before any change is made.
 
-- **What it finds.** For each atom, no change or a change. An atom in an epoch that follows a change is probed with that change not made, so its answer is a prediction from what is there now: a file in a directory that is not there yet is a file to add. The change set marks each such answer, as `follows_a_change`.
+- **What it finds.** For each atom, no change, a change or unknown. An atom in an epoch that follows a change is probed with that change not made, so its answer is a prediction from what is there now: a file in a directory that is not there yet is a file to add. The change set marks each such answer, as `follows_a_change`.
+- **What it cannot know.** An atom is unknown where its probe cannot be made yet and something it requires is still to be applied. Its resource type says the first, from the probe's error: a program the probe starts is not there (`ResourceType::cannot_probe_yet`). The core says the second, from what each atom requires: an atom it requires would change or is unknown itself, or requires one that is. The same error with nothing still to be applied is a failed probe. The [resources reference](../docs/reference/resources.md#probes-a-preview-cannot-make-yet) has each type.
 - **What it sends.** The events of the probes and the diffs, as an apply sends them, each change's operations among them (`OperationsNode`). Then one `ChangeSet` event, what the whole plan would change, and the final event. [`apply-stdio`](../apply-stdio/README.md#the-change-set) has the change set's shape and its digest.
 - **What it leaves out.** No `EpochReady`, and no event of an epoch's apply: no operation is merged, started or run. It reads nothing from stdin.
 - **How it ends.** As succeeded with `had_changes: false`, since it changed nothing, and the worker exits 0 whatever the change set holds. A probe that fails ends it as it ends any run, with the atom named and no change set sent.
@@ -37,12 +38,12 @@ A preview applies nothing, so a probe must write nothing a plan manages. One pro
 Steps 1 to 4 load and plan, and read the project's files. Step 5 is a core and a driver.
 
 - **The core** (`src/run.rs`, `Run`) decides. It holds where the run stands: which atoms are probed, which epoch waits on an approval, which operation is out. `Run::step` takes one input and returns the effects to do, in order. It reads no machine, no clock and no stream, so its tests step a whole run, a failure and a cancel included, with values alone.
-- **A preview** is the same core, started with `Writes::Off`. It asks for every epoch's probes, and never for an approval or an operation. It keeps each atom's answer as it diffs, and its last event before the end is the change set.
+- **A preview** is the same core, started with `Writes::Off`. It asks for every epoch's probes, and never for an approval or an operation. It keeps each atom's answer as it diffs, and its last event before the end is the change set. It marks the probe of each atom that requires something still to be applied (`Probe::may_be_unknown`). Where such a probe cannot be made yet, the driver feeds the failure back with the epoch's other answers, and the core makes the atom unknown. Any other failed probe ends the epoch's probes and the run, as in an apply.
 - **The driver** (`src/lib.rs`, `drive`) does. It makes each probe, runs each operation and streams its output, reads each answer from stdin, writes each event, and feeds the core what came of it.
 
 | Input | When the driver feeds it |
 | --- | --- |
-| `Probed` | a probe is back, with the atom's state or the failure |
+| `Probed` | a probe is back, with the atom's state or the failure. A failure is fed alone, the epoch's other probes dropped, but for one the core marked as one that may leave its atom unknown |
 | `OperationDone` | the operation that was out has ended, well or not |
 | `Approved` | the answer to an ask was `apply`, or `--yes` was given and none is read |
 | `Cancelled` | the answer to an ask was `abort` or did not parse, or stdin had closed or could not be read |
@@ -64,7 +65,7 @@ JSON `AppUpdate`s on stdout; tracing on stderr - nothing else. See [`apply-stdio
 Every line of stdout is one JSON object: an event, in an envelope that numbers it.
 
 ```json
-{"seq":0,"event":{"StreamVersion":{"version":7}}}
+{"seq":0,"event":{"StreamVersion":{"version":8}}}
 {"seq":2,"event":{"ResourcesStart":{}}}
 ```
 

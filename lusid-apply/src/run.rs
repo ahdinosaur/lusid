@@ -32,6 +32,15 @@
 //! keeps each atom's answer, and ends by sending the whole plan's
 //! [`ChangeSet`]: the answers, and the handlers that would fire.
 //!
+//! A preview's probe may meet something that is not there yet, such as a
+//! program an earlier item is to put in place. Where the atom's type says
+//! so ([`ResourceStateError::cannot_probe_yet`]) and something the atom
+//! requires is still to be applied, the atom is unknown: it has no state,
+//! no change and no event of the epoch, and the change set says so. Where
+//! nothing it requires is still to be applied, the probe has failed. An
+//! apply probes an atom once what it requires has been applied, so there
+//! such a probe has always failed.
+//!
 //! The core addresses an atom by its arena index in the tree, which is its
 //! own address for the atom, and the driver's in a probe and its answer.
 //! Every event the core makes names the atom by its key, and so does the
@@ -139,6 +148,11 @@ pub(crate) struct Probe {
     /// [`Input::Probed`].
     pub(crate) atom: usize,
     pub(crate) resource: Resource,
+    /// Whether the atom is unknown where its type says that it cannot be
+    /// probed yet: the run is a preview, and something the atom requires
+    /// is still to be applied. The driver feeds such a failure back with
+    /// the epoch's other answers, where any other ends the epoch's probes.
+    pub(crate) may_be_unknown: bool,
     /// The event that says this probe has started. The driver sends it as
     /// the probe starts and no sooner, so the stream never says of a probe
     /// that was not made that it started.
@@ -187,6 +201,13 @@ pub(crate) struct Run {
     /// The atoms of each resource epoch not yet begun. An epoch's atoms
     /// are taken as it begins.
     epochs: Vec<Vec<(usize, Resource)>>,
+    /// For each atom, the atoms it requires directly. An atom with no
+    /// entry requires none.
+    requires: HashMap<usize, BTreeSet<usize>>,
+    /// A preview's atoms, of the epochs diffed so far, that an apply would
+    /// not find as they were probed: each would change, is unknown, or
+    /// requires an atom that is here. An apply keeps none.
+    unsettled: BTreeSet<usize>,
     /// The atoms that changed, under each branch whose handlers they
     /// fire, until that branch's handlers fire. Which atoms, and not only
     /// which branches, so a handler that fails names the atoms that fired
@@ -205,11 +226,12 @@ pub(crate) struct Run {
 
 /// Where a run stands, and so which input it waits on.
 enum Stage {
-    /// The epoch's probes are out. `states` holds what has come back.
+    /// The epoch's probes are out. `states` holds what has come back:
+    /// each atom's state, or `None` for an atom that cannot be probed yet.
     Probing {
         resource_epoch: usize,
         atoms: Vec<(usize, Resource)>,
-        states: BTreeMap<usize, ResourceState>,
+        states: BTreeMap<usize, Option<ResourceState>>,
     },
 
     /// The epoch waits on an approval, with the operations of its changes.
@@ -245,12 +267,15 @@ struct OperationQueue {
 
 impl Run {
     /// A run of `tree`, in which a key names one atom, and whose atoms
-    /// `epochs` orders, each atom with its arena index in `tree`. `writes`
-    /// says whether it is an apply or a preview. Returns the run at its
-    /// start and the effects that open it.
+    /// `epochs` orders, each atom with its arena index in `tree`.
+    /// `requires` holds, for each atom that requires another, the atoms it
+    /// requires directly, each by its arena index: the edges `epochs` was
+    /// ordered by. `writes` says whether it is an apply or a preview.
+    /// Returns the run at its start and the effects that open it.
     pub(crate) fn start<F>(
         tree: PlanTree<Atom>,
         epochs: Vec<Vec<(usize, Resource)>>,
+        requires: HashMap<usize, BTreeSet<usize>>,
         writes: Writes,
     ) -> (Self, Vec<Effect<F>>) {
         let tree: PlanFlatTree<Atom> = tree.into();
@@ -269,6 +294,8 @@ impl Run {
             handler_branches_of,
             latest_epoch_by_branch,
             epochs,
+            requires,
+            unsettled: BTreeSet::new(),
             changed_atoms_by_branch: HashMap::new(),
             found_changes: false,
             writes,
@@ -307,21 +334,31 @@ impl Run {
             ) => effects.push(Effect::End(Ending::Aborted { resource_epoch })),
 
             (
+                Stage::Probing { .. },
+                Input::Probed {
+                    atom,
+                    found: Err(error),
+                },
+            ) if !self.is_unknown(atom, &error) => effects.push(Effect::End(Ending::ProbeFailed {
+                atom: self.key_of(atom),
+                error,
+            })),
+
+            (
                 Stage::Probing {
                     resource_epoch,
                     atoms,
                     mut states,
                 },
-                Input::Probed {
-                    atom,
-                    found: Ok(state),
-                },
+                Input::Probed { atom, found },
             ) => {
                 debug_assert!(
                     atoms.iter().any(|(index, _)| *index == atom),
                     "atom {atom} was probed, and is not of resource epoch {resource_epoch}",
                 );
-                let probed_before = states.insert(atom, state).is_some();
+                // A probe that failed is here only where its atom is
+                // unknown, which has no state.
+                let probed_before = states.insert(atom, found.ok()).is_some();
                 debug_assert!(!probed_before, "atom {atom} was probed twice");
                 if states.len() == atoms.len() {
                     self.diff_epoch(resource_epoch, atoms, states, &mut effects);
@@ -333,17 +370,6 @@ impl Run {
                     };
                 }
             }
-
-            (
-                Stage::Probing { .. },
-                Input::Probed {
-                    atom,
-                    found: Err(error),
-                },
-            ) => effects.push(Effect::End(Ending::ProbeFailed {
-                atom: self.key_of(atom),
-                error,
-            })),
 
             (
                 Stage::Asking {
@@ -415,6 +441,25 @@ impl Run {
         self.atom_at(atom).key.clone()
     }
 
+    /// Whether something `atom` requires is still to be applied, as a
+    /// preview has found so far: an atom it requires would change or is
+    /// unknown, or requires one that is, however far back. Every atom an
+    /// atom requires is in an earlier epoch, so each is diffed by the time
+    /// this one is probed. In an apply nothing is: what an atom requires
+    /// has been applied by the time it is probed.
+    fn requires_unsettled(&self, atom: usize) -> bool {
+        let mut required = self.requires.get(&atom).into_iter().flatten();
+        required.any(|required| self.unsettled.contains(required))
+    }
+
+    /// Whether the probe of `atom`, which failed with `error`, leaves the
+    /// atom unknown: its type says it cannot be probed yet, and something
+    /// it requires is still to be applied. Any other failed probe ends the
+    /// run.
+    fn is_unknown(&self, atom: usize, error: &ResourceStateError) -> bool {
+        error.cannot_probe_yet() && self.requires_unsettled(atom)
+    }
+
     /// Begin a resource epoch: ask for a probe of each of its atoms. Past
     /// the last epoch, the run ends, and a preview sends its change set
     /// first.
@@ -440,6 +485,7 @@ impl Run {
                 .map(|(atom, resource)| Probe {
                     atom: *atom,
                     resource: resource.clone(),
+                    may_be_unknown: self.requires_unsettled(*atom),
                     started: AppUpdate::ResourceStatesNodeStart {
                         atom: self.key_of(*atom),
                     },
@@ -461,11 +507,15 @@ impl Run {
     /// operations have run, so a state is what those operations left. A
     /// preview runs none: it keeps each atom's answer and goes on to the
     /// next epoch, so a state is what the machine held before any change.
+    ///
+    /// A preview's atom with no state, `None` in `states`, cannot be
+    /// probed yet. Its answer is unknown, and it has no event here: no
+    /// state was read, and nothing says whether it would change.
     fn diff_epoch<F>(
         &mut self,
         resource_epoch: usize,
         atoms: Vec<(usize, Resource)>,
-        mut states: BTreeMap<usize, ResourceState>,
+        mut states: BTreeMap<usize, Option<ResourceState>>,
         effects: &mut Vec<Effect<F>>,
     ) {
         let atoms_total = atoms.len();
@@ -476,9 +526,16 @@ impl Run {
         let mut changes: Vec<Attributed<PlanTree<Operation>>> = Vec::new();
         let mut change_labels: Vec<ChangeLabel> = Vec::new();
         for (atom, resource) in atoms {
-            let state = states
+            let found = states
                 .remove(&atom)
                 .expect("every atom of the epoch was probed");
+            let Some(state) = found else {
+                debug_assert_eq!(self.writes, Writes::Off, "an apply holds no unknown atom");
+                let answer = AtomAnswer::unknown(self.atom_at(atom), follows_a_change);
+                self.answers.push(answer);
+                self.unsettled.insert(atom);
+                continue;
+            };
             let key = self.key_of(atom);
             let change = resource.change(&state);
             effects.push(Effect::Emit(AppUpdate::ResourceStatesNodeComplete {
@@ -489,6 +546,9 @@ impl Run {
             if let Writes::Off = self.writes {
                 let answer = AtomAnswer::new(self.atom_at(atom), follows_a_change, change.clone());
                 self.answers.push(answer);
+                if change.is_some() || self.requires_unsettled(atom) {
+                    self.unsettled.insert(atom);
+                }
             }
 
             if let Some(change) = &change {
@@ -999,9 +1059,20 @@ mod tests {
         merge_atoms(&tree).expect("the test's atoms agree, and have an order")
     }
 
+    /// What a run is told its atoms require: each pair is an atom, and an
+    /// atom it requires directly.
+    fn requires(pairs: &[(usize, usize)]) -> HashMap<usize, BTreeSet<usize>> {
+        let mut requires: HashMap<usize, BTreeSet<usize>> = HashMap::new();
+        for &(atom, required) in pairs {
+            requires.entry(atom).or_default().insert(required);
+        }
+        requires
+    }
+
     /// Three items of one file each. In the arena the root is 0, the items
     /// are 1, 3 and 5, and their atoms are 2 (`/a`), 4 (`/b`) and 6
-    /// (`/c`). `/a` and `/b` are in epoch 0 and `/c` in epoch 1.
+    /// (`/c`). `/a` and `/b` are in epoch 0 and `/c` in epoch 1, since
+    /// `/c` requires `/a`.
     fn two_epochs() -> (Run, Vec<Effect<Failure>>) {
         two_epochs_with(Writes::On)
     }
@@ -1017,7 +1088,7 @@ mod tests {
             vec![(2, file("/a")), (4, file("/b"))],
             vec![(6, file("/c"))],
         ];
-        Run::start(atoms(tree), epochs, writes)
+        Run::start(atoms(tree), epochs, requires(&[(6, 2)]), writes)
     }
 
     /// One line for each effect: an event by its name on the wire and what
@@ -1120,6 +1191,8 @@ mod tests {
                 let said = change_set.answers().iter().map(|answer| {
                     let found = if answer.is_change() {
                         "changes"
+                    } else if answer.is_unknown() {
+                        "is unknown"
                     } else {
                         "stands"
                     };
@@ -1279,6 +1352,184 @@ mod tests {
         );
     }
 
+    /// The answer of a probe that could not start its program: `sudo`, for
+    /// a file under `sudo: true`. A file's type says of it that the atom
+    /// cannot be probed yet.
+    fn cannot_probe_yet(atom: usize) -> Input<Failure> {
+        let spawn = lusid_cmd::CommandError::Spawn {
+            command: "sudo -n sh".into(),
+            error: std::io::ErrorKind::NotFound.into(),
+        };
+        let error = ResourceStateError::File(FileStateError::Probe(spawn.into()));
+        assert!(error.cannot_probe_yet(), "{error}");
+        Input::Probed {
+            atom,
+            found: Err(error),
+        }
+    }
+
+    /// The atoms whose probe `effects` asks for as one that may leave its
+    /// atom unknown.
+    fn may_be_unknown(effects: &[Effect<Failure>]) -> Vec<usize> {
+        let probes = effects.iter().filter_map(|effect| match effect {
+            Effect::Probe { probes, .. } => Some(probes),
+            _ => None,
+        });
+        probes
+            .flatten()
+            .filter(|probe| probe.may_be_unknown)
+            .map(|probe| probe.atom)
+            .collect()
+    }
+
+    /// `/c` requires `/a`, which would change, and the probe of `/c`
+    /// cannot be made yet. So `/c` is unknown: it has no event of its
+    /// epoch, and the change set answers for it with no kind.
+    #[test]
+    fn a_preview_answers_unknown_for_an_atom_that_cannot_be_probed_until_what_it_requires_is_applied()
+     {
+        let (mut run, _) = two_epochs_with(Writes::Off);
+        step(&mut run, probed(4, present()));
+        let next = run.step(probed(2, absent()));
+        assert_eq!(may_be_unknown(&next), [6]);
+
+        assert_eq!(
+            step(&mut run, cannot_probe_yet(6)),
+            [
+                "ChangeSet: file:/a changes; file:/b stands; file:/c is unknown, after an earlier change",
+                "-> end: succeeded, with no change",
+            ],
+        );
+    }
+
+    /// `/c` requires `/a` alone, which stands. `/b` would change, in the
+    /// epoch before `/c`, and `/c` does not require it. So nothing that is
+    /// still to be applied can put there what the probe of `/c` met
+    /// missing, and the probe has failed. So has the probe of an atom that
+    /// requires nothing.
+    #[test]
+    fn a_probe_that_cannot_be_made_has_failed_where_nothing_its_atom_requires_is_still_to_be_applied()
+     {
+        let (mut run, _) = two_epochs_with(Writes::Off);
+        step(&mut run, probed(2, present()));
+        let next = run.step(probed(4, absent()));
+        assert_eq!(may_be_unknown(&next), [] as [usize; 0]);
+        assert_eq!(
+            step(&mut run, cannot_probe_yet(6)),
+            ["-> end: the probe of file:/c failed"],
+        );
+
+        let (mut run, opening) = two_epochs_with(Writes::Off);
+        assert_eq!(may_be_unknown(&opening), [] as [usize; 0]);
+        assert_eq!(
+            step(&mut run, cannot_probe_yet(2)),
+            ["-> end: the probe of file:/a failed"],
+        );
+    }
+
+    /// Unknown is kept for a probe whose type says it cannot be made yet.
+    /// A probe that fails any other way has failed, whatever its atom
+    /// requires.
+    #[test]
+    fn a_probe_that_fails_another_way_has_failed_though_what_its_atom_requires_would_change() {
+        let (mut run, _) = two_epochs_with(Writes::Off);
+        step(&mut run, probed(4, present()));
+        step(&mut run, probed(2, absent()));
+        let unreadable =
+            ResourceStateError::File(FileStateError::MissingSecret { name: "key".into() });
+        assert!(!unreadable.cannot_probe_yet());
+
+        assert_eq!(
+            step(
+                &mut run,
+                Input::Probed {
+                    atom: 6,
+                    found: Err(unreadable),
+                }
+            ),
+            ["-> end: the probe of file:/c failed"],
+        );
+    }
+
+    /// A preview of three items of one file each, in a chain: `/b` (4)
+    /// requires `/a` (2), and `/c` (6) requires `/b`.
+    fn chain() -> Run {
+        let tree = plain_branch(vec![
+            item("a", vec![], &["/a"]),
+            item("b", vec![], &["/b"]),
+            item("c", vec![], &["/c"]),
+        ]);
+        let epochs = vec![
+            vec![(2, file("/a"))],
+            vec![(4, file("/b"))],
+            vec![(6, file("/c"))],
+        ];
+        let requires = requires(&[(4, 2), (6, 4)]);
+        Run::start::<Failure>(atoms(tree), epochs, requires, Writes::Off).0
+    }
+
+    /// What an atom requires reaches as far back as the chain does: `/c`
+    /// requires `/a` through `/b`. So `/c` is unknown where `/a` would
+    /// change, whether `/b` stands or is unknown itself.
+    #[test]
+    fn an_atom_is_unknown_where_something_it_requires_through_another_atom_is_still_to_be_applied()
+    {
+        let mut run = chain();
+        step(&mut run, probed(2, absent()));
+        step(&mut run, probed(4, present()));
+        assert_eq!(
+            step(&mut run, cannot_probe_yet(6))
+                .first()
+                .map(String::as_str),
+            Some(
+                "ChangeSet: file:/a changes; file:/b stands, after an earlier change; \
+                 file:/c is unknown, after an earlier change"
+            ),
+        );
+
+        let mut run = chain();
+        step(&mut run, probed(2, absent()));
+        let next = run.step(cannot_probe_yet(4));
+        assert_eq!(may_be_unknown(&next), [6]);
+        assert_eq!(
+            step(&mut run, cannot_probe_yet(6))
+                .first()
+                .map(String::as_str),
+            Some(
+                "ChangeSet: file:/a changes; file:/b is unknown, after an earlier change; \
+                 file:/c is unknown, after an earlier change"
+            ),
+        );
+
+        // With `/a` as the plan wants it, nothing in the chain is still
+        // to be applied.
+        let mut run = chain();
+        step(&mut run, probed(2, present()));
+        step(&mut run, probed(4, present()));
+        assert_eq!(
+            step(&mut run, cannot_probe_yet(6)),
+            ["-> end: the probe of file:/c failed"],
+        );
+    }
+
+    /// An apply probes `/c` after the change to `/a` has been made, so
+    /// nothing `/c` requires is still to be applied, and a probe that
+    /// cannot be made has failed, as it always has.
+    #[test]
+    fn an_apply_s_probe_that_cannot_be_made_has_failed() {
+        let (mut run, _) = two_epochs();
+        step(&mut run, probed(2, absent()));
+        step(&mut run, probed(4, present()));
+        step(&mut run, Input::Approved);
+        let next = run.step(Input::OperationDone(Ok(())));
+        assert_eq!(may_be_unknown(&next), [] as [usize; 0]);
+
+        assert_eq!(
+            step(&mut run, cannot_probe_yet(6)),
+            ["-> end: the probe of file:/c failed"],
+        );
+    }
+
     /// Both atoms of epoch 0 change, by two file operations in one
     /// operation epoch. An operation is charged to every atom of its
     /// family in the operation epoch, so each of the two runs for both
@@ -1393,7 +1644,7 @@ mod tests {
     fn item_with_a_handler_with(writes: Writes) -> (Run, Vec<Effect<Failure>>) {
         let tree = plain_branch(vec![item("conf", vec![handler_op()], &["/a", "/b"])]);
         let epochs = vec![vec![(2, file("/a"))], vec![(3, file("/b"))]];
-        Run::start(atoms(tree), epochs, writes)
+        Run::start(atoms(tree), epochs, requires(&[(3, 2)]), writes)
     }
 
     #[test]
@@ -1532,7 +1783,8 @@ mod tests {
             item("again", vec![shell_op("reload again")], &["/a", "/b"]),
         ]);
         let epochs = vec![vec![(2, file("/a"))], vec![(4, file("/b"))]];
-        let (mut run, _) = Run::start::<Failure>(atoms(tree), epochs, Writes::On);
+        let (mut run, _) =
+            Run::start::<Failure>(atoms(tree), epochs, requires(&[(4, 2)]), Writes::On);
 
         assert_eq!(
             step(&mut run, probed(2, absent())),
@@ -1594,7 +1846,12 @@ mod tests {
 
     #[test]
     fn a_run_of_no_epochs_ends_at_its_start_with_no_change() {
-        let (_, opening) = Run::start::<Failure>(atoms(plain_branch(vec![])), vec![], Writes::On);
+        let (_, opening) = Run::start::<Failure>(
+            atoms(plain_branch(vec![])),
+            vec![],
+            requires(&[]),
+            Writes::On,
+        );
         assert_eq!(told(&opening), ["-> end: succeeded, with no change"]);
     }
 

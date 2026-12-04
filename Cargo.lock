@@ -2683,6 +2683,7 @@ dependencies = [
  "futures-util",
  "lusid-apply-stdio",
  "lusid-causality",
+ "lusid-cmd",
  "lusid-ctx",
  "lusid-operation",
  "lusid-params",

@@ -203,6 +203,12 @@ impl ResourceType for Git {
     type State = GitState;
     type StateError = GitStateError;
 
+    /// The probe starts `git`, once the checkout's directory is there. With
+    /// no directory it answers `Absent` and starts nothing.
+    fn cannot_probe_yet(error: &Self::StateError) -> bool {
+        matches!(error, GitStateError::Command(error) if error.program_not_found())
+    }
+
     async fn state(
         _ctx: &mut Context,
         resource: &Self::Resource,
@@ -709,5 +715,16 @@ mod key_tests {
             agreement(plain(), checkout(repo, "main", None, Some(true))),
             [format!("{key} differs")]
         );
+    }
+}
+
+#[cfg(test)]
+mod unknown_tests {
+    use super::*;
+    use crate::probe::cannot_probe_yet_without_its_program;
+
+    #[tokio::test]
+    async fn a_git_atom_cannot_be_probed_yet_where_git_is_not_there() {
+        cannot_probe_yet_without_its_program(|error| Git::cannot_probe_yet(&error.into())).await;
     }
 }
