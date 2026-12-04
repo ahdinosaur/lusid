@@ -17,6 +17,7 @@ mod worker;
 use std::{
     borrow::Cow,
     env,
+    io::Write,
     net::Ipv4Addr,
     path::{Path, PathBuf},
     pin::Pin,
@@ -25,6 +26,7 @@ use std::{
 };
 
 use clap::{Args, Parser, Subcommand};
+use comfy_table::Table;
 use lusid_cmd::{Command, CommandError};
 use lusid_ctx::Context;
 use lusid_machine::Remote;
@@ -42,7 +44,7 @@ use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 
 pub use crate::config::DEFAULT_LOG;
-use crate::config::{Config, ConfigError, MachineConfig};
+use crate::config::{Config, ConfigError, ListedMachine, ListedRemote, MachineConfig};
 use crate::embedded::EmbeddedError;
 use crate::tui::{TuiError, is_tty_stdout, pass_through, plain, tui};
 use crate::worker::WorkerFailure;
@@ -83,8 +85,9 @@ pub struct Cli {
 }
 
 /// How a command that runs a worker writes what the worker reports. Each
-/// `apply` and `parse` takes it, and no other command does, so `--json` is
-/// refused where it would do nothing.
+/// `apply` and `parse` takes it. `machines list` has a `--json` of its own,
+/// and no other command takes one, so `--json` is refused where it would do
+/// nothing.
 #[derive(Args, Debug, Clone, Copy)]
 pub struct OutputArgs {
     /// Write the worker's event stream on stdout, one JSON object per line,
@@ -125,8 +128,13 @@ pub enum Cmd {
 
 #[derive(Subcommand, Debug)]
 pub enum MachinesCmd {
-    #[doc = " List machines from machines.toml"]
-    List,
+    #[doc = " List machines from lusid.toml"]
+    List {
+        /// Print the machines as one JSON array on stdout, and nothing else
+        /// there.
+        #[arg(long = "json")]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -291,6 +299,15 @@ pub enum AppError {
     #[error("failed to install lusid-apply on target (sudo -n exit {exit:?}): {stderr}")]
     InstallApplyBinary { exit: Option<u32>, stderr: String },
 
+    /// `machines list --json` could not encode the machines, as when a
+    /// plan path is not valid UTF-8, which JSON cannot hold.
+    #[error("failed to encode the machines as JSON: {0}")]
+    MachinesJson(#[source] serde_json::Error),
+
+    /// A line could not be written to stdout, as when its reader has gone.
+    #[error("failed to write to stdout: {0}")]
+    WriteStdout(#[source] std::io::Error),
+
     #[error(
         "interactive confirmation requires a TTY; pass --yes / -y to auto-accept \
          every epoch, or run from a terminal without --no-tui or --json"
@@ -367,7 +384,7 @@ pub async fn run(cli: Cli, config: Config) -> Result<(), AppError> {
     let pick = |output: OutputArgs| Renderer::pick(output.json, no_tui, is_tty_stdout());
     match cli.command {
         Cmd::Machines { command } => match command {
-            MachinesCmd::List => cmd_machines_list(config).await,
+            MachinesCmd::List { json } => cmd_machines_list(config, json).await,
         },
         Cmd::Local { command } => match command {
             LocalCmd::Apply { yes, output } => {
@@ -514,9 +531,52 @@ fn require_yes_when_non_tui(use_tui: bool, yes: bool) -> Result<(), AppError> {
     }
 }
 
-async fn cmd_machines_list(config: Config) -> Result<(), AppError> {
-    config.print_machines();
-    Ok(())
+async fn cmd_machines_list(config: Config, json: bool) -> Result<(), AppError> {
+    let machines = config.machines_list();
+    let out = if json {
+        serde_json::to_string(&machines).map_err(AppError::MachinesJson)?
+    } else {
+        machines_table(&machines).to_string()
+    };
+    let mut stdout = std::io::stdout().lock();
+    stdout
+        .write_all(out.as_bytes())
+        .and_then(|()| stdout.write_all(b"\n"))
+        .and_then(|()| stdout.flush())
+        .map_err(AppError::WriteStdout)
+}
+
+/// The machines as a table for a person to read, a row each.
+fn machines_table(machines: &[ListedMachine]) -> Table {
+    let mut table = Table::new();
+    table
+        .load_preset(comfy_table::presets::UTF8_FULL)
+        .apply_modifier(comfy_table::modifiers::UTF8_ROUND_CORNERS)
+        .set_content_arrangement(comfy_table::ContentArrangement::Dynamic)
+        .set_header(vec!["id", "plan", "hostname", "arch", "os", "remote"]);
+    for machine in machines {
+        let ListedMachine {
+            id,
+            plan,
+            hostname,
+            arch,
+            os,
+            remote,
+        } = machine;
+        let remote = match remote {
+            Some(ListedRemote { user, host, port }) => format!("{user}@{host}:{port}"),
+            None => "-".to_owned(),
+        };
+        table.add_row(vec![
+            id.clone(),
+            plan.to_string_lossy().into_owned(),
+            hostname.to_string(),
+            arch.to_string(),
+            os.to_string(),
+            remote,
+        ]);
+    }
+    table
 }
 
 async fn cmd_secrets(

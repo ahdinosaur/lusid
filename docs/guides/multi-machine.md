@@ -57,7 +57,7 @@ You can still share components - `web.lusid` and `db.lusid` can both `module: ".
 lusid --config ./lusid.toml machines list
 ```
 
-Prints a table of every configured machine.
+Prints a table of every configured machine. Add `--json` for a JSON array a program can read, as the [CLI reference](../reference/cli.md#machines-list) shows.
 
 ## ⚠️ Don't put secrets in `params`
 

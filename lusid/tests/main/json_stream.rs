@@ -212,6 +212,7 @@ fn unreadable_config_exits_non_zero_with_the_error_on_stderr_and_nothing_on_stdo
             &["local", "apply", "-y", "--json"][..],
             &["--no-tui", "local", "apply", "-y"][..],
             &["machines", "list"][..],
+            &["machines", "list", "--json"][..],
         ] {
             let project = ScratchProject::new();
             project.write_plan(&directory_plan(&project.target()));

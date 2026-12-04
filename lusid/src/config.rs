@@ -3,16 +3,17 @@
 //! paths have been resolved to absolute, CLI/env overrides have been
 //! applied, and defaults filled in.
 
-use comfy_table::Table;
-use lusid_machine::Machine;
-use lusid_system::Hostname;
-use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::fs::read_to_string;
 use toml::Value;
+
+use lusid_machine::Machine;
+use lusid_system::{Arch, Hostname, Os};
 
 use crate::Cli;
 
@@ -97,6 +98,29 @@ pub struct MachineConfig {
     pub params: Option<Value>,
 }
 
+/// One machine as `machines list` reports it: a row of its table, and an
+/// object of its `--json` array.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ListedMachine {
+    /// The machine's name in `lusid.toml`, its `[machines.<id>]`.
+    pub id: String,
+    pub plan: PathBuf,
+    pub hostname: Hostname,
+    pub arch: Arch,
+    /// In the shape `lusid.toml` gives it, `{ type = "linux", ... }`.
+    pub os: Os,
+    pub remote: Option<ListedRemote>,
+}
+
+/// Where `remote apply` reaches a machine, with the defaults it falls back
+/// to filled in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ListedRemote {
+    pub user: String,
+    pub host: String,
+    pub port: u16,
+}
+
 impl Config {
     pub async fn load(path: &Path, cli: &Cli) -> Result<Self, ConfigError> {
         let path = Self::file_path(path).map_err(|source| ConfigError::Absolute {
@@ -139,42 +163,37 @@ impl Config {
             .cloned()
     }
 
-    pub fn print_machines(&self) {
-        let mut table = Table::new();
-        table
-            .load_preset(comfy_table::presets::UTF8_FULL)
-            .apply_modifier(comfy_table::modifiers::UTF8_ROUND_CORNERS)
-            .set_content_arrangement(comfy_table::ContentArrangement::Dynamic)
-            .set_header(vec!["id", "plan", "hostname", "arch", "os", "remote"]);
-
-        for (machine_id, config) in self.machines.iter() {
-            let MachineConfig {
-                machine,
-                plan,
-                params: _,
-            } = config;
-            let Machine {
-                hostname,
-                arch,
-                os,
-                vm: _,
-                remote,
-            } = machine;
-            let remote_cell = match remote {
-                Some(r) => format!("{}@{}:{}", r.user(), r.host, r.port()),
-                None => "-".to_string(),
-            };
-            table.add_row(vec![
-                machine_id,
-                &plan.to_string_lossy().to_string(),
-                &hostname.to_string(),
-                &arch.to_string(),
-                &os.to_string(),
-                &remote_cell,
-            ]);
-        }
-
-        println!("{table}")
+    /// Every machine of the config, in the order of their ids.
+    pub fn machines_list(&self) -> Vec<ListedMachine> {
+        self.machines
+            .iter()
+            .map(|(id, config)| {
+                let MachineConfig {
+                    machine,
+                    plan,
+                    params: _,
+                } = config;
+                let Machine {
+                    hostname,
+                    arch,
+                    os,
+                    vm: _,
+                    remote,
+                } = machine;
+                ListedMachine {
+                    id: id.clone(),
+                    plan: plan.clone(),
+                    hostname: hostname.clone(),
+                    arch: *arch,
+                    os: os.clone(),
+                    remote: remote.as_ref().map(|remote| ListedRemote {
+                        user: remote.user().to_owned(),
+                        host: remote.host.clone(),
+                        port: remote.port(),
+                    }),
+                }
+            })
+            .collect()
     }
 
     pub fn root(&self) -> &Path {
@@ -233,8 +252,8 @@ impl Config {
     }
 
     fn resolve_plan_path(base_path: &Path, plan_path: &Path) -> Result<PathBuf, ConfigError> {
-        if plan_path.is_absolute() {
-            Ok(plan_path.to_path_buf())
+        let path = if plan_path.is_absolute() {
+            plan_path.to_path_buf()
         } else {
             base_path
                 .parent()
@@ -242,8 +261,11 @@ impl Config {
                 .ok_or_else(|| ConfigError::ResolvingPlanPath {
                     base_path: base_path.to_owned(),
                     plan_path: plan_path.to_owned(),
-                })
-        }
+                })?
+        };
+        // Drops each `.` but keeps each `..`, since where a `..` leads
+        // depends on the symlinks before it.
+        Ok(path.components().collect())
     }
 }
 
@@ -266,5 +288,87 @@ mod tests {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
         let path = Config::file_path(dir).unwrap();
         assert_eq!(path, dir.join("lusid.toml"));
+    }
+
+    #[test]
+    fn a_plan_path_is_resolved_without_its_dot_components() {
+        // `Path` equality skips a `.`, but its string, which a program reads
+        // in `machines list --json` and in a plan error's file, does not.
+        let config = Path::new("/project/lusid.toml");
+        let resolved = |plan: &str| {
+            Config::resolve_plan_path(config, Path::new(plan))
+                .unwrap()
+                .into_os_string()
+        };
+        assert_eq!(resolved("./plan.lusid"), "/project/plan.lusid");
+        assert_eq!(resolved("./plans/./web.lusid"), "/project/plans/web.lusid");
+        assert_eq!(resolved("/elsewhere/./web.lusid"), "/elsewhere/web.lusid");
+        assert_eq!(
+            resolved("../shared/web.lusid"),
+            "/project/../shared/web.lusid"
+        );
+    }
+
+    #[test]
+    fn machines_list_holds_each_machine_with_its_remote_or_null() {
+        let machine = |toml: &str| MachineConfig {
+            machine: toml::from_str(toml).unwrap(),
+            plan: PathBuf::from("/project/plan.lusid"),
+            params: Some(toml::from_str("secret = \"not listed\"").unwrap()),
+        };
+        let config = Config {
+            path: PathBuf::from("/project/lusid.toml"),
+            machines: BTreeMap::from([
+                (
+                    "web".to_owned(),
+                    machine(
+                        r#"
+hostname = "web-a"
+arch = "aarch64"
+os = { type = "linux", linux = "ubuntu", ubuntu = "24.04" }
+remote = { host = "web-a.lan", user = "mikey", ssh_key = "/home/mikey/.ssh/web" }
+"#,
+                    ),
+                ),
+                (
+                    "laptop".to_owned(),
+                    machine(
+                        r#"
+hostname = "laptop"
+arch = "x86-64"
+os = { type = "linux", linux = "debian", debian = 13 }
+vm = { cpu_count = 2 }
+"#,
+                    ),
+                ),
+            ]),
+            log: DEFAULT_LOG.to_owned(),
+        };
+
+        // In the order of their ids. The remote's port is the default it
+        // falls back to, and neither `params`, `vm` nor the SSH key is a
+        // field.
+        let expected = serde_json::json!([
+            {
+                "id": "laptop",
+                "plan": "/project/plan.lusid",
+                "hostname": "laptop",
+                "arch": "x86-64",
+                "os": { "type": "linux", "linux": "debian", "debian": 13 },
+                "remote": null,
+            },
+            {
+                "id": "web",
+                "plan": "/project/plan.lusid",
+                "hostname": "web-a",
+                "arch": "aarch64",
+                "os": { "type": "linux", "linux": "ubuntu", "ubuntu": "24.04" },
+                "remote": { "user": "mikey", "host": "web-a.lan", "port": 22 },
+            },
+        ]);
+        assert_eq!(
+            serde_json::to_value(config.machines_list()).unwrap(),
+            expected
+        );
     }
 }

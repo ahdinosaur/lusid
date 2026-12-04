@@ -18,11 +18,34 @@ The TOML `log = "..."` in `lusid.toml` is overridden by `--log` / `LUSID_LOG`.
 
 ## `machines list`
 
-Print every machine declared in `lusid.toml` as a table.
+Print every machine declared in `lusid.toml` as a table, in the order of their ids.
 
 ```sh
 lusid --config ./lusid.toml machines list
+lusid --config ./lusid.toml machines list --json
 ```
+
+With `--json`, stdout is one JSON array and nothing else, an object per machine, with the table's columns as its fields:
+
+```json
+[
+  {
+    "id": "web",
+    "plan": "/home/me/infra/web.lusid",
+    "hostname": "web-a",
+    "arch": "x86-64",
+    "os": { "type": "linux", "linux": "debian", "debian": 13 },
+    "remote": { "user": "root", "host": "web-a.lan", "port": 22 }
+  }
+]
+```
+
+- `id` is the machine's `[machines.<id>]` in `lusid.toml`.
+- `plan` is the plan file's absolute path.
+- `os` is in the shape `lusid.toml` gives it.
+- `remote` is `null` for a machine with no `remote` block. Otherwise its `user` and `port` are what `remote apply` uses, the defaults `root` and `22` where `lusid.toml` gives none.
+
+The array is printed on one line. A config that does not load exits `1`, with the error on stderr and nothing on stdout. So does a plan path that is not valid UTF-8, which JSON cannot hold, though the table prints it.
 
 ## `local apply`
 
@@ -98,7 +121,7 @@ lusid's own log lines go to stderr in every mode, for every command, at the leve
 
 ### `--json`
 
-Each `apply` and each `parse`, of `local`, `dev` and `remote`, takes `--json` after the subcommand. No other command does.
+Each `apply` and each `parse`, of `local`, `dev` and `remote`, takes `--json` after the subcommand. [`machines list`](#machines-list) has a `--json` of its own, which prints a JSON array, and no other command takes one.
 
 ```sh
 lusid --config ./lusid.toml local apply --yes --json
