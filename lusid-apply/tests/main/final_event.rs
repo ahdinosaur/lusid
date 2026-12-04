@@ -8,6 +8,8 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::{process::Command, runtime, time::timeout};
 
+use lusid_apply_stdio::STREAM_VERSION;
+
 /// How long the worker may take before the test ends it and fails. A run
 /// here takes under a second, so only a run that hangs meets it.
 const RUN_BUDGET: Duration = Duration::from_secs(300);
@@ -16,7 +18,8 @@ const RUN_BUDGET: Duration = Duration::from_secs(300);
 /// whole of it, for an assertion's message.
 struct Run {
     code: Option<i32>,
-    /// Stdout, one JSON value per line.
+    /// The events on stdout in order, each without the envelope that
+    /// numbers it. The first is the version.
     events: Vec<Value>,
     stdout: String,
     stderr: String,
@@ -45,6 +48,10 @@ impl Run {
 /// Run the built worker over `plan` in `dir`, with `args` after the root
 /// and the plan, to its end. Stdin is closed, and everything the worker
 /// writes stays inside `dir`.
+///
+/// Panics unless stdout is a stream as every run writes it: each line an
+/// event in its envelope, the first the version, and the sequence numbers
+/// counting the lines from 0. So each test here holds that for its ending.
 fn run_worker(dir: &Path, plan: &str, args: &[&str]) -> Run {
     for name in ["project", "home", "cache", "data", "runtime"] {
         fs::create_dir(dir.join(name)).expect("create a scratch directory");
@@ -79,14 +86,31 @@ fn run_worker(dir: &Path, plan: &str, args: &[&str]) -> Run {
         .unwrap_or_else(|_| panic!("`lusid-apply` had not ended after {RUN_BUDGET:?}"))
         .expect("start the lusid-apply binary");
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let events: Vec<Value> = stdout
+        .lines()
+        .enumerate()
+        .map(|(number, line)| {
+            let mut line: Value =
+                serde_json::from_str(line).expect("each line of stdout is one JSON value");
+            assert_eq!(
+                line["seq"],
+                json!(number),
+                "line {number} carries its number:\n{stdout}"
+            );
+            line["event"].take()
+        })
+        .collect();
+    assert_eq!(
+        events.first(),
+        Some(&json!({ "StreamVersion": { "version": STREAM_VERSION } })),
+        "the stream opens with the version:\n{stdout}\n{stderr}"
+    );
     Run {
         code: output.status.code(),
-        events: stdout
-            .lines()
-            .map(|line| serde_json::from_str(line).expect("each line of stdout is one JSON value"))
-            .collect(),
+        events,
         stdout,
-        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        stderr,
     }
 }
 

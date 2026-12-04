@@ -3,7 +3,7 @@
 Shared wire protocol between `lusid-apply` (producer) and the `lusid` TUI
 (consumer). Both crates depend on this one so every message is typed at
 both ends. A program is a consumer too: `lusid --json` passes the stream on
-to its own stdout unchanged.
+to its own stdout, each event's line as the bytes the worker wrote.
 
 ## Message stream
 
@@ -11,9 +11,58 @@ to its own stdout unchanged.
 emits one update per newline on stdout; the TUI deserializes each and folds
 it into its [`AppView`](src/lib.rs) state.
 
-Every line is one JSON object with one key, the event's name, whose value
-holds the event's fields: `{"ResourceStatesNodeStart":{"index":1}}`. An
-event with no fields has an empty object there, `{"ResourcesStart":{}}`.
+Every line is one JSON object, a [`Sequenced`](src/lib.rs): an event and
+its sequence number.
+
+```json
+{"seq":6,"event":{"ResourceStatesNodeStart":{"index":1}}}
+```
+
+- `seq` counts the lines of one run's stream: 0 on the first, and one more
+  on each line after it, in the order they are written, with none missing.
+  The final event carries the highest.
+- `event` is one JSON object with one key, the event's name, whose value
+  holds the event's fields. An event with no fields has an empty object
+  there, `{"ResourcesStart":{}}`.
+
+The examples below show the `event` alone.
+
+## Version
+
+The first line of every stream is the version:
+
+```json
+{"seq":0,"event":{"StreamVersion":{"version":1}}}
+```
+
+`version` is [`STREAM_VERSION`](src/lib.rs), a whole number. It goes up by
+one with any change to the wire that a reader of the version before would
+misread or refuse: a new event among them, since the reader refuses an
+event it does not know. The stream may still change between versions of
+lusid: the number says which stream this is, and promises nothing about
+the next.
+
+`lusid` embeds its worker, so the two are always one version. A reader of
+another build checks the first line before it trusts the rest.
+
+## Reader
+
+[`StreamReader`](src/reader.rs) is the consumer's reader: `read` takes one
+line and returns its event, and `end` is called once the stream has ended.
+The TUI, the plain log and the pass-through of `--json` all read through
+it. It refuses, with a [`StreamError`](src/reader.rs):
+
+| Refusal | The stream |
+| --- | --- |
+| `UnknownVersion` | Opens with a version other than `STREAM_VERSION`. The error names both. |
+| `NoVersion` | Has a first line that is not a version. |
+| `NotAnEvent` | Has a line that is not an event of this version, its first line's envelope included. |
+| `NoFinalEvent` | Ended before `RunEnded`. An empty stream is one of these. |
+
+A blank line is skipped. The reader does not check the sequence numbers:
+what a consumer does about a missing number is not decided.
+
+## Events
 
 Variants carry the structured domain types ([`ResourceParams`], [`Resource`],
 [`ResourceState`], [`ResourceChange`], [`Operation`], `PlanTree<...>`) directly;
@@ -22,6 +71,9 @@ via [`lusid-render`](../render).
 
 Outline:
 
+0. `StreamVersion { version }` - the version of the stream, see above. It
+   is written before the plan is read, so a plan that does not load still
+   has it.
 1. `ResourceParams { resource_params: PlanTree<ResourceParams> }` - the plan
    tree with typed params filled in.
 2. `ResourcesStart` / `ResourcesNode { index: 0, tree: PlanTree<Resource> }`
@@ -82,7 +134,8 @@ Outline:
      `lusid-apply` exits 130.
    - `{"RunEnded":{"Failed":{"error":{"kind":"Secrets","message":"..."}}}}` -
      the run stopped on an error, at any step above, the first included: a
-     plan that does not load ends the stream with this event alone.
+     plan that does not load ends the stream with this event, straight
+     after the version.
      `lusid-apply` exits 2 for the kind `Environment` and 1 for every other.
 
    The error's `kind` is one of:
@@ -141,9 +194,12 @@ operations) of the leaf states, built on demand by
 ratatui text by calling `lusid_render::Render::render`.
 
 `AppView::ending` holds how the run ended once `RunEnded` is folded, with
-the error of a failed run. The view cannot see its stream end, so a
-consumer that reads the end of the stream with `ending` still `None` shows
-a failed run.
+the error of a failed run. The view cannot see its stream end: the
+`StreamReader` does, and its `end` refuses a stream that ended with no
+final event.
+
+Folding `StreamVersion` changes nothing in the view. The reader has checked
+the version by then.
 
 `AppView` also surfaces pipeline-level metadata from `PipelineInfo`
 (`resource_epochs_total`, `epoch_of_atom`) and per-op-epoch metadata

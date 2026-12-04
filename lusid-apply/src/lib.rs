@@ -2,8 +2,10 @@
 //! See the crate README for the phase-by-phase pipeline.
 //!
 //! Stdout is reserved for the newline-delimited [`AppUpdate`] protocol;
-//! human-facing output goes to stderr via `tracing`. The stream's last line
-//! is the final event, [`AppUpdate::RunEnded`], on every ending.
+//! human-facing output goes to stderr via `tracing`. The stream's first
+//! line is its version, [`AppUpdate::StreamVersion`], every line carries a
+//! sequence number, and the last line is the final event,
+//! [`AppUpdate::RunEnded`], on every ending.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::mem::Discriminant;
@@ -12,7 +14,7 @@ use std::sync::LazyLock;
 
 use lusid_apply_stdio::{
     AckAction, AppUpdate, ChangeLabel, EpochSummary, Phase, RunEnding, RunError, RunErrorKind,
-    SourcePosition, SourceSpan,
+    STREAM_VERSION, Sequenced, SourcePosition, SourceSpan,
 };
 use lusid_causality::{EpochError, compute_epochs};
 use lusid_ctx::{Context, ContextError};
@@ -161,8 +163,9 @@ fn format_aborted_by_user(resource_epoch: usize, total: usize) -> String {
 }
 
 /// Run the full apply pipeline, streaming [`AppUpdate`]s to stdout as it
-/// goes, and end the stream with the final event, [`AppUpdate::RunEnded`],
-/// which says how the run ended. Returns `Ok(())` on success (including the
+/// goes. The stream opens with its version, [`AppUpdate::StreamVersion`],
+/// and ends with the final event, [`AppUpdate::RunEnded`], which says how
+/// the run ended. Returns `Ok(())` on success (including the
 /// "no changes" case after every epoch is processed, and a `parse_only`
 /// run) or the first fatal error. On operation failure, an
 /// `OperationApplyComplete { error: Some(..) }` is emitted before the error
@@ -172,7 +175,16 @@ fn format_aborted_by_user(resource_epoch: usize, total: usize) -> String {
 /// from. A panic, or a signal that ends the process, writes none.
 pub async fn apply(options: ApplyOptions) -> Result<(), ApplyError> {
     let plan_id = options.plan_id.clone();
-    let result = run(options).await;
+    // The version opens the stream, before anything of the plan is read,
+    // so a reader knows what it reads however the run goes on.
+    let opened = emit(AppUpdate::StreamVersion {
+        version: STREAM_VERSION,
+    })
+    .await;
+    let result = match opened {
+        Ok(()) => run(options).await,
+        Err(error) => Err(error),
+    };
     let ending = run_ending(&result, &plan_id, read_plan_source);
     let written = emit(AppUpdate::RunEnded(ending)).await;
     // The run's own error is the one to return, ahead of a final event that
@@ -1151,24 +1163,37 @@ fn parse_ack(line: &str) -> AckAction {
     }
 }
 
-/// Serializes access to stdout across the apply. Operation stdout/stderr are
+/// The sequence number of the next line of the stream, behind the lock that
+/// serializes access to stdout across the apply. Operation stdout/stderr are
 /// drained concurrently via `tokio::try_join!`, so without a mutex two
 /// `emit()` calls can interleave - one task's JSON can land between another's
 /// JSON and its trailing newline, which the TUI reads as a single line with
 /// trailing characters. Pipe writes are only atomic up to `PIPE_BUF` (4 KiB);
 /// AppUpdates with large trees exceed that easily.
-static EMIT_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+///
+/// The count is the process's, as stdout is: one process writes one stream.
+static NEXT_SEQ: LazyLock<Mutex<u64>> = LazyLock::new(|| Mutex::new(0));
 
-/// Serialize `update` to a single JSON line on stdout and flush.
+/// Write `update` as the next line of the stream: one JSON line on stdout,
+/// numbered, then a flush.
+///
+/// The line is numbered under the lock it is written under, so the numbers
+/// rise in the order of the lines. A line whose write fails has used its
+/// number, since how much of it reached the reader is not known.
 ///
 /// The flush is load-bearing: the TUI reads line-by-line with
 /// `AsyncBufRead::lines()`, so buffering would make progress updates
 /// invisible to the reader even though the work completed long before.
 async fn emit(update: AppUpdate) -> Result<(), ApplyError> {
-    let mut line = serde_json::to_vec(&update).map_err(ApplyError::JsonOutput)?;
+    let mut next_seq = NEXT_SEQ.lock().await;
+    let sequenced = Sequenced {
+        seq: *next_seq,
+        event: update,
+    };
+    let mut line = serde_json::to_vec(&sequenced).map_err(ApplyError::JsonOutput)?;
     line.push(b'\n');
+    *next_seq += 1;
 
-    let _guard = EMIT_LOCK.lock().await;
     let mut stdout = tokio::io::stdout();
 
     stdout

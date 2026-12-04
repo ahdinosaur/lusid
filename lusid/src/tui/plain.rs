@@ -11,17 +11,22 @@ use std::future::Future;
 use std::pin::Pin;
 
 use lusid_apply_stdio::{
-    AppUpdate, AppView, LeafState, Phase, ResourcesNode, RunEnding, RunErrorKind,
+    AppUpdate, AppView, LeafState, Phase, ResourcesNode, RunEnding, RunErrorKind, StreamError,
+    StreamReader,
 };
 use lusid_render::Render;
 use lusid_tree::Tree;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, BufReader};
 
-use super::{NO_FINAL_EVENT, TuiError, kind_word, placed};
+use super::{TuiError, kind_word, placed};
 
-/// Drive plain-log mode. Same signature shape as [`super::tui`]: reads JSON
-/// `AppUpdate`s from `stdout`, raw stderr lines from `stderr`, races the
-/// `wait` future. Returns when the child exits and both streams drain.
+/// Drive plain-log mode. Same signature shape as [`super::tui`]: reads the
+/// worker's stream from `stdout`, raw stderr lines from `stderr`, races the
+/// `wait` future. Returns when the child exits and both streams drain, with
+/// the worker's failure if it failed, and else with the reader's refusal of
+/// a stream that ended with no final event. A stream that is refused while
+/// it is read ends the run at once. Either refusal is a line of the digest
+/// too, which starts with `run failed: `.
 ///
 /// `stdin` mirrors [`super::tui`]'s parameter; plain mode has no interactive
 /// confirm so it never writes acks.
@@ -39,6 +44,9 @@ where
     WaitError: Into<TuiError>,
 {
     let mut app = AppView::default();
+    let mut reader = StreamReader::new();
+    // What the reader said of the stream's end, once it was seen.
+    let mut stream_end: Result<(), StreamError> = Ok(());
     let mut stdout_lines = BufReader::new(stdout).lines();
     let mut stderr_lines = BufReader::new(stderr).lines();
     let mut stdout_done = false;
@@ -60,8 +68,11 @@ where
             line = stdout_lines.next_line(), if !stdout_done => {
                 match line {
                     Ok(Some(line)) => {
-                        if !line.trim().is_empty() {
-                            let update: AppUpdate = serde_json::from_str(&line)?;
+                        let read = reader
+                            .read(line.as_bytes())
+                            .inspect_err(|refusal| eprintln!("{}", refusal_line(refusal)))?;
+                        if let Some(sequenced) = read {
+                            let update = sequenced.event;
                             // The digest is computed against pre-fold state.
                             // Every event whose digest references a leaf
                             // label only needs its `resource` field, which the
@@ -75,8 +86,9 @@ where
                     }
                     Ok(None) => {
                         stdout_done = true;
-                        if let Some(text) = stream_end_line(&app) {
-                            eprintln!("{text}");
+                        stream_end = reader.end();
+                        if let Err(refusal) = &stream_end {
+                            eprintln!("{}", refusal_line(refusal));
                         }
                     }
                     Err(err) => return Err(err.into()),
@@ -97,15 +109,18 @@ where
         }
     }
 
+    // The worker's own failure comes first: it holds the exit code, and a
+    // worker that failed is why its stream has no final event.
     match outcome {
         None => Ok(()),
-        Some(result) => result,
+        Some(result) => result.and(stream_end.map_err(Into::into)),
     }
 }
 
 /// Render one [`AppUpdate`] into a one-line digest. `None` for events the
 /// plain log intentionally suppresses (`ResourcesStart`/`ResourcesComplete`
-/// only bracket the single tree event).
+/// only bracket the single tree event, and `StreamVersion` is the reader's
+/// to check).
 ///
 /// `app` is the *pre-fold* view, used to resolve the `resource` label for
 /// a leaf-indexed event from the resources tree that arrived earlier.
@@ -115,7 +130,9 @@ pub(crate) fn digest(update: &AppUpdate, app: &AppView) -> Option<String> {
             let n = count_tree_leaves(resource_params);
             Some(format!("parsed plan: {n} items"))
         }
-        AppUpdate::ResourcesStart {} | AppUpdate::ResourcesComplete {} => None,
+        AppUpdate::StreamVersion { .. }
+        | AppUpdate::ResourcesStart {}
+        | AppUpdate::ResourcesComplete {} => None,
         AppUpdate::ResourcesNode { tree, .. } => {
             let n = count_tree_leaves(tree);
             Some(format!("expanded to {n} atoms"))
@@ -204,7 +221,7 @@ pub(crate) fn digest(update: &AppUpdate, app: &AppView) -> Option<String> {
 }
 
 /// The line for the final event, which says how the run ended. It starts
-/// with `run `, as [`stream_end_line`]'s does and no other line of this log,
+/// with `run `, as [`refusal_line`]'s does and no other line of this log,
 /// so a reader can find it among the worker's own log lines: the worker logs
 /// a failed run's error after its last event, and that line is passed
 /// through beside this one, before it or after.
@@ -248,14 +265,11 @@ fn ending_line(ending: &RunEnding, app: &AppView) -> String {
     }
 }
 
-/// The line for a stream that has ended, read once it has: `None` when the
-/// final event was folded, and else the line that says the run failed. A
-/// stream ends with no final event when the worker could not write one, as
-/// when it is killed.
-fn stream_end_line(app: &AppView) -> Option<String> {
-    app.ending
-        .is_none()
-        .then(|| format!("run failed: {NO_FINAL_EVENT}"))
+/// The line for a stream the reader refused, at a line or at its end,
+/// which says the run failed. A stream ends with no final event when the
+/// worker could not write one, as when it is killed.
+fn refusal_line(refusal: &StreamError) -> String {
+    format!("run failed: {refusal}")
 }
 
 /// Maximum length of an operation-output line in the plain-mode digest.
@@ -609,18 +623,20 @@ mod tests {
         );
     }
 
-    /// A stream that ends with no final event, as when the worker is
-    /// killed, is a failed run: the renderer says so in a line of its own.
+    /// A stream the reader refuses is a failed run: the renderer says so
+    /// in a line of its own, which starts as the final event's line does.
     #[test]
-    fn a_stream_with_no_final_event_is_a_failed_run() {
-        let cut = changed_leaf_view();
+    fn a_refused_stream_is_a_failed_run() {
+        // A stream that ends with no final event, as when the worker is
+        // killed.
         assert_eq!(
-            stream_end_line(&cut).as_deref(),
-            Some("run failed: the worker's stream ended with no final event"),
+            refusal_line(&StreamError::NoFinalEvent),
+            "run failed: the worker's stream ended with no final event",
         );
-
-        let ended = folded(vec![ended(RunEnding::Succeeded { had_changes: false })]);
-        assert_eq!(stream_end_line(&ended), None);
+        assert_eq!(
+            refusal_line(&StreamError::UnknownVersion { read: 2, known: 1 }),
+            "run failed: the worker's stream is version 2, and this lusid reads version 1",
+        );
     }
 
     #[test]

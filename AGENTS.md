@@ -78,11 +78,15 @@ Implementation notes:
 `lusid-apply` emits **newline-delimited JSON** `AppUpdate` messages to stdout.
 The `lusid` TUI expects this exact protocol. Avoid printing human text to stdout from `lusid-apply`; use tracing/logging to stderr.
 
-`lusid --json` passes the stream on to its own stdout unchanged, for a program to read, so a line the worker writes is a line of `lusid`'s public output. Every line is one JSON object: declare an event with no fields as `Name {}`, since a unit variant is a bare string on the wire. Under `--json` nothing else goes to `lusid`'s stdout, and `lusid`'s own log goes to stderr always.
+`lusid --json` passes the stream on to its own stdout, each event's line as the bytes the worker wrote, for a program to read, so a line the worker writes is a line of `lusid`'s public output. Every line is one JSON object: declare an event with no fields as `Name {}`, since a unit variant is a bare string on the wire. Under `--json` nothing else goes to `lusid`'s stdout, and `lusid`'s own log goes to stderr always.
+
+Every line is a `Sequenced`: the event, and its sequence number, which counts the lines from 0 with none missing. Write a line only through `emit` (`lusid-apply/src/lib.rs`), which numbers it.
+
+The first line is the version, `AppUpdate::StreamVersion`, which holds `STREAM_VERSION` (`apply-stdio/src/lib.rs`). Raise the constant by one with any change to the wire that a reader of the version before would misread or refuse: an event added, or an event or a field renamed, removed or given another meaning. A reader refuses an event it does not know, and skips a field it does not know. Every consumer in `lusid` reads through `StreamReader` (`apply-stdio/src/reader.rs`), which refuses a version it does not know, a line that is no event, and a stream that ends with no final event. A new consumer reads through it too.
 
 `AppUpdate` variants carry the structured domain types directly (`ResourceParams`, `Resource`, `ResourceState`, `ResourceChange`, `Operation`, `PlanTree<...>`). The receiver lowers them to display text through `lusid-render`.
 
-The last line of the stream is the final event, `AppUpdate::RunEnded`, written once on every ending `apply` returns from: succeeded, failed with the error's kind and message, or aborted at an epoch. A new `ApplyError` variant gets its kind in `run_ending` (`lusid-apply/src/lib.rs`). A stream that ends without it is a failed run to a consumer.
+The last line of the stream is the final event, `AppUpdate::RunEnded`, written once on every ending `apply` returns from: succeeded, failed with the error's kind and message, or aborted at an epoch. A new `ApplyError` variant gets its kind in `run_ending` (`lusid-apply/src/lib.rs`). A stream that ends without it is a failed run to a consumer, and `lusid` exits non-zero over one even when its worker exited 0.
 
 A plan error's kind holds its plan file and its place there, found by `PlanError::span`, which walks to the innermost span: a new variant under `PlanError` gets an arm in its type's `span`.
 

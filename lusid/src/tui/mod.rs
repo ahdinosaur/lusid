@@ -20,6 +20,10 @@
 //!
 //! [`pass_through`] is for a program: it renders nothing, and passes the
 //! worker's stream on to stdout as it is. Selected by `--json`.
+//!
+//! All three read the worker's stream through one reader,
+//! [`StreamReader`], which refuses a stream of a version it does not know
+//! and one that ends with no final event.
 
 #![allow(clippy::collapsible_if)]
 
@@ -39,7 +43,7 @@ use std::pin::Pin;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use lusid_apply_stdio::{
     AckAction, AppUpdate, AppView, AppViewError, LeafState, OperationView, Phase, ResourcesNode,
-    RunEnding, RunErrorKind,
+    RunEnding, RunErrorKind, StreamError, StreamReader,
 };
 use lusid_cmd::CommandError;
 use lusid_plan::{PlanMeta, PlanNodeId};
@@ -61,10 +65,6 @@ use tokio::{
 
 use crate::tui::palette::{Badge, rollup};
 use crate::worker::WorkerFailure;
-
-/// What both renderers say of a stream that ended with no final event, as
-/// when the worker is killed. Such a run is a failed run.
-const NO_FINAL_EVENT: &str = "the worker's stream ended with no final event";
 
 /// The kind of a failed run's error in a word, as both renderers show it.
 fn kind_word(kind: &RunErrorKind) -> &'static str {
@@ -111,8 +111,11 @@ pub enum TuiError {
     #[error(transparent)]
     Io(#[from] io::Error),
 
-    #[error("failed to parse apply stdout as json: {0}")]
-    ParseApplyStdout(#[from] SerdeJsonError),
+    /// The worker's stream was refused: it opens with a version this
+    /// `lusid` does not know or with none, a line of it is no event, or it
+    /// ended with no final event.
+    #[error(transparent)]
+    Stream(#[from] StreamError),
 
     #[error("failed to read stdout from apply")]
     ReadApplyStdout(#[source] tokio::io::Error),
@@ -155,10 +158,18 @@ pub enum TuiError {
     SerializeAck(#[source] SerdeJsonError),
 }
 
-/// Drive the TUI. Reads `stdout` line-by-line as JSON `AppUpdate`s and
+/// Drive the TUI. Reads `stdout` line-by-line as the worker's stream and
 /// `stderr` line-by-line as raw text, while racing a `wait` future that
-/// resolves when the apply process exits. Returns when the user quits or
-/// the wait future resolves; surfaces the apply's exit error if any.
+/// resolves when the apply process exits. Returns when the user quits, with
+/// the apply's exit error if any, and else with the refusal of a stream
+/// that was seen to end with no final event. A stream that is refused
+/// while it is read ends the TUI at once.
+///
+/// Note(cc): a user who quits before the stream's end was read gets `Ok`
+/// from a worker that exited 0, whatever the unread lines hold. Asking the
+/// reader at the return instead would fail a whole stream that was only
+/// not read yet. Trigger to revisit: the TUI reading its stream to the end
+/// before it returns.
 ///
 /// `subcommand` is the human label shown in the header strip (e.g.
 /// `"local apply"`, `"dev parse"`), so the operator can confirm at a glance
@@ -194,6 +205,8 @@ where
     let mut events = read_events();
 
     let mut outcome: Option<Result<(), TuiError>> = None;
+    // What the reader said of the stream's end, once it was seen.
+    let mut stream_end: Result<(), StreamError> = Ok(());
     let mut should_quit = false;
 
     tokio::pin!(wait);
@@ -209,15 +222,10 @@ where
 
             line = stdout_lines.next_line(), if !stdout_done => {
                 match line {
-                    Ok(Some(line)) => {
-                        if !line.trim().is_empty() {
-                            let update: AppUpdate = serde_json::from_str(&line)?;
-                            app.apply_update(update)?;
-                        }
-                    }
+                    Ok(Some(line)) => app.read_line(&line)?,
                     Ok(None) => {
                         stdout_done = true;
-                        app.stream_ended = true;
+                        stream_end = app.end_stream();
                     }
                     Err(err) => return Err(err.into()),
                 }
@@ -249,9 +257,11 @@ where
         }
     }
 
+    // The worker's own failure comes first: it holds the exit code, and a
+    // worker that failed is why its stream has no final event.
     match outcome {
         None => Ok(()),
-        Some(result) => result,
+        Some(result) => result.and(stream_end.map_err(Into::into)),
     }
 }
 
@@ -459,6 +469,9 @@ enum EpochsCursor {
 /// thing the operator passes from the CLI; everything else is derived from
 /// the wire.
 struct TuiApp {
+    /// The reader every line of the worker's stream goes through, before
+    /// its event is folded into `app_view`.
+    reader: StreamReader,
     app_view: AppView,
     subcommand: String,
     page: UiPage,
@@ -523,6 +536,7 @@ struct TuiApp {
 impl TuiApp {
     fn new(subcommand: String) -> Self {
         Self {
+            reader: StreamReader::new(),
             app_view: AppView::default(),
             subcommand,
             page: UiPage::Tree,
@@ -542,6 +556,22 @@ impl TuiApp {
             follow: false,
             op_terminals: HashMap::new(),
         }
+    }
+
+    /// Read one line of the worker's stream, and fold the event it holds.
+    fn read_line(&mut self, line: &str) -> Result<(), TuiError> {
+        if let Some(sequenced) = self.reader.read(line.as_bytes())? {
+            self.apply_update(sequenced.event)?;
+        }
+        Ok(())
+    }
+
+    /// The worker's stream has ended. Returns the reader's refusal of a
+    /// stream that ended with no final event, which the header shows as a
+    /// failed run from here on.
+    fn end_stream(&mut self) -> Result<(), StreamError> {
+        self.stream_ended = true;
+        self.reader.end()
     }
 
     fn apply_update(&mut self, update: AppUpdate) -> Result<(), TuiError> {
@@ -1388,7 +1418,7 @@ fn status_summary(app: &TuiApp, outcome: Option<&Result<(), TuiError>>) -> (Stri
             )
         }
     } else if app.stream_ended {
-        (format!("failed: {NO_FINAL_EVENT}"), failed)
+        (format!("failed: {}", StreamError::NoFinalEvent), failed)
     } else if view.pending_epoch.is_some() {
         (
             "awaiting confirm".to_string(),
@@ -3130,15 +3160,18 @@ fn walk_branch_leaves<F: FnMut(&LeafState)>(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use lusid_apply_stdio::{AppUpdate, RunError, SourcePosition, SourceSpan};
+    use std::path::PathBuf;
+
+    use lusid_apply_stdio::{AppUpdate, RunError, STREAM_VERSION, SourcePosition, SourceSpan};
     use lusid_operation::operations::file::FilePath;
     use lusid_plan::{PlanId, PlanMeta, PlanNodeId, PlanTree};
     use lusid_resource::{
         Resource, ResourceState,
         file::{FileResource, FileState},
     };
-    use std::path::PathBuf;
+
+    use super::*;
+    use crate::test_stream::{SUCCEEDED_LINE, version_line};
 
     fn pi_id(item: &str) -> PlanNodeId {
         PlanNodeId::PlanItem {
@@ -5341,6 +5374,44 @@ mod tests {
         assert_eq!(status, "aborted at epoch 2");
     }
 
+    /// The TUI reads each line through the stream's reader: a stream of
+    /// the version it knows is folded, and one of another version, or that
+    /// opens with none, is refused before anything of it is.
+    #[test]
+    fn a_line_is_folded_only_from_a_stream_that_opens_with_the_known_version() {
+        let mut app = TuiApp::new("test".into());
+        app.read_line(&version_line(STREAM_VERSION)).unwrap();
+        app.read_line(SUCCEEDED_LINE).unwrap();
+        assert_eq!(
+            app.app_view.ending,
+            Some(RunEnding::Succeeded { had_changes: false })
+        );
+        app.end_stream().expect("the final event was read");
+
+        let other = STREAM_VERSION + 1;
+        let mut app = TuiApp::new("test".into());
+        let refused = app.read_line(&version_line(other));
+        assert!(
+            matches!(
+                refused,
+                Err(TuiError::Stream(StreamError::UnknownVersion { read, known }))
+                    if read == other && known == STREAM_VERSION
+            ),
+            "{refused:?}"
+        );
+
+        let mut app = TuiApp::new("test".into());
+        let refused = app.read_line(SUCCEEDED_LINE);
+        assert!(
+            matches!(
+                refused,
+                Err(TuiError::Stream(StreamError::NoVersion { .. }))
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(app.app_view.ending, None, "nothing was folded");
+    }
+
     /// A stream that ends with no final event, as when the worker is
     /// killed, is a failed run, whatever the view had reached.
     #[test]
@@ -5348,7 +5419,11 @@ mod tests {
         let mut app = TuiApp::new("test".into());
         assert_eq!(status_summary(&app, None).0, "waiting for plan");
 
-        app.stream_ended = true;
+        let refused = app.end_stream();
+        assert!(
+            matches!(refused, Err(StreamError::NoFinalEvent)),
+            "{refused:?}"
+        );
         let (status, style) = status_summary(&app, None);
         assert_eq!(
             status,

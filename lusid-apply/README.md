@@ -21,11 +21,21 @@ Within each epoch, [`Operation::merge`] coalesces like-typed operations (e.g. mu
 
 JSON `AppUpdate`s on stdout; tracing on stderr - nothing else. See [`apply-stdio`](../apply-stdio/README.md) for the message enum.
 
-Every line of stdout is one JSON object. `lusid --json` passes each line on unchanged, so what the worker writes here is what a program reads from `lusid`.
+Every line of stdout is one JSON object: an event, in an envelope that numbers it.
+
+```json
+{"seq":0,"event":{"StreamVersion":{"version":1}}}
+{"seq":2,"event":{"ResourcesStart":{}}}
+```
+
+- **The version.** The first line is the event `StreamVersion`, written before anything of the plan is read. Its `version` is `STREAM_VERSION` in `apply-stdio`, the one place the number lives. A reader refuses a stream whose version it does not know.
+- **The sequence number.** `seq` is 0 on the version and one more on each line after it, in the order the lines are written, with none missing. The final event carries the highest. The worker numbers a line under the lock it writes it under (`emit` in `src/lib.rs`).
+
+`lusid --json` passes each event's line on as the bytes the worker wrote, so what the worker writes here is what a program reads from `lusid`.
 
 The last line of stdout is the final event, `RunEnded`, which says how the run ended: succeeded, failed or aborted. It is written once, on every ending the worker returns from: a clean apply, a `--parse-only` run, an abort at a confirm, and any error, from a plan that does not load to an operation that fails. A failed run's error is in the event, as its kind and its message, and the worker logs it on stderr after. A plan error says where it is too: the plan file as the worker sees it, and the line and column where the error carries a span. The worker reads that file again to turn the span into lines, so a span in a file it can no longer read leaves the error with its file alone, and a warning on stderr. The mapping from the worker's error to the event is `run_ending` in `src/lib.rs`, and the kinds follow the exit codes in `src/main.rs`.
 
-A worker that panics, that a signal ends, or that cannot read its own command line writes no final event. A reader treats a stream that ends without one as a failed run.
+A worker that panics, that a signal ends, or that cannot read its own command line writes no final event, and the last of these writes no version either. A reader treats a stream that ends without a final event as a failed run.
 
 ## CLI
 

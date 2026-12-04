@@ -128,16 +128,27 @@ lusid --config ./lusid.toml local apply --yes --json
 lusid --config ./lusid.toml remote parse --machine my-server --json
 ```
 
-Stdout is then the stream of the `lusid-apply` worker, as the worker wrote it: one JSON object per line, each line written as it arrives. lusid draws no TUI, prints no digest and adds no line of its own. [`apply-stdio`](../../apply-stdio/README.md) lists the events.
+Stdout is then the stream of the `lusid-apply` worker: one JSON object per line, each line the bytes the worker wrote, written as it arrives. lusid draws no TUI, prints no digest and adds no line of its own. [`apply-stdio`](../../apply-stdio/README.md) lists the events.
+
+Three lines of one run's fifteen:
+
+```json
+{"seq":0,"event":{"StreamVersion":{"version":1}}}
+{"seq":2,"event":{"ResourcesStart":{}}}
+{"seq":14,"event":{"RunEnded":{"Succeeded":{"had_changes":true}}}}
+```
 
 For a program that reads it:
 
-- The last line is the final event, `RunEnded`, which says how the run ended: succeeded and whether anything changed, failed with the error, or aborted. A failed operation names its atoms, and a plan error its file, and its place there where the error points at one.
-- A stream that ends on any other line is a failed run: the worker panicked or was killed before it could say how it ended. The exit code is not `0`.
+- Every line holds one event, under `event`, and its sequence number, under `seq`. The numbers start at `0` on the first line and rise by one, with none missing, so a reader can tell that it has every line up to the one it holds.
+- The first line is the version of the stream, the event `StreamVersion`. Check it before you read on: a reader written for one version may misread another.
+- The last line is the final event, `RunEnded`, which says how the run ended: succeeded and whether anything changed, failed with the error, or aborted. A failed operation names its atoms, and a plan error its file, and its place there where the error points at one. It carries the highest sequence number.
+- A stream that ends on any other line is a failed run: the worker panicked or was killed before it could say how it ended. The exit code is not `0`, even where the worker's own was.
 - An empty stream with an exit code that is not `0` is a run that failed in lusid itself, before the worker wrote a line: a config that does not load, a machine that is not in it, no worker embedded for the target, a connection that fails. The error is on stderr.
 - An apply needs `--yes`. Without it lusid exits `1` before it starts a worker, since it passes no answer on to a per-epoch confirm.
-- The exit code is the worker's, as [Exit codes](#exit-codes) gives it. lusid does not read the lines it passes on, so a line that is no event does not change it. A stdout that lusid cannot write to exits `1`.
-- The stream may change between versions of lusid. Nothing is promised yet.
+- The exit code is the worker's, as [Exit codes](#exit-codes) gives it, except over a stream lusid refuses. lusid reads each line before it passes it on, and exits `1` over a stream that opens with a version it does not know or with none, over a line that is no event, and over a stream whose worker exited `0` with no final event. Over a version it does not know, the error on stderr names the version lusid read and the one it knows. A refused line is not passed on, and no line after it is. lusid embeds its worker, so the two are one version, and none of these happens in a run that works.
+- A stdout that lusid cannot write to exits `1`.
+- The stream may change between versions of lusid, and the version on its first line changes with it. Nothing more is promised yet.
 
 ## Exit codes
 
@@ -154,8 +165,8 @@ For a program that reads it:
 
 A dev or a remote worker runs over SSH, where lusid reads the exit status the server reports and nothing else. A server reports a command that a signal ended in a message with no exit status, so such a worker exits `1`, unless something between the server and the worker, such as a shell, turned the signal into a status of its own. A status above `255`, which no process exits with, exits `1` too.
 
-Every other failure exits `1`: a config that does not load, no machine for this host, a worker that cannot be started or that ends with no exit status, an SSH connection that fails or is lost, a `secrets` command that fails. A command line lusid cannot read exits `2`.
+Every other failure exits `1`: a config that does not load, no machine for this host, a worker that cannot be started or that ends with no exit status, an SSH connection that fails or is lost, a `secrets` command that fails. So does a worker's stream that lusid refuses, in the TUI, the plain log and under `--json`: one that opens with a version lusid does not know or with none, one with a line that is no event, and one that ends with no final event though its worker exited `0`. A command line lusid cannot read exits `2`.
 
 After a dev or a remote worker fails, lusid still closes its SSH session, and a remote apply still clears the secrets it staged on the target.
 
-One case exits `0` over a worker that did not succeed: quitting the TUI with `q` before the worker has ended.
+One case exits `0` over a run that did not succeed: quitting the TUI with `q` before the worker has ended, or before lusid has read its stream to the end.

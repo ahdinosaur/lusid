@@ -7,12 +7,19 @@
 //!
 //! ## Wire shape
 //!
+//! Each line is a [`Sequenced`]: an event, and the sequence number that
+//! counts the lines of the run's stream. The first line is the stream's
+//! version, [`AppUpdate::StreamVersion`], which holds [`STREAM_VERSION`].
+//! A consumer reads the lines through a [`StreamReader`], which refuses a
+//! version it does not know.
+//!
 //! Variants carry serde-derived domain types from `lusid-plan`,
 //! `lusid-resource`, and `lusid-operation`. The consumer renders these to
 //! display text on demand; the producer ships structured data only.
 //!
 //! ## Pipeline shape
 //!
+//! 0. [`AppUpdate::StreamVersion`], the first event of every run.
 //! 1. Plan source -> [`AppUpdate::ResourceParams`] (full tree, one event).
 //! 2. Resource expansion -> [`AppUpdate::ResourcesNode`] carrying the full
 //!    atoms tree (one event at index 0, bracketed by `ResourcesStart` and
@@ -61,6 +68,34 @@ use lusid_tree::Tree;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
 
+mod reader;
+
+pub use reader::{StreamError, StreamReader};
+
+/// The version of the stream this crate writes and reads. Every stream
+/// opens with it, as [`AppUpdate::StreamVersion`], and a [`StreamReader`]
+/// refuses any other.
+///
+/// Raise it by one with any change to the wire that a reader of the version
+/// before would misread or refuse: an event added, or an event or a field
+/// renamed, removed or given another meaning. A [`StreamReader`] refuses an
+/// event it does not know, and skips a field it does not know.
+pub const STREAM_VERSION: u32 = 1;
+
+/// One line of the stream: an event, and its place in the run's stream.
+///
+/// On the wire: `{"seq":3,"event":{"ResourcesStart":{}}}`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Sequenced {
+    /// The event's sequence number: 0 for the first event of a run, the
+    /// version, and one more for each event after it, in the order the
+    /// lines are written, with none missing. The final event carries the
+    /// highest.
+    pub seq: u64,
+    /// The event the line holds.
+    pub event: AppUpdate,
+}
+
 /// Base64 codec for raw operation-output bytes on the JSON wire.
 ///
 /// Stdout/stderr from arbitrary programs is not guaranteed UTF-8 (ANSI
@@ -90,7 +125,7 @@ mod bytes_base64 {
 /// On the wire every event is one JSON object with one key, the event's
 /// name, whose value holds the event's fields. An event with no fields is
 /// declared with empty braces, so that it is an object too and not a bare
-/// string.
+/// string. Each travels in a [`Sequenced`], which is the line.
 ///
 /// Events from per-epoch processing arrive interleaved: state events for
 /// atoms in epoch N can arrive after apply events for ops in epoch N-1, and
@@ -98,6 +133,13 @@ mod bytes_base64 {
 /// phase order, but per-leaf transitions are strict - see [`LeafState`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum AppUpdate {
+    /// The version of the stream, [`STREAM_VERSION`] as the producer was
+    /// built with it: the first event of every run, before anything of the
+    /// plan is read. A consumer checks it before it trusts a line more.
+    StreamVersion {
+        version: u32,
+    },
+
     /// Full resource-params tree, one event up front. Carries the planner's
     /// [`PlanMeta`] per branch (id / requires / required_by / on_change
     /// handlers) so consumers can render labels, dependency annotations, and
@@ -770,6 +812,10 @@ impl AppView {
     pub fn update(mut self, update: AppUpdate) -> Result<Self, AppViewError> {
         use AppUpdate::*;
         match update {
+            // The reader of the stream has checked the version by the time
+            // it is folded ([`StreamReader`]), and the view shows none.
+            StreamVersion { .. } => {}
+
             ResourceParams { resource_params } => {
                 self.resource_params = Some(project_plan_tree(resource_params));
             }
@@ -1938,6 +1984,59 @@ mod tests {
                 std::mem::discriminant(&update)
             );
         }
+    }
+
+    /// A line of the stream is the event inside an envelope that numbers
+    /// it, and the version is an event like any other.
+    #[test]
+    fn a_line_is_an_event_in_an_envelope_with_its_sequence_number() {
+        let cases = [
+            (
+                Sequenced {
+                    seq: 0,
+                    event: AppUpdate::StreamVersion {
+                        version: STREAM_VERSION,
+                    },
+                },
+                format!(
+                    r#"{{"seq":0,"event":{{"StreamVersion":{{"version":{STREAM_VERSION}}}}}}}"#
+                ),
+            ),
+            (
+                Sequenced {
+                    seq: 7,
+                    event: AppUpdate::ResourcesStart {},
+                },
+                r#"{"seq":7,"event":{"ResourcesStart":{}}}"#.to_string(),
+            ),
+        ];
+        for (sequenced, line) in cases {
+            assert_eq!(serde_json::to_string(&sequenced).unwrap(), line);
+            let read = serde_json::from_str::<Sequenced>(&line).unwrap();
+            assert_eq!(read.seq, sequenced.seq);
+            assert_eq!(
+                std::mem::discriminant(&read.event),
+                std::mem::discriminant(&sequenced.event)
+            );
+        }
+    }
+
+    /// The version reaches the fold as the first event of a stream, and
+    /// again where a consumer folds a stream it did not check. Either way
+    /// the view is left as it was.
+    #[test]
+    fn folding_the_version_leaves_the_view_as_it_was() {
+        let version = AppUpdate::StreamVersion {
+            version: STREAM_VERSION,
+        };
+        let as_json = |view: &AppView| serde_json::to_value(view).unwrap();
+
+        let fresh = AppView::default().update(version.clone()).unwrap();
+        assert_eq!(as_json(&fresh), as_json(&AppView::default()));
+
+        let before = app_view_with_two_leaves();
+        let after = before.clone().update(version).unwrap();
+        assert_eq!(as_json(&after), as_json(&before));
     }
 
     /// The wire shape of each ending, as a reader of the stream sees it.

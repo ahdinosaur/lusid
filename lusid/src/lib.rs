@@ -11,6 +11,8 @@
 
 mod config;
 mod embedded;
+#[cfg(test)]
+mod test_stream;
 mod tui;
 mod worker;
 
@@ -637,7 +639,8 @@ async fn cmd_local_apply(
 
 /// Start the worker `command` names on this machine, render its stream to
 /// its end, and fail with a [`WorkerFailure`] when it ended any way but
-/// cleanly.
+/// cleanly, or with the refusal of a stream its reader would not take
+/// ([`TuiError::Stream`]).
 async fn run_local_worker<Out>(
     mut command: Command,
     subcommand: &str,
@@ -695,8 +698,9 @@ where
 
 /// Render the stream of a worker started over SSH to its end, then run
 /// `after`, and fail with a [`WorkerFailure`] when the worker ended any way
-/// but cleanly. It is `dev apply` and `remote apply` from the started worker
-/// to the result.
+/// but cleanly, or with the refusal of a stream its reader would not take
+/// ([`TuiError::Stream`]). It is `dev apply` and `remote apply` from the
+/// started worker to the result.
 ///
 /// `exit` resolves with what the worker's channel reports once it closes:
 /// the exit status, or `None` when it closed with none. `after` is what the
@@ -1443,7 +1447,10 @@ mod tests {
     use std::cell::RefCell;
     use std::ffi::OsStr;
 
+    use lusid_apply_stdio::{STREAM_VERSION, StreamError};
+
     use super::*;
+    use crate::test_stream::{SUCCEEDED_LINE, clean_stream, version_line};
 
     #[test]
     fn expand_tilde_bare() {
@@ -1575,8 +1582,8 @@ mod tests {
     /// wait that hangs meets it.
     const STAND_IN_BUDGET: Duration = Duration::from_secs(300);
 
-    /// The plain renderer, for a run whose stand-in worker writes no
-    /// stream: no stdout is needed, so its type is only a placeholder.
+    /// The plain renderer, which writes nothing to stdout: its type is
+    /// only a placeholder.
     const PLAIN: Renderer<tokio::io::Sink> = Renderer::Plain;
 
     #[test]
@@ -1607,9 +1614,10 @@ mod tests {
 
     #[tokio::test]
     async fn local_worker_exit_maps_to_lusid_exit_code() {
-        // A shell stands in for the worker, and ends each way a worker can:
-        // the four codes `lusid-apply` gives, the code of a Rust panic, and
-        // a signal.
+        // A shell stands in for the worker. It writes a whole stream, then
+        // ends each way a worker can: the four codes `lusid-apply` gives,
+        // the code of a Rust panic, and a signal.
+        let stream = clean_stream();
         let cases = [
             ("exit 0", None),
             ("exit 1", Some(1)),
@@ -1620,7 +1628,7 @@ mod tests {
         ];
         for (script, expected) in cases {
             let mut command = Command::new("sh");
-            command.args(["-c", script]);
+            command.args(["-c", &format!("printf %s '{stream}'; {script}")]);
             let run = run_local_worker(command, "local apply", PLAIN);
             let exit_code = tokio::time::timeout(STAND_IN_BUDGET, run)
                 .await
@@ -1645,14 +1653,16 @@ mod tests {
     /// Run `run_ssh_worker`, the part of `dev apply` and of `remote apply`
     /// from the started worker to the result, with no connection: a future
     /// stands in for the SSH channel and resolves with `exit`, and another
-    /// stands in for the step that follows the worker.
+    /// stands in for the step that follows the worker. The stand-in worker
+    /// writes a whole stream.
     async fn run_stand_in_ssh_worker(exit: Option<u32>) -> StandInRun {
         let order = RefCell::new(Vec::new());
+        let stream = clean_stream();
         let run = run_ssh_worker(
             "remote apply",
             PLAIN,
             tokio::io::sink(),
-            tokio::io::empty(),
+            stream.as_bytes(),
             tokio::io::empty(),
             async {
                 order.borrow_mut().push("worker ended");
@@ -1706,13 +1716,15 @@ mod tests {
     /// So each label stands for its path, as in the tests above.
     #[tokio::test]
     async fn dev_and_remote_json_writes_the_workers_lines_to_stdout_unchanged_and_in_order() {
-        // Three events as a worker writes them, then lines no worker
-        // should write, which are passed on all the same: a blank line,
-        // text that is no JSON, and a last line with no newline.
-        let lines: &[u8] = b"{\"ResourcesStart\":{}}\n\
-            {\"ResourceStatesNodeStart\":{\"index\":1}}\n\
-            {\"RunEnded\":{\"Succeeded\":{\"had_changes\":false}}}\n\
-            \n  not json \r\nno newline";
+        // A stream as a worker writes it, with a last line that has no
+        // newline.
+        let lines = format!(
+            "{}\n\
+             {{\"seq\":1,\"event\":{{\"ResourcesStart\":{{}}}}}}\n\
+             {{\"seq\":2,\"event\":{{\"ResourceStatesNodeStart\":{{\"index\":1}}}}}}\n\
+             {{\"seq\":3,\"event\":{{\"RunEnded\":{{\"Succeeded\":{{\"had_changes\":false}}}}}}}}",
+            version_line(STREAM_VERSION)
+        );
         for subcommand in ["dev apply", "dev parse", "remote apply", "remote parse"] {
             for (exit, expected) in [(Some(0), None), (Some(1), Some(1))] {
                 let mut written = Vec::new();
@@ -1720,7 +1732,7 @@ mod tests {
                     subcommand,
                     Renderer::Json(&mut written),
                     tokio::io::sink(),
-                    lines,
+                    lines.as_bytes(),
                     tokio::io::empty(),
                     async { Ok(exit) },
                     async {},
@@ -1737,9 +1749,156 @@ mod tests {
                 );
                 assert_eq!(
                     String::from_utf8_lossy(&written),
-                    String::from_utf8_lossy(lines),
+                    lines,
                     "{subcommand}, a worker that ends by {exit:?}"
                 );
+            }
+        }
+    }
+
+    /// What a stand-in run under one renderer came to: what the run
+    /// returned, and what it wrote to the writer that stands for stdout.
+    struct RenderedRun {
+        renderer: &'static str,
+        result: Result<(), AppError>,
+        written: String,
+    }
+
+    /// Run `run_ssh_worker` once under each renderer a test can drive, the
+    /// plain log and the pass-through of `--json`, over a stand-in worker
+    /// that writes `stream` by hand and then ends by `exit`. The TUI needs
+    /// a terminal, and its reading has a test of its own beside it.
+    async fn read_by_each_renderer(stream: &str, exit: Option<u32>) -> Vec<RenderedRun> {
+        let mut reads = Vec::new();
+        for json in [false, true] {
+            let mut written = Vec::new();
+            let run = run_ssh_worker(
+                "remote apply",
+                if json {
+                    Renderer::Json(&mut written)
+                } else {
+                    Renderer::Plain
+                },
+                tokio::io::sink(),
+                stream.as_bytes(),
+                tokio::io::empty(),
+                async { Ok(exit) },
+                async {},
+            );
+            let result = tokio::time::timeout(STAND_IN_BUDGET, run)
+                .await
+                .expect("the stand-in worker ended");
+            reads.push(RenderedRun {
+                renderer: if json { "json" } else { "plain" },
+                result,
+                written: String::from_utf8_lossy(&written).into_owned(),
+            });
+        }
+        reads
+    }
+
+    #[tokio::test]
+    async fn a_stream_of_a_version_lusid_does_not_know_is_refused_naming_both_and_fails_the_run() {
+        let other = STREAM_VERSION + 1;
+        // The stream is whole and its worker exits 0: the version alone
+        // is what is wrong with it.
+        let stream = format!("{}\n{SUCCEEDED_LINE}\n", version_line(other));
+
+        for read in read_by_each_renderer(&stream, Some(0)).await {
+            let renderer = read.renderer;
+            let error = read.result.expect_err(renderer);
+
+            assert!(
+                matches!(
+                    error,
+                    AppError::Tui(TuiError::Stream(StreamError::UnknownVersion { read, known }))
+                        if read == other && known == STREAM_VERSION
+                ),
+                "{renderer}: {error:?}"
+            );
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "the worker's stream is version {other}, and this lusid reads version {STREAM_VERSION}"
+                ),
+                "{renderer}"
+            );
+            assert_eq!(error.exit_code(), 1, "{renderer}");
+            assert_eq!(read.written, "", "{renderer}: nothing of it is passed on");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stream_that_does_not_open_with_a_version_is_refused_and_fails_the_run() {
+        // A stream as a worker of an older build writes it, with no
+        // envelope, and one of this version whose first line is not the
+        // version.
+        let streams = [
+            "{\"ResourcesStart\":{}}\n{\"RunEnded\":{\"Succeeded\":{\"had_changes\":false}}}\n",
+            &format!("{SUCCEEDED_LINE}\n"),
+        ];
+        for stream in streams {
+            for read in read_by_each_renderer(stream, Some(0)).await {
+                let renderer = read.renderer;
+                let error = read.result.expect_err(renderer);
+
+                assert!(
+                    matches!(
+                        &error,
+                        AppError::Tui(TuiError::Stream(StreamError::NoVersion { known, .. }))
+                            if *known == STREAM_VERSION
+                    ),
+                    "{renderer}, {stream:?}: {error:?}"
+                );
+                assert!(
+                    error.to_string().starts_with(&format!(
+                        "the worker's stream does not open with a version, and this lusid \
+                         reads version {STREAM_VERSION}: "
+                    )),
+                    "{renderer}, {stream:?}: {error}"
+                );
+                assert_eq!(error.exit_code(), 1, "{renderer}, {stream:?}");
+                assert_eq!(read.written, "", "{renderer}, {stream:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stream_that_ends_with_no_final_event_fails_a_run_whose_worker_exited_0() {
+        // A stream with no line, and one that stops after its version.
+        let cut = format!("{}\n", version_line(STREAM_VERSION));
+        for stream in ["", &cut] {
+            for read in read_by_each_renderer(stream, Some(0)).await {
+                let renderer = read.renderer;
+                let error = read.result.expect_err(renderer);
+
+                assert!(
+                    matches!(
+                        error,
+                        AppError::Tui(TuiError::Stream(StreamError::NoFinalEvent))
+                    ),
+                    "{renderer}, {stream:?}: {error:?}"
+                );
+                assert_eq!(error.exit_code(), 1, "{renderer}, {stream:?}");
+                // What was read before the end was passed on.
+                let passed = if renderer == "json" { stream } else { "" };
+                assert_eq!(read.written, passed, "{renderer}, {stream:?}");
+            }
+
+            // A worker that failed says more than its stream's end does:
+            // its own failure is the run's, with its exit code.
+            for read in read_by_each_renderer(stream, Some(2)).await {
+                let renderer = read.renderer;
+                let error = read.result.expect_err(renderer);
+
+                assert!(
+                    matches!(
+                        error,
+                        AppError::Tui(TuiError::Worker(WorkerFailure::Exited { code: 2 }))
+                    ),
+                    "{renderer}, {stream:?}: {error:?}"
+                );
+                assert_eq!(error.exit_code(), 2, "{renderer}, {stream:?}");
             }
         }
     }

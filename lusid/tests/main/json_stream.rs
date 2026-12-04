@@ -4,7 +4,9 @@
 
 use std::fs;
 
-use lusid_apply_stdio::{AppUpdate, RunEnding, RunErrorKind, SourcePosition};
+use lusid_apply_stdio::{
+    AppUpdate, RunEnding, RunErrorKind, STREAM_VERSION, Sequenced, SourcePosition,
+};
 use serde_json::Value;
 
 use crate::harness::{Run, ScratchProject, directory_plan};
@@ -22,9 +24,24 @@ setup: (params, system) =>
       install: "exit 1"
 "#;
 
-/// The events `run` wrote on stdout, in order. Panics unless stdout is
-/// whole lines, each one JSON object that reads as an event.
-fn events(run: &Run) -> Vec<AppUpdate> {
+/// A plan whose one command writes to both of its pipes at once, and needs
+/// no root. The worker reads the two together, so their events are written
+/// from two futures that run at once.
+const NOISY_COMMAND_PLAN: &str = r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/command"
+    params:
+      status: "install"
+      is_installed: "false"
+      install: "i=0; while [ $i -lt 40 ]; do echo out; echo err >&2; i=$((i+1)); done"
+"#;
+
+/// The lines `run` wrote on stdout, in order. Panics unless stdout is whole
+/// lines, each one JSON object that reads as an event with its sequence
+/// number.
+fn lines(run: &Run) -> Vec<Sequenced> {
     assert!(
         run.stdout.is_empty() || run.stdout.ends_with('\n'),
         "stdout ends with a whole line: {run}"
@@ -39,6 +56,11 @@ fn events(run: &Run) -> Vec<AppUpdate> {
                 .unwrap_or_else(|error| panic!("{line:?} is not an event ({error}): {run}"))
         })
         .collect()
+}
+
+/// The events `run` wrote on stdout, in order.
+fn events(run: &Run) -> Vec<AppUpdate> {
+    lines(run).into_iter().map(|line| line.event).collect()
 }
 
 /// How the stream of `run` says the run ended: its last event, which is the
@@ -84,6 +106,77 @@ fn json_stdout_is_one_json_object_per_line_and_the_log_lines_are_on_stderr() {
             !run.stderr.lines().any(|line| line.starts_with("run ")),
             "{args:?}: {run}"
         );
+    }
+}
+
+#[test]
+fn json_stream_opens_with_the_version_and_numbers_its_events_by_one_to_the_final_event() {
+    // Each way a stream runs: an apply that changes something, one that
+    // changes nothing, a parse, a command whose output is written from two
+    // futures at once, a command that fails, and a plan that does not load,
+    // whose stream is the version and the final event alone.
+    type Plan = fn(&ScratchProject) -> String;
+    let directory: Plan = |project| directory_plan(&project.target());
+    let mistake: Plan = |project| directory_plan(&project.target()).replace("present", "presnt");
+    let noisy: Plan = |_| NOISY_COMMAND_PLAN.to_string();
+    let failing: Plan = |_| FAILING_COMMAND_PLAN.to_string();
+    let apply = &["local", "apply", "-y", "--json"][..];
+    let parse = &["local", "parse", "--json"][..];
+    let cases: [(&str, Plan, &[&[&str]], usize); 5] = [
+        ("a directory, applied twice", directory, &[apply, apply], 0),
+        ("a directory, parsed", directory, &[parse], 0),
+        ("a noisy command", noisy, &[apply], 80),
+        ("a failing command", failing, &[apply], 0),
+        ("a plan mistake", mistake, &[apply, parse], 0),
+    ];
+    for (name, plan, runs, output_events) in cases {
+        let project = ScratchProject::new();
+        project.write_plan(&plan(&project));
+        for args in runs {
+            let run = project.lusid(args);
+            let lines = lines(&run);
+
+            // The first line is the version, as the worker writes it.
+            assert_eq!(
+                run.stdout.lines().next(),
+                Some(
+                    format!(
+                        r#"{{"seq":0,"event":{{"StreamVersion":{{"version":{STREAM_VERSION}}}}}}}"#
+                    )
+                    .as_str()
+                ),
+                "{name}, {args:?}: {run}"
+            );
+            let versions = lines
+                .iter()
+                .filter(|line| matches!(line.event, AppUpdate::StreamVersion { .. }))
+                .count();
+            assert_eq!(versions, 1, "{name}, {args:?}: one version: {run}");
+
+            // The numbers count the lines from 0, so none is missing, none
+            // is written twice and none is out of order. The last line is
+            // the final event, so it carries the highest.
+            let numbers: Vec<u64> = lines.iter().map(|line| line.seq).collect();
+            let counted: Vec<u64> = (0..lines.len() as u64).collect();
+            assert_eq!(numbers, counted, "{name}, {args:?}: {run}");
+            assert!(
+                matches!(lines.last().unwrap().event, AppUpdate::RunEnded(_)),
+                "{name}, {args:?}: {run}"
+            );
+
+            // The case ran what it is here for.
+            let output = lines
+                .iter()
+                .filter(|line| {
+                    matches!(
+                        line.event,
+                        AppUpdate::OperationApplyStdout { .. }
+                            | AppUpdate::OperationApplyStderr { .. }
+                    )
+                })
+                .count();
+            assert_eq!(output, output_events, "{name}, {args:?}: {run}");
+        }
     }
 }
 

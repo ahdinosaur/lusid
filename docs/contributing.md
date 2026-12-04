@@ -110,7 +110,7 @@ Most errors carry a `Spanned<T>` or embed a `Span` so diagnostics can point at t
 
 `lusid-apply` writes only newline-delimited `AppUpdate` JSON to stdout. Tracing goes to stderr. Don't print human-readable text to stdout from apply.
 
-`lusid --json` passes that stream on as its own stdout, so the same holds for `lusid` under the flag: nothing but the worker's lines on stdout, and its log on stderr.
+`lusid --json` passes that stream on as its own stdout, so the same holds for `lusid` under the flag: nothing but the worker's lines on stdout, and its log on stderr. The stream opens with its version and numbers its lines: see [`apply-stdio`](../apply-stdio/README.md).
 
 ### Privileged operations
 
