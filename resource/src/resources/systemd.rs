@@ -10,7 +10,7 @@ use rimu::{Spanned, Value};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::{ChangeKind, ResourceChangeTrait, ResourceType};
+use crate::{AtomKey, ChangeKind, ResourceChangeTrait, ResourceType, Scope};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SystemdParams {
@@ -167,6 +167,10 @@ impl ResourceType for Systemd {
                 user: params.user.unwrap_or(false),
             },
         )]
+    }
+
+    fn key(resource: &Self::Resource, _path: &impl Display) -> AtomKey {
+        AtomKey::new(Self::ID, &resource.name).in_scope(Scope::of_user(resource.user))
     }
 
     type State = SystemdState;
@@ -336,5 +340,39 @@ fn parse_unit_file_state(state: &str) -> Result<bool, SystemdStateError> {
         other => Err(SystemdStateError::UnknownUnitFileState {
             state: other.to_string(),
         }),
+    }
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::*;
+    use crate::key::written_keys;
+
+    /// The system's units and those of a user's own instance are two sets,
+    /// so one name in each is two keys. The name is taken as it is written.
+    #[test]
+    fn a_systemd_atom_s_key_is_the_unit_s_name_in_its_instance() {
+        let unit = |name: &str, user| SystemdParams {
+            name: name.into(),
+            enabled: None,
+            active: Some(false),
+            user,
+        };
+        assert_eq!(
+            written_keys::<Systemd>(unit("nginx.service", None)),
+            ["systemd:nginx.service"]
+        );
+        assert_eq!(
+            written_keys::<Systemd>(unit("nginx.service", Some(false))),
+            ["systemd:nginx.service"]
+        );
+        assert_eq!(
+            written_keys::<Systemd>(unit("syncthing.service", Some(true))),
+            ["systemd@user:syncthing.service"]
+        );
+        assert_eq!(
+            written_keys::<Systemd>(unit("nginx", None)),
+            ["systemd:nginx"]
+        );
     }
 }

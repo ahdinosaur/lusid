@@ -13,7 +13,7 @@ use rimu::{Spanned, Value};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::{ChangeKind, ResourceChangeTrait, ResourceType};
+use crate::{AtomKey, ChangeKind, ResourceChangeTrait, ResourceType};
 
 /// Plan-level parameters for the `@resource/user` resource.
 ///
@@ -279,6 +279,11 @@ impl ResourceType for User {
             },
         };
         vec![CausalityTree::leaf(CausalityMeta::default(), resource)]
+    }
+
+    fn key(resource: &Self::Resource, _path: &impl Display) -> AtomKey {
+        let (UserResource::Present { name, .. } | UserResource::Absent { name, .. }) = resource;
+        AtomKey::new(Self::ID, name)
     }
 
     type State = UserState;
@@ -583,4 +588,31 @@ async fn get_supplementary_groups(
         .map(str::to_string)
         .collect();
     Ok(groups)
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::*;
+    use crate::key::written_keys;
+
+    #[test]
+    fn a_user_atom_s_key_is_the_account_s_name() {
+        let present = UserParams::Present {
+            name: "deploy".into(),
+            uid: None,
+            group: None,
+            append_groups: None,
+            comment: None,
+            home: Some(FilePath::new("/srv/deploy")),
+            shell: None,
+            system: None,
+            create_home: None,
+        };
+        let absent = UserParams::Absent {
+            name: "deploy".into(),
+            remove_home: None,
+        };
+        assert_eq!(written_keys::<User>(present), ["user:deploy"]);
+        assert_eq!(written_keys::<User>(absent), ["user:deploy"]);
+    }
 }

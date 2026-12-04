@@ -38,8 +38,8 @@ use lusid_params::{ParseError, ParseParams, StructFields};
 use rimu::{Spanned, Value};
 use serde::{Deserialize, Serialize};
 
-use crate::ResourceType;
 use crate::resources::file::{File, FileChange, FileResource, FileState, FileStateError};
+use crate::{AtomKey, ResourceType};
 
 /// Default mode applied when the plan omits `mode`. `0o600` = read/write
 /// for the owner only. Overridable by the plan (e.g. a secret that is
@@ -150,6 +150,10 @@ impl ResourceType for Secret {
         nodes
     }
 
+    fn key(resource: &Self::Resource, path: &impl Display) -> AtomKey {
+        <File as ResourceType>::key(resource, path)
+    }
+
     type State = FileState;
     type StateError = FileStateError;
 
@@ -168,5 +172,34 @@ impl ResourceType for Secret {
 
     fn operations(change: Self::Change) -> Vec<CausalityTree<Operation>> {
         <File as ResourceType>::operations(change)
+    }
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::*;
+    use crate::key::written_keys;
+
+    /// A secret's atoms are file atoms, so the file a secret writes and a
+    /// file an `@resource/file` item writes at one location have one key.
+    #[test]
+    fn a_secret_s_atoms_take_a_file_s_keys() {
+        let params = SecretParams {
+            name: "api_token".into(),
+            path: FilePath::new("/etc/myapp/token"),
+            mode: None,
+            user: Some(FileUser::new("myapp")),
+            group: Some(FileGroup::new("myapp")),
+            sudo: false,
+        };
+        assert_eq!(
+            written_keys::<Secret>(params),
+            [
+                "file:/etc/myapp/token",
+                "file.mode:/etc/myapp/token",
+                "file.user:/etc/myapp/token",
+                "file.group:/etc/myapp/token",
+            ]
+        );
     }
 }

@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-use crate::{ChangeKind, ResourceChangeTrait, ResourceType};
+use crate::{AtomKey, ChangeKind, ResourceChangeTrait, ResourceType, Scope};
 
 /// Plan-level parameters for the `@resource/podman` resource.
 ///
@@ -356,6 +356,14 @@ impl ResourceType for Podman {
             PodmanParams::Absent { name, sudo } => PodmanResource::Absent { name, sudo },
         };
         vec![CausalityTree::leaf(CausalityMeta::default(), resource)]
+    }
+
+    /// `sudo` picks root's containers, and without it the name is one of
+    /// the containers of the user the run is as: two sets, so two keys.
+    fn key(resource: &Self::Resource, _path: &impl Display) -> AtomKey {
+        let (PodmanResource::Present { name, sudo, .. } | PodmanResource::Absent { name, sudo }) =
+            resource;
+        AtomKey::new(Self::ID, name).in_scope(Scope::of_user(!sudo))
     }
 
     type State = PodmanState;
@@ -1211,5 +1219,40 @@ mod tests {
             canonicalize_image("bitnami/redis@sha256:deadbeef"),
             "docker.io/bitnami/redis@sha256:deadbeef"
         );
+    }
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::*;
+    use crate::key::written_keys;
+
+    /// A rootless container and a rootful one of the same name are two
+    /// containers, so `sudo` is part of what names one.
+    #[test]
+    fn a_podman_atom_s_key_is_the_container_s_name_among_the_user_s_or_root_s() {
+        let present = |sudo| PodmanParams::Present {
+            name: "redis".into(),
+            image: "docker.io/redis:7".into(),
+            command: None,
+            env: None,
+            ports: None,
+            volumes: None,
+            restart_policy: None,
+            network: None,
+            running: None,
+            sudo,
+        };
+        let absent = |sudo| PodmanParams::Absent {
+            name: "redis".into(),
+            sudo,
+        };
+        assert_eq!(
+            written_keys::<Podman>(present(false)),
+            ["podman@user:redis"]
+        );
+        assert_eq!(written_keys::<Podman>(absent(false)), ["podman@user:redis"]);
+        assert_eq!(written_keys::<Podman>(present(true)), ["podman:redis"]);
+        assert_eq!(written_keys::<Podman>(absent(true)), ["podman:redis"]);
     }
 }

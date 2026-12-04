@@ -10,7 +10,7 @@ use rimu::{Spanned, Value};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::{ChangeKind, ResourceChangeTrait, ResourceType};
+use crate::{AtomKey, ChangeKind, ResourceChangeTrait, ResourceType, Scope};
 
 /// Plan-level parameters for the `@core/flatpak-remote` resource.
 ///
@@ -202,6 +202,12 @@ impl ResourceType for FlatpakRemote {
             },
         };
         vec![CausalityTree::leaf(CausalityMeta::default(), resource)]
+    }
+
+    fn key(resource: &Self::Resource, _path: &impl Display) -> AtomKey {
+        let (FlatpakRemoteResource::Present { name, user, .. }
+        | FlatpakRemoteResource::Absent { name, user }) = resource;
+        AtomKey::new(Self::ID, name).in_scope(Scope::of_user(*user))
     }
 
     type State = FlatpakRemoteState;
@@ -528,5 +534,30 @@ mod tests {
             "error: No such file or directory\n"
         ));
         assert!(!is_uninitialized_install_error("opening repo: opendir(\n"));
+    }
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::*;
+    use crate::key::written_keys;
+
+    #[test]
+    fn a_flatpak_remote_atom_s_key_is_the_remote_s_name_in_its_installation() {
+        let present = |user| FlatpakRemoteParams::Present {
+            name: "flathub".into(),
+            url: "https://flathub.org/repo/flathub.flatpakrepo".into(),
+            user,
+        };
+        let absent = |user| FlatpakRemoteParams::Absent {
+            name: "flathub".into(),
+            user,
+        };
+        let system = ["flatpak-remote:flathub"];
+        let user = ["flatpak-remote@user:flathub"];
+        assert_eq!(written_keys::<FlatpakRemote>(present(None)), system);
+        assert_eq!(written_keys::<FlatpakRemote>(absent(Some(false))), system);
+        assert_eq!(written_keys::<FlatpakRemote>(present(Some(true))), user);
+        assert_eq!(written_keys::<FlatpakRemote>(absent(Some(true))), user);
     }
 }

@@ -13,7 +13,7 @@ use rimu::{Spanned, Value};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::{ChangeKind, ResourceChangeTrait, ResourceType};
+use crate::{AtomKey, ChangeKind, ResourceChangeTrait, ResourceType};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum CommandParams {
@@ -258,6 +258,12 @@ impl ResourceType for Command {
         vec![CausalityTree::leaf(CausalityMeta::default(), resource)]
     }
 
+    /// Nothing on the machine names what a command does, so the atom is
+    /// keyed by where it is declared.
+    fn key(_resource: &Self::Resource, path: &impl Display) -> AtomKey {
+        AtomKey::new(Self::ID, path.to_string())
+    }
+
     type State = CommandState;
     type StateError = CommandStateError;
 
@@ -382,5 +388,31 @@ mod tests {
             CommandChange::Install { sudo, .. } => assert!(!sudo),
             other => panic!("expected Install, got {other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::*;
+    use crate::key::written_keys;
+
+    /// [`written_keys`] declares its item at `web/item`. The commands and
+    /// `sudo` have no part in the key.
+    #[test]
+    fn a_command_atom_s_key_is_its_item_s_path() {
+        let install = CommandParams::Install {
+            is_installed: Some("test -f /etc/foo".into()),
+            install: "touch /etc/foo".into(),
+            uninstall: None,
+            sudo: true,
+        };
+        let uninstall = CommandParams::Uninstall {
+            is_installed: None,
+            install: None,
+            uninstall: "rm /etc/bar".into(),
+            sudo: false,
+        };
+        assert_eq!(written_keys::<Command>(install), ["command:web/item"]);
+        assert_eq!(written_keys::<Command>(uninstall), ["command:web/item"]);
     }
 }

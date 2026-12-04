@@ -12,13 +12,26 @@ Each resource implements [`ResourceType`], a five-step pipeline:
 
 `ResourceParams`, `Resource`, `ResourceState`, `ResourceChange` are dispatch enums; each variant delegates to the per-type trait impl.
 
+## Keys
+
+Every atom has a key, an [`AtomKey`](./src/key.rs): its resource type, what names the thing on the machine, the scope where one name can be two things there, and the aspect where one item makes several atoms. `ResourceType::key` gives it for one type, and `Resource::key` for any atom.
+
+- A key is a pure function of the atom. It reads nothing of the machine, so it is the same in two runs and on two machines.
+- A type whose atoms nothing on the machine names, as `command`, keys them by the path of the item that declared them. That path is the second argument, and every other type leaves it unread.
+- The [resources reference](../docs/reference/resources.md#keys) has the written form, every type's keys and what a key leaves out.
+
 ## Adding a new resource
 
 1. New module under `src/resources/`.
 2. Implement `ResourceType` for a zero-sized marker (`struct MyResource;`).
-3. Add a variant to each of: `ResourceParams`, `Resource`, `ResourceState`, `ResourceStateError`, `ResourceChange`.
-4. Thread it through the match arms in `src/lib.rs`.
-5. Register the module in [`lusid-plan`](../plan) so plans can reference `@resource/<id>`.
+3. Give its atoms a key in `ResourceType::key`, with a test beside it that holds the key of each kind of atom the type makes:
+   - The name is what names the thing on the machine, and nothing the item only asks of it.
+   - A name that can be two things on one machine takes a `Scope`.
+   - Each atom beyond the thing itself takes an aspect.
+   - A location comes from a `target-path` field, which is spelled one way.
+4. Add a variant to each of: `ResourceParams`, `Resource`, `ResourceState`, `ResourceStateError`, `ResourceChange`.
+5. Thread it through the match arms in `src/lib.rs`, `Resource::key` among them.
+6. Register the module in [`lusid-plan`](../plan) so plans can reference `@resource/<id>`.
 
 ## Notes
 

@@ -10,7 +10,7 @@ use rimu::{Spanned, Value};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::{ChangeKind, ResourceChangeTrait, ResourceType};
+use crate::{AtomKey, ChangeKind, ResourceChangeTrait, ResourceType};
 
 /// Plan-level parameters for the `@resource/group` resource.
 ///
@@ -191,6 +191,11 @@ impl ResourceType for Group {
             GroupParams::Absent { name } => GroupResource::Absent { name },
         };
         vec![CausalityTree::leaf(CausalityMeta::default(), resource)]
+    }
+
+    fn key(resource: &Self::Resource, _path: &impl Display) -> AtomKey {
+        let (GroupResource::Present { name, .. } | GroupResource::Absent { name }) = resource;
+        AtomKey::new(Self::ID, name)
     }
 
     type State = GroupState;
@@ -415,4 +420,25 @@ async fn get_group_entry(name: &str) -> Result<Option<GroupEntry>, GroupStateErr
         .collect();
 
     Ok(Some(GroupEntry { gid, members }))
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::*;
+    use crate::key::written_keys;
+
+    #[test]
+    fn a_group_atom_s_key_is_the_group_s_name() {
+        let present = GroupParams::Present {
+            name: "deploy".into(),
+            gid: Some(1500),
+            system: None,
+            append_users: None,
+        };
+        let absent = GroupParams::Absent {
+            name: "deploy".into(),
+        };
+        assert_eq!(written_keys::<Group>(present), ["group:deploy"]);
+        assert_eq!(written_keys::<Group>(absent), ["group:deploy"]);
+    }
 }

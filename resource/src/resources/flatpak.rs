@@ -10,7 +10,7 @@ use rimu::{Spanned, Value};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::{ChangeKind, ResourceChangeTrait, ResourceType};
+use crate::{AtomKey, ChangeKind, ResourceChangeTrait, ResourceType, Scope};
 
 /// Default remote name used when a `state: "present"` declaration omits `remote`.
 /// `flathub` is by far the dominant flatpak remote; explicit other remotes
@@ -225,6 +225,12 @@ impl ResourceType for Flatpak {
         vec![CausalityTree::leaf(CausalityMeta::default(), resource)]
     }
 
+    fn key(resource: &Self::Resource, _path: &impl Display) -> AtomKey {
+        let (FlatpakResource::Present { name, user, .. }
+        | FlatpakResource::Absent { name, user, .. }) = resource;
+        AtomKey::new(Self::ID, name).in_scope(Scope::of_user(*user))
+    }
+
     type State = FlatpakState;
     type StateError = FlatpakStateError;
 
@@ -429,5 +435,34 @@ mod tests {
             }
             other => panic!("expected Present, got {other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::*;
+    use crate::key::written_keys;
+
+    /// The system's installation and the user's are two sets of apps, so
+    /// one name in each is two keys.
+    #[test]
+    fn a_flatpak_atom_s_key_is_the_app_s_name_in_its_installation() {
+        let present = |user| FlatpakParams::Present {
+            name: "org.signal.Signal".into(),
+            remote: None,
+            user,
+        };
+        let absent = |user| FlatpakParams::Absent {
+            name: "org.signal.Signal".into(),
+            user,
+            delete_data: Some(true),
+        };
+        let system = ["flatpak:org.signal.Signal"];
+        let user = ["flatpak@user:org.signal.Signal"];
+        assert_eq!(written_keys::<Flatpak>(present(None)), system);
+        assert_eq!(written_keys::<Flatpak>(present(Some(false))), system);
+        assert_eq!(written_keys::<Flatpak>(absent(None)), system);
+        assert_eq!(written_keys::<Flatpak>(present(Some(true))), user);
+        assert_eq!(written_keys::<Flatpak>(absent(Some(true))), user);
     }
 }

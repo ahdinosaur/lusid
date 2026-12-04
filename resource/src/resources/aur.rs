@@ -10,7 +10,7 @@ use rimu::{Spanned, Value};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::{ChangeKind, ResourceChangeTrait, ResourceType};
+use crate::{AtomKey, ChangeKind, ResourceChangeTrait, ResourceType};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum AurParams {
@@ -130,6 +130,10 @@ impl ResourceType for Aur {
         }
     }
 
+    fn key(resource: &Self::Resource, _path: &impl Display) -> AtomKey {
+        AtomKey::new(Self::ID, &resource.package)
+    }
+
     type State = AurState;
     type StateError = AurStateError;
     async fn state(
@@ -205,5 +209,24 @@ impl ResourceType for Aur {
                 meta: CausalityMeta::default(),
             }],
         }
+    }
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::*;
+    use crate::key::written_keys;
+
+    #[test]
+    fn an_aur_atom_s_key_is_its_package() {
+        let package = AurParams::Package {
+            package: "curl".into(),
+        };
+        assert_eq!(written_keys::<Aur>(package), ["aur:curl"]);
+
+        let packages = AurParams::Packages {
+            packages: vec!["curl".into(), "git".into()],
+        };
+        assert_eq!(written_keys::<Aur>(packages), ["aur:curl", "aur:git"]);
     }
 }

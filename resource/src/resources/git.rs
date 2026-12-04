@@ -14,7 +14,7 @@ use rimu::{Spanned, Value};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::{ChangeKind, ResourceChangeTrait, ResourceType};
+use crate::{AtomKey, ChangeKind, ResourceChangeTrait, ResourceType};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GitParams {
@@ -194,6 +194,10 @@ impl ResourceType for Git {
                 force: params.force.unwrap_or(false),
             },
         )]
+    }
+
+    fn key(resource: &Self::Resource, _path: &impl Display) -> AtomKey {
+        AtomKey::new(Self::ID, resource.path.to_string())
     }
 
     type State = GitState;
@@ -592,5 +596,25 @@ mod tests {
         // either succeeds or fails loudly.
         let change = Git::change(&r, &state);
         assert!(matches!(change, Some(GitChange::Pull { .. })));
+    }
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::*;
+    use crate::key::written_keys;
+
+    /// A checkout is keyed by where it is, whichever repository and
+    /// version it is asked to hold.
+    #[test]
+    fn a_git_atom_s_key_is_the_checkout_s_location() {
+        let params = GitParams {
+            repo: "https://example.com/dotfiles.git".into(),
+            path: FilePath::new("/home/me/dotfiles"),
+            version: Some("main".into()),
+            update: None,
+            force: None,
+        };
+        assert_eq!(written_keys::<Git>(params), ["git:/home/me/dotfiles"]);
     }
 }

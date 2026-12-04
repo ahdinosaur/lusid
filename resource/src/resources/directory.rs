@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::probe::{self, ProbeError};
-use crate::{ChangeKind, ResourceChangeTrait, ResourceType};
+use crate::{AtomKey, ChangeKind, ResourceChangeTrait, ResourceType};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum DirectoryParams {
@@ -531,6 +531,23 @@ impl ResourceType for Directory {
                 CausalityMeta::default(),
                 DirectoryResource::Absent { path, sudo },
             )],
+        }
+    }
+
+    /// The directory itself, however it is asked to be, has no aspect.
+    /// `sudo` is how the directory is reached, and no part of what it is.
+    fn key(resource: &Self::Resource, _path: &impl Display) -> AtomKey {
+        use DirectoryResource::*;
+        let at = |path: &FilePath| AtomKey::new(Self::ID, path.to_string());
+        match resource {
+            Sourced { path, .. }
+            | Linked { path, .. }
+            | Present { path, .. }
+            | Absent { path, .. } => at(path),
+            KeepOnly { path, .. } => at(path).with_aspect("keep-only"),
+            Mode { path, .. } => at(path).with_aspect("mode"),
+            User { path, .. } => at(path).with_aspect("user"),
+            Group { path, .. } => at(path).with_aspect("group"),
         }
     }
 
@@ -1216,5 +1233,66 @@ mod keep_only_parse_tests {
         map.insert("keep_only".into(), s(names(&["ada"])));
         let err = DirectoryParams::parse_params(s(Value::Object(map))).unwrap_err();
         assert!(matches!(err.inner(), ParseError::UnknownField { key, .. } if key == "keep_only"));
+    }
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::*;
+    use crate::key::written_keys;
+
+    fn span() -> Span {
+        Span::new(rimu::SourceId::empty(), 0, 0)
+    }
+
+    #[test]
+    fn a_directory_atom_s_key_is_its_location_and_its_aspect() {
+        let path = || FilePath::new("/srv/www");
+        let present = DirectoryParams::Present {
+            path: path(),
+            mode: Some(FileMode::new(0o755)),
+            user: Some(FileUser::new("www")),
+            group: Some(FileGroup::new("www")),
+            keep_only: Some(vec!["index.html".into()]),
+            sudo: true,
+        };
+        assert_eq!(
+            written_keys::<Directory>(present),
+            [
+                "directory:/srv/www",
+                "directory.keep-only:/srv/www",
+                "directory.mode:/srv/www",
+                "directory.user:/srv/www",
+                "directory.group:/srv/www",
+            ]
+        );
+
+        let sourced = DirectoryParams::Sourced {
+            source: FilePath::new("/plan/www"),
+            source_span: span(),
+            path: path(),
+            mode: Some(FileMode::new(0o755)),
+            user: None,
+            group: None,
+            sudo: false,
+        };
+        assert_eq!(
+            written_keys::<Directory>(sourced),
+            ["directory:/srv/www", "directory.mode:/srv/www"]
+        );
+
+        let linked = DirectoryParams::Linked {
+            source: FilePath::new("/plan/www"),
+            source_span: span(),
+            path: path(),
+            sudo: false,
+        };
+        assert_eq!(written_keys::<Directory>(linked), ["directory:/srv/www"]);
+
+        let absent = DirectoryParams::Absent {
+            path: path(),
+            sudo: false,
+        };
+        assert_eq!(written_keys::<Directory>(absent), ["directory:/srv/www"]);
     }
 }

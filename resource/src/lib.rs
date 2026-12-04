@@ -4,6 +4,7 @@
 use std::fmt::Display;
 use std::path::{Path, PathBuf};
 
+pub use crate::key::{AtomKey, AtomKeyError, Scope};
 pub use crate::resources::*;
 
 use async_trait::async_trait;
@@ -16,6 +17,7 @@ use rimu::Span;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub mod key;
 pub mod probe;
 mod resources;
 
@@ -126,6 +128,16 @@ pub trait ResourceType {
 
     /// Lower a change into concrete operations (apt install, write file, …) to execute.
     fn operations(change: Self::Change) -> Vec<CausalityTree<Operation>>;
+
+    /// What `resource` is on the machine: this type, what names the thing
+    /// there and, where one item makes several atoms, which aspect of the
+    /// thing this atom holds. Two atoms that manage one thing have one key,
+    /// whatever else they ask of it.
+    ///
+    /// `path` is the written path of the item that declared the atom. A
+    /// type whose atoms nothing on the machine names keys them by it, and
+    /// every other type leaves it unread.
+    fn key(resource: &Self::Resource, path: &impl Display) -> AtomKey;
 }
 
 /// Dispatcher over every resource's `Params` variant. Produced by the planner from the
@@ -639,6 +651,34 @@ impl Resource {
         }
     }
 
+    /// This atom's key: what it is on the machine. `path` is the written
+    /// path of the item that declared it, which keys an atom of a type
+    /// that nothing on the machine names.
+    pub fn key(&self, path: &impl Display) -> AtomKey {
+        match self {
+            Resource::Apt(resource) => Apt::key(resource, path),
+            Resource::AptRepo(resource) => AptRepo::key(resource, path),
+            Resource::Aur(resource) => Aur::key(resource, path),
+            Resource::File(resource) => File::key(resource, path),
+            Resource::Directory(resource) => Directory::key(resource, path),
+            Resource::Flatpak(resource) => Flatpak::key(resource, path),
+            Resource::FlatpakRemote(resource) => FlatpakRemote::key(resource, path),
+            Resource::Pacman(resource) => Pacman::key(resource, path),
+            Resource::Podman(resource) => Podman::key(resource, path),
+            Resource::PodmanCompose(resource) => PodmanCompose::key(resource, path),
+            Resource::Command(resource) => Command::key(resource, path),
+            Resource::Git(resource) => Git::key(resource, path),
+            Resource::Systemd(resource) => Systemd::key(resource, path),
+            Resource::User(resource) => User::key(resource, path),
+            Resource::Group(resource) => Group::key(resource, path),
+        }
+    }
+
+    /// Note(cc): this spells a type with `_`, as `apt_repo`, where a key's
+    /// type is the [`ResourceType::ID`] a plan writes, `apt-repo`. Once the
+    /// tree shows each atom's key, the pane can label an atom by its key's
+    /// type and this can go.
+    ///
     /// Stable lowercase identifier for the resource family. Used by the TUI's
     /// branch detail pane to label resources without leaking the operator's
     /// view to renderer-side formatting choices.

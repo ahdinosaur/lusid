@@ -21,7 +21,7 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::io;
 
-use crate::{ChangeKind, ResourceChangeTrait, ResourceType};
+use crate::{AtomKey, ChangeKind, ResourceChangeTrait, ResourceType, Scope};
 
 /// Wire-format version baked into [`compose_config_hash`]. Bumping this
 /// invalidates every existing compose marker network on the next apply,
@@ -400,6 +400,14 @@ impl ResourceType for PodmanCompose {
             }
         };
         vec![CausalityTree::leaf(CausalityMeta::default(), resource)]
+    }
+
+    /// `sudo` picks root's projects, as it picks root's containers for
+    /// `@resource/podman`.
+    fn key(resource: &Self::Resource, _path: &impl Display) -> AtomKey {
+        let (PodmanComposeResource::Present { project, sudo, .. }
+        | PodmanComposeResource::Absent { project, sudo }) = resource;
+        AtomKey::new(Self::ID, project).in_scope(Scope::of_user(!sudo))
     }
 
     type State = PodmanComposeState;
@@ -1161,5 +1169,42 @@ mod tests {
         };
         let ops = PodmanCompose::operations(change);
         assert_eq!(ops.len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::*;
+    use crate::key::written_keys;
+
+    fn span() -> Span {
+        Span::new(rimu::SourceId::empty(), 0, 0)
+    }
+
+    #[test]
+    fn a_podman_compose_atom_s_key_is_the_project_among_the_user_s_or_root_s() {
+        let present = |sudo| PodmanComposeParams::Present {
+            project: "blog".into(),
+            project_span: span(),
+            files: vec![FilePath::new("/plan/compose.yaml")],
+            files_spans: vec![span()],
+            working_dir: FilePath::new("/plan"),
+            working_dir_span: span(),
+            env_file: None,
+            env_file_span: None,
+            config_hash: Some("0".repeat(64)),
+            sudo,
+        };
+        let absent = |sudo| PodmanComposeParams::Absent {
+            project: "blog".into(),
+            project_span: span(),
+            sudo,
+        };
+        let user = ["podman-compose@user:blog"];
+        let root = ["podman-compose:blog"];
+        assert_eq!(written_keys::<PodmanCompose>(present(false)), user);
+        assert_eq!(written_keys::<PodmanCompose>(absent(false)), user);
+        assert_eq!(written_keys::<PodmanCompose>(present(true)), root);
+        assert_eq!(written_keys::<PodmanCompose>(absent(true)), root);
     }
 }

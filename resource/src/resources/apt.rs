@@ -10,7 +10,7 @@ use rimu::{Spanned, Value};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::{ChangeKind, ResourceChangeTrait, ResourceType};
+use crate::{AtomKey, ChangeKind, ResourceChangeTrait, ResourceType};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum AptParams {
@@ -132,6 +132,10 @@ impl ResourceType for Apt {
         }
     }
 
+    fn key(resource: &Self::Resource, _path: &impl Display) -> AtomKey {
+        AtomKey::new(Self::ID, &resource.package)
+    }
+
     type State = AptState;
     type StateError = AptStateError;
     async fn state(
@@ -199,5 +203,24 @@ impl ResourceType for Apt {
                 ]
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::*;
+    use crate::key::written_keys;
+
+    #[test]
+    fn an_apt_atom_s_key_is_its_package() {
+        let package = AptParams::Package {
+            package: "curl".into(),
+        };
+        assert_eq!(written_keys::<Apt>(package), ["apt:curl"]);
+
+        let packages = AptParams::Packages {
+            packages: vec!["curl".into(), "git".into()],
+        };
+        assert_eq!(written_keys::<Apt>(packages), ["apt:curl", "apt:git"]);
     }
 }

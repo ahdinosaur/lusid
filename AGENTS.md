@@ -55,7 +55,15 @@ In `params`:
 - `HostPath` expects a **relative** string; it is resolved relative to the source file directory using span source info.
 - `TargetPath` expects an **absolute** path string.
 
+A `TargetPath` a resource takes is also spelled one way: `parse_target_path` (`params/src/parse.rs`) refuses a `.` or `..` part, an empty part and a `/` at the end, at the path's place, and rewrites nothing. One location then has one spelling, which the key of what is there rests on.
+
 If you add new path-like types, follow this pattern and be explicit about absolute/relative requirements.
+
+### Every atom has a key
+An atom's key (`AtomKey` in `resource/src/key.rs`) is its identity: what it is on the machine. `ResourceType::key` gives it as a pure function of the atom. `docs/reference/resources.md`, "Keys", has the written form, every type's keys and what a key leaves out.
+
+- A new resource type gives its key, with a test that holds the key of each kind of atom it makes, and its row in that page's table. `resource/README.md` says what goes into one.
+- A written key always holds a `:`, which no `id` and no written path can. Keep it so: a selection and `requires` tell the three apart by their text.
 
 ### `state: "sourced"` vs `state: "linked"`
 

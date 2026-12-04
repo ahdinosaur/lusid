@@ -6,6 +6,70 @@ Param types use the [plan-syntax vocabulary](./plan-syntax.md#param-schema): `st
 
 ---
 
+## Target paths
+
+A `target-path` a resource takes is absolute and spelled one way: with no `.` or `..` part, no empty part, so no `//`, and no `/` at its end, but for `/` itself. `/etc/nginx/nginx.conf` passes. `/etc/nginx/../nginx/nginx.conf`, `/etc//nginx/nginx.conf` and `/etc/nginx/` are each an error at the path's place.
+
+- One location then has one spelling in every plan, so the thing there has one [key](#keys).
+- Another spelling is refused, never rewritten. Taking a `..` out by the text would name another file where the part before it is a symlink, and a `/` at the end asks that the path be a directory.
+- The rule goes by the text alone. No symlink is followed, so two paths that pass may still reach one file.
+
+---
+
+## Keys
+
+Every atom has a key, which says what it is on the machine: its resource type, what names the thing there, and the aspect of the thing where one item makes several atoms. The key is the atom's identity. It is the same in two runs and on two machines, and in two plans wherever the item that declares the atom stands. A `command` atom is the one exception: nothing on the machine names it, so its key holds its item's path and moves with the item. Where an atom is declared is its [path](./plan-syntax.md#paths).
+
+Written as one string, a key is its head, a `:`, then its name:
+
+```
+apt:curl
+file:/etc/nftables.conf
+file.mode:/etc/nftables.conf
+systemd@user:syncthing.service
+command:web/migrate
+```
+
+- The head starts with the resource type, as a plan names it after `@resource/`.
+- `@user` follows the type for a thing that is the user's own, the user the run is as: a unit of that user's systemd instance, an app or a remote of that user's flatpak installation, a rootless container or compose project. With no `@user`, the thing is the machine's own.
+- `.` and an aspect follow for an atom that holds one aspect of a thing, as a file's `mode`. With no aspect, the atom is the thing itself: that it is there, and what it holds.
+- The name is everything after the first `:`, as the plan gives it.
+
+The type and the aspect hold only the letters `a` to `z` and `-`, so the head ends at the first `:` and a key reads one way, whatever its name holds. Every key holds a `:`, which no `id` and no path can, so a key reads as neither.
+
+| Resource | The keys of its atoms |
+| --- | --- |
+| `apt` | `apt:<package>`, one for each package. |
+| `apt-repo` | `apt-repo:<name>`. |
+| `aur` | `aur:<package>`, one for each package. |
+| `command` | `command:<path>`, the item's path. Nothing on the machine names what a command does, so where it is declared names it. |
+| `directory` | `directory:<path>`, then `directory.keep-only:<path>`, `directory.mode:<path>`, `directory.user:<path>` and `directory.group:<path>`, one for each of those fields the item sets. |
+| `file` | `file:<path>`, then `file.mode:<path>`, `file.user:<path>` and `file.group:<path>`, one for each of those fields the item sets. |
+| `flatpak` | `flatpak:<name>`, or `flatpak@user:<name>` with `user: true`. |
+| `flatpak-remote` | `flatpak-remote:<name>`, or `flatpak-remote@user:<name>` with `user: true`. |
+| `git` | `git:<path>`. |
+| `group` | `group:<name>`. |
+| `pacman` | `pacman:<package>`, one for each package. |
+| `podman` | `podman@user:<name>`, or `podman:<name>` with `sudo: true`, which picks root's containers. |
+| `podman-compose` | `podman-compose@user:<project>`, or `podman-compose:<project>` with `sudo: true`. |
+| `secret` | A file's keys: `file:<path>` and `file.mode:<path>`, then `file.user:<path>` and `file.group:<path>` where the item sets them. |
+| `systemd` | `systemd:<name>`, or `systemd@user:<name>` with `user: true`. |
+| `user` | `user:<name>`. |
+
+What a key leaves out:
+
+- What the item asks of the thing: its `state`, its content, a package's being installed. Two items that ask different things of one file have one key.
+- `sudo` on a file, a directory, a secret or a command, which is how the thing is reached. On a podman container or compose project `sudo` picks root's, another container of the same name, so it is in the key.
+
+A key goes by the plan's text and its type, so it does not tell that two keys are one thing in these cases:
+
+- Two types that manage one thing: a `file` and a `directory` at one location, a `pacman` and an `aur` item for one package, an `apt-repo` and a `file` at its sources file.
+- A name the machine reads two ways: `nginx` and `nginx.service` for one unit.
+- A run as root, where the user's own containers are root's.
+- Two locations that reach one file through a symlink.
+
+---
+
 ## `@resource/apt`
 
 Install Debian/Ubuntu packages.

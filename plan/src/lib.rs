@@ -357,13 +357,13 @@ fn parse_on_change(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
 
     use rimu::SourceId;
     use rimu_interop::to_rimu;
 
     use lusid_causality::{CausalityMeta, CausalityTree};
-    use lusid_resource::Resource;
+    use lusid_resource::{AtomKey, Resource};
     use lusid_system::{Arch, Hostname, Linux, Os, User};
     use lusid_tree::FlatTree;
 
@@ -458,28 +458,44 @@ setup: (params, system) =>
         .await
     }
 
-    /// The atoms of [`THREE_PLANS`], each item expanded under its own
-    /// branch as the worker expands it, with `extra` as given.
+    /// The atoms of a planned tree, each item expanded under its own branch
+    /// as the worker expands it.
+    fn expand(tree: PlanTree<ResourceParams>) -> PlanTree<Resource> {
+        match tree {
+            PlanTree::Branch { meta, children } => {
+                PlanTree::branch(meta, children.into_iter().map(expand))
+            }
+            PlanTree::Leaf { meta, node } => {
+                let path = meta.item_path().expect("a leaf is a plan item").clone();
+                let scope = SubItemScope::Atoms(path);
+                let atoms = map_plan_subitems(scope, node, |params| {
+                    params.resources(std::path::Path::new("/scratch/secrets"))
+                });
+                PlanTree::branch(meta, atoms)
+            }
+        }
+    }
+
+    /// The atoms of [`THREE_PLANS`], with `extra` as given.
     async fn atoms(extra: bool) -> PlanTree<Resource> {
         let params = planned(&THREE_PLANS, Some(serde_json::json!({ "extra": extra })))
             .await
             .expect("the three plans have no mistake");
-        fn expand(tree: PlanTree<ResourceParams>) -> PlanTree<Resource> {
-            match tree {
-                PlanTree::Branch { meta, children } => {
-                    PlanTree::branch(meta, children.into_iter().map(expand))
-                }
-                PlanTree::Leaf { meta, node } => {
-                    let path = meta.item_path().expect("a leaf is a plan item").clone();
-                    let scope = SubItemScope::Atoms(path);
-                    let atoms = map_plan_subitems(scope, node, |params| {
-                        params.resources(std::path::Path::new("/scratch/secrets"))
-                    });
-                    PlanTree::branch(meta, atoms)
-                }
-            }
-        }
         expand(params)
+    }
+
+    /// Each atom of `tree` with the path of its item, in the tree's order.
+    fn atoms_with_paths(tree: &PlanTree<Resource>) -> Vec<(Resource, PlanPath)> {
+        let item_atoms = item_atoms(tree);
+        let flat = FlatTree::from(tree.clone());
+        flat.nodes_indexed()
+            .filter_map(|(index, node)| match node {
+                lusid_tree::FlatTreeNode::Leaf { node, .. } => {
+                    Some((node.clone(), item_atoms[&index].path.clone()))
+                }
+                lusid_tree::FlatTreeNode::Branch { .. } => None,
+            })
+            .collect()
     }
 
     /// Each atom of `tree` by its `Display`, with the item atom it is.
@@ -577,6 +593,234 @@ setup: (params, system) =>
         assert!(content_write.is_some());
         assert_eq!(content_write, write(scope(&second, content)));
         assert_ne!(content_write, write(scope(&first, mode)));
+    }
+
+    /// A root plan that calls `every.lusid` once, as `web`.
+    const CALLING_PLAN: &str = r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "./every.lusid"
+    id: "web"
+"#;
+
+    /// An item of every resource type, each with every aspect its type
+    /// makes an atom for. Two items are `@resource/command`.
+    const EVERY_TYPE_PLAN: &str = r#"name: "every"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/apt"
+    id: "apt"
+    params:
+      package: "curl"
+
+  - module: "@resource/apt-repo"
+    id: "apt-repo"
+    params:
+      name: "docker"
+      uris: ["https://download.docker.com/linux/debian"]
+      suites: ["trixie"]
+      components: ["stable"]
+      key_url: "https://download.docker.com/linux/debian/gpg"
+
+  - module: "@resource/aur"
+    id: "aur"
+    params:
+      package: "paru"
+
+  - module: "@resource/command"
+    id: "migrate"
+    params:
+      status: "install"
+      install: "true"
+
+  - module: "@resource/command"
+    id: "reload"
+    params:
+      status: "install"
+      install: "true"
+
+  - module: "@resource/directory"
+    id: "directory"
+    params:
+      state: "present"
+      path: "/srv/www"
+      keep_only: ["index.html"]
+      mode: 0o755
+      user: "www"
+      group: "www"
+
+  - module: "@resource/file"
+    id: "file"
+    params:
+      state: "present"
+      path: "/etc/motd"
+      mode: 0o644
+      user: "root"
+      group: "root"
+
+  - module: "@resource/flatpak"
+    id: "flatpak"
+    params:
+      state: "present"
+      name: "org.signal.Signal"
+      user: true
+
+  - module: "@resource/flatpak-remote"
+    id: "flatpak-remote"
+    params:
+      state: "present"
+      name: "flathub"
+      url: "https://flathub.org/repo/flathub.flatpakrepo"
+
+  - module: "@resource/git"
+    id: "git"
+    params:
+      repo: "https://example.com/dotfiles.git"
+      path: "/home/me/dotfiles"
+
+  - module: "@resource/group"
+    id: "group"
+    params:
+      state: "present"
+      name: "deploy"
+
+  - module: "@resource/pacman"
+    id: "pacman"
+    params:
+      package: "git"
+
+  - module: "@resource/podman"
+    id: "podman"
+    params:
+      state: "absent"
+      name: "redis"
+
+  - module: "@resource/podman-compose"
+    id: "podman-compose"
+    params:
+      state: "absent"
+      project: "blog"
+      sudo: true
+
+  - module: "@resource/secret"
+    id: "secret"
+    params:
+      name: "api_token"
+      path: "/etc/myapp/token"
+
+  - module: "@resource/systemd"
+    id: "systemd"
+    params:
+      name: "nginx.service"
+
+  - module: "@resource/user"
+    id: "user"
+    params:
+      state: "present"
+      name: "deploy"
+"#;
+
+    /// The key of every atom of [`EVERY_TYPE_PLAN`], with its item's path.
+    async fn keys_of_every_type() -> Vec<(AtomKey, PlanPath)> {
+        let files = [
+            ("plan.lusid", CALLING_PLAN),
+            ("every.lusid", EVERY_TYPE_PLAN),
+        ];
+        let params = planned(&files, None)
+            .await
+            .expect("the plan of every type has no mistake");
+        atoms_with_paths(&expand(params))
+            .into_iter()
+            .map(|(resource, path)| (resource.key(&path), path))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_command_atom_s_key_is_its_path() {
+        let keys = keys_of_every_type().await;
+        let commands: Vec<_> = keys
+            .iter()
+            .filter(|(key, _)| key.resource_type() == "command")
+            .collect();
+
+        let written: Vec<String> = commands.iter().map(|(key, _)| key.to_string()).collect();
+        assert_eq!(written, ["command:web/migrate", "command:web/reload"]);
+        for (key, path) in commands {
+            assert_eq!(key.name(), path.to_string());
+            assert_eq!(key.name().parse(), Ok(path.clone()));
+        }
+    }
+
+    /// A selection takes a key or a path, and `requires` a key or a
+    /// sibling's `id`, with no mark to say which. So the three written
+    /// forms never overlap.
+    #[tokio::test]
+    async fn no_written_key_of_any_resource_type_reads_as_a_path_or_as_an_id() {
+        let keys = keys_of_every_type().await;
+
+        let written: BTreeSet<String> = keys.iter().map(|(key, _)| key.to_string()).collect();
+        let expected = [
+            "apt:curl",
+            "apt-repo:docker",
+            "aur:paru",
+            "command:web/migrate",
+            "command:web/reload",
+            "directory:/srv/www",
+            "directory.keep-only:/srv/www",
+            "directory.mode:/srv/www",
+            "directory.user:/srv/www",
+            "directory.group:/srv/www",
+            "file:/etc/motd",
+            "file.mode:/etc/motd",
+            "file.user:/etc/motd",
+            "file.group:/etc/motd",
+            "flatpak@user:org.signal.Signal",
+            "flatpak-remote:flathub",
+            "git:/home/me/dotfiles",
+            "group:deploy",
+            "pacman:git",
+            "podman@user:redis",
+            "podman-compose:blog",
+            "file:/etc/myapp/token",
+            "file.mode:/etc/myapp/token",
+            "systemd:nginx.service",
+            "user:deploy",
+        ];
+        assert_eq!(written, expected.map(String::from).into());
+
+        for (key, path) in &keys {
+            let written = key.to_string();
+            assert!(written.parse::<PlanPath>().is_err(), "{written}");
+            assert!(ItemId::new(written.as_str()).is_err(), "{written}");
+            assert_eq!(written.parse().as_ref(), Ok(key));
+
+            let path = path.to_string();
+            assert!(path.parse::<AtomKey>().is_err(), "{path}");
+            assert!(path.split('/').all(|id| id.parse::<AtomKey>().is_err()));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_location_spelled_another_way_is_a_plan_error_at_its_place() {
+        let source = r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/file"
+    id: "conf"
+    params:
+      state: "present"
+      path: "/etc/a/../b"
+"#;
+        let error = planned(&[("plan.lusid", source)], None)
+            .await
+            .expect_err("a second spelling of `/etc/b` is refused");
+
+        let span = error.span().expect("the error is placed in the plan file");
+        assert_eq!(&source[span.range()], "\"/etc/a/../b\"");
+        assert!(error.to_string().contains("spelled one way"), "{error}");
     }
 
     #[tokio::test]

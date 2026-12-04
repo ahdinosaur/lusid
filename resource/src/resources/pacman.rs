@@ -10,7 +10,7 @@ use rimu::{Spanned, Value};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::{ChangeKind, ResourceChangeTrait, ResourceType};
+use crate::{AtomKey, ChangeKind, ResourceChangeTrait, ResourceType};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum PacmanParams {
@@ -130,6 +130,10 @@ impl ResourceType for Pacman {
         }
     }
 
+    fn key(resource: &Self::Resource, _path: &impl Display) -> AtomKey {
+        AtomKey::new(Self::ID, &resource.package)
+    }
+
     type State = PacmanState;
     type StateError = PacmanStateError;
     async fn state(
@@ -188,5 +192,27 @@ impl ResourceType for Pacman {
                 ]
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::*;
+    use crate::key::written_keys;
+
+    #[test]
+    fn a_pacman_atom_s_key_is_its_package() {
+        let package = PacmanParams::Package {
+            package: "curl".into(),
+        };
+        assert_eq!(written_keys::<Pacman>(package), ["pacman:curl"]);
+
+        let packages = PacmanParams::Packages {
+            packages: vec!["curl".into(), "git".into()],
+        };
+        assert_eq!(
+            written_keys::<Pacman>(packages),
+            ["pacman:curl", "pacman:git"]
+        );
     }
 }

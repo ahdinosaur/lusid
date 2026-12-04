@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::warn;
 
-use crate::{ChangeKind, ResourceChangeTrait, ResourceType};
+use crate::{AtomKey, ChangeKind, ResourceChangeTrait, ResourceType};
 
 const KEYRINGS_DIR: &str = "/etc/apt/keyrings";
 const SOURCES_LIST_DIR: &str = "/etc/apt/sources.list.d";
@@ -342,6 +342,10 @@ impl ResourceType for AptRepo {
                 key_fingerprints,
             },
         )]
+    }
+
+    fn key(resource: &Self::Resource, _path: &impl Display) -> AtomKey {
+        AtomKey::new(Self::ID, &resource.name)
     }
 
     type State = AptRepoState;
@@ -985,5 +989,27 @@ Signed-By: /etc/apt/keyrings/repo.asc
             let reason = error.to_string();
             assert!(reason.contains(says), "{reason}");
         }
+    }
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::*;
+    use crate::key::written_keys;
+
+    #[test]
+    fn an_apt_repo_atom_s_key_is_the_repository_s_name() {
+        let params = AptRepoParams {
+            name: "docker".into(),
+            uris: vec!["https://download.docker.com/linux/debian".into()],
+            suites: vec!["trixie".into()],
+            components: vec!["stable".into()],
+            key_url: "https://download.docker.com/linux/debian/gpg".into(),
+            key_fingerprints: None,
+            types: None,
+            architectures: None,
+            enabled: None,
+        };
+        assert_eq!(written_keys::<AptRepo>(params), ["apt-repo:docker"]);
     }
 }

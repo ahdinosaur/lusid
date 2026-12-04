@@ -82,7 +82,7 @@ Every atom has a path, which says where it is declared: the ids of the plan call
   params: { state: "present", path: "/etc/nginx/nginx.conf", mode: 0o644 }
 ```
 
-- The file's two atoms, its content and its mode, both have the path `web/conf`: the atoms of one item share its path.
+- The file's two atoms, its content and its mode, both have the path `web/conf`: the atoms of one item share its path. What tells them apart is each one's [key](./resources.md#keys), `file:/etc/nginx/nginx.conf` and `file.mode:/etc/nginx/nginx.conf`.
 - The call has a path too, `web`.
 - An item of the root plan has its `id` alone as its path.
 - No `id` holds a `/`, so a written path reads one way.
@@ -110,7 +110,7 @@ The `params:` block declares what params a plan accepts. Each field has a `type:
 | `"list"` | `[a, b, c]` | Requires `item: { type: ... }` for the element type. |
 | `"object"` | `{ k: v }` | Requires `value: { type: ... }` for the value type; keys are always strings. |
 | `"host-path"` | path string | Path on the operator's machine. Relative strings are resolved against the plan's source dir. |
-| `"target-path"` | absolute path string | Path on the managed host. Must be absolute. |
+| `"target-path"` | absolute path string | Path on the managed host. Must be absolute. A resource takes one only when it is [spelled one way](./resources.md#target-paths). |
 
 ### Examples
 

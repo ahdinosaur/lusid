@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::probe::{self, ProbeError};
-use crate::{ChangeKind, ResourceChangeTrait, ResourceType};
+use crate::{AtomKey, ChangeKind, ResourceChangeTrait, ResourceType};
 
 /// Byte payload of a file as it appears in [`FileState`] / [`FileChange`].
 ///
@@ -633,6 +633,23 @@ impl ResourceType for File {
                 CausalityMeta::default(),
                 FileResource::Absent { path, sudo },
             )],
+        }
+    }
+
+    /// The file itself, however it is asked to be, has no aspect. `sudo`
+    /// is how the file is reached, and no part of what it is.
+    fn key(resource: &Self::Resource, _path: &impl Display) -> AtomKey {
+        use FileResource::*;
+        let at = |path: &FilePath| AtomKey::new(Self::ID, path.to_string());
+        match resource {
+            Sourced { path, .. }
+            | Linked { path, .. }
+            | Secret { path, .. }
+            | Present { path, .. }
+            | Absent { path, .. } => at(path),
+            Mode { path, .. } => at(path).with_aspect("mode"),
+            User { path, .. } => at(path).with_aspect("user"),
+            Group { path, .. } => at(path).with_aspect("group"),
         }
     }
 
@@ -1390,5 +1407,64 @@ mod sudo_tests {
             FileChange::CreateSymlink { sudo, .. } => assert!(!sudo),
             other => panic!("expected CreateSymlink, got {other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::*;
+    use crate::key::written_keys;
+
+    fn span() -> Span {
+        Span::new(rimu::SourceId::empty(), 0, 0)
+    }
+
+    #[test]
+    fn a_file_atom_s_key_is_its_location_and_its_aspect() {
+        let path = || FilePath::new("/etc/nftables.conf");
+        let sourced = FileParams::Sourced {
+            source: FilePath::new("/plan/nftables.conf"),
+            source_span: span(),
+            path: path(),
+            mode: Some(FileMode::new(0o644)),
+            user: Some(FileUser::new("root")),
+            group: Some(FileGroup::new("root")),
+            sudo: true,
+        };
+        assert_eq!(
+            written_keys::<File>(sourced),
+            [
+                "file:/etc/nftables.conf",
+                "file.mode:/etc/nftables.conf",
+                "file.user:/etc/nftables.conf",
+                "file.group:/etc/nftables.conf",
+            ]
+        );
+
+        let present = FileParams::Present {
+            path: path(),
+            mode: None,
+            user: None,
+            group: Some(FileGroup::new("root")),
+            sudo: false,
+        };
+        assert_eq!(
+            written_keys::<File>(present),
+            ["file:/etc/nftables.conf", "file.group:/etc/nftables.conf"]
+        );
+
+        let linked = FileParams::Linked {
+            source: FilePath::new("/plan/nftables.conf"),
+            source_span: span(),
+            path: path(),
+            sudo: false,
+        };
+        assert_eq!(written_keys::<File>(linked), ["file:/etc/nftables.conf"]);
+
+        let absent = FileParams::Absent {
+            path: path(),
+            sudo: false,
+        };
+        assert_eq!(written_keys::<File>(absent), ["file:/etc/nftables.conf"]);
     }
 }

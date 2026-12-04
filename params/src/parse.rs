@@ -17,7 +17,8 @@
 //!   span's parent directory. Absolute strings are rejected - they have no
 //!   anchoring source dir to credit, and forwarded host paths arrive
 //!   typed.
-//! - [`parse_target_path`] requires absolute strings.
+//! - [`parse_target_path`] requires an absolute path, typed or a string,
+//!   and refuses a second spelling of one location, as `/etc/a/../b`.
 //!
 //! Once typed paths are universal in plans, the string-fallback arms can go.
 //!
@@ -66,6 +67,9 @@ pub enum ParseError {
     /// Target-path string \"{value}\" must be absolute
     TargetPathNotAbsolute { value: String },
 
+    /// Target-path string \"{value}\" must be spelled one way: with no \".\" or \"..\" part, no empty part and no \"/\" at its end
+    TargetPathNotOneSpelling { value: String },
+
     /// Failed to parse list at index {index}: {error}
     ListItem {
         index: usize,
@@ -111,6 +115,7 @@ impl ParseError {
             | Self::HostPathNotRelative { .. }
             | Self::HostPathNoSourceDir { .. }
             | Self::TargetPathNotAbsolute { .. }
+            | Self::TargetPathNotOneSpelling { .. }
             | Self::MissingField { .. }
             | Self::UnknownField { .. }
             | Self::UnknownDiscriminator { .. }
@@ -505,31 +510,54 @@ pub fn parse_host_path(value: Spanned<Value>) -> Result<PathBuf, Spanned<ParseEr
 
 /// Parse a target-path field into an absolute path string on the managed host.
 ///
-/// Accepts a [`Value::TargetPath`] directly, or a [`Value::String`] that
-/// already starts with `/`. Relative strings are rejected - target paths must
-/// be absolute on the target machine.
+/// Accepts a [`Value::TargetPath`], or a [`Value::String`]. Either way the
+/// path must be absolute and spelled the one way [`is_one_spelling`] allows,
+/// so that one location is written one way in every plan.
 pub fn parse_target_path(value: Spanned<Value>) -> Result<String, Spanned<ParseError>> {
     let (value, span) = value.take();
-    match value {
-        Value::TargetPath(s) => Ok(s.to_string()),
-        Value::String(s) => {
-            if Path::new(&s).is_absolute() {
-                Ok(s)
-            } else {
-                Err(Spanned::new(
-                    ParseError::TargetPathNotAbsolute { value: s },
-                    span,
-                ))
-            }
+    let path = match value {
+        Value::TargetPath(path) => path.to_string(),
+        Value::String(path) => path,
+        other => {
+            return Err(Spanned::new(
+                ParseError::TypeMismatch {
+                    expected: "target-path or absolute string",
+                    got: Box::new(other),
+                },
+                span,
+            ));
         }
-        other => Err(Spanned::new(
-            ParseError::TypeMismatch {
-                expected: "target-path or absolute string",
-                got: Box::new(other),
-            },
+    };
+    if !Path::new(&path).is_absolute() {
+        return Err(Spanned::new(
+            ParseError::TargetPathNotAbsolute { value: path },
             span,
-        )),
+        ));
     }
+    if !is_one_spelling(&path) {
+        return Err(Spanned::new(
+            ParseError::TargetPathNotOneSpelling { value: path },
+            span,
+        ));
+    }
+    Ok(path)
+}
+
+/// Whether the absolute `path` is the one spelling of its location that its
+/// text alone can settle: no `.` or `..` part, no empty part, so no `//`,
+/// and no `/` at its end, but for `/` itself.
+///
+/// The other spellings are refused, not rewritten. Taking a `..` out by the
+/// text names another file where the part before it is a symlink, and a `/`
+/// at the end asks that the path be a directory. No symlink is followed, so
+/// two paths that pass may still reach one file.
+fn is_one_spelling(path: &str) -> bool {
+    path == "/"
+        || path.strip_prefix('/').is_some_and(|parts| {
+            parts
+                .split('/')
+                .all(|part| !matches!(part, "" | "." | ".."))
+        })
 }
 
 /// Parse a homogeneous list, applying `parse_item` to each element.
@@ -622,20 +650,59 @@ mod tests {
     }
 
     #[test]
-    fn parse_target_path_passes_through_typed_value() {
-        let value = Spanned::new(Value::TargetPath("/abs".into()), empty_span());
-        assert_eq!(parse_target_path(value).expect("ok"), "/abs");
-    }
-
-    #[test]
-    fn parse_target_path_accepts_absolute_string() {
-        let value = Spanned::new(Value::String("/abs".into()), empty_span());
-        assert_eq!(parse_target_path(value).expect("ok"), "/abs");
-    }
-
-    #[test]
     fn parse_target_path_rejects_relative_string() {
         let value = Spanned::new(Value::String("rel".into()), empty_span());
+        let err = parse_target_path(value).unwrap_err();
+        assert!(matches!(
+            err.inner(),
+            ParseError::TargetPathNotAbsolute { .. }
+        ));
+    }
+
+    /// One location has one spelling, so that what is there has one key.
+    /// The rule goes by the text alone and follows no symlink.
+    #[test]
+    fn a_target_path_spelled_another_way_is_refused_at_its_place() {
+        let typed = |path: &str| Value::TargetPath(path.into());
+        let string = |path: &str| Value::String(path.into());
+        let place = span("/plans/foo.lusid");
+
+        for one in ["/", "/etc", "/etc/b", "/etc/.b", "/etc/b..", "/etc/a b"] {
+            for value in [typed(one), string(one)] {
+                let parsed = parse_target_path(Spanned::new(value, place.clone()));
+                assert_eq!(parsed.ok().as_deref(), Some(one), "{one:?}");
+            }
+        }
+
+        let others = [
+            "/etc/a/../b",
+            "/etc/./b",
+            "/etc//b",
+            "//etc/b",
+            "/etc/b/",
+            "/etc/b/.",
+            "/etc/b/..",
+            "/.",
+            "/..",
+            "//",
+        ];
+        for other in others {
+            for value in [typed(other), string(other)] {
+                let error = parse_target_path(Spanned::new(value, place.clone()))
+                    .expect_err("another spelling of a location is refused");
+                assert_eq!(error.span(), place, "{other:?}");
+                match error.inner() {
+                    ParseError::TargetPathNotOneSpelling { value } => assert_eq!(value, other),
+                    error => panic!("expected TargetPathNotOneSpelling, got {error:?}"),
+                }
+            }
+        }
+    }
+
+    /// A typed target path is held to the rule as a string is.
+    #[test]
+    fn parse_target_path_rejects_a_relative_typed_value() {
+        let value = Spanned::new(Value::TargetPath("rel".into()), empty_span());
         let err = parse_target_path(value).unwrap_err();
         assert!(matches!(
             err.inner(),
