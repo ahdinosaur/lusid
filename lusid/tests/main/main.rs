@@ -3,4 +3,5 @@
 
 mod final_event;
 mod harness;
+mod json_stream;
 mod local_apply;

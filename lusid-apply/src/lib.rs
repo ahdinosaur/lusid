@@ -445,13 +445,13 @@ async fn run(options: ApplyOptions) -> Result<bool, ApplyError> {
     let atoms_nested: PlanTree<Resource> = resources.into();
     debug!("Atoms tree: {atoms_nested:?}");
 
-    emit(AppUpdate::ResourcesStart).await?;
+    emit(AppUpdate::ResourcesStart {}).await?;
     emit(AppUpdate::ResourcesNode {
         index: 0,
         tree: atoms_nested.clone(),
     })
     .await?;
-    emit(AppUpdate::ResourcesComplete).await?;
+    emit(AppUpdate::ResourcesComplete {}).await?;
 
     // Build the arena once. `FlatTree::from` walks in pre-order, matching
     // `enumerate_atoms` below and the indices the consumer's `ResourcesTree`

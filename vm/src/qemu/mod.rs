@@ -1,4 +1,5 @@
 use std::fmt::{Debug, Write};
+use std::process::Stdio;
 use std::{ffi::OsStr, net::Ipv4Addr, path::Path};
 use thiserror::Error;
 use tokio::process::{Child, Command};
@@ -141,13 +142,49 @@ impl Qemu {
         self
     }
 
+    /// Start QEMU, which detaches once the VM is set up. Its stdout is
+    /// discarded: ours may be a stream a program reads (`lusid --json`),
+    /// where a line of QEMU's would be read as an event. Its stderr stays
+    /// ours, so what it prints there is still seen.
     pub async fn spawn(self) -> Result<Child, QemuError> {
         let mut command = self.command;
 
         command.arg("-daemonize");
+        command.stdout(Stdio::null());
 
         let child = command.spawn()?;
 
         Ok(child)
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    /// QEMU is started before the worker, by a `lusid` whose stdout may be
+    /// a stream a program reads (`lusid dev apply --json`). So nothing QEMU
+    /// prints may land there.
+    #[tokio::test]
+    async fn spawned_qemu_is_not_given_our_stdout() {
+        // A shell stands in for QEMU, and exits 0 only when its stdout is
+        // `/dev/null`. `-daemonize`, which `spawn` adds, is its `$1`, and
+        // it does not read it.
+        let mut qemu = Qemu::new("sh");
+        qemu.command.args([
+            "-c",
+            r#"[ "$(readlink /proc/$$/fd/1)" = /dev/null ]"#,
+            "qemu",
+        ]);
+
+        let mut child = qemu.spawn().await.expect("start the stand-in");
+        let status = tokio::time::timeout(Duration::from_secs(300), child.wait())
+            .await
+            .expect("the stand-in ended")
+            .expect("wait on the stand-in");
+
+        assert!(status.success(), "the stand-in's stdout is not /dev/null");
     }
 }

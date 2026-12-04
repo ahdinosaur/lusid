@@ -78,6 +78,8 @@ Implementation notes:
 `lusid-apply` emits **newline-delimited JSON** `AppUpdate` messages to stdout.
 The `lusid` TUI expects this exact protocol. Avoid printing human text to stdout from `lusid-apply`; use tracing/logging to stderr.
 
+`lusid --json` passes the stream on to its own stdout unchanged, for a program to read, so a line the worker writes is a line of `lusid`'s public output. Every line is one JSON object: declare an event with no fields as `Name {}`, since a unit variant is a bare string on the wire. Under `--json` nothing else goes to `lusid`'s stdout, and `lusid`'s own log goes to stderr always.
+
 `AppUpdate` variants carry the structured domain types directly (`ResourceParams`, `Resource`, `ResourceState`, `ResourceChange`, `Operation`, `PlanTree<...>`). The receiver lowers them to display text through `lusid-render`.
 
 The last line of the stream is the final event, `AppUpdate::RunEnded`, written once on every ending `apply` returns from: succeeded, failed with the error's kind and message, or aborted at an epoch. A new `ApplyError` variant gets its kind in `run_ending` (`lusid-apply/src/lib.rs`). A stream that ends without it is a failed run to a consumer.

@@ -12,6 +12,7 @@ lusid [--config <path>] <subcommand>
 | `--log <level>` | `LUSID_LOG` | `error` | Log level: `error`, `warn`, `info`, `debug`, `trace`. |
 | `--secrets-dir <path>` | `LUSID_SECRETS_DIR` | `<root>/secrets` | Override the secrets directory. |
 | `--identity <path>` | `LUSID_IDENTITY` | `~/.ssh/id_ed25519` if present | SSH private key for decrypting project secrets. Required by `local apply`, `secrets cat`, `secrets edit`, `secrets rekey`; ignored by `secrets ls` and `secrets check`. |
+| `--no-tui` | `LUSID_NO_TUI` | off | Print a plain log on stderr where the TUI would be drawn. See [Output](#output). |
 
 The TOML `log = "..."` in `lusid.toml` is overridden by `--log` / `LUSID_LOG`.
 
@@ -82,6 +83,38 @@ Manage age-encrypted secrets in the project's `secrets/` directory. See the [sec
 | `lusid secrets edit <name>` | Decrypt → `$EDITOR` → re-encrypt on save. |
 | `lusid secrets rekey [<name>]` | Re-encrypt to the current recipient list. Bulk-rekeys without `<name>`. |
 | `lusid secrets check` | Audit `secrets/` against `lusid-secrets.toml`. Non-zero exit on any finding. |
+
+## Output
+
+What an `apply` or a `parse` writes, and where:
+
+| Mode | When | Stdout | Stderr |
+| --- | --- | --- | --- |
+| TUI | Stdout is a terminal, with neither `--no-tui` nor `--json`. | The terminal UI. | lusid's log. |
+| Plain log | Stdout is not a terminal, or `--no-tui`. | Nothing. | A digest, one line per event. The worker's stderr. lusid's log. |
+| JSON | `--json`, whatever stdout is. | The worker's event stream, and nothing else. | The worker's stderr. lusid's log. |
+
+lusid's own log lines go to stderr in every mode, for every command, at the level `--log` gives. The worker logs at the same level on its own stderr, which the plain log and `--json` pass on. An error that ends lusid is a log line too, so it is on stderr.
+
+### `--json`
+
+Each `apply` and each `parse`, of `local`, `dev` and `remote`, takes `--json` after the subcommand. No other command does.
+
+```sh
+lusid --config ./lusid.toml local apply --yes --json
+lusid --config ./lusid.toml remote parse --machine my-server --json
+```
+
+Stdout is then the stream of the `lusid-apply` worker, as the worker wrote it: one JSON object per line, each line written as it arrives. lusid draws no TUI, prints no digest and adds no line of its own. [`apply-stdio`](../../apply-stdio/README.md) lists the events.
+
+For a program that reads it:
+
+- The last line is the final event, `RunEnded`, which says how the run ended: succeeded and whether anything changed, failed with the error, or aborted. A failed operation names its atoms, and a plan error its file, and its place there where the error points at one.
+- A stream that ends on any other line is a failed run: the worker panicked or was killed before it could say how it ended. The exit code is not `0`.
+- An empty stream with an exit code that is not `0` is a run that failed in lusid itself, before the worker wrote a line: a config that does not load, a machine that is not in it, no worker embedded for the target, a connection that fails. The error is on stderr.
+- An apply needs `--yes`. Without it lusid exits `1` before it starts a worker, since it passes no answer on to a per-epoch confirm.
+- The exit code is the worker's, as [Exit codes](#exit-codes) gives it. lusid does not read the lines it passes on, so a line that is no event does not change it. A stdout that lusid cannot write to exits `1`.
+- The stream may change between versions of lusid. Nothing is promised yet.
 
 ## Exit codes
 

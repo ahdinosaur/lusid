@@ -1,6 +1,6 @@
 # lusid-apply
 
-Pipeline orchestrator. Loads a plan, builds the atom tree, schedules atoms into dependency epochs, and processes each epoch in order - probing state, computing changes, expanding operations, and executing them - streaming progress as newline-delimited JSON [`AppUpdate`](../apply-stdio)s on stdout for the [`lusid`](../lusid) TUI.
+Pipeline orchestrator. Loads a plan, builds the atom tree, schedules atoms into dependency epochs, and processes each epoch in order - probing state, computing changes, expanding operations, and executing them - streaming progress as newline-delimited JSON [`AppUpdate`](../apply-stdio)s on stdout. [`lusid`](../lusid) reads the stream: it renders it as a TUI or a plain log, or under `--json` passes it on to a program as its own stdout.
 
 Shipped as both a library (`lusid_apply::apply`) and a binary (`lusid-apply`). Entry point: `src/lib.rs::apply()`.
 
@@ -20,6 +20,8 @@ Within each epoch, [`Operation::merge`] coalesces like-typed operations (e.g. mu
 ## Protocol
 
 JSON `AppUpdate`s on stdout; tracing on stderr - nothing else. See [`apply-stdio`](../apply-stdio/README.md) for the message enum.
+
+Every line of stdout is one JSON object. `lusid --json` passes each line on unchanged, so what the worker writes here is what a program reads from `lusid`.
 
 The last line of stdout is the final event, `RunEnded`, which says how the run ended: succeeded, failed or aborted. It is written once, on every ending the worker returns from: a clean apply, a `--parse-only` run, an abort at a confirm, and any error, from a plan that does not load to an operation that fails. A failed run's error is in the event, as its kind and its message, and the worker logs it on stderr after. A plan error says where it is too: the plan file as the worker sees it, and the line and column where the error carries a span. The worker reads that file again to turn the span into lines, so a span in a file it can no longer read leaves the error with its file alone, and a warning on stderr. The mapping from the worker's error to the event is `run_ending` in `src/lib.rs`, and the kinds follow the exit codes in `src/main.rs`.
 

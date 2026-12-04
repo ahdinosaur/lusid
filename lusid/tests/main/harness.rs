@@ -68,13 +68,18 @@ plan = "./plan.lusid"
             arch = Arch::get(),
         );
         let project = Self { dir };
-        fs::write(project.root().join("lusid.toml"), config).expect("write lusid.toml");
+        fs::write(project.config_file(), config).expect("write lusid.toml");
         project
     }
 
     /// Write `plan` as the project's plan file, replacing any before it.
     pub fn write_plan(&self, plan: &str) {
         fs::write(self.plan_file(), plan).expect("write the plan file");
+    }
+
+    /// The project's `lusid.toml`, as `lusid` names it in an error.
+    pub fn config_file(&self) -> PathBuf {
+        self.root().join("lusid.toml")
     }
 
     /// The project's plan file, as a local run's worker names it.

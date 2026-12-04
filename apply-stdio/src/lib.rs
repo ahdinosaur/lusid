@@ -84,7 +84,13 @@ mod bytes_base64 {
     }
 }
 
-/// Protocol message from `lusid-apply` to the TUI.
+/// Protocol message from `lusid-apply` to its reader: the `lusid` renderers,
+/// or a program that reads the stream `lusid --json` passes through.
+///
+/// On the wire every event is one JSON object with one key, the event's
+/// name, whose value holds the event's fields. An event with no fields is
+/// declared with empty braces, so that it is an object too and not a bare
+/// string.
 ///
 /// Events from per-epoch processing arrive interleaved: state events for
 /// atoms in epoch N can arrive after apply events for ops in epoch N-1, and
@@ -117,12 +123,12 @@ pub enum AppUpdate {
     /// expanding each plan item's `ResourceParams`. One leaf per atom; no
     /// synthetic nodes for `on_change` handlers (those fire in the `OnChange`
     /// phase and appear only in the apply pane).
-    ResourcesStart,
+    ResourcesStart {},
     ResourcesNode {
         index: usize,
         tree: PlanTree<Resource>,
     },
-    ResourcesComplete,
+    ResourcesComplete {},
 
     /// Per-leaf state-probe lifecycle events. `Start` fires when the probe
     /// future is dispatched; `Complete` fires when it resolves.
@@ -778,11 +784,11 @@ impl AppView {
 
             // The full atoms tree arrives as one `ResourcesNode { index: 0 }`
             // event. Start/Complete bracket it for the consumer.
-            ResourcesStart => {}
+            ResourcesStart {} => {}
             ResourcesNode { index: _, tree } => {
                 self.resources = Some(build_resources_tree(tree));
             }
-            ResourcesComplete => {}
+            ResourcesComplete {} => {}
 
             ResourceStatesNodeStart { index } => {
                 self.transition_leaf("ResourceStatesNodeStart", index, |state| match state {
@@ -1343,7 +1349,7 @@ mod tests {
             children: vec![resource_leaf("/a"), resource_leaf("/b")],
         };
         AppView::default()
-            .update(AppUpdate::ResourcesStart)
+            .update(AppUpdate::ResourcesStart {})
             .unwrap()
             .update(AppUpdate::ResourcesNode { index: 0, tree })
             .unwrap()
@@ -1785,7 +1791,7 @@ mod tests {
             children: vec![resource_leaf("/a")],
         };
         let v = v
-            .update(AppUpdate::ResourcesStart)
+            .update(AppUpdate::ResourcesStart {})
             .unwrap()
             .update(AppUpdate::ResourcesNode { index: 0, tree })
             .unwrap();
@@ -1913,6 +1919,27 @@ mod tests {
         assert_eq!(v.ending, Some(RunEnding::Failed { error }));
     }
 
+    /// A reader of the stream takes each line as a JSON object, so an
+    /// event with no fields must not be the bare string a unit variant is.
+    #[test]
+    fn an_event_with_no_fields_is_an_object_on_the_wire() {
+        let cases = [
+            (AppUpdate::ResourcesStart {}, r#"{"ResourcesStart":{}}"#),
+            (
+                AppUpdate::ResourcesComplete {},
+                r#"{"ResourcesComplete":{}}"#,
+            ),
+        ];
+        for (update, line) in cases {
+            assert_eq!(serde_json::to_string(&update).unwrap(), line);
+            let read = serde_json::from_str::<AppUpdate>(line).unwrap();
+            assert_eq!(
+                std::mem::discriminant(&read),
+                std::mem::discriminant(&update)
+            );
+        }
+    }
+
     /// The wire shape of each ending, as a reader of the stream sees it.
     #[test]
     fn each_ending_reads_back_from_its_line_on_the_wire() {
@@ -2014,14 +2041,14 @@ mod tests {
         };
 
         let v = AppView::default()
-            .update(AppUpdate::ResourcesStart)
+            .update(AppUpdate::ResourcesStart {})
             .unwrap()
             .update(AppUpdate::ResourcesNode {
                 index: 0,
                 tree: root,
             })
             .unwrap()
-            .update(AppUpdate::ResourcesComplete)
+            .update(AppUpdate::ResourcesComplete {})
             .unwrap();
 
         // Arena indices (pre-order): 0=root, 1=plan-item branch, 2=leaf.
@@ -2405,7 +2432,7 @@ mod tests {
             ],
         };
         let mut v = AppView::default()
-            .update(AppUpdate::ResourcesStart)
+            .update(AppUpdate::ResourcesStart {})
             .unwrap()
             .update(AppUpdate::ResourcesNode { index: 0, tree })
             .unwrap();

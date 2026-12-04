@@ -24,9 +24,12 @@ async fn main() {
     }
 }
 
+/// Install the log, which writes to stderr: stdout is the terminal UI's,
+/// or under `--json` the worker's stream and nothing else.
 pub fn install_tracing(level: &str) {
     let filter = EnvFilter::try_new(level).unwrap_or_else(|_| EnvFilter::new("info"));
     fmt()
+        .with_writer(std::io::stderr)
         .with_env_filter(filter)
         .with_target(true)
         .with_level(true)

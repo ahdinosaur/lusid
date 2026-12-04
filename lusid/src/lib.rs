@@ -4,6 +4,10 @@
 //! spawns [`lusid-apply`](lusid_apply) (locally, in a dev VM, or over SSH
 //! to a remote machine) and pipes its stdout JSON into the [`tui`] module
 //! to render a live pipeline view. stderr is buffered into a separate pane.
+//!
+//! Stdout is the terminal UI's, or under `--json` the worker's stream and
+//! nothing else. Every other line of an apply or a parse goes to stderr:
+//! the plain digest, the worker's stderr, and this crate's own log.
 
 mod config;
 mod embedded;
@@ -15,11 +19,12 @@ use std::{
     env,
     net::Ipv4Addr,
     path::{Path, PathBuf},
+    pin::Pin,
     sync::Arc,
     time::Duration,
 };
 
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use lusid_cmd::{Command, CommandError};
 use lusid_ctx::Context;
 use lusid_machine::Remote;
@@ -39,7 +44,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 pub use crate::config::DEFAULT_LOG;
 use crate::config::{Config, ConfigError, MachineConfig};
 use crate::embedded::EmbeddedError;
-use crate::tui::{TuiError, is_tty_stdout, plain, tui};
+use crate::tui::{TuiError, is_tty_stdout, pass_through, plain, tui};
 use crate::worker::WorkerFailure;
 
 /// Parsed CLI. The `lusid-apply` worker is baked into this binary at build
@@ -71,9 +76,22 @@ pub struct Cli {
 
     /// Skip the ratatui TUI even when stdout is a terminal. Emits a line-
     /// buffered digest to stderr instead. Always implied when stdout is not
-    /// a terminal (CI, pipes, redirects).
+    /// a terminal (CI, pipes, redirects). An `apply` or a `parse` under
+    /// `--json` does neither.
     #[arg(long = "no-tui", env = "LUSID_NO_TUI", global = true)]
     pub no_tui: bool,
+}
+
+/// How a command that runs a worker writes what the worker reports. Each
+/// `apply` and `parse` takes it, and no other command does, so `--json` is
+/// refused where it would do nothing.
+#[derive(Args, Debug, Clone, Copy)]
+pub struct OutputArgs {
+    /// Write the worker's event stream on stdout, one JSON object per line,
+    /// and nothing else there. Draws no TUI and prints no digest. Logs go
+    /// to stderr. An apply needs --yes with it.
+    #[arg(long = "json")]
+    pub json: bool,
 }
 
 #[derive(Subcommand, Debug)]
@@ -119,9 +137,14 @@ pub enum LocalCmd {
         /// prompt has nowhere to display.
         #[arg(long = "yes", short = 'y')]
         yes: bool,
+        #[command(flatten)]
+        output: OutputArgs,
     },
     #[doc = " Parse + validate the plan without probing or mutating state"]
-    Parse,
+    Parse {
+        #[command(flatten)]
+        output: OutputArgs,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -135,12 +158,16 @@ pub enum RemoteCmd {
         /// prompt has nowhere to display.
         #[arg(long = "yes", short = 'y')]
         yes: bool,
+        #[command(flatten)]
+        output: OutputArgs,
     },
     #[doc = " Parse + validate the plan on the target without probing or mutating state"]
     Parse {
         #[doc = " Machine identifier"]
         #[arg(long = "machine")]
         machine_id: String,
+        #[command(flatten)]
+        output: OutputArgs,
     },
     Ssh {
         #[arg(long = "machine")]
@@ -159,12 +186,16 @@ pub enum DevCmd {
         /// prompt has nowhere to display.
         #[arg(long = "yes", short = 'y')]
         yes: bool,
+        #[command(flatten)]
+        output: OutputArgs,
     },
     #[doc = " Parse + validate the plan in the dev VM without probing or mutating state"]
     Parse {
         #[doc = " Machine identifier"]
         #[arg(long = "machine")]
         machine_id: String,
+        #[command(flatten)]
+        output: OutputArgs,
     },
     Ssh {
         #[arg(long = "machine")]
@@ -262,7 +293,7 @@ pub enum AppError {
 
     #[error(
         "interactive confirmation requires a TTY; pass --yes / -y to auto-accept \
-         every epoch, or run from a terminal without --no-tui"
+         every epoch, or run from a terminal without --no-tui or --json"
     )]
     NeedsYesForNonTty,
 }
@@ -291,49 +322,91 @@ pub async fn get_config(cli: &Cli) -> Result<Config, AppError> {
     Ok(config)
 }
 
+/// What `lusid` does with a worker's stream, picked once per command at
+/// dispatch.
+#[derive(Debug)]
+enum Renderer<Out> {
+    /// Draw the terminal UI on stdout.
+    Tui,
+
+    /// Print a digest on stderr, a line per event.
+    Plain,
+
+    /// Pass the stream on as it is to `Out`: stdout, or a test's stand-in
+    /// for it.
+    Json(Out),
+}
+
+impl Renderer<tokio::io::Stdout> {
+    /// `--json` asks for the stream itself, whatever stdout is. Without it
+    /// the TUI is drawn only when the operator did not opt out and stdout
+    /// is a real terminal, so that a pipe never gets ratatui's escape
+    /// sequences.
+    fn pick(json: bool, no_tui: bool, stdout_is_tty: bool) -> Self {
+        if json {
+            Renderer::Json(tokio::io::stdout())
+        } else if !no_tui && stdout_is_tty {
+            Renderer::Tui
+        } else {
+            Renderer::Plain
+        }
+    }
+}
+
+impl<Out> Renderer<Out> {
+    fn is_tui(&self) -> bool {
+        matches!(self, Renderer::Tui)
+    }
+}
+
 /// Dispatch on the parsed subcommand.
 pub async fn run(cli: Cli, config: Config) -> Result<(), AppError> {
     let secrets_dir = resolve_secrets_dir(&cli, &config);
     let identity_path = resolve_identity_path(cli.identity.as_deref());
-    // Pick the renderer once at dispatch time: TUI only when the operator
-    // didn't opt out AND stdout is a real terminal. Both checks live here so
-    // a non-TTY pipe never accidentally writes ratatui escape sequences.
-    let use_tui = !cli.no_tui && is_tty_stdout();
+    let no_tui = cli.no_tui;
+    let pick = |output: OutputArgs| Renderer::pick(output.json, no_tui, is_tty_stdout());
     match cli.command {
         Cmd::Machines { command } => match command {
             MachinesCmd::List => cmd_machines_list(config).await,
         },
         Cmd::Local { command } => match command {
-            LocalCmd::Apply { yes } => {
-                require_yes_when_non_tui(use_tui, yes)?;
-                cmd_local_apply(config, secrets_dir, identity_path, false, use_tui, yes).await
+            LocalCmd::Apply { yes, output } => {
+                let renderer = pick(output);
+                require_yes_when_non_tui(renderer.is_tui(), yes)?;
+                cmd_local_apply(config, secrets_dir, identity_path, false, renderer, yes).await
             }
-            LocalCmd::Parse => {
-                cmd_local_apply(config, secrets_dir, identity_path, true, use_tui, true).await
+            LocalCmd::Parse { output } => {
+                let renderer = pick(output);
+                cmd_local_apply(config, secrets_dir, identity_path, true, renderer, true).await
             }
         },
         Cmd::Remote { command } => match command {
-            RemoteCmd::Apply { machine_id, yes } => {
-                require_yes_when_non_tui(use_tui, yes)?;
+            RemoteCmd::Apply {
+                machine_id,
+                yes,
+                output,
+            } => {
+                let renderer = pick(output);
+                require_yes_when_non_tui(renderer.is_tui(), yes)?;
                 cmd_remote_apply(
                     config,
                     machine_id,
                     secrets_dir,
                     identity_path,
                     false,
-                    use_tui,
+                    renderer,
                     yes,
                 )
                 .await
             }
-            RemoteCmd::Parse { machine_id } => {
+            RemoteCmd::Parse { machine_id, output } => {
                 cmd_remote_apply(
                     config,
                     machine_id,
                     secrets_dir,
                     identity_path,
                     true,
-                    use_tui,
+                    pick(output),
                     true,
                 )
                 .await
@@ -341,27 +414,32 @@ pub async fn run(cli: Cli, config: Config) -> Result<(), AppError> {
             RemoteCmd::Ssh { machine_id } => cmd_remote_ssh(config, machine_id).await,
         },
         Cmd::Dev { command } => match command {
-            DevCmd::Apply { machine_id, yes } => {
-                require_yes_when_non_tui(use_tui, yes)?;
+            DevCmd::Apply {
+                machine_id,
+                yes,
+                output,
+            } => {
+                let renderer = pick(output);
+                require_yes_when_non_tui(renderer.is_tui(), yes)?;
                 cmd_dev_apply(
                     config,
                     machine_id,
                     secrets_dir,
                     identity_path,
                     false,
-                    use_tui,
+                    renderer,
                     yes,
                 )
                 .await
             }
-            DevCmd::Parse { machine_id } => {
+            DevCmd::Parse { machine_id, output } => {
                 cmd_dev_apply(
                     config,
                     machine_id,
                     secrets_dir,
                     identity_path,
                     true,
-                    use_tui,
+                    pick(output),
                     true,
                 )
                 .await
@@ -424,9 +502,10 @@ fn resolve_identity_path_with_home(
 }
 
 /// Refuse to start an apply that would block on a per-epoch confirm we
-/// cannot display: plain-log mode and CI pipes have no interactive prompt.
-/// The operator must either run in a real terminal or pass `--yes` to
-/// auto-accept. Parse mode never prompts, so it never calls this.
+/// cannot display: plain-log mode, `--json` and CI pipes have no
+/// interactive prompt. The operator must either run in a real terminal or
+/// pass `--yes` to auto-accept. Parse mode never prompts, so it never calls
+/// this.
 fn require_yes_when_non_tui(use_tui: bool, yes: bool) -> Result<(), AppError> {
     if !use_tui && !yes {
         Err(AppError::NeedsYesForNonTty)
@@ -458,7 +537,7 @@ async fn cmd_local_apply(
     secrets_dir: PathBuf,
     identity_path: Option<PathBuf>,
     parse_only: bool,
-    use_tui: bool,
+    renderer: Renderer<tokio::io::Stdout>,
     yes: bool,
 ) -> Result<(), AppError> {
     let MachineConfig { plan, params, .. } = config.local_machine()?;
@@ -493,17 +572,20 @@ async fn cmd_local_apply(
     } else {
         "local apply"
     };
-    run_local_worker(command, subcommand, use_tui).await
+    run_local_worker(command, subcommand, renderer).await
 }
 
 /// Start the worker `command` names on this machine, render its stream to
 /// its end, and fail with a [`WorkerFailure`] when it ended any way but
 /// cleanly.
-async fn run_local_worker(
+async fn run_local_worker<Out>(
     mut command: Command,
     subcommand: &str,
-    use_tui: bool,
-) -> Result<(), AppError> {
+    renderer: Renderer<Out>,
+) -> Result<(), AppError>
+where
+    Out: AsyncWrite + Unpin,
+{
     let output = command.output().await?;
 
     let wait = Box::pin(async move {
@@ -511,13 +593,44 @@ async fn run_local_worker(
         WorkerFailure::from_status(status)?;
         Ok::<_, TuiError>(())
     });
-    if use_tui {
-        tui(subcommand, output.stdin, output.stdout, output.stderr, wait).await?;
-    } else {
-        plain(output.stdin, output.stdout, output.stderr, wait).await?;
-    }
+    render(
+        subcommand,
+        renderer,
+        output.stdin,
+        output.stdout,
+        output.stderr,
+        wait,
+    )
+    .await?;
 
     Ok(())
+}
+
+/// Hand a started worker's three streams to `renderer`, to the worker's
+/// end. `wait` resolves with how the worker ended. Every path that starts a
+/// worker renders through here.
+async fn render<Stdin, Stdout, Stderr, Wait, Out>(
+    subcommand: &str,
+    renderer: Renderer<Out>,
+    stdin: Stdin,
+    stdout: Stdout,
+    stderr: Stderr,
+    wait: Pin<Box<Wait>>,
+) -> Result<(), TuiError>
+where
+    Stdin: AsyncWrite + Unpin,
+    Stdout: AsyncRead + Unpin,
+    Stderr: AsyncRead + Unpin,
+    Wait: Future<Output = Result<(), TuiError>>,
+    Out: AsyncWrite + Unpin,
+{
+    match renderer {
+        Renderer::Tui => tui(subcommand, stdin, stdout, stderr, wait).await,
+        Renderer::Plain => plain(stdin, stdout, stderr, wait).await,
+        Renderer::Json(out) => {
+            pass_through(stdin, stdout, stderr, wait, out, tokio::io::stderr()).await
+        }
+    }
 }
 
 /// Render the stream of a worker started over SSH to its end, then run
@@ -533,9 +646,9 @@ async fn run_local_worker(
 ///
 /// Neither names the SSH types, so a test stands in for both with no
 /// connection.
-async fn run_ssh_worker<Stdin, Stdout, Stderr, Exit, After>(
+async fn run_ssh_worker<Stdin, Stdout, Stderr, Exit, After, Out>(
     subcommand: &str,
-    use_tui: bool,
+    renderer: Renderer<Out>,
     stdin: Stdin,
     stdout: Stdout,
     stderr: Stderr,
@@ -548,16 +661,13 @@ where
     Stderr: AsyncRead + Unpin,
     Exit: Future<Output = Result<Option<u32>, SshError>>,
     After: Future<Output = ()>,
+    Out: AsyncWrite + Unpin,
 {
     let wait = Box::pin(async move {
         WorkerFailure::from_channel_exit(exit.await?)?;
         Ok::<_, TuiError>(())
     });
-    let result = if use_tui {
-        tui(subcommand, stdin, stdout, stderr, wait).await
-    } else {
-        plain(stdin, stdout, stderr, wait).await
-    };
+    let result = render(subcommand, renderer, stdin, stdout, stderr, wait).await;
 
     after.await;
 
@@ -586,7 +696,7 @@ async fn cmd_remote_apply(
     secrets_dir: PathBuf,
     identity_path: Option<PathBuf>,
     parse_only: bool,
-    use_tui: bool,
+    renderer: Renderer<tokio::io::Stdout>,
     yes: bool,
 ) -> Result<(), AppError> {
     let MachineConfig {
@@ -773,7 +883,7 @@ async fn cmd_remote_apply(
 
     run_ssh_worker(
         subcommand,
-        use_tui,
+        renderer,
         stdin,
         &mut handle.stdout,
         &mut handle.stderr,
@@ -1059,7 +1169,7 @@ async fn cmd_dev_apply(
     secrets_dir: PathBuf,
     identity_path: Option<PathBuf>,
     parse_only: bool,
-    use_tui: bool,
+    renderer: Renderer<tokio::io::Stdout>,
     yes: bool,
 ) -> Result<(), AppError> {
     let MachineConfig {
@@ -1213,7 +1323,7 @@ async fn cmd_dev_apply(
 
     run_ssh_worker(
         subcommand,
-        use_tui,
+        renderer,
         stdin,
         &mut handle.stdout,
         &mut handle.stderr,
@@ -1405,6 +1515,36 @@ mod tests {
     /// wait that hangs meets it.
     const STAND_IN_BUDGET: Duration = Duration::from_secs(300);
 
+    /// The plain renderer, for a run whose stand-in worker writes no
+    /// stream: no stdout is needed, so its type is only a placeholder.
+    const PLAIN: Renderer<tokio::io::Sink> = Renderer::Plain;
+
+    #[test]
+    fn json_flag_picks_the_pass_through_whatever_stdout_is() {
+        // (--json, --no-tui, stdout is a terminal), then the renderer.
+        let cases = [
+            ((true, false, true), "json"),
+            ((true, false, false), "json"),
+            ((true, true, true), "json"),
+            ((true, true, false), "json"),
+            ((false, false, true), "tui"),
+            ((false, false, false), "plain"),
+            ((false, true, true), "plain"),
+            ((false, true, false), "plain"),
+        ];
+        for ((json, no_tui, stdout_is_tty), expected) in cases {
+            let picked = match Renderer::pick(json, no_tui, stdout_is_tty) {
+                Renderer::Tui => "tui",
+                Renderer::Plain => "plain",
+                Renderer::Json(_) => "json",
+            };
+            assert_eq!(
+                picked, expected,
+                "--json {json}, --no-tui {no_tui}, a terminal {stdout_is_tty}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn local_worker_exit_maps_to_lusid_exit_code() {
         // A shell stands in for the worker, and ends each way a worker can:
@@ -1421,7 +1561,7 @@ mod tests {
         for (script, expected) in cases {
             let mut command = Command::new("sh");
             command.args(["-c", script]);
-            let run = run_local_worker(command, "local apply", false);
+            let run = run_local_worker(command, "local apply", PLAIN);
             let exit_code = tokio::time::timeout(STAND_IN_BUDGET, run)
                 .await
                 .expect("the stand-in worker ended")
@@ -1450,7 +1590,7 @@ mod tests {
         let order = RefCell::new(Vec::new());
         let run = run_ssh_worker(
             "remote apply",
-            false,
+            PLAIN,
             tokio::io::sink(),
             tokio::io::empty(),
             tokio::io::empty(),
@@ -1501,6 +1641,49 @@ mod tests {
         }
     }
 
+    /// `dev` and `remote` are one function from the started worker on, and
+    /// differ there by the label alone, which the pass-through never reads.
+    /// So each label stands for its path, as in the tests above.
+    #[tokio::test]
+    async fn dev_and_remote_json_writes_the_workers_lines_to_stdout_unchanged_and_in_order() {
+        // Three events as a worker writes them, then lines no worker
+        // should write, which are passed on all the same: a blank line,
+        // text that is no JSON, and a last line with no newline.
+        let lines: &[u8] = b"{\"ResourcesStart\":{}}\n\
+            {\"ResourceStatesNodeStart\":{\"index\":1}}\n\
+            {\"RunEnded\":{\"Succeeded\":{\"had_changes\":false}}}\n\
+            \n  not json \r\nno newline";
+        for subcommand in ["dev apply", "dev parse", "remote apply", "remote parse"] {
+            for (exit, expected) in [(Some(0), None), (Some(1), Some(1))] {
+                let mut written = Vec::new();
+                let run = run_ssh_worker(
+                    subcommand,
+                    Renderer::Json(&mut written),
+                    tokio::io::sink(),
+                    lines,
+                    tokio::io::empty(),
+                    async { Ok(exit) },
+                    async {},
+                );
+                let exit_code = tokio::time::timeout(STAND_IN_BUDGET, run)
+                    .await
+                    .expect("the stand-in worker ended")
+                    .err()
+                    .map(|error| error.exit_code());
+
+                assert_eq!(
+                    exit_code, expected,
+                    "{subcommand}, a worker that ends by {exit:?}"
+                );
+                assert_eq!(
+                    String::from_utf8_lossy(&written),
+                    String::from_utf8_lossy(lines),
+                    "{subcommand}, a worker that ends by {exit:?}"
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn dev_and_remote_step_after_the_worker_runs_whatever_its_exit() {
         for exit in [Some(0), Some(1), None] {
@@ -1522,7 +1705,8 @@ mod tests {
         // Plain mode + --yes: prompts get auto-acked, no interaction needed.
         assert!(require_yes_when_non_tui(false, true).is_ok());
         // Plain mode without --yes is the one case we refuse: there's
-        // nowhere to display the prompt and stdin isn't a user.
+        // nowhere to display the prompt and stdin isn't a user. `--json`
+        // is refused the same way, being no TUI.
         assert!(matches!(
             require_yes_when_non_tui(false, false),
             Err(AppError::NeedsYesForNonTty)

@@ -3,8 +3,9 @@
 //! same [`AppView`] as the ratatui mode, but emits a one-line digest per
 //! event to the parent process's stderr instead of drawing.
 //!
-//! All output goes to stderr. The parent's stdout is reserved for future
-//! pipe-through forwarding of the child's JSON.
+//! All output goes to stderr. Stdout is left empty: under `--json` it is
+//! the worker's stream, which [`super::pass_through`] passes on with no
+//! digest.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -114,7 +115,7 @@ pub(crate) fn digest(update: &AppUpdate, app: &AppView) -> Option<String> {
             let n = count_tree_leaves(resource_params);
             Some(format!("parsed plan: {n} items"))
         }
-        AppUpdate::ResourcesStart | AppUpdate::ResourcesComplete => None,
+        AppUpdate::ResourcesStart {} | AppUpdate::ResourcesComplete {} => None,
         AppUpdate::ResourcesNode { tree, .. } => {
             let n = count_tree_leaves(tree);
             Some(format!("expanded to {n} atoms"))
@@ -406,8 +407,8 @@ mod tests {
     #[test]
     fn digest_brackets_are_suppressed() {
         let app = AppView::default();
-        assert!(digest(&AppUpdate::ResourcesStart, &app).is_none());
-        assert!(digest(&AppUpdate::ResourcesComplete, &app).is_none());
+        assert!(digest(&AppUpdate::ResourcesStart {}, &app).is_none());
+        assert!(digest(&AppUpdate::ResourcesComplete {}, &app).is_none());
     }
 
     #[test]
@@ -419,7 +420,7 @@ mod tests {
         // Apply the tree-arrival event first; subsequent digests read leaf
         // labels from this folded state.
         let app = folded(vec![
-            AppUpdate::ResourcesStart,
+            AppUpdate::ResourcesStart {},
             AppUpdate::ResourcesNode { index: 0, tree },
         ]);
 
@@ -444,7 +445,7 @@ mod tests {
             children: vec![resource_leaf("/a"), resource_leaf("/b")],
         };
         let app = folded(vec![
-            AppUpdate::ResourcesStart,
+            AppUpdate::ResourcesStart {},
             AppUpdate::ResourcesNode { index: 0, tree },
             AppUpdate::ResourceStatesNodeStart { index: 1 },
             AppUpdate::ResourceStatesNodeComplete {
@@ -478,7 +479,7 @@ mod tests {
             children: vec![resource_leaf("/a")],
         };
         folded(vec![
-            AppUpdate::ResourcesStart,
+            AppUpdate::ResourcesStart {},
             AppUpdate::ResourcesNode { index: 0, tree },
             AppUpdate::ResourceStatesNodeStart { index: 1 },
             AppUpdate::ResourceStatesNodeComplete {

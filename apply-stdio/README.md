@@ -2,13 +2,18 @@
 
 Shared wire protocol between `lusid-apply` (producer) and the `lusid` TUI
 (consumer). Both crates depend on this one so every message is typed at
-both ends.
+both ends. A program is a consumer too: `lusid --json` passes the stream on
+to its own stdout unchanged.
 
 ## Message stream
 
 [`AppUpdate`](src/lib.rs) is a `Serialize`+`Deserialize` enum. `lusid-apply`
 emits one update per newline on stdout; the TUI deserializes each and folds
 it into its [`AppView`](src/lib.rs) state.
+
+Every line is one JSON object with one key, the event's name, whose value
+holds the event's fields: `{"ResourceStatesNodeStart":{"index":1}}`. An
+event with no fields has an empty object there, `{"ResourcesStart":{}}`.
 
 Variants carry the structured domain types ([`ResourceParams`], [`Resource`],
 [`ResourceState`], [`ResourceChange`], [`Operation`], `PlanTree<...>`) directly;

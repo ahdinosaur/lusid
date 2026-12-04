@@ -17,12 +17,17 @@
 //! [`plain`] is the non-interactive sibling: it folds the same `AppUpdate`s
 //! into the same [`AppView`] but emits a human digest to stderr instead of
 //! drawing. Selected when stdout is not a TTY or `--no-tui` is set.
+//!
+//! [`pass_through`] is for a program: it renders nothing, and passes the
+//! worker's stream on to stdout as it is. Selected by `--json`.
 
 #![allow(clippy::collapsible_if)]
 
 mod palette;
+mod pass_through;
 mod plain;
 
+pub use pass_through::pass_through;
 pub use plain::plain;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -96,7 +101,7 @@ fn placed(kind: &RunErrorKind, message: &str) -> String {
 /// True if the current process's stdout is connected to a terminal. The CLI
 /// pairs this with `--no-tui` to choose between [`tui`] and [`plain`]: the
 /// TUI is selected only when stdout is a TTY *and* the operator has not
-/// opted out via `--no-tui`.
+/// opted out via `--no-tui`. Under `--json` neither is, whatever stdout is.
 pub fn is_tty_stdout() -> bool {
     io::stdout().is_terminal()
 }
@@ -114,6 +119,19 @@ pub enum TuiError {
 
     #[error("failed to read stderr from apply")]
     ReadApplyStderr(#[source] tokio::io::Error),
+
+    /// Under `--json`, a line of the worker's stdout could not be read, or
+    /// could not be written to `lusid`'s stdout, as when the program that
+    /// reads it has gone. The run ends there, and the worker may still be
+    /// running.
+    #[error("failed to pass the worker's stdout on to stdout: {0}")]
+    PassStdout(#[source] tokio::io::Error),
+
+    /// Under `--json`, a line of the worker's stderr could not be read, or
+    /// could not be written to `lusid`'s stderr. The run ends there, as
+    /// for [`TuiError::PassStdout`].
+    #[error("failed to pass the worker's stderr on to stderr: {0}")]
+    PassStderr(#[source] tokio::io::Error),
 
     #[error(transparent)]
     AppView(#[from] AppViewError),
@@ -3160,7 +3178,7 @@ mod tests {
             children: vec![alpha, beta],
         };
         AppView::default()
-            .update(AppUpdate::ResourcesStart)
+            .update(AppUpdate::ResourcesStart {})
             .unwrap()
             .update(AppUpdate::ResourcesNode {
                 index: 0,
@@ -3619,7 +3637,7 @@ mod tests {
         // Arena: 0=root, 1=install branch, 2=/install leaf, 3=reload branch, 4=/reload leaf.
         let atom_epoch: HashMap<usize, usize> = [(2, 0), (4, 1)].into_iter().collect();
         let view = AppView::default()
-            .update(AppUpdate::ResourcesStart)
+            .update(AppUpdate::ResourcesStart {})
             .unwrap()
             .update(AppUpdate::ResourcesNode {
                 index: 0,
@@ -3751,7 +3769,7 @@ mod tests {
         // Both atoms in epoch 0.
         let atom_epoch: HashMap<usize, usize> = [(2, 0), (4, 0)].into_iter().collect();
         let view = AppView::default()
-            .update(AppUpdate::ResourcesStart)
+            .update(AppUpdate::ResourcesStart {})
             .unwrap()
             .update(AppUpdate::ResourcesNode {
                 index: 0,
@@ -4260,7 +4278,7 @@ mod tests {
         };
         // Arena: 0=root, 1=mixed, 2=/m/early (epoch 0), 3=/m/late (epoch 2).
         let view = AppView::default()
-            .update(AppUpdate::ResourcesStart)
+            .update(AppUpdate::ResourcesStart {})
             .unwrap()
             .update(AppUpdate::ResourcesNode {
                 index: 0,
@@ -4388,7 +4406,7 @@ mod tests {
             children: vec![empty],
         };
         let view = AppView::default()
-            .update(AppUpdate::ResourcesStart)
+            .update(AppUpdate::ResourcesStart {})
             .unwrap()
             .update(AppUpdate::ResourcesNode {
                 index: 0,
