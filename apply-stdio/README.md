@@ -75,7 +75,7 @@ Outline:
    - `{"RunEnded":{"Aborted":{"resource_epoch":0}}}` - the run stopped at
      the confirm (4d) of that epoch, zero-based, before any of its ops.
      `lusid-apply` exits 130.
-   - `{"RunEnded":{"Failed":{"error":{"kind":"Plan","message":"..."}}}}` -
+   - `{"RunEnded":{"Failed":{"error":{"kind":"Secrets","message":"..."}}}}` -
      the run stopped on an error, at any step above, the first included: a
      plan that does not load ends the stream with this event alone.
      `lusid-apply` exits 2 for the kind `Environment` and 1 for every other.
@@ -84,7 +84,7 @@ Outline:
 
    | `kind` | The error |
    | --- | --- |
-   | `Plan` | The plan did not load, evaluate or validate. |
+   | `Plan` | The plan did not load, evaluate or validate. `file` and `span` beside `kind` say where, see below. |
    | `Dependencies` | `requires` and `required_by` make no order: a cycle, a duplicate id, or an id that is not there. |
    | `Secrets` | The secrets could not be loaded or decrypted. |
    | `HostPath` | A host-path source is missing or of the wrong type. |
@@ -92,6 +92,25 @@ Outline:
    | `Probe` | An atom's state could not be probed. |
    | `Operation` | An operation failed. `atoms` beside `kind` holds the arena indices of the atoms it ran for, the ones sent `ResourceApplyFailed`. |
    | `Environment` | The worker's own environment is wrong: its directories, the system, its parameters, or its pipes. |
+
+   A plan error says where it is:
+
+   ```json
+   {"kind":"Plan","file":"/project/plan.lusid","span":{"start":{"line":7,"column":14},"end":{"line":7,"column":22}},"message":"..."}
+   ```
+
+   - `file` is the plan file the place is in, named as the worker sees it,
+     so the copy on the target for a dev or remote apply. It is the file
+     the span is in, which for a value a nested plan refuses is the plan
+     that wrote the value. An error with no span names the plan it arose
+     in, a nested plan's own file for an error in one.
+   - `span` is the stretch of `file` the error points at, from `start` up
+     to `end`, the position just past its last character. A `line` and a
+     `column` each count from 1, and a column counts characters. The span
+     of a block runs through its line's ending, so it ends at column 1 of
+     the next line.
+   - `span` is `null` for an error that points nowhere in the file, as when
+     the file cannot be read. `file` is always there.
 
    A stream that ends with no final event is a run whose worker could not
    write one: it panicked, was killed, or could not read its own command

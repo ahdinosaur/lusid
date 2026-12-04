@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 
 use displaydoc::Display;
-use lusid_params::{ParamTypes, ParamTypesFromRimuError};
+use lusid_params::{ParamTypes, ParamTypesFromRimuError, innermost_span};
 use rimu::{Function, Span, Spanned, Value};
 use rimu_interop::FromRimu;
 use thiserror::Error;
@@ -114,6 +114,28 @@ pub enum IntoPlanItemError {
     InlineOperationHasRequires { span: Span },
     /// "on_change" items cannot declare "required_by" - see `InlineOperationHasRequires`.
     InlineOperationHasRequiredBy { span: Span },
+}
+
+impl IntoPlanItemError {
+    /// The span of the property that is wrong, where the error names one.
+    pub fn span(&self) -> Option<Span> {
+        match self {
+            Self::ModuleNotAString { span }
+            | Self::IdNotAString { span }
+            | Self::RequiresNotAList { span }
+            | Self::RequiredByNotAList { span }
+            | Self::OnChangeNotAList { span }
+            | Self::InlineOperationHasId { span }
+            | Self::InlineOperationHasRequires { span }
+            | Self::InlineOperationHasRequiredBy { span } => Some(span.clone()),
+            Self::RequiresItemNotAString { item_span }
+            | Self::RequiredByItemNotAString { item_span }
+            | Self::OnChangeItemNotAnObject { item_span }
+            | Self::OnChangeItemModuleMissing { item_span }
+            | Self::OnChangeItemModuleNotAString { item_span } => Some(item_span.clone()),
+            Self::NotAnObject | Self::ModuleMissing => None,
+        }
+    }
 }
 
 impl FromRimu for PlanItem {
@@ -325,6 +347,20 @@ pub enum PlanFromRimuError {
     SetupMissing,
     /// "setup" is not a function: {0:?}
     SetupNotAFunction(Spanned<SetupFunctionFromRimuError>),
+}
+
+impl PlanFromRimuError {
+    /// The span of the property that is wrong, where the error names one:
+    /// the innermost.
+    pub fn span(&self) -> Option<Span> {
+        match self {
+            Self::Name(error) => Some(error.span()),
+            Self::Version(error) => Some(error.span()),
+            Self::Params(error) => Some(innermost_span(error, ParamTypesFromRimuError::span)),
+            Self::SetupNotAFunction(error) => Some(error.span()),
+            Self::NotAnObject | Self::SetupMissing => None,
+        }
+    }
 }
 
 impl FromRimu for Plan {

@@ -74,7 +74,12 @@ plan = "./plan.lusid"
 
     /// Write `plan` as the project's plan file, replacing any before it.
     pub fn write_plan(&self, plan: &str) {
-        fs::write(self.root().join("plan.lusid"), plan).expect("write the plan file");
+        fs::write(self.plan_file(), plan).expect("write the plan file");
+    }
+
+    /// The project's plan file, as a local run's worker names it.
+    pub fn plan_file(&self) -> PathBuf {
+        self.root().join("plan.lusid")
     }
 
     /// A path inside the temp dir for a plan to manage. Nothing is there

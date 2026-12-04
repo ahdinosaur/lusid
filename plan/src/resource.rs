@@ -9,7 +9,7 @@ use lusid_resource::{
     group::Group, pacman::Pacman, podman::Podman, podman_compose::PodmanCompose, secret::Secret,
     systemd::Systemd, user::User,
 };
-use rimu::{Spanned, Value};
+use rimu::{Span, Spanned, Value};
 
 use crate::PlanItemToResourceError;
 
@@ -20,9 +20,12 @@ pub fn is_resource_module(module: &Spanned<String>) -> Option<&str> {
     module.inner().strip_prefix("@resource/")
 }
 
+/// Parse `params` into the typed [`ResourceParams`] of the given resource
+/// id. `span` is the module string's, which an unknown id is placed by.
 pub fn resource_module(
     resource_module_id: &str,
     params: Option<Spanned<Value>>,
+    span: Span,
 ) -> Result<ResourceParams, PlanItemToResourceError> {
     match resource_module_id {
         Apt::ID => resource_module_for_resource::<Apt>(params).map(ResourceParams::Apt),
@@ -49,6 +52,7 @@ pub fn resource_module(
         Group::ID => resource_module_for_resource::<Group>(params).map(ResourceParams::Group),
         other => Err(PlanItemToResourceError::UnsupportedResourceModuleId {
             id: other.to_string(),
+            span,
         }),
     }
 }

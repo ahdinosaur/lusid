@@ -43,6 +43,8 @@ use indexmap::IndexMap;
 use rimu::{Number, Span, Spanned, Value};
 use thiserror::Error;
 
+use crate::innermost_span;
+
 /// Failures while parsing a Rimu value into a typed Rust value.
 #[derive(Debug, Clone, Error, Display)]
 pub enum ParseError {
@@ -94,6 +96,27 @@ pub enum ParseError {
         reason: &'static str,
         got: Box<Value>,
     },
+}
+
+impl ParseError {
+    /// The span of the innermost error this one wraps, where it wraps one.
+    /// An error that wraps none is placed by the span it is carried under.
+    pub fn span(&self) -> Option<Span> {
+        match self {
+            Self::ListItem { error, .. } | Self::Field { error, .. } => {
+                Some(innermost_span(error, Self::span))
+            }
+            Self::TypeMismatch { .. }
+            | Self::NumberOutOfRangeU32 { .. }
+            | Self::HostPathNotRelative { .. }
+            | Self::HostPathNoSourceDir { .. }
+            | Self::TargetPathNotAbsolute { .. }
+            | Self::MissingField { .. }
+            | Self::UnknownField { .. }
+            | Self::UnknownDiscriminator { .. }
+            | Self::InvalidValue { .. } => None,
+        }
+    }
 }
 
 /// Parse a typed Rust value from a Rimu [`Spanned<Value>`].

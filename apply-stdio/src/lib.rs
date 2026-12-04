@@ -254,8 +254,16 @@ pub struct RunError {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind")]
 pub enum RunErrorKind {
-    /// The plan did not load, evaluate or validate.
-    Plan,
+    /// The plan did not load, evaluate or validate. `span` is where in
+    /// `file` the error points, and `None` for an error that points nowhere
+    /// in a file, as when the file cannot be read. `file` is the plan file
+    /// the span is in, or with no span the plan the error arose in, a
+    /// nested plan's own file for an error in one. It is named as the
+    /// worker sees it: the copy on the target for a dev or remote apply.
+    Plan {
+        file: String,
+        span: Option<SourceSpan>,
+    },
 
     /// The plan's `requires` and `required_by` do not make an order: a
     /// cycle, a duplicate id, or a reference to an id that is not there.
@@ -282,6 +290,23 @@ pub enum RunErrorKind {
     /// The worker's own environment is wrong: its directories, the system
     /// it inspects, its parameters, or the pipes it reads and writes.
     Environment,
+}
+
+/// A stretch of a source file, from `start` up to `end`, which is the
+/// position just past its last character. An empty stretch has both the
+/// same and marks a point.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceSpan {
+    pub start: SourcePosition,
+    pub end: SourcePosition,
+}
+
+/// A position in a source file, as an editor shows it: `line` and `column`
+/// both count from 1, and `column` counts characters, not bytes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourcePosition {
+    pub line: usize,
+    pub column: usize,
 }
 
 /// Reverse-direction ack written one line per [`AppUpdate::EpochReady`] by the
@@ -1841,7 +1866,19 @@ mod tests {
     #[test]
     fn a_failed_ending_keeps_its_error() {
         let error = RunError {
-            kind: RunErrorKind::Plan,
+            kind: RunErrorKind::Plan {
+                file: "/project/plan.lusid".into(),
+                span: Some(SourceSpan {
+                    start: SourcePosition {
+                        line: 7,
+                        column: 14,
+                    },
+                    end: SourcePosition {
+                        line: 7,
+                        column: 22,
+                    },
+                }),
+            },
             message: "Failed to load plan source".into(),
         };
         let v = AppView::default()
@@ -1891,11 +1928,35 @@ mod tests {
             (
                 RunEnding::Failed {
                     error: RunError {
-                        kind: RunErrorKind::Plan,
+                        kind: RunErrorKind::Plan {
+                            file: "/project/plan.lusid".into(),
+                            span: Some(SourceSpan {
+                                start: SourcePosition {
+                                    line: 7,
+                                    column: 14,
+                                },
+                                end: SourcePosition {
+                                    line: 7,
+                                    column: 22,
+                                },
+                            }),
+                        },
                         message: "bad".into(),
                     },
                 },
-                r#"{"RunEnded":{"Failed":{"error":{"kind":"Plan","message":"bad"}}}}"#,
+                r#"{"RunEnded":{"Failed":{"error":{"kind":"Plan","file":"/project/plan.lusid","span":{"start":{"line":7,"column":14},"end":{"line":7,"column":22}},"message":"bad"}}}}"#,
+            ),
+            (
+                RunEnding::Failed {
+                    error: RunError {
+                        kind: RunErrorKind::Plan {
+                            file: "/project/plan.lusid".into(),
+                            span: None,
+                        },
+                        message: "bad".into(),
+                    },
+                },
+                r#"{"RunEnded":{"Failed":{"error":{"kind":"Plan","file":"/project/plan.lusid","span":null,"message":"bad"}}}}"#,
             ),
             (
                 RunEnding::Failed {

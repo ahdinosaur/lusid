@@ -16,7 +16,9 @@
 //! [`PlanNodeId`] identifiers used by causality scheduling downstream.
 
 use displaydoc::Display;
-use lusid_params::{ParamsContext, ParamsValidationError, ParseError, validate};
+use lusid_params::{
+    ParamsContext, ParamsValidationError, ParseError, in_a_file, innermost_span, validate,
+};
 use lusid_resource::ResourceParams;
 use lusid_store::{Store, StoreError, StoreItemId};
 use lusid_system::System;
@@ -65,6 +67,34 @@ pub enum PlanError {
 
     /// Failed to convert plan item to resource: {0}
     PlanItemToResource(#[from] PlanItemToResourceError),
+}
+
+impl PlanError {
+    /// Where in a plan file this error points: the innermost span it
+    /// carries. `None` for an error that carries none, and for one whose
+    /// only span is in no file, as that of a parameter given on the command
+    /// line that the plan does not declare.
+    pub fn span(&self) -> Option<Span> {
+        let span = match self {
+            Self::Load(error) => error.span(),
+            Self::Validate(error) => error.span(),
+            Self::Eval(error) => error.span(),
+            Self::PlanItemToResource(error) => error.span(),
+            Self::StoreRead { .. } | Self::InvalidUtf8(_) => None,
+        };
+        span.and_then(in_a_file)
+    }
+
+    /// The plan this error arose in: `root`, the plan that was planned, or
+    /// the nested plan furthest down that failed.
+    pub fn plan_id<'a>(&'a self, root: &'a PlanId) -> &'a PlanId {
+        match self {
+            Self::PlanItemToResource(PlanItemToResourceError::PlanSubtree { plan_id, error }) => {
+                error.plan_id(plan_id)
+            }
+            _ => root,
+        }
+    }
 }
 
 /// Plan a `.lusid` file recursively, producing a tree of typed resource params.
@@ -158,7 +188,7 @@ pub enum PlanItemToResourceError {
     Parse(Spanned<ParseError>),
 
     /// unknown @resource/ module: \"{id}\"
-    UnsupportedResourceModuleId { id: String },
+    UnsupportedResourceModuleId { id: String, span: Span },
 
     /// operations cannot appear at the top level - `@operation/{id}` is only valid inside `on_change`. To run an action when a resource changes, attach it via `on_change` on the relevant `@resource/*`. For idempotent imperative actions at the top level, see `@resource/command`.
     OperationModuleAsTopLevel { id: String, span: Span },
@@ -176,8 +206,29 @@ pub enum PlanItemToResourceError {
         span: Span,
     },
 
-    /// Failed to compute subtree for nested plan: {0}
-    PlanSubtree(#[from] Box<PlanError>),
+    /// Failed to compute subtree for nested plan: {error}
+    PlanSubtree {
+        /// The nested plan.
+        plan_id: PlanId,
+        #[source]
+        error: Box<PlanError>,
+    },
+}
+
+impl PlanItemToResourceError {
+    /// The span this error points at, where it has one: the innermost.
+    pub fn span(&self) -> Option<Span> {
+        match self {
+            Self::Parse(error) => Some(innermost_span(error, ParseError::span)),
+            Self::UnsupportedResourceModuleId { span, .. }
+            | Self::OperationModuleAsTopLevel { span, .. }
+            | Self::OnChangeOnNonResource { span, .. }
+            | Self::OnChangeItemModuleNotAnOperation { span, .. }
+            | Self::UnsupportedOperationModuleId { span, .. } => Some(span.clone()),
+            Self::PlanSubtree { error, .. } => error.span(),
+            Self::MissingParams => None,
+        }
+    }
 }
 
 /// Lower a single `PlanItem` to a subtree. Resource modules produce a leaf with
@@ -253,7 +304,7 @@ async fn plan_item_to_resource(
         .collect();
 
     if let Some(resource_module_id) = is_resource_module(&module) {
-        let params = resource_module(resource_module_id, params_value)?;
+        let params = resource_module(resource_module_id, params_value, module.span())?;
         Ok(PlanTree::Leaf {
             meta: PlanMeta {
                 id,
@@ -273,9 +324,19 @@ async fn plan_item_to_resource(
         // anonymous invocations are leaves of the dependency graph).
         let mut child_scope = scope_path.to_vec();
         child_scope.push(item_id_str.unwrap_or_else(cuid2::create_id));
-        let children = plan_recursive(plan_id, &child_scope, params_value, ctx, store, system)
-            .await
-            .map_err(Box::new)?;
+        let children = plan_recursive(
+            plan_id.clone(),
+            &child_scope,
+            params_value,
+            ctx,
+            store,
+            system,
+        )
+        .await
+        .map_err(|error| PlanItemToResourceError::PlanSubtree {
+            plan_id,
+            error: Box::new(error),
+        })?;
         Ok(PlanTree::Branch {
             meta: PlanMeta {
                 id,

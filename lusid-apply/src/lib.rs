@@ -12,6 +12,7 @@ use std::sync::LazyLock;
 
 use lusid_apply_stdio::{
     AckAction, AppUpdate, ChangeLabel, EpochSummary, Phase, RunEnding, RunError, RunErrorKind,
+    SourcePosition, SourceSpan,
 };
 use lusid_causality::{EpochError, compute_epochs};
 use lusid_ctx::{Context, ContextError};
@@ -29,7 +30,7 @@ use lusid_secrets::{LoadError, Redactor, Secrets};
 use lusid_store::Store;
 use lusid_system::{GetSystemError, System};
 use lusid_tree::{FlatTree, FlatTreeNode, Tree};
-use rimu::SourceId;
+use rimu::{SourceId, Span};
 use rimu_interop::{ToRimuError, to_rimu};
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -170,8 +171,10 @@ fn format_aborted_by_user(resource_epoch: usize, total: usize) -> String {
 /// The final event is written once, on every ending this function returns
 /// from. A panic, or a signal that ends the process, writes none.
 pub async fn apply(options: ApplyOptions) -> Result<(), ApplyError> {
+    let plan_id = options.plan_id.clone();
     let result = run(options).await;
-    let written = emit(AppUpdate::RunEnded(run_ending(&result))).await;
+    let ending = run_ending(&result, &plan_id, read_plan_source);
+    let written = emit(AppUpdate::RunEnded(ending)).await;
     // The run's own error is the one to return, ahead of a final event that
     // could not be written. A run that broke on its stdout fails here again.
     result.and(written)
@@ -182,7 +185,15 @@ pub async fn apply(options: ApplyOptions) -> Result<(), ApplyError> {
 /// `match` so a new error variant is given its kind on purpose. The kinds
 /// follow the exit codes (`exit_code` in `main.rs`): `Environment` is every
 /// error that exits 2, and an abort is no failure.
-fn run_ending(result: &Result<bool, ApplyError>) -> RunEnding {
+///
+/// A plan error says where it is. `plan_id` is the plan the run was given,
+/// and `read_source` returns the text of the plan file a span names, which
+/// turns the span's offsets into lines and columns.
+fn run_ending(
+    result: &Result<bool, ApplyError>,
+    plan_id: &PlanId,
+    read_source: impl Fn(&str) -> Option<String>,
+) -> RunEnding {
     let error = match result {
         Ok(had_changes) => {
             return RunEnding::Succeeded {
@@ -207,7 +218,7 @@ fn run_ending(result: &Result<bool, ApplyError>) -> RunEnding {
         | ApplyError::WriteStdout(_)
         | ApplyError::FlushStdout(_) => RunErrorKind::Environment,
 
-        ApplyError::Plan(_) => RunErrorKind::Plan,
+        ApplyError::Plan(error) => plan_error_kind(error, plan_id, read_source),
         ApplyError::Epoch(_) => RunErrorKind::Dependencies,
         ApplyError::Secrets(_) => RunErrorKind::Secrets,
         ApplyError::HostPathValidation(_) => RunErrorKind::HostPath,
@@ -222,6 +233,91 @@ fn run_ending(result: &Result<bool, ApplyError>) -> RunEnding {
             kind,
             message: error.to_string(),
         },
+    }
+}
+
+/// The kind of a plan error, which holds where the error is: the plan file,
+/// and the span in it where the error carries one. The file is the one the
+/// span names, and for an error with no span the plan it arose in.
+///
+/// A span whose file `read_source` cannot give has offsets nothing can turn
+/// into a line, so that error names its file alone.
+fn plan_error_kind(
+    error: &PlanError,
+    plan_id: &PlanId,
+    read_source: impl Fn(&str) -> Option<String>,
+) -> RunErrorKind {
+    let Some(span) = error.span() else {
+        let source = SourceId::from(error.plan_id(plan_id).clone());
+        return RunErrorKind::Plan {
+            file: source.to_string(),
+            span: None,
+        };
+    };
+    let file = span.source().to_string();
+    let span = read_source(&file).map(|source| source_span(&source, &span));
+    RunErrorKind::Plan { file, span }
+}
+
+/// `span` in `source`, as lines and columns.
+///
+/// Rimu marks the end of input with an empty span at the source's count of
+/// characters (rimu-parse e46bbe0, `src/lib.rs`, `parse_block`), where its
+/// other offsets count a line's start in bytes. After a multi-byte
+/// character that count falls short of the source's end, so such a span is
+/// read as the end of the source.
+// TODO(cc): drop this once rimu counts its end of input as it counts its
+// tokens. Until then an empty span that only happens to sit at the
+// character count is read as the end of the source too.
+fn source_span(source: &str, span: &Span) -> SourceSpan {
+    let (start, end) = if span.is_empty() && span.start() == source.chars().count() {
+        (source.len(), source.len())
+    } else {
+        (span.start(), span.end())
+    };
+    SourceSpan {
+        start: source_position(source, start),
+        end: source_position(source, end),
+    }
+}
+
+/// The text of the plan file `file`, read again to place an error in it.
+/// The run has ended by now, so one blocking read holds nothing up.
+fn read_plan_source(file: &str) -> Option<String> {
+    std::fs::read_to_string(file)
+        .inspect_err(|error| {
+            warn!(
+                file,
+                %error,
+                "could not read the plan file again to place its error: the final event names the file alone"
+            );
+        })
+        .ok()
+}
+
+/// The line and column of `offset` in `source`, each counted from 1.
+///
+/// A rimu token's offset is the byte offset of its line's start plus the
+/// count of characters into the line (rimu-parse e46bbe0,
+/// `src/lexer/lines.rs`, `LinesLexer::get_space`, and `src/lexer/line.rs`,
+/// `tokenize_spanned_line`), and the end of a line is its byte length. So
+/// the line is found by bytes and the column counted in characters, held to
+/// one past the line's last, which is where a multi-byte line's end would
+/// overshoot.
+fn source_position(source: &str, offset: usize) -> SourcePosition {
+    let mut line = 1;
+    let mut line_start = 0;
+    for (index, _) in source.match_indices('\n') {
+        if index >= offset {
+            break;
+        }
+        line += 1;
+        line_start = index + 1;
+    }
+    let text = source[line_start..].lines().next().unwrap_or_default();
+    SourcePosition {
+        line,
+        column: (offset - line_start).min(text.chars().count()) + 1,
     }
 }
 
@@ -1092,6 +1188,7 @@ mod tests {
     use lusid_operation::operations::command::{CommandExecutor, CommandOperation};
     use lusid_operation::operations::file::FilePath;
     use lusid_resource::file::FileResource;
+    use lusid_system::{Arch, Hostname, Linux, Os, User};
 
     /// An operation that fails at once still has the rest of its output
     /// streamed, so the line a failing command ends on reaches the stream.
@@ -1134,14 +1231,17 @@ mod tests {
         use lusid_operation::operations::file::FileApplyError;
         use lusid_resource::file::FileStateError;
         use lusid_resource::podman_compose::PodmanComposePrepareError;
-        use rimu::Span;
 
         let span = || Span::new(SourceId::empty(), 0, 0);
         let io_error = || std::io::Error::other("pipe closed");
+        let plan_id = PlanId::Path(PathBuf::from("/project/plan.lusid"));
         let cases: Vec<(ApplyError, RunErrorKind)> = vec![
             (
                 PlanError::InvalidUtf8(String::from_utf8(vec![0xff]).unwrap_err()).into(),
-                RunErrorKind::Plan,
+                RunErrorKind::Plan {
+                    file: "/project/plan.lusid".into(),
+                    span: None,
+                },
             ),
             (
                 EpochError::CycleDetected { remaining: 2 }.into(),
@@ -1197,7 +1297,7 @@ mod tests {
             let message = error.to_string();
             assert!(!message.is_empty());
             assert_eq!(
-                run_ending(&Err(error)),
+                run_ending(&Err(error), &plan_id, no_source),
                 RunEnding::Failed {
                     error: RunError { kind, message }
                 },
@@ -1205,20 +1305,247 @@ mod tests {
         }
 
         assert_eq!(
-            run_ending(&Err(ApplyError::AbortedByUser {
-                resource_epoch: 1,
-                total: 3,
-            })),
+            run_ending(
+                &Err(ApplyError::AbortedByUser {
+                    resource_epoch: 1,
+                    total: 3,
+                }),
+                &plan_id,
+                no_source,
+            ),
             RunEnding::Aborted { resource_epoch: 1 },
         );
         assert_eq!(
-            run_ending(&Ok(true)),
+            run_ending(&Ok(true), &plan_id, no_source),
             RunEnding::Succeeded { had_changes: true },
         );
         assert_eq!(
-            run_ending(&Ok(false)),
+            run_ending(&Ok(false), &plan_id, no_source),
             RunEnding::Succeeded { had_changes: false },
         );
+    }
+
+    /// A reader of plan sources for an error that names none.
+    fn no_source(_file: &str) -> Option<String> {
+        None
+    }
+
+    /// A scratch plan directory, planned as the worker plans it.
+    struct ScratchPlans {
+        dir: tempfile::TempDir,
+    }
+
+    impl ScratchPlans {
+        /// Write each `(name, source)` of `files` into a fresh directory.
+        fn new(files: &[(&str, &str)]) -> Self {
+            let dir = tempfile::TempDir::new().expect("create the scratch plan directory");
+            for (name, source) in files {
+                std::fs::write(dir.path().join(name), source).expect("write a plan file");
+            }
+            Self { dir }
+        }
+
+        /// The path of the file `name`, as a plan error names it.
+        fn file(&self, name: &str) -> String {
+            self.dir.path().join(name).display().to_string()
+        }
+
+        /// Plan `plan.lusid` with no parameters, and return the kind of the
+        /// error in the final event of the run that the plan's error ends.
+        /// The system is a fixed one, which no plan here reads.
+        async fn failed_kind(&self) -> RunErrorKind {
+            let plan_id = PlanId::Path(self.dir.path().join("plan.lusid"));
+            let system = System {
+                hostname: Hostname::from("scratch".to_string()),
+                arch: Arch::X86_64,
+                os: Os::Linux(Linux::Debian { version: 13 }),
+                user: User {
+                    name: "scratch".into(),
+                    home: "/home/scratch".into(),
+                    primary_group: "scratch".into(),
+                },
+            };
+            let error = plan(
+                plan_id.clone(),
+                None,
+                &ParamsContext::new(self.dir.path()),
+                &mut Store::new(&self.dir.path().join("cache")),
+                &system,
+            )
+            .await
+            .expect_err("the plan has a mistake");
+            match run_ending(&Err(error.into()), &plan_id, read_plan_source) {
+                RunEnding::Failed { error } => error.kind,
+                other => panic!("a plan error fails the run, got {other:?}"),
+            }
+        }
+    }
+
+    /// The span from `start` up to `end`, each a `(line, column)`.
+    fn spanning(start: (usize, usize), end: (usize, usize)) -> Option<SourceSpan> {
+        let position = |(line, column)| SourcePosition { line, column };
+        Some(SourceSpan {
+            start: position(start),
+            end: position(end),
+        })
+    }
+
+    /// Plan `source` alone, and hold that its error is placed in its file
+    /// from `start` up to `end`, each a `(line, column)`.
+    async fn assert_placed(source: &str, start: (usize, usize), end: (usize, usize)) {
+        let plans = ScratchPlans::new(&[("plan.lusid", source)]);
+        assert_eq!(
+            plans.failed_kind().await,
+            RunErrorKind::Plan {
+                file: plans.file("plan.lusid"),
+                span: spanning(start, end),
+            },
+        );
+    }
+
+    /// A plan file that does not parse: line 4 holds a second `=>`, at
+    /// columns 28 and 29.
+    #[tokio::test]
+    async fn a_load_error_maps_to_the_plan_file_and_the_place() {
+        let plan = r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) => =>
+  - 1
+"#;
+        assert_placed(plan, (4, 28), (4, 30)).await;
+    }
+
+    /// A plan run without a parameter its schema requires: the place is
+    /// where the schema declares the parameter, the block on line 6 from
+    /// column 5. A block's span runs through its line's ending.
+    #[tokio::test]
+    async fn a_validation_error_maps_to_the_plan_file_and_the_place() {
+        let plan = r#"name: "scratch"
+version: "0.1.0"
+
+params:
+  path:
+    type: "string"
+
+setup: (params, system) => []
+"#;
+        assert_placed(plan, (6, 5), (7, 1)).await;
+    }
+
+    /// A `setup` that reads a variable nothing defines: `nope`, on line 5
+    /// at columns 13 to 16.
+    #[tokio::test]
+    async fn an_evaluation_error_maps_to_the_plan_file_and_the_place() {
+        let plan = r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: nope
+"#;
+        assert_placed(plan, (5, 13), (5, 17)).await;
+    }
+
+    /// A plan item whose parameters no resource takes: `"presnt"`, on line
+    /// 7 at columns 14 to 21, is no state of a directory.
+    #[tokio::test]
+    async fn a_conversion_error_maps_to_the_plan_file_and_the_place() {
+        let plan = r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/directory"
+    params:
+      state: "presnt"
+      path: "/tmp/x"
+"#;
+        assert_placed(plan, (7, 14), (7, 22)).await;
+    }
+
+    /// A plan file that stops short, after a multi-byte character. Rimu
+    /// marks the end of input by a count of characters, 26 here, which
+    /// falls short of the file's 27 bytes. The place is the file's end:
+    /// line 3, past its 6 characters.
+    #[tokio::test]
+    async fn a_parse_error_at_the_end_of_input_is_placed_at_the_file_s_end() {
+        let plan = "# é\nname: \"scratch\"\nsetup:";
+        assert_placed(plan, (3, 7), (3, 7)).await;
+    }
+
+    /// A plan file that cannot be read has no place in it to point at, and
+    /// the error still names the file.
+    #[tokio::test]
+    async fn a_plan_error_with_no_span_names_the_file() {
+        let plans = ScratchPlans::new(&[]);
+        assert_eq!(
+            plans.failed_kind().await,
+            RunErrorKind::Plan {
+                file: plans.file("plan.lusid"),
+                span: None,
+            },
+        );
+    }
+
+    /// An error in a nested plan names the nested plan's own file, with a
+    /// span and without one.
+    #[tokio::test]
+    async fn a_nested_plan_s_error_names_the_nested_file() {
+        let root = r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "nested.lusid"
+"#;
+        let nested = r#"name: "nested"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: nope
+"#;
+
+        let plans = ScratchPlans::new(&[("plan.lusid", root)]);
+        assert_eq!(
+            plans.failed_kind().await,
+            RunErrorKind::Plan {
+                file: plans.file("nested.lusid"),
+                span: None,
+            },
+            "a nested plan file that is not there",
+        );
+
+        let plans = ScratchPlans::new(&[("plan.lusid", root), ("nested.lusid", nested)]);
+        assert_eq!(
+            plans.failed_kind().await,
+            RunErrorKind::Plan {
+                file: plans.file("nested.lusid"),
+                span: spanning((5, 13), (5, 17)),
+            },
+            "a nested plan file with a mistake",
+        );
+    }
+
+    /// Rimu's offsets are a line's first byte plus characters into the
+    /// line. A position counts lines and characters from 1, a multi-byte
+    /// character as one, and an offset past the end of its line or of the
+    /// source lands just past the last character.
+    #[test]
+    fn a_position_counts_lines_and_characters_from_one() {
+        let position = |line, column| SourcePosition { line, column };
+        // "é" is two bytes: line 2 starts at byte 4, line 3 at byte 10.
+        let source = "aé\nb: c\r\nd";
+        assert_eq!(source_position(source, 0), position(1, 1));
+        assert_eq!(source_position(source, 2), position(1, 3));
+        assert_eq!(source_position(source, 3), position(1, 3), "the line's end");
+        assert_eq!(source_position(source, 4), position(2, 1));
+        assert_eq!(source_position(source, 7), position(2, 4));
+        assert_eq!(
+            source_position(source, 8),
+            position(2, 5),
+            "the `\\r` is no column"
+        );
+        assert_eq!(source_position(source, 10), position(3, 1));
+        assert_eq!(source_position(source, 99), position(3, 2), "past the end");
+        assert_eq!(source_position("", 0), position(1, 1));
     }
 
     fn handler_op() -> Operation {

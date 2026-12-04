@@ -4,19 +4,27 @@
 use std::{cell::RefCell, rc::Rc};
 
 use displaydoc::Display;
-use rimu::Spanned;
+use rimu::{ErrorReport, Span, Spanned};
 use rimu_interop::FromRimu;
 use thiserror::Error;
 
+use lusid_params::innermost_span;
+
 use crate::{
     PlanId,
+    eval::rimu_eval_error_span,
     model::{Plan, PlanFromRimuError},
 };
 
 #[derive(Debug, Error, Display)]
 pub enum LoadError {
-    /// Rimu parse failed: {0:?}
-    RimuParse(Vec<rimu::ParseError>),
+    /// Rimu parse failed: {errors}
+    RimuParse {
+        /// The errors, as rimu prints them.
+        errors: String,
+        /// Each error's span, in the same order.
+        spans: Vec<Span>,
+    },
 
     /// No code found in source
     NoCode,
@@ -26,6 +34,19 @@ pub enum LoadError {
 
     /// Failed to convert Rimu value into Plan
     PlanFromRimu(Box<Spanned<PlanFromRimuError>>),
+}
+
+impl LoadError {
+    /// The span this error points at, where it has one: the innermost, and
+    /// the first of several parse errors'.
+    pub fn span(&self) -> Option<Span> {
+        match self {
+            Self::RimuParse { spans, .. } => spans.first().cloned(),
+            Self::RimuEval(error) => Some(rimu_eval_error_span(error)),
+            Self::PlanFromRimu(error) => Some(innermost_span(error, PlanFromRimuError::span)),
+            Self::NoCode => None,
+        }
+    }
 }
 
 /// Parse Rimu source, evaluate it against an environment seeded with the Rimu stdlib,
@@ -43,7 +64,15 @@ pub fn load(code: &str, plan_id: &PlanId) -> Result<Spanned<Plan>, LoadError> {
     let source_id = plan_id.clone().into();
     let (ast, errors) = rimu::parse(code, source_id);
     if !errors.is_empty() {
-        return Err(LoadError::RimuParse(errors));
+        // Rimu's parse error gives up its span only by value, so its text
+        // is taken first.
+        return Err(LoadError::RimuParse {
+            errors: format!("{errors:?}"),
+            spans: errors
+                .into_iter()
+                .map(|error| ErrorReport::from(error).span)
+                .collect(),
+        });
     }
     let Some(ast) = ast else {
         return Err(LoadError::NoCode);

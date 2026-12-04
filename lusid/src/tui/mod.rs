@@ -64,7 +64,7 @@ const NO_FINAL_EVENT: &str = "the worker's stream ended with no final event";
 /// The kind of a failed run's error in a word, as both renderers show it.
 fn kind_word(kind: &RunErrorKind) -> &'static str {
     match kind {
-        RunErrorKind::Plan => "plan",
+        RunErrorKind::Plan { .. } => "plan",
         RunErrorKind::Dependencies => "dependencies",
         RunErrorKind::Secrets => "secrets",
         RunErrorKind::HostPath => "host-path",
@@ -72,6 +72,24 @@ fn kind_word(kind: &RunErrorKind) -> &'static str {
         RunErrorKind::Probe => "probe",
         RunErrorKind::Operation { .. } => "operation",
         RunErrorKind::Environment => "environment",
+    }
+}
+
+/// A failed run's `message` with where the error is before it, as both
+/// renderers show it: a plan error's file, then the line and the column
+/// where the error has a span. An error of another kind has no place, and
+/// its message stands alone.
+fn placed(kind: &RunErrorKind, message: &str) -> String {
+    match kind {
+        RunErrorKind::Plan {
+            file,
+            span: Some(span),
+        } => format!(
+            "{file}:{}:{}: {message}",
+            span.start.line, span.start.column
+        ),
+        RunErrorKind::Plan { file, span: None } => format!("{file}: {message}"),
+        _ => message.to_string(),
     }
 }
 
@@ -1323,8 +1341,9 @@ fn status_summary(app: &TuiApp, outcome: Option<&Result<(), TuiError>>) -> (Stri
             // The header is one line, and the whole message is on the
             // Stderr page, in the worker's own log.
             let message = error.message.lines().next().unwrap_or_default();
+            let kind = kind_word(&error.kind);
             return (
-                format!("failed ({}): {message}", kind_word(&error.kind)),
+                format!("failed ({kind}): {}", placed(&error.kind, message)),
                 failed,
             );
         }
@@ -3094,7 +3113,7 @@ fn walk_branch_leaves<F: FnMut(&LeafState)>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lusid_apply_stdio::{AppUpdate, RunError};
+    use lusid_apply_stdio::{AppUpdate, RunError, SourcePosition, SourceSpan};
     use lusid_operation::operations::file::FilePath;
     use lusid_plan::{PlanId, PlanMeta, PlanNodeId, PlanTree};
     use lusid_resource::{
@@ -5264,14 +5283,23 @@ mod tests {
     }
 
     /// A plan error ends the run before any tree arrives. The header shows
-    /// the run failed, with the error's first line, before the process's
-    /// outcome is known and after.
+    /// the run failed, with where the error is and its first line, before
+    /// the process's outcome is known and after.
     #[test]
     fn status_shows_a_failed_run_after_a_plan_error() {
         let app = app_ended(RunEnding::Failed {
             error: RunError {
-                kind: RunErrorKind::Plan,
-                message: "Failed to load plan source: no such file\nat line 3".into(),
+                kind: RunErrorKind::Plan {
+                    file: "/project/plan.lusid".into(),
+                    span: Some(SourceSpan {
+                        start: SourcePosition { line: 3, column: 9 },
+                        end: SourcePosition {
+                            line: 3,
+                            column: 12,
+                        },
+                    }),
+                },
+                message: "Failed to load plan source: no such state\nsecond line".into(),
             },
         });
         assert!(app.app_view.resources.is_none(), "no tree ever arrived");
@@ -5279,7 +5307,7 @@ mod tests {
         let (status, style) = status_summary(&app, None);
         assert_eq!(
             status,
-            "failed (plan): Failed to load plan source: no such file"
+            "failed (plan): /project/plan.lusid:3:9: Failed to load plan source: no such state"
         );
         assert_eq!(style.fg, Some(Color::Red));
 

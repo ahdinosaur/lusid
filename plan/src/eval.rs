@@ -1,8 +1,9 @@
 //! Evaluate a plan's `setup(params, system)` Rimu function into a list of `PlanItem`s.
 
 use displaydoc::Display;
+use lusid_params::innermost_span;
 use lusid_system::System;
-use rimu::{SourceId, Span, Spanned, Value, call};
+use rimu::{ErrorReport, SourceId, Span, Spanned, Value, call};
 use rimu_interop::{FromRimu, to_rimu};
 use thiserror::Error;
 
@@ -21,6 +22,22 @@ pub enum EvalError {
 
     /// Invalid PlanItem value: {0}
     InvalidPlanItem(Box<Spanned<IntoPlanItemError>>),
+}
+
+impl EvalError {
+    /// The span this error points at, where it has one: the innermost.
+    pub fn span(&self) -> Option<Span> {
+        match self {
+            Self::RimuCall(error) => Some(rimu_eval_error_span(error)),
+            Self::InvalidPlanItem(error) => Some(innermost_span(error, IntoPlanItemError::span)),
+            Self::System(_) | Self::ReturnedNotList => None,
+        }
+    }
+}
+
+/// The span rimu reports one of its evaluation errors at.
+pub(crate) fn rimu_eval_error_span(error: &rimu::EvalError) -> Span {
+    ErrorReport::from(error.clone()).span
 }
 
 /// Call the plan's `setup` function with `(params, system)` and parse its returned list

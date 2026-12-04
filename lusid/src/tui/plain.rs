@@ -16,7 +16,7 @@ use lusid_render::Render;
 use lusid_tree::Tree;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, BufReader};
 
-use super::{NO_FINAL_EVENT, TuiError, kind_word};
+use super::{NO_FINAL_EVENT, TuiError, kind_word, placed};
 
 /// Drive plain-log mode. Same signature shape as [`super::tui`]: reads JSON
 /// `AppUpdate`s from `stdout`, raw stderr lines from `stderr`, races the
@@ -209,7 +209,8 @@ pub(crate) fn digest(update: &AppUpdate, app: &AppView) -> Option<String> {
 /// through beside this one, before it or after.
 ///
 /// A failed operation names its atoms as a `[failed]` line does, by index
-/// and label.
+/// and label. A plan error says where it is, as `<file>:<line>:<column>`,
+/// or its file alone where it has no span.
 fn ending_line(ending: &RunEnding, app: &AppView) -> String {
     match ending {
         RunEnding::Succeeded { had_changes } => {
@@ -240,7 +241,7 @@ fn ending_line(ending: &RunEnding, app: &AppView) -> String {
                         .collect();
                     format!("run failed ({kind}): {}: {message}", atoms.join(", "))
                 }
-                _ => format!("run failed ({kind}): {message}"),
+                _ => format!("run failed ({kind}): {}", placed(&error.kind, message)),
             }
         }
     }
@@ -340,7 +341,7 @@ fn count_changed_leaves(app: &AppView) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lusid_apply_stdio::{AppUpdate, RunError};
+    use lusid_apply_stdio::{AppUpdate, RunError, SourcePosition, SourceSpan};
     use lusid_operation::operations::file::FilePath;
     use lusid_plan::{PlanMeta, PlanTree};
     use lusid_resource::{
@@ -541,14 +542,48 @@ mod tests {
         let line = digest(
             &ended(RunEnding::Failed {
                 error: RunError {
-                    kind: RunErrorKind::Plan,
-                    message: "Failed to load plan source".into(),
+                    kind: RunErrorKind::Secrets,
+                    message: "no alias for identity".into(),
                 },
             }),
             &AppView::default(),
         )
         .unwrap();
-        assert_eq!(line, "run failed (plan): Failed to load plan source");
+        assert_eq!(line, "run failed (secrets): no alias for identity");
+    }
+
+    /// A plan error's line gives where it is before the message: the file,
+    /// then the line and the column where the error has a span.
+    #[test]
+    fn digest_failed_plan_gives_the_file_and_the_place() {
+        let failed = |span| {
+            let error = RunError {
+                kind: RunErrorKind::Plan {
+                    file: "/project/plan.lusid".into(),
+                    span,
+                },
+                message: "Failed to load plan source".into(),
+            };
+            digest(&ended(RunEnding::Failed { error }), &AppView::default()).unwrap()
+        };
+        let span = SourceSpan {
+            start: SourcePosition {
+                line: 7,
+                column: 14,
+            },
+            end: SourcePosition {
+                line: 7,
+                column: 22,
+            },
+        };
+        assert_eq!(
+            failed(Some(span)),
+            "run failed (plan): /project/plan.lusid:7:14: Failed to load plan source"
+        );
+        assert_eq!(
+            failed(None),
+            "run failed (plan): /project/plan.lusid: Failed to load plan source"
+        );
     }
 
     #[test]

@@ -78,7 +78,7 @@ fn failed_command_fails_the_run_and_the_final_line_names_the_atom() {
 }
 
 #[test]
-fn plan_mistake_prints_a_final_line_with_the_error() {
+fn plan_mistake_prints_a_final_line_with_the_file_and_the_place() {
     let project = ScratchProject::new();
     // The mistake: no directory has the state "presnt".
     project.write_plan(&directory_plan(&project.target()).replace("present", "presnt"));
@@ -91,7 +91,13 @@ fn plan_mistake_prints_a_final_line_with_the_error() {
 
         assert_eq!(run.code, Some(1), "{args:?}: {run}");
         let line = final_line(&run);
-        assert!(line.starts_with("run failed (plan): "), "{args:?}: {run}");
+        // The mistake is on line 7 of `directory_plan`, and its value
+        // starts at column 14.
+        let place = format!("{}:7:14: ", project.plan_file().display());
+        assert!(
+            line.starts_with(&format!("run failed (plan): {place}")),
+            "{args:?}: {run}"
+        );
         assert!(line.contains("presnt"), "{args:?}: {run}");
 
         assert!(

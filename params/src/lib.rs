@@ -170,6 +170,23 @@ pub enum ParamTypeFromRimuError {
     ObjectValue(Box<Spanned<ParamTypeFromRimuError>>),
 }
 
+impl ParamTypeFromRimuError {
+    /// The span this error carries, where it has one: the innermost.
+    pub fn span(&self) -> Option<Span> {
+        match self {
+            Self::TypeNotAString { span } => Some(span.clone()),
+            Self::ListItem(error) | Self::ObjectValue(error) => {
+                Some(innermost_span(error, Self::span))
+            }
+            Self::NotAnObject
+            | Self::HasNoType
+            | Self::UnknownType(_)
+            | Self::ListMissingItem
+            | Self::ObjectMissingValue => None,
+        }
+    }
+}
+
 impl FromRimu for ParamType {
     type Error = ParamTypeFromRimuError;
 
@@ -230,6 +247,17 @@ pub enum ParamFieldFromRimuError {
     FieldType(#[from] ParamTypeFromRimuError),
 }
 
+impl ParamFieldFromRimuError {
+    /// The span this error carries, where it has one: the innermost.
+    pub fn span(&self) -> Option<Span> {
+        match self {
+            Self::OptionalNotABoolean { span } => Some(span.clone()),
+            Self::FieldType(error) => error.span(),
+            Self::NotAnObject => None,
+        }
+    }
+}
+
 impl FromRimu for ParamField {
     type Error = ParamFieldFromRimuError;
 
@@ -275,6 +303,19 @@ pub enum ParamTypesFromRimuError {
         key: String,
         error: Box<Spanned<ParamFieldFromRimuError>>,
     },
+}
+
+impl ParamTypesFromRimuError {
+    /// The span this error carries, where it has one: the innermost.
+    pub fn span(&self) -> Option<Span> {
+        match self {
+            Self::StructEntry { error, .. } | Self::UnionItemEntry { error, .. } => {
+                Some(innermost_span(error, ParamFieldFromRimuError::span))
+            }
+            Self::UnionItemNotAnObject { span, .. } => Some(span.clone()),
+            Self::NotAnObjectOrList => None,
+        }
+    }
 }
 
 impl FromRimu for ParamTypes {
@@ -368,6 +409,22 @@ pub enum ValidateValueError {
     HostPathRelativeFromCli { value: String },
 }
 
+impl ValidateValueError {
+    /// The span of the value that did not validate, where the error holds
+    /// it: the innermost. A value in no file, as one given on the command
+    /// line, is placed by where the schema declares its type.
+    pub fn span(&self) -> Option<Span> {
+        match self {
+            Self::TypeMismatch {
+                expected_type,
+                got_value,
+            } => Some(in_a_file(got_value.span()).unwrap_or_else(|| expected_type.span())),
+            Self::ListItem { error, .. } | Self::ObjectEntry { error, .. } => error.span(),
+            Self::HostPathRelativeFromCli { .. } => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Error, Display)]
 pub enum ParamValidationError {
     /// Missing required parameter "{key}"
@@ -389,10 +446,32 @@ pub enum ParamValidationError {
     },
 }
 
+impl ParamValidationError {
+    /// The span this error points at: the value that is wrong or unknown,
+    /// or for a missing parameter, where the schema declares it. `None`
+    /// for a span in no file, so that the first error with a place is the
+    /// one its struct or its union is placed by.
+    pub fn span(&self) -> Option<Span> {
+        let span = match self {
+            Self::MissingParam { expected_type, .. } => Some(expected_type.span()),
+            Self::UnknownParam { value, .. } => Some(value.span()),
+            Self::InvalidParam { error, .. } => error.span(),
+        };
+        span.and_then(in_a_file)
+    }
+}
+
 #[derive(Debug, Clone, Error, Display)]
 #[displaydoc("Parameters struct did not match all fields")]
 pub struct ParamsStructValidationError {
     errors: Vec<ParamValidationError>,
+}
+
+impl ParamsStructValidationError {
+    /// The span of the first of its errors that carries one.
+    pub fn span(&self) -> Option<Span> {
+        self.errors.iter().find_map(ParamValidationError::span)
+    }
 }
 
 #[derive(Debug, Clone, Error, Display)]
@@ -413,6 +492,32 @@ pub enum ParamsValidationError {
 
     /// Parameter union type is empty
     EmptyUnion,
+}
+
+impl ParamsValidationError {
+    /// The span this error points at, where it has one. A union that
+    /// matched no case points where its first case's first error does.
+    pub fn span(&self) -> Option<Span> {
+        match self {
+            Self::Struct(error) => error.span(),
+            Self::Union { case_errors } => case_errors
+                .iter()
+                .find_map(ParamsStructValidationError::span),
+            Self::ValuesWithoutTypes | Self::ValuesNotAnObject | Self::EmptyUnion => None,
+        }
+    }
+}
+
+/// `span`, unless it is in no file, as the span of a value given on the
+/// command line is.
+pub fn in_a_file(span: Span) -> Option<Span> {
+    (!span.source().as_str().is_empty()).then_some(span)
+}
+
+/// The innermost span of a spanned error: the one `inner` finds beneath it,
+/// or else its own.
+pub fn innermost_span<E: Clone>(error: &Spanned<E>, inner: impl Fn(&E) -> Option<Span>) -> Span {
+    inner(error.inner()).unwrap_or_else(|| error.span())
 }
 
 fn mismatch(typ: &Spanned<ParamType>, value: &Spanned<Value>) -> ValidateValueError {
@@ -702,6 +807,51 @@ mod tests {
             Value::Object(o) => o,
             other => panic!("expected object, got {other:?}"),
         }
+    }
+
+    /// A value of the wrong type points at itself where it is written in a
+    /// plan file. One given on the command line is in no file, so its error
+    /// points at where the schema declares the type.
+    #[test]
+    fn a_mismatched_value_in_no_file_points_at_its_type_in_the_schema() {
+        let declared = Span::new(SourceId::from("/plans/a.lusid".to_string()), 40, 54);
+        let mut fields = IndexMap::new();
+        fields.insert(
+            "count".to_string(),
+            Spanned::new(ParamField::new(ParamType::Number), declared.clone()),
+        );
+        let schema = Spanned::new(ParamTypes::Struct(fields), file_span("/plans/a.lusid"));
+        let span_of = |value_span: Span| {
+            let values = obj(vec![("count", Value::String("three".into()))], value_span);
+            validate(Some(&schema), Some(values), &ctx())
+                .unwrap_err()
+                .span()
+        };
+
+        let written = Span::new(SourceId::from("/plans/b.lusid".to_string()), 7, 14);
+        assert_eq!(span_of(written.clone()), Some(written));
+        assert_eq!(span_of(empty_span()), Some(declared));
+    }
+
+    /// A union is placed by the first of its cases' errors that is in a
+    /// file. The first case here takes no parameter, so its one error is
+    /// the unknown `count`, a value in no file. The second declares it.
+    #[test]
+    fn a_union_s_error_skips_an_error_that_is_in_no_file() {
+        let declared = Span::new(SourceId::from("/plans/a.lusid".to_string()), 40, 54);
+        let mut second = IndexMap::new();
+        second.insert(
+            "count".to_string(),
+            Spanned::new(ParamField::new(ParamType::Number), declared.clone()),
+        );
+        let schema = Spanned::new(
+            ParamTypes::Union(vec![IndexMap::new(), second]),
+            file_span("/plans/a.lusid"),
+        );
+        let values = obj(vec![("count", Value::String("three".into()))], empty_span());
+
+        let err = validate(Some(&schema), Some(values), &ctx()).unwrap_err();
+        assert_eq!(err.span(), Some(declared));
     }
 
     #[test]
