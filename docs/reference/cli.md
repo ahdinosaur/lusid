@@ -170,7 +170,11 @@ It sets the protocol's `readOnlyHint`, which is a hint to the client and no guar
       "parent": 0
     },
     {
-      "atom": { "Directory": { "Present": { "path": "/srv/www" } } },
+      "atom": {
+        "key": "directory:/srv/www",
+        "paths": ["www"],
+        "resource": { "Directory": { "Present": { "path": "/srv/www" } } }
+      },
       "epoch": 0,
       "index": 2,
       "meta": { "id": { "SubItem": { "item_id": "directory", "scope": { "Atoms": "www" } } } },
@@ -185,6 +189,8 @@ It sets the protocol's `readOnlyHint`, which is a hint to the client and no guar
 - `parent` is the index of the branch that holds the node, and `null` for the root.
 - `meta` is what the plan gives the node: its `id`, its `requires` and `required_by`, and its `handlers`, the operations of its `on_change`. A key with nothing to hold is left out.
 - `atom` is the atom as the stream holds it, and `epoch` is the resource epoch it runs in, counted from `0`. Both are `null` for a branch.
+- An atom's `key` says what it is on the machine, as a [key](./resources.md#keys) is written. Its `paths` holds the [path](./plan-syntax.md#paths) of each plan item that declares it. Each atom an item makes is an atom of its own with that item's path alone, so two atoms have one key where two items declare one thing, or one item declares it twice. Its `resource` is what the plan asks of the thing.
+- The `key` and the `paths` name an atom. A second call over an unchanged plan returns the same ones, and adding or dropping an item changes no other atom's. An `index` is the same only while the plan makes the same tree.
 
 What reaching the machine does depends on `via`, and the tool's description says it too:
 
@@ -293,7 +299,7 @@ Stdout is then the stream of the `lusid-apply` worker: one JSON object per line,
 Three lines of one run's fifteen:
 
 ```json
-{"seq":0,"event":{"StreamVersion":{"version":3}}}
+{"seq":0,"event":{"StreamVersion":{"version":4}}}
 {"seq":2,"event":{"ResourcesStart":{}}}
 {"seq":14,"event":{"RunEnded":{"Succeeded":{"had_changes":true}}}}
 ```

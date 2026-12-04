@@ -65,6 +65,7 @@ An atom's key (`AtomKey` in `resource/src/key.rs`) is its identity: what it is o
 
 - A new resource type gives its key, with a test that holds the key of each kind of atom it makes, and its row in that page's table. `resource/README.md` says what goes into one.
 - A written key always holds a `:`, which no `id` and no written path can. Keep it so: a selection and `requires` tell the three apart by their text.
+- The tree the worker sends holds each atom with its key and its paths, as an `Atom` (`plan/src/atom.rs`), which `name_atoms` makes of the tree of atoms. The worker's own tree holds the `Resource` alone, and every event after the tree names an atom by its arena index.
 - Two atoms of one key must be equal, by the `PartialEq` every atom derives, or the run ends as a key conflict. So an atom holds what its item asks and how the thing is reached, and nothing else: a field that is neither would make two items that agree differ. A new resource type gets a test of when two of its atoms agree, and its row in that page's second table, under "Two items, one key".
 
 ### `state: "sourced"` vs `state: "linked"`
@@ -94,7 +95,7 @@ Every line is a `Sequenced`: the event, and its sequence number, which counts th
 
 The first line is the version, `AppUpdate::StreamVersion`, which holds `STREAM_VERSION` (`apply-stdio/src/lib.rs`). Raise the constant by one with any change to the wire that a reader of the version before would misread or refuse: an event added, or an event or a field renamed, removed or given another meaning. A reader refuses an event it does not know, and skips a field it does not know. Every consumer in `lusid`, the three renderers and the reader of an MCP tool's run, reads through `StreamReader` (`apply-stdio/src/reader.rs`), which refuses a version it does not know, a line that is no event, and a stream that ends with no final event. A new consumer reads through it too.
 
-`AppUpdate` variants carry the structured domain types directly (`ResourceParams`, `Resource`, `ResourceState`, `ResourceChange`, `Operation`, `PlanTree<...>`). The receiver lowers them to display text through `lusid-render`.
+`AppUpdate` variants carry the structured domain types directly (`ResourceParams`, `Atom`, `ResourceState`, `ResourceChange`, `Operation`, `PlanTree<...>`). The receiver lowers them to display text through `lusid-render`.
 
 The last line of the stream is the final event, `AppUpdate::RunEnded`, written once on every ending `apply` returns from: succeeded, failed with the error's kind and message, or aborted at an epoch. A new `ApplyError` variant gets its kind in `run_ending` (`lusid-apply/src/lib.rs`). A stream that ends without it is a failed run to a consumer, and `lusid` exits non-zero over one even when its worker exited 0.
 

@@ -684,9 +684,10 @@ impl Resource {
     }
 
     /// Note(cc): this spells a type with `_`, as `apt_repo`, where a key's
-    /// type is the [`ResourceType::ID`] a plan writes, `apt-repo`. Once the
-    /// tree shows each atom's key, the pane can label an atom by its key's
-    /// type and this can go.
+    /// type is the [`ResourceType::ID`] a plan writes, `apt-repo`. The tree
+    /// the worker sends holds each atom's key, and the fold of it keeps the
+    /// resource alone. Once the fold keeps the key, the pane can label an
+    /// atom by its key's type and this can go.
     ///
     /// Stable lowercase identifier for the resource family. Used by the TUI's
     /// branch detail pane to label resources without leaking the operator's

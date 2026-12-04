@@ -22,7 +22,7 @@ use lusid_operation::{Operation, OperationApplyError};
 use lusid_params::ParamsContext;
 use lusid_plan::{
     self, KeyConflict, PlanError, PlanFlatTree, PlanFlatTreeNode, PlanId, PlanMeta, PlanNodeId,
-    PlanTree, SubItemScope, check_keys, item_atoms, map_plan_subitems, plan,
+    PlanTree, SubItemScope, check_keys, item_atoms, map_plan_subitems, name_atoms, plan,
 };
 use lusid_resource::{
     HostPathValidationError, Resource, ResourceChangeTrait, ResourcePrepareError,
@@ -492,7 +492,7 @@ async fn run(options: ApplyOptions) -> Result<bool, ApplyError> {
     emit(AppUpdate::ResourcesStart {}).await?;
     emit(AppUpdate::ResourcesNode {
         index: 0,
-        tree: atoms_nested.clone(),
+        tree: name_atoms(atoms_nested.clone()),
     })
     .await?;
     emit(AppUpdate::ResourcesComplete {}).await?;

@@ -32,7 +32,7 @@ The examples below show the `event` alone.
 The first line of every stream is the version:
 
 ```json
-{"seq":0,"event":{"StreamVersion":{"version":3}}}
+{"seq":0,"event":{"StreamVersion":{"version":4}}}
 ```
 
 `version` is [`STREAM_VERSION`](src/lib.rs), a whole number. It goes up by
@@ -64,7 +64,7 @@ what a consumer does about a missing number is not decided.
 
 ## Events
 
-Variants carry the structured domain types ([`ResourceParams`], [`Resource`],
+Variants carry the structured domain types ([`ResourceParams`], [`Atom`],
 [`ResourceState`], [`ResourceChange`], [`Operation`], `PlanTree<...>`) directly;
 there is no intermediate view layer. The consumer renders to text on demand
 via [`lusid-render`](../render).
@@ -79,9 +79,30 @@ Outline:
 
    A plan in which two items want different things for one key goes from
    here to the final event (5), whose error is a `KeyConflict`.
-2. `ResourcesStart` / `ResourcesNode { index: 0, tree: PlanTree<Resource> }`
+2. `ResourcesStart` / `ResourcesNode { index: 0, tree: PlanTree<Atom> }`
    / `ResourcesComplete` carrying the full atoms tree, one leaf per resource
    atom.
+
+   A leaf's `node` is the atom, an `Atom` of `lusid-plan`, with its two
+   names:
+
+   ```json
+   {"key":"file.mode:/etc/motd","paths":["web/motd"],"resource":{"File":{"Mode":{"path":"/etc/motd","mode":420}}}}
+   ```
+
+   - `key` says what the atom is on the machine, as a key is written.
+   - `paths` holds the path of each plan item that declares the atom, as a
+     path is written. It is a list so that one atom can hold the path of
+     every item that declares it. The worker sends each atom an item makes
+     as an atom of its own, with that item's path alone. So two atoms have
+     one key where two items declare one thing, and where one item declares
+     it twice, as a list that names one package twice does.
+   - `resource` is what the plan asks of the thing.
+
+   The key and the paths are the same on every run of one plan, and adding
+   or dropping an item changes no other atom's. An atom's arena index, which
+   the events below name it by, is the same only while the plan makes the
+   same tree.
 3. `PipelineInfo { resource_epochs_total, atom_epoch }` - once-per-apply
    summary emitted after `ResourcesComplete` and before any per-epoch event.
    Ships the total number of resource epochs and a mapping from each atom

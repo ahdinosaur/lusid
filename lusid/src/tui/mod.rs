@@ -3190,7 +3190,7 @@ mod tests {
         AppUpdate, ConflictPlace, RunError, STREAM_VERSION, SourcePosition, SourceSpan,
     };
     use lusid_operation::operations::file::FilePath;
-    use lusid_plan::{PlanId, PlanMeta, PlanNodeId, PlanTree, SubItemScope};
+    use lusid_plan::{Atom, PlanId, PlanMeta, PlanNodeId, PlanTree, SubItemScope};
     use lusid_resource::{
         Resource, ResourceState,
         file::{FileResource, FileState},
@@ -3206,13 +3206,14 @@ mod tests {
         }
     }
 
-    fn resource_leaf(path: &str) -> PlanTree<Resource> {
+    fn resource_leaf(path: &str) -> PlanTree<Atom> {
+        let resource = Resource::File(FileResource::Present {
+            path: FilePath::new(path),
+            sudo: false,
+        });
         PlanTree::Leaf {
             meta: PlanMeta::default(),
-            node: Resource::File(FileResource::Present {
-                path: FilePath::new(path),
-                sudo: false,
-            }),
+            node: Atom::of(resource, "item".parse().expect("the test's path is one")),
         }
     }
 

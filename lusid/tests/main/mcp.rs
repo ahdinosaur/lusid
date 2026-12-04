@@ -52,7 +52,7 @@ async fn call_for_machine(
 }
 
 /// Call the plan tree tool for `machine`, reached `via`.
-async fn plan_tree(client: &McpClient, machine: &str, via: &str) -> CallToolResult {
+pub(crate) async fn plan_tree(client: &McpClient, machine: &str, via: &str) -> CallToolResult {
     call_for_machine(client, "plan_tree", machine, via).await
 }
 
@@ -164,7 +164,7 @@ fn text(result: &CallToolResult) -> &str {
 
 /// The value of a result that is no error: its structured content, which
 /// its text holds too.
-fn value(result: &CallToolResult) -> &Value {
+pub(crate) fn value(result: &CallToolResult) -> &Value {
     assert_ne!(result.is_error, Some(true), "{result:?}");
     let value = result
         .structured_content
@@ -417,8 +417,12 @@ fn the_plan_tree_tool_returns_the_tree_of_a_scratch_plan_and_leaves_the_target_a
     assert_eq!(atom["epoch"], 0, "{run}");
     assert_eq!(
         atom["atom"],
-        json!({ "Directory": { "Present": { "path": project.target() } } }),
-        "{run}"
+        json!({
+            "key": format!("directory:{}", project.target().display()),
+            "paths": ["directory"],
+            "resource": { "Directory": { "Present": { "path": project.target() } } },
+        }),
+        "the atom as the stream's tree holds it: {run}"
     );
     assert_eq!(
         atom["meta"]["id"],

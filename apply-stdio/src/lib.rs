@@ -23,9 +23,10 @@
 //! 1. Plan source -> [`AppUpdate::ResourceParams`] (full tree, one event).
 //! 2. Resource expansion -> [`AppUpdate::ResourcesNode`] carrying the full
 //!    atoms tree (one event at index 0, bracketed by `ResourcesStart` and
-//!    `ResourcesComplete`). One leaf per resource atom; no synthetic nodes
-//!    for `on_change` handlers (those fire in the `OnChange` phase and appear
-//!    only in the apply pane).
+//!    `ResourcesComplete`). One leaf per resource atom, an [`Atom`]: its
+//!    key, its paths and its resource. No synthetic nodes for `on_change`
+//!    handlers (those fire in the `OnChange` phase and appear only in the
+//!    apply pane).
 //! 3. Per resource epoch (in causality order):
 //!    - state probe events for atoms in this epoch,
 //!    - change events,
@@ -63,7 +64,7 @@ use std::collections::HashMap;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD_NO_PAD;
 use lusid_operation::Operation;
-use lusid_plan::{PlanMeta, PlanPath, PlanTree};
+use lusid_plan::{Atom, PlanMeta, PlanPath, PlanTree};
 pub use lusid_resource::ChangeKind;
 use lusid_resource::{AtomKey, Resource, ResourceChange, ResourceParams, ResourceState};
 use lusid_tree::Tree;
@@ -82,7 +83,7 @@ pub use reader::{StreamError, StreamReader};
 /// before would misread or refuse: an event added, or an event or a field
 /// renamed, removed or given another meaning. A [`StreamReader`] refuses an
 /// event it does not know, and skips a field it does not know.
-pub const STREAM_VERSION: u32 = 3;
+pub const STREAM_VERSION: u32 = 4;
 
 /// One line of the stream: an event, and its place in the run's stream.
 ///
@@ -168,9 +169,12 @@ pub enum AppUpdate {
     /// synthetic nodes for `on_change` handlers (those fire in the `OnChange`
     /// phase and appear only in the apply pane).
     ResourcesStart {},
+    /// The whole atoms tree, sent once, at index 0. Each leaf is an
+    /// [`Atom`]: the atom's key and its paths, which name it from run to
+    /// run, and its resource.
     ResourcesNode {
         index: usize,
-        tree: PlanTree<Resource>,
+        tree: PlanTree<Atom>,
     },
     ResourcesComplete {},
 
@@ -1381,10 +1385,10 @@ where
     ProjectedTree { nodes }
 }
 
-/// Build a `ResourcesTree` from the producer's nested `PlanTree<Resource>`.
+/// Build a `ResourcesTree` from the producer's nested `PlanTree<Atom>`.
 /// Branches carry their `PlanMeta` through; every leaf starts in
-/// `LeafState::Planned`.
-fn build_resources_tree(tree: PlanTree<Resource>) -> ResourcesTree {
+/// `LeafState::Planned`, with the atom's resource and neither of its names.
+fn build_resources_tree(tree: PlanTree<Atom>) -> ResourcesTree {
     let mut nodes = Vec::new();
     append_resources_tree_nodes(&mut nodes, tree);
     ResourcesTree { nodes }
@@ -1392,13 +1396,15 @@ fn build_resources_tree(tree: PlanTree<Resource>) -> ResourcesTree {
 
 fn append_resources_tree_nodes(
     nodes: &mut Vec<Option<ResourcesNode>>,
-    tree: PlanTree<Resource>,
+    tree: PlanTree<Atom>,
 ) -> usize {
     match tree {
         Tree::Leaf { meta: _, node } => {
             let index = nodes.len();
             nodes.push(Some(ResourcesNode::Leaf {
-                state: LeafState::Planned { resource: node },
+                state: LeafState::Planned {
+                    resource: node.resource,
+                },
             }));
             index
         }
@@ -1435,13 +1441,14 @@ mod tests {
     };
     use std::path::PathBuf;
 
-    fn resource_leaf(path: &str) -> PlanTree<Resource> {
+    fn resource_leaf(path: &str) -> PlanTree<Atom> {
+        let resource = Resource::File(FileResource::Present {
+            path: FilePath::new(path),
+            sudo: false,
+        });
         PlanTree::Leaf {
             meta: PlanMeta::default(),
-            node: Resource::File(FileResource::Present {
-                path: FilePath::new(path),
-                sudo: false,
-            }),
+            node: Atom::of(resource, "item".parse().expect("the test's path is one")),
         }
     }
 
@@ -2349,7 +2356,7 @@ mod tests {
     /// A branch with `id`, `requires`, `required_by`, and an `on_change`
     /// handler folds through `ResourcesNode` and is then readable via
     /// `plan_item_meta(branch_arena_index)`. The arena index mirrors the
-    /// pre-order walk of the original `PlanTree<Resource>`.
+    /// pre-order walk of the original `PlanTree<Atom>`.
     #[test]
     fn plan_item_meta_round_trips_through_resources_node() {
         let plan_item_id = PlanNodeId::PlanItem {

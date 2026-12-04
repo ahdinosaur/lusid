@@ -35,7 +35,7 @@ use thiserror::Error;
 use tokio::sync::Mutex;
 
 use lusid_apply_stdio::{AppUpdate, RunEnding, RunError, RunErrorKind};
-use lusid_plan::{PlanFlatTree, PlanFlatTreeNode, PlanMeta, PlanTree};
+use lusid_plan::{Atom, PlanFlatTree, PlanFlatTreeNode, PlanMeta, PlanTree};
 use lusid_render::{DiffOptions, render_change};
 use lusid_resource::{ChangeKind, Resource, ResourceChange, ResourceChangeTrait};
 
@@ -159,8 +159,9 @@ struct TreeNode<'tree> {
 
     meta: &'tree PlanMeta,
 
-    /// The atom, and `None` for a branch.
-    atom: Option<&'tree Resource>,
+    /// The atom as the stream's tree holds it, with its key and its paths,
+    /// and `None` for a branch.
+    atom: Option<&'tree Atom>,
 
     /// The resource epoch the atom runs in, and `None` for a branch.
     epoch: Option<usize>,
@@ -413,7 +414,7 @@ fn succeeded(events: &[AppUpdate], result: Result<(), AppError>) -> Result<(), N
 
 /// The tree of atoms a run that parsed wrote, and the epoch of each atom
 /// by its index. `None` for events that lack either.
-fn parsed_tree(events: Vec<AppUpdate>) -> Option<(PlanTree<Resource>, AtomEpochs)> {
+fn parsed_tree(events: Vec<AppUpdate>) -> Option<(PlanTree<Atom>, AtomEpochs)> {
     let mut tree = None;
     let mut atom_epoch = None;
     for event in events {
@@ -434,7 +435,7 @@ type AtomEpochs = HashMap<usize, usize>;
 /// the nodes as this arena does, from the root down, so a node comes after
 /// its parent.
 fn tree_nodes<'tree>(
-    tree: &'tree PlanFlatTree<Resource>,
+    tree: &'tree PlanFlatTree<Atom>,
     atom_epoch: &AtomEpochs,
 ) -> Vec<TreeNode<'tree>> {
     let parent_of = tree.parent_of();
@@ -562,7 +563,7 @@ fn preview(events: Vec<AppUpdate>, told_no_at: Option<usize>) -> Result<Preview,
             let Ok(PlanFlatTreeNode::Leaf { node: atom, .. }) = tree.get(index) else {
                 return Err(NoPreview::Lacks("the atom of a change"));
             };
-            Ok(previewed_change(index, atom, &change))
+            Ok(previewed_change(index, &atom.resource, &change))
         })
         .collect::<Result<_, _>>()?;
     Ok(Preview {
@@ -666,6 +667,12 @@ impl Server {
             and its `meta`, the `id`, `requires`, `required_by` and `handlers` the plan gives it. \
             An atom has the `atom` itself and the `epoch` it runs in, and both are null \
             for a branch. \
+            The `atom` holds its `key`, which says what the atom is on the machine, \
+            as `apt:curl` or `file.mode:/etc/motd`, its `paths`, the path of each plan item \
+            that declares it, as `web/nginx/conf`, and its `resource`, what the plan asks. \
+            The `key` and the `paths` name the atom: they are the same on every run \
+            of one plan, and an item added or dropped changes no other atom's. \
+            An `index` is the same only while the plan makes the same tree. \
             The run only parses: it probes nothing and runs no operation. \
             Changes nothing a plan manages. \
             What reaching the machine does, by the way. \
@@ -900,12 +907,13 @@ mod tests {
     /// The events of a run over a plan of two epochs and one atom, the
     /// file `/srv/www` held absent, with `rest` after its tree.
     fn probed(rest: Vec<AppUpdate>) -> Vec<AppUpdate> {
+        let resource = Resource::File(FileResource::Absent {
+            path: FilePath::new("/srv/www"),
+            sudo: false,
+        });
         let atom = PlanTree::Leaf {
             meta: PlanMeta::default(),
-            node: Resource::File(FileResource::Absent {
-                path: FilePath::new("/srv/www"),
-                sudo: false,
-            }),
+            node: Atom::of(resource, "www".parse().expect("the test's path is one")),
         };
         let mut events = vec![
             AppUpdate::ResourcesNode {

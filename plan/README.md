@@ -30,6 +30,8 @@ An `id` is an [`ItemId`](src/path.rs): the letters `a` to `z` and `A` to `Z`, di
 
 The atoms of one item share its path. `item_atoms` says of each leaf of a planned tree which atom of which item it is: the item's path, and the atom's place among the item's atoms.
 
+`name_atoms` gives each atom of a tree of atoms its names, as an [`Atom`](src/atom.rs): its key, the path of each item that declares it, and its resource. The tree keeps its shape. It is the tree the worker sends.
+
 ## Resource modules
 
 `src/resource.rs` is the dispatch table - adding a resource means an arm here plus the pieces in [`lusid-resource`](../resource).

@@ -356,7 +356,7 @@ fn leaf_label(app: &AppView, index: usize) -> String {
 }
 
 /// Count leaves in any `lusid_tree::Tree`. Works on `PlanTree<ResourceParams>`,
-/// `PlanTree<Resource>`, and `PlanTree<Operation>` since they all alias to
+/// `PlanTree<Atom>`, and `PlanTree<Operation>` since they all alias to
 /// `Tree<N, PlanMeta>`.
 fn count_tree_leaves<N, M>(tree: &Tree<N, M>) -> usize {
     match tree {
@@ -382,20 +382,21 @@ mod tests {
     use super::*;
     use lusid_apply_stdio::{AppUpdate, RunError, SourcePosition, SourceSpan};
     use lusid_operation::operations::file::FilePath;
-    use lusid_plan::{PlanMeta, PlanTree};
+    use lusid_plan::{Atom, PlanMeta, PlanTree};
     use lusid_resource::{
         Resource, ResourceChange, ResourceParams, ResourceState,
         apt::{AptChange, AptParams},
         file::{FileResource, FileState},
     };
 
-    fn resource_leaf(path: &str) -> PlanTree<Resource> {
+    fn resource_leaf(path: &str) -> PlanTree<Atom> {
+        let resource = Resource::File(FileResource::Present {
+            path: FilePath::new(path),
+            sudo: false,
+        });
         PlanTree::Leaf {
             meta: PlanMeta::default(),
-            node: Resource::File(FileResource::Present {
-                path: FilePath::new(path),
-                sudo: false,
-            }),
+            node: Atom::of(resource, "item".parse().expect("the test's path is one")),
         }
     }
 
