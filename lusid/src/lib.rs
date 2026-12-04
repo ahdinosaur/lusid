@@ -8,6 +8,7 @@
 mod config;
 mod embedded;
 mod tui;
+mod worker;
 
 use std::{
     borrow::Cow,
@@ -35,9 +36,11 @@ use lusid_vm::{Vm, VmError, VmOptions};
 use thiserror::Error;
 use tokio::io::AsyncReadExt;
 
+pub use crate::config::DEFAULT_LOG;
 use crate::config::{Config, ConfigError, MachineConfig};
 use crate::embedded::EmbeddedError;
 use crate::tui::{TuiError, is_tty_stdout, plain, tui};
+use crate::worker::WorkerFailure;
 
 /// Parsed CLI. The `lusid-apply` worker is baked into this binary at build
 /// time for each supported target arch (see [`crate::embedded`] /
@@ -264,6 +267,17 @@ pub enum AppError {
     NeedsYesForNonTty,
 }
 
+impl AppError {
+    /// The code `lusid` exits with for this error: a worker's failure gives
+    /// `WorkerFailure::exit_code`, and every other error gives 1.
+    pub fn exit_code(&self) -> i32 {
+        match self {
+            AppError::Tui(TuiError::Worker(failure)) => failure.exit_code(),
+            _ => 1,
+        }
+    }
+}
+
 /// Resolve the config path (CLI flag → `LUSID_CONFIG` env → CWD → `.`) and
 /// load `lusid.toml` from it.
 pub async fn get_config(cli: &Cli) -> Result<Config, AppError> {
@@ -474,17 +488,29 @@ async fn cmd_local_apply(
         command.args(["--params", &params_json]);
     }
 
-    let output = command.output().await?;
-
-    let wait = Box::pin(async move {
-        output.status.await?;
-        Ok::<_, CommandError>(())
-    });
     let subcommand = if parse_only {
         "local parse"
     } else {
         "local apply"
     };
+    run_local_worker(command, subcommand, use_tui).await
+}
+
+/// Start the worker `command` names on this machine, render its stream to
+/// its end, and fail with a [`WorkerFailure`] when it ended any way but
+/// cleanly.
+async fn run_local_worker(
+    mut command: Command,
+    subcommand: &str,
+    use_tui: bool,
+) -> Result<(), AppError> {
+    let output = command.output().await?;
+
+    let wait = Box::pin(async move {
+        let status = output.status.await?;
+        WorkerFailure::from_status(status)?;
+        Ok::<_, TuiError>(())
+    });
     if use_tui {
         tui(subcommand, output.stdin, output.stdout, output.stderr, wait).await?;
     } else {
@@ -1332,6 +1358,40 @@ mod tests {
     fn resolve_identity_returns_none_when_home_unset() {
         let resolved = resolve_identity_path_with_home(None, None, |_| true);
         assert!(resolved.is_none());
+    }
+
+    /// How long a stand-in worker may take. Each ends at once, so only a
+    /// wait that hangs meets it.
+    const STAND_IN_BUDGET: Duration = Duration::from_secs(300);
+
+    #[tokio::test]
+    async fn local_worker_exit_maps_to_lusid_exit_code() {
+        // A shell stands in for the worker, and ends each way a worker can:
+        // the four codes `lusid-apply` gives, the code of a Rust panic, and
+        // a signal.
+        let cases = [
+            ("exit 0", None),
+            ("exit 1", Some(1)),
+            ("exit 2", Some(2)),
+            ("exit 130", Some(130)),
+            ("exit 101", Some(101)),
+            ("kill -TERM $$", Some(128 + 15)),
+        ];
+        for (script, expected) in cases {
+            let mut command = Command::new("sh");
+            command.args(["-c", script]);
+            let run = run_local_worker(command, "local apply", false);
+            let exit_code = tokio::time::timeout(STAND_IN_BUDGET, run)
+                .await
+                .expect("the stand-in worker ended")
+                .err()
+                .map(|error| error.exit_code());
+            assert_eq!(exit_code, expected, "a worker that ends by `{script}`");
+        }
+
+        // No process on this machine ends with no status, so no stand-in
+        // can: the failure is made by hand.
+        assert_eq!(WorkerFailure::NoStatus.exit_code(), 1);
     }
 
     #[test]

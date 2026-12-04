@@ -26,6 +26,16 @@ build-lusid-apply:
   cargo build -p lusid-apply --target aarch64-unknown-linux-gnu --release
   cp ./target/aarch64-unknown-linux-gnu/release/lusid-apply {{ LUSID_APPLY_BINARIES_DIR }}/lusid-apply-aarch64
 
+# Run the whole test suite, the tests that run the `lusid` binary included.
+# Builds `lusid-apply` from the code as it stands, for this machine alone,
+# and embeds it in the `lusid` under test straight from cargo's output
+# (`LUSID_APPLY_NATIVE_BINARY` in `lusid/build.rs`). Needs no cross
+# compiler. Extra arguments go to `cargo test`, e.g. `just test plan_mistake`
+# for the tests with that in their name.
+test *args:
+  cargo build -p lusid-apply --locked
+  env -u LUSID_APPLY_BINARIES_DIR LUSID_APPLY_NATIVE_BINARY={{ justfile_directory() }}/target/debug/lusid-apply cargo test --workspace --all-features --locked {{ args }}
+
 # -----------------------------------------------------------------------------
 # Example: examples/nginx-cluster
 #

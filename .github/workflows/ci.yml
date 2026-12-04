@@ -75,8 +75,13 @@ jobs:
         with:
           shared-key: test
 
-      - name: cargo test
-        run: cargo test --workspace --all-features --locked
+      - name: Install just
+        run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends just
+
+      # Builds the `lusid-apply` worker for this runner first, which the
+      # tests that run the `lusid` binary need (see the justfile).
+      - name: just test
+        run: just test
 
   fmt:
     name: Format

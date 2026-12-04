@@ -138,7 +138,7 @@ The on-change phase's ordering inside K means handlers fire strictly after the r
 - Run apply binary (manual):
   - `cargo run -p lusid-apply -- --root <root> --plan <path/to/plan.lusid> --log info --params '{"k":"v"}'`
 - Run tests:
-  - `cargo test`
+  - `just test` (builds the worker for this machine first; the tests that run the `lusid` binary fail under a plain `cargo test`)
 - Lint:
   - `cargo clippy --workspace --all-targets -- -D warnings`
 - Format:

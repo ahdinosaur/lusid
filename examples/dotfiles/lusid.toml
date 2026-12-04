@@ -8,7 +8,7 @@ log = "info"
 [machines.localhost]
 hostname = "localhost"
 arch = "x86-64"
-os = { type = "linux", linux = "debian" }
+os = { type = "linux", linux = "debian", debian = 13 }
 plan = "./dotfiles.lusid"
 # The plan reads `system.user.home` directly, so no params are needed -
 # `lusid local apply` drops symlinks under whatever `$HOME` the invoking

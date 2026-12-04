@@ -38,3 +38,4 @@ vt100.workspace = true
 [dev-dependencies]
 lusid-operation = { path = "../operation", version = "0.2" }
 lusid-resource = { path = "../resource", version = "0.2" }
+tempfile = "3"

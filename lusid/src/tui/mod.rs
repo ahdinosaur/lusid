@@ -54,6 +54,7 @@ use tokio::{
 };
 
 use crate::tui::palette::{Badge, rollup};
+use crate::worker::WorkerFailure;
 
 /// True if the current process's stdout is connected to a terminal. The CLI
 /// pairs this with `--no-tui` to choose between [`tui`] and [`plain`]: the
@@ -85,6 +86,9 @@ pub enum TuiError {
 
     #[error("ssh failed: {0}")]
     Ssh(#[from] SshError),
+
+    #[error(transparent)]
+    Worker(#[from] WorkerFailure),
 
     #[error("failed to join task: {0}")]
     TaskJoin(#[from] tokio::task::JoinError),

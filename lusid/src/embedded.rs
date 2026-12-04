@@ -1,7 +1,8 @@
 //! Embedded `lusid-apply` binaries, keyed by target arch.
 //!
-//! At build time, [`build.rs`](../../build.rs) copies prebuilt `lusid-apply`
-//! binaries for each supported worker arch into `OUT_DIR` and emits
+//! At build time, [`build.rs`](../../build.rs) copies the prebuilt
+//! `lusid-apply` binaries it finds into `OUT_DIR`, one per worker arch (its
+//! header says where it looks), and emits
 //! `cargo:rustc-cfg=embedded_apply_<arch>` for the arches it found. This
 //! module guards the `include_bytes!` calls behind those cfgs so a dev build
 //! with no env vars set compiles without needing placeholder files.

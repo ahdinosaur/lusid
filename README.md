@@ -212,6 +212,8 @@ The example recipes (e.g. `just nginx-cluster-apply-a`) chain both steps.
 
 You get one binary at `./target/release/lusid`. The worker is extracted to `~/.cache/lusid/lusid-apply/<version>/<arch>/` on first `local apply`, and streamed over SFTP for `dev apply` / `remote apply`.
 
+Run the tests with `just test`. It builds the worker for your machine alone, so it needs no cross-compile toolchain.
+
 ## Related projects
 
 - [comtrya](https://github.com/comtrya/comtrya)

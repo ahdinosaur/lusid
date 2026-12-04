@@ -16,6 +16,10 @@ use toml::Value;
 
 use crate::Cli;
 
+/// The log level where neither `--log`, `LUSID_LOG` nor `lusid.toml` gives
+/// one.
+pub const DEFAULT_LOG: &str = "error";
+
 #[derive(Error, Debug)]
 pub enum ConfigError {
     #[error("lusid config not found at: {path}")]
@@ -105,7 +109,7 @@ impl Config {
 
         let machines = Self::resolve_machines(machines, &path)?;
 
-        let log = cli.log.clone().or(log).unwrap_or("error".into());
+        let log = cli.log.clone().or(log).unwrap_or(DEFAULT_LOG.into());
 
         Ok(Config {
             path,

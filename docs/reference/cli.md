@@ -85,7 +85,20 @@ Manage age-encrypted secrets in the project's `secrets/` directory. See the [sec
 
 ## Exit codes
 
+`local apply` and `local parse` exit as their `lusid-apply` worker does:
+
 | Code | When |
 | --- | --- |
-| `0` | Apply succeeded (or no-op). |
-| non-zero | Any error: bad config, plan load error, apply failure, lookup miss, etc. |
+| `0` | The apply or the parse succeeded. An apply that changed nothing counts. |
+| `1` | The plan, or what it targets, is wrong: a plan that does not load or validate, a dependency cycle, a missing secret, a bad host path, a resource that cannot be prepared, a probe or an operation that failed. |
+| `2` | The environment is wrong: lusid's own directories or its HTTP client cannot be set up, the system cannot be inspected, the params are not valid, an operation's output cannot be read, or the worker's own output cannot be written. |
+| `130` | The run was aborted at a per-epoch confirm: the operator said no, or the worker got no answer it could read. Epochs applied before it stay applied. |
+| `128 + n` | Signal `n` ended the worker, e.g. `143` for `SIGTERM`. A worker ended by `SIGINT` gives `130` too. |
+| any other | The worker's own code, passed on as it is, e.g. `101` when the worker panicked. |
+
+Every other failure exits `1`: a config that does not load, no machine for this host, a worker that cannot be started or that ends with no exit status, an SSH connection that fails, a `secrets` command that fails. A command line lusid cannot read exits `2`.
+
+Two cases exit `0` over a worker that did not succeed:
+
+- `dev apply`, `remote apply` and their `parse` commands do not report their worker's exit.
+- Quitting the TUI with `q` before the worker has ended.
