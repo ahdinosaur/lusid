@@ -13,6 +13,8 @@ use std::{
 };
 use url::Url;
 
+use crate::path::PlanPath;
+
 /// Location of a plan source. `PlanId::Git` is declared but not yet wired through the
 /// store (see the `From<PlanId> for StoreItemId` impl below).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -88,50 +90,66 @@ impl From<PlanId> for SourceId {
 /// Identifier for any node in a planned tree.
 ///
 /// - `Plan` - the root of a plan.
-/// - `PlanItem` - a plan item declared with a user-authored `id`. Scoped by
-///   `(scope_path, plan_id, item_id)`: `scope_path` is the chain of outer
-///   invocation ids when this item lives inside a nested plan, empty at the
-///   top level. Two invocations of the same subplan get different
-///   `scope_path` values so their inner item ids don't collide.
-/// - `SubItem` - an id minted *inside* a resource's expansion (e.g. the `"file"` id used
-///   by `file` to order mode/user/group atoms). Scoped by a fresh `cuid2` so the
-///   inner ids can never collide across resources.
+/// - `PlanItem` - a plan item, by its `path` and the plan file it stands in.
+///   Two calls of one nested plan give its items different paths, so their
+///   ids don't collide.
+/// - `SubItem` - an id a resource gives one of its own parts (e.g. the
+///   `"file"` id used by `file` to order mode/user/group atoms), kept apart
+///   from the same id elsewhere by its `scope`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum PlanNodeId {
     Plan(PlanId),
     PlanItem {
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        scope_path: Vec<String>,
+        path: PlanPath,
         plan_id: PlanId,
-        item_id: String,
     },
     SubItem {
-        scope_id: String,
+        scope: SubItemScope,
         item_id: String,
     },
+}
+
+/// What the ids a resource gives its own parts are scoped by. A scope is
+/// built from the item's path alone, so two runs of one plan give every id
+/// the same scope.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum SubItemScope {
+    /// The atoms of the plan item at this path.
+    Atoms(PlanPath),
+    /// The operations of one atom's change.
+    Operations(ItemAtom),
+}
+
+/// One atom of a plan item.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct ItemAtom {
+    /// The item's path, which is the path of each of its atoms.
+    pub path: PlanPath,
+    /// Which of the item's atoms this is, counted from 0 in the order the
+    /// item expands into them.
+    pub nth: usize,
 }
 
 impl Display for PlanNodeId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             PlanNodeId::Plan(id) => write!(f, "Plan({id})"),
-            PlanNodeId::PlanItem {
-                scope_path,
-                plan_id,
-                item_id,
-            } => {
-                if scope_path.is_empty() {
-                    write!(f, "PlanItem(plan = {plan_id}, item = {item_id})")
-                } else {
-                    write!(
-                        f,
-                        "PlanItem(scope = {scope}, plan = {plan_id}, item = {item_id})",
-                        scope = scope_path.join("/"),
-                    )
-                }
+            PlanNodeId::PlanItem { path, plan_id } => {
+                write!(f, "PlanItem(path = {path}, plan = {plan_id})")
             }
-            PlanNodeId::SubItem { scope_id, item_id } => {
-                write!(f, "SubItem(scope = {scope_id}, item = {item_id})")
+            PlanNodeId::SubItem { scope, item_id } => {
+                write!(f, "SubItem(scope = {scope}, item = {item_id})")
+            }
+        }
+    }
+}
+
+impl Display for SubItemScope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SubItemScope::Atoms(path) => write!(f, "atoms of {path}"),
+            SubItemScope::Operations(ItemAtom { path, nth }) => {
+                write!(f, "operations of atom {nth} of {path}")
             }
         }
     }
@@ -142,47 +160,39 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
-    /// Items in two invocations of the same subplan are distinct ids when
-    /// the outer invocations declared different `id`s. This is what stops
-    /// `compute_epochs` from rejecting the dependency graph as a duplicate.
-    #[test]
-    fn scope_path_differentiates_subplan_invocations() {
-        let plan_id = PlanId::Path(PathBuf::from("nginx.lusid"));
-        let invocation_a = PlanNodeId::PlanItem {
-            scope_path: vec!["nginx-grafana".to_string()],
-            plan_id: plan_id.clone(),
-            item_id: "package".to_string(),
-        };
-        let invocation_b = PlanNodeId::PlanItem {
-            scope_path: vec!["nginx-prometheus".to_string()],
-            plan_id,
-            item_id: "package".to_string(),
-        };
-        assert_ne!(invocation_a, invocation_b);
+    fn plan_item(path: &str) -> PlanNodeId {
+        PlanNodeId::PlanItem {
+            path: path.parse().expect("the test's path is one"),
+            plan_id: PlanId::Path(PathBuf::from("nginx.lusid")),
+        }
     }
 
-    /// Display omits the scope clause at the top level to keep the common
-    /// case unchanged; scoped ids print the path joined by `/`.
     #[test]
-    fn display_includes_scope_path_only_when_nested() {
-        let plan_id = PlanId::Path(PathBuf::from("nginx.lusid"));
-        let top_level = PlanNodeId::PlanItem {
-            scope_path: Vec::new(),
-            plan_id: plan_id.clone(),
-            item_id: "package".to_string(),
-        };
-        let nested = PlanNodeId::PlanItem {
-            scope_path: vec!["outer".to_string(), "inner".to_string()],
-            plan_id,
-            item_id: "package".to_string(),
-        };
+    fn display_gives_a_plan_item_its_written_path() {
         assert_eq!(
-            top_level.to_string(),
-            "PlanItem(plan = Path(nginx.lusid), item = package)"
+            plan_item("outer/inner/package").to_string(),
+            "PlanItem(path = outer/inner/package, plan = Path(nginx.lusid))"
         );
+    }
+
+    #[test]
+    fn display_says_whose_parts_a_sub_item_s_scope_holds() {
+        let path: PlanPath = "web/conf".parse().expect("the test's path is one");
+        let atom = PlanNodeId::SubItem {
+            scope: SubItemScope::Atoms(path.clone()),
+            item_id: "file".into(),
+        };
         assert_eq!(
-            nested.to_string(),
-            "PlanItem(scope = outer/inner, plan = Path(nginx.lusid), item = package)"
+            atom.to_string(),
+            "SubItem(scope = atoms of web/conf, item = file)"
+        );
+        let operation = PlanNodeId::SubItem {
+            scope: SubItemScope::Operations(ItemAtom { path, nth: 1 }),
+            item_id: "write".into(),
+        };
+        assert_eq!(
+            operation.to_string(),
+            "SubItem(scope = operations of atom 1 of web/conf, item = write)"
         );
     }
 }

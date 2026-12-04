@@ -61,6 +61,33 @@ An item with no `id` is an error that names the plan file and the item's place, 
 
 Any other field is an error that names it and points at its value, so `require:` written for `requires:` stops the plan instead of ordering nothing. The same holds inside `on_change`, where `id`, `requires` and `required_by` each have an error of their own.
 
+### What an `id` may hold
+
+An `id` is one or more of the letters `a` to `z` and `A` to `Z`, digits, `-` and `_`, and it starts with a letter or a digit: `nginx-conf`, `state_dir`, `named-Alice`.
+
+Any other `id` is an error at the `id`'s place: an empty one, one that starts with `-` or `_`, and one that holds a space, a `.`, a `/`, a `:` or any other character. An entry of `requires` or `required_by` names an `id`, so it is held to the same rule, at its own place.
+
+### Paths
+
+Every atom has a path, which says where it is declared: the ids of the plan calls above it, from the root plan down, then the `id` of its item. Written as one string, a path is those ids joined by `/`.
+
+```yaml
+# The root plan.
+- module: "./web.lusid"
+  id: "web"
+
+# web.lusid
+- module: "@resource/file"
+  id: "conf"
+  params: { state: "present", path: "/etc/nginx/nginx.conf", mode: 0o644 }
+```
+
+- The file's two atoms, its content and its mode, both have the path `web/conf`: the atoms of one item share its path.
+- The call has a path too, `web`.
+- An item of the root plan has its `id` alone as its path.
+- No `id` holds a `/`, so a written path reads one way.
+- A path holds no position. Dropping an item by a condition, or adding one, changes the path of no other atom, and two runs of one plan give every atom the same path.
+
 ## Module forms
 
 | Prefix | Resolution |

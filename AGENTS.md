@@ -72,7 +72,7 @@ Implementation notes:
 - Both resources accept an opt-in `sudo: true` flag (default `false`). When set, the write/symlink/remove and any follow-up chmod/chown shell out under `sudo -n` so a `local apply` can land target paths under `/etc/`, `/var/`, etc. without an external stage-and-install workaround. State probes also run under `sudo -n` when the flag is set (via `resource/src/probe.rs`), so paths whose parent the operator can't traverse (e.g. `/etc/sudoers.d/` at `0750 root:root`) are still observable. See `operation/src/sudo.rs` for the shared apply-side shell-out helpers and `resource/src/probe.rs` for the probe-side equivalents.
 
 ### Causality IDs must be unique
-`compute_epochs` fails on duplicate IDs across leaves/branches. Any new code generating ids should avoid collisions (or scope them like `map_plan_subitems()` does by minting a `scope_id`).
+`compute_epochs` fails on duplicate IDs across leaves/branches. No id in a planned tree is random: two runs of one plan give the same tree. New code that gives a node an id builds it from the item's path (`PlanPath` in `plan/src/path.rs`), as `map_plan_subitems()` does with the `SubItemScope` its caller hands it: the atoms of an item are scoped by the item's path, and the operations of an atom by that path and the atom's place among the item's atoms.
 
 ### Streaming output protocol
 `lusid-apply` emits **newline-delimited JSON** `AppUpdate` messages to stdout.

@@ -31,10 +31,12 @@ mod id;
 mod load;
 mod model;
 mod operation;
+mod path;
 mod resource;
 mod tree;
 
-pub use crate::id::{PlanId, PlanNodeId};
+pub use crate::id::{ItemAtom, PlanId, PlanNodeId, SubItemScope};
+pub use crate::path::{ItemId, ItemIdError, PlanPath, PlanPathError};
 pub use crate::tree::*;
 use crate::{
     eval::{EvalError, evaluate},
@@ -127,14 +129,14 @@ pub async fn plan(
     Ok(tree)
 }
 
-/// Recurse into a plan, producing its item subtrees. `scope_path` accumulates
-/// the chain of outer invocation ids when descending into nested plan
-/// invocations - empty at the top-level call, one element deeper per nesting.
-/// Items inside this plan inherit `scope_path` for their PlanNodeId so two
-/// invocations of the same subplan don't collide on their inner item ids.
+/// Recurse into a plan, producing its item subtrees. `calls` holds the ids
+/// of the plan calls that reach this plan from the root, outermost first -
+/// empty at the top-level call, one element deeper per nesting. Each item's
+/// path is `calls` and then its own id, so two invocations of the same
+/// subplan don't collide on their inner item ids.
 async fn plan_recursive(
     plan_id: PlanId,
-    scope_path: &[String],
+    calls: &[ItemId],
     params_value: Option<Spanned<Value>>,
     ctx: &ParamsContext,
     store: &mut Store,
@@ -170,7 +172,7 @@ async fn plan_recursive(
     let mut resources = Vec::with_capacity(plan_items.len());
     for plan_item in plan_items {
         let node = Box::pin(plan_item_to_resource(
-            plan_item, &plan_id, scope_path, ctx, store, system,
+            plan_item, &plan_id, calls, ctx, store, system,
         ))
         .await?;
         resources.push(node);
@@ -235,15 +237,15 @@ impl PlanItemToResourceError {
 /// [`ResourceParams`]; every other module name is treated as a path relative to the
 /// parent plan and recursed into as a branch.
 ///
-/// `scope_path` is the chain of outer invocation ids of the current plan
-/// (empty at the top level). It's used to scope this item's PlanNodeId so
-/// items inside two invocations of the same subplan don't collide. When
-/// this item is itself a nested-plan invocation, its id is appended before
-/// recursing so the inner items pick up the deeper scope.
+/// `calls` holds the ids of the plan calls that reach the current plan
+/// (empty at the top level). This item's path is `calls` and then its own
+/// id, and a `requires` or `required_by` entry names the sibling at `calls`
+/// and then that id. When this item is itself a nested-plan invocation, its
+/// path is the `calls` of the plan it invokes.
 async fn plan_item_to_resource(
     plan_item: Spanned<crate::model::PlanItem>,
     current_plan_id: &PlanId,
-    scope_path: &[String],
+    calls: &[ItemId],
     ctx: &ParamsContext,
     store: &mut Store,
     system: &System,
@@ -277,30 +279,17 @@ async fn plan_item_to_resource(
         parse_on_change(on_change)?
     };
 
-    let item_id = item_id.into_inner();
-    let id = Some(PlanNodeId::PlanItem {
-        scope_path: scope_path.to_vec(),
+    let item_at = |id: Spanned<ItemId>| PlanNodeId::PlanItem {
+        path: PlanPath::new(calls, id.into_inner()),
         plan_id: current_plan_id.clone(),
-        item_id: item_id.clone(),
+    };
+    let path = PlanPath::new(calls, item_id.into_inner());
+    let id = Some(PlanNodeId::PlanItem {
+        path: path.clone(),
+        plan_id: current_plan_id.clone(),
     });
-    let requires = requires
-        .into_iter()
-        .map(|v| v.into_inner())
-        .map(|item_id| PlanNodeId::PlanItem {
-            scope_path: scope_path.to_vec(),
-            plan_id: current_plan_id.clone(),
-            item_id,
-        })
-        .collect();
-    let required_by = required_by
-        .into_iter()
-        .map(|v| v.into_inner())
-        .map(|item_id| PlanNodeId::PlanItem {
-            scope_path: scope_path.to_vec(),
-            plan_id: current_plan_id.clone(),
-            item_id,
-        })
-        .collect();
+    let requires = requires.into_iter().map(item_at).collect();
+    let required_by = required_by.into_iter().map(item_at).collect();
 
     if let Some(resource_module_id) = is_resource_module(&module) {
         let params = resource_module(resource_module_id, params_value, module.span())?;
@@ -314,16 +303,13 @@ async fn plan_item_to_resource(
             node: params,
         })
     } else {
-        let path = PathBuf::from(module.inner());
-        let plan_id = current_plan_id.join(path);
-        // Descending into a nested invocation: extend the scope chain with
-        // the invocation's id, so two invocations of one subplan give their
-        // items different scopes.
-        let mut child_scope = scope_path.to_vec();
-        child_scope.push(item_id);
+        let plan_id = current_plan_id.join(PathBuf::from(module.inner()));
+        // Descending into a nested invocation: its path is the calls of the
+        // plan it invokes, so two invocations of one subplan give their
+        // items different paths.
         let children = plan_recursive(
             plan_id.clone(),
-            &child_scope,
+            path.ids(),
             params_value,
             ctx,
             store,
@@ -367,4 +353,250 @@ fn parse_on_change(
         out.push(op);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use rimu::SourceId;
+    use rimu_interop::to_rimu;
+
+    use lusid_causality::{CausalityMeta, CausalityTree};
+    use lusid_resource::Resource;
+    use lusid_system::{Arch, Hostname, Linux, Os, User};
+    use lusid_tree::FlatTree;
+
+    use super::*;
+
+    /// The root plan: an item a condition drops, a call of `outer.lusid`,
+    /// and an item after both.
+    const ROOT_PLAN: &str = r#"name: "scratch"
+version: "0.1.0"
+
+params:
+  extra:
+    type: "boolean"
+
+setup: (params, system) =>
+  - if params.extra
+    then
+      module: "@resource/directory"
+      id: "extra"
+      params:
+        state: "present"
+        path: "/scratch/extra"
+    else null
+
+  - module: "./outer.lusid"
+    id: "web"
+
+  - module: "@resource/directory"
+    id: "data"
+    params:
+      state: "present"
+      path: "/scratch/data"
+"#;
+
+    const OUTER_PLAN: &str = r#"name: "outer"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "./inner.lusid"
+    id: "nginx"
+"#;
+
+    /// A file item that sets a mode, so it makes two atoms.
+    const INNER_PLAN: &str = r#"name: "inner"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/file"
+    id: "conf"
+    params:
+      state: "present"
+      path: "/scratch/nginx.conf"
+      mode: 0o644
+"#;
+
+    const THREE_PLANS: [(&str, &str); 3] = [
+        ("plan.lusid", ROOT_PLAN),
+        ("outer.lusid", OUTER_PLAN),
+        ("inner.lusid", INNER_PLAN),
+    ];
+
+    /// Plan `plan.lusid` of `files` in a fresh directory, with `params`
+    /// where the plan declares any. The system is a fixed one, which no
+    /// plan here reads.
+    async fn planned(
+        files: &[(&str, &str)],
+        params: Option<serde_json::Value>,
+    ) -> Result<PlanTree<ResourceParams>, PlanError> {
+        let dir = tempfile::TempDir::new().expect("create the scratch plan directory");
+        for (name, source) in files {
+            std::fs::write(dir.path().join(name), source).expect("write a plan file");
+        }
+        let system = System {
+            hostname: Hostname::from("scratch".to_string()),
+            arch: Arch::X86_64,
+            os: Os::Linux(Linux::Debian { version: 13 }),
+            user: User {
+                name: "scratch".into(),
+                home: "/home/scratch".into(),
+                primary_group: "scratch".into(),
+            },
+        };
+        plan(
+            PlanId::Path(dir.path().join("plan.lusid")),
+            params.map(|params| {
+                to_rimu(params, SourceId::empty()).expect("the test's params convert")
+            }),
+            &ParamsContext::new(dir.path()),
+            &mut Store::new(&dir.path().join("cache")),
+            &system,
+        )
+        .await
+    }
+
+    /// The atoms of [`THREE_PLANS`], each item expanded under its own
+    /// branch as the worker expands it, with `extra` as given.
+    async fn atoms(extra: bool) -> PlanTree<Resource> {
+        let params = planned(&THREE_PLANS, Some(serde_json::json!({ "extra": extra })))
+            .await
+            .expect("the three plans have no mistake");
+        fn expand(tree: PlanTree<ResourceParams>) -> PlanTree<Resource> {
+            match tree {
+                PlanTree::Branch { meta, children } => {
+                    PlanTree::branch(meta, children.into_iter().map(expand))
+                }
+                PlanTree::Leaf { meta, node } => {
+                    let path = meta.item_path().expect("a leaf is a plan item").clone();
+                    let scope = SubItemScope::Atoms(path);
+                    let atoms = map_plan_subitems(scope, node, |params| {
+                        params.resources(std::path::Path::new("/scratch/secrets"))
+                    });
+                    PlanTree::branch(meta, atoms)
+                }
+            }
+        }
+        expand(params)
+    }
+
+    /// Each atom of `tree` by its `Display`, with the item atom it is.
+    fn atoms_by_name(tree: &PlanTree<Resource>) -> BTreeMap<String, ItemAtom> {
+        let item_atoms = item_atoms(tree);
+        let flat = FlatTree::from(tree.clone());
+        flat.nodes_indexed()
+            .filter_map(|(index, node)| match node {
+                lusid_tree::FlatTreeNode::Leaf { node, .. } => {
+                    Some((node.to_string(), item_atoms[&index].clone()))
+                }
+                lusid_tree::FlatTreeNode::Branch { .. } => None,
+            })
+            .collect()
+    }
+
+    fn written_paths(atoms: &BTreeMap<String, ItemAtom>) -> BTreeMap<&str, String> {
+        atoms
+            .iter()
+            .map(|(name, atom)| (name.as_str(), atom.path.to_string()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn an_atom_two_plan_calls_deep_has_the_calls_ids_then_its_item_s_id_as_its_path() {
+        let atoms = atoms_by_name(&atoms(false).await);
+
+        assert_eq!(
+            written_paths(&atoms),
+            BTreeMap::from([
+                (
+                    "FilePresent(/scratch/nginx.conf)",
+                    "web/nginx/conf".to_string()
+                ),
+                (
+                    "FileMode(/scratch/nginx.conf, mode = 644)",
+                    "web/nginx/conf".to_string()
+                ),
+                ("DirectoryPresent(/scratch/data)", "data".to_string()),
+            ])
+        );
+        let ids = |name: &str| -> Vec<&str> {
+            atoms[name].path.ids().iter().map(ItemId::as_str).collect()
+        };
+        assert_eq!(
+            ids("FileMode(/scratch/nginx.conf, mode = 644)"),
+            ["web", "nginx", "conf"]
+        );
+    }
+
+    #[tokio::test]
+    async fn dropping_an_item_by_a_condition_leaves_the_path_of_every_other_atom_as_it_was() {
+        let with = atoms_by_name(&atoms(true).await);
+        let without = atoms_by_name(&atoms(false).await);
+
+        let mut kept = with.clone();
+        let dropped = kept
+            .remove("DirectoryPresent(/scratch/extra)")
+            .expect("the condition's item is planned when it holds");
+        assert_eq!(dropped.path.to_string(), "extra");
+        assert_eq!(kept, without);
+    }
+
+    #[tokio::test]
+    async fn an_atom_s_operations_take_the_same_scope_on_two_calls_and_another_than_its_sibling_s()
+    {
+        let first = atoms_by_name(&atoms(false).await);
+        let second = atoms_by_name(&atoms(false).await);
+        let scope = |atoms: &BTreeMap<String, ItemAtom>, name: &str| {
+            SubItemScope::Operations(atoms[name].clone())
+        };
+        let content = "FilePresent(/scratch/nginx.conf)";
+        let mode = "FileMode(/scratch/nginx.conf, mode = 644)";
+
+        assert_eq!(scope(&first, content), scope(&second, content));
+        assert_eq!(scope(&first, mode), scope(&second, mode));
+        assert_ne!(scope(&first, content), scope(&first, mode));
+        assert_eq!(first[content].path, first[mode].path);
+
+        // One inner id under each scope is two ids, so the operations of
+        // two atoms of one item never collide.
+        let write = |scope: SubItemScope| -> Option<PlanNodeId> {
+            let trees = map_plan_subitems(scope, (), |()| {
+                vec![CausalityTree::leaf(
+                    CausalityMeta::id("write".to_string()),
+                    (),
+                )]
+            });
+            match trees.into_iter().next() {
+                Some(PlanTree::Leaf { meta, .. }) => meta.id,
+                _ => None,
+            }
+        };
+        let content_write = write(scope(&first, content));
+        assert!(content_write.is_some());
+        assert_eq!(content_write, write(scope(&second, content)));
+        assert_ne!(content_write, write(scope(&first, mode)));
+    }
+
+    #[tokio::test]
+    async fn an_id_the_rule_refuses_is_a_plan_error_at_the_id_s_place() {
+        let source = r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/directory"
+    id: "web/data"
+    params:
+      state: "present"
+      path: "/scratch/data"
+"#;
+        let error = planned(&[("plan.lusid", source)], None)
+            .await
+            .expect_err("an id holds no `/`");
+
+        let span = error.span().expect("the error is placed in the plan file");
+        assert_eq!(&source[span.range()], "\"web/data\"");
+        assert!(error.to_string().contains("not '/'"), "{error}");
+    }
 }

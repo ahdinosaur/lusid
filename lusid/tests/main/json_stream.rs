@@ -2,7 +2,7 @@
 //! object per line, and nothing else is written there. `lusid`'s own log
 //! lines and the worker's are on stderr.
 
-use std::fs;
+use std::{fs, path::Path};
 
 use lusid_apply_stdio::{
     AppUpdate, AppView, LeafState, ResourcesNode, RunEnding, RunErrorKind, STREAM_VERSION,
@@ -420,6 +420,60 @@ fn json_stream_of_a_nested_plan_call_with_no_id_ends_with_a_plan_error_at_the_ca
     project.write_nested_plan("nested.lusid", NESTED_PLAN);
 
     assert_item_with_no_id_is_placed(&project);
+}
+
+/// A plan with a file item that sets a mode, so the item makes two atoms
+/// with an id of the resource's own between them, and a call of the nested
+/// plan `nested.lusid`. The file is at `path`.
+fn file_with_a_mode_and_a_nested_call_plan(path: &Path) -> String {
+    format!(
+        r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/file"
+    id: "conf"
+    params:
+      state: "present"
+      path: "{}"
+      mode: 0o644
+  - module: "nested.lusid"
+    id: "nested"
+"#,
+        path.display()
+    )
+}
+
+#[test]
+fn json_stream_of_two_parses_of_one_plan_sends_equal_resources_node_events() {
+    let project = ScratchProject::new();
+    project.write_plan(&file_with_a_mode_and_a_nested_call_plan(&project.target()));
+    project.write_nested_plan("nested.lusid", NESTED_PLAN);
+
+    // The events as the bytes on the wire say them, so nothing a reader
+    // skips is left out of the comparison.
+    let resources_nodes = |run: &Run| -> Vec<Value> {
+        run.stdout
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).expect("a line is JSON"))
+            .filter_map(|line| line["event"].get("ResourcesNode").cloned())
+            .collect()
+    };
+    let first = project.lusid(&["local", "parse", "--json"]);
+    let second = project.lusid(&["local", "parse", "--json"]);
+
+    assert_eq!(first.code, Some(0), "{first}");
+    assert_eq!(second.code, Some(0), "{second}");
+    let nodes = resources_nodes(&first);
+    assert_eq!(nodes.len(), 1, "one tree of atoms: {first}");
+    assert_eq!(nodes, resources_nodes(&second), "{first}\n{second}");
+
+    // The tree holds what a random scope would change: the file's own id,
+    // which its mode waits on, under a scope built from the item's path.
+    let tree = nodes[0].to_string();
+    let scoped = r#"{"SubItem":{"item_id":"file","scope":{"Atoms":"conf"}}}"#;
+    assert_eq!(tree.matches(scoped).count(), 2, "{first}");
+    assert!(tree.contains(r#""path":"nested/nothing""#), "{first}");
 }
 
 #[test]

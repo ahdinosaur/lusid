@@ -1,12 +1,13 @@
 //! Tree aliases and helpers for planned trees.
 
-use cuid2::create_id;
+use std::collections::BTreeMap;
+
 use lusid_causality::CausalityMeta;
 use lusid_operation::Operation;
 use lusid_tree::{FlatTree, FlatTreeNode, Tree};
 use serde::{Deserialize, Serialize};
 
-use crate::PlanNodeId;
+use crate::{ItemAtom, PlanNodeId, PlanPath, SubItemScope};
 
 /// A nested planned tree. Branch/leaf metadata carries [`PlanNodeId`] identifiers
 /// for dependency scheduling, plus any `on_change` handler operations parsed at
@@ -41,6 +42,15 @@ pub struct PlanMeta {
 }
 
 impl PlanMeta {
+    /// The path of the plan item this node is, where a plan item declared
+    /// it: a resource item's leaf or branch, or a plan call's branch.
+    pub fn item_path(&self) -> Option<&PlanPath> {
+        match &self.id {
+            Some(PlanNodeId::PlanItem { path, .. }) => Some(path),
+            _ => None,
+        }
+    }
+
     /// Drop handlers, returning the pure causality view of this meta.
     ///
     /// Used at every site that converts a `PlanTree`/`PlanFlatTree` to a
@@ -61,12 +71,15 @@ pub type PlanFlatTree<Node> = FlatTree<Node, PlanMeta>;
 pub type PlanFlatTreeNode<Node> = FlatTreeNode<Node, PlanMeta>;
 
 /// Expand a node into a set of child trees whose `CausalityMeta<String>` ids (e.g. the
-/// `"file"` id emitted by `file` to order mode/user/group atoms) are scoped under a
-/// fresh `cuid2` and rewrapped as [`PlanNodeId::SubItem`].
+/// `"file"` id emitted by `file` to order mode/user/group atoms) are scoped under
+/// `scope` and rewrapped as [`PlanNodeId::SubItem`].
 ///
-/// This is what keeps intra-resource ids unique across the whole plan: every call mints
-/// its own `scope_id`, so `"file"` from two different file resources can never collide.
+/// This is what keeps intra-resource ids unique across the whole plan: `"file"` from
+/// two different file resources stands under two scopes. The caller gives each
+/// expansion a scope no other has: [`SubItemScope::Atoms`] for the atoms of an item,
+/// [`SubItemScope::Operations`] for the operations of one atom.
 pub fn map_plan_subitems<Node, NextNode, MapFn, MapFnIter>(
+    scope: SubItemScope,
     node: Node,
     map: MapFn,
 ) -> impl Iterator<Item = PlanTree<NextNode>>
@@ -74,32 +87,71 @@ where
     MapFn: Fn(Node) -> MapFnIter,
     MapFnIter: IntoIterator<Item = Tree<NextNode, CausalityMeta<String>>>,
 {
-    let scope_id = create_id();
+    let scoped = move |item_id| PlanNodeId::SubItem {
+        scope: scope.clone(),
+        item_id,
+    };
     map(node).into_iter().map(move |tree| {
         tree.map_meta(|meta| PlanMeta {
-            id: meta.id.map(|item_id| PlanNodeId::SubItem {
-                scope_id: scope_id.clone(),
-                item_id,
-            }),
-            requires: meta
-                .requires
-                .into_iter()
-                .map(|item_id| PlanNodeId::SubItem {
-                    scope_id: scope_id.clone(),
-                    item_id,
-                })
-                .collect(),
-            required_by: meta
-                .required_by
-                .into_iter()
-                .map(|item_id| PlanNodeId::SubItem {
-                    scope_id: scope_id.clone(),
-                    item_id,
-                })
-                .collect(),
+            id: meta.id.map(&scoped),
+            requires: meta.requires.into_iter().map(&scoped).collect(),
+            required_by: meta.required_by.into_iter().map(&scoped).collect(),
             handlers: Vec::new(),
         })
     })
+}
+
+/// Each leaf of a planned tree as an atom of its plan item, by the arena
+/// index the leaf has under `lusid_tree::FlatTree::from` (pre-order, branches
+/// and leaves both taking a slot).
+///
+/// A leaf's item is the nearest node at or above it that a plan item
+/// declared: the branch its atoms were expanded under in a tree of atoms,
+/// the leaf itself in a tree of resource params. A leaf under no plan item
+/// has no entry, and a tree that [`plan`](crate::plan) made holds none.
+pub fn item_atoms<Node>(tree: &PlanTree<Node>) -> BTreeMap<usize, ItemAtom> {
+    struct Walk<'a> {
+        next_index: usize,
+        /// The item the walk is inside, and how many of its atoms it has
+        /// passed.
+        item: Option<(&'a PlanPath, usize)>,
+        atoms: BTreeMap<usize, ItemAtom>,
+    }
+
+    fn walk<'a, Node>(tree: &'a PlanTree<Node>, state: &mut Walk<'a>) {
+        let (Tree::Branch { meta, .. } | Tree::Leaf { meta, .. }) = tree;
+        let index = state.next_index;
+        state.next_index += 1;
+        let outer = meta.item_path().map(|path| state.item.replace((path, 0)));
+        match tree {
+            Tree::Leaf { .. } => {
+                if let Some((path, passed)) = &mut state.item {
+                    let atom = ItemAtom {
+                        path: path.clone(),
+                        nth: *passed,
+                    };
+                    state.atoms.insert(index, atom);
+                    *passed += 1;
+                }
+            }
+            Tree::Branch { children, .. } => {
+                for child in children {
+                    walk(child, state);
+                }
+            }
+        }
+        if let Some(outer) = outer {
+            state.item = outer;
+        }
+    }
+
+    let mut state = Walk {
+        next_index: 0,
+        item: None,
+        atoms: BTreeMap::new(),
+    };
+    walk(tree, &mut state);
+    state.atoms
 }
 
 #[cfg(test)]
@@ -121,9 +173,8 @@ mod tests {
 
     fn plan_item_id(item: &str) -> PlanNodeId {
         PlanNodeId::PlanItem {
-            scope_path: Vec::new(),
+            path: item.parse().expect("the test's path is one"),
             plan_id: PlanId::Path(PathBuf::from("test.lusid")),
-            item_id: item.to_string(),
         }
     }
 

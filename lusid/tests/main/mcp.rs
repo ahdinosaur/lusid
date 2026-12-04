@@ -409,7 +409,7 @@ fn the_plan_tree_tool_returns_the_tree_of_a_scratch_plan_and_leaves_the_target_a
     assert_eq!(nodes.len(), 3, "{run}");
     let branch = |index: usize, parent: Value, meta: Value| json!({ "index": index, "parent": parent, "meta": meta, "atom": null, "epoch": null });
     assert_eq!(nodes[0], branch(0, Value::Null, json!({})), "{run}");
-    let item_id = json!({ "id": { "PlanItem": { "item_id": "directory", "plan_id": { "Path": project.plan_file() } } } });
+    let item_id = json!({ "id": { "PlanItem": { "path": "directory", "plan_id": { "Path": project.plan_file() } } } });
     assert_eq!(nodes[1], branch(1, json!(0), item_id), "{run}");
     let atom = &nodes[2];
     assert_eq!(atom["index"], 2, "{run}");
@@ -421,7 +421,8 @@ fn the_plan_tree_tool_returns_the_tree_of_a_scratch_plan_and_leaves_the_target_a
         "{run}"
     );
     assert_eq!(
-        atom["meta"]["id"]["SubItem"]["item_id"], "directory",
+        atom["meta"]["id"],
+        json!({ "SubItem": { "scope": { "Atoms": "directory" }, "item_id": "directory" } }),
         "the atom's own id, as the stream holds it: {run}"
     );
 

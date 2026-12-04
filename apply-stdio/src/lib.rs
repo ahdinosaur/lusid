@@ -82,7 +82,7 @@ pub use reader::{StreamError, StreamReader};
 /// before would misread or refuse: an event added, or an event or a field
 /// renamed, removed or given another meaning. A [`StreamReader`] refuses an
 /// event it does not know, and skips a field it does not know.
-pub const STREAM_VERSION: u32 = 1;
+pub const STREAM_VERSION: u32 = 2;
 
 /// One line of the stream: an event, and its place in the run's stream.
 ///
@@ -1452,9 +1452,8 @@ mod tests {
         PlanTree::Branch {
             meta: PlanMeta {
                 id: Some(PlanNodeId::PlanItem {
-                    scope_path: Vec::new(),
+                    path: label.parse().expect("the test's id is one"),
                     plan_id: PlanId::Path(PathBuf::from("test.lusid")),
-                    item_id: label.into(),
                 }),
                 ..PlanMeta::default()
             },
@@ -2311,19 +2310,16 @@ mod tests {
     #[test]
     fn plan_item_meta_round_trips_through_resources_node() {
         let plan_item_id = PlanNodeId::PlanItem {
-            scope_path: Vec::new(),
+            path: "nginx-config".parse().expect("the test's id is one"),
             plan_id: PlanId::Path(PathBuf::from("test.lusid")),
-            item_id: "nginx-config".into(),
         };
         let upstream_id = PlanNodeId::PlanItem {
-            scope_path: Vec::new(),
+            path: "nginx-install".parse().expect("the test's id is one"),
             plan_id: PlanId::Path(PathBuf::from("test.lusid")),
-            item_id: "nginx-install".into(),
         };
         let downstream_id = PlanNodeId::PlanItem {
-            scope_path: Vec::new(),
+            path: "nginx-reload".parse().expect("the test's id is one"),
             plan_id: PlanId::Path(PathBuf::from("test.lusid")),
-            item_id: "nginx-reload".into(),
         };
         let plan_item_branch = PlanTree::Branch {
             meta: PlanMeta {

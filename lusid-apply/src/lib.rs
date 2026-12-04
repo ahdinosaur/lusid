@@ -22,7 +22,7 @@ use lusid_operation::{Operation, OperationApplyError};
 use lusid_params::ParamsContext;
 use lusid_plan::{
     self, PlanError, PlanFlatTree, PlanFlatTreeNode, PlanId, PlanMeta, PlanNodeId, PlanTree,
-    map_plan_subitems, plan,
+    SubItemScope, item_atoms, map_plan_subitems, plan,
 };
 use lusid_resource::{
     HostPathValidationError, Resource, ResourceChangeTrait, ResourcePrepareError,
@@ -453,10 +453,14 @@ async fn run(options: ApplyOptions) -> Result<bool, ApplyError> {
     let resources = resource_params_flat
         .map_tree(
             |node, meta| {
-                PlanTree::branch(
-                    meta,
-                    map_plan_subitems(node, |n| n.resources(secrets_dir_ref)),
-                )
+                let path = meta
+                    .item_path()
+                    .expect("every leaf of a planned tree is a plan item")
+                    .clone();
+                let atoms = map_plan_subitems(SubItemScope::Atoms(path), node, |n| {
+                    n.resources(secrets_dir_ref)
+                });
+                PlanTree::branch(meta, atoms)
             },
             |_index, _tree| async { Ok::<(), ApplyError>(()) },
         )
@@ -472,11 +476,21 @@ async fn run(options: ApplyOptions) -> Result<bool, ApplyError> {
     .await?;
     emit(AppUpdate::ResourcesComplete {}).await?;
 
+    // Which atom of which plan item each leaf is, by arena index: what the
+    // ids of an atom's operations are scoped by.
+    let item_atom_of = item_atoms(&atoms_nested);
+
     // Build the arena once. `FlatTree::from` walks in pre-order, matching
-    // `enumerate_atoms` below and the indices the consumer's `ResourcesTree`
-    // assigns when it folds the `ResourcesNode { index: 0, tree }` event
-    // above.
+    // `item_atoms` above, `enumerate_atoms` below and the indices the
+    // consumer's `ResourcesTree` assigns when it folds the
+    // `ResourcesNode { index: 0, tree }` event above.
     let atoms_flat: PlanFlatTree<Resource> = atoms_nested.clone().into();
+    debug_assert!(
+        item_atom_of
+            .keys()
+            .all(|&index| matches!(atoms_flat.get(index), Ok(PlanFlatTreeNode::Leaf { .. }))),
+        "`item_atoms` numbers the leaves as the arena does",
+    );
     let parent_of: HashMap<usize, usize> = atoms_flat.parent_of();
 
     // Tag each leaf with its arena index so the per-epoch loop can carry
@@ -588,8 +602,15 @@ async fn run(options: ApplyOptions) -> Result<bool, ApplyError> {
             .await?;
 
             if let Some(change) = change {
+                let item_atom = item_atom_of
+                    .get(&idx)
+                    .expect("every atom stands under the plan item that made it")
+                    .clone();
                 let scoped: Vec<PlanTree<Operation>> =
-                    map_plan_subitems(change, |c| c.operations()).collect();
+                    map_plan_subitems(SubItemScope::Operations(item_atom), change, |c| {
+                        c.operations()
+                    })
+                    .collect();
 
                 emit(AppUpdate::OperationsNode {
                     index: idx,

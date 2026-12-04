@@ -3069,9 +3069,8 @@ fn draw_placeholder(frame: &mut ratatui::Frame, area: Rect, text: &str) {
 /// anonymous root.
 fn plan_node_short_label(id: &PlanNodeId) -> String {
     match id {
-        PlanNodeId::PlanItem { item_id, .. } | PlanNodeId::SubItem { item_id, .. } => {
-            item_id.clone()
-        }
+        PlanNodeId::PlanItem { path, .. } => path.item().to_string(),
+        PlanNodeId::SubItem { item_id, .. } => item_id.clone(),
         PlanNodeId::Plan(plan_id) => plan_id.to_string(),
     }
 }
@@ -3188,7 +3187,7 @@ mod tests {
 
     use lusid_apply_stdio::{AppUpdate, RunError, STREAM_VERSION, SourcePosition, SourceSpan};
     use lusid_operation::operations::file::FilePath;
-    use lusid_plan::{PlanId, PlanMeta, PlanNodeId, PlanTree};
+    use lusid_plan::{PlanId, PlanMeta, PlanNodeId, PlanTree, SubItemScope};
     use lusid_resource::{
         Resource, ResourceState,
         file::{FileResource, FileState},
@@ -3199,9 +3198,8 @@ mod tests {
 
     fn pi_id(item: &str) -> PlanNodeId {
         PlanNodeId::PlanItem {
-            scope_path: Vec::new(),
+            path: item.parse().expect("the test's id is one"),
             plan_id: PlanId::Path(PathBuf::from("plan.lusid")),
-            item_id: item.into(),
         }
     }
 
@@ -3249,7 +3247,7 @@ mod tests {
         let id = pi_id("nginx-config");
         assert_eq!(plan_node_short_label(&id), "nginx-config");
         let sub = PlanNodeId::SubItem {
-            scope_id: "scope".into(),
+            scope: SubItemScope::Atoms("nginx-config".parse().expect("the test's id is one")),
             item_id: "file".into(),
         };
         assert_eq!(plan_node_short_label(&sub), "file");

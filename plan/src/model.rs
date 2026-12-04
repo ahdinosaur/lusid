@@ -6,6 +6,8 @@ use rimu::{Function, Span, Spanned, Value, ValueObject};
 use rimu_interop::FromRimu;
 use thiserror::Error;
 
+use crate::path::{ItemId, ItemIdError};
+
 #[derive(Debug, Clone)]
 pub struct Name(pub String);
 
@@ -76,11 +78,11 @@ fn unknown_field(object: &ValueObject, known: &[&str]) -> Option<(String, Span)>
 ///   { module: "@resource/pkg", id: "install-nvim", params: { package: "nvim" } }
 #[derive(Debug, Clone)]
 pub struct PlanItem {
-    pub id: Spanned<String>,
+    pub id: Spanned<ItemId>,
     pub module: Spanned<String>,
     pub params: Option<Spanned<Value>>,
-    pub requires: Vec<Spanned<String>>,
-    pub required_by: Vec<Spanned<String>>,
+    pub requires: Vec<Spanned<ItemId>>,
+    pub required_by: Vec<Spanned<ItemId>>,
     /// Inline `@operation/<id>` items to run when this plan item's resource has
     /// any change to apply. Must be empty unless `module` is `@resource/<id>`;
     /// rejected at lowering time on nested plans and `@operation/*` items.
@@ -118,14 +120,20 @@ pub enum IntoPlanItemError {
     IdMissing,
     /// Property "id" must be a string
     IdNotAString { span: Span },
+    /// Invalid property "id": {error}
+    IdRefused { error: ItemIdError, span: Span },
     /// Property "requires" must be a list
     RequiresNotAList { span: Span },
     /// "requires" list item must be a string
     RequiresItemNotAString { item_span: Span },
+    /// Invalid "requires" list item: {error}
+    RequiresItemRefused { error: ItemIdError, item_span: Span },
     /// Property "required_by" must be a list
     RequiredByNotAList { span: Span },
     /// "required_by" list item must be a string
     RequiredByItemNotAString { item_span: Span },
+    /// Invalid "required_by" list item: {error}
+    RequiredByItemRefused { error: ItemIdError, item_span: Span },
 
     /// Property "on_change" must be a list
     OnChangeNotAList { span: Span },
@@ -155,6 +163,7 @@ impl IntoPlanItemError {
         match self {
             Self::ModuleNotAString { span }
             | Self::IdNotAString { span }
+            | Self::IdRefused { span, .. }
             | Self::RequiresNotAList { span }
             | Self::RequiredByNotAList { span }
             | Self::OnChangeNotAList { span }
@@ -164,7 +173,9 @@ impl IntoPlanItemError {
             | Self::UnknownField { span, .. }
             | Self::OnChangeItemUnknownField { span, .. } => Some(span.clone()),
             Self::RequiresItemNotAString { item_span }
+            | Self::RequiresItemRefused { item_span, .. }
             | Self::RequiredByItemNotAString { item_span }
+            | Self::RequiredByItemRefused { item_span, .. }
             | Self::OnChangeItemNotAnObject { item_span }
             | Self::OnChangeItemModuleMissing { item_span }
             | Self::OnChangeItemModuleNotAString { item_span } => Some(item_span.clone()),
@@ -204,7 +215,10 @@ impl FromRimu for PlanItem {
             Some(sp) => {
                 let (value, span) = sp.take();
                 match value {
-                    Value::String(s) => Spanned::new(s, span),
+                    Value::String(s) => match ItemId::new(s) {
+                        Ok(id) => Spanned::new(id, span),
+                        Err(error) => return Err(IntoPlanItemError::IdRefused { error, span }),
+                    },
                     _ => return Err(IntoPlanItemError::IdNotAString { span }),
                 }
             }
@@ -223,7 +237,15 @@ impl FromRimu for PlanItem {
                         for item in items {
                             let (item_value, item_span) = item.clone().take();
                             match item_value {
-                                Value::String(s) => out.push(Spanned::new(s, item_span)),
+                                Value::String(s) => match ItemId::new(s) {
+                                    Ok(id) => out.push(Spanned::new(id, item_span)),
+                                    Err(error) => {
+                                        return Err(IntoPlanItemError::RequiresItemRefused {
+                                            error,
+                                            item_span,
+                                        });
+                                    }
+                                },
                                 _ => {
                                     return Err(IntoPlanItemError::RequiresItemNotAString {
                                         item_span,
@@ -248,7 +270,15 @@ impl FromRimu for PlanItem {
                         for item in items {
                             let (item_value, item_span) = item.clone().take();
                             match item_value {
-                                Value::String(s) => out.push(Spanned::new(s, item_span)),
+                                Value::String(s) => match ItemId::new(s) {
+                                    Ok(id) => out.push(Spanned::new(id, item_span)),
+                                    Err(error) => {
+                                        return Err(IntoPlanItemError::RequiredByItemRefused {
+                                            error,
+                                            item_span,
+                                        });
+                                    }
+                                },
                                 _ => {
                                     return Err(IntoPlanItemError::RequiredByItemNotAString {
                                         item_span,
@@ -524,6 +554,50 @@ mod tests {
     }
 
     #[test]
+    fn an_id_the_rule_refuses_is_an_error_at_the_id_s_place() {
+        let code = "module: \"@resource/apt\"\nid: \"web/conf\"\n";
+        let error =
+            PlanItem::from_rimu(item_value(code).into_inner()).expect_err("an id holds no `/`");
+        let IntoPlanItemError::IdRefused {
+            error: refused,
+            span,
+        } = &error
+        else {
+            panic!("expected IdRefused, got {error:?}");
+        };
+        assert_eq!(refused, &ItemIdError::Character { found: '/' });
+        assert_eq!(&code[span.range()], "\"web/conf\"");
+        assert_eq!(error.span(), Some(span.clone()));
+        assert!(error.to_string().contains("'/'"), "{error}");
+    }
+
+    #[test]
+    fn a_requires_or_required_by_entry_that_is_no_id_is_an_error_at_the_entry_s_place() {
+        for field in ["requires", "required_by"] {
+            let code =
+                format!("module: \"@resource/apt\"\nid: \"web\"\n{field}: [\"a\", \"b c\"]\n");
+            let error = PlanItem::from_rimu(item_value(&code).into_inner())
+                .expect_err("an id holds no space");
+            let (refused, span) = match &error {
+                IntoPlanItemError::RequiresItemRefused { error, item_span }
+                    if field == "requires" =>
+                {
+                    (error, item_span)
+                }
+                IntoPlanItemError::RequiredByItemRefused { error, item_span }
+                    if field == "required_by" =>
+                {
+                    (error, item_span)
+                }
+                other => panic!("{field}: expected its own refusal, got {other:?}"),
+            };
+            assert_eq!(refused, &ItemIdError::Character { found: ' ' });
+            assert_eq!(&code[span.range()], "\"b c\"");
+            assert_eq!(error.span(), Some(span.clone()));
+        }
+    }
+
+    #[test]
     fn a_misspelled_module_is_named_rather_than_reported_missing() {
         let code = "modul: \"@resource/apt\"\n";
         let error = PlanItem::from_rimu(item_value(code).into_inner())
@@ -549,7 +623,7 @@ on_change:
         let item = PlanItem::from_rimu(item_value(code).into_inner())
             .expect("every field here is one lusid knows");
         assert_eq!(item.module.inner(), "@resource/file");
-        assert_eq!(item.id.inner(), "nginx-conf");
+        assert_eq!(item.id.inner().as_str(), "nginx-conf");
         assert!(item.params.is_some());
         assert_eq!(item.requires.len(), 1);
         assert_eq!(item.required_by.len(), 1);

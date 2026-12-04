@@ -589,8 +589,8 @@ fn up_ops(
 }
 
 /// Build the operation list for a `Down`: marker uninstall, then project
-/// teardown. Causality IDs are scoped per branch by `map_plan_subitems`'s
-/// `scope_id` machinery (see AGENTS.md), so the same IDs are reused by
+/// teardown. Causality IDs are scoped per atom by the `SubItemScope` that
+/// `map_plan_subitems` takes (see AGENTS.md), so the same IDs are reused by
 /// `recreate_ops` without collision.
 ///
 /// Marker uninstall runs first so a half-failed down does not leave a

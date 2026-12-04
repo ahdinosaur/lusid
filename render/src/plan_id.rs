@@ -16,9 +16,8 @@ mod tests {
     #[test]
     fn display_matches_render() {
         let id = PlanNodeId::PlanItem {
-            scope_path: Vec::new(),
+            path: "nginx".parse().expect("the test's id is one"),
             plan_id: PlanId::Path(PathBuf::from("plan.lusid")),
-            item_id: "nginx".into(),
         };
         assert_eq!(id.render().to_plain_string(), id.to_string());
     }

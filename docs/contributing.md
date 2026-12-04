@@ -104,7 +104,7 @@ Most errors carry a `Spanned<T>` or embed a `Span` so diagnostics can point at t
 
 ### Causality IDs must be unique
 
-`compute_epochs` fails on duplicate IDs across leaves/branches. Code that mints ids should scope them (see `map_plan_subitems` for the pattern).
+`compute_epochs` fails on duplicate IDs across leaves/branches. No id in a planned tree is random, so two runs of one plan give the same tree. Code that gives a node an id scopes it by the item's path (see `map_plan_subitems` and `SubItemScope` for the pattern).
 
 ### Stdout JSON protocol
 
