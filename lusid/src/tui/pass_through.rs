@@ -37,7 +37,7 @@ pub async fn pass_through<Stdin, Stdout, Stderr, Wait, WaitError, Out, Err>(
     _stdin: Stdin,
     stdout: Stdout,
     stderr: Stderr,
-    mut wait: Pin<Box<Wait>>,
+    wait: Pin<Box<Wait>>,
     out: Out,
     err: Err,
 ) -> Result<(), TuiError>
@@ -51,24 +51,37 @@ where
     Err: AsyncWrite + Unpin,
 {
     let streams = async {
-        tokio::try_join!(pass_events(stdout, out), async {
+        let (reader, ()) = tokio::try_join!(pass_events(stdout, out), async {
             pass_lines(stderr, err).await.map_err(TuiError::PassStderr)
-        },)
+        })?;
+        Ok(reader)
     };
+    to_the_end(streams, wait).await
+}
+
+/// Drive `streams`, which reads a worker's two streams to their end, and
+/// `wait`, which resolves with how the worker ended, until both are done.
+/// Returns the failure `wait` gave, if any, and else the refusal of the
+/// reader `streams` returned, for a stream that ended with no final event.
+/// A `streams` that fails ends the run at once, without waiting for the
+/// worker.
+pub(super) async fn to_the_end<Streams, Wait, WaitError>(
+    streams: Streams,
+    mut wait: Pin<Box<Wait>>,
+) -> Result<(), TuiError>
+where
+    Streams: Future<Output = Result<StreamReader, TuiError>>,
+    Wait: Future<Output = Result<(), WaitError>>,
+    WaitError: Into<TuiError>,
+{
     tokio::pin!(streams);
 
     // unbiased: either order gives the same result. A stream that fails
     // ends the run in both arms, and otherwise each arm goes on to await
     // the other future.
     let (reader, waited) = tokio::select! {
-        passed = &mut streams => {
-            let (reader, ()) = passed?;
-            (reader, wait.await)
-        }
-        waited = &mut wait => {
-            let (reader, ()) = streams.await?;
-            (reader, waited)
-        }
+        read = &mut streams => (read?, wait.await),
+        waited = &mut wait => (streams.await?, waited),
     };
     // The worker's own failure comes first: it holds the exit code, and a
     // worker that failed is why its stream has no final event.
@@ -108,7 +121,7 @@ where
 /// written whole, with its newline, and flushed before the next is read, so
 /// a reader of `to` waits on no buffer of ours. The bytes are not read as
 /// text, and a last line with no newline is passed on without one.
-async fn pass_lines<From, To>(from: From, mut to: To) -> io::Result<()>
+pub(super) async fn pass_lines<From, To>(from: From, mut to: To) -> io::Result<()>
 where
     From: AsyncRead + Unpin,
     To: AsyncWrite + Unpin,

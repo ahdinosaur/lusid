@@ -9,8 +9,9 @@
 //! nothing else. Every other line of an apply or a parse goes to stderr:
 //! the plain digest, the worker's stderr, and this crate's own log.
 //!
-//! `lusid mcp` runs no worker: it serves a project to an agent over the
-//! Model Context Protocol, see [`mcp`].
+//! `lusid mcp` serves a project to an agent over the Model Context
+//! Protocol, see [`mcp`]. A tool of it that runs a worker reads the
+//! worker's events itself, through [`Renderer::Events`].
 
 mod config;
 mod embedded;
@@ -33,8 +34,9 @@ use std::{
 
 use clap::{Args, Parser, Subcommand};
 use comfy_table::Table;
+use lusid_apply_stdio::AppUpdate;
 use lusid_cmd::{Command, CommandError};
-use lusid_ctx::Context;
+use lusid_ctx::{Context, ContextError};
 use lusid_machine::Remote;
 use lusid_secrets::cli::{CliEnv as SecretsCliEnv, CliError as SecretsCliError, SecretsCommand};
 use lusid_secrets::{
@@ -53,7 +55,7 @@ pub use crate::config::DEFAULT_LOG;
 use crate::config::{Config, ConfigError, ListedMachine, ListedRemote, MachineConfig};
 use crate::embedded::EmbeddedError;
 use crate::mcp::McpError;
-use crate::tui::{TuiError, is_tty_stdout, pass_through, plain, tui};
+use crate::tui::{TuiError, collect, is_tty_stdout, pass_through, plain, tui};
 use crate::worker::WorkerFailure;
 
 /// Parsed CLI. The `lusid-apply` worker is baked into this binary at build
@@ -253,6 +255,11 @@ pub enum AppError {
     #[error(transparent)]
     Embedded(#[from] EmbeddedError),
 
+    /// `dev apply` or `dev ssh` could not find lusid's own directories on
+    /// this machine, where a VM is kept, or could not make its HTTP client.
+    #[error("failed to set up lusid's directories and HTTP client for the dev VM: {0}")]
+    DevContext(#[source] ContextError),
+
     /// `lusid mcp` ended, and not by its client closing stdin.
     #[error("failed to serve MCP: {0}")]
     Mcp(#[source] McpError),
@@ -356,7 +363,7 @@ pub async fn get_config(cli: &Cli) -> Result<Config, AppError> {
 /// What `lusid` does with a worker's stream, picked once per command at
 /// dispatch.
 #[derive(Debug)]
-enum Renderer<Out> {
+enum Renderer<'events, Out> {
     /// Draw the terminal UI on stdout.
     Tui,
 
@@ -366,9 +373,14 @@ enum Renderer<Out> {
     /// Pass the stream on as it is to `Out`: stdout, or a test's stand-in
     /// for it.
     Json(Out),
+
+    /// Hand each event to a caller that reads the run itself, as an MCP
+    /// tool does, and say no to an epoch that asks to be applied. Nothing
+    /// goes to stdout, so `Out` is only a placeholder.
+    Events(&'events mut Vec<AppUpdate>),
 }
 
-impl Renderer<tokio::io::Stdout> {
+impl Renderer<'static, tokio::io::Stdout> {
     /// `--json` asks for the stream itself, whatever stdout is. Without it
     /// the TUI is drawn only when the operator did not opt out and stdout
     /// is a real terminal, so that a pipe never gets ratatui's escape
@@ -384,7 +396,7 @@ impl Renderer<tokio::io::Stdout> {
     }
 }
 
-impl<Out> Renderer<Out> {
+impl<Out> Renderer<'_, Out> {
     fn is_tui(&self) -> bool {
         matches!(self, Renderer::Tui)
     }
@@ -404,11 +416,30 @@ pub async fn run(cli: Cli, config: Config) -> Result<(), AppError> {
             LocalCmd::Apply { yes, output } => {
                 let renderer = pick(output);
                 require_yes_when_non_tui(renderer.is_tui(), yes)?;
-                cmd_local_apply(config, secrets_dir, identity_path, false, renderer, yes).await
+                let machine = config.local_machine()?;
+                cmd_local_apply(
+                    config,
+                    machine,
+                    secrets_dir,
+                    identity_path,
+                    false,
+                    renderer,
+                    yes,
+                )
+                .await
             }
             LocalCmd::Parse { output } => {
-                let renderer = pick(output);
-                cmd_local_apply(config, secrets_dir, identity_path, true, renderer, true).await
+                let machine = config.local_machine()?;
+                cmd_local_apply(
+                    config,
+                    machine,
+                    secrets_dir,
+                    identity_path,
+                    true,
+                    pick(output),
+                    true,
+                )
+                .await
             }
         },
         Cmd::Remote { command } => match command {
@@ -478,7 +509,9 @@ pub async fn run(cli: Cli, config: Config) -> Result<(), AppError> {
             DevCmd::Ssh { machine_id } => cmd_dev_ssh(config, machine_id).await,
         },
         Cmd::Secrets { command } => cmd_secrets(command, secrets_dir, identity_path).await,
-        Cmd::Mcp => mcp::serve(config).await.map_err(AppError::Mcp),
+        Cmd::Mcp => mcp::serve(config, secrets_dir, identity_path)
+            .await
+            .map_err(AppError::Mcp),
     }
 }
 
@@ -607,15 +640,21 @@ async fn cmd_secrets(
     Ok(())
 }
 
-async fn cmd_local_apply(
+/// `local apply` and `local parse`: run the worker on this machine, over
+/// the plan of `machine`, which the caller has found to be this machine.
+async fn cmd_local_apply<Out>(
     config: Config,
+    machine: MachineConfig,
     secrets_dir: PathBuf,
     identity_path: Option<PathBuf>,
     parse_only: bool,
-    renderer: Renderer<tokio::io::Stdout>,
+    renderer: Renderer<'_, Out>,
     yes: bool,
-) -> Result<(), AppError> {
-    let MachineConfig { plan, params, .. } = config.local_machine()?;
+) -> Result<(), AppError>
+where
+    Out: AsyncWrite + Unpin,
+{
+    let MachineConfig { plan, params, .. } = machine;
 
     let apply_bin = embedded::resolve_or_extract_for_arch(Arch::get()).await?;
 
@@ -657,7 +696,7 @@ async fn cmd_local_apply(
 async fn run_local_worker<Out>(
     mut command: Command,
     subcommand: &str,
-    renderer: Renderer<Out>,
+    renderer: Renderer<'_, Out>,
 ) -> Result<(), AppError>
 where
     Out: AsyncWrite + Unpin,
@@ -687,7 +726,7 @@ where
 /// worker renders through here.
 async fn render<Stdin, Stdout, Stderr, Wait, Out>(
     subcommand: &str,
-    renderer: Renderer<Out>,
+    renderer: Renderer<'_, Out>,
     stdin: Stdin,
     stdout: Stdout,
     stderr: Stderr,
@@ -705,6 +744,9 @@ where
         Renderer::Plain => plain(stdin, stdout, stderr, wait).await,
         Renderer::Json(out) => {
             pass_through(stdin, stdout, stderr, wait, out, tokio::io::stderr()).await
+        }
+        Renderer::Events(events) => {
+            collect(stdin, stdout, stderr, wait, events, tokio::io::stderr()).await
         }
     }
 }
@@ -725,7 +767,7 @@ where
 /// connection.
 async fn run_ssh_worker<Stdin, Stdout, Stderr, Exit, After, Out>(
     subcommand: &str,
-    renderer: Renderer<Out>,
+    renderer: Renderer<'_, Out>,
     stdin: Stdin,
     stdout: Stdout,
     stderr: Stderr,
@@ -767,15 +809,18 @@ const REMOTE_ROOT: &str = "/var/lib/lusid";
 /// they stage over SSH before the worker starts. From the started worker on
 /// they are one function, `run_ssh_worker`. Once both settle, extract a
 /// shared helper for the staging too.
-async fn cmd_remote_apply(
+async fn cmd_remote_apply<Out>(
     config: Config,
     machine_id: String,
     secrets_dir: PathBuf,
     identity_path: Option<PathBuf>,
     parse_only: bool,
-    renderer: Renderer<tokio::io::Stdout>,
+    renderer: Renderer<'_, Out>,
     yes: bool,
-) -> Result<(), AppError> {
+) -> Result<(), AppError>
+where
+    Out: AsyncWrite + Unpin,
+{
     let MachineConfig {
         plan,
         machine,
@@ -1240,15 +1285,18 @@ const DEV_VM_SSH_TIMEOUT: Duration = Duration::from_secs(180);
 // `lusid-apply` at `<dev_dir>/identity` (the same VM keypair in OpenSSH
 // PEM form) via `--identity --guest-mode`. The operator identity never
 // leaves the host.
-async fn cmd_dev_apply(
+async fn cmd_dev_apply<Out>(
     config: Config,
     machine_id: String,
     secrets_dir: PathBuf,
     identity_path: Option<PathBuf>,
     parse_only: bool,
-    renderer: Renderer<tokio::io::Stdout>,
+    renderer: Renderer<'_, Out>,
     yes: bool,
-) -> Result<(), AppError> {
+) -> Result<(), AppError>
+where
+    Out: AsyncWrite + Unpin,
+{
     let MachineConfig {
         plan,
         machine,
@@ -1256,7 +1304,7 @@ async fn cmd_dev_apply(
     } = config.get_machine(&machine_id)?;
 
     let root = config.root();
-    let mut ctx = Context::create(root).unwrap();
+    let mut ctx = Context::create(root).map_err(AppError::DevContext)?;
 
     let instance_id = &machine_id;
     let ports = vec![];
@@ -1421,7 +1469,7 @@ async fn cmd_dev_ssh(config: Config, machine_id: String) -> Result<(), AppError>
     } = config.get_machine(&machine_id)?;
 
     let root = config.path.parent().unwrap();
-    let mut ctx = Context::create(root).unwrap();
+    let mut ctx = Context::create(root).map_err(AppError::DevContext)?;
 
     let instance_id = &machine_id;
     let ports = vec![];
@@ -1617,6 +1665,8 @@ mod tests {
                 Renderer::Tui => "tui",
                 Renderer::Plain => "plain",
                 Renderer::Json(_) => "json",
+                // No flag picks it: a caller inside `lusid` asks for it.
+                Renderer::Events(_) => "events",
             };
             assert_eq!(
                 picked, expected,
@@ -1778,19 +1828,21 @@ mod tests {
     }
 
     /// Run `run_ssh_worker` once under each renderer a test can drive, the
-    /// plain log and the pass-through of `--json`, over a stand-in worker
-    /// that writes `stream` by hand and then ends by `exit`. The TUI needs
-    /// a terminal, and its reading has a test of its own beside it.
+    /// plain log, the pass-through of `--json` and the one that keeps the
+    /// events for a caller, over a stand-in worker that writes `stream` by
+    /// hand and then ends by `exit`. The TUI needs a terminal, and its
+    /// reading has a test of its own beside it.
     async fn read_by_each_renderer(stream: &str, exit: Option<u32>) -> Vec<RenderedRun> {
         let mut reads = Vec::new();
-        for json in [false, true] {
+        for renderer in ["plain", "json", "events"] {
             let mut written = Vec::new();
+            let mut events = Vec::new();
             let run = run_ssh_worker(
                 "remote apply",
-                if json {
-                    Renderer::Json(&mut written)
-                } else {
-                    Renderer::Plain
+                match renderer {
+                    "plain" => Renderer::Plain,
+                    "json" => Renderer::Json(&mut written),
+                    _ => Renderer::Events(&mut events),
                 },
                 tokio::io::sink(),
                 stream.as_bytes(),
@@ -1802,7 +1854,7 @@ mod tests {
                 .await
                 .expect("the stand-in worker ended");
             reads.push(RenderedRun {
-                renderer: if json { "json" } else { "plain" },
+                renderer,
                 result,
                 written: String::from_utf8_lossy(&written).into_owned(),
             });

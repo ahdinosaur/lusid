@@ -1,0 +1,217 @@
+//! The stream as a caller inside `lusid` reads it: each event of the
+//! worker's stdout is kept for the caller, in order, and the worker's stderr
+//! is passed on to `lusid`'s stderr. Nothing is drawn and nothing goes to
+//! stdout, which under `lusid mcp` carries the protocol.
+//!
+//! A line is read through the reader the renderers use, [`StreamReader`],
+//! so a stream of a version this `lusid` does not know is refused.
+//!
+//! This reader approves nothing: an epoch that asks to be applied is told
+//! no, and the worker ends its run there, before any operation.
+
+use std::future::Future;
+use std::pin::Pin;
+
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, BufReader};
+
+use lusid_apply_stdio::{AckAction, AppUpdate, StreamReader};
+
+use super::pass_through::{pass_lines, to_the_end};
+use super::{TuiError, write_ack};
+
+/// Read a worker's streams to their end: each event of `stdout` onto
+/// `events` and each line of `stderr` to `err`, as it arrives. Returns once
+/// both streams have ended and `wait` has resolved: with the failure `wait`
+/// gave, if any, and else with the reader's refusal of a stream that ended
+/// with no final event.
+///
+/// `events` holds what was read however the run ended, so a caller reads a
+/// failed run's final event there, beside the failure returned. A line that
+/// is refused, or that cannot be read, ends the run at once, without
+/// waiting for the worker.
+///
+/// Each [`AppUpdate::EpochReady`] is answered on `stdin` with an abort.
+pub async fn collect<Stdin, Stdout, Stderr, Wait, WaitError, Err>(
+    stdin: Stdin,
+    stdout: Stdout,
+    stderr: Stderr,
+    wait: Pin<Box<Wait>>,
+    events: &mut Vec<AppUpdate>,
+    err: Err,
+) -> Result<(), TuiError>
+where
+    Stdin: AsyncWrite + Unpin,
+    Stdout: AsyncRead + Unpin,
+    Stderr: AsyncRead + Unpin,
+    Wait: Future<Output = Result<(), WaitError>>,
+    WaitError: Into<TuiError>,
+    Err: AsyncWrite + Unpin,
+{
+    let streams = async {
+        let (reader, ()) = tokio::try_join!(collect_events(stdout, stdin, events), async {
+            pass_lines(stderr, err).await.map_err(TuiError::PassStderr)
+        })?;
+        Ok(reader)
+    };
+    to_the_end(streams, wait).await
+}
+
+/// Read the worker's stream from `from` to its end, each event onto
+/// `events`, and answer each epoch that asks with an abort on `stdin`.
+/// Returns the reader, which knows whether the stream ended as it should.
+async fn collect_events<From, Stdin>(
+    from: From,
+    mut stdin: Stdin,
+    events: &mut Vec<AppUpdate>,
+) -> Result<StreamReader, TuiError>
+where
+    From: AsyncRead + Unpin,
+    Stdin: AsyncWrite + Unpin,
+{
+    let mut from = BufReader::new(from);
+    let mut reader = StreamReader::new();
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let read = from.read_until(b'\n', &mut line).await;
+        if read.map_err(TuiError::ReadApplyStdout)? == 0 {
+            return Ok(reader);
+        }
+        let Some(sequenced) = reader.read(&line)? else {
+            continue;
+        };
+        let asks = matches!(sequenced.event, AppUpdate::EpochReady { .. });
+        events.push(sequenced.event);
+        if asks {
+            write_ack(&mut stdin, AckAction::Abort).await?;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use lusid_apply_stdio::{EpochSummary, RunEnding, STREAM_VERSION, Sequenced};
+
+    use super::*;
+    use crate::test_stream::{SUCCEEDED_LINE, version_line};
+    use crate::worker::WorkerFailure;
+
+    /// How long a read may take. Each ends at once, so only one that hangs
+    /// meets it.
+    const BUDGET: Duration = Duration::from_secs(300);
+
+    fn ended(
+        result: Result<(), WorkerFailure>,
+    ) -> Pin<Box<impl Future<Output = Result<(), WorkerFailure>>>> {
+        Box::pin(async move { result })
+    }
+
+    /// `event` as the line of a stream that holds it at `seq`.
+    fn line(seq: u64, event: AppUpdate) -> String {
+        serde_json::to_string(&Sequenced { seq, event }).expect("encode an event")
+    }
+
+    #[tokio::test]
+    async fn a_failed_workers_events_are_kept_for_the_caller_and_its_stderr_passed_on() {
+        let stream = format!(
+            "{}\n{}\n{SUCCEEDED_LINE}\n",
+            version_line(STREAM_VERSION),
+            line(1, AppUpdate::ResourcesStart {}),
+        );
+        let mut events = Vec::new();
+        let mut asked = Vec::new();
+        let mut err = Vec::new();
+
+        let read = collect(
+            &mut asked,
+            stream.as_bytes(),
+            &b"a log line\n"[..],
+            ended(Err(WorkerFailure::Exited { code: 1 })),
+            &mut events,
+            &mut err,
+        );
+        let result = tokio::time::timeout(BUDGET, read)
+            .await
+            .expect("the read ended");
+
+        assert!(
+            matches!(
+                result,
+                Err(TuiError::Worker(WorkerFailure::Exited { code: 1 }))
+            ),
+            "{result:?}"
+        );
+        assert!(
+            matches!(
+                events.as_slice(),
+                [
+                    AppUpdate::StreamVersion { .. },
+                    AppUpdate::ResourcesStart {},
+                    AppUpdate::RunEnded(RunEnding::Succeeded { had_changes: false }),
+                ]
+            ),
+            "{events:?}"
+        );
+        assert_eq!(err, b"a log line\n");
+        assert_eq!(asked, b"", "no epoch asked, so nothing was answered");
+    }
+
+    #[tokio::test]
+    async fn an_epoch_that_asks_to_be_applied_is_told_no() {
+        let ready = AppUpdate::EpochReady {
+            resource_epoch: 0,
+            summary: EpochSummary {
+                atoms_total: 1,
+                atoms_changed: 1,
+                handlers_pending: 0,
+                change_labels: Vec::new(),
+                truncated_count: 0,
+            },
+        };
+        let aborted = AppUpdate::RunEnded(RunEnding::Aborted { resource_epoch: 0 });
+        let stream = format!(
+            "{}\n{}\n{}\n",
+            version_line(STREAM_VERSION),
+            line(1, ready),
+            line(2, aborted),
+        );
+        let mut events = Vec::new();
+        let mut asked = Vec::new();
+
+        let read = collect(
+            &mut asked,
+            stream.as_bytes(),
+            tokio::io::empty(),
+            ended(Err(WorkerFailure::Exited { code: 130 })),
+            &mut events,
+            tokio::io::sink(),
+        );
+        let result = tokio::time::timeout(BUDGET, read)
+            .await
+            .expect("the read ended");
+
+        assert_eq!(
+            String::from_utf8_lossy(&asked),
+            "{\"action\":\"abort\"}\n",
+            "one answer, to the one epoch that asked"
+        );
+        assert!(
+            matches!(
+                result,
+                Err(TuiError::Worker(WorkerFailure::Exited { code: 130 }))
+            ),
+            "{result:?}"
+        );
+        assert!(
+            matches!(
+                events.last(),
+                Some(AppUpdate::RunEnded(RunEnding::Aborted {
+                    resource_epoch: 0
+                }))
+            ),
+            "{events:?}"
+        );
+    }
+}

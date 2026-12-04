@@ -32,6 +32,17 @@ pub enum ConfigError {
     #[error("machine id not found: {machine_id}")]
     MachineIdNotFound { machine_id: String },
 
+    /// A run on this machine was asked for a machine that is another one.
+    #[error(
+        "machine {machine_id:?} is not this machine: \
+         its hostname is {hostname}, and this machine's is {this_hostname}"
+    )]
+    NotThisMachine {
+        machine_id: String,
+        hostname: Hostname,
+        this_hostname: Hostname,
+    },
+
     #[error("failed to get hostname: {0}")]
     GetHostname(#[source] io::Error),
 
@@ -172,6 +183,22 @@ impl Config {
             .find(|cfg| cfg.machine.hostname == hostname)
             .ok_or(ConfigError::LocalMachineNotFound { hostname })
             .cloned()
+    }
+
+    /// The machine `machine_id` names, where it is the host we're running
+    /// on, by its hostname. For a caller that names the machine it means
+    /// to run on this host, where `local apply` infers it.
+    pub fn this_machine(&self, machine_id: &str) -> Result<MachineConfig, ConfigError> {
+        let config = self.get_machine(machine_id)?;
+        let this_hostname = Hostname::get().map_err(ConfigError::GetHostname)?;
+        if config.machine.hostname != this_hostname {
+            return Err(ConfigError::NotThisMachine {
+                machine_id: machine_id.to_owned(),
+                hostname: config.machine.hostname,
+                this_hostname,
+            });
+        }
+        Ok(config)
     }
 
     /// Every machine of the config, in the order of their ids.

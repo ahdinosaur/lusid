@@ -3,7 +3,8 @@
 //! and it ends with the final event.
 //!
 //! Every consumer in `lusid` reads through [`StreamReader`]: the TUI, the
-//! plain log, and the pass-through of `--json`.
+//! plain log, the pass-through of `--json`, and the reader of a run an MCP
+//! tool starts.
 
 use serde::Deserialize;
 use thiserror::Error;

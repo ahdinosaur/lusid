@@ -31,7 +31,7 @@ use lusid_resource::{
 use lusid_secrets::{LoadError, Redactor, Secrets};
 use lusid_store::Store;
 use lusid_system::{GetSystemError, System};
-use lusid_tree::{FlatTree, FlatTreeNode, Tree};
+use lusid_tree::{FlatTree, Tree};
 use rimu::{SourceId, Span};
 use rimu_interop::{ToRimuError, to_rimu};
 use thiserror::Error;
@@ -477,7 +477,7 @@ async fn run(options: ApplyOptions) -> Result<bool, ApplyError> {
     // assigns when it folds the `ResourcesNode { index: 0, tree }` event
     // above.
     let atoms_flat: PlanFlatTree<Resource> = atoms_nested.clone().into();
-    let parent_of: HashMap<usize, usize> = build_parent_of(&atoms_flat);
+    let parent_of: HashMap<usize, usize> = atoms_flat.parent_of();
 
     // Tag each leaf with its arena index so the per-epoch loop can carry
     // `(arena_index, atom)` pairs through `compute_epochs`.
@@ -981,24 +981,6 @@ fn merge_with_attributions(
             (atoms, op)
         })
         .collect()
-}
-
-/// Map every non-root arena index to its parent's arena index. The root has
-/// no entry. Tombstoned slots are skipped.
-fn build_parent_of<Node, Meta>(flat: &FlatTree<Node, Meta>) -> HashMap<usize, usize>
-where
-    Node: Clone,
-    Meta: Clone,
-{
-    let mut parent_of = HashMap::new();
-    for (idx, node) in flat.nodes_indexed() {
-        if let FlatTreeNode::Branch { children, .. } = node {
-            for &child in children {
-                parent_of.insert(child, idx);
-            }
-        }
-    }
-    parent_of
 }
 
 /// Walk up `parent_of` from `leaf_idx` until we hit a branch whose
@@ -1627,13 +1609,13 @@ setup: (params, system) =>
     /// Pre-order arena layout: root branch is 0; its handler-bearing child
     /// branch is 1; that branch's two leaves are 2 and 3.
     #[test]
-    fn build_parent_of_records_each_node_pointing_at_its_branch() {
+    fn parent_of_records_each_node_pointing_at_its_branch() {
         let tree = plain_branch(vec![handler_branch(vec![
             resource_leaf("/a"),
             resource_leaf("/b"),
         ])]);
         let flat: PlanFlatTree<Resource> = tree.into();
-        let parent_of = build_parent_of(&flat);
+        let parent_of = flat.parent_of();
 
         assert_eq!(parent_of.get(&0), None, "root has no parent entry");
         assert_eq!(
@@ -1662,7 +1644,7 @@ setup: (params, system) =>
             resource_leaf("/a"),
         ])])]);
         let flat: PlanFlatTree<Resource> = tree.into();
-        let parent_of = build_parent_of(&flat);
+        let parent_of = flat.parent_of();
 
         // Arena layout: 0=root, 1=handler-branch, 2=no-handler-branch, 3=leaf.
         let leaf_idx = 3;
@@ -1681,7 +1663,7 @@ setup: (params, system) =>
             resource_leaf("/a"),
         ])])]);
         let flat: PlanFlatTree<Resource> = tree.into();
-        let parent_of = build_parent_of(&flat);
+        let parent_of = flat.parent_of();
 
         // Arena layout: 0=root, 1=outer-handler, 2=inner-handler, 3=leaf.
         let leaf_idx = 3;
@@ -1696,7 +1678,7 @@ setup: (params, system) =>
     fn nearest_handler_ancestor_returns_none_when_no_ancestor_has_handlers() {
         let tree = plain_branch(vec![resource_leaf("/a")]);
         let flat: PlanFlatTree<Resource> = tree.into();
-        let parent_of = build_parent_of(&flat);
+        let parent_of = flat.parent_of();
 
         assert_eq!(nearest_handler_ancestor(1, &parent_of, &flat), None);
     }
@@ -1709,7 +1691,7 @@ setup: (params, system) =>
             resource_leaf("/b"),
         ])]);
         let flat: PlanFlatTree<Resource> = tree.into();
-        let parent_of = build_parent_of(&flat);
+        let parent_of = flat.parent_of();
 
         // Arena layout: 0=root, 1=handler-branch, 2=leaf /a, 3=leaf /b.
         let epochs = vec![
@@ -1743,7 +1725,7 @@ setup: (params, system) =>
     fn build_latest_epoch_skips_branches_without_handlers() {
         let tree = plain_branch(vec![resource_leaf("/a")]);
         let flat: PlanFlatTree<Resource> = tree.into();
-        let parent_of = build_parent_of(&flat);
+        let parent_of = flat.parent_of();
 
         let epochs = vec![vec![(
             1,

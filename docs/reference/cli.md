@@ -121,6 +121,7 @@ An MCP client starts this command as a stdio server, for the project `--config` 
 - The server takes a client that opens with `server/discover`, as the 2026-07-28 revision of the protocol has it, and one that opens with `initialize`, as the revisions before it do.
 - It runs until the client closes stdin, and then exits `0`, whatever the client asked before: a client may send `server/discover` and go. A stdin that can no longer be read counts as closed.
 - `lusid.toml` is read when the server starts, as for every command, and again at each call of a tool, so a tool answers for the file as it stands. A tool that fails returns a tool error, a result with `isError` set and the message as its text: a `lusid.toml` that no longer loads is one.
+- The server runs one worker at a time. A call that needs a run waits while another call's run goes on.
 
 ### Tools
 
@@ -129,6 +130,7 @@ Every tool changes nothing a plan manages, and its description says so in those 
 | Tool | Arguments | Returns |
 | --- | --- | --- |
 | `machines_list` | None. | The project's machines, as [`machines list --json`](#machines-list) prints them. |
+| `plan_tree` | `machine`, a machine's id. `via`, the way to reach it: `local`, `dev` or `remote`. | The tree of atoms the machine's plan makes, as a list of its nodes. |
 
 A result is one JSON object, as the call's `structuredContent`, and the same JSON as its one block of text.
 
@@ -151,6 +153,53 @@ A result is one JSON object, as the call's `structuredContent`, and the same JSO
 ```
 
 It sets the protocol's `readOnlyHint`, which is a hint to the client and no guard.
+
+`plan_tree` returns the tree of atoms a machine's plan makes, under `nodes`. It starts a run that only parses, as `local parse`, `dev parse` or `remote parse` does: the worker reads the plan, probes nothing and runs no operation.
+
+```json
+{
+  "cut": null,
+  "nodes": [
+    { "atom": null, "epoch": null, "index": 0, "meta": {}, "parent": null },
+    { "atom": null, "epoch": null, "index": 1, "meta": {}, "parent": 0 },
+    {
+      "atom": { "Directory": { "Present": { "path": "/srv/www" } } },
+      "epoch": 0,
+      "index": 2,
+      "meta": { "id": { "SubItem": { "item_id": "directory", "scope_id": "expe09kf3p7wa942thjlcy8n" } } },
+      "parent": 1
+    }
+  ]
+}
+```
+
+- The nodes are in the order of their indices, the root first. A node comes after its parent, so a list that was cut still holds whole paths from the root.
+- `index` is the node's index in the tree, which is how the [event stream](#--json) names an atom.
+- `parent` is the index of the branch that holds the node, and `null` for the root.
+- `meta` is what the plan gives the node: its `id`, its `requires` and `required_by`, and its `handlers`, the operations of its `on_change`. A key with nothing to hold is left out.
+- `atom` is the atom as the stream holds it, and `epoch` is the resource epoch it runs in, counted from `0`. Both are `null` for a branch.
+
+What reaching the machine does depends on `via`, and the tool's description says it too:
+
+| `via` | What it does |
+| --- | --- |
+| `local` | Runs the worker on this machine, and writes the worker into lusid's cache directory here. The machine named must be this one, by its hostname. |
+| `dev` | Boots the machine's VM where it is not running, as [`dev apply`](#dev-apply---machine-id) does, and makes it first where there is none. The VM is left running. Copies into it the worker, the plan directory, and the plan's secrets where it has any, with the VM's own key, which reads them. All of these stay there. |
+| `remote` | Connects to the machine over SSH and stages lusid's own files under `/var/lib/lusid` there, with `sudo -n` for a user other than root: the worker, the plan directory, and the plan's secrets where it has any. The secrets are cleared afterwards, and the worker and the plan directory stay. A host key seen for the first time is added to `~/.ssh/known_hosts` here. |
+
+A run that did not succeed is a tool error. The tool reads how the run ended from the stream's final event and from how the worker exited, and returns the tree only where both say the run succeeded. A plan error's text holds the plan file, the line and the column where the error has a place in the file, then the message, then how the worker exited:
+
+```
+the run failed (plan): /home/me/infra/web.lusid:7:14: <message> (lusid-apply exited with code 1)
+```
+
+The file is named as the worker read it: on `dev` and `remote`, the copy on the machine.
+
+The tool reads the stream as every reader in lusid does, so a stream lusid would refuse under `--json` is a tool error. A machine that cannot be reached the way `via` names is one too: an id `lusid.toml` does not have, `local` for a machine that is not this one, `remote` for a machine with no `remote` block.
+
+The tree holds what the plan evaluates to, so a value that `params` in `lusid.toml` hands the plan is in it where an atom uses it. A file whose contents are a secret is an atom that names the secret, without its text.
+
+It sets `readOnlyHint` to `false`, since reaching a machine writes lusid's own files. It leaves `destructiveHint` unset, which the protocol reads as true: a `remote` run replaces the files lusid staged before and clears its secrets directory there. Both are hints.
 
 ### A bounded result
 

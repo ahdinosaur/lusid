@@ -21,16 +21,21 @@
 //! [`pass_through`] is for a program: it renders nothing, and passes the
 //! worker's stream on to stdout as it is. Selected by `--json`.
 //!
-//! All three read the worker's stream through one reader,
+//! [`collect`] is for a caller inside `lusid`, an MCP tool: it renders
+//! nothing, and keeps the worker's events for the caller.
+//!
+//! All four read the worker's stream through one reader,
 //! [`StreamReader`], which refuses a stream of a version it does not know
 //! and one that ends with no final event.
 
 #![allow(clippy::collapsible_if)]
 
+mod collect;
 mod palette;
 mod pass_through;
 mod plain;
 
+pub use collect::collect;
 pub use pass_through::pass_through;
 pub use plain::plain;
 
@@ -66,8 +71,9 @@ use tokio::{
 use crate::tui::palette::{Badge, rollup};
 use crate::worker::WorkerFailure;
 
-/// The kind of a failed run's error in a word, as both renderers show it.
-fn kind_word(kind: &RunErrorKind) -> &'static str {
+/// The kind of a failed run's error in a word, as the renderers and an
+/// MCP tool's error show it.
+pub(crate) fn kind_word(kind: &RunErrorKind) -> &'static str {
     match kind {
         RunErrorKind::Plan { .. } => "plan",
         RunErrorKind::Dependencies => "dependencies",
@@ -80,11 +86,11 @@ fn kind_word(kind: &RunErrorKind) -> &'static str {
     }
 }
 
-/// A failed run's `message` with where the error is before it, as both
-/// renderers show it: a plan error's file, then the line and the column
-/// where the error has a span. An error of another kind has no place, and
-/// its message stands alone.
-fn placed(kind: &RunErrorKind, message: &str) -> String {
+/// A failed run's `message` with where the error is before it, as the
+/// renderers and an MCP tool's error show it: a plan error's file, then
+/// the line and the column where the error has a span. An error of another
+/// kind has no place, and its message stands alone.
+pub(crate) fn placed(kind: &RunErrorKind, message: &str) -> String {
     match kind {
         RunErrorKind::Plan {
             file,
@@ -130,9 +136,10 @@ pub enum TuiError {
     #[error("failed to pass the worker's stdout on to stdout: {0}")]
     PassStdout(#[source] tokio::io::Error),
 
-    /// Under `--json`, a line of the worker's stderr could not be read, or
-    /// could not be written to `lusid`'s stderr. The run ends there, as
-    /// for [`TuiError::PassStdout`].
+    /// Under `--json`, or where a caller reads the events itself, a line of
+    /// the worker's stderr could not be read, or could not be written to
+    /// `lusid`'s stderr. The run ends there, as for
+    /// [`TuiError::PassStdout`].
     #[error("failed to pass the worker's stderr on to stderr: {0}")]
     PassStderr(#[source] tokio::io::Error),
 

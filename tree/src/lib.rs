@@ -1,6 +1,7 @@
 //! Generic tree data structures: nested [`Tree`] and arena-backed [`FlatTree`].
 //! See the crate README for invariants and usage.
 
+use std::collections::HashMap;
 use std::future::Future;
 
 use serde::{Deserialize, Serialize};
@@ -148,6 +149,18 @@ where
             .iter()
             .enumerate()
             .filter_map(|(idx, slot)| slot.as_ref().map(|n| (idx, n)))
+    }
+
+    /// Maps every non-root arena index to its parent's arena index. The
+    /// root has no entry. Tombstoned slots are skipped.
+    pub fn parent_of(&self) -> HashMap<usize, usize> {
+        let mut parent_of = HashMap::new();
+        for (index, node) in self.nodes_indexed() {
+            if let FlatTreeNode::Branch { children, .. } = node {
+                parent_of.extend(children.iter().map(|&child| (child, index)));
+            }
+        }
+        parent_of
     }
 
     pub fn get(&self, index: usize) -> Result<&FlatTreeNode<Node, Meta>, FlatTreeError> {

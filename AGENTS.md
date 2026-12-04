@@ -82,7 +82,7 @@ The `lusid` TUI expects this exact protocol. Avoid printing human text to stdout
 
 Every line is a `Sequenced`: the event, and its sequence number, which counts the lines from 0 with none missing. Write a line only through `emit` (`lusid-apply/src/lib.rs`), which numbers it.
 
-The first line is the version, `AppUpdate::StreamVersion`, which holds `STREAM_VERSION` (`apply-stdio/src/lib.rs`). Raise the constant by one with any change to the wire that a reader of the version before would misread or refuse: an event added, or an event or a field renamed, removed or given another meaning. A reader refuses an event it does not know, and skips a field it does not know. Every consumer in `lusid` reads through `StreamReader` (`apply-stdio/src/reader.rs`), which refuses a version it does not know, a line that is no event, and a stream that ends with no final event. A new consumer reads through it too.
+The first line is the version, `AppUpdate::StreamVersion`, which holds `STREAM_VERSION` (`apply-stdio/src/lib.rs`). Raise the constant by one with any change to the wire that a reader of the version before would misread or refuse: an event added, or an event or a field renamed, removed or given another meaning. A reader refuses an event it does not know, and skips a field it does not know. Every consumer in `lusid`, the three renderers and the reader of an MCP tool's run, reads through `StreamReader` (`apply-stdio/src/reader.rs`), which refuses a version it does not know, a line that is no event, and a stream that ends with no final event. A new consumer reads through it too.
 
 `AppUpdate` variants carry the structured domain types directly (`ResourceParams`, `Resource`, `ResourceState`, `ResourceChange`, `Operation`, `PlanTree<...>`). The receiver lowers them to display text through `lusid-render`.
 
@@ -98,6 +98,8 @@ The protocol is bidirectional: at each resource-epoch boundary the producer emit
 `lusid mcp` (`lusid/src/mcp/`) serves the Model Context Protocol on stdin and stdout, through `rmcp`. Stdout carries the protocol's messages and nothing else: never print there, and log through tracing, which writes to stderr.
 
 A tool is a `#[tool]` method of `Server`. Every tool changes nothing a plan manages, and its description holds the sentence "Changes nothing a plan manages.", which a test reads in every tool the server lists. A tool reads `lusid.toml` through `Server::project`, as it stands at the call. It returns one object that holds a list and its `cut`, with the list bounded through `bound::fit`. It answers a failure of its own with `tool_error`, not a protocol error, whose message the caller would not see.
+
+A tool that needs a worker's run starts it with `Renderer::Events` (`lusid/src/lib.rs`), which hands the run's events back, and holds `Server::one_run` for the length of the run, so the session runs one worker at a time. The reader behind that renderer, `collect` (`lusid/src/tui/collect.rs`), answers an epoch that asks to be applied with an abort, so no tool can approve one. A tool reads how a run ended from its final event and from how the worker exited, both, never from one alone: `succeeded` does it for a run that must succeed, as the plan tree's must. Its description says what reaching the machine does, for each way it offers.
 
 ### Resources, operations, and `on_change` hooks
 
