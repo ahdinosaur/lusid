@@ -1,5 +1,7 @@
 //! `lusid-apply` CLI entry point. Tracing goes to stderr so stdout stays
-//! clean for the [`AppUpdate`](lusid_apply_stdio::AppUpdate) JSON stream.
+//! clean for the [`AppUpdate`](lusid_apply_stdio::AppUpdate) JSON stream,
+//! whose final event says how the run ended. The error of a failed run is
+//! in that event, and logged here after it.
 //!
 //! Exit codes:
 //! - `0` on a clean run (apply or `--parse-only`).
@@ -126,7 +128,7 @@ fn exit_code(error: &ApplyError) -> i32 {
         ApplyError::Plan(_)
         | ApplyError::Epoch(_)
         | ApplyError::ResourceState(_)
-        | ApplyError::OperationApply(_)
+        | ApplyError::OperationApply { .. }
         | ApplyError::Secrets(_)
         | ApplyError::HostPathValidation(_)
         | ApplyError::ResourcePrepare(_) => 1,

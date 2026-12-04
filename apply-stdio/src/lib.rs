@@ -30,7 +30,9 @@
 //!      in this epoch and which had at least one atom change. Same lifecycle
 //!      events as the `Change` phase, advancing the same `op_epoch_index`
 //!      counter.
-//! 4. [`AppUpdate::ApplyComplete`].
+//! 4. [`AppUpdate::RunEnded`], the last event of every run, which says how
+//!    it ended. A run that fails before or between the steps above ends with
+//!    it too.
 //!
 //! Events for different leaves interleave: state events for atoms in epoch 1
 //! arrive after apply events for epoch 0's ops, and per-epoch atoms probe in
@@ -214,11 +216,72 @@ pub enum AppUpdate {
         summary: EpochSummary,
     },
 
-    /// Final marker. Carries `had_changes` so the TUI can show the right
-    /// "complete" message ("No changes" vs "Apply complete").
-    ApplyComplete {
-        had_changes: bool,
-    },
+    /// The final event: the last line of every run's stream, written once,
+    /// which says how the run ended. A run that only parses ends with it
+    /// too. A stream that ends with no final event is a run whose worker
+    /// could not write one, as when it is killed, and a consumer reads that
+    /// as a failed run.
+    RunEnded(RunEnding),
+}
+
+/// How a run ended, the payload of [`AppUpdate::RunEnded`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RunEnding {
+    /// Every epoch was processed, or the plan parsed under `--parse-only`.
+    /// `had_changes` says whether the run changed anything on the target.
+    Succeeded { had_changes: bool },
+
+    /// The run stopped on an error. Epochs applied before it stay applied.
+    Failed { error: RunError },
+
+    /// The run stopped at the confirm of `resource_epoch`, zero-based,
+    /// before any of that epoch's operations: the consumer said no, or the
+    /// worker read no answer. Epochs applied before it stay applied.
+    Aborted { resource_epoch: usize },
+}
+
+/// The error a failed run ended on: what kind it is, and its message. On
+/// the wire the kind's tag and fields sit beside `message`, e.g.
+/// `{"kind":"Operation","atoms":[2],"message":"..."}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunError {
+    #[serde(flatten)]
+    pub kind: RunErrorKind,
+    pub message: String,
+}
+
+/// What kind of error ended a run, with what that kind alone can say.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind")]
+pub enum RunErrorKind {
+    /// The plan did not load, evaluate or validate.
+    Plan,
+
+    /// The plan's `requires` and `required_by` do not make an order: a
+    /// cycle, a duplicate id, or a reference to an id that is not there.
+    Dependencies,
+
+    /// The secrets could not be loaded or decrypted.
+    Secrets,
+
+    /// A host-path source is missing or is not what its resource takes.
+    HostPath,
+
+    /// A resource could not be prepared for expansion.
+    ResourcePrepare,
+
+    /// The state of an atom could not be probed.
+    Probe,
+
+    /// An operation failed. `atoms` are the arena indices of the atoms it
+    /// was run for: one for a change operation, and the atoms that
+    /// triggered it for a merged operation or an `on_change` handler. Each
+    /// got a [`AppUpdate::ResourceApplyFailed`] first.
+    Operation { atoms: Vec<usize> },
+
+    /// The worker's own environment is wrong: its directories, the system
+    /// it inspects, its parameters, or the pipes it reads and writes.
+    Environment,
 }
 
 /// Reverse-direction ack written one line per [`AppUpdate::EpochReady`] by the
@@ -606,16 +669,20 @@ pub struct AppView {
     /// Leaf (atom) arena index -> resource epoch, set by `PipelineInfo`.
     /// Branch arena slots are not keys. Empty until that event arrives.
     pub atom_epoch: HashMap<usize, usize>,
-    /// Whether any leaf has reached `Changed`. Also set by `ApplyComplete`'s
-    /// payload (the producer's authoritative bit) so a dropped per-leaf event
-    /// doesn't leave this false. Once true, stays true.
+    /// Whether any leaf has reached `Changed`. Also set by a succeeded
+    /// [`AppUpdate::RunEnded`]'s payload (the producer's authoritative bit)
+    /// so a dropped per-leaf event doesn't leave this false. Once true,
+    /// stays true.
     pub had_changes: bool,
-    /// True after `ApplyComplete`.
-    pub done: bool,
+    /// How the run ended, with the error of a failed run: `Some` once
+    /// [`AppUpdate::RunEnded`] is folded. The view cannot see its stream
+    /// end, so `None` is a run still going or one that ended with no final
+    /// event, which the consumer tells apart.
+    pub ending: Option<RunEnding>,
     /// Set to `Some((resource_epoch, summary))` on each
     /// [`AppUpdate::EpochReady`] and cleared the next time the producer makes
     /// progress for that epoch (the next `OperationsApplyEpochAdded`, or
-    /// `ApplyComplete`). Consumers consult this to show the confirm prompt.
+    /// `RunEnded`). Consumers consult this to show the confirm prompt.
     pub pending_epoch: Option<(usize, EpochSummary)>,
     /// Most recent atom (leaf arena index) touched by a probe/result event.
     /// Updated by transitions to `Probing`, `Probed`, and `Changed` so
@@ -854,9 +921,11 @@ impl AppView {
                 })?;
             }
 
-            ApplyComplete { had_changes } => {
-                self.had_changes = self.had_changes || had_changes;
-                self.done = true;
+            RunEnded(ending) => {
+                if let RunEnding::Succeeded { had_changes } = ending {
+                    self.had_changes = self.had_changes || had_changes;
+                }
+                self.ending = Some(ending);
                 self.pending_epoch = None;
             }
         }
@@ -986,7 +1055,7 @@ impl AppView {
     /// Classify the pipeline's coarse stage from the leaf set in a single
     /// walk. Used by follow-mode advancement and the feedback line.
     pub fn progress(&self) -> PipelineProgress {
-        if self.done {
+        if self.ending.is_some() {
             return PipelineProgress::Done;
         }
         if !self.operations_epochs.is_empty() {
@@ -1737,18 +1806,115 @@ mod tests {
         assert_eq!(v.progress(), PipelineProgress::Applying);
 
         let v = v
-            .update(AppUpdate::ApplyComplete { had_changes: true })
+            .update(AppUpdate::RunEnded(RunEnding::Succeeded {
+                had_changes: true,
+            }))
             .unwrap();
         assert_eq!(v.progress(), PipelineProgress::Done);
     }
 
     #[test]
-    fn apply_complete_carries_had_changes_when_no_per_leaf_event_set_it() {
-        let v = AppView::default()
-            .update(AppUpdate::ApplyComplete { had_changes: true })
-            .unwrap();
+    fn a_succeeded_ending_is_folded_with_its_had_changes() {
+        let ending = RunEnding::Succeeded { had_changes: true };
+        let v = AppView::default();
+        assert_eq!(v.ending, None, "no ending before the final event");
+
+        let v = v.update(AppUpdate::RunEnded(ending.clone())).unwrap();
+        assert_eq!(v.ending, Some(ending));
+        // No per-leaf event set it: the producer's bit does.
         assert!(v.had_changes);
-        assert!(v.done);
+    }
+
+    #[test]
+    fn an_aborted_ending_is_folded_with_its_epoch() {
+        let ending = RunEnding::Aborted { resource_epoch: 1 };
+        let v = AppView::default()
+            .update(AppUpdate::RunEnded(ending.clone()))
+            .unwrap();
+        assert_eq!(v.ending, Some(ending));
+        assert!(!v.had_changes);
+        assert_eq!(v.progress(), PipelineProgress::Done);
+    }
+
+    /// A failed ending keeps its error whole. Here the plan failed before
+    /// any tree was sent, so the view holds the error and nothing else.
+    #[test]
+    fn a_failed_ending_keeps_its_error() {
+        let error = RunError {
+            kind: RunErrorKind::Plan,
+            message: "Failed to load plan source".into(),
+        };
+        let v = AppView::default()
+            .update(AppUpdate::RunEnded(RunEnding::Failed {
+                error: error.clone(),
+            }))
+            .unwrap();
+        assert_eq!(v.ending, Some(RunEnding::Failed { error }));
+        assert!(v.resources.is_none());
+        assert_eq!(v.progress(), PipelineProgress::Done);
+    }
+
+    /// The error of a failed operation names its atoms, and the fold keeps
+    /// them beside the failed leaf.
+    #[test]
+    fn a_failed_operation_ending_keeps_its_atoms() {
+        let error = RunError {
+            kind: RunErrorKind::Operation { atoms: vec![1] },
+            message: "command operation failed".into(),
+        };
+        let v = advance_to_changed_with_ops(app_view_with_two_leaves(), 1)
+            .update(AppUpdate::ResourceApplyFailed {
+                index: 1,
+                error: error.message.clone(),
+            })
+            .unwrap()
+            .update(AppUpdate::RunEnded(RunEnding::Failed {
+                error: error.clone(),
+            }))
+            .unwrap();
+        assert!(matches!(leaf_state(&v, 1), LeafState::Failed { .. }));
+        assert_eq!(v.ending, Some(RunEnding::Failed { error }));
+    }
+
+    /// The wire shape of each ending, as a reader of the stream sees it.
+    #[test]
+    fn each_ending_reads_back_from_its_line_on_the_wire() {
+        let cases = [
+            (
+                RunEnding::Succeeded { had_changes: true },
+                r#"{"RunEnded":{"Succeeded":{"had_changes":true}}}"#,
+            ),
+            (
+                RunEnding::Aborted { resource_epoch: 2 },
+                r#"{"RunEnded":{"Aborted":{"resource_epoch":2}}}"#,
+            ),
+            (
+                RunEnding::Failed {
+                    error: RunError {
+                        kind: RunErrorKind::Plan,
+                        message: "bad".into(),
+                    },
+                },
+                r#"{"RunEnded":{"Failed":{"error":{"kind":"Plan","message":"bad"}}}}"#,
+            ),
+            (
+                RunEnding::Failed {
+                    error: RunError {
+                        kind: RunErrorKind::Operation { atoms: vec![2, 5] },
+                        message: "bad".into(),
+                    },
+                },
+                r#"{"RunEnded":{"Failed":{"error":{"kind":"Operation","atoms":[2,5],"message":"bad"}}}}"#,
+            ),
+        ];
+        for (ending, line) in cases {
+            let update = AppUpdate::RunEnded(ending.clone());
+            assert_eq!(serde_json::to_string(&update).unwrap(), line);
+            match serde_json::from_str::<AppUpdate>(line).unwrap() {
+                AppUpdate::RunEnded(read) => assert_eq!(read, ending),
+                other => panic!("expected RunEnded, got {other:?}"),
+            }
+        }
     }
 
     /// A branch with `id`, `requires`, `required_by`, and an `on_change`
@@ -1951,7 +2117,7 @@ mod tests {
     }
 
     #[test]
-    fn apply_complete_clears_pending() {
+    fn run_ended_clears_pending() {
         let summary = EpochSummary {
             atoms_total: 1,
             atoms_changed: 1,
@@ -1965,7 +2131,9 @@ mod tests {
                 summary,
             })
             .unwrap()
-            .update(AppUpdate::ApplyComplete { had_changes: false })
+            .update(AppUpdate::RunEnded(RunEnding::Aborted {
+                resource_epoch: 0,
+            }))
             .unwrap();
         assert!(v.pending_epoch.is_none());
     }

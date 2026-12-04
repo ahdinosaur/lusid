@@ -99,9 +99,9 @@ lusid --config ./lusid.toml remote parse --machine my-server
 
 **Per-epoch confirm.** Apply pauses between resource epochs and shows a footer prompt summarising what's about to run; press `↵` to apply, `Esc` to abort. Pass `-y` / `--yes` to skip every prompt and run straight through. The confirm prompt is always interactive: lusid refuses to start an apply that would block on a prompt it cannot show, so any non-interactive invocation (CI, pipes, redirects, `--no-tui`) must pass `-y`.
 
-**Plain-log mode.** Pass `--no-tui` to skip the ratatui TUI and emit a line-buffered digest to stderr instead. lusid switches to plain-log automatically whenever stdout is not a terminal. This only affects rendering; the confirm requirement above is independent.
+**Plain-log mode.** Pass `--no-tui` to skip the ratatui TUI and emit a line-buffered digest to stderr instead. lusid switches to plain-log automatically whenever stdout is not a terminal. This only affects rendering; the confirm requirement above is independent. The digest says how the run ended in a line of its own that starts with `run `: `run succeeded: ...`, `run failed (<kind>): ...` with the error, or `run aborted at epoch N`. A worker that ends without saying how, as when it is killed, gives `run failed: the worker's stream ended with no final event`.
 
-Applying the same plan twice is always safe: lusid reads the current state of every resource and only runs the operations needed to close the gap. A no-op apply after a successful apply prints "no changes" and exits.
+Applying the same plan twice is always safe: lusid reads the current state of every resource and only runs the operations needed to close the gap. A no-op apply after a successful apply ends on `run succeeded: no changes` in plain-log mode, and on "no changes" in the TUI's header.
 
 ## Concepts
 

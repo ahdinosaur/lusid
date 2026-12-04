@@ -1,0 +1,116 @@
+//! The plain renderer prints one line of its own for the run's final
+//! event, which says how the run ended.
+//!
+//! The worker logs a failed run's error on its stderr too, and the renderer
+//! passes that line through. The two are told apart by how they start: the
+//! renderer's line starts with `run `, the worker's with its timestamp.
+
+use crate::harness::{Run, ScratchProject, directory_plan};
+
+/// A plan whose one command exits non-zero, and needs no root: the probe
+/// says "not installed", so the apply runs `install`.
+const FAILING_COMMAND_PLAN: &str = r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/command"
+    params:
+      status: "install"
+      is_installed: "false"
+      install: "exit 1"
+"#;
+
+/// The renderer's own line for the final event. Panics unless `run` printed
+/// exactly one.
+fn final_line(run: &Run) -> &str {
+    let lines: Vec<&str> = run
+        .stderr
+        .lines()
+        .filter(|line| line.starts_with("run "))
+        .collect();
+    assert_eq!(lines.len(), 1, "one line for the final event: {run}");
+    lines[0]
+}
+
+/// The worker's own log line for a failed run's error, which carries
+/// `message` too. Panics unless `run` passed one through.
+fn worker_error_line<'a>(run: &'a Run, message: &str) -> &'a str {
+    run.stderr
+        .lines()
+        .find(|line| line.contains("ERROR") && line.contains(message))
+        .unwrap_or_else(|| panic!("the worker's own log line for its error: {run}"))
+}
+
+#[test]
+fn failed_command_fails_the_run_and_the_final_line_names_the_atom() {
+    let project = ScratchProject::new();
+    project.write_plan(FAILING_COMMAND_PLAN);
+
+    let run = project.lusid(&["--no-tui", "local", "apply", "-y"]);
+
+    assert_eq!(run.code, Some(1), "{run}");
+    // The step is reported failed: the operation, then its atom.
+    assert!(run.stderr.contains("[err] op 0.0: "), "{run}");
+    assert!(run.stderr.contains("[failed] #"), "{run}");
+
+    let message = "command failed: sh -c 'exit 1' (exit status: 1)";
+    let line = final_line(&run);
+    assert!(line.starts_with("run failed (operation): "), "{run}");
+    assert!(line.contains(message), "{run}");
+    // The atom is named as the `[failed]` line names it: its index, then
+    // its label.
+    let failed = run
+        .stderr
+        .lines()
+        .find_map(|line| line.strip_prefix("[failed] "))
+        .expect("checked above");
+    let atom = failed
+        .split_once(": ")
+        .map(|(atom, _)| atom)
+        .expect("a `[failed]` line holds its atom, then the error");
+    assert!(atom.contains("exit 1"), "the atom's label: {run}");
+    assert!(line.contains(atom), "the final line names {atom:?}: {run}");
+
+    assert!(
+        !worker_error_line(&run, message).starts_with("run "),
+        "{run}"
+    );
+}
+
+#[test]
+fn plan_mistake_prints_a_final_line_with_the_error() {
+    let project = ScratchProject::new();
+    // The mistake: no directory has the state "presnt".
+    project.write_plan(&directory_plan(&project.target()).replace("present", "presnt"));
+
+    for args in [
+        &["--no-tui", "local", "apply", "-y"][..],
+        &["--no-tui", "local", "parse"][..],
+    ] {
+        let run = project.lusid(args);
+
+        assert_eq!(run.code, Some(1), "{args:?}: {run}");
+        let line = final_line(&run);
+        assert!(line.starts_with("run failed (plan): "), "{args:?}: {run}");
+        assert!(line.contains("presnt"), "{args:?}: {run}");
+
+        assert!(
+            !worker_error_line(&run, "presnt").starts_with("run "),
+            "{args:?}: {run}"
+        );
+    }
+}
+
+#[test]
+fn clean_apply_and_parse_each_print_that_the_run_succeeded() {
+    let project = ScratchProject::new();
+    project.write_plan(&directory_plan(&project.target()));
+
+    let parse = project.lusid(&["--no-tui", "local", "parse"]);
+    assert_eq!(parse.code, Some(0), "{parse}");
+    assert_eq!(final_line(&parse), "run succeeded: no changes", "{parse}");
+
+    let apply = project.lusid(&["--no-tui", "local", "apply", "-y"]);
+    assert_eq!(apply.code, Some(0), "{apply}");
+    assert_eq!(final_line(&apply), "run succeeded: 1 change(s)", "{apply}");
+}

@@ -27,8 +27,8 @@ Outline:
    Ships the total number of resource epochs and a mapping from each atom
    arena index to its resource epoch.
 
-   Under `--parse-only` the stream stops here: events (1) through (3) fire,
-   then `lusid-apply` exits without probing target state or running ops.
+   Under `--parse-only` the stream goes from here to the final event (5):
+   `lusid-apply` probes no target state and runs no ops.
 4. Per resource epoch, in strict order:
 
    a. **Probe**: per-atom `ResourceStatesNodeStart` /
@@ -66,9 +66,36 @@ Outline:
    halts. Atoms not attributed to the failed op keep whatever state their
    prior events established.
 
-5. `ApplyComplete { had_changes }`. Terminal. `lusid-apply` exits 0
-   immediately after; consumers should flush and close. Exit code is
-   non-zero on `Abort` (`AbortedByUser`) or any apply error.
+5. `RunEnded`, the final event. It is the last line of every run's stream,
+   written once, and says how the run ended:
+
+   - `{"RunEnded":{"Succeeded":{"had_changes":true}}}` - every epoch was
+     processed, or the plan parsed under `--parse-only`. `had_changes` says
+     whether the run changed anything on the target. `lusid-apply` exits 0.
+   - `{"RunEnded":{"Aborted":{"resource_epoch":0}}}` - the run stopped at
+     the confirm (4d) of that epoch, zero-based, before any of its ops.
+     `lusid-apply` exits 130.
+   - `{"RunEnded":{"Failed":{"error":{"kind":"Plan","message":"..."}}}}` -
+     the run stopped on an error, at any step above, the first included: a
+     plan that does not load ends the stream with this event alone.
+     `lusid-apply` exits 2 for the kind `Environment` and 1 for every other.
+
+   The error's `kind` is one of:
+
+   | `kind` | The error |
+   | --- | --- |
+   | `Plan` | The plan did not load, evaluate or validate. |
+   | `Dependencies` | `requires` and `required_by` make no order: a cycle, a duplicate id, or an id that is not there. |
+   | `Secrets` | The secrets could not be loaded or decrypted. |
+   | `HostPath` | A host-path source is missing or of the wrong type. |
+   | `ResourcePrepare` | A resource could not be prepared for expansion. |
+   | `Probe` | An atom's state could not be probed. |
+   | `Operation` | An operation failed. `atoms` beside `kind` holds the arena indices of the atoms it ran for, the ones sent `ResourceApplyFailed`. |
+   | `Environment` | The worker's own environment is wrong: its directories, the system, its parameters, or its pipes. |
+
+   A stream that ends with no final event is a run whose worker could not
+   write one: it panicked, was killed, or could not read its own command
+   line. A consumer reads that as a failed run.
 
 `epoch_index` on `OperationsApplyEpochAdded` is a global monotonic counter
 across both phases; multiple events can share a `resource_epoch`. Empty
@@ -88,6 +115,11 @@ operations) of the leaf states, built on demand by
 [`AppView::resources_view`](src/lib.rs) and friends. Each projection is a
 `ProjectedTree<T>` over the structured payload `T`; the TUI lowers nodes to
 ratatui text by calling `lusid_render::Render::render`.
+
+`AppView::ending` holds how the run ended once `RunEnded` is folded, with
+the error of a failed run. The view cannot see its stream end, so a
+consumer that reads the end of the stream with `ending` still `None` shows
+a failed run.
 
 `AppView` also surfaces pipeline-level metadata from `PipelineInfo`
 (`resource_epochs_total`, `epoch_of_atom`) and per-op-epoch metadata

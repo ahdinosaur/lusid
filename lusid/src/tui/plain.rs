@@ -9,12 +9,14 @@
 use std::future::Future;
 use std::pin::Pin;
 
-use lusid_apply_stdio::{AppUpdate, AppView, LeafState, Phase, ResourcesNode};
+use lusid_apply_stdio::{
+    AppUpdate, AppView, LeafState, Phase, ResourcesNode, RunEnding, RunErrorKind,
+};
 use lusid_render::Render;
 use lusid_tree::Tree;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, BufReader};
 
-use super::TuiError;
+use super::{NO_FINAL_EVENT, TuiError, kind_word};
 
 /// Drive plain-log mode. Same signature shape as [`super::tui`]: reads JSON
 /// `AppUpdate`s from `stdout`, raw stderr lines from `stderr`, races the
@@ -70,7 +72,12 @@ where
                             app = app.update(update)?;
                         }
                     }
-                    Ok(None) => stdout_done = true,
+                    Ok(None) => {
+                        stdout_done = true;
+                        if let Some(text) = stream_end_line(&app) {
+                            eprintln!("{text}");
+                        }
+                    }
                     Err(err) => return Err(err.into()),
                 }
             }
@@ -191,21 +198,62 @@ pub(crate) fn digest(update: &AppUpdate, app: &AppView) -> Option<String> {
             summary.atoms_changed,
             summary.handlers_pending,
         )),
-        AppUpdate::ApplyComplete { had_changes } => {
+        AppUpdate::RunEnded(ending) => Some(ending_line(ending, app)),
+    }
+}
+
+/// The line for the final event, which says how the run ended. It starts
+/// with `run `, as [`stream_end_line`]'s does and no other line of this log,
+/// so a reader can find it among the worker's own log lines: the worker logs
+/// a failed run's error after its last event, and that line is passed
+/// through beside this one, before it or after.
+///
+/// A failed operation names its atoms as a `[failed]` line does, by index
+/// and label.
+fn ending_line(ending: &RunEnding, app: &AppView) -> String {
+    match ending {
+        RunEnding::Succeeded { had_changes } => {
             let n = count_changed_leaves(app);
             // Producer is authoritative on the boolean; the count is a hint.
             // When the count is 0 but `had_changes` is true (e.g. an event
-            // got dropped or `ApplyComplete` arrives first), surface the
-            // boolean rather than misreporting zero.
-            Some(if *had_changes && n > 0 {
-                format!("apply complete: {n} change(s)")
+            // got dropped), surface the boolean rather than misreporting
+            // zero.
+            if *had_changes && n > 0 {
+                format!("run succeeded: {n} change(s)")
             } else if *had_changes {
-                "apply complete: changes applied".to_string()
+                "run succeeded: changes applied".to_string()
             } else {
-                "apply complete: no changes".to_string()
-            })
+                "run succeeded: no changes".to_string()
+            }
+        }
+        RunEnding::Aborted { resource_epoch } => {
+            format!("run aborted at epoch {}", resource_epoch + 1)
+        }
+        RunEnding::Failed { error } => {
+            let kind = kind_word(&error.kind);
+            let message = &error.message;
+            match &error.kind {
+                RunErrorKind::Operation { atoms } if !atoms.is_empty() => {
+                    let atoms: Vec<String> = atoms
+                        .iter()
+                        .map(|index| format!("#{index} {}", leaf_label(app, *index)))
+                        .collect();
+                    format!("run failed ({kind}): {}: {message}", atoms.join(", "))
+                }
+                _ => format!("run failed ({kind}): {message}"),
+            }
         }
     }
+}
+
+/// The line for a stream that has ended, read once it has: `None` when the
+/// final event was folded, and else the line that says the run failed. A
+/// stream ends with no final event when the worker could not write one, as
+/// when it is killed.
+fn stream_end_line(app: &AppView) -> Option<String> {
+    app.ending
+        .is_none()
+        .then(|| format!("run failed: {NO_FINAL_EVENT}"))
 }
 
 /// Maximum length of an operation-output line in the plain-mode digest.
@@ -279,8 +327,7 @@ fn count_tree_leaves<N, M>(tree: &Tree<N, M>) -> usize {
 
 /// Count leaves whose computed diff was non-empty: `LeafState::Changed`
 /// and `LeafState::Failed` (the latter had a change the apply attempted
-/// but couldn't complete). Read after folding `ApplyComplete` so the
-/// boolean and the count cannot disagree on "something definitely changed".
+/// but couldn't complete).
 fn count_changed_leaves(app: &AppView) -> usize {
     let Some(tree) = app.resources.as_ref() else {
         return 0;
@@ -293,7 +340,7 @@ fn count_changed_leaves(app: &AppView) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lusid_apply_stdio::AppUpdate;
+    use lusid_apply_stdio::{AppUpdate, RunError};
     use lusid_operation::operations::file::FilePath;
     use lusid_plan::{PlanMeta, PlanTree};
     use lusid_resource::{
@@ -423,33 +470,13 @@ mod tests {
         assert!(line.contains("nginx"));
     }
 
-    #[test]
-    fn digest_apply_complete_branches_on_had_changes() {
-        // No fold yet -> the count helper returns 0, so we fall back to
-        // the boolean-only summary.
-        let line = digest(
-            &AppUpdate::ApplyComplete { had_changes: true },
-            &AppView::default(),
-        )
-        .unwrap();
-        assert_eq!(line, "apply complete: changes applied");
-
-        let line = digest(
-            &AppUpdate::ApplyComplete { had_changes: false },
-            &AppView::default(),
-        )
-        .unwrap();
-        assert_eq!(line, "apply complete: no changes");
-    }
-
-    #[test]
-    fn digest_apply_complete_reports_count_when_changes_are_visible() {
-        // Fold a Changed leaf so count_changed_leaves returns >0.
+    /// A leaf folded as far as `Changed`, at arena index 1.
+    fn changed_leaf_view() -> AppView {
         let tree = PlanTree::Branch {
             meta: PlanMeta::default(),
             children: vec![resource_leaf("/a")],
         };
-        let app = folded(vec![
+        folded(vec![
             AppUpdate::ResourcesStart,
             AppUpdate::ResourcesNode { index: 0, tree },
             AppUpdate::ResourceStatesNodeStart { index: 1 },
@@ -463,9 +490,101 @@ mod tests {
                     package: "nginx".into(),
                 })),
             },
-        ]);
-        let line = digest(&AppUpdate::ApplyComplete { had_changes: true }, &app).unwrap();
-        assert_eq!(line, "apply complete: 1 change(s)");
+        ])
+    }
+
+    fn ended(ending: RunEnding) -> AppUpdate {
+        AppUpdate::RunEnded(ending)
+    }
+
+    #[test]
+    fn digest_succeeded_branches_on_had_changes() {
+        // No fold yet -> the count helper returns 0, so we fall back to
+        // the boolean-only summary.
+        let line = digest(
+            &ended(RunEnding::Succeeded { had_changes: true }),
+            &AppView::default(),
+        )
+        .unwrap();
+        assert_eq!(line, "run succeeded: changes applied");
+
+        let line = digest(
+            &ended(RunEnding::Succeeded { had_changes: false }),
+            &AppView::default(),
+        )
+        .unwrap();
+        assert_eq!(line, "run succeeded: no changes");
+    }
+
+    #[test]
+    fn digest_succeeded_reports_count_when_changes_are_visible() {
+        let line = digest(
+            &ended(RunEnding::Succeeded { had_changes: true }),
+            &changed_leaf_view(),
+        )
+        .unwrap();
+        assert_eq!(line, "run succeeded: 1 change(s)");
+    }
+
+    #[test]
+    fn digest_aborted_names_the_epoch_one_based() {
+        let line = digest(
+            &ended(RunEnding::Aborted { resource_epoch: 0 }),
+            &AppView::default(),
+        )
+        .unwrap();
+        assert_eq!(line, "run aborted at epoch 1");
+    }
+
+    #[test]
+    fn digest_failed_gives_the_kind_and_the_message() {
+        let line = digest(
+            &ended(RunEnding::Failed {
+                error: RunError {
+                    kind: RunErrorKind::Plan,
+                    message: "Failed to load plan source".into(),
+                },
+            }),
+            &AppView::default(),
+        )
+        .unwrap();
+        assert_eq!(line, "run failed (plan): Failed to load plan source");
+    }
+
+    #[test]
+    fn digest_failed_operation_names_each_atom() {
+        let app = changed_leaf_view();
+        let label = leaf_label(&app, 1);
+        assert!(label.contains("/a"), "the atom's label: {label}");
+
+        let line = digest(
+            &ended(RunEnding::Failed {
+                error: RunError {
+                    kind: RunErrorKind::Operation { atoms: vec![1] },
+                    message: "command failed".into(),
+                },
+            }),
+            &app,
+        )
+        .unwrap();
+        assert_eq!(
+            line,
+            format!("run failed (operation): #1 {label}: command failed")
+        );
+    }
+
+    /// A stream that ends with no final event, as when the worker is
+    /// killed, is a failed run: the renderer says so in a line of its own.
+    #[test]
+    fn a_stream_with_no_final_event_is_a_failed_run() {
+        let cut = changed_leaf_view();
+        assert_eq!(
+            stream_end_line(&cut).as_deref(),
+            Some("run failed: the worker's stream ended with no final event"),
+        );
+
+        let ended = folded(vec![ended(RunEnding::Succeeded { had_changes: false })]);
+        assert_eq!(stream_end_line(&ended), None);
     }
 
     #[test]

@@ -2,14 +2,17 @@
 //! See the crate README for the phase-by-phase pipeline.
 //!
 //! Stdout is reserved for the newline-delimited [`AppUpdate`] protocol;
-//! human-facing output goes to stderr via `tracing`.
+//! human-facing output goes to stderr via `tracing`. The stream's last line
+//! is the final event, [`AppUpdate::RunEnded`], on every ending.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::mem::Discriminant;
 use std::path::PathBuf;
 use std::sync::LazyLock;
 
-use lusid_apply_stdio::{AckAction, AppUpdate, ChangeLabel, EpochSummary, Phase};
+use lusid_apply_stdio::{
+    AckAction, AppUpdate, ChangeLabel, EpochSummary, Phase, RunEnding, RunError, RunErrorKind,
+};
 use lusid_causality::{EpochError, compute_epochs};
 use lusid_ctx::{Context, ContextError};
 use lusid_operation::{Operation, OperationApplyError};
@@ -61,7 +64,8 @@ pub struct ApplyOptions {
     /// resource params, validate host-paths, build the atoms tree, and run
     /// `compute_epochs` to catch cyclic dependencies. No probes, no changes,
     /// no operations. Emits `ResourceParams`, `ResourcesStart`, `ResourcesNode`,
-    /// `ResourcesComplete` and exits without running the per-epoch loop.
+    /// `ResourcesComplete`, `PipelineInfo` and the final event, and exits
+    /// without running the per-epoch loop.
     pub parse_only: bool,
     /// Skip the per-epoch confirm prompt: every epoch is treated as if the
     /// consumer had acked `Apply`. When `false`, the per-epoch loop emits
@@ -106,8 +110,14 @@ pub enum ApplyError {
     #[error(transparent)]
     ResourceState(#[from] ResourceStateError),
 
-    #[error(transparent)]
-    OperationApply(#[from] OperationApplyError),
+    /// An operation failed. `atoms` are the arena indices of the atoms it
+    /// was run for, each already sent a `ResourceApplyFailed`.
+    #[error("{error}")]
+    OperationApply {
+        #[source]
+        error: OperationApplyError,
+        atoms: Vec<usize>,
+    },
 
     #[error(transparent)]
     Secrets(#[from] LoadError),
@@ -150,11 +160,74 @@ fn format_aborted_by_user(resource_epoch: usize, total: usize) -> String {
 }
 
 /// Run the full apply pipeline, streaming [`AppUpdate`]s to stdout as it
-/// goes. Returns `Ok(())` on success (including the "no changes" case after
-/// every epoch is processed) or the first fatal error. On operation failure,
-/// an `OperationApplyComplete { error: Some(..) }` is emitted before the
-/// error propagates so the TUI can show which operation failed.
+/// goes, and end the stream with the final event, [`AppUpdate::RunEnded`],
+/// which says how the run ended. Returns `Ok(())` on success (including the
+/// "no changes" case after every epoch is processed, and a `parse_only`
+/// run) or the first fatal error. On operation failure, an
+/// `OperationApplyComplete { error: Some(..) }` is emitted before the error
+/// propagates so the TUI can show which operation failed.
+///
+/// The final event is written once, on every ending this function returns
+/// from. A panic, or a signal that ends the process, writes none.
 pub async fn apply(options: ApplyOptions) -> Result<(), ApplyError> {
+    let result = run(options).await;
+    let written = emit(AppUpdate::RunEnded(run_ending(&result))).await;
+    // The run's own error is the one to return, ahead of a final event that
+    // could not be written. A run that broke on its stdout fails here again.
+    result.and(written)
+}
+
+/// How a run that returned `result` ended, as the final event says it. An
+/// `Ok` holds whether the run changed anything. Kept as an exhaustive
+/// `match` so a new error variant is given its kind on purpose. The kinds
+/// follow the exit codes (`exit_code` in `main.rs`): `Environment` is every
+/// error that exits 2, and an abort is no failure.
+fn run_ending(result: &Result<bool, ApplyError>) -> RunEnding {
+    let error = match result {
+        Ok(had_changes) => {
+            return RunEnding::Succeeded {
+                had_changes: *had_changes,
+            };
+        }
+        Err(error) => error,
+    };
+    let kind = match error {
+        ApplyError::AbortedByUser { resource_epoch, .. } => {
+            return RunEnding::Aborted {
+                resource_epoch: *resource_epoch,
+            };
+        }
+
+        ApplyError::Context(_)
+        | ApplyError::GetSystem(_)
+        | ApplyError::JsonParameters(_)
+        | ApplyError::RimuParameters(_)
+        | ApplyError::JsonOutput(_)
+        | ApplyError::ReadOperationStdio(_)
+        | ApplyError::WriteStdout(_)
+        | ApplyError::FlushStdout(_) => RunErrorKind::Environment,
+
+        ApplyError::Plan(_) => RunErrorKind::Plan,
+        ApplyError::Epoch(_) => RunErrorKind::Dependencies,
+        ApplyError::Secrets(_) => RunErrorKind::Secrets,
+        ApplyError::HostPathValidation(_) => RunErrorKind::HostPath,
+        ApplyError::ResourcePrepare(_) => RunErrorKind::ResourcePrepare,
+        ApplyError::ResourceState(_) => RunErrorKind::Probe,
+        ApplyError::OperationApply { atoms, .. } => RunErrorKind::Operation {
+            atoms: atoms.clone(),
+        },
+    };
+    RunEnding::Failed {
+        error: RunError {
+            kind,
+            message: error.to_string(),
+        },
+    }
+}
+
+/// The pipeline itself, without the final event. `Ok` holds whether the run
+/// changed anything, which a `parse_only` run never does.
+async fn run(options: ApplyOptions) -> Result<bool, ApplyError> {
     info!("starting");
     let ApplyOptions {
         root_path,
@@ -306,7 +379,7 @@ pub async fn apply(options: ApplyOptions) -> Result<(), ApplyError> {
 
     if parse_only {
         info!("parse-only: skipping per-epoch apply loop");
-        return Ok(());
+        return Ok(false);
     }
 
     // For each handler-bearing plan-item branch, the latest resource epoch
@@ -441,7 +514,6 @@ pub async fn apply(options: ApplyOptions) -> Result<(), ApplyError> {
                 AckAction::Apply => {}
                 AckAction::Abort => {
                     info!(epoch = resource_epoch_idx, "aborted by user");
-                    emit(AppUpdate::ApplyComplete { had_changes }).await?;
                     return Err(ApplyError::AbortedByUser {
                         resource_epoch: resource_epoch_idx,
                         total: epochs_count,
@@ -509,9 +581,8 @@ pub async fn apply(options: ApplyOptions) -> Result<(), ApplyError> {
     } else {
         info!("Apply completed");
     }
-    emit(AppUpdate::ApplyComplete { had_changes }).await?;
 
-    Ok(())
+    Ok(had_changes)
 }
 
 /// Apply a batch of operation subtrees: compute their internal operation
@@ -530,7 +601,9 @@ pub async fn apply(options: ApplyOptions) -> Result<(), ApplyError> {
 ///
 /// Returns early on the first operation failure, emitting
 /// `OperationApplyComplete { error: Some(..) }` and one
-/// `ResourceApplyFailed` per attributed atom before propagating.
+/// `ResourceApplyFailed` per attributed atom before propagating. An
+/// operation that cannot be started, such as a program that is not there,
+/// fails the same way as one that starts and then fails.
 async fn apply_op_phase(
     subtrees: Vec<(BTreeSet<usize>, PlanTree<Operation>)>,
     resource_epoch: usize,
@@ -577,28 +650,40 @@ async fn apply_op_phase(
             let index = (*op_epoch_counter, op_idx);
             emit(AppUpdate::OperationApplyStart { index }).await?;
 
-            let (output, stdout, stderr) = operation.apply(ctx).await?;
+            debug_assert!(
+                !op_atoms.is_empty(),
+                "an operation ran for no atom, so its failure would name none",
+            );
+            let operation_failed = |error| ApplyError::OperationApply {
+                error,
+                atoms: op_atoms.iter().copied().collect(),
+            };
+            let result = match operation.apply(ctx).await {
+                Err(error) => Err(operation_failed(error)),
+                Ok((output, stdout, stderr)) => {
+                    let output_task = async { output.await.map_err(operation_failed) };
 
-            let output_task = async {
-                output.await?;
-                Ok::<(), ApplyError>(())
+                    let stdout_task =
+                        stream_operation_chunks(stdout, redactor.clone(), move |data| {
+                            AppUpdate::OperationApplyStdout {
+                                index,
+                                stdout: data,
+                            }
+                        });
+
+                    let stderr_task =
+                        stream_operation_chunks(stderr, redactor.clone(), move |data| {
+                            AppUpdate::OperationApplyStderr {
+                                index,
+                                stderr: data,
+                            }
+                        });
+
+                    drive_operation(output_task, stdout_task, stderr_task).await
+                }
             };
 
-            let stdout_task = stream_operation_chunks(stdout, redactor.clone(), move |data| {
-                AppUpdate::OperationApplyStdout {
-                    index,
-                    stdout: data,
-                }
-            });
-
-            let stderr_task = stream_operation_chunks(stderr, redactor.clone(), move |data| {
-                AppUpdate::OperationApplyStderr {
-                    index,
-                    stderr: data,
-                }
-            });
-
-            if let Err(error) = drive_operation(output_task, stdout_task, stderr_task).await {
+            if let Err(error) = result {
                 let error_message = error.to_string();
                 emit(AppUpdate::OperationApplyComplete {
                     index,
@@ -1039,6 +1124,101 @@ mod tests {
         let result = drive_operation(output, async { Ok(()) }, stderr).await;
 
         assert!(matches!(result, Err(ApplyError::ReadOperationStdio(_))));
+    }
+
+    /// Each kind of error a run can end on maps to its kind in the final
+    /// event, with the error's own message. An abort and a clean end are no
+    /// failure.
+    #[test]
+    fn run_ending_gives_each_error_its_kind() {
+        use lusid_operation::operations::file::FileApplyError;
+        use lusid_resource::file::FileStateError;
+        use lusid_resource::podman_compose::PodmanComposePrepareError;
+        use rimu::Span;
+
+        let span = || Span::new(SourceId::empty(), 0, 0);
+        let io_error = || std::io::Error::other("pipe closed");
+        let cases: Vec<(ApplyError, RunErrorKind)> = vec![
+            (
+                PlanError::InvalidUtf8(String::from_utf8(vec![0xff]).unwrap_err()).into(),
+                RunErrorKind::Plan,
+            ),
+            (
+                EpochError::CycleDetected { remaining: 2 }.into(),
+                RunErrorKind::Dependencies,
+            ),
+            (LoadError::NoAliasForIdentity.into(), RunErrorKind::Secrets),
+            (
+                HostPathValidationError::FileSourceMissing {
+                    path: PathBuf::from("/missing"),
+                    span: span(),
+                }
+                .into(),
+                RunErrorKind::HostPath,
+            ),
+            (
+                ResourcePrepareError::PodmanCompose(PodmanComposePrepareError::ComposeFileRead {
+                    path: PathBuf::from("/missing.yml"),
+                    span: span(),
+                    index: 0,
+                    source: io_error(),
+                })
+                .into(),
+                RunErrorKind::ResourcePrepare,
+            ),
+            (
+                ResourceStateError::File(FileStateError::MissingSecret { name: "key".into() })
+                    .into(),
+                RunErrorKind::Probe,
+            ),
+            (
+                ApplyError::OperationApply {
+                    error: OperationApplyError::File(FileApplyError::MissingSecret {
+                        name: "key".into(),
+                    }),
+                    atoms: vec![2, 5],
+                },
+                RunErrorKind::Operation { atoms: vec![2, 5] },
+            ),
+            (
+                ApplyError::ReadOperationStdio(io_error()),
+                RunErrorKind::Environment,
+            ),
+            (
+                ApplyError::WriteStdout(io_error()),
+                RunErrorKind::Environment,
+            ),
+            (
+                ApplyError::JsonParameters(serde_json::from_str::<()>("{").unwrap_err()),
+                RunErrorKind::Environment,
+            ),
+        ];
+        for (error, kind) in cases {
+            let message = error.to_string();
+            assert!(!message.is_empty());
+            assert_eq!(
+                run_ending(&Err(error)),
+                RunEnding::Failed {
+                    error: RunError { kind, message }
+                },
+            );
+        }
+
+        assert_eq!(
+            run_ending(&Err(ApplyError::AbortedByUser {
+                resource_epoch: 1,
+                total: 3,
+            })),
+            RunEnding::Aborted { resource_epoch: 1 },
+        );
+        assert_eq!(
+            run_ending(&Ok(true)),
+            RunEnding::Succeeded { had_changes: true },
+        );
+        assert_eq!(
+            run_ending(&Ok(false)),
+            RunEnding::Succeeded { had_changes: false },
+        );
     }
 
     fn handler_op() -> Operation {

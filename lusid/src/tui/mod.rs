@@ -34,6 +34,7 @@ use std::pin::Pin;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use lusid_apply_stdio::{
     AckAction, AppUpdate, AppView, AppViewError, LeafState, OperationView, Phase, ResourcesNode,
+    RunEnding, RunErrorKind,
 };
 use lusid_cmd::CommandError;
 use lusid_plan::{PlanMeta, PlanNodeId};
@@ -55,6 +56,24 @@ use tokio::{
 
 use crate::tui::palette::{Badge, rollup};
 use crate::worker::WorkerFailure;
+
+/// What both renderers say of a stream that ended with no final event, as
+/// when the worker is killed. Such a run is a failed run.
+const NO_FINAL_EVENT: &str = "the worker's stream ended with no final event";
+
+/// The kind of a failed run's error in a word, as both renderers show it.
+fn kind_word(kind: &RunErrorKind) -> &'static str {
+    match kind {
+        RunErrorKind::Plan => "plan",
+        RunErrorKind::Dependencies => "dependencies",
+        RunErrorKind::Secrets => "secrets",
+        RunErrorKind::HostPath => "host-path",
+        RunErrorKind::ResourcePrepare => "resource-prepare",
+        RunErrorKind::Probe => "probe",
+        RunErrorKind::Operation { .. } => "operation",
+        RunErrorKind::Environment => "environment",
+    }
+}
 
 /// True if the current process's stdout is connected to a terminal. The CLI
 /// pairs this with `--no-tui` to choose between [`tui`] and [`plain`]: the
@@ -160,7 +179,10 @@ where
                             app.apply_update(update)?;
                         }
                     }
-                    Ok(None) => stdout_done = true,
+                    Ok(None) => {
+                        stdout_done = true;
+                        app.stream_ended = true;
+                    }
                     Err(err) => return Err(err.into()),
                 }
             }
@@ -410,6 +432,10 @@ struct TuiApp {
 
     child_exited: bool,
 
+    /// The worker's stream has ended: no more events will arrive. A view
+    /// that holds no ending by then never will.
+    stream_ended: bool,
+
     // Collect *all* stderr output.
     stderr_buffer: String,
     stderr_lines_count: usize,
@@ -467,6 +493,7 @@ impl TuiApp {
             tree: TreePageState::new(),
             epochs: EpochsPageState::default(),
             child_exited: false,
+            stream_ended: false,
             stderr_buffer: String::new(),
             stderr_lines_count: 0,
             stderr_scroll: 0,
@@ -1260,13 +1287,17 @@ fn draw_header(
 /// While an `EpochReady` is pending, `K` is the epoch the operator is being
 /// asked to confirm (the one about to run); during apply, `K` is the resource
 /// epoch the most recently emitted op epoch belongs to (both phases report
-/// the same K); after `ApplyComplete`, `K = N`.
+/// the same K). After the final event, `K = N` for a run that succeeded, and
+/// the epoch it was aborted at for one that was aborted. A failed run stays
+/// where it was.
 fn epoch_label(view: &AppView) -> String {
     let Some(total) = view.resource_epochs_total() else {
         return "epoch ?/?".to_string();
     };
-    let current = if view.done {
+    let current = if let Some(RunEnding::Succeeded { .. }) = view.ending {
         total
+    } else if let Some(RunEnding::Aborted { resource_epoch }) = view.ending {
+        resource_epoch + 1
     } else if let Some((pending_epoch, _)) = view.pending_epoch.as_ref() {
         pending_epoch + 1
     } else if let Some(last) = view.operation_epoch_meta.last() {
@@ -1277,15 +1308,38 @@ fn epoch_label(view: &AppView) -> String {
     format!("epoch {current}/{total}")
 }
 
+/// The header's status: how the run ended, or how far it has come. `outcome`
+/// is the worker process's own, `None` until it has exited.
+///
+/// The final event comes first. A run that failed or was aborted has a
+/// worker that exits non-zero, which adds nothing to the ending it sent.
+/// With no such ending, a process that ended badly is the status. A stream
+/// that ended with no final event is a failed run.
 fn status_summary(app: &TuiApp, outcome: Option<&Result<(), TuiError>>) -> (String, Style) {
-    if let Some(Err(err)) = outcome {
-        return (
-            format!("process error: {err}"),
-            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-        );
-    }
+    let failed = Style::default().fg(Color::Red).add_modifier(Modifier::BOLD);
     let view = &app.app_view;
-    if view.done {
+    match &view.ending {
+        Some(RunEnding::Failed { error }) => {
+            // The header is one line, and the whole message is on the
+            // Stderr page, in the worker's own log.
+            let message = error.message.lines().next().unwrap_or_default();
+            return (
+                format!("failed ({}): {message}", kind_word(&error.kind)),
+                failed,
+            );
+        }
+        Some(RunEnding::Aborted { resource_epoch }) => {
+            return (
+                format!("aborted at epoch {}", resource_epoch + 1),
+                Style::default().fg(Color::Yellow),
+            );
+        }
+        Some(RunEnding::Succeeded { .. }) | None => {}
+    }
+    if let Some(Err(err)) = outcome {
+        return (format!("process error: {err}"), failed);
+    }
+    if view.ending.is_some() {
         if !view.had_changes {
             ("no changes".to_string(), Style::default().fg(Color::Green))
         } else if app.child_exited {
@@ -1296,6 +1350,8 @@ fn status_summary(app: &TuiApp, outcome: Option<&Result<(), TuiError>>) -> (Stri
                 Style::default().fg(Color::Yellow),
             )
         }
+    } else if app.stream_ended {
+        (format!("failed: {NO_FINAL_EVENT}"), failed)
     } else if view.pending_epoch.is_some() {
         (
             "awaiting confirm".to_string(),
@@ -3038,7 +3094,7 @@ fn walk_branch_leaves<F: FnMut(&LeafState)>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lusid_apply_stdio::AppUpdate;
+    use lusid_apply_stdio::{AppUpdate, RunError};
     use lusid_operation::operations::file::FilePath;
     use lusid_plan::{PlanId, PlanMeta, PlanNodeId, PlanTree};
     use lusid_resource::{
@@ -5193,5 +5249,111 @@ mod tests {
             !text.contains("applying"),
             "status must not still say 'applying' at the boundary: {text:?}",
         );
+    }
+
+    // ------------------------------------------------------------------
+    // How the run ended, in the header
+    // ------------------------------------------------------------------
+
+    fn app_ended(ending: RunEnding) -> TuiApp {
+        let mut app = TuiApp::new("test".into());
+        app.app_view = AppView::default()
+            .update(AppUpdate::RunEnded(ending))
+            .unwrap();
+        app
+    }
+
+    /// A plan error ends the run before any tree arrives. The header shows
+    /// the run failed, with the error's first line, before the process's
+    /// outcome is known and after.
+    #[test]
+    fn status_shows_a_failed_run_after_a_plan_error() {
+        let app = app_ended(RunEnding::Failed {
+            error: RunError {
+                kind: RunErrorKind::Plan,
+                message: "Failed to load plan source: no such file\nat line 3".into(),
+            },
+        });
+        assert!(app.app_view.resources.is_none(), "no tree ever arrived");
+
+        let (status, style) = status_summary(&app, None);
+        assert_eq!(
+            status,
+            "failed (plan): Failed to load plan source: no such file"
+        );
+        assert_eq!(style.fg, Some(Color::Red));
+
+        let outcome = Err(TuiError::Worker(WorkerFailure::Exited { code: 1 }));
+        assert_eq!(status_summary(&app, Some(&outcome)).0, status);
+    }
+
+    #[test]
+    fn status_shows_an_aborted_run_with_its_epoch() {
+        let app = app_ended(RunEnding::Aborted { resource_epoch: 1 });
+        let outcome = Err(TuiError::Worker(WorkerFailure::Exited { code: 130 }));
+        let (status, _) = status_summary(&app, Some(&outcome));
+        assert_eq!(status, "aborted at epoch 2");
+    }
+
+    /// A stream that ends with no final event, as when the worker is
+    /// killed, is a failed run, whatever the view had reached.
+    #[test]
+    fn status_shows_a_stream_with_no_final_event_as_failed() {
+        let mut app = TuiApp::new("test".into());
+        assert_eq!(status_summary(&app, None).0, "waiting for plan");
+
+        app.stream_ended = true;
+        let (status, style) = status_summary(&app, None);
+        assert_eq!(
+            status,
+            "failed: the worker's stream ended with no final event"
+        );
+        assert_eq!(style.fg, Some(Color::Red));
+    }
+
+    /// A run that succeeded and whose worker then ended badly is no clean
+    /// run: the process's error shows.
+    #[test]
+    fn status_shows_a_process_error_over_a_succeeded_ending() {
+        let mut app = app_ended(RunEnding::Succeeded { had_changes: true });
+        assert_eq!(
+            status_summary(&app, None).0,
+            "complete (waiting for process)"
+        );
+
+        app.child_exited = true;
+        assert_eq!(status_summary(&app, Some(&Ok(()))).0, "complete");
+
+        let outcome = Err(TuiError::Worker(WorkerFailure::Signaled { signal: 9 }));
+        let (status, style) = status_summary(&app, Some(&outcome));
+        assert!(status.starts_with("process error: "), "{status}");
+        assert_eq!(style.fg, Some(Color::Red));
+    }
+
+    /// The epoch label ends on the last epoch only for a run that
+    /// succeeded. An aborted run stays on the epoch it was aborted at.
+    #[test]
+    fn epoch_label_follows_how_the_run_ended() {
+        let view = AppView::default()
+            .update(AppUpdate::PipelineInfo {
+                resource_epochs_total: 3,
+                atom_epoch: HashMap::new(),
+            })
+            .unwrap();
+
+        let succeeded = view
+            .clone()
+            .update(AppUpdate::RunEnded(RunEnding::Succeeded {
+                had_changes: false,
+            }))
+            .unwrap();
+        assert_eq!(epoch_label(&succeeded), "epoch 3/3");
+
+        let aborted = view
+            .update(AppUpdate::RunEnded(RunEnding::Aborted {
+                resource_epoch: 1,
+            }))
+            .unwrap();
+        assert_eq!(epoch_label(&aborted), "epoch 2/3");
     }
 }

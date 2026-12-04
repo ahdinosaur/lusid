@@ -15,14 +15,14 @@ fn clean_plan_exits_zero_and_a_second_apply_reports_no_changes() {
     assert_eq!(first.code, Some(0), "{first}");
     assert!(project.target().is_dir(), "{first}");
     assert!(
-        first.stderr.contains("apply complete: 1 change(s)"),
+        first.stderr.contains("run succeeded: 1 change(s)"),
         "{first}"
     );
 
     let second = project.lusid(&["--no-tui", "local", "apply", "-y"]);
     assert_eq!(second.code, Some(0), "{second}");
     assert!(
-        second.stderr.contains("apply complete: no changes"),
+        second.stderr.contains("run succeeded: no changes"),
         "{second}"
     );
 }
