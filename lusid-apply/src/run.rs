@@ -26,8 +26,11 @@
 //!   them, so a change to it fires the handlers of each, once each.
 //! - **A failure.** The first probe or operation that fails ends the run.
 //!
-//! An atom is addressed by its arena index in the tree, as the events
-//! address it.
+//! The core addresses an atom by its arena index in the tree, which is its
+//! own address for the atom, and the driver's in a probe and its answer.
+//! Every event the core makes names the atom by its key, and so does the
+//! ending of a run that failed: an index is no name, and goes no further
+//! than the driver.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt::Display;
@@ -37,10 +40,10 @@ use lusid_apply_stdio::{AppUpdate, ChangeLabel, EpochSummary, Phase};
 use lusid_causality::{EpochError, compute_epochs};
 use lusid_operation::Operation;
 use lusid_plan::{
-    Atom, ItemAtom, PlanFlatTree, PlanFlatTreeNode, PlanMeta, PlanNodeId, PlanPath, PlanTree,
-    SubItemScope, item_atoms, map_plan_subitems,
+    Atom, PlanFlatTree, PlanFlatTreeNode, PlanMeta, PlanNodeId, PlanPath, PlanTree, SubItemScope,
+    map_plan_subitems,
 };
-use lusid_resource::{Resource, ResourceChangeTrait, ResourceState, ResourceStateError};
+use lusid_resource::{AtomKey, Resource, ResourceChangeTrait, ResourceState, ResourceStateError};
 use lusid_tree::Tree;
 
 /// What the driver feeds the core: what came of an effect, or a cancel.
@@ -52,6 +55,7 @@ use lusid_tree::Tree;
 #[derive(Debug)]
 pub(crate) enum Input<F> {
     /// What a probe found: the atom's state, or why it could not be read.
+    /// `atom` is the [`Probe::atom`] of the probe this answers.
     Probed {
         atom: usize,
         found: Result<ResourceState, ResourceStateError>,
@@ -111,6 +115,8 @@ pub(crate) enum Effect<F> {
 /// One probe to make.
 #[derive(Debug)]
 pub(crate) struct Probe {
+    /// The core's address for the atom, to hand back in
+    /// [`Input::Probed`].
     pub(crate) atom: usize,
     pub(crate) resource: Resource,
     /// The event that says this probe has started. The driver sends it as
@@ -130,14 +136,15 @@ pub(crate) enum Ending<F> {
     /// operations, or at a later step of it.
     Aborted { resource_epoch: usize },
 
-    /// This atom could not be probed.
+    /// The atom of this key could not be probed.
     ProbeFailed {
-        atom: usize,
+        atom: AtomKey,
         error: ResourceStateError,
     },
 
-    /// An operation failed. `atoms` are the atoms it ran for.
-    OperationFailed { atoms: Vec<usize>, failure: F },
+    /// An operation failed. `atoms` are the keys of the atoms it ran for,
+    /// in the tree's order.
+    OperationFailed { atoms: Vec<AtomKey>, failure: F },
 
     /// The operations of an epoch's changes could not be ordered.
     Unordered(EpochError<PlanNodeId>),
@@ -150,10 +157,6 @@ type Attributed<T> = (BTreeSet<usize>, T);
 pub(crate) struct Run {
     /// The tree of atoms, by arena index.
     tree: PlanFlatTree<Atom>,
-    /// Which atom of which plan item each leaf is: what scopes the ids of
-    /// an atom's operations. An atom that several items declare is here an
-    /// atom of the first.
-    item_atom_of: BTreeMap<usize, ItemAtom>,
     /// For each atom, the branches whose handlers a change to it fires:
     /// one for each of its items that has handlers.
     handler_branches_of: HashMap<usize, BTreeSet<usize>>,
@@ -223,22 +226,19 @@ impl Run {
         tree: PlanTree<Atom>,
         epochs: Vec<Vec<(usize, Resource)>>,
     ) -> (Self, Vec<Effect<F>>) {
-        let item_atom_of = item_atoms(&tree);
-        // `FlatTree::from` walks in pre-order, as `item_atoms` does, and as
-        // the reader of the stream numbers the tree it is sent.
         let tree: PlanFlatTree<Atom> = tree.into();
         debug_assert!(
-            item_atom_of
-                .keys()
-                .all(|&index| matches!(tree.get(index), Ok(PlanFlatTreeNode::Leaf { .. }))),
-            "`item_atoms` numbers the leaves as the arena does",
+            epochs
+                .iter()
+                .flatten()
+                .all(|(atom, _)| matches!(tree.get(*atom), Ok(PlanFlatTreeNode::Leaf { .. }))),
+            "an epoch holds each atom with the arena index of its leaf",
         );
         let handler_branches_of = build_handler_branches_of(&tree);
         let latest_epoch_by_branch = build_latest_epoch_by_branch(&epochs, &handler_branches_of);
 
         let mut run = Run {
             tree,
-            item_atom_of,
             handler_branches_of,
             latest_epoch_by_branch,
             epochs,
@@ -311,7 +311,10 @@ impl Run {
                     atom,
                     found: Err(error),
                 },
-            ) => effects.push(Effect::End(Ending::ProbeFailed { atom, error })),
+            ) => effects.push(Effect::End(Ending::ProbeFailed {
+                atom: self.key_of(atom),
+                error,
+            })),
 
             (
                 Stage::Asking {
@@ -335,16 +338,16 @@ impl Run {
                     index,
                     error: Some(error.clone()),
                 }));
-                effects.extend(atoms.iter().map(|&atom| {
+                // A set of arena indices, so the keys are in the tree's
+                // order.
+                let atoms: Vec<AtomKey> = atoms.iter().map(|&atom| self.key_of(atom)).collect();
+                effects.extend(atoms.iter().map(|atom| {
                     Effect::Emit(AppUpdate::ResourceApplyFailed {
-                        index: atom,
+                        atom: atom.clone(),
                         error: error.clone(),
                     })
                 }));
-                effects.push(Effect::End(Ending::OperationFailed {
-                    atoms: atoms.into_iter().collect(),
-                    failure,
-                }));
+                effects.push(Effect::End(Ending::OperationFailed { atoms, failure }));
             }
 
             (stage, input) => panic!(
@@ -369,6 +372,15 @@ impl Run {
         );
     }
 
+    /// The key of the atom at `atom`, the arena index of its leaf: what an
+    /// event names the atom by.
+    fn key_of(&self, atom: usize) -> AtomKey {
+        match self.tree.get(atom) {
+            Ok(PlanFlatTreeNode::Leaf { node, .. }) => node.key.clone(),
+            _ => unreachable!("the core addresses an atom by the arena index of its leaf"),
+        }
+    }
+
     /// Begin a resource epoch: ask for a probe of each of its atoms. Past
     /// the last epoch, the run ends.
     fn begin_epoch<F>(&mut self, resource_epoch: usize, effects: &mut Vec<Effect<F>>) {
@@ -388,7 +400,9 @@ impl Run {
                 .map(|(atom, resource)| Probe {
                     atom: *atom,
                     resource: resource.clone(),
-                    started: AppUpdate::ResourceStatesNodeStart { index: *atom },
+                    started: AppUpdate::ResourceStatesNodeStart {
+                        atom: self.key_of(*atom),
+                    },
                 })
                 .collect(),
         });
@@ -419,9 +433,10 @@ impl Run {
             let state = states
                 .remove(&atom)
                 .expect("every atom of the epoch was probed");
+            let key = self.key_of(atom);
             let change = resource.change(&state);
             effects.push(Effect::Emit(AppUpdate::ResourceStatesNodeComplete {
-                index: atom,
+                atom: key.clone(),
                 state,
             }));
 
@@ -434,29 +449,26 @@ impl Run {
                         .insert(atom);
                 }
                 change_labels.push(ChangeLabel {
-                    atom_id: resource.to_string(),
+                    atom: key.clone(),
                     kind: change.kind(),
                     summary: change.to_string(),
                 });
             }
             effects.push(Effect::Emit(AppUpdate::ResourceChangesNode {
-                index: atom,
+                atom: key.clone(),
                 change: change.clone(),
             }));
 
             if let Some(change) = change {
-                let item_atom = self
-                    .item_atom_of
-                    .get(&atom)
-                    .expect("every atom stands under the plan item that made it")
-                    .clone();
+                // A key names one atom, so it scopes the ids of that
+                // atom's operations apart from every other atom's.
                 let operations: Vec<PlanTree<Operation>> =
-                    map_plan_subitems(SubItemScope::Operations(item_atom), change, |change| {
+                    map_plan_subitems(SubItemScope::Operations(key.clone()), change, |change| {
                         change.operations()
                     })
                     .collect();
                 effects.push(Effect::Emit(AppUpdate::OperationsNode {
-                    index: atom,
+                    atom: key,
                     operations: PlanTree::Branch {
                         meta: PlanMeta::default(),
                         children: operations.clone(),
@@ -913,8 +925,9 @@ mod tests {
 
     /// One line for each effect: an event by its name on the wire and what
     /// it is about, and each other effect behind an arrow. An effect that
-    /// asks for an epoch's probes is one line, which names each atom and
-    /// the event its probe starts with.
+    /// asks for an epoch's probes is one line, which gives each atom's
+    /// address and the event its probe starts with. An event names an
+    /// atom by its key, as `file:/a`.
     fn told(effects: &[Effect<Failure>]) -> Vec<String> {
         effects
             .iter()
@@ -948,7 +961,11 @@ mod tests {
                     format!("-> end: the probe of {atom} failed")
                 }
                 Effect::End(Ending::OperationFailed { atoms, failure }) => {
-                    format!("-> end: an operation failed for {atoms:?}: {failure}")
+                    let atoms: Vec<String> = atoms.iter().map(AtomKey::to_string).collect();
+                    format!(
+                        "-> end: an operation failed for {}: {failure}",
+                        atoms.join(", ")
+                    )
                 }
                 Effect::End(Ending::Unordered(error)) => format!("-> end: unordered: {error}"),
             })
@@ -962,17 +979,17 @@ mod tests {
 
     fn sent(event: &AppUpdate) -> String {
         match event {
-            AppUpdate::ResourceStatesNodeStart { index } => {
-                format!("ResourceStatesNodeStart {index}")
+            AppUpdate::ResourceStatesNodeStart { atom } => {
+                format!("ResourceStatesNodeStart {atom}")
             }
-            AppUpdate::ResourceStatesNodeComplete { index, state } => {
-                format!("ResourceStatesNodeComplete {index}: {state}")
+            AppUpdate::ResourceStatesNodeComplete { atom, state } => {
+                format!("ResourceStatesNodeComplete {atom}: {state}")
             }
-            AppUpdate::ResourceChangesNode { index, change } => match change {
-                Some(_) => format!("ResourceChangesNode {index}: a change"),
-                None => format!("ResourceChangesNode {index}: no change"),
+            AppUpdate::ResourceChangesNode { atom, change } => match change {
+                Some(_) => format!("ResourceChangesNode {atom}: a change"),
+                None => format!("ResourceChangesNode {atom}: no change"),
             },
-            AppUpdate::OperationsNode { index, .. } => format!("OperationsNode {index}"),
+            AppUpdate::OperationsNode { atom, .. } => format!("OperationsNode {atom}"),
             AppUpdate::EpochReady {
                 resource_epoch,
                 summary,
@@ -999,8 +1016,8 @@ mod tests {
                 None => format!("OperationApplyComplete {epoch}.{nth}"),
                 Some(error) => format!("OperationApplyComplete {epoch}.{nth}: {error}"),
             },
-            AppUpdate::ResourceApplyFailed { index, error } => {
-                format!("ResourceApplyFailed {index}: {error}")
+            AppUpdate::ResourceApplyFailed { atom, error } => {
+                format!("ResourceApplyFailed {atom}: {error}")
             }
             other => panic!("the core sends no {other:?}"),
         }
@@ -1011,7 +1028,9 @@ mod tests {
         let (mut run, opening) = two_epochs();
         assert_eq!(
             told(&opening),
-            ["-> probe, of epoch 0: 2 (ResourceStatesNodeStart 2), 4 (ResourceStatesNodeStart 4)"],
+            [
+                "-> probe, of epoch 0: 2 (ResourceStatesNodeStart file:/a), 4 (ResourceStatesNodeStart file:/b)"
+            ],
         );
 
         // The probes come back in the other order. Nothing is said until
@@ -1020,11 +1039,11 @@ mod tests {
         assert_eq!(
             step(&mut run, probed(2, absent())),
             [
-                "ResourceStatesNodeComplete 2: Absent",
-                "ResourceChangesNode 2: a change",
-                "OperationsNode 2",
-                "ResourceStatesNodeComplete 4: Present",
-                "ResourceChangesNode 4: no change",
+                "ResourceStatesNodeComplete file:/a: Absent",
+                "ResourceChangesNode file:/a: a change",
+                "OperationsNode file:/a",
+                "ResourceStatesNodeComplete file:/b: Present",
+                "ResourceChangesNode file:/b: no change",
                 "EpochReady 0: 1 of 2 atoms change, 0 handlers due",
                 "-> ask",
             ],
@@ -1041,15 +1060,15 @@ mod tests {
             step(&mut run, Input::OperationDone(Ok(()))),
             [
                 "OperationApplyComplete 0.0",
-                "-> probe, of epoch 1: 6 (ResourceStatesNodeStart 6)",
+                "-> probe, of epoch 1: 6 (ResourceStatesNodeStart file:/c)",
             ],
         );
         assert_eq!(
             step(&mut run, probed(6, absent())),
             [
-                "ResourceStatesNodeComplete 6: Absent",
-                "ResourceChangesNode 6: a change",
-                "OperationsNode 6",
+                "ResourceStatesNodeComplete file:/c: Absent",
+                "ResourceChangesNode file:/c: a change",
+                "OperationsNode file:/c",
                 "EpochReady 1: 1 of 1 atoms change, 0 handlers due",
                 "-> ask",
             ],
@@ -1095,9 +1114,9 @@ mod tests {
             step(&mut run, Input::OperationDone(Err("disk full"))),
             [
                 "OperationApplyComplete 0.0: disk full",
-                "ResourceApplyFailed 2: disk full",
-                "ResourceApplyFailed 4: disk full",
-                "-> end: an operation failed for [2, 4]: disk full",
+                "ResourceApplyFailed file:/a: disk full",
+                "ResourceApplyFailed file:/b: disk full",
+                "-> end: an operation failed for file:/a, file:/b: disk full",
             ],
         );
     }
@@ -1112,7 +1131,10 @@ mod tests {
             atom: 4,
             found: Err(unreadable),
         };
-        assert_eq!(step(&mut run, failed), ["-> end: the probe of 4 failed"]);
+        assert_eq!(
+            step(&mut run, failed),
+            ["-> end: the probe of file:/b failed"]
+        );
         // The probe that was still out comes back to a run that has ended.
         assert_eq!(step(&mut run, probed(2, absent())), [] as [&str; 0]);
     }
@@ -1188,9 +1210,9 @@ mod tests {
         assert_eq!(
             step(&mut run, probed(2, absent())),
             [
-                "ResourceStatesNodeComplete 2: Absent",
-                "ResourceChangesNode 2: a change",
-                "OperationsNode 2",
+                "ResourceStatesNodeComplete file:/a: Absent",
+                "ResourceChangesNode file:/a: a change",
+                "OperationsNode file:/a",
                 "EpochReady 0: 1 of 1 atoms change, 0 handlers due",
                 "-> ask",
             ],
@@ -1200,7 +1222,7 @@ mod tests {
             step(&mut run, Input::OperationDone(Ok(()))),
             [
                 "OperationApplyComplete 0.0",
-                "-> probe, of epoch 1: 3 (ResourceStatesNodeStart 3)",
+                "-> probe, of epoch 1: 3 (ResourceStatesNodeStart file:/b)",
             ],
         );
 
@@ -1209,9 +1231,9 @@ mod tests {
         assert_eq!(
             step(&mut run, probed(3, absent())),
             [
-                "ResourceStatesNodeComplete 3: Absent",
-                "ResourceChangesNode 3: a change",
-                "OperationsNode 3",
+                "ResourceStatesNodeComplete file:/b: Absent",
+                "ResourceChangesNode file:/b: a change",
+                "OperationsNode file:/b",
                 "EpochReady 1: 1 of 1 atoms change, 1 handlers due",
                 "-> ask",
             ],
@@ -1247,16 +1269,16 @@ mod tests {
         assert_eq!(
             step(&mut run, probed(2, present())),
             [
-                "ResourceStatesNodeComplete 2: Present",
-                "ResourceChangesNode 2: no change",
-                "-> probe, of epoch 1: 3 (ResourceStatesNodeStart 3)",
+                "ResourceStatesNodeComplete file:/a: Present",
+                "ResourceChangesNode file:/a: no change",
+                "-> probe, of epoch 1: 3 (ResourceStatesNodeStart file:/b)",
             ],
         );
         assert_eq!(
             step(&mut run, probed(3, present())),
             [
-                "ResourceStatesNodeComplete 3: Present",
-                "ResourceChangesNode 3: no change",
+                "ResourceStatesNodeComplete file:/b: Present",
+                "ResourceChangesNode file:/b: no change",
                 "-> end: succeeded, with no change",
             ],
         );
@@ -1274,8 +1296,8 @@ mod tests {
         assert_eq!(
             step(&mut run, probed(3, present())),
             [
-                "ResourceStatesNodeComplete 3: Present",
-                "ResourceChangesNode 3: no change",
+                "ResourceStatesNodeComplete file:/b: Present",
+                "ResourceChangesNode file:/b: no change",
                 "EpochReady 1: 0 of 1 atoms change, 1 handlers due",
                 "-> ask",
             ],
@@ -1321,9 +1343,9 @@ mod tests {
         assert_eq!(
             step(&mut run, probed(2, absent())),
             [
-                "ResourceStatesNodeComplete 2: Absent",
-                "ResourceChangesNode 2: a change",
-                "OperationsNode 2",
+                "ResourceStatesNodeComplete file:/a: Absent",
+                "ResourceChangesNode file:/a: a change",
+                "OperationsNode file:/a",
                 "EpochReady 0: 1 of 1 atoms change, 1 handlers due",
                 "-> ask",
             ],
@@ -1344,15 +1366,15 @@ mod tests {
             step(&mut run, Input::OperationDone(Ok(()))),
             [
                 "OperationApplyComplete 1.0",
-                "-> probe, of epoch 1: 4 (ResourceStatesNodeStart 4)",
+                "-> probe, of epoch 1: 4 (ResourceStatesNodeStart file:/b)",
             ],
         );
 
         assert_eq!(
             step(&mut run, probed(4, present())),
             [
-                "ResourceStatesNodeComplete 4: Present",
-                "ResourceChangesNode 4: no change",
+                "ResourceStatesNodeComplete file:/b: Present",
+                "ResourceChangesNode file:/b: no change",
                 "EpochReady 1: 0 of 1 atoms change, 1 handlers due",
                 "-> ask",
             ],
@@ -1526,7 +1548,7 @@ mod tests {
     fn build_epoch_summary_truncates_long_change_lists() {
         let labels: Vec<ChangeLabel> = (0..MAX_CHANGE_LABELS + 5)
             .map(|i| ChangeLabel {
-                atom_id: format!("/etc/foo-{i}"),
+                atom: AtomKey::new("file", format!("/etc/foo-{i}")),
                 kind: ChangeKind::Modified,
                 summary: "modify".into(),
             })
@@ -1543,7 +1565,7 @@ mod tests {
     #[test]
     fn build_epoch_summary_under_cap_keeps_everything() {
         let labels = vec![ChangeLabel {
-            atom_id: "/etc/foo".into(),
+            atom: AtomKey::new("file", "/etc/foo"),
             kind: ChangeKind::Modified,
             summary: "modify".into(),
         }];

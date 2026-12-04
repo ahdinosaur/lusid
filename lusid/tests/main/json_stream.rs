@@ -8,6 +8,7 @@ use lusid_apply_stdio::{
     AppUpdate, AppView, LeafState, ResourcesNode, RunEnding, RunErrorKind, STREAM_VERSION,
     SourcePosition,
 };
+use lusid_resource::AtomKey;
 use serde_json::Value;
 
 use crate::harness::{
@@ -167,14 +168,15 @@ fn json_stream_of_a_failed_command_reports_the_step_failed_and_ends_naming_the_a
         })
         .count();
     assert_eq!(failed_operations, 1, "{run}");
-    let failed_atoms: Vec<usize> = events
+    let failed_atoms: Vec<AtomKey> = events
         .iter()
         .filter_map(|event| match event {
-            AppUpdate::ResourceApplyFailed { index, .. } => Some(*index),
+            AppUpdate::ResourceApplyFailed { atom, .. } => Some(atom.clone()),
             _ => None,
         })
         .collect();
-    assert_eq!(failed_atoms.len(), 1, "{run}");
+    // The plan's one atom, by its key: a command's key is its path.
+    assert_eq!(failed_atoms, [AtomKey::new("command", "fails")], "{run}");
 
     let RunEnding::Failed { error } = ending(&run) else {
         panic!("the run ended failed: {run}");
@@ -208,6 +210,7 @@ fn json_stream_of_a_failed_probe_ends_naming_its_atom_and_folds_to_that_atom_fai
     let RunErrorKind::Probe { atom } = error.kind else {
         panic!("a probe's error, with its atom: {run}");
     };
+    assert_eq!(atom, AtomKey::new("command", "not-found"), "{run}");
     assert!(error.message.contains(NO_SUCH_PROGRAM), "{run}");
 
     let events = events(&run);
@@ -228,24 +231,24 @@ fn json_stream_of_a_failed_probe_ends_naming_its_atom_and_folds_to_that_atom_fai
         .unwrap_or_else(|refusal| panic!("the stream folds ({refusal}): {run}"));
     let tree = view.resources.as_ref().expect("the atoms tree");
     let mut cut_short = 0;
-    for (index, node) in tree.nodes.iter().enumerate() {
-        let Some(ResourcesNode::Leaf { state }) = node else {
+    for node in &tree.nodes {
+        let Some(ResourcesNode::Leaf { key, state, .. }) = node else {
             continue;
         };
-        if index == atom {
+        if *key == atom {
             let LeafState::ProbeFailed {
                 resource,
                 error: held,
             } = state
             else {
-                panic!("atom #{atom} is held failed, not {state:?}: {run}");
+                panic!("atom {atom} is held failed, not {state:?}: {run}");
             };
             assert!(resource.to_string().contains(NO_SUCH_PROGRAM), "{run}");
             assert_eq!(held, &error.message, "{run}");
         } else {
             assert!(
                 matches!(state, LeafState::ProbeCut { .. }),
-                "atom #{index} is {state:?}: {run}"
+                "atom {key} is {state:?}: {run}"
             );
             cut_short += 1;
         }

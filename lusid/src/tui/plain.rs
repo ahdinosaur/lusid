@@ -11,10 +11,10 @@ use std::future::Future;
 use std::pin::Pin;
 
 use lusid_apply_stdio::{
-    AppUpdate, AppView, LeafState, Phase, ResourcesNode, RunEnding, RunErrorKind, StreamError,
-    StreamReader,
+    AppUpdate, AppView, LeafState, Phase, RunEnding, RunErrorKind, StreamError, StreamReader,
 };
 use lusid_render::Render;
+use lusid_resource::AtomKey;
 use lusid_tree::Tree;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, BufReader};
 
@@ -123,8 +123,9 @@ where
 /// (`ResourcesStart`/`ResourcesComplete` only bracket the single tree event,
 /// and `StreamVersion` is the reader's to check).
 ///
-/// `app` is the *pre-fold* view, used to resolve the `resource` label for
-/// a leaf-indexed event from the resources tree that arrived earlier.
+/// An event names an atom by its key, and so does its line. `app` is the
+/// *pre-fold* view, used to put the atom's `resource` label after the key,
+/// from the resources tree that arrived earlier.
 pub(crate) fn digest(update: &AppUpdate, app: &AppView) -> Option<String> {
     match update {
         AppUpdate::ResourceParams { resource_params } => {
@@ -144,30 +145,27 @@ pub(crate) fn digest(update: &AppUpdate, app: &AppView) -> Option<String> {
         } => Some(format!(
             "scheduled {resource_epochs_total} resource epoch(s)"
         )),
-        AppUpdate::ResourceStatesNodeStart { index } => {
-            let id = leaf_label(app, *index);
-            Some(format!("[probe] #{index} {id}"))
+        AppUpdate::ResourceStatesNodeStart { atom } => {
+            Some(format!("[probe] {}", atom_name(app, atom)))
         }
-        AppUpdate::ResourceStatesNodeComplete { index, state } => {
-            let id = leaf_label(app, *index);
-            Some(format!(
-                "[probed] #{index} {id}: {}",
-                state.render().to_plain_string()
-            ))
-        }
-        AppUpdate::ResourceChangesNode { index, change } => {
-            let id = leaf_label(app, *index);
+        AppUpdate::ResourceStatesNodeComplete { atom, state } => Some(format!(
+            "[probed] {}: {}",
+            atom_name(app, atom),
+            state.render().to_plain_string()
+        )),
+        AppUpdate::ResourceChangesNode { atom, change } => {
+            let name = atom_name(app, atom);
             match change {
-                None => Some(format!("[ok] #{index} {id}: no change")),
+                None => Some(format!("[ok] {name}: no change")),
                 Some(change) => Some(format!(
-                    "[change] #{index} {id}: {}",
+                    "[change] {name}: {}",
                     change.render().to_plain_string()
                 )),
             }
         }
-        AppUpdate::OperationsNode { index, operations } => {
+        AppUpdate::OperationsNode { atom, operations } => {
             let n = count_tree_leaves(operations);
-            Some(format!("[ops] #{index}: {n} operation(s)"))
+            Some(format!("[ops] {}: {n} operation(s)", atom_name(app, atom)))
         }
         AppUpdate::OperationsApplyEpochAdded {
             epoch_index,
@@ -200,9 +198,8 @@ pub(crate) fn digest(update: &AppUpdate, app: &AppView) -> Option<String> {
             None => Some(format!("[ok] op {e}.{o}")),
             Some(msg) => Some(format!("[err] op {e}.{o}: {msg}")),
         },
-        AppUpdate::ResourceApplyFailed { index, error } => {
-            let id = leaf_label(app, *index);
-            Some(format!("[failed] #{index} {id}: {error}"))
+        AppUpdate::ResourceApplyFailed { atom, error } => {
+            Some(format!("[failed] {}: {error}", atom_name(app, atom)))
         }
         // Plain mode auto-acks via --yes upstream (the CLI refuses non-TTY
         // apply without --yes), so a producer-side `EpochReady` here is
@@ -238,8 +235,11 @@ fn failed_probe_line(ending: &RunEnding, app: &AppView) -> Option<String> {
     let RunErrorKind::Probe { atom } = &error.kind else {
         return None;
     };
-    let id = leaf_label(app, *atom);
-    Some(format!("[failed] #{atom} {id}: {}", error.message))
+    Some(format!(
+        "[failed] {}: {}",
+        atom_name(app, atom),
+        error.message
+    ))
 }
 
 /// The line for the final event, which says how the run ended. It starts
@@ -248,7 +248,7 @@ fn failed_probe_line(ending: &RunEnding, app: &AppView) -> Option<String> {
 /// a failed run's error after its last event, and that line is passed
 /// through beside this one, before it or after.
 ///
-/// A failed operation names its atoms as a `[failed]` line does, by index
+/// A failed operation names its atoms as a `[failed]` line does, by key
 /// and label, and so does a failed probe its one atom. A plan error says
 /// where it is, as `<file>:<line>:<column>`, or its file alone where it has
 /// no span.
@@ -274,14 +274,14 @@ fn ending_line(ending: &RunEnding, app: &AppView) -> String {
         RunEnding::Failed { error } => {
             let kind = kind_word(&error.kind);
             let message = &error.message;
-            let named = |index: &usize| format!("#{index} {}", leaf_label(app, *index));
             match &error.kind {
                 RunErrorKind::Operation { atoms } if !atoms.is_empty() => {
-                    let atoms: Vec<String> = atoms.iter().map(named).collect();
+                    let atoms: Vec<String> =
+                        atoms.iter().map(|atom| atom_name(app, atom)).collect();
                     format!("run failed ({kind}): {}: {message}", atoms.join(", "))
                 }
                 RunErrorKind::Probe { atom } => {
-                    format!("run failed ({kind}): {}: {message}", named(atom))
+                    format!("run failed ({kind}): {}: {message}", atom_name(app, atom))
                 }
                 _ => format!("run failed ({kind}): {}", placed(&error.kind, message)),
             }
@@ -342,16 +342,14 @@ fn scrub_for_log(bytes: &[u8]) -> String {
     }
 }
 
-/// Best-effort label for the atom at `index`: the resource's `Display`
-/// rendering, or a placeholder if the slot is missing/branch/before the
-/// resources tree arrived.
-fn leaf_label(app: &AppView, index: usize) -> String {
-    let Some(tree) = app.resources.as_ref() else {
-        return format!("(unknown #{index})");
-    };
-    match tree.nodes.get(index).and_then(Option::as_ref) {
-        Some(ResourcesNode::Leaf { state }) => state.resource().render().to_plain_string(),
-        _ => format!("(unknown #{index})"),
+/// How a line names the atom of `key`: the key, then the resource's
+/// `Display` rendering, as `file:/etc/motd FilePresent(/etc/motd)`. The
+/// key alone where the view holds no such atom, as before the resources
+/// tree arrived.
+fn atom_name(app: &AppView, key: &AtomKey) -> String {
+    match app.state_of_atom(key) {
+        Some(state) => format!("{key} {}", state.resource().render().to_plain_string()),
+        None => key.to_string(),
     }
 }
 
@@ -388,6 +386,11 @@ mod tests {
         apt::{AptChange, AptParams},
         file::{FileResource, FileState},
     };
+
+    /// The key of the atom [`resource_leaf`] makes for `path`.
+    fn key(path: &str) -> AtomKey {
+        AtomKey::new("file", path)
+    }
 
     fn resource_leaf(path: &str) -> PlanTree<Atom> {
         let resource = Resource::File(FileResource::Present {
@@ -438,7 +441,7 @@ mod tests {
             meta: PlanMeta::default(),
             children: vec![resource_leaf("/a"), resource_leaf("/b")],
         };
-        let update = AppUpdate::ResourcesNode { index: 0, tree };
+        let update = AppUpdate::ResourcesNode { tree };
         let line = digest(&update, &AppView::default()).unwrap();
         assert_eq!(line, "expanded to 2 atoms");
     }
@@ -460,21 +463,25 @@ mod tests {
         // labels from this folded state.
         let app = folded(vec![
             AppUpdate::ResourcesStart {},
-            AppUpdate::ResourcesNode { index: 0, tree },
+            AppUpdate::ResourcesNode { tree },
         ]);
 
-        let start = AppUpdate::ResourceStatesNodeStart { index: 1 };
+        let start = AppUpdate::ResourceStatesNodeStart {
+            atom: key("/etc/foo"),
+        };
         let line = digest(&start, &app).unwrap();
-        assert!(line.starts_with("[probe] #1 "));
-        assert!(line.contains("/etc/foo"));
+        assert_eq!(line, "[probe] file:/etc/foo FilePresent(/etc/foo)");
 
         let complete = AppUpdate::ResourceStatesNodeComplete {
-            index: 1,
+            atom: key("/etc/foo"),
             state: ResourceState::File(FileState::Absent),
         };
         let line = digest(&complete, &app).unwrap();
-        assert!(line.starts_with("[probed] #1 "));
-        assert!(line.contains("/etc/foo"));
+        assert_eq!(line, "[probed] file:/etc/foo FilePresent(/etc/foo): Absent");
+
+        // An atom the view does not hold is named by its key alone.
+        let line = digest(&start, &AppView::default()).unwrap();
+        assert_eq!(line, "[probe] file:/etc/foo");
     }
 
     #[test]
@@ -485,23 +492,23 @@ mod tests {
         };
         let app = folded(vec![
             AppUpdate::ResourcesStart {},
-            AppUpdate::ResourcesNode { index: 0, tree },
-            AppUpdate::ResourceStatesNodeStart { index: 1 },
+            AppUpdate::ResourcesNode { tree },
+            AppUpdate::ResourceStatesNodeStart { atom: key("/a") },
             AppUpdate::ResourceStatesNodeComplete {
-                index: 1,
+                atom: key("/a"),
                 state: ResourceState::File(FileState::Absent),
             },
         ]);
 
         let no_change = AppUpdate::ResourceChangesNode {
-            index: 1,
+            atom: key("/a"),
             change: None,
         };
         let line = digest(&no_change, &app).unwrap();
         assert!(line.contains("no change"));
 
         let change = AppUpdate::ResourceChangesNode {
-            index: 1,
+            atom: key("/a"),
             change: Some(ResourceChange::Apt(AptChange::Install {
                 package: "nginx".into(),
             })),
@@ -511,7 +518,7 @@ mod tests {
         assert!(line.contains("nginx"));
     }
 
-    /// A leaf folded as far as `Changed`, at arena index 1.
+    /// A view whose one atom, the file `/a`, is folded as far as `Changed`.
     fn changed_leaf_view() -> AppView {
         let tree = PlanTree::Branch {
             meta: PlanMeta::default(),
@@ -519,14 +526,14 @@ mod tests {
         };
         folded(vec![
             AppUpdate::ResourcesStart {},
-            AppUpdate::ResourcesNode { index: 0, tree },
-            AppUpdate::ResourceStatesNodeStart { index: 1 },
+            AppUpdate::ResourcesNode { tree },
+            AppUpdate::ResourceStatesNodeStart { atom: key("/a") },
             AppUpdate::ResourceStatesNodeComplete {
-                index: 1,
+                atom: key("/a"),
                 state: ResourceState::File(FileState::Absent),
             },
             AppUpdate::ResourceChangesNode {
-                index: 1,
+                atom: key("/a"),
                 change: Some(ResourceChange::Apt(AptChange::Install {
                     package: "nginx".into(),
                 })),
@@ -629,13 +636,13 @@ mod tests {
     #[test]
     fn digest_failed_operation_names_each_atom() {
         let app = changed_leaf_view();
-        let label = leaf_label(&app, 1);
-        assert!(label.contains("/a"), "the atom's label: {label}");
 
         let line = digest(
             &ended(RunEnding::Failed {
                 error: RunError {
-                    kind: RunErrorKind::Operation { atoms: vec![1] },
+                    kind: RunErrorKind::Operation {
+                        atoms: vec![key("/a")],
+                    },
                     message: "command failed".into(),
                 },
             }),
@@ -644,7 +651,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             line,
-            format!("run failed (operation): #1 {label}: command failed")
+            "run failed (operation): file:/a FilePresent(/a): command failed"
         );
     }
 
@@ -659,16 +666,13 @@ mod tests {
         };
         let app = folded(vec![
             AppUpdate::ResourcesStart {},
-            AppUpdate::ResourcesNode { index: 0, tree },
-            AppUpdate::ResourceStatesNodeStart { index: 1 },
+            AppUpdate::ResourcesNode { tree },
+            AppUpdate::ResourceStatesNodeStart { atom: key("/a") },
         ]);
-        let label = leaf_label(&app, 1);
-        assert!(label.contains("/a"), "the atom's label: {label}");
-
         let digest = digest(
             &ended(RunEnding::Failed {
                 error: RunError {
-                    kind: RunErrorKind::Probe { atom: 1 },
+                    kind: RunErrorKind::Probe { atom: key("/a") },
                     message: "no such program".into(),
                 },
             }),
@@ -678,8 +682,8 @@ mod tests {
         assert_eq!(
             digest.lines().collect::<Vec<_>>(),
             [
-                format!("[failed] #1 {label}: no such program"),
-                format!("run failed (probe): #1 {label}: no such program"),
+                "[failed] file:/a FilePresent(/a): no such program",
+                "run failed (probe): file:/a FilePresent(/a): no such program",
             ]
         );
     }

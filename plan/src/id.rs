@@ -4,6 +4,7 @@
 //! - [`PlanNodeId`] - how to name a specific node inside a planned tree for causality
 //!   references (`requires` / `required_by`).
 
+use lusid_resource::AtomKey;
 use lusid_store::StoreItemId;
 use rimu::SourceId;
 use serde::{Deserialize, Serialize};
@@ -110,24 +111,14 @@ pub enum PlanNodeId {
 }
 
 /// What the ids a resource gives its own parts are scoped by. A scope is
-/// built from the item's path alone, so two runs of one plan give every id
-/// the same scope.
+/// built from the item's path or the atom's key alone, so two runs of one
+/// plan give every id the same scope.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum SubItemScope {
     /// The atoms of the plan item at this path.
     Atoms(PlanPath),
-    /// The operations of one atom's change.
-    Operations(ItemAtom),
-}
-
-/// One atom of a plan item.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct ItemAtom {
-    /// The item's path, which is the path of each of its atoms.
-    pub path: PlanPath,
-    /// Which of the item's atoms this is, counted from 0 in the order the
-    /// item expands into them.
-    pub nth: usize,
+    /// The operations of the change to the atom of this key.
+    Operations(AtomKey),
 }
 
 impl Display for PlanNodeId {
@@ -148,9 +139,7 @@ impl Display for SubItemScope {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             SubItemScope::Atoms(path) => write!(f, "atoms of {path}"),
-            SubItemScope::Operations(ItemAtom { path, nth }) => {
-                write!(f, "operations of atom {nth} of {path}")
-            }
+            SubItemScope::Operations(key) => write!(f, "operations of {key}"),
         }
     }
 }
@@ -179,7 +168,7 @@ mod tests {
     fn display_says_whose_parts_a_sub_item_s_scope_holds() {
         let path: PlanPath = "web/conf".parse().expect("the test's path is one");
         let atom = PlanNodeId::SubItem {
-            scope: SubItemScope::Atoms(path.clone()),
+            scope: SubItemScope::Atoms(path),
             item_id: "file".into(),
         };
         assert_eq!(
@@ -187,12 +176,12 @@ mod tests {
             "SubItem(scope = atoms of web/conf, item = file)"
         );
         let operation = PlanNodeId::SubItem {
-            scope: SubItemScope::Operations(ItemAtom { path, nth: 1 }),
+            scope: SubItemScope::Operations(AtomKey::new("file", "/etc/motd").with_aspect("mode")),
             item_id: "write".into(),
         };
         assert_eq!(
             operation.to_string(),
-            "SubItem(scope = operations of atom 1 of web/conf, item = write)"
+            "SubItem(scope = operations of file.mode:/etc/motd, item = write)"
         );
     }
 }

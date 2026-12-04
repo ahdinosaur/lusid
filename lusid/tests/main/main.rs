@@ -2,6 +2,7 @@
 //! here is a module of it, and [`harness`] is what they share.
 
 mod atom_names;
+mod event_names;
 mod final_event;
 mod harness;
 mod json_stream;

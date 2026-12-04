@@ -40,7 +40,7 @@ mod tree;
 
 pub use crate::atom::Atom;
 pub use crate::conflict::{ItemPlace, KeyConflict, atoms_by_key, check_keys};
-pub use crate::id::{ItemAtom, PlanId, PlanNodeId, SubItemScope};
+pub use crate::id::{PlanId, PlanNodeId, SubItemScope};
 pub use crate::merge::{MergeCycle, MergeError, merge_atoms};
 pub use crate::path::{ItemId, ItemIdError, PlanPath, PlanPathError};
 pub use crate::tree::*;
@@ -372,7 +372,6 @@ mod tests {
     use lusid_causality::{CausalityMeta, CausalityTree};
     use lusid_resource::{AtomKey, Resource};
     use lusid_system::{Arch, Hostname, Linux, Os, User};
-    use lusid_tree::FlatTree;
 
     use super::*;
 
@@ -493,36 +492,24 @@ setup: (params, system) =>
 
     /// Each atom of `tree` with the path of its item, in the tree's order.
     fn atoms_with_paths(tree: &PlanTree<Resource>) -> Vec<(Resource, PlanPath)> {
-        let item_atoms = item_atoms(tree);
-        let flat = FlatTree::from(tree.clone());
-        flat.nodes_indexed()
-            .filter_map(|(index, node)| match node {
-                lusid_tree::FlatTreeNode::Leaf { node, .. } => {
-                    Some((node.clone(), item_atoms[&index].path.clone()))
-                }
-                lusid_tree::FlatTreeNode::Branch { .. } => None,
-            })
+        item_leaves(tree)
+            .into_iter()
+            .map(|leaf| (leaf.node.clone(), leaf.path.clone()))
             .collect()
     }
 
-    /// Each atom of `tree` by its `Display`, with the item atom it is.
-    fn atoms_by_name(tree: &PlanTree<Resource>) -> BTreeMap<String, ItemAtom> {
-        let item_atoms = item_atoms(tree);
-        let flat = FlatTree::from(tree.clone());
-        flat.nodes_indexed()
-            .filter_map(|(index, node)| match node {
-                lusid_tree::FlatTreeNode::Leaf { node, .. } => {
-                    Some((node.to_string(), item_atoms[&index].clone()))
-                }
-                lusid_tree::FlatTreeNode::Branch { .. } => None,
-            })
+    /// Each atom of `tree` by its `Display`, with the path of its item.
+    fn atoms_by_name(tree: &PlanTree<Resource>) -> BTreeMap<String, PlanPath> {
+        atoms_with_paths(tree)
+            .into_iter()
+            .map(|(atom, path)| (atom.to_string(), path))
             .collect()
     }
 
-    fn written_paths(atoms: &BTreeMap<String, ItemAtom>) -> BTreeMap<&str, String> {
+    fn written_paths(atoms: &BTreeMap<String, PlanPath>) -> BTreeMap<&str, String> {
         atoms
             .iter()
-            .map(|(name, atom)| (name.as_str(), atom.path.to_string()))
+            .map(|(name, path)| (name.as_str(), path.to_string()))
             .collect()
     }
 
@@ -544,9 +531,8 @@ setup: (params, system) =>
                 ("DirectoryPresent(/scratch/data)", "data".to_string()),
             ])
         );
-        let ids = |name: &str| -> Vec<&str> {
-            atoms[name].path.ids().iter().map(ItemId::as_str).collect()
-        };
+        let ids =
+            |name: &str| -> Vec<&str> { atoms[name].ids().iter().map(ItemId::as_str).collect() };
         assert_eq!(
             ids("FileMode(/scratch/nginx.conf, mode = 644)"),
             ["web", "nginx", "conf"]
@@ -562,25 +548,30 @@ setup: (params, system) =>
         let dropped = kept
             .remove("DirectoryPresent(/scratch/extra)")
             .expect("the condition's item is planned when it holds");
-        assert_eq!(dropped.path.to_string(), "extra");
+        assert_eq!(dropped.to_string(), "extra");
         assert_eq!(kept, without);
     }
 
     #[tokio::test]
     async fn an_atom_s_operations_take_the_same_scope_on_two_calls_and_another_than_its_sibling_s()
     {
-        let first = atoms_by_name(&atoms(false).await);
-        let second = atoms_by_name(&atoms(false).await);
-        let scope = |atoms: &BTreeMap<String, ItemAtom>, name: &str| {
-            SubItemScope::Operations(atoms[name].clone())
-        };
+        /// The scope of the operations of each atom, by the atom's `Display`.
+        async fn scopes() -> BTreeMap<String, SubItemScope> {
+            atoms_with_paths(&atoms(false).await)
+                .into_iter()
+                .map(|(atom, path)| (atom.to_string(), SubItemScope::Operations(atom.key(&path))))
+                .collect()
+        }
+        let first = scopes().await;
+        let second = scopes().await;
+        let scope = |scopes: &BTreeMap<String, SubItemScope>, name: &str| scopes[name].clone();
         let content = "FilePresent(/scratch/nginx.conf)";
         let mode = "FileMode(/scratch/nginx.conf, mode = 644)";
 
         assert_eq!(scope(&first, content), scope(&second, content));
         assert_eq!(scope(&first, mode), scope(&second, mode));
+        // Two atoms of one item, and a scope each.
         assert_ne!(scope(&first, content), scope(&first, mode));
-        assert_eq!(first[content].path, first[mode].path);
 
         // One inner id under each scope is two ids, so the operations of
         // two atoms of one item never collide.

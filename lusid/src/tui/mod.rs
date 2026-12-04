@@ -51,8 +51,9 @@ use lusid_apply_stdio::{
     RunEnding, RunErrorKind, StreamError, StreamReader,
 };
 use lusid_cmd::CommandError;
-use lusid_plan::{PlanMeta, PlanNodeId};
+use lusid_plan::{PlanMeta, PlanNodeId, PlanPath};
 use lusid_render::{DiffOptions, Palette as RenderPalette, Render, RenderedNode, render_change};
+use lusid_resource::AtomKey;
 use lusid_ssh::SshError;
 use ratatui::{
     CompletedFrame, DefaultTerminal, Frame,
@@ -1768,7 +1769,9 @@ fn walk_for_rows(
                 }
             }
         }
-        ResourcesNode::Leaf { state: leaf_state } => {
+        ResourcesNode::Leaf {
+            state: leaf_state, ..
+        } => {
             let badge = badge_for_leaf(leaf_state);
             if !ctx.state.show_unchanged && badge == Badge::Ok {
                 return;
@@ -1957,7 +1960,9 @@ fn detail_for_node(
         ResourcesNode::Branch { meta, .. } => {
             detail_for_branch(resources, arena_index, meta, palette)
         }
-        ResourcesNode::Leaf { state } => detail_for_leaf(state, palette, diff_opts),
+        ResourcesNode::Leaf { key, paths, state } => {
+            detail_for_leaf(key, paths, state, palette, diff_opts)
+        }
     }
 }
 
@@ -1977,14 +1982,18 @@ fn detail_for_branch(
     lines.push(field_line("id", &id_text));
 
     let mut leaf_nodes: Vec<RenderedNode> = Vec::new();
-    walk_branch_leaves(resources, arena_index, &mut HashSet::new(), &mut |state| {
-        let resource = state.resource();
-        let display = resource.render().to_plain_string();
-        leaf_nodes.push(RenderedNode::plain(format!(
-            "{}  {display}",
-            resource.family_name(),
-        )));
-    });
+    walk_branch_leaves(
+        resources,
+        arena_index,
+        &mut HashSet::new(),
+        &mut |key, state| {
+            let display = state.resource().render().to_plain_string();
+            leaf_nodes.push(RenderedNode::plain(format!(
+                "{}  {display}",
+                key.resource_type(),
+            )));
+        },
+    );
     if !leaf_nodes.is_empty() {
         lines.push(blank_line());
         let tree = RenderedNode::tree(RenderedNode::plain("Resources"), leaf_nodes);
@@ -2015,12 +2024,23 @@ fn detail_for_branch(
     Text::from(lines)
 }
 
+/// The detail of one atom: its two names, the key and the path of each
+/// plan item that declares it, then what the plan asks of it and how far
+/// the run has taken it. The names are the ones the stream and the plain
+/// log give the atom, and hold from run to run.
 fn detail_for_leaf(
+    key: &AtomKey,
+    paths: &[PlanPath],
     state: &LeafState,
     palette: &RenderPalette,
     diff_opts: DiffOptions,
 ) -> Text<'static> {
     let mut lines: Vec<Line<'static>> = Vec::new();
+    lines.push(section_header("Atom"));
+    lines.push(field_line("key", &key.to_string()));
+    let paths: Vec<String> = paths.iter().map(PlanPath::to_string).collect();
+    lines.push(field_line("paths", &paths.join(", ")));
+    lines.push(blank_line());
     lines.push(section_header("Resource"));
     extend_lines(&mut lines, &state.resource().render(), palette);
 
@@ -2335,9 +2355,13 @@ fn build_epochs_rows(view: &AppView, state: &EpochsPageState) -> Vec<EpochsRow> 
             });
         }
 
-        // Atoms.
+        // Atoms. The view holds an epoch for an atom of its tree alone, so
+        // every index here is a leaf's.
         for arena_index in &atoms {
-            let (badge, label) = atom_badge_and_label(resources, *arena_index);
+            let Some((badge, label)) = atom_badge_and_label(resources, *arena_index) else {
+                debug_assert!(false, "the view holds an epoch for no node but a leaf");
+                continue;
+            };
             let annotation = requires_annotation_for_atom(
                 view,
                 *arena_index,
@@ -2624,8 +2648,10 @@ fn detail_for_epochs_cursor(
                 return Text::from("(no resources)");
             };
             match resources.nodes.get(arena_index).and_then(Option::as_ref) {
-                Some(ResourcesNode::Leaf { state }) => detail_for_leaf(state, palette, diff_opts),
-                _ => Text::from(format!("(no atom at index {arena_index})")),
+                Some(ResourcesNode::Leaf { key, paths, state }) => {
+                    detail_for_leaf(key, paths, state, palette, diff_opts)
+                }
+                _ => Text::from("(no atom)"),
             }
         }
         EpochsCursor::PhaseHeader { epoch, phase } => detail_for_phase_header(view, epoch, phase),
@@ -2826,24 +2852,25 @@ fn format_epoch_header(
 
 fn leaf_at(view: &AppView, arena_index: usize) -> Option<&LeafState> {
     match view.resources.as_ref()?.nodes.get(arena_index)?.as_ref()? {
-        ResourcesNode::Leaf { state } => Some(state),
+        ResourcesNode::Leaf { state, .. } => Some(state),
         _ => None,
     }
 }
 
+/// The badge and the label of an atom's row, or `None` where the tree
+/// holds no atom at `arena_index`. An arena index is this renderer's
+/// address for a node and never a label: an atom is named to a person by
+/// its key and its paths, in its detail.
 fn atom_badge_and_label(
     resources: Option<&lusid_apply_stdio::ResourcesTree>,
     arena_index: usize,
-) -> (Badge, String) {
-    let Some(resources) = resources else {
-        return (Badge::Planned, format!("#{arena_index}"));
-    };
-    match resources.nodes.get(arena_index).and_then(Option::as_ref) {
-        Some(ResourcesNode::Leaf { state }) => (
+) -> Option<(Badge, String)> {
+    match resources?.nodes.get(arena_index)?.as_ref()? {
+        ResourcesNode::Leaf { state, .. } => Some((
             badge_for_leaf(state),
             state.resource().render().to_plain_string(),
-        ),
-        _ => (Badge::Planned, format!("#{arena_index}")),
+        )),
+        ResourcesNode::Branch { .. } => None,
     }
 }
 
@@ -2857,7 +2884,7 @@ fn rollup_for_atoms(
     let mut acc = Badge::Ok;
     let mut saw_any = false;
     for &idx in atoms {
-        if let Some(ResourcesNode::Leaf { state }) =
+        if let Some(ResourcesNode::Leaf { state, .. }) =
             resources.nodes.get(idx).and_then(Option::as_ref)
         {
             let b = badge_for_leaf(state);
@@ -3149,14 +3176,15 @@ fn walk_atoms<F: FnMut(Badge)>(
                 walk_atoms(resources, child, visited, visit);
             }
         }
-        ResourcesNode::Leaf { state } => visit(badge_for_leaf(state)),
+        ResourcesNode::Leaf { state, .. } => visit(badge_for_leaf(state)),
     }
 }
 
 /// Visit every descendant leaf under the branch at `arena_index` in arena
-/// order. Sibling of [`walk_atoms`] - splits at the visitor type rather than
-/// generalising it so the existing rollup call site stays terse.
-fn walk_branch_leaves<F: FnMut(&LeafState)>(
+/// order, with its atom's key. Sibling of [`walk_atoms`] - splits at the
+/// visitor type rather than generalizing it so the existing rollup call
+/// site stays terse.
+fn walk_branch_leaves<F: FnMut(&AtomKey, &LeafState)>(
     resources: &lusid_apply_stdio::ResourcesTree,
     arena_index: usize,
     visited: &mut HashSet<usize>,
@@ -3174,7 +3202,7 @@ fn walk_branch_leaves<F: FnMut(&LeafState)>(
                 walk_branch_leaves(resources, child, visited, visit);
             }
         }
-        ResourcesNode::Leaf { state } => visit(state),
+        ResourcesNode::Leaf { key, state, .. } => visit(key, state),
     }
 }
 
@@ -3204,6 +3232,20 @@ mod tests {
             path: item.parse().expect("the test's id is one"),
             plan_id: PlanId::Path(PathBuf::from("plan.lusid")),
         }
+    }
+
+    /// The key of the atom [`resource_leaf`] makes for `path`.
+    fn key(path: &str) -> AtomKey {
+        AtomKey::new("file", path)
+    }
+
+    /// The epochs a `PipelineInfo` holds: each atom [`resource_leaf`] makes,
+    /// by its path, with its epoch.
+    fn epochs_of<const N: usize>(atoms: [(&str, usize); N]) -> BTreeMap<AtomKey, usize> {
+        atoms
+            .into_iter()
+            .map(|(path, epoch)| (key(path), epoch))
+            .collect()
     }
 
     fn resource_leaf(path: &str) -> PlanTree<Atom> {
@@ -3239,10 +3281,7 @@ mod tests {
         AppView::default()
             .update(AppUpdate::ResourcesStart {})
             .unwrap()
-            .update(AppUpdate::ResourcesNode {
-                index: 0,
-                tree: root,
-            })
+            .update(AppUpdate::ResourcesNode { tree: root })
             .unwrap()
     }
 
@@ -3276,7 +3315,7 @@ mod tests {
     #[test]
     fn rollup_escalates_on_running_child() {
         let view = view_with_two_branches()
-            .update(AppUpdate::ResourceStatesNodeStart { index: 2 })
+            .update(AppUpdate::ResourceStatesNodeStart { atom: key("/a/1") })
             .unwrap();
         let resources = view.resources.as_ref().unwrap();
         assert_eq!(rollup_for_branch(resources, 1), Badge::Running);
@@ -3289,27 +3328,27 @@ mod tests {
     #[test]
     fn rollup_changed_beats_ok() {
         let view = view_with_two_branches()
-            .update(AppUpdate::ResourceStatesNodeStart { index: 2 })
+            .update(AppUpdate::ResourceStatesNodeStart { atom: key("/a/1") })
             .unwrap()
             .update(AppUpdate::ResourceStatesNodeComplete {
-                index: 2,
+                atom: key("/a/1"),
                 state: ResourceState::File(FileState::Absent),
             })
             .unwrap()
             .update(AppUpdate::ResourceChangesNode {
-                index: 2,
+                atom: key("/a/1"),
                 change: None,
             })
             .unwrap()
-            .update(AppUpdate::ResourceStatesNodeStart { index: 3 })
+            .update(AppUpdate::ResourceStatesNodeStart { atom: key("/a/2") })
             .unwrap()
             .update(AppUpdate::ResourceStatesNodeComplete {
-                index: 3,
+                atom: key("/a/2"),
                 state: ResourceState::File(FileState::Absent),
             })
             .unwrap()
             .update(AppUpdate::ResourceChangesNode {
-                index: 3,
+                atom: key("/a/2"),
                 change: Some(lusid_resource::ResourceChange::Apt(
                     lusid_resource::apt::AptChange::Install {
                         package: "nginx".into(),
@@ -3329,28 +3368,28 @@ mod tests {
     fn rollup_failed_beats_ok() {
         let view = view_with_two_branches()
             // Atom 2 -> NoChange (Ok).
-            .update(AppUpdate::ResourceStatesNodeStart { index: 2 })
+            .update(AppUpdate::ResourceStatesNodeStart { atom: key("/a/1") })
             .unwrap()
             .update(AppUpdate::ResourceStatesNodeComplete {
-                index: 2,
+                atom: key("/a/1"),
                 state: ResourceState::File(FileState::Absent),
             })
             .unwrap()
             .update(AppUpdate::ResourceChangesNode {
-                index: 2,
+                atom: key("/a/1"),
                 change: None,
             })
             .unwrap()
             // Atom 3 -> Changed -> Failed.
-            .update(AppUpdate::ResourceStatesNodeStart { index: 3 })
+            .update(AppUpdate::ResourceStatesNodeStart { atom: key("/a/2") })
             .unwrap()
             .update(AppUpdate::ResourceStatesNodeComplete {
-                index: 3,
+                atom: key("/a/2"),
                 state: ResourceState::File(FileState::Absent),
             })
             .unwrap()
             .update(AppUpdate::ResourceChangesNode {
-                index: 3,
+                atom: key("/a/2"),
                 change: Some(lusid_resource::ResourceChange::Apt(
                     lusid_resource::apt::AptChange::Install {
                         package: "nginx".into(),
@@ -3359,7 +3398,7 @@ mod tests {
             })
             .unwrap()
             .update(AppUpdate::OperationsNode {
-                index: 3,
+                atom: key("/a/2"),
                 operations: PlanTree::Leaf {
                     meta: PlanMeta::default(),
                     node: lusid_operation::Operation::Command(
@@ -3373,7 +3412,7 @@ mod tests {
             })
             .unwrap()
             .update(AppUpdate::ResourceApplyFailed {
-                index: 3,
+                atom: key("/a/2"),
                 error: "boom".into(),
             })
             .unwrap();
@@ -3385,13 +3424,13 @@ mod tests {
     /// epoch sent its start and no answer.
     fn view_ended_on_a_failed_probe() -> AppView {
         view_with_two_branches()
-            .update(AppUpdate::ResourceStatesNodeStart { index: 2 })
+            .update(AppUpdate::ResourceStatesNodeStart { atom: key("/a/1") })
             .unwrap()
-            .update(AppUpdate::ResourceStatesNodeStart { index: 3 })
+            .update(AppUpdate::ResourceStatesNodeStart { atom: key("/a/2") })
             .unwrap()
             .update(AppUpdate::RunEnded(RunEnding::Failed {
                 error: RunError {
-                    kind: RunErrorKind::Probe { atom: 2 },
+                    kind: RunErrorKind::Probe { atom: key("/a/1") },
                     message: "no such program\nsecond line".into(),
                 },
             }))
@@ -3417,8 +3456,12 @@ mod tests {
         let view = view_ended_on_a_failed_probe();
         let palette = RenderPalette::default();
         let detail = |index| {
-            let state = leaf_at(&view, index).unwrap();
-            text_to_plain(&detail_for_leaf(state, &palette, DiffOptions::default()))
+            text_to_plain(&detail_for_node(
+                &view,
+                index,
+                &palette,
+                DiffOptions::default(),
+            ))
         };
 
         let failed = detail(2);
@@ -3450,15 +3493,15 @@ mod tests {
     #[test]
     fn show_unchanged_false_hides_ok_leaves() {
         let view = view_with_two_branches()
-            .update(AppUpdate::ResourceStatesNodeStart { index: 2 })
+            .update(AppUpdate::ResourceStatesNodeStart { atom: key("/a/1") })
             .unwrap()
             .update(AppUpdate::ResourceStatesNodeComplete {
-                index: 2,
+                atom: key("/a/1"),
                 state: ResourceState::File(FileState::Absent),
             })
             .unwrap()
             .update(AppUpdate::ResourceChangesNode {
-                index: 2,
+                atom: key("/a/1"),
                 change: None,
             })
             .unwrap();
@@ -3501,7 +3544,7 @@ mod tests {
     /// epoch 0, beta's leaf in epoch 1).
     fn epochs_view() -> AppView {
         let view = view_with_two_branches();
-        let atom_epoch: HashMap<usize, usize> = [(2, 0), (3, 0), (5, 1)].into_iter().collect();
+        let atom_epoch = epochs_of([("/a/1", 0), ("/a/2", 0), ("/b/1", 1)]);
         view.update(AppUpdate::PipelineInfo {
             resource_epochs_total: 2,
             atom_epoch,
@@ -3747,14 +3790,11 @@ mod tests {
             children: vec![upstream, downstream],
         };
         // Arena: 0=root, 1=install branch, 2=/install leaf, 3=reload branch, 4=/reload leaf.
-        let atom_epoch: HashMap<usize, usize> = [(2, 0), (4, 1)].into_iter().collect();
+        let atom_epoch = epochs_of([("/install", 0), ("/reload", 1)]);
         let view = AppView::default()
             .update(AppUpdate::ResourcesStart {})
             .unwrap()
-            .update(AppUpdate::ResourcesNode {
-                index: 0,
-                tree: root,
-            })
+            .update(AppUpdate::ResourcesNode { tree: root })
             .unwrap()
             .update(AppUpdate::PipelineInfo {
                 resource_epochs_total: 2,
@@ -3821,7 +3861,7 @@ mod tests {
     #[test]
     fn epochs_empty_resource_epoch_still_renders_section() {
         let view = view_with_two_branches();
-        let atom_epoch: HashMap<usize, usize> = [(2, 0), (3, 0), (5, 0)].into_iter().collect();
+        let atom_epoch = epochs_of([("/a/1", 0), ("/a/2", 0), ("/b/1", 0)]);
         let view = view
             .update(AppUpdate::PipelineInfo {
                 resource_epochs_total: 2,
@@ -3879,14 +3919,11 @@ mod tests {
             children: vec![a, b],
         };
         // Both atoms in epoch 0.
-        let atom_epoch: HashMap<usize, usize> = [(2, 0), (4, 0)].into_iter().collect();
+        let atom_epoch = epochs_of([("/a", 0), ("/b", 0)]);
         let view = AppView::default()
             .update(AppUpdate::ResourcesStart {})
             .unwrap()
-            .update(AppUpdate::ResourcesNode {
-                index: 0,
-                tree: root,
-            })
+            .update(AppUpdate::ResourcesNode { tree: root })
             .unwrap()
             .update(AppUpdate::PipelineInfo {
                 resource_epochs_total: 1,
@@ -4070,27 +4107,27 @@ mod tests {
     /// Changed children); branch beta (4) and its leaf (5) stay Planned.
     fn view_with_one_change() -> AppView {
         view_with_two_branches()
-            .update(AppUpdate::ResourceStatesNodeStart { index: 2 })
+            .update(AppUpdate::ResourceStatesNodeStart { atom: key("/a/1") })
             .unwrap()
             .update(AppUpdate::ResourceStatesNodeComplete {
-                index: 2,
+                atom: key("/a/1"),
                 state: ResourceState::File(FileState::Absent),
             })
             .unwrap()
             .update(AppUpdate::ResourceChangesNode {
-                index: 2,
+                atom: key("/a/1"),
                 change: None,
             })
             .unwrap()
-            .update(AppUpdate::ResourceStatesNodeStart { index: 3 })
+            .update(AppUpdate::ResourceStatesNodeStart { atom: key("/a/2") })
             .unwrap()
             .update(AppUpdate::ResourceStatesNodeComplete {
-                index: 3,
+                atom: key("/a/2"),
                 state: ResourceState::File(FileState::Absent),
             })
             .unwrap()
             .update(AppUpdate::ResourceChangesNode {
-                index: 3,
+                atom: key("/a/2"),
                 change: Some(lusid_resource::ResourceChange::Apt(
                     lusid_resource::apt::AptChange::Install {
                         package: "nginx".into(),
@@ -4196,7 +4233,7 @@ mod tests {
     /// something to render. Atom 3 (`/a/2`) lives in epoch 0 and is Changed;
     /// every other atom is Ok or Planned.
     fn epochs_view_with_one_change() -> AppView {
-        let atom_epoch: HashMap<usize, usize> = [(2, 0), (3, 0), (5, 1)].into_iter().collect();
+        let atom_epoch = epochs_of([("/a/1", 0), ("/a/2", 0), ("/b/1", 1)]);
         view_with_one_change()
             .update(AppUpdate::PipelineInfo {
                 resource_epochs_total: 2,
@@ -4319,7 +4356,7 @@ mod tests {
         let view = view_with_two_branches()
             .update(AppUpdate::PipelineInfo {
                 resource_epochs_total: 2,
-                atom_epoch: [(2, 0), (3, 0), (5, 1)].into_iter().collect(),
+                atom_epoch: epochs_of([("/a/1", 0), ("/a/2", 0), ("/b/1", 1)]),
             })
             .unwrap();
         let state = TreePageState::new();
@@ -4392,14 +4429,11 @@ mod tests {
         let view = AppView::default()
             .update(AppUpdate::ResourcesStart {})
             .unwrap()
-            .update(AppUpdate::ResourcesNode {
-                index: 0,
-                tree: root,
-            })
+            .update(AppUpdate::ResourcesNode { tree: root })
             .unwrap()
             .update(AppUpdate::PipelineInfo {
                 resource_epochs_total: 3,
-                atom_epoch: [(2, 0), (3, 2)].into_iter().collect(),
+                atom_epoch: epochs_of([("/m/early", 0), ("/m/late", 2)]),
             })
             .unwrap();
         let state = TreePageState::new();
@@ -4520,10 +4554,7 @@ mod tests {
         let view = AppView::default()
             .update(AppUpdate::ResourcesStart {})
             .unwrap()
-            .update(AppUpdate::ResourcesNode {
-                index: 0,
-                tree: root,
-            })
+            .update(AppUpdate::ResourcesNode { tree: root })
             .unwrap();
         let resources = view.resources.as_ref().unwrap();
         let palette = RenderPalette::default();
@@ -4672,7 +4703,7 @@ mod tests {
         app.app_view = view_with_two_branches();
         assert!(!app.follow);
 
-        app.apply_update(AppUpdate::ResourceStatesNodeStart { index: 2 })
+        app.apply_update(AppUpdate::ResourceStatesNodeStart { atom: key("/a/1") })
             .unwrap();
         assert!(app.follow, "follow arms on first Probing transition");
     }
@@ -4685,7 +4716,7 @@ mod tests {
         let mut app = TuiApp::new("test".into());
         app.app_view = view_with_two_branches();
 
-        app.apply_update(AppUpdate::ResourceStatesNodeStart { index: 2 })
+        app.apply_update(AppUpdate::ResourceStatesNodeStart { atom: key("/a/1") })
             .unwrap();
         assert!(app.follow);
 
@@ -4695,16 +4726,16 @@ mod tests {
 
         // A second Probing on a different atom must NOT re-arm follow.
         app.apply_update(AppUpdate::ResourceStatesNodeComplete {
-            index: 2,
+            atom: key("/a/1"),
             state: ResourceState::File(FileState::Absent),
         })
         .unwrap();
         app.apply_update(AppUpdate::ResourceChangesNode {
-            index: 2,
+            atom: key("/a/1"),
             change: None,
         })
         .unwrap();
-        app.apply_update(AppUpdate::ResourceStatesNodeStart { index: 3 })
+        app.apply_update(AppUpdate::ResourceStatesNodeStart { atom: key("/a/2") })
             .unwrap();
         assert!(
             !app.follow,
@@ -4777,6 +4808,60 @@ mod tests {
             app.epochs.selected,
             Some(EpochsCursor::Atom { arena_index: 3 }),
         );
+    }
+
+    /// Every row of a drawn screen, top to bottom.
+    fn screen_text(terminal: &ratatui::Terminal<ratatui::backend::TestBackend>) -> String {
+        let buffer = terminal.backend().buffer();
+        (0..buffer.area.height)
+            .map(|y| row_text(buffer, y))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// The terminal UI names an atom by its key and its paths, in the
+    /// atom's detail, on both pages that show one. An atom's place in the
+    /// tree, which would be drawn as `#3`, is on neither.
+    #[test]
+    fn the_terminal_ui_names_an_atom_by_its_key_and_its_paths_and_draws_no_index() {
+        let mut app = TuiApp::new("test".into());
+        app.app_view = epochs_view();
+        app.follow = false;
+        // The atom at arena index 3, the file `/a/2` of the item `item`.
+        app.epochs.selected = Some(EpochsCursor::Atom { arena_index: 3 });
+        app.tree.selected = Some(3);
+
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
+        terminal
+            .draw(|f| draw_epochs_page(f, f.area(), &mut app))
+            .unwrap();
+        let epochs = screen_text(&terminal);
+        terminal
+            .draw(|f| draw_tree_page(f, f.area(), &mut app))
+            .unwrap();
+        let tree = screen_text(&terminal);
+
+        for (page, screen) in [("epochs", &epochs), ("tree", &tree)] {
+            // The row keeps the label it had, what the plan asks.
+            assert!(
+                screen.contains("FilePresent(/a/2)"),
+                "{page}: the atom's row:\n{screen}"
+            );
+            assert!(
+                screen.contains("key: file:/a/2"),
+                "{page}: the atom's key:\n{screen}"
+            );
+            assert!(
+                screen.contains("paths: item"),
+                "{page}: the atom's paths:\n{screen}"
+            );
+            let place = screen
+                .split('#')
+                .skip(1)
+                .any(|after| after.starts_with(|next: char| next.is_ascii_digit()));
+            assert!(!place, "{page}: no place in the tree:\n{screen}");
+        }
     }
 
     /// Follow-mode on the Epochs page lands selection on the running op, and
@@ -5173,15 +5258,15 @@ mod tests {
     #[test]
     fn toggling_show_unchanged_clamps_selection_to_parent_branch() {
         let view = view_with_two_branches()
-            .update(AppUpdate::ResourceStatesNodeStart { index: 2 })
+            .update(AppUpdate::ResourceStatesNodeStart { atom: key("/a/1") })
             .unwrap()
             .update(AppUpdate::ResourceStatesNodeComplete {
-                index: 2,
+                atom: key("/a/1"),
                 state: ResourceState::File(FileState::Absent),
             })
             .unwrap()
             .update(AppUpdate::ResourceChangesNode {
-                index: 2,
+                atom: key("/a/1"),
                 change: None,
             })
             .unwrap();
@@ -5223,15 +5308,15 @@ mod tests {
     #[test]
     fn header_shows_change_indicator_when_one_changed() {
         let view = view_with_two_branches()
-            .update(AppUpdate::ResourceStatesNodeStart { index: 2 })
+            .update(AppUpdate::ResourceStatesNodeStart { atom: key("/a/1") })
             .unwrap()
             .update(AppUpdate::ResourceStatesNodeComplete {
-                index: 2,
+                atom: key("/a/1"),
                 state: ResourceState::File(FileState::Absent),
             })
             .unwrap()
             .update(AppUpdate::ResourceChangesNode {
-                index: 2,
+                atom: key("/a/1"),
                 change: Some(lusid_resource::ResourceChange::Apt(
                     lusid_resource::apt::AptChange::Install {
                         package: "nginx".into(),
@@ -5253,15 +5338,15 @@ mod tests {
     #[test]
     fn header_shows_change_indicator_when_many_changed() {
         let view = view_with_two_branches()
-            .update(AppUpdate::ResourceStatesNodeStart { index: 2 })
+            .update(AppUpdate::ResourceStatesNodeStart { atom: key("/a/1") })
             .unwrap()
             .update(AppUpdate::ResourceStatesNodeComplete {
-                index: 2,
+                atom: key("/a/1"),
                 state: ResourceState::File(FileState::Absent),
             })
             .unwrap()
             .update(AppUpdate::ResourceChangesNode {
-                index: 2,
+                atom: key("/a/1"),
                 change: Some(lusid_resource::ResourceChange::Apt(
                     lusid_resource::apt::AptChange::Install {
                         package: "a".into(),
@@ -5269,15 +5354,15 @@ mod tests {
                 )),
             })
             .unwrap()
-            .update(AppUpdate::ResourceStatesNodeStart { index: 3 })
+            .update(AppUpdate::ResourceStatesNodeStart { atom: key("/a/2") })
             .unwrap()
             .update(AppUpdate::ResourceStatesNodeComplete {
-                index: 3,
+                atom: key("/a/2"),
                 state: ResourceState::File(FileState::Absent),
             })
             .unwrap()
             .update(AppUpdate::ResourceChangesNode {
-                index: 3,
+                atom: key("/a/2"),
                 change: Some(lusid_resource::ResourceChange::Apt(
                     lusid_resource::apt::AptChange::Install {
                         package: "b".into(),
@@ -5285,15 +5370,15 @@ mod tests {
                 )),
             })
             .unwrap()
-            .update(AppUpdate::ResourceStatesNodeStart { index: 5 })
+            .update(AppUpdate::ResourceStatesNodeStart { atom: key("/b/1") })
             .unwrap()
             .update(AppUpdate::ResourceStatesNodeComplete {
-                index: 5,
+                atom: key("/b/1"),
                 state: ResourceState::File(FileState::Absent),
             })
             .unwrap()
             .update(AppUpdate::ResourceChangesNode {
-                index: 5,
+                atom: key("/b/1"),
                 change: Some(lusid_resource::ResourceChange::Apt(
                     lusid_resource::apt::AptChange::Install {
                         package: "c".into(),
@@ -5330,15 +5415,15 @@ mod tests {
     #[test]
     fn header_suppresses_change_indicator_below_80_cols() {
         let view = view_with_two_branches()
-            .update(AppUpdate::ResourceStatesNodeStart { index: 2 })
+            .update(AppUpdate::ResourceStatesNodeStart { atom: key("/a/1") })
             .unwrap()
             .update(AppUpdate::ResourceStatesNodeComplete {
-                index: 2,
+                atom: key("/a/1"),
                 state: ResourceState::File(FileState::Absent),
             })
             .unwrap()
             .update(AppUpdate::ResourceChangesNode {
-                index: 2,
+                atom: key("/a/1"),
                 change: Some(lusid_resource::ResourceChange::Apt(
                     lusid_resource::apt::AptChange::Install {
                         package: "nginx".into(),
@@ -5567,7 +5652,7 @@ mod tests {
         let view = AppView::default()
             .update(AppUpdate::PipelineInfo {
                 resource_epochs_total: 3,
-                atom_epoch: HashMap::new(),
+                atom_epoch: BTreeMap::new(),
             })
             .unwrap();
 

@@ -17,7 +17,7 @@
 
 mod bound;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
 use rmcp::{
@@ -35,9 +35,9 @@ use thiserror::Error;
 use tokio::sync::Mutex;
 
 use lusid_apply_stdio::{AppUpdate, RunEnding, RunError, RunErrorKind};
-use lusid_plan::{Atom, PlanFlatTree, PlanFlatTreeNode, PlanMeta, PlanTree};
+use lusid_plan::{Atom, PlanFlatTree, PlanFlatTreeNode, PlanMeta, PlanPath, PlanTree};
 use lusid_render::{DiffOptions, render_change};
-use lusid_resource::{ChangeKind, Resource, ResourceChange, ResourceChangeTrait};
+use lusid_resource::{AtomKey, ChangeKind, ResourceChange, ResourceChangeTrait};
 
 use crate::config::{Config, ConfigError};
 use crate::tui::{TuiError, kind_word, placed};
@@ -146,16 +146,15 @@ struct MachineArgs {
     via: Via,
 }
 
-/// One node of a plan's tree, as the plan tree tool lists it.
+/// One node of a plan's tree, as the plan tree tool lists it. Nothing
+/// here is the node's place in the tree's arena: a place moves when an
+/// item is added or dropped, so it is no name.
 #[derive(Debug, Serialize)]
 struct TreeNode<'tree> {
-    /// The node's place in the tree's arena, which is how the stream names
-    /// it.
-    index: usize,
-
-    /// The index of the branch that holds the node, and `None` for the
-    /// root.
-    parent: Option<usize>,
+    /// How many branches hold the node: 0 for the root. The nodes are
+    /// listed from the root down, each branch before what it holds, so
+    /// the depths give the tree's shape.
+    depth: usize,
 
     meta: &'tree PlanMeta,
 
@@ -182,10 +181,15 @@ enum Extent {
 /// One atom a preview's epoch would change.
 #[derive(Debug, PartialEq, Eq, Serialize)]
 struct PreviewedChange {
-    /// The atom's index in the plan's tree, as the plan tree tool lists it.
-    index: usize,
+    /// The atom's key, as the plan tree tool gives it. A name is whole or
+    /// it is no name, so neither it nor a path is ever cut: an item they
+    /// put over the list's bound is left out, as [`bound::fit`] says.
+    key: AtomKey,
 
-    /// The atom, as lusid names it to a person.
+    /// The path of each plan item that declares the atom.
+    paths: Vec<PlanPath>,
+
+    /// The atom, as lusid shows it to a person.
     atom: String,
 
     kind: ChangeKind,
@@ -222,7 +226,7 @@ struct Preview {
     /// of `epoch`.
     handlers_pending: usize,
 
-    /// The atoms `epoch` would change, in the order of their indices.
+    /// The atoms `epoch` would change, in the tree's order.
     changes: Vec<PreviewedChange>,
 }
 
@@ -377,10 +381,10 @@ fn worker_end(worker: Option<&AppError>) -> String {
 }
 
 /// A failed run's message with where the error is before it: a plan
-/// error's place in its file, and the index of the atom whose probe failed,
-/// as the plan tree tool lists that atom.
+/// error's place in its file, and the key of the atom whose probe failed,
+/// as the plan tree tool gives that atom's.
 fn with_place(error: &RunError) -> String {
-    match error.kind {
+    match &error.kind {
         RunErrorKind::Probe { atom } => format!("atom {atom}: {}", error.message),
         _ => placed(&error.kind, &error.message),
     }
@@ -413,14 +417,14 @@ fn succeeded(events: &[AppUpdate], result: Result<(), AppError>) -> Result<(), N
 }
 
 /// The tree of atoms a run that parsed wrote, and the epoch of each atom
-/// by its index. `None` for events that lack either.
+/// by its key. `None` for events that lack either.
 fn parsed_tree(events: Vec<AppUpdate>) -> Option<(PlanTree<Atom>, AtomEpochs)> {
     let mut tree = None;
     let mut atom_epoch = None;
     for event in events {
         match event {
-            // The worker sends the whole tree once, at the root.
-            AppUpdate::ResourcesNode { index: 0, tree: at } => tree = Some(at),
+            // The worker sends the whole tree once.
+            AppUpdate::ResourcesNode { tree: at } => tree = Some(at),
             AppUpdate::PipelineInfo { atom_epoch: of, .. } => atom_epoch = Some(of),
             _ => {}
         }
@@ -428,31 +432,37 @@ fn parsed_tree(events: Vec<AppUpdate>) -> Option<(PlanTree<Atom>, AtomEpochs)> {
     tree.zip(atom_epoch)
 }
 
-/// The resource epoch of each atom, by the atom's index.
-type AtomEpochs = HashMap<usize, usize>;
+/// The resource epoch of each atom, by the atom's key.
+type AtomEpochs = BTreeMap<AtomKey, usize>;
 
-/// The nodes of `tree` in the order of their indices. The worker numbers
-/// the nodes as this arena does, from the root down, so a node comes after
-/// its parent.
+/// The nodes of `tree` from the root down, each branch before what it
+/// holds, which is the arena's own order. So a node comes after its
+/// parent, and a list cut to its bound holds the parent of each node it
+/// holds.
 fn tree_nodes<'tree>(
     tree: &'tree PlanFlatTree<Atom>,
     atom_epoch: &AtomEpochs,
 ) -> Vec<TreeNode<'tree>> {
     let parent_of = tree.parent_of();
-    // A list cut to its bound must hold the parent of each node it holds.
     debug_assert!(parent_of.iter().all(|(child, parent)| parent < child));
+    // The depth of each node passed, by its arena index.
+    let mut depths: Vec<usize> = Vec::new();
     tree.nodes_indexed()
         .map(|(index, node)| {
             let (meta, atom) = match node {
                 PlanFlatTreeNode::Branch { meta, .. } => (meta, None),
                 PlanFlatTreeNode::Leaf { meta, node } => (meta, Some(node)),
             };
+            debug_assert_eq!(index, depths.len(), "the arena is walked in its order");
+            let depth = parent_of
+                .get(&index)
+                .map_or(0, |parent| depths[*parent] + 1);
+            depths.push(depth);
             TreeNode {
-                index,
-                parent: parent_of.get(&index).copied(),
+                depth,
                 meta,
                 atom,
-                epoch: atom_epoch.get(&index).copied(),
+                epoch: atom.and_then(|atom| atom_epoch.get(&atom.key).copied()),
             }
         })
         .collect()
@@ -515,8 +525,8 @@ fn preview(events: Vec<AppUpdate>, told_no_at: Option<usize>) -> Result<Preview,
     let mut atom_epoch = AtomEpochs::new();
     for event in events {
         match event {
-            // The worker sends the whole tree once, at the root.
-            AppUpdate::ResourcesNode { index: 0, tree: at } => tree = Some(at),
+            // The worker sends the whole tree once.
+            AppUpdate::ResourcesNode { tree: at } => tree = Some(at),
             AppUpdate::PipelineInfo {
                 resource_epochs_total,
                 atom_epoch: of,
@@ -525,9 +535,9 @@ fn preview(events: Vec<AppUpdate>, told_no_at: Option<usize>) -> Result<Preview,
                 atom_epoch = of;
             }
             AppUpdate::ResourceChangesNode {
-                index,
+                atom,
                 change: Some(change),
-            } => changed.push((index, change)),
+            } => changed.push((atom, change)),
             AppUpdate::EpochReady {
                 resource_epoch,
                 summary,
@@ -552,20 +562,33 @@ fn preview(events: Vec<AppUpdate>, told_no_at: Option<usize>) -> Result<Preview,
     debug_assert!(
         changed
             .iter()
-            .all(|(index, _)| atom_epoch.get(index).copied() == epoch),
+            .all(|(atom, _)| atom_epoch.get(atom).copied() == epoch),
         "a change of an atom outside epoch {epoch:?}, the one that asked",
     );
 
-    changed.sort_by_key(|(index, _)| *index);
-    let changes = changed
+    // A change names its atom by key. The tree holds the atom, and gives
+    // the changes their order: where each atom stands in it.
+    let atoms: HashMap<&AtomKey, (usize, &Atom)> = tree
+        .nodes_indexed()
+        .filter_map(|(index, node)| match node {
+            PlanFlatTreeNode::Leaf { node: atom, .. } => Some((&atom.key, (index, atom))),
+            PlanFlatTreeNode::Branch { .. } => None,
+        })
+        .collect();
+    let mut changed: Vec<(usize, &Atom, ResourceChange)> = changed
         .into_iter()
-        .map(|(index, change)| {
-            let Ok(PlanFlatTreeNode::Leaf { node: atom, .. }) = tree.get(index) else {
-                return Err(NoPreview::Lacks("the atom of a change"));
-            };
-            Ok(previewed_change(index, &atom.resource, &change))
+        .map(|(key, change)| {
+            let (index, atom) = atoms
+                .get(&key)
+                .ok_or(NoPreview::Lacks("the atom of a change"))?;
+            Ok((*index, *atom, change))
         })
         .collect::<Result<_, _>>()?;
+    changed.sort_by_key(|(index, _, _)| *index);
+    let changes = changed
+        .into_iter()
+        .map(|(_, atom, change)| previewed_change(atom, &change))
+        .collect();
     Ok(Preview {
         epoch,
         epochs_total,
@@ -574,25 +597,27 @@ fn preview(events: Vec<AppUpdate>, told_no_at: Option<usize>) -> Result<Preview,
     })
 }
 
-/// `change`, which `atom` at `index` would make, as a preview lists it:
-/// each of its texts cut to [`bound::MAX_TEXT_BYTES`].
-fn previewed_change(index: usize, atom: &Resource, change: &ResourceChange) -> PreviewedChange {
+/// `change`, which `atom` would make, as a preview lists it: the atom's
+/// key and its paths whole, and each of its texts cut to
+/// [`bound::MAX_TEXT_BYTES`].
+fn previewed_change(atom: &Atom, change: &ResourceChange) -> PreviewedChange {
     let texts = [
-        ("atom", atom.to_string()),
+        ("atom", atom.resource.to_string()),
         (
             "change",
             render_change(change, DiffOptions::default()).to_plain_string(),
         ),
     ];
     let mut shortened = Vec::new();
-    let [atom, change_text] = texts.map(|(field, text)| {
+    let [atom_text, change_text] = texts.map(|(field, text)| {
         let (text, whole) = bound::shorten(&text, bound::MAX_TEXT_BYTES);
         shortened.extend(whole.map(|bytes| Shortened { field, bytes }));
         text
     });
     PreviewedChange {
-        index,
-        atom,
+        key: atom.key.clone(),
+        paths: atom.paths.clone(),
+        atom: atom_text,
         kind: change.kind(),
         change: change_text,
         shortened,
@@ -662,8 +687,8 @@ impl Server {
             the plan would manage on that machine, the root first. \
             Takes `machine`, the machine's id in `lusid.toml`, and `via`, the way to reach it: \
             `local`, `dev` or `remote`. \
-            Returns `nodes`, in the tree's own order: for each node its `index`, which is how \
-            lusid's event stream names it, its `parent`'s index, or null for the root, \
+            Returns `nodes`, in the tree's own order, from the root down, each branch before \
+            what it holds: for each node its `depth`, how many branches hold it, 0 for the root, \
             and its `meta`, the `id`, `requires`, `required_by` and `handlers` the plan gives it, \
             and for an atom that several items declare its `answers_to`, \
             the ids of the other places it was declared at. \
@@ -676,7 +701,8 @@ impl Server {
             under the first of them, with the path of each. \
             The `key` and the `paths` name the atom: they are the same on every run \
             of one plan, and an item added or dropped changes no other atom's. \
-            An `index` is the same only while the plan makes the same tree. \
+            The key is how lusid's event stream names the atom. \
+            No node is named by its place in the tree, which is no name. \
             The run only parses: it probes nothing and runs no operation. \
             Changes nothing a plan manages. \
             What reaching the machine does, by the way. \
@@ -736,8 +762,9 @@ impl Server {
             the changes of the plan's first changing epoch, with nothing applied. \
             Takes `machine`, the machine's id in `lusid.toml`, and `via`, the way to reach it: \
             `local`, `dev` or `remote`. \
-            Returns `changes`, in the order of their atoms: for each atom that epoch would \
-            change its `index`, which is the atom's in `plan_tree`, the `atom` as lusid names it, \
+            Returns `changes`, in the order of their atoms in the tree: for each atom that epoch \
+            would change its `key` and its `paths`, which name the atom as `plan_tree` does, \
+            the `atom` as lusid shows it to a person, \
             the `kind` of change, `Added`, `Removed` or `Modified`, and the `change` as lusid \
             shows it to a person, a file's write as a diff of its text. \
             `epoch` is the first changing epoch, counted from 0, `epochs_total` how many epochs \
@@ -771,7 +798,7 @@ impl Server {
             A file's diff holds the text the file has on the machine and the text the plan \
             would write. A file whose contents are a secret is shown by its length and its hash. \
             A run that failed is a tool error that holds the message: a plan error with its \
-            place in the plan file, and a failed probe with its atom's index. \
+            place in the plan file, and a failed probe with its atom's key. \
             A text that is over 4 KiB as a JSON string, an `atom` or a `change`, \
             is cut to its first 4 KiB, \
             and the item's `shortened` then holds its `field` and its whole length in `bytes`. \
@@ -820,6 +847,7 @@ impl ServerHandler for Server {}
 mod tests {
     use lusid_apply_stdio::{EpochSummary, SourcePosition, SourceSpan};
     use lusid_operation::operations::file::FilePath;
+    use lusid_resource::Resource;
     use lusid_resource::file::{FileChange, FileResource};
 
     use super::*;
@@ -860,7 +888,9 @@ mod tests {
         let aborted = ended(RunEnding::Aborted { resource_epoch: 2 });
         let failed_probe = ended(RunEnding::Failed {
             error: RunError {
-                kind: RunErrorKind::Probe { atom: 4 },
+                kind: RunErrorKind::Probe {
+                    atom: AtomKey::new("command", "web/migrate"),
+                },
                 message: "no such program".to_owned(),
             },
         });
@@ -886,7 +916,7 @@ mod tests {
             ),
             (
                 succeeded(&failed_probe, exited(1)),
-                "the run failed (probe): atom 4: no such program \
+                "the run failed (probe): atom command:web/migrate: no such program \
                  (lusid-apply exited with code 1)",
             ),
             (
@@ -921,7 +951,6 @@ mod tests {
         };
         let mut events = vec![
             AppUpdate::ResourcesNode {
-                index: 0,
                 tree: PlanTree::Branch {
                     meta: PlanMeta::default(),
                     children: vec![atom],
@@ -929,17 +958,22 @@ mod tests {
             },
             AppUpdate::PipelineInfo {
                 resource_epochs_total: 2,
-                atom_epoch: HashMap::from([(1, 0)]),
+                atom_epoch: BTreeMap::from([(www(), 0)]),
             },
         ];
         events.extend(rest);
         events
     }
 
+    /// The key of the atom of [`probed`].
+    fn www() -> AtomKey {
+        AtomKey::new("file", "/srv/www")
+    }
+
     /// The atom of [`probed`] would be removed.
     fn would_remove() -> AppUpdate {
         AppUpdate::ResourceChangesNode {
-            index: 1,
+            atom: www(),
             change: Some(ResourceChange::File(FileChange::Remove {
                 path: FilePath::new("/srv/www"),
                 sudo: false,
@@ -985,7 +1019,8 @@ mod tests {
                 epochs_total: 2,
                 handlers_pending: 1,
                 changes: vec![PreviewedChange {
-                    index: 1,
+                    key: www(),
+                    paths: vec!["www".parse().expect("the test's path is one")],
                     atom: "FileAbsent(/srv/www)".to_owned(),
                     kind: ChangeKind::Removed,
                     change: "File::Remove(path = /srv/www)".to_owned(),
@@ -1064,17 +1099,21 @@ mod tests {
     #[test]
     fn a_previewed_change_cuts_a_long_text_and_says_which() {
         let path = "/srv/".to_owned() + &"w".repeat(bound::MAX_TEXT_BYTES);
-        let atom = Resource::File(FileResource::Absent {
+        let resource = Resource::File(FileResource::Absent {
             path: FilePath::new(path.clone()),
             sudo: false,
         });
+        let atom = Atom::of(resource, "www".parse().expect("the test's path is one"));
         let change = ResourceChange::File(FileChange::Remove {
-            path: FilePath::new(path),
+            path: FilePath::new(path.clone()),
             sudo: false,
         });
 
-        let previewed = previewed_change(7, &atom, &change);
+        let previewed = previewed_change(&atom, &change);
 
+        // A name is never cut.
+        assert_eq!(previewed.key, AtomKey::new("file", path));
+        assert_eq!(previewed.paths, atom.paths);
         assert_eq!(previewed.atom.len(), bound::MAX_TEXT_BYTES);
         assert_eq!(previewed.change.len(), bound::MAX_TEXT_BYTES);
         assert_eq!(

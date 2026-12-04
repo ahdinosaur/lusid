@@ -188,9 +188,11 @@ fn an_operation_that_cannot_start_fails_its_atom_and_the_run() {
     let failed_atoms: Vec<&Value> = run
         .events_named("ResourceApplyFailed")
         .iter()
-        .map(|failed| &failed["index"])
+        .map(|failed| &failed["atom"])
         .collect();
-    assert_eq!(failed_atoms.len(), 1, "{run}");
+    // The atom is named by its key, as the tree holds it.
+    let key = format!("directory:{}", target.display());
+    assert_eq!(failed_atoms, [&json!(key)], "{run}");
 
     let ending = json!({ "RunEnded": { "Failed": { "error": {
         "kind": "Operation",

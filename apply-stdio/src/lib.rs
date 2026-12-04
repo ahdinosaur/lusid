@@ -22,7 +22,7 @@
 //! 0. [`AppUpdate::StreamVersion`], the first event of every run.
 //! 1. Plan source -> [`AppUpdate::ResourceParams`] (full tree, one event).
 //! 2. Resource expansion -> [`AppUpdate::ResourcesNode`] carrying the full
-//!    atoms tree (one event at index 0, bracketed by `ResourcesStart` and
+//!    atoms tree (one event, bracketed by `ResourcesStart` and
 //!    `ResourcesComplete`). One leaf per resource atom, an [`Atom`]: its
 //!    key, its paths and its resource. A key names one leaf: an atom that
 //!    several items declare is sent once, under the first of them, with
@@ -45,6 +45,20 @@
 //!    it too. A probe that fails has no event of its own: this event's error
 //!    names its atom.
 //!
+//! ## How an event names an atom
+//!
+//! Every event after the tree names an atom by its key, as `"apt:curl"`:
+//! under `atom`, under `atoms` for a list, as a key of the map of
+//! [`AppUpdate::PipelineInfo`], and as the scope of an operation's id
+//! ([`lusid_plan::SubItemScope::Operations`]). The tree is the one event that holds an atom's paths, so
+//! a reader that wants the path of an atom an event names looks the key up
+//! in the tree. A key and a path hold from run to run of one plan. No
+//! event holds an atom's place in the tree, which moves when an item is
+//! added or dropped.
+//!
+//! An operation is no atom. It is named by the pair of numbers that counts
+//! it within the run: its operation epoch, and its place in that epoch.
+//!
 //! Events for different leaves interleave: state events for atoms in epoch 1
 //! arrive after apply events for epoch 0's ops, and per-epoch atoms probe in
 //! parallel. Each per-leaf event drives one leaf's state machine; invalid
@@ -61,7 +75,7 @@
 //! domain type. [`PipelineProgress`] is a coarse classification of the whole
 //! apply derived from one leaf walk.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD_NO_PAD;
@@ -85,7 +99,7 @@ pub use reader::{StreamError, StreamReader};
 /// before would misread or refuse: an event added, or an event or a field
 /// renamed, removed or given another meaning. A [`StreamReader`] refuses an
 /// event it does not know, and skips a field it does not know.
-pub const STREAM_VERSION: u32 = 5;
+pub const STREAM_VERSION: u32 = 6;
 
 /// One line of the stream: an event, and its place in the run's stream.
 ///
@@ -155,15 +169,16 @@ pub enum AppUpdate {
 
     /// Once-per-apply summary emitted after `ResourcesComplete` and before any
     /// per-epoch event (including under `--parse-only`): the total number of
-    /// resource epochs, and a mapping from each leaf (atom) arena index in the
-    /// shipped [`ResourcesTree`] to the resource epoch it runs in. Branch
-    /// arena slots are not keys; consumers should fall back to walking the
-    /// tree for branch-level epoch annotations. Consumers use it to size the
-    /// epoch header strip and to render per-atom epoch tags without re-running
-    /// `compute_epochs`.
+    /// resource epochs, and for each atom of the tree, by its key, the
+    /// resource epoch it runs in. A branch has no entry; consumers should
+    /// fall back to walking the tree for branch-level epoch annotations.
+    /// Consumers use it to size the epoch header strip and to render
+    /// per-atom epoch tags without re-running `compute_epochs`. The keys are
+    /// written in their own order, so two runs of one plan write the same
+    /// line.
     PipelineInfo {
         resource_epochs_total: usize,
-        atom_epoch: HashMap<usize, usize>,
+        atom_epoch: BTreeMap<AtomKey, usize>,
     },
 
     /// Begin filling in the atoms tree - the resource atoms produced by
@@ -171,39 +186,43 @@ pub enum AppUpdate {
     /// synthetic nodes for `on_change` handlers (those fire in the `OnChange`
     /// phase and appear only in the apply pane).
     ResourcesStart {},
-    /// The whole atoms tree, sent once, at index 0. Each leaf is an
-    /// [`Atom`]: the atom's key and its paths, which name it from run to
-    /// run, and its resource. A key names one leaf. An atom that several
-    /// items declare stands under the first of them, and lists the path of
-    /// each, so an item's branch may hold fewer atoms than the item
-    /// declares, or none.
+    /// The whole atoms tree, sent once. Each leaf is an [`Atom`]: the
+    /// atom's key and its paths, which name it from run to run, and its
+    /// resource. A key names one leaf. An atom that several items declare
+    /// stands under the first of them, and lists the path of each, so an
+    /// item's branch may hold fewer atoms than the item declares, or none.
+    ///
+    /// Every event after this one names an atom by its key, under `atom`,
+    /// and this tree alone holds the atom's paths.
     ResourcesNode {
-        index: usize,
         tree: PlanTree<Atom>,
     },
     ResourcesComplete {},
 
     /// Per-leaf state-probe lifecycle events. `Start` fires when the probe
-    /// future is dispatched; `Complete` fires when it resolves.
+    /// future is dispatched; `Complete` fires when it resolves. `atom` is
+    /// the atom's key.
     ResourceStatesNodeStart {
-        index: usize,
+        atom: AtomKey,
     },
     ResourceStatesNodeComplete {
-        index: usize,
+        atom: AtomKey,
         state: ResourceState,
     },
 
-    /// Per-leaf computed change. `change` is `None` when the diff is empty
-    /// (no-op); the TUI prunes the leaf in that case.
+    /// Per-leaf computed change, of the atom whose key `atom` is. `change`
+    /// is `None` when the diff is empty (no-op); the TUI prunes the leaf in
+    /// that case.
     ResourceChangesNode {
-        index: usize,
+        atom: AtomKey,
         change: Option<ResourceChange>,
     },
 
     /// Per-leaf operations subtree (one or more concrete operations to
-    /// execute). Replaces the leaf at `index` in the operations tree.
+    /// execute). Replaces the leaf of the atom whose key `atom` is in the
+    /// operations tree.
     OperationsNode {
-        index: usize,
+        atom: AtomKey,
         operations: PlanTree<Operation>,
     },
 
@@ -226,7 +245,8 @@ pub enum AppUpdate {
 
     /// Per-operation lifecycle during apply. `index = (op_epoch_index, op_index)`,
     /// where `op_epoch_index` is the running counter across all
-    /// `OperationsApplyEpochAdded` events.
+    /// `OperationsApplyEpochAdded` events. An operation is no atom, and
+    /// this pair of numbers is its name within the run.
     OperationApplyStart {
         index: (usize, usize),
     },
@@ -252,15 +272,16 @@ pub enum AppUpdate {
         error: Option<String>,
     },
 
-    /// One atom whose change-phase or on-change-phase op failed. Emitted
-    /// once per affected atom, after `OperationApplyComplete { error: Some(..) }`
-    /// and before the producer halts. Transition is
+    /// One atom whose change-phase or on-change-phase op failed, by its
+    /// key. Emitted once per affected atom, after
+    /// `OperationApplyComplete { error: Some(..) }` and before the
+    /// producer halts. Transition is
     /// `Changed { ops: Some } -> Failed`; any other prior state is rejected.
     ///
     /// Per-atom rather than per-op because op merging coalesces a family
     /// across atoms (one merged apt-install can cover N atoms' installs).
     ResourceApplyFailed {
-        index: usize,
+        atom: AtomKey,
         error: String,
     },
 
@@ -269,7 +290,8 @@ pub enum AppUpdate {
     /// change or one handler queued (empty epochs skip emission to avoid
     /// prompt fatigue). The producer then blocks reading one line of
     /// [`AckAction`] JSON from stdin before running any op in this epoch.
-    /// With `--yes`, the producer skips both the emission and the read.
+    /// With `--yes` the producer still writes the event, and answers it
+    /// itself, with no read.
     EpochReady {
         resource_epoch: usize,
         summary: EpochSummary,
@@ -301,7 +323,7 @@ pub enum RunEnding {
 
 /// The error a failed run ended on: what kind it is, and its message. On
 /// the wire the kind's tag and fields sit beside `message`, e.g.
-/// `{"kind":"Operation","atoms":[2],"message":"..."}`.
+/// `{"kind":"Operation","atoms":["apt:curl"],"message":"..."}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunError {
     #[serde(flatten)]
@@ -351,16 +373,16 @@ pub enum RunErrorKind {
     /// A resource could not be prepared for expansion.
     ResourcePrepare,
 
-    /// The state of an atom could not be probed. `atom` is the arena index
-    /// of that atom, which was sent [`AppUpdate::ResourceStatesNodeStart`]
-    /// and no event after it: this error is the only word of its failure.
-    Probe { atom: usize },
+    /// The state of an atom could not be probed. `atom` is the key of that
+    /// atom, which was sent [`AppUpdate::ResourceStatesNodeStart`] and no
+    /// event after it: this error is the only word of its failure.
+    Probe { atom: AtomKey },
 
-    /// An operation failed. `atoms` are the arena indices of the atoms it
-    /// was run for: one for a change operation, and the atoms that
-    /// triggered it for a merged operation or an `on_change` handler. Each
-    /// got a [`AppUpdate::ResourceApplyFailed`] first.
-    Operation { atoms: Vec<usize> },
+    /// An operation failed. `atoms` are the keys of the atoms it was run
+    /// for, in the tree's order: one for a change operation, and the atoms
+    /// that triggered it for a merged operation or an `on_change` handler.
+    /// Each got a [`AppUpdate::ResourceApplyFailed`] first.
+    Operation { atoms: Vec<AtomKey> },
 
     /// The worker's own environment is wrong: its directories, the system
     /// it inspects, its parameters, or the pipes it reads and writes.
@@ -408,11 +430,10 @@ pub enum AckAction {
 
 /// One row in [`EpochSummary::change_labels`]: a per-atom one-liner so the
 /// consumer can list "what's about to apply" without re-rendering the full
-/// `ResourceChange` tree itself. `atom_id` is a short human label (typically
-/// the atom's resource Display).
+/// `ResourceChange` tree itself. `atom` is the key of the atom that changes.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChangeLabel {
-    pub atom_id: String,
+    pub atom: AtomKey,
     pub kind: ChangeKind,
     pub summary: String,
 }
@@ -577,8 +598,12 @@ impl LeafState {
 
 /// Arena tree of resource atoms. Root index is 0. Branches carry the
 /// planner's [`PlanMeta`] (id / requires / required_by / handlers); leaves
-/// carry per-atom state. The per-stage projections shown in the TUI are
-/// derived from this tree.
+/// carry each atom's names and its state. The per-stage projections shown
+/// in the TUI are derived from this tree.
+///
+/// An arena index is the fold's own address for a node, and that of the
+/// renderers that read this tree. It is no name: no event holds one, and
+/// nothing shown to a person does.
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct ResourcesTree {
     pub nodes: Vec<Option<ResourcesNode>>,
@@ -592,15 +617,31 @@ pub enum ResourcesNode {
         children: Vec<usize>,
     },
     Leaf {
+        /// The atom's key, which is how an event names it.
+        key: AtomKey,
+        /// The path of each plan item that declares the atom.
+        paths: Vec<PlanPath>,
         state: LeafState,
     },
 }
 
 impl ResourcesTree {
+    /// The arena index of the leaf of the atom `key` names, or `None`
+    /// where the tree holds no such atom.
+    ///
+    /// Note(cc): this walks the nodes, so the tree holds no index of its
+    /// keys that could come apart from them. A plan of so many atoms that
+    /// the fold's walk for each event shows is the trigger for one.
+    pub fn index_of(&self, key: &AtomKey) -> Option<usize> {
+        self.nodes.iter().position(
+            |node| matches!(node, Some(ResourcesNode::Leaf { key: of_leaf, .. }) if of_leaf == key),
+        )
+    }
+
     /// Iterate over every live leaf's state, in arena order.
     pub fn leaves(&self) -> impl Iterator<Item = &LeafState> {
         self.nodes.iter().filter_map(|n| match n.as_ref()? {
-            ResourcesNode::Leaf { state } => Some(state),
+            ResourcesNode::Leaf { state, .. } => Some(state),
             ResourcesNode::Branch { .. } => None,
         })
     }
@@ -802,8 +843,9 @@ pub struct AppView {
     /// Total resource-epoch count, set by `PipelineInfo`. `None` until that
     /// event arrives; consumers should display `?` until then.
     pub resource_epochs_total: Option<usize>,
-    /// Leaf (atom) arena index -> resource epoch, set by `PipelineInfo`.
-    /// Branch arena slots are not keys. Empty until that event arrives.
+    /// The resource epoch of each atom, by the arena index of its leaf.
+    /// Set by `PipelineInfo`, which names each atom by its key, and empty
+    /// until that event arrives. A branch has no entry.
     pub atom_epoch: HashMap<usize, usize>,
     /// Whether any leaf has reached `Changed`. Also set by a succeeded
     /// [`AppUpdate::RunEnded`]'s payload (the producer's authoritative bit)
@@ -852,21 +894,31 @@ pub enum AppViewError {
     #[error("operations-apply epoch index {got} arrived but expected {expected}")]
     NonMonotonicEpochIndex { got: usize, expected: usize },
 
-    #[error("event {event} targeted leaf {index}, but no resources tree has been received yet")]
-    NoResourcesTree { event: &'static str, index: usize },
+    /// An event names an atom before the tree that holds the atoms.
+    #[error("event {event} names the atom {atom}, but no resources tree has been received yet")]
+    NoResourcesTree { event: &'static str, atom: AtomKey },
 
-    #[error("event {event} targeted index {index}, but no such node exists")]
-    NodeNotFound { event: &'static str, index: usize },
+    /// An event names an atom by a key that no leaf of the tree has.
+    #[error(
+        "event {event} names the atom {atom}, but the resources tree holds no atom of that key"
+    )]
+    UnknownAtom { event: &'static str, atom: AtomKey },
 
-    #[error("event {event} targeted leaf {index}, but it is a branch")]
-    NotALeaf { event: &'static str, index: usize },
-
-    #[error("event {event} targeted leaf {index} in state {state}; transition not allowed")]
+    /// An event asks of an atom a step that its state does not allow. See
+    /// [`LeafState`].
+    #[error(
+        "event {event} names the atom {atom}, which is in state {state}; transition not allowed"
+    )]
     InvalidLeafTransition {
         event: &'static str,
-        index: usize,
+        atom: AtomKey,
         state: &'static str,
     },
+
+    /// A key names one atom, so an event that names an atom by its key
+    /// would name two.
+    #[error("the resources tree holds two atoms of the key {atom}")]
+    KeyNamesTwoAtoms { atom: AtomKey },
 }
 
 impl AppView {
@@ -888,27 +940,30 @@ impl AppView {
                 atom_epoch,
             } => {
                 self.resource_epochs_total = Some(resource_epochs_total);
-                self.atom_epoch = atom_epoch;
+                self.atom_epoch = atom_epoch
+                    .into_iter()
+                    .map(|(atom, epoch)| Ok((self.leaf_index("PipelineInfo", &atom)?, epoch)))
+                    .collect::<Result<_, AppViewError>>()?;
             }
 
-            // The full atoms tree arrives as one `ResourcesNode { index: 0 }`
-            // event. Start/Complete bracket it for the consumer.
+            // The full atoms tree arrives as one `ResourcesNode` event.
+            // Start/Complete bracket it for the consumer.
             ResourcesStart {} => {}
-            ResourcesNode { index: _, tree } => {
-                self.resources = Some(build_resources_tree(tree));
+            ResourcesNode { tree } => {
+                self.resources = Some(build_resources_tree(tree)?);
             }
             ResourcesComplete {} => {}
 
-            ResourceStatesNodeStart { index } => {
-                self.transition_leaf("ResourceStatesNodeStart", index, |state| match state {
+            ResourceStatesNodeStart { atom } => {
+                self.transition_leaf("ResourceStatesNodeStart", &atom, |state| match state {
                     LeafState::Planned { resource } => Ok(LeafState::Probing {
                         resource: resource.clone(),
                     }),
                     other => Err(other.name()),
                 })?;
             }
-            ResourceStatesNodeComplete { index, state } => {
-                self.transition_leaf("ResourceStatesNodeComplete", index, |prev| match prev {
+            ResourceStatesNodeComplete { atom, state } => {
+                self.transition_leaf("ResourceStatesNodeComplete", &atom, |prev| match prev {
                     LeafState::Probing { resource } => Ok(LeafState::Probed {
                         resource: resource.clone(),
                         state: state.clone(),
@@ -916,9 +971,9 @@ impl AppView {
                     other => Err(other.name()),
                 })?;
             }
-            ResourceChangesNode { index, change } => {
+            ResourceChangesNode { atom, change } => {
                 let is_change = change.is_some();
-                self.transition_leaf("ResourceChangesNode", index, |prev| match prev {
+                self.transition_leaf("ResourceChangesNode", &atom, |prev| match prev {
                     LeafState::Probed {
                         resource,
                         state: probed_state,
@@ -940,9 +995,9 @@ impl AppView {
                     self.had_changes = true;
                 }
             }
-            OperationsNode { index, operations } => {
+            OperationsNode { atom, operations } => {
                 let seq = self.ops_seq_counter;
-                self.transition_leaf("OperationsNode", index, |prev| match prev {
+                self.transition_leaf("OperationsNode", &atom, |prev| match prev {
                     LeafState::Changed {
                         resource,
                         state: probed_state,
@@ -1043,8 +1098,8 @@ impl AppView {
                 self.last_activity_op = Some((e, o));
             }
 
-            ResourceApplyFailed { index, error } => {
-                self.transition_leaf("ResourceApplyFailed", index, |prev| match prev {
+            ResourceApplyFailed { atom, error } => {
+                self.transition_leaf("ResourceApplyFailed", &atom, |prev| match prev {
                     LeafState::Changed {
                         resource,
                         state,
@@ -1073,7 +1128,7 @@ impl AppView {
                                 message,
                             },
                     } => {
-                        self.transition_leaf("RunEnded", *atom, |prev| match prev {
+                        self.transition_leaf("RunEnded", atom, |prev| match prev {
                             LeafState::Probing { resource } => Ok(LeafState::ProbeFailed {
                                 resource: resource.clone(),
                                 error: message.clone(),
@@ -1091,37 +1146,50 @@ impl AppView {
         Ok(self)
     }
 
-    /// Apply a per-leaf transition. The closure receives the current state
-    /// and returns either the next state or the rejection's state name.
-    /// After a successful transition, updates `last_activity_atom` for
-    /// follow-mode and arms `auto_follow_armed` on the first Probing entry.
+    /// The arena index of the leaf of the atom that `event` names by its
+    /// key, `atom`.
+    fn leaf_index(&self, event: &'static str, atom: &AtomKey) -> Result<usize, AppViewError> {
+        let resources = self
+            .resources
+            .as_ref()
+            .ok_or_else(|| AppViewError::NoResourcesTree {
+                event,
+                atom: atom.clone(),
+            })?;
+        resources
+            .index_of(atom)
+            .ok_or_else(|| AppViewError::UnknownAtom {
+                event,
+                atom: atom.clone(),
+            })
+    }
+
+    /// Apply a per-leaf transition to the atom that `event` names by its
+    /// key, `atom`. The closure receives the current state and returns
+    /// either the next state or the rejection's state name. After a
+    /// successful transition, updates `last_activity_atom` for follow-mode
+    /// and arms `auto_follow_armed` on the first Probing entry.
     fn transition_leaf<F>(
         &mut self,
         event: &'static str,
-        index: usize,
+        atom: &AtomKey,
         f: F,
     ) -> Result<(), AppViewError>
     where
         F: FnOnce(&LeafState) -> Result<LeafState, &'static str>,
     {
-        let resources = self
+        let index = self.leaf_index(event, atom)?;
+        let slot = self
             .resources
             .as_mut()
-            .ok_or(AppViewError::NoResourcesTree { event, index })?;
-        let slot = resources
-            .nodes
-            .get_mut(index)
-            .and_then(|s| s.as_mut())
-            .ok_or(AppViewError::NodeNotFound { event, index })?;
-        let state = match slot {
-            ResourcesNode::Leaf { state } => state,
-            ResourcesNode::Branch { .. } => {
-                return Err(AppViewError::NotALeaf { event, index });
-            }
+            .and_then(|resources| resources.nodes.get_mut(index))
+            .and_then(Option::as_mut);
+        let Some(ResourcesNode::Leaf { state, .. }) = slot else {
+            unreachable!("`index_of` gives the arena index of a leaf");
         };
         let next = f(state).map_err(|name| AppViewError::InvalidLeafTransition {
             event,
-            index,
+            atom: atom.clone(),
             state: name,
         })?;
         // Follow-mode tracking: refresh `last_activity_atom` for operator-
@@ -1153,7 +1221,7 @@ impl AppView {
             return;
         };
         for node in resources.nodes.iter_mut().flatten() {
-            if let ResourcesNode::Leaf { state } = node
+            if let ResourcesNode::Leaf { state, .. } = node
                 && let LeafState::Probing { resource } = state
             {
                 *state = LeafState::ProbeCut {
@@ -1208,6 +1276,21 @@ impl AppView {
     /// shipped atoms tree.
     pub fn epoch_of_atom(&self, arena_index: usize) -> Option<usize> {
         self.atom_epoch.get(&arena_index).copied()
+    }
+
+    /// The arena index of the leaf of the atom `key` names. `None` before
+    /// the tree arrives, and for a key the tree holds no atom of.
+    pub fn index_of_atom(&self, key: &AtomKey) -> Option<usize> {
+        self.resources.as_ref()?.index_of(key)
+    }
+
+    /// The state of the atom `key` names, under the same rule.
+    pub fn state_of_atom(&self, key: &AtomKey) -> Option<&LeafState> {
+        let resources = self.resources.as_ref()?;
+        match resources.nodes.get(resources.index_of(key)?)?.as_ref()? {
+            ResourcesNode::Leaf { state, .. } => Some(state),
+            ResourcesNode::Branch { .. } => None,
+        }
     }
 
     /// Per-internal-op-epoch metadata (`resource_epoch` + `phase`) for the
@@ -1350,6 +1433,7 @@ impl AppView {
                             ops: Some((subtree, seq)),
                             ..
                         },
+                    ..
                 })
                 | Some(ResourcesNode::Leaf {
                     state:
@@ -1357,6 +1441,7 @@ impl AppView {
                             ops: (subtree, seq),
                             ..
                         },
+                    ..
                 }) => Some((idx, subtree, *seq)),
                 _ => None,
             })
@@ -1385,7 +1470,7 @@ where
                 meta: meta.clone(),
                 children: children.clone(),
             }),
-            Some(ResourcesNode::Leaf { state }) => {
+            Some(ResourcesNode::Leaf { state, .. }) => {
                 leaf_to_lifecycle(state).map(|lifecycle| ProjectedNode::Leaf { lifecycle })
             }
         })
@@ -1394,12 +1479,21 @@ where
 }
 
 /// Build a `ResourcesTree` from the producer's nested `PlanTree<Atom>`.
-/// Branches carry their `PlanMeta` through; every leaf starts in
-/// `LeafState::Planned`, with the atom's resource and neither of its names.
-fn build_resources_tree(tree: PlanTree<Atom>) -> ResourcesTree {
+/// Branches carry their `PlanMeta` through; every leaf holds the atom's
+/// key and its paths, and starts in `LeafState::Planned`, with the atom's
+/// resource. A tree in which one key names two leaves is refused.
+fn build_resources_tree(tree: PlanTree<Atom>) -> Result<ResourcesTree, AppViewError> {
     let mut nodes = Vec::new();
     append_resources_tree_nodes(&mut nodes, tree);
-    ResourcesTree { nodes }
+    let mut keys = HashSet::new();
+    for node in &nodes {
+        if let Some(ResourcesNode::Leaf { key, .. }) = node
+            && !keys.insert(key)
+        {
+            return Err(AppViewError::KeyNamesTwoAtoms { atom: key.clone() });
+        }
+    }
+    Ok(ResourcesTree { nodes })
 }
 
 fn append_resources_tree_nodes(
@@ -1410,6 +1504,8 @@ fn append_resources_tree_nodes(
         Tree::Leaf { meta: _, node } => {
             let index = nodes.len();
             nodes.push(Some(ResourcesNode::Leaf {
+                key: node.key,
+                paths: node.paths,
                 state: LeafState::Planned {
                     resource: node.resource,
                 },
@@ -1443,11 +1539,16 @@ mod tests {
     use lusid_operation::operations::file::FilePath;
     use lusid_plan::{PlanId, PlanMeta, PlanNodeId, PlanTree};
     use lusid_resource::{
-        Resource, ResourceChange, ResourceParams, ResourceState,
+        Resource, ResourceChange, ResourceParams, ResourceState, Scope,
         apt::{AptChange, AptParams, AptState},
         file::{FileResource, FileState},
     };
     use std::path::PathBuf;
+
+    /// The key of the atom [`resource_leaf`] makes for `path`.
+    fn key(path: &str) -> AtomKey {
+        AtomKey::new("file", path)
+    }
 
     fn resource_leaf(path: &str) -> PlanTree<Atom> {
         let resource = Resource::File(FileResource::Present {
@@ -1511,7 +1612,7 @@ mod tests {
         AppView::default()
             .update(AppUpdate::ResourcesStart {})
             .unwrap()
-            .update(AppUpdate::ResourcesNode { index: 0, tree })
+            .update(AppUpdate::ResourcesNode { tree })
             .unwrap()
     }
 
@@ -1524,7 +1625,7 @@ mod tests {
             .get(idx)
             .and_then(Option::as_ref)
         {
-            Some(ResourcesNode::Leaf { state }) => state,
+            Some(ResourcesNode::Leaf { state, .. }) => state,
             other => panic!("expected leaf at {idx}, got {other:?}"),
         }
     }
@@ -1540,13 +1641,13 @@ mod tests {
     fn full_lifecycle_advances_each_state() {
         let v = app_view_with_two_leaves();
         let v = v
-            .update(AppUpdate::ResourceStatesNodeStart { index: 1 })
+            .update(AppUpdate::ResourceStatesNodeStart { atom: key("/a") })
             .unwrap();
         assert!(matches!(leaf_state(&v, 1), LeafState::Probing { .. }));
 
         let v = v
             .update(AppUpdate::ResourceStatesNodeComplete {
-                index: 1,
+                atom: key("/a"),
                 state: file_state(),
             })
             .unwrap();
@@ -1554,7 +1655,7 @@ mod tests {
 
         let v = v
             .update(AppUpdate::ResourceChangesNode {
-                index: 1,
+                atom: key("/a"),
                 change: Some(apt_change()),
             })
             .unwrap();
@@ -1566,7 +1667,7 @@ mod tests {
 
         let v = v
             .update(AppUpdate::OperationsNode {
-                index: 1,
+                atom: key("/a"),
                 operations: op_leaf("op-a"),
             })
             .unwrap();
@@ -1579,15 +1680,15 @@ mod tests {
     #[test]
     fn no_change_path_terminates_at_no_change() {
         let v = app_view_with_two_leaves()
-            .update(AppUpdate::ResourceStatesNodeStart { index: 1 })
+            .update(AppUpdate::ResourceStatesNodeStart { atom: key("/a") })
             .unwrap()
             .update(AppUpdate::ResourceStatesNodeComplete {
-                index: 1,
+                atom: key("/a"),
                 state: file_state(),
             })
             .unwrap()
             .update(AppUpdate::ResourceChangesNode {
-                index: 1,
+                atom: key("/a"),
                 change: None,
             })
             .unwrap();
@@ -1599,7 +1700,7 @@ mod tests {
     fn changes_before_probe_is_rejected() {
         let err = app_view_with_two_leaves()
             .update(AppUpdate::ResourceChangesNode {
-                index: 1,
+                atom: key("/a"),
                 change: None,
             })
             .unwrap_err();
@@ -1618,15 +1719,15 @@ mod tests {
     #[test]
     fn ops_before_change_is_rejected() {
         let err = app_view_with_two_leaves()
-            .update(AppUpdate::ResourceStatesNodeStart { index: 1 })
+            .update(AppUpdate::ResourceStatesNodeStart { atom: key("/a") })
             .unwrap()
             .update(AppUpdate::ResourceStatesNodeComplete {
-                index: 1,
+                atom: key("/a"),
                 state: file_state(),
             })
             .unwrap()
             .update(AppUpdate::OperationsNode {
-                index: 1,
+                atom: key("/a"),
                 operations: op_leaf("op"),
             })
             .unwrap_err();
@@ -1645,26 +1746,26 @@ mod tests {
     #[test]
     fn ops_re_emitted_is_rejected() {
         let v = app_view_with_two_leaves()
-            .update(AppUpdate::ResourceStatesNodeStart { index: 1 })
+            .update(AppUpdate::ResourceStatesNodeStart { atom: key("/a") })
             .unwrap()
             .update(AppUpdate::ResourceStatesNodeComplete {
-                index: 1,
+                atom: key("/a"),
                 state: file_state(),
             })
             .unwrap()
             .update(AppUpdate::ResourceChangesNode {
-                index: 1,
+                atom: key("/a"),
                 change: Some(apt_change()),
             })
             .unwrap()
             .update(AppUpdate::OperationsNode {
-                index: 1,
+                atom: key("/a"),
                 operations: op_leaf("op"),
             })
             .unwrap();
         let err = v
             .update(AppUpdate::OperationsNode {
-                index: 1,
+                atom: key("/a"),
                 operations: op_leaf("op2"),
             })
             .unwrap_err();
@@ -1678,25 +1779,66 @@ mod tests {
     }
 
     #[test]
-    fn leaf_event_on_branch_index_is_rejected() {
+    fn an_event_that_names_an_atom_the_tree_does_not_hold_is_rejected_by_its_key() {
         let err = app_view_with_two_leaves()
-            .update(AppUpdate::ResourceStatesNodeStart { index: 0 })
+            .update(AppUpdate::ResourceStatesNodeStart {
+                atom: key("/nowhere"),
+            })
             .unwrap_err();
-        assert!(matches!(err, AppViewError::NotALeaf { index: 0, .. }));
+        assert!(
+            matches!(&err, AppViewError::UnknownAtom { atom, .. } if *atom == key("/nowhere")),
+            "got {err:?}"
+        );
+        assert_eq!(
+            err.to_string(),
+            "event ResourceStatesNodeStart names the atom file:/nowhere, \
+             but the resources tree holds no atom of that key"
+        );
     }
 
+    /// An event names an atom by its key, so a tree in which a key names
+    /// two leaves is one no event could address.
     #[test]
-    fn leaf_event_on_unknown_index_is_rejected() {
-        let err = app_view_with_two_leaves()
-            .update(AppUpdate::ResourceStatesNodeStart { index: 99 })
+    fn a_tree_in_which_one_key_names_two_atoms_is_rejected() {
+        let tree = PlanTree::Branch {
+            meta: PlanMeta::default(),
+            children: vec![resource_leaf("/a"), resource_leaf("/a")],
+        };
+        let err = AppView::default()
+            .update(AppUpdate::ResourcesNode { tree })
             .unwrap_err();
-        assert!(matches!(err, AppViewError::NodeNotFound { index: 99, .. }));
+        assert!(
+            matches!(&err, AppViewError::KeyNamesTwoAtoms { atom } if *atom == key("/a")),
+            "got {err:?}"
+        );
+    }
+
+    /// The fold keeps both names of an atom, beside its state.
+    #[test]
+    fn the_fold_keeps_each_atom_s_key_and_its_paths() {
+        let v = app_view_with_two_leaves();
+        assert_eq!(v.index_of_atom(&key("/b")), Some(2));
+        assert_eq!(v.index_of_atom(&key("/nowhere")), None);
+        assert!(matches!(
+            v.state_of_atom(&key("/b")),
+            Some(LeafState::Planned { .. })
+        ));
+        assert!(v.state_of_atom(&key("/nowhere")).is_none());
+        match v.resources.as_ref().unwrap().nodes[2].as_ref().unwrap() {
+            ResourcesNode::Leaf {
+                key: held, paths, ..
+            } => {
+                assert_eq!(*held, key("/b"));
+                assert_eq!(*paths, ["item".parse().expect("the test's path is one")]);
+            }
+            other => panic!("expected a leaf, got {other:?}"),
+        }
     }
 
     #[test]
     fn leaf_event_before_resources_tree_is_rejected() {
         let err = AppView::default()
-            .update(AppUpdate::ResourceStatesNodeStart { index: 1 })
+            .update(AppUpdate::ResourceStatesNodeStart { atom: key("/a") })
             .unwrap_err();
         assert!(matches!(err, AppViewError::NoResourcesTree { .. }));
     }
@@ -1704,15 +1846,15 @@ mod tests {
     #[test]
     fn no_change_leaf_is_pruned_in_changes_and_ops_projections() {
         let v = app_view_with_two_leaves()
-            .update(AppUpdate::ResourceStatesNodeStart { index: 1 })
+            .update(AppUpdate::ResourceStatesNodeStart { atom: key("/a") })
             .unwrap()
             .update(AppUpdate::ResourceStatesNodeComplete {
-                index: 1,
+                atom: key("/a"),
                 state: file_state(),
             })
             .unwrap()
             .update(AppUpdate::ResourceChangesNode {
-                index: 1,
+                atom: key("/a"),
                 change: None,
             })
             .unwrap();
@@ -1725,10 +1867,10 @@ mod tests {
     #[test]
     fn changes_while_probing_is_rejected() {
         let err = app_view_with_two_leaves()
-            .update(AppUpdate::ResourceStatesNodeStart { index: 1 })
+            .update(AppUpdate::ResourceStatesNodeStart { atom: key("/a") })
             .unwrap()
             .update(AppUpdate::ResourceChangesNode {
-                index: 1,
+                atom: key("/a"),
                 change: None,
             })
             .unwrap_err();
@@ -1747,20 +1889,20 @@ mod tests {
     #[test]
     fn ops_after_no_change_is_rejected() {
         let err = app_view_with_two_leaves()
-            .update(AppUpdate::ResourceStatesNodeStart { index: 1 })
+            .update(AppUpdate::ResourceStatesNodeStart { atom: key("/a") })
             .unwrap()
             .update(AppUpdate::ResourceStatesNodeComplete {
-                index: 1,
+                atom: key("/a"),
                 state: file_state(),
             })
             .unwrap()
             .update(AppUpdate::ResourceChangesNode {
-                index: 1,
+                atom: key("/a"),
                 change: None,
             })
             .unwrap()
             .update(AppUpdate::OperationsNode {
-                index: 1,
+                atom: key("/a"),
                 operations: op_leaf("op"),
             })
             .unwrap_err();
@@ -1800,7 +1942,7 @@ mod tests {
         ));
 
         let v = v
-            .update(AppUpdate::ResourceStatesNodeStart { index: 1 })
+            .update(AppUpdate::ResourceStatesNodeStart { atom: key("/a") })
             .unwrap();
         // Probing: states=Started, others same.
         assert!(matches!(
@@ -1810,7 +1952,7 @@ mod tests {
 
         let v = v
             .update(AppUpdate::ResourceStatesNodeComplete {
-                index: 1,
+                atom: key("/a"),
                 state: file_state(),
             })
             .unwrap();
@@ -1830,7 +1972,7 @@ mod tests {
 
         let v = v
             .update(AppUpdate::ResourceChangesNode {
-                index: 1,
+                atom: key("/a"),
                 change: Some(apt_change()),
             })
             .unwrap();
@@ -1846,7 +1988,7 @@ mod tests {
 
         let v = v
             .update(AppUpdate::OperationsNode {
-                index: 1,
+                atom: key("/a"),
                 operations: op_leaf("op"),
             })
             .unwrap();
@@ -1866,16 +2008,16 @@ mod tests {
     /// order, not arena-index order.
     #[test]
     fn ops_splice_indices_are_stable_across_arrivals() {
-        let advance_to_changed = |v: AppView, idx: usize| -> AppView {
-            v.update(AppUpdate::ResourceStatesNodeStart { index: idx })
+        let advance_to_changed = |v: AppView, path: &str| -> AppView {
+            v.update(AppUpdate::ResourceStatesNodeStart { atom: key(path) })
                 .unwrap()
                 .update(AppUpdate::ResourceStatesNodeComplete {
-                    index: idx,
+                    atom: key(path),
                     state: file_state(),
                 })
                 .unwrap()
                 .update(AppUpdate::ResourceChangesNode {
-                    index: idx,
+                    atom: key(path),
                     change: Some(apt_change()),
                 })
                 .unwrap()
@@ -1884,11 +2026,11 @@ mod tests {
         // Leaf at arena index 2 gets ops first (so leaf 2's children are
         // appended to the tail).
         let v = app_view_with_two_leaves();
-        let v = advance_to_changed(v, 1);
-        let v = advance_to_changed(v, 2);
+        let v = advance_to_changed(v, "/a");
+        let v = advance_to_changed(v, "/b");
         let v = v
             .update(AppUpdate::OperationsNode {
-                index: 2,
+                atom: key("/b"),
                 operations: op_branch("b"),
             })
             .unwrap();
@@ -1902,7 +2044,7 @@ mod tests {
         // children land after leaf 2's, leaving leaf 2's child indices alone.
         let v = v
             .update(AppUpdate::OperationsNode {
-                index: 1,
+                atom: key("/a"),
                 operations: op_branch("a"),
             })
             .unwrap();
@@ -1953,18 +2095,18 @@ mod tests {
         let v = v
             .update(AppUpdate::ResourcesStart {})
             .unwrap()
-            .update(AppUpdate::ResourcesNode { index: 0, tree })
+            .update(AppUpdate::ResourcesNode { tree })
             .unwrap();
         assert_eq!(v.progress(), PipelineProgress::AwaitingStates);
 
         let v = v
-            .update(AppUpdate::ResourceStatesNodeStart { index: 1 })
+            .update(AppUpdate::ResourceStatesNodeStart { atom: key("/a") })
             .unwrap();
         assert_eq!(v.progress(), PipelineProgress::Probing);
 
         let v = v
             .update(AppUpdate::ResourceStatesNodeComplete {
-                index: 1,
+                atom: key("/a"),
                 state: ResourceState::Apt(AptState::NotInstalled),
             })
             .unwrap();
@@ -1972,7 +2114,7 @@ mod tests {
 
         let v = v
             .update(AppUpdate::ResourceChangesNode {
-                index: 1,
+                atom: key("/a"),
                 change: Some(apt_change()),
             })
             .unwrap();
@@ -1980,7 +2122,7 @@ mod tests {
 
         let v = v
             .update(AppUpdate::OperationsNode {
-                index: 1,
+                atom: key("/a"),
                 operations: op_leaf("op"),
             })
             .unwrap();
@@ -2062,12 +2204,14 @@ mod tests {
     #[test]
     fn a_failed_operation_ending_keeps_its_atoms() {
         let error = RunError {
-            kind: RunErrorKind::Operation { atoms: vec![1] },
+            kind: RunErrorKind::Operation {
+                atoms: vec![key("/a")],
+            },
             message: "command operation failed".into(),
         };
-        let v = advance_to_changed_with_ops(app_view_with_two_leaves(), 1)
+        let v = advance_to_changed_with_ops(app_view_with_two_leaves(), "/a")
             .update(AppUpdate::ResourceApplyFailed {
-                index: 1,
+                atom: key("/a"),
                 error: error.message.clone(),
             })
             .unwrap()
@@ -2084,17 +2228,17 @@ mod tests {
     /// run.
     fn app_view_with_two_leaves_probing() -> AppView {
         app_view_with_two_leaves()
-            .update(AppUpdate::ResourceStatesNodeStart { index: 1 })
+            .update(AppUpdate::ResourceStatesNodeStart { atom: key("/a") })
             .unwrap()
-            .update(AppUpdate::ResourceStatesNodeStart { index: 2 })
+            .update(AppUpdate::ResourceStatesNodeStart { atom: key("/b") })
             .unwrap()
     }
 
     /// The final event of a run that ended on the probe of `atom`.
-    fn failed_probe_ending(atom: usize) -> AppUpdate {
+    fn failed_probe_ending(atom: &str) -> AppUpdate {
         AppUpdate::RunEnded(RunEnding::Failed {
             error: RunError {
-                kind: RunErrorKind::Probe { atom },
+                kind: RunErrorKind::Probe { atom: key(atom) },
                 message: "no such program".into(),
             },
         })
@@ -2112,7 +2256,7 @@ mod tests {
         let v = app_view_with_two_leaves_probing();
         assert_eq!(probing_leaves(&v), 2);
 
-        let v = v.update(failed_probe_ending(1)).unwrap();
+        let v = v.update(failed_probe_ending("/a")).unwrap();
 
         match leaf_state(&v, 1) {
             LeafState::ProbeFailed { error, .. } => assert_eq!(error, "no such program"),
@@ -2127,7 +2271,7 @@ mod tests {
     fn a_probe_the_ending_cut_short_is_not_marked_failed() {
         // The other atom's probe failed.
         let v = app_view_with_two_leaves_probing()
-            .update(failed_probe_ending(1))
+            .update(failed_probe_ending("/a"))
             .unwrap();
         assert!(matches!(leaf_state(&v, 2), LeafState::ProbeCut { .. }));
 
@@ -2150,16 +2294,16 @@ mod tests {
     #[test]
     fn a_failed_probe_ending_is_rejected_unless_its_atom_was_probing() {
         let err = app_view_with_two_leaves()
-            .update(failed_probe_ending(1))
+            .update(failed_probe_ending("/a"))
             .unwrap_err();
         assert!(
             matches!(
-                err,
+                &err,
                 AppViewError::InvalidLeafTransition {
                     event: "RunEnded",
-                    index: 1,
+                    atom,
                     state: "Planned",
-                }
+                } if *atom == key("/a")
             ),
             "got {err:?}"
         );
@@ -2170,7 +2314,7 @@ mod tests {
     #[test]
     fn a_probe_that_gave_no_state_projects_as_not_started() {
         let v = app_view_with_two_leaves_probing()
-            .update(failed_probe_ending(1))
+            .update(failed_probe_ending("/a"))
             .unwrap();
         for index in [1, 2] {
             assert!(matches!(
@@ -2335,20 +2479,25 @@ mod tests {
             (
                 RunEnding::Failed {
                     error: RunError {
-                        kind: RunErrorKind::Operation { atoms: vec![2, 5] },
+                        kind: RunErrorKind::Operation {
+                            atoms: vec![key("/a"), AtomKey::new("apt", "curl")],
+                        },
                         message: "bad".into(),
                     },
                 },
-                r#"{"RunEnded":{"Failed":{"error":{"kind":"Operation","atoms":[2,5],"message":"bad"}}}}"#,
+                r#"{"RunEnded":{"Failed":{"error":{"kind":"Operation","atoms":["file:/a","apt:curl"],"message":"bad"}}}}"#,
             ),
             (
                 RunEnding::Failed {
                     error: RunError {
-                        kind: RunErrorKind::Probe { atom: 3 },
+                        kind: RunErrorKind::Probe {
+                            atom: AtomKey::new("systemd", "syncthing.service")
+                                .in_scope(Scope::User),
+                        },
                         message: "bad".into(),
                     },
                 },
-                r#"{"RunEnded":{"Failed":{"error":{"kind":"Probe","atom":3,"message":"bad"}}}}"#,
+                r#"{"RunEnded":{"Failed":{"error":{"kind":"Probe","atom":"systemd@user:syncthing.service","message":"bad"}}}}"#,
             ),
         ];
         for (ending, line) in cases {
@@ -2397,10 +2546,7 @@ mod tests {
         let v = AppView::default()
             .update(AppUpdate::ResourcesStart {})
             .unwrap()
-            .update(AppUpdate::ResourcesNode {
-                index: 0,
-                tree: root,
-            })
+            .update(AppUpdate::ResourcesNode { tree: root })
             .unwrap()
             .update(AppUpdate::ResourcesComplete {})
             .unwrap();
@@ -2442,19 +2588,112 @@ mod tests {
         assert_eq!(v.resource_epochs_total(), None);
         assert!(v.epoch_of_atom(0).is_none());
 
-        let atom_epoch: HashMap<usize, usize> = [(1, 0), (2, 1), (3, 2)].into_iter().collect();
-        let v = v
+        // The event names each atom by its key, and the view holds each
+        // epoch under the atom's place in its own tree.
+        let v = app_view_with_two_leaves()
             .update(AppUpdate::PipelineInfo {
                 resource_epochs_total: 3,
-                atom_epoch: atom_epoch.clone(),
+                atom_epoch: BTreeMap::from([(key("/a"), 0), (key("/b"), 2)]),
             })
             .unwrap();
 
         assert_eq!(v.resource_epochs_total(), Some(3));
         assert_eq!(v.epoch_of_atom(1), Some(0));
-        assert_eq!(v.epoch_of_atom(2), Some(1));
-        assert_eq!(v.epoch_of_atom(3), Some(2));
+        assert_eq!(v.epoch_of_atom(2), Some(2));
+        assert_eq!(v.epoch_of_atom(0), None, "a branch has no epoch");
         assert_eq!(v.epoch_of_atom(99), None);
+    }
+
+    #[test]
+    fn pipeline_info_that_names_an_atom_the_tree_does_not_hold_is_rejected() {
+        let epochs = || AppUpdate::PipelineInfo {
+            resource_epochs_total: 1,
+            atom_epoch: BTreeMap::from([(key("/nowhere"), 0)]),
+        };
+        let err = app_view_with_two_leaves().update(epochs()).unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                AppViewError::UnknownAtom { event: "PipelineInfo", atom } if *atom == key("/nowhere")
+            ),
+            "got {err:?}"
+        );
+        let err = AppView::default().update(epochs()).unwrap_err();
+        assert!(
+            matches!(err, AppViewError::NoResourcesTree { .. }),
+            "got {err:?}"
+        );
+    }
+
+    /// Every event that names an atom names it by its key, under `atom`,
+    /// and none holds the atom's place in the tree.
+    #[test]
+    fn an_event_names_an_atom_by_its_key_on_the_wire() {
+        let cases = [
+            (
+                AppUpdate::ResourceStatesNodeStart { atom: key("/a") },
+                r#"{"ResourceStatesNodeStart":{"atom":"file:/a"}}"#,
+            ),
+            (
+                AppUpdate::ResourceStatesNodeComplete {
+                    atom: key("/a"),
+                    state: file_state(),
+                },
+                r#"{"ResourceStatesNodeComplete":{"atom":"file:/a","state":{"File":"Absent"}}}"#,
+            ),
+            (
+                AppUpdate::ResourceChangesNode {
+                    atom: key("/a"),
+                    change: None,
+                },
+                r#"{"ResourceChangesNode":{"atom":"file:/a","change":null}}"#,
+            ),
+            (
+                AppUpdate::ResourceApplyFailed {
+                    atom: key("/a"),
+                    error: "boom".into(),
+                },
+                r#"{"ResourceApplyFailed":{"atom":"file:/a","error":"boom"}}"#,
+            ),
+            // The keys of the epochs are written in their own order,
+            // whatever order they were put in.
+            (
+                AppUpdate::PipelineInfo {
+                    resource_epochs_total: 2,
+                    atom_epoch: BTreeMap::from([(key("/b"), 1), (key("/a"), 0)]),
+                },
+                r#"{"PipelineInfo":{"resource_epochs_total":2,"atom_epoch":{"file:/a":0,"file:/b":1}}}"#,
+            ),
+            (
+                AppUpdate::EpochReady {
+                    resource_epoch: 0,
+                    summary: EpochSummary {
+                        atoms_total: 1,
+                        atoms_changed: 1,
+                        handlers_pending: 0,
+                        change_labels: vec![change_label("/a")],
+                        truncated_count: 0,
+                    },
+                },
+                r#"{"EpochReady":{"resource_epoch":0,"summary":{"atoms_total":1,"atoms_changed":1,"handlers_pending":0,"change_labels":[{"atom":"file:/a","kind":"Modified","summary":"change /a"}],"truncated_count":0}}}"#,
+            ),
+        ];
+        for (event, line) in cases {
+            let written = serde_json::to_string(&event).expect("an event encodes");
+            assert_eq!(written, line);
+            let read: AppUpdate = serde_json::from_str(line).expect("an event decodes");
+            assert_eq!(
+                serde_json::to_string(&read).expect("it encodes again"),
+                line
+            );
+        }
+
+        let operations = AppUpdate::OperationsNode {
+            atom: key("/a"),
+            operations: op_leaf("op"),
+        };
+        let written = serde_json::to_value(&operations).expect("an event encodes");
+        assert_eq!(written["OperationsNode"]["atom"], "file:/a");
     }
 
     #[test]
@@ -2491,7 +2730,7 @@ mod tests {
 
     fn change_label(atom: &str) -> ChangeLabel {
         ChangeLabel {
-            atom_id: atom.into(),
+            atom: key(atom),
             kind: ChangeKind::Modified,
             summary: format!("change {atom}"),
         }
@@ -2641,13 +2880,13 @@ mod tests {
 
         // ResourceStatesNodeStart drives Planned -> Probing for leaf 1.
         let v = v
-            .update(AppUpdate::ResourceStatesNodeStart { index: 1 })
+            .update(AppUpdate::ResourceStatesNodeStart { atom: key("/a") })
             .unwrap();
         assert_eq!(v.last_activity_atom, Some(1));
 
         let v = v
             .update(AppUpdate::ResourceStatesNodeComplete {
-                index: 1,
+                atom: key("/a"),
                 state: file_state(),
             })
             .unwrap();
@@ -2655,7 +2894,7 @@ mod tests {
 
         let v = v
             .update(AppUpdate::ResourceChangesNode {
-                index: 1,
+                atom: key("/a"),
                 change: Some(apt_change()),
             })
             .unwrap();
@@ -2665,19 +2904,19 @@ mod tests {
         // shifts on Probing (2) and Probed (still 2), but does NOT shift on
         // the terminal NoChange.
         let v = v
-            .update(AppUpdate::ResourceStatesNodeStart { index: 2 })
+            .update(AppUpdate::ResourceStatesNodeStart { atom: key("/b") })
             .unwrap();
         assert_eq!(v.last_activity_atom, Some(2));
         let v = v
             .update(AppUpdate::ResourceStatesNodeComplete {
-                index: 2,
+                atom: key("/b"),
                 state: file_state(),
             })
             .unwrap();
         assert_eq!(v.last_activity_atom, Some(2));
         let v = v
             .update(AppUpdate::ResourceChangesNode {
-                index: 2,
+                atom: key("/b"),
                 change: None,
             })
             .unwrap();
@@ -2745,27 +2984,27 @@ mod tests {
         // Move leaf 1 through to Changed; leaf 2 to NoChange. Only the
         // Changed leaf counts (one).
         let v = v
-            .update(AppUpdate::ResourceStatesNodeStart { index: 1 })
+            .update(AppUpdate::ResourceStatesNodeStart { atom: key("/a") })
             .unwrap()
             .update(AppUpdate::ResourceStatesNodeComplete {
-                index: 1,
+                atom: key("/a"),
                 state: file_state(),
             })
             .unwrap()
             .update(AppUpdate::ResourceChangesNode {
-                index: 1,
+                atom: key("/a"),
                 change: Some(apt_change()),
             })
             .unwrap()
-            .update(AppUpdate::ResourceStatesNodeStart { index: 2 })
+            .update(AppUpdate::ResourceStatesNodeStart { atom: key("/b") })
             .unwrap()
             .update(AppUpdate::ResourceStatesNodeComplete {
-                index: 2,
+                atom: key("/b"),
                 state: file_state(),
             })
             .unwrap()
             .update(AppUpdate::ResourceChangesNode {
-                index: 2,
+                atom: key("/b"),
                 change: None,
             })
             .unwrap();
@@ -2788,19 +3027,19 @@ mod tests {
         let mut v = AppView::default()
             .update(AppUpdate::ResourcesStart {})
             .unwrap()
-            .update(AppUpdate::ResourcesNode { index: 0, tree })
+            .update(AppUpdate::ResourcesNode { tree })
             .unwrap();
-        for idx in [1, 2, 3] {
+        for path in ["/a", "/b", "/c"] {
             v = v
-                .update(AppUpdate::ResourceStatesNodeStart { index: idx })
+                .update(AppUpdate::ResourceStatesNodeStart { atom: key(path) })
                 .unwrap()
                 .update(AppUpdate::ResourceStatesNodeComplete {
-                    index: idx,
+                    atom: key(path),
                     state: file_state(),
                 })
                 .unwrap()
                 .update(AppUpdate::ResourceChangesNode {
-                    index: idx,
+                    atom: key(path),
                     change: Some(apt_change()),
                 })
                 .unwrap();
@@ -2811,21 +3050,21 @@ mod tests {
     /// Drive a leaf all the way to `Changed { ops: Some }` so the
     /// `ResourceApplyFailed` transition tests below can reuse a single
     /// helper.
-    fn advance_to_changed_with_ops(view: AppView, idx: usize) -> AppView {
-        view.update(AppUpdate::ResourceStatesNodeStart { index: idx })
+    fn advance_to_changed_with_ops(view: AppView, path: &str) -> AppView {
+        view.update(AppUpdate::ResourceStatesNodeStart { atom: key(path) })
             .unwrap()
             .update(AppUpdate::ResourceStatesNodeComplete {
-                index: idx,
+                atom: key(path),
                 state: file_state(),
             })
             .unwrap()
             .update(AppUpdate::ResourceChangesNode {
-                index: idx,
+                atom: key(path),
                 change: Some(apt_change()),
             })
             .unwrap()
             .update(AppUpdate::OperationsNode {
-                index: idx,
+                atom: key(path),
                 operations: op_leaf("op"),
             })
             .unwrap()
@@ -2833,10 +3072,10 @@ mod tests {
 
     #[test]
     fn resource_apply_failed_transitions_changed_to_failed() {
-        let v = advance_to_changed_with_ops(app_view_with_two_leaves(), 1);
+        let v = advance_to_changed_with_ops(app_view_with_two_leaves(), "/a");
         let v = v
             .update(AppUpdate::ResourceApplyFailed {
-                index: 1,
+                atom: key("/a"),
                 error: "boom".into(),
             })
             .unwrap();
@@ -2855,21 +3094,21 @@ mod tests {
         // leaf, so the producer would never legitimately ship a failure for
         // an op we never announced. Reject loudly.
         let v = app_view_with_two_leaves()
-            .update(AppUpdate::ResourceStatesNodeStart { index: 1 })
+            .update(AppUpdate::ResourceStatesNodeStart { atom: key("/a") })
             .unwrap()
             .update(AppUpdate::ResourceStatesNodeComplete {
-                index: 1,
+                atom: key("/a"),
                 state: file_state(),
             })
             .unwrap()
             .update(AppUpdate::ResourceChangesNode {
-                index: 1,
+                atom: key("/a"),
                 change: Some(apt_change()),
             })
             .unwrap();
         let err = v
             .update(AppUpdate::ResourceApplyFailed {
-                index: 1,
+                atom: key("/a"),
                 error: "boom".into(),
             })
             .unwrap_err();
@@ -2888,21 +3127,21 @@ mod tests {
     #[test]
     fn resource_apply_failed_rejected_on_no_change_leaf() {
         let v = app_view_with_two_leaves()
-            .update(AppUpdate::ResourceStatesNodeStart { index: 1 })
+            .update(AppUpdate::ResourceStatesNodeStart { atom: key("/a") })
             .unwrap()
             .update(AppUpdate::ResourceStatesNodeComplete {
-                index: 1,
+                atom: key("/a"),
                 state: file_state(),
             })
             .unwrap()
             .update(AppUpdate::ResourceChangesNode {
-                index: 1,
+                atom: key("/a"),
                 change: None,
             })
             .unwrap();
         let err = v
             .update(AppUpdate::ResourceApplyFailed {
-                index: 1,
+                atom: key("/a"),
                 error: "boom".into(),
             })
             .unwrap_err();
@@ -2924,16 +3163,16 @@ mod tests {
         // failed, the producer must not transition it back. Guards against
         // protocol-level double-fires that would otherwise silently overwrite
         // the recorded error.
-        let v = advance_to_changed_with_ops(app_view_with_two_leaves(), 1);
+        let v = advance_to_changed_with_ops(app_view_with_two_leaves(), "/a");
         let v = v
             .update(AppUpdate::ResourceApplyFailed {
-                index: 1,
+                atom: key("/a"),
                 error: "first".into(),
             })
             .unwrap();
         let err = v
             .update(AppUpdate::ResourceApplyFailed {
-                index: 1,
+                atom: key("/a"),
                 error: "second".into(),
             })
             .unwrap_err();
@@ -2951,7 +3190,7 @@ mod tests {
 
     #[test]
     fn failed_leaf_updates_last_activity_atom() {
-        let v = advance_to_changed_with_ops(app_view_with_two_leaves(), 1);
+        let v = advance_to_changed_with_ops(app_view_with_two_leaves(), "/a");
         // Wipe the activity recorded by earlier transitions so this
         // assertion is unambiguous about which event refreshed it.
         let v = AppView {
@@ -2960,7 +3199,7 @@ mod tests {
         };
         let v = v
             .update(AppUpdate::ResourceApplyFailed {
-                index: 1,
+                atom: key("/a"),
                 error: "boom".into(),
             })
             .unwrap();
@@ -2976,23 +3215,23 @@ mod tests {
         assert!(!v.auto_follow_armed, "starts disarmed");
 
         let v = v
-            .update(AppUpdate::ResourceStatesNodeStart { index: 1 })
+            .update(AppUpdate::ResourceStatesNodeStart { atom: key("/a") })
             .unwrap();
         assert!(v.auto_follow_armed, "armed on first Probing");
 
         // A second Probing keeps the flag on; the flag never falls back.
         let v = v
             .update(AppUpdate::ResourceStatesNodeComplete {
-                index: 1,
+                atom: key("/a"),
                 state: file_state(),
             })
             .unwrap()
             .update(AppUpdate::ResourceChangesNode {
-                index: 1,
+                atom: key("/a"),
                 change: None,
             })
             .unwrap()
-            .update(AppUpdate::ResourceStatesNodeStart { index: 2 })
+            .update(AppUpdate::ResourceStatesNodeStart { atom: key("/b") })
             .unwrap();
         assert!(v.auto_follow_armed, "stays armed after second Probing");
     }

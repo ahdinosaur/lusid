@@ -27,7 +27,7 @@ setup: (params, system) =>
 /// its condition reads: a directory that the condition drops where `extra` is false, a
 /// file with a mode, which is one item of two atoms, and a call of
 /// [`WEB_PLAN`]. Everything it manages is under the scratch target.
-fn write_project(project: &ScratchProject, extra: bool) {
+pub(crate) fn write_project(project: &ScratchProject, extra: bool) {
     let plan = format!(
         r#"name: "scratch"
 version: "0.1.0"

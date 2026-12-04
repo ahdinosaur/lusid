@@ -11,7 +11,7 @@
 //! sequence number, and the last line is the final event,
 //! [`AppUpdate::RunEnded`], on every ending.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::LazyLock;
 
@@ -27,7 +27,9 @@ use lusid_plan::{
     self, Atom, KeyConflict, MergeCycle, MergeError, PlanError, PlanId, PlanMeta, PlanNodeId,
     PlanTree, SubItemScope, map_plan_subitems, merge_atoms, plan,
 };
-use lusid_resource::{HostPathValidationError, Resource, ResourcePrepareError, ResourceStateError};
+use lusid_resource::{
+    AtomKey, HostPathValidationError, Resource, ResourcePrepareError, ResourceStateError,
+};
 use lusid_secrets::{LoadError, Redactor, Secrets};
 use lusid_store::Store;
 use lusid_system::{GetSystemError, System};
@@ -126,22 +128,22 @@ pub enum ApplyError {
     #[error(transparent)]
     Epoch(#[from] EpochError<PlanNodeId>),
 
-    /// An atom's state could not be probed. `atom` is the arena index of
-    /// the atom, already sent a `ResourceStatesNodeStart`.
+    /// An atom's state could not be probed. `atom` is the key of the
+    /// atom, already sent a `ResourceStatesNodeStart`.
     #[error("{error}")]
     ResourceState {
         #[source]
         error: ResourceStateError,
-        atom: usize,
+        atom: AtomKey,
     },
 
-    /// An operation failed. `atoms` are the arena indices of the atoms it
-    /// was run for, each already sent a `ResourceApplyFailed`.
+    /// An operation failed. `atoms` are the keys of the atoms it was run
+    /// for, each already sent a `ResourceApplyFailed`.
     #[error("{error}")]
     OperationApply {
         #[source]
         error: OperationApplyError,
-        atoms: Vec<usize>,
+        atoms: Vec<AtomKey>,
     },
 
     #[error(transparent)]
@@ -278,7 +280,7 @@ fn run_ending(
         ApplyError::Secrets(_) => RunErrorKind::Secrets,
         ApplyError::HostPathValidation(_) => RunErrorKind::HostPath,
         ApplyError::ResourcePrepare(_) => RunErrorKind::ResourcePrepare,
-        ApplyError::ResourceState { atom, .. } => RunErrorKind::Probe { atom: *atom },
+        ApplyError::ResourceState { atom, .. } => RunErrorKind::Probe { atom: atom.clone() },
         ApplyError::OperationApply { atoms, .. } => RunErrorKind::Operation {
             atoms: atoms.clone(),
         },
@@ -513,7 +515,6 @@ async fn run(options: ApplyOptions) -> Result<bool, ApplyError> {
 
     emit(AppUpdate::ResourcesStart {}).await?;
     emit(AppUpdate::ResourcesNode {
-        index: 0,
         tree: atoms.clone(),
     })
     .await?;
@@ -521,10 +522,10 @@ async fn run(options: ApplyOptions) -> Result<bool, ApplyError> {
 
     // Tag each leaf with its arena index, so that an epoch holds
     // `(arena_index, atom)` pairs. `enumerate_atoms` numbers the leaves as
-    // the consumer's `ResourcesTree` does when it folds the
-    // `ResourcesNode { index: 0, tree }` event above.
-    let indexed_atoms: PlanTree<(usize, Resource)> =
-        enumerate_atoms(atoms.clone()).map(|(index, atom)| (index, atom.resource));
+    // `FlatTree::from` does, which is how the core holds the tree. The
+    // index is the core's address for an atom and goes on no event: the
+    // stream names an atom by its key.
+    let indexed_atoms: PlanTree<(usize, Atom)> = enumerate_atoms(atoms.clone());
     let atom_epochs = compute_epochs(indexed_atoms.map(Some).map_meta(PlanMeta::to_causality))?;
     let epochs_count = atom_epochs.len();
     info!(epochs = epochs_count, "scheduled resource epochs");
@@ -534,6 +535,15 @@ async fn run(options: ApplyOptions) -> Result<bool, ApplyError> {
         atom_epoch: build_atom_epoch_map(&atom_epochs),
     })
     .await?;
+    let atom_epochs: Vec<Vec<(usize, Resource)>> = atom_epochs
+        .into_iter()
+        .map(|atoms| {
+            atoms
+                .into_iter()
+                .map(|(index, atom)| (index, atom.resource))
+                .collect()
+        })
+        .collect();
 
     if parse_only {
         info!("parse-only: skipping per-epoch apply loop");
@@ -850,18 +860,19 @@ where
     }
 }
 
-/// Flatten `compute_epochs` output to a `leaf_arena_index -> resource_epoch`
-/// map for the wire's `PipelineInfo` payload. Only leaves are keys; branch
-/// arena slots are absent. Every leaf in the original atoms tree appears
-/// exactly once, since `compute_epochs` partitions the leaves across epochs.
-fn build_atom_epoch_map(epochs: &[Vec<(usize, Resource)>]) -> HashMap<usize, usize> {
+/// Flatten `compute_epochs` output to a map from each atom's key to its
+/// resource epoch, for the wire's `PipelineInfo` payload. Every atom of the
+/// tree appears exactly once, since `compute_epochs` partitions the leaves
+/// across epochs and a key names one atom. A `BTreeMap`, so that two runs
+/// of one plan write the same line.
+fn build_atom_epoch_map(epochs: &[Vec<(usize, Atom)>]) -> BTreeMap<AtomKey, usize> {
     epochs
         .iter()
         .enumerate()
         .flat_map(|(epoch_idx, atoms)| {
             atoms
                 .iter()
-                .map(move |(atom_idx, _)| (*atom_idx, epoch_idx))
+                .map(move |(_, atom)| (atom.key.clone(), epoch_idx))
         })
         .collect()
 }
@@ -1129,18 +1140,22 @@ mod tests {
                     error: ResourceStateError::File(FileStateError::MissingSecret {
                         name: "key".into(),
                     }),
-                    atom: 3,
+                    atom: AtomKey::new("file", "/etc/motd"),
                 },
-                RunErrorKind::Probe { atom: 3 },
+                RunErrorKind::Probe {
+                    atom: AtomKey::new("file", "/etc/motd"),
+                },
             ),
             (
                 ApplyError::OperationApply {
                     error: OperationApplyError::File(FileApplyError::MissingSecret {
                         name: "key".into(),
                     }),
-                    atoms: vec![2, 5],
+                    atoms: vec![AtomKey::new("apt", "curl"), AtomKey::new("apt", "vim")],
                 },
-                RunErrorKind::Operation { atoms: vec![2, 5] },
+                RunErrorKind::Operation {
+                    atoms: vec![AtomKey::new("apt", "curl"), AtomKey::new("apt", "vim")],
+                },
             ),
             (
                 ApplyError::ReadOperationStdio(io_error()),
@@ -1454,26 +1469,33 @@ setup: (params, system) =>
     }
 
     #[test]
-    fn build_atom_epoch_map_records_each_leaf_with_its_epoch() {
+    fn build_atom_epoch_map_records_each_atom_by_its_key_with_its_epoch() {
+        let atom = |path: &str| {
+            Atom::of(
+                file_resource(path),
+                "item".parse().expect("the test's path is one"),
+            )
+        };
         // Two leaves in epoch 0, one in epoch 2, empty epoch 1.
-        let epochs: Vec<Vec<(usize, Resource)>> = vec![
-            vec![(2, file_resource("/a")), (3, file_resource("/b"))],
+        let epochs: Vec<Vec<(usize, Atom)>> = vec![
+            vec![(2, atom("/a")), (3, atom("/b"))],
             vec![],
-            vec![(5, file_resource("/c"))],
+            vec![(5, atom("/c"))],
         ];
 
         let map = build_atom_epoch_map(&epochs);
 
-        assert_eq!(map.len(), 3, "every leaf is represented exactly once");
-        assert_eq!(map.get(&2), Some(&0));
-        assert_eq!(map.get(&3), Some(&0));
-        assert_eq!(map.get(&5), Some(&2));
-        assert!(!map.contains_key(&0), "branch indices are not keys");
+        let key = |path: &str| AtomKey::new("file", path);
+        assert_eq!(
+            map,
+            BTreeMap::from([(key("/a"), 0), (key("/b"), 0), (key("/c"), 2)]),
+            "every atom once, under its key",
+        );
     }
 
     #[test]
     fn build_atom_epoch_map_is_empty_for_no_epochs() {
-        let epochs: Vec<Vec<(usize, Resource)>> = vec![];
+        let epochs: Vec<Vec<(usize, Atom)>> = vec![];
         assert!(build_atom_epoch_map(&epochs).is_empty());
     }
 

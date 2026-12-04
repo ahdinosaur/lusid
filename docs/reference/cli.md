@@ -161,13 +161,12 @@ It sets the protocol's `readOnlyHint`, which is a hint to the client and no guar
 {
   "cut": null,
   "nodes": [
-    { "atom": null, "epoch": null, "index": 0, "meta": {}, "parent": null },
+    { "atom": null, "depth": 0, "epoch": null, "meta": {} },
     {
       "atom": null,
+      "depth": 1,
       "epoch": null,
-      "index": 1,
-      "meta": { "id": { "PlanItem": { "path": "www", "plan_id": { "Path": "/home/me/infra/web.lusid" } } } },
-      "parent": 0
+      "meta": { "id": { "PlanItem": { "path": "www", "plan_id": { "Path": "/home/me/infra/web.lusid" } } } }
     },
     {
       "atom": {
@@ -175,22 +174,20 @@ It sets the protocol's `readOnlyHint`, which is a hint to the client and no guar
         "paths": ["www"],
         "resource": { "Directory": { "Present": { "path": "/srv/www" } } }
       },
+      "depth": 2,
       "epoch": 0,
-      "index": 2,
-      "meta": { "id": { "SubItem": { "item_id": "directory", "scope": { "Atoms": "www" } } } },
-      "parent": 1
+      "meta": { "id": { "SubItem": { "item_id": "directory", "scope": { "Atoms": "www" } } } }
     }
   ]
 }
 ```
 
-- The nodes are in the order of their indices, the root first. A node comes after its parent, so a list that was cut still holds whole paths from the root.
-- `index` is the node's index in the tree, which is how the [event stream](#--json) names an atom.
-- `parent` is the index of the branch that holds the node, and `null` for the root.
+- The nodes are in the tree's order, from the root down: each branch, then what it holds. A node comes after its parent, so a list that was cut still holds whole paths from the root.
+- `depth` is how many branches hold the node, `0` for the root. A node's parent is the nearest node before it whose depth is one less.
 - `meta` is what the plan gives the node: its `id`, its `requires` and `required_by`, and its `handlers`, the operations of its `on_change`. An atom that several items declare also has `answers_to`, the ids of the other places it was declared at, each of which names it too. A key with nothing to hold is left out.
 - `atom` is the atom as the stream holds it, and `epoch` is the resource epoch it runs in, counted from `0`. Both are `null` for a branch.
 - An atom's `key` says what it is on the machine, as a [key](./resources.md#keys) is written. Its `paths` holds the [path](./plan-syntax.md#paths) of each plan item that declares it. A key names one atom: where [two items declare one thing](../concepts/plans.md#two-items-one-thing), the tree holds its atom once, under the first of them, with both paths, and the other item's branch holds what is left of that item, which may be nothing. Its `resource` is what the plan asks of the thing.
-- The `key` and the `paths` name an atom. A second call over an unchanged plan returns the same ones, and adding or dropping an item changes no other atom's. An `index` is the same only while the plan makes the same tree.
+- The `key` and the `paths` name an atom. A second call over an unchanged plan returns the same ones, and adding or dropping an item changes no other atom's. The key is how the [event stream](#--json) names the atom. No node is named by its place in the tree, which moves when an item is added or dropped.
 
 What reaching the machine does depends on `via`, and the tool's description says it too:
 
@@ -222,8 +219,9 @@ It sets `readOnlyHint` to `false`, since reaching a machine writes lusid's own f
     {
       "atom": "FileSourced(/home/me/infra/motd -> /etc/motd)",
       "change": "path: /etc/motd\nsource: host path /home/me/infra/motd\n\n--- before\n+++ after\n- hello\n+ hello, world\n",
-      "index": 2,
+      "key": "file:/etc/motd",
       "kind": "Modified",
+      "paths": ["motd"],
       "shortened": []
     }
   ],
@@ -235,8 +233,8 @@ It sets `readOnlyHint` to `false`, since reaching a machine writes lusid's own f
 }
 ```
 
-- `changes` holds one item for each atom the epoch would change, in the order of their indices. An atom the epoch would leave as it is has no item.
-- `index` is the atom's index in the tree, as `plan_tree` lists it. `atom` is the atom as lusid names it to a person.
+- `changes` holds one item for each atom the epoch would change, in the tree's order. An atom the epoch would leave as it is has no item.
+- `key` and `paths` name the atom, as `plan_tree` gives them. `atom` is the atom as lusid shows it to a person.
 - `kind` is `Added`, `Removed` or `Modified`.
 - `change` is the change as lusid shows it to a person. The write of a file is a diff of the text the file has on the machine and the text the plan would write, so the result can hold both. A file whose contents are a secret is shown by its length and its hash, and a file that is no text by its length.
 - `shortened` says which of the item's two texts were cut, `atom` or `change`: see [A bounded result](#a-bounded-result).
@@ -249,10 +247,10 @@ A probe reads the machine. The probe of a `@resource/command` atom runs the comm
 
 Reaching the machine does what the table above says for each `via`, and the tool's description says it too.
 
-The tool reads how the run ended from the stream's final event and from how the worker exited. A preview is a run whose final event says it was aborted and whose worker exited `130`, or one that succeeded with no change. Any other ending is a tool error, with the text `plan_tree` gives it. A failed probe names its atom by its index:
+The tool reads how the run ended from the stream's final event and from how the worker exited. A preview is a run whose final event says it was aborted and whose worker exited `130`, or one that succeeded with no change. Any other ending is a tool error, with the text `plan_tree` gives it. A failed probe names its atom by its key:
 
 ```
-the run failed (probe): atom 4: <message> (lusid-apply exited with code 1)
+the run failed (probe): atom command:web/migrate: <message> (lusid-apply exited with code 1)
 ```
 
 Under `--log debug` the log on stderr holds each result whole, a file's diff included.
@@ -268,10 +266,12 @@ A tool's result holds one list, and the list's JSON is at most 24 KiB, 24,576 by
 
 The cut falls at a whole item, so the list is always valid JSON. An item that is over the bound by itself is left out with every item after it, so `returned` can be `0`. The bound is on the list alone: the result carries it twice, as structured content and as text. `machines list --json` prints every machine, whatever their number.
 
-An item of `plan_preview` holds two texts that can be of any length, `atom` and `change`. Each is cut to its first 4 KiB, 4,096 bytes, counted as the JSON string it makes, so that no item is over the list's bound by itself. The item's `shortened` then names each text that was cut and gives its whole length:
+An item of `plan_preview` holds two texts that can be of any length, `atom` and `change`. Each is cut to its first 4 KiB, 4,096 bytes, counted as the JSON string it makes, so that the texts put no item over the list's bound by themselves. The item's `shortened` then names each text that was cut and gives its whole length:
 
 - `[]`: both texts are whole.
 - `[{ "field": "change", "bytes": 51234 }]`: `change` holds the first of a text of 51,234 bytes.
+
+The item's `key` and its `paths` are names, so they are never cut. An item they put over the bound is left out, as above.
 
 ## Output
 
@@ -282,6 +282,16 @@ What an `apply` or a `parse` writes, and where:
 | TUI | Stdout is a terminal, with neither `--no-tui` nor `--json`. | The terminal UI. | lusid's log. |
 | Plain log | Stdout is not a terminal, or `--no-tui`. | Nothing. | A digest, one line per event. The worker's stderr. lusid's log. |
 | JSON | `--json`, whatever stdout is. | The worker's event stream, and nothing else. | The worker's stderr. lusid's log. |
+
+A line of the plain log that is about an atom names it by its [key](./resources.md#keys), then by what the plan asks of it:
+
+```
+[probe] file:/etc/motd FilePresent(/etc/motd)
+[failed] command:web/migrate Command::Install(...): <error>
+run failed (operation): command:web/migrate Command::Install(...): <error>
+```
+
+An operation is named by its epoch and its place in it, as `op 0.1`, and an epoch of operations by its number, as `[epoch] #0`.
 
 lusid's own log lines go to stderr in every mode, for every command, at the level `--log` gives. The worker logs at the same level on its own stderr, which the plain log and `--json` pass on. An error that ends lusid is a log line too, so it is on stderr.
 
@@ -299,7 +309,7 @@ Stdout is then the stream of the `lusid-apply` worker: one JSON object per line,
 Three lines of one run's fifteen:
 
 ```json
-{"seq":0,"event":{"StreamVersion":{"version":5}}}
+{"seq":0,"event":{"StreamVersion":{"version":6}}}
 {"seq":2,"event":{"ResourcesStart":{}}}
 {"seq":14,"event":{"RunEnded":{"Succeeded":{"had_changes":true}}}}
 ```
@@ -308,7 +318,8 @@ For a program that reads it:
 
 - Every line holds one event, under `event`, and its sequence number, under `seq`. The numbers start at `0` on the first line and rise by one, with none missing, so a reader can tell that it has every line up to the one it holds.
 - The first line is the version of the stream, the event `StreamVersion`. Check it before you read on: a reader written for one version may misread another.
-- The last line is the final event, `RunEnded`, which says how the run ended: succeeded and whether anything changed, failed with the error, or aborted. A failed operation names its atoms, a failed probe its atom, a key conflict its key and the items that declare it, and a plan error its file, and its place there where the error points at one. It carries the highest sequence number.
+- An event names an atom by its [key](./resources.md#keys): under `atom`, under `atoms` for a list, and as a key of `atom_epoch` in the event `PipelineInfo`. The tree of atoms, the event `ResourcesNode`, holds each atom's key with its paths. A key is the same on every run of one plan, and no event holds an atom's place in the tree.
+- The last line is the final event, `RunEnded`, which says how the run ended: succeeded and whether anything changed, failed with the error, or aborted. A failed operation names its atoms, a failed probe its atom, each by its key, a key conflict its key and the items that declare it, and a plan error its file, and its place there where the error points at one. It carries the highest sequence number.
 - A stream that ends on any other line is a failed run: the worker panicked or was killed before it could say how it ended. The exit code is not `0`, even where the worker's own was.
 - An empty stream with an exit code that is not `0` is a run that failed in lusid itself, before the worker wrote a line: a config that does not load, a machine that is not in it, no worker embedded for the target, a connection that fails. The error is on stderr.
 - An apply needs `--yes`. Without it lusid exits `1` before it starts a worker, since it passes no answer on to a per-epoch confirm.

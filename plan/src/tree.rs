@@ -1,13 +1,11 @@
 //! Tree aliases and helpers for planned trees.
 
-use std::collections::BTreeMap;
-
 use lusid_causality::CausalityMeta;
 use lusid_operation::Operation;
 use lusid_tree::{FlatTree, FlatTreeNode, Tree};
 use serde::{Deserialize, Serialize};
 
-use crate::{ItemAtom, PlanId, PlanNodeId, PlanPath, SubItemScope};
+use crate::{PlanId, PlanNodeId, PlanPath, SubItemScope};
 
 /// A nested planned tree. Branch/leaf metadata carries [`PlanNodeId`] identifiers
 /// for dependency scheduling, plus any `on_change` handler operations parsed at
@@ -125,9 +123,6 @@ pub struct ItemLeaf<'a, Node> {
     pub path: &'a PlanPath,
     /// The plan file the item is declared in.
     pub plan_id: &'a PlanId,
-    /// Which of the item's leaves this is, counted from 0 in the tree's
-    /// order.
-    pub nth: usize,
     /// What the leaf holds.
     pub node: &'a Node,
 }
@@ -141,9 +136,8 @@ pub struct ItemLeaf<'a, Node> {
 pub fn item_leaves<Node>(tree: &PlanTree<Node>) -> Vec<ItemLeaf<'_, Node>> {
     struct Walk<'a, Node> {
         next_index: usize,
-        /// The item the walk is inside, and how many of its leaves it has
-        /// passed.
-        item: Option<((&'a PlanPath, &'a PlanId), usize)>,
+        /// The item the walk is inside.
+        item: Option<(&'a PlanPath, &'a PlanId)>,
         leaves: Vec<ItemLeaf<'a, Node>>,
     }
 
@@ -151,18 +145,16 @@ pub fn item_leaves<Node>(tree: &PlanTree<Node>) -> Vec<ItemLeaf<'_, Node>> {
         let (Tree::Branch { meta, .. } | Tree::Leaf { meta, .. }) = tree;
         let index = state.next_index;
         state.next_index += 1;
-        let outer = meta.item().map(|item| state.item.replace((item, 0)));
+        let outer = meta.item().map(|item| state.item.replace(item));
         match tree {
             Tree::Leaf { node, .. } => {
-                if let Some(((path, plan_id), passed)) = &mut state.item {
+                if let Some((path, plan_id)) = state.item {
                     state.leaves.push(ItemLeaf {
                         index,
                         path,
                         plan_id,
-                        nth: *passed,
                         node,
                     });
-                    *passed += 1;
                 }
             }
             Tree::Branch { children, .. } => {
@@ -183,21 +175,6 @@ pub fn item_leaves<Node>(tree: &PlanTree<Node>) -> Vec<ItemLeaf<'_, Node>> {
     };
     walk(tree, &mut state);
     state.leaves
-}
-
-/// Each leaf of a planned tree as an atom of its plan item, by the leaf's
-/// arena index. [`item_leaves`] says which item a leaf is of.
-pub fn item_atoms<Node>(tree: &PlanTree<Node>) -> BTreeMap<usize, ItemAtom> {
-    item_leaves(tree)
-        .into_iter()
-        .map(|leaf| {
-            let atom = ItemAtom {
-                path: leaf.path.clone(),
-                nth: leaf.nth,
-            };
-            (leaf.index, atom)
-        })
-        .collect()
 }
 
 #[cfg(test)]

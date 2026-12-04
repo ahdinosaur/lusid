@@ -57,7 +57,7 @@ pub(crate) async fn plan_tree(client: &McpClient, machine: &str, via: &str) -> C
 }
 
 /// Call the preview tool for `machine`, reached `via`.
-async fn plan_preview(client: &McpClient, machine: &str, via: &str) -> CallToolResult {
+pub(crate) async fn plan_preview(client: &McpClient, machine: &str, via: &str) -> CallToolResult {
     call_for_machine(client, "plan_preview", machine, via).await
 }
 
@@ -402,18 +402,24 @@ fn the_plan_tree_tool_returns_the_tree_of_a_scratch_plan_and_leaves_the_target_a
     assert_eq!(run.code, Some(0), "{run}");
     let value = value(&result);
     assert_eq!(value["cut"], Value::Null, "{run}");
-    // The stream's own tree, flat: the root, the plan's one item, and the
-    // item's one atom, each named by its index as the stream names it. The
-    // item carries its id, and the root none.
+    // The stream's own tree, flat, from the root down: the root, the
+    // plan's one item, and the item's one atom, each with its depth, which
+    // is all a node holds of where it stands. The item carries its id, and
+    // the root none.
     let nodes = value["nodes"].as_array().expect("nodes is an array");
     assert_eq!(nodes.len(), 3, "{run}");
-    let branch = |index: usize, parent: Value, meta: Value| json!({ "index": index, "parent": parent, "meta": meta, "atom": null, "epoch": null });
-    assert_eq!(nodes[0], branch(0, Value::Null, json!({})), "{run}");
+    let branch = |depth: usize, meta: Value| json!({ "depth": depth, "meta": meta, "atom": null, "epoch": null });
+    assert_eq!(nodes[0], branch(0, json!({})), "{run}");
     let item_id = json!({ "id": { "PlanItem": { "path": "directory", "plan_id": { "Path": project.plan_file() } } } });
-    assert_eq!(nodes[1], branch(1, json!(0), item_id), "{run}");
+    assert_eq!(nodes[1], branch(1, item_id), "{run}");
     let atom = &nodes[2];
-    assert_eq!(atom["index"], 2, "{run}");
-    assert_eq!(atom["parent"], 1, "{run}");
+    let fields: Vec<&String> = atom
+        .as_object()
+        .expect("a node is an object")
+        .keys()
+        .collect();
+    assert_eq!(fields, ["atom", "depth", "epoch", "meta"], "{run}");
+    assert_eq!(atom["depth"], 2, "{run}");
     assert_eq!(atom["epoch"], 0, "{run}");
     assert_eq!(
         atom["atom"],
@@ -487,8 +493,16 @@ fn a_plan_tree_over_the_bound_is_cut_and_says_so() {
         value["cut"],
         json!({ "returned": nodes.len(), "total": total })
     );
-    for (index, node) in nodes.iter().enumerate() {
-        assert_eq!(node["index"], index, "the first nodes, in the tree's order");
+    // The first nodes, in the tree's order: the root, then each item's
+    // branch and its atom.
+    assert_eq!(nodes[0]["depth"], 0);
+    for (place, node) in nodes.iter().enumerate().skip(1) {
+        let item = format!("d-{:04}", (place - 1) / 2);
+        if place % 2 == 1 {
+            assert_eq!(node["meta"]["id"]["PlanItem"]["path"], item);
+        } else {
+            assert_eq!(node["atom"]["paths"], json!([item]));
+        }
     }
     let bytes = |nodes: &[Value]| serde_json::to_string(nodes).expect("encode").len();
     assert!(
@@ -497,7 +511,7 @@ fn a_plan_tree_over_the_bound_is_cut_and_says_so() {
     );
     // The node left out first has the shape of the one two before it: a
     // branch follows an atom and an atom a branch, and the names are of one
-    // length. An index only gains digits, so it is no shorter.
+    // length, so it is no shorter.
     let like_the_next = &nodes[nodes.len() - 2..nodes.len() - 1];
     assert!(
         bytes(nodes) + 1 + bytes(like_the_next) - 2 > MAX_LIST_BYTES,
@@ -674,7 +688,14 @@ fn the_preview_tool_returns_the_change_of_a_plan_that_would_write_a_file_and_lea
         .filter(|node| !node["atom"].is_null())
         .collect();
     assert_eq!(atoms.len(), 1, "the plan's one atom: {run}");
-    assert_eq!(change["index"], atoms[0]["index"], "{run}");
+    assert_eq!(change["key"], atoms[0]["atom"]["key"], "{run}");
+    assert_eq!(
+        change["key"],
+        format!("file:{}", project.target().display()),
+        "{run}"
+    );
+    assert_eq!(change["paths"], atoms[0]["atom"]["paths"], "{run}");
+    assert_eq!(change["paths"], json!(["hello"]), "{run}");
     assert_eq!(
         change["atom"],
         format!(
@@ -826,7 +847,7 @@ fn a_failed_probe_is_a_preview_tool_error_that_names_the_atom() {
     assert_eq!(run.code, Some(0), "{run}");
     assert_eq!(preview.is_error, Some(true), "{preview:?}");
     assert_eq!(preview.structured_content, None, "{preview:?}");
-    // The plan's second atom, by its index in the plan tree.
+    // The plan's second atom, by its key in the plan tree.
     let nodes = value(&tree)["nodes"].as_array().expect("nodes is an array");
     let atoms: Vec<&Value> = nodes
         .iter()
@@ -837,7 +858,9 @@ fn a_failed_probe_is_a_preview_tool_error_that_names_the_atom() {
     assert!(
         message.starts_with(&format!(
             "the run failed (probe): atom {}: ",
-            atoms[1]["index"]
+            atoms[1]["atom"]["key"]
+                .as_str()
+                .expect("an atom's key is a string")
         )),
         "the error names the atom whose probe failed: {message:?}"
     );

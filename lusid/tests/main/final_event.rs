@@ -42,13 +42,13 @@ fn failed_command_fails_the_run_and_the_final_line_names_the_atom() {
     assert_eq!(run.code, Some(1), "{run}");
     // The step is reported failed: the operation, then its atom.
     assert!(run.stderr.contains("[err] op 0.0: "), "{run}");
-    assert!(run.stderr.contains("[failed] #"), "{run}");
+    assert!(run.stderr.contains("[failed] command:fails "), "{run}");
 
     let message = "command failed: sh -c 'exit 1' (exit status: 1)";
     let line = final_line(&run);
     assert!(line.starts_with("run failed (operation): "), "{run}");
     assert!(line.contains(message), "{run}");
-    // The atom is named as the `[failed]` line names it: its index, then
+    // The atom is named as the `[failed]` line names it: its key, then
     // its label.
     let failed = run
         .stderr
@@ -59,7 +59,21 @@ fn failed_command_fails_the_run_and_the_final_line_names_the_atom() {
         .split_once(": ")
         .map(|(atom, _)| atom)
         .expect("a `[failed]` line holds its atom, then the error");
+    assert!(atom.starts_with("command:fails "), "the atom's key: {run}");
     assert!(atom.contains("exit 1"), "the atom's label: {run}");
+    // No line names an atom by its place in the tree, as `#1`. The one
+    // number after a `#` is an epoch's, on its `[epoch]` line.
+    for tag in ["[probe] ", "[probed] ", "[change] ", "[ops] ", "[failed] "] {
+        let named: Vec<&str> = run
+            .stderr
+            .lines()
+            .filter_map(|line| line.strip_prefix(tag))
+            .collect();
+        assert!(!named.is_empty(), "a {tag:?} line: {run}");
+        for atom in named {
+            assert!(atom.starts_with("command:fails"), "{tag:?}: {run}");
+        }
+    }
     assert!(line.contains(atom), "the final line names {atom:?}: {run}");
 
     assert!(
@@ -77,7 +91,7 @@ fn failed_probe_fails_the_run_reports_its_atom_failed_and_the_final_line_names_i
 
     assert_eq!(run.code, Some(1), "{run}");
     // The atom is reported failed, as one whose operation failed is: one
-    // `[failed]` line, which holds its index, its label and the error.
+    // `[failed]` line, which holds its key, its label and the error.
     let failed: Vec<&str> = run
         .stderr
         .lines()
@@ -86,14 +100,14 @@ fn failed_probe_fails_the_run_reports_its_atom_failed_and_the_final_line_names_i
     assert_eq!(failed.len(), 1, "one atom failed: {run}");
     let failed = failed[0];
     // It is the atom whose probe names the program: the `[probe]` line of
-    // that atom holds its index and its label, and no error.
+    // that atom holds its key and its label, and no error.
     let probed = run
         .stderr
         .lines()
         .filter_map(|line| line.strip_prefix("[probe] "))
         .find(|atom| atom.contains(NO_SUCH_PROGRAM))
         .unwrap_or_else(|| panic!("a `[probe]` line for the atom: {run}"));
-    assert!(probed.starts_with('#'), "{run}");
+    assert!(probed.starts_with("command:not-found "), "{run}");
     assert!(failed.starts_with(&format!("{probed}: ")), "{run}");
 
     // The final line names the atom as the `[failed]` line does, with the

@@ -1784,7 +1784,7 @@ mod tests {
         let lines = format!(
             "{}\n\
              {{\"seq\":1,\"event\":{{\"ResourcesStart\":{{}}}}}}\n\
-             {{\"seq\":2,\"event\":{{\"ResourceStatesNodeStart\":{{\"index\":1}}}}}}\n\
+             {{\"seq\":2,\"event\":{{\"ResourceStatesNodeStart\":{{\"atom\":\"apt:curl\"}}}}}}\n\
              {{\"seq\":3,\"event\":{{\"RunEnded\":{{\"Succeeded\":{{\"had_changes\":false}}}}}}}}",
             version_line(STREAM_VERSION)
         );

@@ -15,7 +15,7 @@ Every line is one JSON object, a [`Sequenced`](src/lib.rs): an event and
 its sequence number.
 
 ```json
-{"seq":6,"event":{"ResourceStatesNodeStart":{"index":1}}}
+{"seq":6,"event":{"ResourceStatesNodeStart":{"atom":"apt:curl"}}}
 ```
 
 - `seq` counts the lines of one run's stream: 0 on the first, and one more
@@ -32,7 +32,7 @@ The examples below show the `event` alone.
 The first line of every stream is the version:
 
 ```json
-{"seq":0,"event":{"StreamVersion":{"version":5}}}
+{"seq":0,"event":{"StreamVersion":{"version":6}}}
 ```
 
 `version` is [`STREAM_VERSION`](src/lib.rs), a whole number. It goes up by
@@ -81,7 +81,7 @@ Outline:
    here to the final event (5), whose error is a `KeyConflict`. So does a
    plan whose order has a cycle once the items that agree on a key are one
    atom, with the error `Dependencies`.
-2. `ResourcesStart` / `ResourcesNode { index: 0, tree: PlanTree<Atom> }`
+2. `ResourcesStart` / `ResourcesNode { tree: PlanTree<Atom> }`
    / `ResourcesComplete` carrying the full atoms tree, one leaf per resource
    atom.
 
@@ -109,39 +109,61 @@ Outline:
      that named them, each of which names this atom too.
 
    The key and the paths are the same on every run of one plan, and adding
-   or dropping an item changes no other atom's. An atom's arena index, which
-   the events below name it by, is the same only while the plan makes the
-   same tree.
+   or dropping an item changes no other atom's.
+
+   **How an event names an atom.** Every event below that names an atom
+   names it by its key. Most hold it under the field `atom`, or `atoms` for
+   a list:
+
+   ```json
+   {"ResourceStatesNodeStart":{"atom":"file.mode:/etc/motd"}}
+   ```
+
+   - The tree alone holds an atom's paths. A consumer that wants them
+     looks the key up in the tree, where a key names one leaf.
+   - No event holds an atom's place in the tree. A place moves when an
+     item is added or dropped, so it is no name.
+   - `PipelineInfo` (3) holds each atom's key as a key of its `atom_epoch`
+     map.
+   - The id of an operation holds its atom's key too, as its scope:
+     `{"SubItem":{"scope":{"Operations":"apt:curl"},"item_id":"update"}}`.
+   - An operation is no atom: the events of (4e) and (4f) name one by
+     `index`, the pair of its epoch's `epoch_index` and its own place in
+     that epoch.
 3. `PipelineInfo { resource_epochs_total, atom_epoch }` - once-per-apply
    summary emitted after `ResourcesComplete` and before any per-epoch event.
-   Ships the total number of resource epochs and a mapping from each atom
-   arena index to its resource epoch.
+   Ships the total number of resource epochs and a mapping from each atom's
+   key to its resource epoch, in the order of the keys.
 
    Under `--parse-only` the stream goes from here to the final event (5):
    `lusid-apply` probes no target state and runs no ops.
 4. Per resource epoch, in strict order:
 
-   a. **Probe**: per-atom `ResourceStatesNodeStart` /
-      `ResourceStatesNodeComplete { state: ResourceState }`. Atoms in the
-      same epoch probe in parallel, so their events interleave.
+   a. **Probe**: per-atom `ResourceStatesNodeStart { atom }` /
+      `ResourceStatesNodeComplete { atom, state: ResourceState }`. Atoms in
+      the same epoch probe in parallel, so their events interleave.
 
       A probe that fails ends the run, and no event marks its atom: the
       final event's error names it (5). No atom of that epoch is sent
       `ResourceStatesNodeComplete`, so every atom of it that was sent
       `ResourceStatesNodeStart` has a probe with no answer.
 
-   b. **Diff**: per-atom `ResourceChangesNode { change: Option<ResourceChange> }`.
+   b. **Diff**: per-atom
+      `ResourceChangesNode { atom, change: Option<ResourceChange> }`.
       `None` is a no-op leaf and prunes the leaf from later projections.
 
    c. **Plan ops**: per-changed-atom
-      `OperationsNode { operations: PlanTree<Operation> }`.
+      `OperationsNode { atom, operations: PlanTree<Operation> }`.
 
    d. **Confirm**: `EpochReady { resource_epoch, summary }` fires after
       (a)-(c) complete for this epoch, but only if at least one atom changed
       or a handler is queued (otherwise the epoch is empty and skipped).
+      The summary's `change_labels` hold one entry for each changed atom,
+      up to a bound, each with the atom's key under `atom`.
       The producer then blocks reading one line of [`AckAction`] JSON from
-      stdin (`{"action":"apply"}` / `{"action":"abort"}`). `--yes` skips
-      both the emission and the read; EOF or parse error is treated as
+      stdin (`{"action":"apply"}` / `{"action":"abort"}`). Under `--yes` the
+      event is still written, and the producer answers it itself, with no
+      read; EOF or parse error is treated as
       `Abort` and halts the apply.
 
    e. **Change phase**:
@@ -155,7 +177,7 @@ Outline:
       in this epoch and which had at least one atom change.
 
    On the first failing op, an extra `OperationApplyComplete { error: Some(..) }`
-   is emitted, followed by one `ResourceApplyFailed { index, error }` per
+   is emitted, followed by one `ResourceApplyFailed { atom, error }` per
    atom attributed to that op (single atom for change-phase ops; the
    triggering atoms of the branch for on-change handlers), and the apply
    halts. Atoms not attributed to the failed op keep whatever state their
@@ -186,8 +208,8 @@ Outline:
    | `Secrets` | The secrets could not be loaded or decrypted. |
    | `HostPath` | A host-path source is missing or of the wrong type. |
    | `ResourcePrepare` | A resource could not be prepared for expansion. |
-   | `Probe` | An atom's state could not be probed. `atom` beside `kind` holds the arena index of that atom, as in `{"kind":"Probe","atom":2,"message":"..."}`. It was sent `ResourceStatesNodeStart`, and no event after. |
-   | `Operation` | An operation failed. `atoms` beside `kind` holds the arena indices of the atoms it ran for, the ones sent `ResourceApplyFailed`. |
+   | `Probe` | An atom's state could not be probed. `atom` beside `kind` holds the key of that atom, as in `{"kind":"Probe","atom":"command:web/migrate","message":"..."}`. It was sent `ResourceStatesNodeStart`, and no event after. |
+   | `Operation` | An operation failed. `atoms` beside `kind` holds the keys of the atoms it ran for, in the tree's order, the ones sent `ResourceApplyFailed`. |
    | `Environment` | The worker's own environment is wrong: its directories, the system, its parameters, or its pipes. |
 
    A plan error says where it is:
@@ -247,6 +269,18 @@ reachable from `Changed { ops: Some }`. See [`LeafState`](src/lib.rs).
 An atom that several items declare is one leaf of the tree, so the view
 holds it once, where it stands, and the TUI and the plain log each show it
 once.
+
+A leaf keeps its atom's key and its paths beside its state. The view looks
+each event's atom up by its key, and refuses, with an `AppViewError`:
+
+- `UnknownAtom`: an event that names a key the tree does not hold. The
+  error names the event and the key.
+- `KeyNamesTwoAtoms`: a tree in which one key names two leaves.
+- `NoResourcesTree`: an event that names an atom before the tree.
+
+An arena index is the view's own address for a node of its tree, which the
+TUI keeps its selection by. It is on no line of the stream, and nothing
+shows it to a person.
 
 The final event ends every probe still out, so no atom is `Probing` once
 it is folded. Both of these are terminal and only reachable from `Probing`:

@@ -271,7 +271,7 @@ mod tests {
     use lusid_tree::{FlatTree, FlatTreeNode};
 
     use super::*;
-    use crate::{PlanId, SubItemScope, item_atoms};
+    use crate::{PlanId, SubItemScope, item_leaves};
 
     fn item_id(path: &str) -> PlanNodeId {
         PlanNodeId::PlanItem {
@@ -394,9 +394,9 @@ mod tests {
                 ],
             ),
         ]);
-        let items: Vec<(usize, String)> = item_atoms(&tree)
+        let items: Vec<(usize, String)> = item_leaves(&tree)
             .into_iter()
-            .map(|(index, atom)| (index, atom.path.to_string()))
+            .map(|leaf| (leaf.index, leaf.path.to_string()))
             .collect();
 
         let names = names(&merge_atoms(&tree).expect("no two atoms differ"));
@@ -412,7 +412,7 @@ mod tests {
             ]
         );
         // The tree kept its shape, and each atom's item is the one
-        // `item_atoms` gives it.
+        // `item_leaves` gives it.
         let named: Vec<(usize, String)> = names
             .into_iter()
             .map(|(index, _, paths)| (index, paths.join(" ")))
