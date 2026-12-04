@@ -107,6 +107,60 @@ Manage age-encrypted secrets in the project's `secrets/` directory. See the [sec
 | `lusid secrets rekey [<name>]` | Re-encrypt to the current recipient list. Bulk-rekeys without `<name>`. |
 | `lusid secrets check` | Audit `secrets/` against `lusid-secrets.toml`. Non-zero exit on any finding. |
 
+## `mcp`
+
+Serve the project to an agent over the [Model Context Protocol](https://modelcontextprotocol.io) (MCP), on stdin and stdout.
+
+```sh
+lusid --config ./lusid.toml mcp
+```
+
+An MCP client starts this command as a stdio server, for the project `--config` names.
+
+- Stdout carries the protocol's messages, one JSON object per line, and nothing else. lusid's log goes to stderr, at the level `--log` gives.
+- The server takes a client that opens with `server/discover`, as the 2026-07-28 revision of the protocol has it, and one that opens with `initialize`, as the revisions before it do.
+- It runs until the client closes stdin, and then exits `0`, whatever the client asked before: a client may send `server/discover` and go. A stdin that can no longer be read counts as closed.
+- `lusid.toml` is read when the server starts, as for every command, and again at each call of a tool, so a tool answers for the file as it stands. A tool that fails returns a tool error, a result with `isError` set and the message as its text: a `lusid.toml` that no longer loads is one.
+
+### Tools
+
+Every tool changes nothing a plan manages, and its description says so in those words.
+
+| Tool | Arguments | Returns |
+| --- | --- | --- |
+| `machines_list` | None. | The project's machines, as [`machines list --json`](#machines-list) prints them. |
+
+A result is one JSON object, as the call's `structuredContent`, and the same JSON as its one block of text.
+
+`machines_list` returns the machines under `machines`, and reads `lusid.toml` and nothing else:
+
+```json
+{
+  "cut": null,
+  "machines": [
+    {
+      "arch": "x86-64",
+      "hostname": "web-a",
+      "id": "web",
+      "os": { "debian": 13, "linux": "debian", "type": "linux" },
+      "plan": "/home/me/infra/web.lusid",
+      "remote": { "host": "web-a.lan", "port": 22, "user": "root" }
+    }
+  ]
+}
+```
+
+It sets the protocol's `readOnlyHint`, which is a hint to the client and no guard.
+
+### A bounded result
+
+A tool's result holds one list, and the list's JSON is at most 24 KiB, 24,576 bytes. `cut`, beside the list, says whether that is all of it:
+
+- `null`: the list is whole.
+- `{ "returned": 140, "total": 400 }`: the list was cut. It holds the first 140 of 400 items.
+
+The cut falls at a whole item, so the list is always valid JSON. An item that is over the bound by itself is left out with every item after it, so `returned` can be `0`. The bound is on the list alone: the result carries it twice, as structured content and as text. `machines list --json` prints every machine, whatever their number.
+
 ## Output
 
 What an `apply` or a `parse` writes, and where:
@@ -165,7 +219,7 @@ For a program that reads it:
 
 A dev or a remote worker runs over SSH, where lusid reads the exit status the server reports and nothing else. A server reports a command that a signal ended in a message with no exit status, so such a worker exits `1`, unless something between the server and the worker, such as a shell, turned the signal into a status of its own. A status above `255`, which no process exits with, exits `1` too.
 
-Every other failure exits `1`: a config that does not load, no machine for this host, a worker that cannot be started or that ends with no exit status, an SSH connection that fails or is lost, a `secrets` command that fails. So does a worker's stream that lusid refuses, in the TUI, the plain log and under `--json`: one that opens with a version lusid does not know or with none, one with a line that is no event, and one that ends with no final event though its worker exited `0`. A command line lusid cannot read exits `2`.
+Every other failure exits `1`: a config that does not load, no machine for this host, a worker that cannot be started or that ends with no exit status, an SSH connection that fails or is lost, a `secrets` command that fails, an [`mcp`](#mcp) session that ends in any way but its stdin closing. So does a worker's stream that lusid refuses, in the TUI, the plain log and under `--json`: one that opens with a version lusid does not know or with none, one with a line that is no event, and one that ends with no final event though its worker exited `0`. A command line lusid cannot read exits `2`.
 
 After a dev or a remote worker fails, lusid still closes its SSH session, and a remote apply still clears the secrets it staged on the target.
 

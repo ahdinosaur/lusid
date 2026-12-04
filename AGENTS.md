@@ -92,6 +92,11 @@ A plan error's kind holds its plan file and its place there, found by `PlanError
 
 The protocol is bidirectional: at each resource-epoch boundary the producer emits `AppUpdate::EpochReady` and blocks reading one line of `AckAction` JSON (`{"action":"apply"}` / `{"action":"abort"}`) from stdin before running any op. `--yes` skips both the emission and the read. EOF or a parse error halts the apply. The reverse channel sees no other traffic; never write anything else to the child's stdin.
 
+### The MCP server
+`lusid mcp` (`lusid/src/mcp/`) serves the Model Context Protocol on stdin and stdout, through `rmcp`. Stdout carries the protocol's messages and nothing else: never print there, and log through tracing, which writes to stderr.
+
+A tool is a `#[tool]` method of `Server`. Every tool changes nothing a plan manages, and its description holds the sentence "Changes nothing a plan manages.", which a test reads in every tool the server lists. A tool reads `lusid.toml` through `Server::project`, as it stands at the call. It returns one object that holds a list and its `cut`, with the list bounded through `bound::fit`. It answers a failure of its own with `tool_error`, not a protocol error, whose message the caller would not see.
+
 ### Resources, operations, and `on_change` hooks
 
 Plans declare two kinds of items, in two namespaces:

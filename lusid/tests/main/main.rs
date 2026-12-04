@@ -6,3 +6,4 @@ mod harness;
 mod json_stream;
 mod local_apply;
 mod machines_list;
+mod mcp;

@@ -8,6 +8,7 @@ User-facing CLI. Reads `lusid.toml`, spawns the [`lusid-apply`](../lusid-apply) 
 - `local apply` - apply locally; matches the entry whose `hostname` is `$(hostname)`.
 - `dev {apply,ssh} --machine <id>` - bring up a QEMU VM via [`lusid-vm`](../vm), then apply or shell into it.
 - `remote {apply,ssh} --machine <id>` - over SSH to a machine with a `remote = { host = "..." }` block.
+- `mcp` - a Model Context Protocol server on stdin and stdout, for an agent to read the project through. Its tools change nothing a plan manages.
 
 ## Architecture
 

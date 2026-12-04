@@ -17,8 +17,18 @@ use std::{
     time::Duration,
 };
 
+use rmcp::{
+    ClientServiceExt, RoleClient,
+    model::ProtocolVersion,
+    service::{ClientLifecycleMode, RunningService},
+};
 use tempfile::TempDir;
-use tokio::{process::Command, runtime, time::timeout};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    process::Command,
+    runtime,
+    time::timeout,
+};
 
 use lusid_system::{Arch, Hostname};
 
@@ -104,6 +114,104 @@ plan = "./plan.lusid"
     /// For a plain `#[test]`: it blocks on a runtime of its own, which
     /// panics inside another runtime.
     pub fn lusid(&self, args: &[&str]) -> Run {
+        let mut command = self.command(args);
+        command.stdin(Stdio::null());
+        let output = block_on(async { timeout(RUN_BUDGET, command.output()).await })
+            .unwrap_or_else(|_| panic!("`lusid` with {args:?} had not ended after {RUN_BUDGET:?}"))
+            .expect("start the lusid binary");
+        Run {
+            code: output.status.code(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        }
+    }
+
+    /// Start `lusid` with `args`, which end in `mcp`, connect an MCP client
+    /// to its stdin and stdout, and hand the client to `drive`. Then close
+    /// the client, which closes the server's stdin, and wait for the server
+    /// to end. Returns what `drive` returned, and the run.
+    ///
+    /// [`Run::stdout`] is every byte the server wrote there, the bytes the
+    /// client read: they are copied on their way to it.
+    ///
+    /// The client starts as the 2026-07-28 revision has it, with
+    /// `server/discover` and no `initialize`. The environment and the
+    /// budget are [`lusid`](Self::lusid)'s, and so is the runtime: for a
+    /// plain `#[test]`.
+    pub fn mcp<T>(&self, args: &[&str], drive: impl AsyncFnOnce(&McpClient) -> T) -> (T, Run) {
+        let lifecycle = ClientLifecycleMode::Discover {
+            preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+        };
+        self.mcp_with(args, lifecycle, drive)
+    }
+
+    /// As [`mcp`](Self::mcp), with a client that starts as `lifecycle` says.
+    pub fn mcp_with<T>(
+        &self,
+        args: &[&str],
+        lifecycle: ClientLifecycleMode,
+        drive: impl AsyncFnOnce(&McpClient) -> T,
+    ) -> (T, Run) {
+        let mut command = self.command(args);
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let session = async {
+            let mut child = command.spawn().expect("start the lusid binary");
+            let stdin = child.stdin.take().expect("the server's stdin is piped");
+            let mut stdout = child.stdout.take().expect("the server's stdout is piped");
+            let mut stderr = child.stderr.take().expect("the server's stderr is piped");
+            let (mut to_client, from_server) = tokio::io::duplex(64 * 1024);
+            let stdout = tokio::spawn(async move {
+                let mut all = Vec::new();
+                let mut chunk = [0; 8 * 1024];
+                loop {
+                    let read = stdout.read(&mut chunk).await.expect("read stdout");
+                    if read == 0 {
+                        return all;
+                    }
+                    all.extend_from_slice(&chunk[..read]);
+                    // The client may have gone: what the server still
+                    // writes is kept all the same.
+                    let _ = to_client.write_all(&chunk[..read]).await;
+                }
+            });
+            let stderr = tokio::spawn(async move {
+                let mut all = Vec::new();
+                stderr.read_to_end(&mut all).await.expect("read stderr");
+                all
+            });
+
+            let driven = match ().serve_with_lifecycle((from_server, stdin), lifecycle).await {
+                Ok(client) => {
+                    let value = drive(&client).await;
+                    client.cancel().await.expect("close the client");
+                    Ok(value)
+                }
+                Err(error) => Err(error),
+            };
+
+            let status = child.wait().await.expect("wait for the server");
+            let run = Run {
+                code: status.code(),
+                stdout: String::from_utf8_lossy(&stdout.await.expect("stdout's reader"))
+                    .into_owned(),
+                stderr: String::from_utf8_lossy(&stderr.await.expect("stderr's reader"))
+                    .into_owned(),
+            };
+            match driven {
+                Ok(value) => (value, run),
+                Err(error) => panic!("no MCP client could start ({error}): {run}"),
+            }
+        };
+        block_on(async { timeout(RUN_BUDGET, session).await }).unwrap_or_else(|_| {
+            panic!("the session with `lusid` {args:?} had not ended after {RUN_BUDGET:?}")
+        })
+    }
+
+    /// The `lusid` binary over this project with `args`, not yet started.
+    fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_lusid"));
         command
             .arg("--config")
@@ -114,30 +222,30 @@ plan = "./plan.lusid"
             .env("XDG_CACHE_HOME", self.dir.path().join("cache"))
             .env("XDG_DATA_HOME", self.dir.path().join("data"))
             .env("XDG_RUNTIME_DIR", self.dir.path().join("runtime"))
-            .stdin(Stdio::null())
             .kill_on_drop(true);
         for name in ["PATH", "USER"] {
             if let Some(value) = std::env::var_os(name) {
                 command.env(name, value);
             }
         }
-        let output = runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("build a runtime to wait on the run")
-            .block_on(async { timeout(RUN_BUDGET, command.output()).await })
-            .unwrap_or_else(|_| panic!("`lusid` with {args:?} had not ended after {RUN_BUDGET:?}"))
-            .expect("start the lusid binary");
-        Run {
-            code: output.status.code(),
-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        }
+        command
     }
 
     fn root(&self) -> PathBuf {
         self.dir.path().join("project")
     }
+}
+
+/// An MCP client connected to a `lusid mcp` under test.
+pub type McpClient = RunningService<RoleClient, ()>;
+
+/// Block on `future` in a runtime of its own.
+fn block_on<F: Future>(future: F) -> F::Output {
+    runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build a runtime to wait on the run")
+        .block_on(future)
 }
 
 /// How a run of `lusid` ended and what it printed. Its `Display` is the

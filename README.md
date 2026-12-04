@@ -103,6 +103,8 @@ lusid --config ./lusid.toml remote parse --machine my-server
 
 **JSON stream.** Pass `--json` to an `apply` or a `parse` and stdout is the worker's event stream, one JSON object per line, and nothing else: no TUI and no digest. Logs stay on stderr. The first line is the version of the stream, every line carries a sequence number, and the last line is the final event, which says how the run ended. An apply needs `-y` with it. See the [CLI reference](docs/reference/cli.md#output).
 
+**MCP server.** `lusid mcp` serves the project to an agent over the Model Context Protocol, on stdin and stdout. Its tool `machines_list` returns the project's machines. Every tool changes nothing a plan manages and says so, and a result that was cut to fit its bound says that too. See the [CLI reference](docs/reference/cli.md#mcp).
+
 Applying the same plan twice is always safe: lusid reads the current state of every resource and only runs the operations needed to close the gap. A no-op apply after a successful apply ends on `run succeeded: no changes` in plain-log mode, and on "no changes" in the TUI's header.
 
 ## Concepts

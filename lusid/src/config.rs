@@ -142,6 +142,17 @@ impl Config {
         })
     }
 
+    /// Read the file again, as it stands now. The log level stays as it
+    /// was loaded: the log is installed once, when `lusid` starts.
+    pub async fn reload(&self) -> Result<Self, ConfigError> {
+        let ConfigToml { machines, log: _ } = Self::load_config(&self.path).await?;
+        Ok(Config {
+            path: self.path.clone(),
+            machines: Self::resolve_machines(machines, &self.path)?,
+            log: self.log.clone(),
+        })
+    }
+
     pub fn get_machine(&self, machine_id: &str) -> Result<MachineConfig, ConfigError> {
         self.machines
             .get(machine_id)

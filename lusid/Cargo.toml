@@ -24,6 +24,7 @@ displaydoc.workspace = true
 ratatui = "0.30"
 rimu.workspace = true
 rimu-interop = { path = "../rimu-interop", version = "0.2" }
+rmcp = { version = "3.12.1", default-features = false, features = ["macros", "server", "transport-io"] }
 serde.workspace = true
 serde_json.workspace = true
 shell-words = "1.1.1"
@@ -38,4 +39,5 @@ vt100.workspace = true
 [dev-dependencies]
 lusid-operation = { path = "../operation", version = "0.2" }
 lusid-resource = { path = "../resource", version = "0.2" }
+rmcp = { version = "3.12.1", default-features = false, features = ["client"] }
 tempfile = "3"

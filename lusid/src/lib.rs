@@ -8,9 +8,13 @@
 //! Stdout is the terminal UI's, or under `--json` the worker's stream and
 //! nothing else. Every other line of an apply or a parse goes to stderr:
 //! the plain digest, the worker's stderr, and this crate's own log.
+//!
+//! `lusid mcp` runs no worker: it serves a project to an agent over the
+//! Model Context Protocol, see [`mcp`].
 
 mod config;
 mod embedded;
+mod mcp;
 #[cfg(test)]
 mod test_stream;
 mod tui;
@@ -48,6 +52,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 pub use crate::config::DEFAULT_LOG;
 use crate::config::{Config, ConfigError, ListedMachine, ListedRemote, MachineConfig};
 use crate::embedded::EmbeddedError;
+use crate::mcp::McpError;
 use crate::tui::{TuiError, is_tty_stdout, pass_through, plain, tui};
 use crate::worker::WorkerFailure;
 
@@ -126,6 +131,9 @@ pub enum Cmd {
         #[command(subcommand)]
         command: SecretsCommand,
     },
+    /// Serve the project to an agent over the Model Context Protocol, on
+    /// stdin and stdout. Its tools change nothing a plan manages.
+    Mcp,
 }
 
 #[derive(Subcommand, Debug)]
@@ -244,6 +252,10 @@ pub enum AppError {
 
     #[error(transparent)]
     Embedded(#[from] EmbeddedError),
+
+    /// `lusid mcp` ended, and not by its client closing stdin.
+    #[error("failed to serve MCP: {0}")]
+    Mcp(#[source] McpError),
 
     #[error("failed to read output from remote SSH command: {0}")]
     ReadSshOutput(#[source] tokio::io::Error),
@@ -466,6 +478,7 @@ pub async fn run(cli: Cli, config: Config) -> Result<(), AppError> {
             DevCmd::Ssh { machine_id } => cmd_dev_ssh(config, machine_id).await,
         },
         Cmd::Secrets { command } => cmd_secrets(command, secrets_dir, identity_path).await,
+        Cmd::Mcp => mcp::serve(config).await.map_err(AppError::Mcp),
     }
 }
 
