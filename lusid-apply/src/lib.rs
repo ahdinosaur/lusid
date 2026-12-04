@@ -1,9 +1,12 @@
-//! Pipeline orchestrator. Public surface: [`apply`] + [`ApplyOptions`].
+//! Pipeline orchestrator. Public surface: [`apply`], [`ApplyOptions`] and
+//! [`Mode`].
 //! See the crate README for the phase-by-phase pipeline.
 //!
 //! Once a plan is a tree of atoms in epochs, the run is a core and a
 //! driver: the core, `Run` in `run.rs`, decides each step, and the driver,
-//! `drive`, does what it asks.
+//! `drive`, does what it asks. A preview ([`Mode::Preview`]) goes the same
+//! road with the writes off: the core asks for every probe and for no
+//! operation, and ends by sending the plan's change set.
 //!
 //! Stdout is reserved for the newline-delimited [`AppUpdate`] protocol;
 //! human-facing output goes to stderr via `tracing`. The stream's first
@@ -41,7 +44,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
 
-use crate::run::{Effect, Ending, Input, Probe, Run};
+use crate::run::{Effect, Ending, Input, Probe, Run, Writes};
 
 mod run;
 
@@ -69,20 +72,37 @@ pub struct ApplyOptions {
     pub identity_path: Option<PathBuf>,
     pub secrets_dir: Option<PathBuf>,
     pub guest_mode: bool,
-    /// Short-circuit after planning + validation: parse the plan, expand
-    /// resource params, validate host-paths, build the atoms tree, hold
-    /// that atoms of one key agree and make one atom of them, and run
-    /// `compute_epochs` to catch cyclic dependencies. No probes, no changes, no operations. Emits
-    /// `ResourceParams`, `ResourcesStart`, `ResourcesNode`,
-    /// `ResourcesComplete`, `PipelineInfo` and the final event, and exits
-    /// without running the per-epoch loop.
-    pub parse_only: bool,
-    /// Skip the per-epoch confirm prompt: every epoch is treated as if the
-    /// consumer had acked `Apply`. When `false`, the per-epoch loop emits
-    /// [`AppUpdate::EpochReady`] before each non-empty epoch's ops and reads
-    /// one line of [`AckAction`] JSON from stdin. Ignored when `parse_only`
-    /// is set (no per-epoch loop runs).
-    pub yes: bool,
+    /// Whether the run applies, previews or only parses.
+    pub mode: Mode,
+}
+
+/// How far a run goes once the plan is a tree of atoms in epochs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// Probe each epoch, ask, and make its changes before the next epoch
+    /// is probed.
+    ///
+    /// With `yes` every ask is answered `Apply` and no line is read. When
+    /// `false`, the run sends [`AppUpdate::EpochReady`] before the
+    /// operations of each epoch that has any, and reads one line of
+    /// [`AckAction`] JSON from stdin.
+    Apply { yes: bool },
+
+    /// Probe every atom of every epoch and change nothing: no ask and no
+    /// operation. The run ends by sending [`AppUpdate::ChangeSet`], what
+    /// the whole plan would change. An atom is probed before any change is
+    /// made, so the answer for one in an epoch that follows a change is a
+    /// prediction from what is there now.
+    Preview,
+
+    /// Stop after planning and validation: parse the plan, expand resource
+    /// params, validate host-paths, build the atoms tree, hold that atoms
+    /// of one key agree and make one atom of them, and run
+    /// `compute_epochs` to catch cyclic dependencies. No probes, no
+    /// changes, no operations. Emits `ResourceParams`, `ResourcesStart`,
+    /// `ResourcesNode`, `ResourcesComplete`, `PipelineInfo` and the final
+    /// event.
+    ParseOnly,
 }
 
 #[derive(Error, Debug)]
@@ -199,8 +219,8 @@ fn format_aborted_by_user(resource_epoch: usize, total: usize) -> String {
 /// goes. The stream opens with its version, [`AppUpdate::StreamVersion`],
 /// and ends with the final event, [`AppUpdate::RunEnded`], which says how
 /// the run ended. Returns `Ok(())` on success (including the
-/// "no changes" case after every epoch is processed, and a `parse_only`
-/// run) or the first fatal error. On operation failure, an
+/// "no changes" case after every epoch is processed, a preview and a
+/// [`Mode::ParseOnly`] run) or the first fatal error. On operation failure, an
 /// `OperationApplyComplete { error: Some(..) }` is emitted before the error
 /// propagates so the TUI can show which operation failed. A failed probe has
 /// no such event: the final event's error names its atom.
@@ -379,7 +399,8 @@ fn source_position(source: &str, offset: usize) -> SourcePosition {
 }
 
 /// The pipeline itself, without the final event. `Ok` holds whether the run
-/// changed anything, which a `parse_only` run never does.
+/// changed anything, which a preview and a [`Mode::ParseOnly`] run never
+/// do.
 async fn run(options: ApplyOptions) -> Result<bool, ApplyError> {
     info!("starting");
     let ApplyOptions {
@@ -389,8 +410,7 @@ async fn run(options: ApplyOptions) -> Result<bool, ApplyError> {
         identity_path,
         secrets_dir,
         guest_mode,
-        parse_only,
-        yes,
+        mode,
     } = options;
 
     let mut ctx = Context::create(&root_path)?;
@@ -545,14 +565,19 @@ async fn run(options: ApplyOptions) -> Result<bool, ApplyError> {
         })
         .collect();
 
-    if parse_only {
-        info!("parse-only: skipping per-epoch apply loop");
-        return Ok(false);
-    }
+    let (writes, yes) = match mode {
+        Mode::ParseOnly => {
+            info!("parse-only: skipping per-epoch apply loop");
+            return Ok(false);
+        }
+        Mode::Apply { yes } => (Writes::On, yes),
+        // A preview asks nothing, so no answer is ever read.
+        Mode::Preview => (Writes::Off, false),
+    };
 
     // From here the core decides and the driver does. The plan is loaded
     // and planned, so nothing below reads a plan file.
-    let (run, opening) = Run::start(atoms, atom_epochs);
+    let (run, opening) = Run::start(atoms, atom_epochs, writes);
     // Per-epoch confirm: a reader over stdin that produces one [`AckAction`]
     // per `EpochReady`. With `yes` no line is read.
     let mut ack_reader = AckReader::new(yes);
@@ -568,10 +593,10 @@ async fn run(options: ApplyOptions) -> Result<bool, ApplyError> {
 
     match ending {
         Ending::Succeeded { had_changes } => {
-            if !had_changes {
-                info!("No changes to apply");
-            } else {
-                info!("Apply completed");
+            match (writes, had_changes) {
+                (Writes::Off, _) => info!("Preview completed: nothing was changed"),
+                (Writes::On, false) => info!("No changes to apply"),
+                (Writes::On, true) => info!("Apply completed"),
             }
             Ok(had_changes)
         }
@@ -621,6 +646,9 @@ enum OperationFailure {
 ///   are each a cancel. Nothing else cancels a run, so none is cancelled
 ///   in the middle of an epoch.
 /// - An operation is run to its end, its output streamed as it comes.
+///
+/// A preview's core asks for no approval and no operation, so its driver
+/// makes probes and writes events, and nothing else.
 async fn drive<R>(
     mut run: Run,
     opening: Vec<Effect<OperationFailure>>,

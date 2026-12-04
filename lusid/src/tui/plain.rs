@@ -214,6 +214,18 @@ pub(crate) fn digest(update: &AppUpdate, app: &AppView) -> Option<String> {
             summary.atoms_changed,
             summary.handlers_pending,
         )),
+        // A preview's last word before the final event. Each atom that
+        // would change has its `[change]` line above.
+        AppUpdate::ChangeSet(change_set) => {
+            let answers = change_set.answers();
+            let changing = answers.iter().filter(|answer| answer.is_change()).count();
+            Some(format!(
+                "[change set] {}: {changing} of {} atom(s) would change, {} handler(s) would fire",
+                change_set.digest(),
+                answers.len(),
+                change_set.handlers().len(),
+            ))
+        }
         AppUpdate::RunEnded(ending) => {
             let line = ending_line(ending, app);
             Some(match failed_probe_line(ending, app) {
@@ -378,7 +390,9 @@ fn count_changed_leaves(app: &AppView) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lusid_apply_stdio::{AppUpdate, RunError, SourcePosition, SourceSpan};
+    use lusid_apply_stdio::{
+        AppUpdate, AtomAnswer, ChangeSet, RunError, SourcePosition, SourceSpan,
+    };
     use lusid_operation::operations::file::FilePath;
     use lusid_plan::{Atom, PlanMeta, PlanTree};
     use lusid_resource::{
@@ -543,6 +557,33 @@ mod tests {
 
     fn ended(ending: RunEnding) -> AppUpdate {
         AppUpdate::RunEnded(ending)
+    }
+
+    #[test]
+    fn digest_change_set_counts_what_would_change_and_gives_the_digest() {
+        let answer = |path: &str, change: Option<ResourceChange>| {
+            let PlanTree::Leaf { node: atom, .. } = resource_leaf(path) else {
+                unreachable!("`resource_leaf` makes a leaf");
+            };
+            AtomAnswer::new(&atom, false, change)
+        };
+        let install = ResourceChange::Apt(AptChange::Install {
+            package: "nginx".into(),
+        });
+        let change_set = ChangeSet::new(
+            vec![answer("/a", Some(install)), answer("/b", None)],
+            vec![],
+        );
+        let digest_of_set = change_set.digest().to_string();
+
+        let line = digest(&AppUpdate::ChangeSet(change_set), &AppView::default()).unwrap();
+
+        assert_eq!(
+            line,
+            format!(
+                "[change set] {digest_of_set}: 1 of 2 atom(s) would change, 0 handler(s) would fire"
+            )
+        );
     }
 
     #[test]

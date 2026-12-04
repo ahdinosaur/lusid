@@ -244,6 +244,8 @@ Run a shell command idempotently - gated by an `is_installed` probe.
 
 Without `is_installed`, the `install` command runs on every apply - use it only for genuinely idempotent operations.
 
+`is_installed` is the item's probe, so lusid runs it whenever it probes the item: in an apply, and in a preview, which changes nothing else. Write one that only reads.
+
 ---
 
 ## `@resource/directory`

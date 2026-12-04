@@ -16,15 +16,28 @@ Shipped as both a library (`lusid_apply::apply`) and a binary (`lusid-apply`). E
    - **Change phase** (`Phase::Change`): run the change ops through `compute_epochs` + `Operation::merge`, one at a time.
    - **On-change phase** (`Phase::OnChange`): for every handler-bearing branch whose item's latest atom is in this epoch and which has a changed atom recorded, collect its `on_change` operations and apply them through the same merge + apply flow. The on-change phase fires after the change phase's ops complete and before the next epoch's change phase begins, so handlers run strictly after the atoms they watch and strictly before any dependent's atoms.
 
-State is probed *per epoch*, not upfront. By the time atoms in epoch N are probed, every atom in epochs 0..N has already been applied, so probes see fresh-from-disk state. This matters when a prior epoch creates the file or installs the package being probed.
+In an apply, state is probed *per epoch*, not upfront. By the time atoms in epoch N are probed, every atom in epochs 0..N has already been applied, so probes see fresh-from-disk state. This matters when a prior epoch creates the file or installs the package being probed.
 
 Within each epoch, [`Operation::merge`] coalesces like-typed operations (e.g. multiple `apt install` → one multi-package call) per phase. Coalescing does NOT cross epochs; identical operations in two different epochs run twice.
+
+## Preview
+
+`--preview` goes the same road with the writes off. It is step 5 with no ask and no operation: every epoch is probed and diffed, in order, and nothing is changed. So every atom is probed before any change is made.
+
+- **What it finds.** For each atom, no change or a change. An atom in an epoch that follows a change is probed with that change not made, so its answer is a prediction from what is there now: a file in a directory that is not there yet is a file to add. The change set marks each such answer, as `follows_a_change`.
+- **What it sends.** The events of the probes and the diffs, as an apply sends them, each change's operations among them (`OperationsNode`). Then one `ChangeSet` event, what the whole plan would change, and the final event. [`apply-stdio`](../apply-stdio/README.md#the-change-set) has the change set's shape and its digest.
+- **What it leaves out.** No `EpochReady`, and no event of an epoch's apply: no operation is merged, started or run. It reads nothing from stdin.
+- **How it ends.** As succeeded with `had_changes: false`, since it changed nothing, and the worker exits 0 whatever the change set holds. A probe that fails ends it as it ends any run, with the atom named and no change set sent.
+- **Beside other flags.** `--preview` is refused beside `--yes`, which has nothing to answer, and beside `--parse-only`.
+
+A preview applies nothing, so a probe must write nothing a plan manages. One probe is no free read: a `@resource/command` item's probe runs the plan's own `is_installed`, and lusid cannot know what that command does. Write an `is_installed` that only reads.
 
 ## The core and the driver
 
 Steps 1 to 4 load and plan, and read the project's files. Step 5 is a core and a driver.
 
 - **The core** (`src/run.rs`, `Run`) decides. It holds where the run stands: which atoms are probed, which epoch waits on an approval, which operation is out. `Run::step` takes one input and returns the effects to do, in order. It reads no machine, no clock and no stream, so its tests step a whole run, a failure and a cancel included, with values alone.
+- **A preview** is the same core, started with `Writes::Off`. It asks for every epoch's probes, and never for an approval or an operation. It keeps each atom's answer as it diffs, and its last event before the end is the change set.
 - **The driver** (`src/lib.rs`, `drive`) does. It makes each probe, runs each operation and streams its output, reads each answer from stdin, writes each event, and feeds the core what came of it.
 
 | Input | When the driver feeds it |
@@ -51,7 +64,7 @@ JSON `AppUpdate`s on stdout; tracing on stderr - nothing else. See [`apply-stdio
 Every line of stdout is one JSON object: an event, in an envelope that numbers it.
 
 ```json
-{"seq":0,"event":{"StreamVersion":{"version":6}}}
+{"seq":0,"event":{"StreamVersion":{"version":7}}}
 {"seq":2,"event":{"ResourcesStart":{}}}
 ```
 
@@ -60,7 +73,7 @@ Every line of stdout is one JSON object: an event, in an envelope that numbers i
 
 `lusid --json` passes each event's line on as the bytes the worker wrote, so what the worker writes here is what a program reads from `lusid`.
 
-The last line of stdout is the final event, `RunEnded`, which says how the run ended: succeeded, failed or aborted. It is written once, on every ending the worker returns from: a clean apply, a `--parse-only` run, an abort at a confirm, and any error, from a plan that does not load to an operation that fails. A failed run's error is in the event, as its kind and its message, and the worker logs it on stderr after. Every event that names an atom names it by its key, which the core reads from the tree as it writes the event: inside, it holds an atom by its index in the tree, and no index leaves it. A failed probe names its atom, which no event before the final one marks: the worker's error carries the atom out of the join that runs an epoch's probes together. A key conflict names its key and the items that declare it. A plan error says where it is too: the plan file as the worker sees it, and the line and column where the error carries a span. The worker reads that file again to turn the span into lines, so a span in a file it can no longer read leaves the error with its file alone, and a warning on stderr. The mapping from the worker's error to the event is `run_ending` in `src/lib.rs`, and the kinds follow the exit codes in `src/main.rs`.
+The last line of stdout is the final event, `RunEnded`, which says how the run ended: succeeded, failed or aborted. It is written once, on every ending the worker returns from: a clean apply, a preview, a `--parse-only` run, an abort at a confirm, and any error, from a plan that does not load to an operation that fails. A failed run's error is in the event, as its kind and its message, and the worker logs it on stderr after. Every event that names an atom names it by its key, which the core reads from the tree as it writes the event: inside, it holds an atom by its index in the tree, and no index leaves it. A failed probe names its atom, which no event before the final one marks: the worker's error carries the atom out of the join that runs an epoch's probes together. A key conflict names its key and the items that declare it. A plan error says where it is too: the plan file as the worker sees it, and the line and column where the error carries a span. The worker reads that file again to turn the span into lines, so a span in a file it can no longer read leaves the error with its file alone, and a warning on stderr. The mapping from the worker's error to the event is `run_ending` in `src/lib.rs`, and the kinds follow the exit codes in `src/main.rs`.
 
 A worker that panics, that a signal ends, or that cannot read its own command line writes no final event, and the last of these writes no version either. A reader treats a stream that ends without a final event as a failed run.
 
@@ -68,4 +81,9 @@ A worker that panics, that a signal ends, or that cannot read its own command li
 
 ```
 lusid-apply --root <path> --plan <path.lusid> [--params '{"k":"v"}'] [--log info]
+             [--yes] [--parse-only]
+lusid-apply --root <path> --plan <path.lusid> [--params '{"k":"v"}'] [--log info]
+             --preview
 ```
+
+An apply asks before each epoch that has something to do, and `--yes` answers each ask itself. `--parse-only` stops once the plan is a tree of atoms in epochs, and probes nothing. `--preview` probes every atom and changes nothing, and is refused beside either of the other two.

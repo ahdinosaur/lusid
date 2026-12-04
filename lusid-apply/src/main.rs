@@ -4,7 +4,8 @@
 //! in that event, and logged here after it.
 //!
 //! Exit codes:
-//! - `0` on a clean run (apply or `--parse-only`).
+//! - `0` on a clean run (apply, `--preview` or `--parse-only`). A preview
+//!   exits `0` whether or not its change set holds a change.
 //! - `1` on plan / validation / cycle / secrets / host-path errors - the
 //!   plan or its declared targets are wrong.
 //! - `2` on IO / context / system / JSON-parameter errors - the operator's
@@ -19,7 +20,7 @@ use std::path::PathBuf;
 use tracing::{debug, error};
 use tracing_subscriber::{EnvFilter, fmt};
 
-use lusid_apply::{ApplyError, ApplyOptions, apply};
+use lusid_apply::{ApplyError, ApplyOptions, Mode, apply};
 
 #[derive(Parser, Debug)]
 #[command(name = "lusid-apply", about = "Apply a Lusid plan.", version)]
@@ -67,6 +68,14 @@ struct Cli {
     #[arg(long = "parse-only")]
     parse_only: bool,
 
+    /// Probe every atom of the plan and change nothing: no confirm is
+    /// asked and no operation is run. Emits what the whole plan would
+    /// change as one `ChangeSet` event, with its digest, before the final
+    /// event. A probe is a read, but for a `@resource/command` item, whose
+    /// probe runs the plan's own `is_installed`.
+    #[arg(long = "preview", conflicts_with_all = ["parse_only", "yes"])]
+    preview: bool,
+
     /// Skip the per-epoch confirm prompt; auto-ack every epoch as Apply.
     /// Without this flag, the apply pauses before each non-empty epoch
     /// emits `EpochReady` and reads one line of [`AckAction`] JSON from
@@ -97,8 +106,13 @@ async fn main() {
         identity_path: cli.identity_path,
         secrets_dir: cli.secrets_dir,
         guest_mode: cli.guest_mode,
-        parse_only: cli.parse_only,
-        yes: cli.yes,
+        mode: if cli.parse_only {
+            Mode::ParseOnly
+        } else if cli.preview {
+            Mode::Preview
+        } else {
+            Mode::Apply { yes: cli.yes }
+        },
     };
 
     if let Err(err) = apply(options).await {

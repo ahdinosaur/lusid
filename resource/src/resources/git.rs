@@ -235,7 +235,10 @@ impl ResourceType for Git {
             });
         }
 
-        let status = git_run(resource, ["status", "--porcelain"]).await?;
+        // A probe writes nothing a plan manages, and a preview probes
+        // every atom. A plain `git status` refreshes the index and writes
+        // it back, so it is told to take no lock it can do without.
+        let status = git_run(resource, ["--no-optional-locks", "status", "--porcelain"]).await?;
         let is_dirty = !status.is_empty();
 
         let head = git_run(resource, ["rev-parse", "HEAD"])
@@ -596,6 +599,55 @@ mod tests {
         // either succeeds or fails loudly.
         let change = Git::change(&r, &state);
         assert!(matches!(change, Some(GitChange::Pull { .. })));
+    }
+
+    /// A probe is a read: a preview makes one of every atom, and may write
+    /// nothing a plan manages. A plain `git status` refreshes the index
+    /// and writes it back where a tracked file's time has moved since the
+    /// index was written.
+    #[tokio::test]
+    async fn the_probe_leaves_the_checkout_s_index_byte_for_byte_as_it_was() {
+        let dir = tempdir().unwrap();
+        init_repo(dir.path(), TEST_REPO_URL).await;
+        let tracked = dir.path().join("tracked.txt");
+        tokio::fs::write(&tracked, b"x").await.unwrap();
+        run_git(dir.path(), &["add", "tracked.txt"]).await;
+        run_git(dir.path(), &["commit", "--quiet", "-m", "track a file"]).await;
+        // The file's time moves after the index was last written, and its
+        // content stays. The time is far in the past, so git's own guard
+        // for a file written in the same second as the index is not in
+        // play.
+        let moved = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        std::fs::File::options()
+            .write(true)
+            .open(&tracked)
+            .and_then(|file| file.set_modified(moved))
+            .expect("change the tracked file's time");
+        let index = dir.path().join(".git/index");
+        let before = std::fs::read(&index).expect("read the index");
+
+        let r = resource(None, false, false, dir.path(), TEST_REPO_URL);
+        let mut ctx = lusid_ctx::Context::create(dir.path()).expect("ctx");
+        let state = Git::state(&mut ctx, &r).await.expect("state probe");
+
+        assert!(matches!(
+            state,
+            GitState::Present {
+                is_dirty: false,
+                ..
+            }
+        ));
+        let after = std::fs::read(&index).expect("read the index");
+        assert!(after == before, "the probe wrote the index");
+
+        // The checkout is one whose index a plain status does rewrite, so
+        // the assertion above holds something.
+        run_git(dir.path(), &["status", "--porcelain"]).await;
+        let rewritten = std::fs::read(&index).expect("read the index");
+        assert!(
+            rewritten != before,
+            "a plain `git status` left this index as it was, so this test holds nothing"
+        );
     }
 }
 

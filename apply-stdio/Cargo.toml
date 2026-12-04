@@ -11,4 +11,5 @@ lusid-tree = { path = "../tree", version = "0.2" }
 base64.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true

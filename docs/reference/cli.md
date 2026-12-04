@@ -239,7 +239,7 @@ It sets `readOnlyHint` to `false`, since reaching a machine writes lusid's own f
 - `change` is the change as lusid shows it to a person. The write of a file is a diff of the text the file has on the machine and the text the plan would write, so the result can hold both. A file whose contents are a secret is shown by its length and its hash, and a file that is no text by its length.
 - `shortened` says which of the item's two texts were cut, `atom` or `change`: see [A bounded result](#a-bounded-result).
 - `epoch` is the first changing epoch, counted from `0` as `plan_tree` counts it, and `epochs_total` is how many epochs the plan has. `handlers_pending` is how many plan items would run their `on_change` handlers at that epoch's end.
-- `covers` says in a sentence what the result covers. A preview covers one epoch: what a later epoch would change depends on this one being applied, so no later epoch is probed.
+- `covers` says in a sentence what the result covers. The tool's preview covers one epoch: what a later epoch would change depends on this one being applied, so no later epoch is probed. The worker's own `--preview` is another run, which probes every epoch: see [Epochs](../concepts/dependencies.md#epochs).
 
 Where nothing would change, no epoch asks and the run ends by itself. `changes` is then empty, `epoch` is `null`, and `covers` says that the whole plan was probed.
 
@@ -247,7 +247,7 @@ A probe reads the machine. The probe of a `@resource/command` atom runs the comm
 
 Reaching the machine does what the table above says for each `via`, and the tool's description says it too.
 
-The tool reads how the run ended from the stream's final event and from how the worker exited. A preview is a run whose final event says it was aborted and whose worker exited `130`, or one that succeeded with no change. Any other ending is a tool error, with the text `plan_tree` gives it. A failed probe names its atom by its key:
+The tool reads how the run ended from the stream's final event and from how the worker exited. The tool's preview is a run whose final event says it was aborted and whose worker exited `130`, or one that succeeded with no change. Any other ending is a tool error, with the text `plan_tree` gives it. A failed probe names its atom by its key:
 
 ```
 the run failed (probe): atom command:web/migrate: <message> (lusid-apply exited with code 1)
@@ -309,7 +309,7 @@ Stdout is then the stream of the `lusid-apply` worker: one JSON object per line,
 Three lines of one run's fifteen:
 
 ```json
-{"seq":0,"event":{"StreamVersion":{"version":6}}}
+{"seq":0,"event":{"StreamVersion":{"version":7}}}
 {"seq":2,"event":{"ResourcesStart":{}}}
 {"seq":14,"event":{"RunEnded":{"Succeeded":{"had_changes":true}}}}
 ```

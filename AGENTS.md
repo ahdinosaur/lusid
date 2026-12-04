@@ -17,6 +17,8 @@ Lusid takes a `.lusid` plan (written in the **Rimu** language), optionally a par
 7. For each epoch in order: probe state for atoms in that epoch, compute changes, then pause for an operator ack (skipped with `--yes` or when the epoch is empty) before applying the change operations (change phase, `Phase::Change`), then applying `on_change` ops for any plan item whose last atom is in this epoch and which had at least one atom change (on-change phase, `Phase::OnChange`). An atom that several items declare is an atom of each of them. Streams structured updates as JSON to stdout; reads `AckAction` JSON from stdin at each epoch boundary.
 8. The `lusid` CLI renders a TUI from those updates.
 
+A **preview** (`lusid-apply --preview`) is steps 1 to 6, then step 7 with the writes off: every epoch is probed and its changes computed, with no ack and no operation, so each atom is probed before any change is made. An atom of an epoch that follows a change is answered from what is there now, a prediction the change set marks as `follows_a_change`. The run ends by sending the **change set**, `ChangeSet` in `apply-stdio/src/change_set.rs`: for every atom whether it would change, the `on_change` handlers that would fire, and a digest of both.
+
 ## Principles
 
 - Premature optimization is the root of all evil.
@@ -72,6 +74,9 @@ An atom's key (`AtomKey` in `resource/src/key.rs`) is its identity: what it is o
 - Two atoms of one key must be equal, by the `PartialEq` every atom derives, or the run ends as a key conflict. So an atom holds what its item asks and how the thing is reached, and nothing else: a field that is neither would make two items that agree differ. A new resource type gets a test of when two of its atoms agree, and its row in that page's second table, under "Two items, one key".
 - In the tree `merge_atoms` returns a key names one atom. Equal atoms of one key are one atom, under the first item that declares it, with the path of each. So an atom's items are its `paths`, never its place in the tree: an item's branch may hold fewer atoms than the item declares, or none. The atom's meta keeps the order of each place it was declared at: its `requires` and `required_by`, and under `answers_to` the ids that named it (`CausalityMeta::answers_to`). A merge that gives the order a cycle is a `MergeCycle`, raised where a key conflict is, before any probe, and sent as a dependency error (`RunErrorKind::Dependencies`).
 
+### A probe writes nothing a plan manages
+A preview probes every atom and applies nothing, so `ResourceType::state` must be a read. A command a probe runs is one that writes nothing: the git probe runs `git --no-optional-locks status`, since a plain `git status` may write the checkout's index. A new probe that runs a command gets a test that what it reads is byte for byte as it was. One probe cannot be made a free read: a `command` item's probe runs the plan's own `is_installed`, and the docs say so wherever they say a preview applies nothing.
+
 ### `state: "sourced"` vs `state: "linked"`
 
 `@resource/file` and `@resource/directory` both expose two ways to materialise a host-path source on the target:
@@ -103,7 +108,9 @@ An event that names one atom holds its `AtomKey` in a field `atom`, and a new on
 
 `AppUpdate` variants carry the structured domain types directly (`ResourceParams`, `Atom`, `ResourceState`, `ResourceChange`, `Operation`, `PlanTree<...>`). The receiver lowers them to display text through `lusid-render`.
 
-The last line of the stream is the final event, `AppUpdate::RunEnded`, written once on every ending `apply` returns from: succeeded, failed with the error's kind and message, or aborted at an epoch. A new `ApplyError` variant gets its kind in `run_ending` (`lusid-apply/src/lib.rs`). A stream that ends without it is a failed run to a consumer, and `lusid` exits non-zero over one even when its worker exited 0.
+A preview sends `AppUpdate::ChangeSet` once, as its last event before the final one, and no `EpochReady` and no event of an epoch's apply: it sends each change's `OperationsNode`, and merges, starts and runs no operation. A `ChangeSet` is made through `ChangeSet::new`, which puts its answers in the order of their keys and computes its digest, and it is checked as it is read: one whose digest is not its content's does not deserialize, nor does one that holds an atom or an item twice, so no reader holds one. An entry names its atom under `atom`, and a handler its atoms under `atoms`. What a change set holds for an atom, and what its digest is computed over, are in `apply-stdio/README.md`, "The change set".
+
+The last line of the stream is the final event, `AppUpdate::RunEnded`, written once on every ending `apply` returns from: succeeded, failed with the error's kind and message, or aborted at an epoch. A preview ends as succeeded with `had_changes: false`, since it changed nothing. A new `ApplyError` variant gets its kind in `run_ending` (`lusid-apply/src/lib.rs`). A stream that ends without it is a failed run to a consumer, and `lusid` exits non-zero over one even when its worker exited 0.
 
 A failed probe has no event of its own: the final event's error names its atom (`RunErrorKind::Probe`). The fold, `AppView::update` (`apply-stdio/src/lib.rs`), ends that atom as `ProbeFailed` and every other atom still probing as `ProbeCut`, so a new way for a probe to end goes through the final event too.
 
@@ -116,7 +123,7 @@ The protocol is bidirectional: at each resource-epoch boundary the producer emit
 
 A tool is a `#[tool]` method of `Server`. Every tool changes nothing a plan manages, and its description holds the sentence "Changes nothing a plan manages.", which a test reads in every tool the server lists. A tool reads `lusid.toml` through `Server::project`, as it stands at the call. It returns one object that holds a list and its `cut`, with the list bounded through `bound::fit`. An item's text that can be of any length is cut first, through `bound::shorten`, and the item says so. It answers a failure of its own with `tool_error`, not a protocol error, whose message the caller would not see.
 
-A tool that needs a worker's run starts it through `Server::run`, which never passes `--yes`. It runs the worker with `Renderer::Events` (`lusid/src/lib.rs`), which hands the run's events back, and holds `Server::one_run` for the length of the run, so the session runs one worker at a time. The reader behind that renderer, `collect` (`lusid/src/tui/collect.rs`), answers an epoch that asks to be applied with an abort, so no tool can approve one. A tool reads how a run ended from its final event and from how the worker exited, both, never from one alone: `succeeded` does it for a run that must succeed, as the plan tree's must, and `told_no_at` for the preview's run, which ends as aborted with a worker that exits 130, or as succeeded where nothing would change. Its description says what reaching the machine does, for each way it offers.
+A tool that needs a worker's run starts it through `Server::run`, which never passes `--yes`. It runs the worker with `Renderer::Events` (`lusid/src/lib.rs`), which hands the run's events back, and holds `Server::one_run` for the length of the run, so the session runs one worker at a time. The reader behind that renderer, `collect` (`lusid/src/tui/collect.rs`), answers an epoch that asks to be applied with an abort, so no tool can approve one. A tool reads how a run ended from its final event and from how the worker exited, both, never from one alone: `succeeded` does it for a run that must succeed, as the plan tree's must, and `told_no_at` for the run of `plan_preview`, which ends as aborted with a worker that exits 130, or as succeeded where nothing would change. That run is an apply told no at its first changing epoch, and not the worker's `--preview`. Its description says what reaching the machine does, for each way it offers.
 
 ### Reaching a machine
 `lusid` reaches the machine a worker runs on through one interface, `Way` in `lusid/src/reach.rs`: `start` stages lusid's own files and starts the worker, and `give_back` returns what the way took. `local`, `dev` and `remote` are `LocalWay`, `DevWay` and `RemoteWay` in `lusid/src/lib.rs`. `lusid/README.md`, "Reaching a machine", says what each stages and gives back.
@@ -179,6 +186,8 @@ Per resource epoch K, the core:
 The on-change phase's ordering inside K means handlers fire strictly after the resource atoms they watch and strictly before the next epoch's change phase. Since a dependent's atoms (with `requires: [<plan-item-id>]`) land in an epoch strictly later than the plan item's latest atom, the on-change phase of that latest epoch has already run before the dependent probes.
 
 The first probe or operation that fails ends the run, and `Cancelled` ends it as aborted at the epoch it stands in. `lusid-apply/README.md` says when the driver sends one.
+
+A preview is the same core, started with `Writes::Off`: `Run::start` takes it beside the tree and the epochs. Each epoch is the probes alone. The core keeps an `AtomAnswer` for each atom as it diffs, goes straight on to the next epoch, and past the last epoch sends the change set and ends. It asks for no approval and no operation, which a test of the core holds. A change is still recorded under each branch whose handlers it fires, and the change set's handlers are those branches. A new decision of the per-epoch loop says what it does with the writes off.
 
 
 ## Build / run / test (agent checklist)

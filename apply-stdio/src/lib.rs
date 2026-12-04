@@ -45,6 +45,10 @@
 //!    it too. A probe that fails has no event of its own: this event's error
 //!    names its atom.
 //!
+//! A preview is the same run with the writes off. Step 3 probes and diffs
+//! every epoch and sends no confirm and no operation, and before step 4
+//! comes [`AppUpdate::ChangeSet`], the [`ChangeSet`] of the whole plan.
+//!
 //! ## How an event names an atom
 //!
 //! Every event after the tree names an atom by its key, as `"apt:curl"`:
@@ -87,8 +91,10 @@ use lusid_tree::Tree;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
 
+mod change_set;
 mod reader;
 
+pub use change_set::{Answer, AtomAnswer, ChangeSet, ChangeSetError, FiredHandler};
 pub use reader::{StreamError, StreamReader};
 
 /// The version of the stream this crate writes and reads. Every stream
@@ -99,7 +105,7 @@ pub use reader::{StreamError, StreamReader};
 /// before would misread or refuse: an event added, or an event or a field
 /// renamed, removed or given another meaning. A [`StreamReader`] refuses an
 /// event it does not know, and skips a field it does not know.
-pub const STREAM_VERSION: u32 = 6;
+pub const STREAM_VERSION: u32 = 7;
 
 /// One line of the stream: an event, and its place in the run's stream.
 ///
@@ -297,6 +303,13 @@ pub enum AppUpdate {
         summary: EpochSummary,
     },
 
+    /// What the whole plan would change, as a preview found it: the answer
+    /// for every atom, the handlers that would fire, and the digest of
+    /// both. A preview sends it once, after its last epoch is probed and
+    /// before the final event, and no other run sends one. A preview that
+    /// fails sends none.
+    ChangeSet(ChangeSet),
+
     /// The final event: the last line of every run's stream, written once,
     /// which says how the run ended. A run that only parses ends with it
     /// too. A stream that ends with no final event is a run whose worker
@@ -310,6 +323,8 @@ pub enum AppUpdate {
 pub enum RunEnding {
     /// Every epoch was processed, or the plan parsed under `--parse-only`.
     /// `had_changes` says whether the run changed anything on the target.
+    /// A preview changes nothing, so its `had_changes` is `false` whatever
+    /// its change set holds.
     Succeeded { had_changes: bool },
 
     /// The run stopped on an error. Epochs applied before it stay applied.
@@ -850,8 +865,13 @@ pub struct AppView {
     /// Whether any leaf has reached `Changed`. Also set by a succeeded
     /// [`AppUpdate::RunEnded`]'s payload (the producer's authoritative bit)
     /// so a dropped per-leaf event doesn't leave this false. Once true,
-    /// stays true.
+    /// stays true. A leaf reaches `Changed` when its change is found, not
+    /// when it is made, so this is true after a preview that found one,
+    /// whose final event says `had_changes: false`.
     pub had_changes: bool,
+    /// What the whole plan would change: `Some` once a preview's
+    /// [`AppUpdate::ChangeSet`] is folded, and `None` in every other run.
+    pub change_set: Option<ChangeSet>,
     /// How the run ended, with the error of a failed run: `Some` once
     /// [`AppUpdate::RunEnded`] is folded. The view cannot see its stream
     /// end, so `None` is a run still going or one that ended with no final
@@ -1114,6 +1134,15 @@ impl AppView {
                     }),
                     other => Err(other.name()),
                 })?;
+            }
+
+            ChangeSet(change_set) => {
+                let fired_by = change_set.handlers().iter().flat_map(|fired| &fired.atoms);
+                let answered = change_set.answers().iter().map(|answer| &answer.atom);
+                for atom in answered.chain(fired_by) {
+                    self.leaf_index("ChangeSet", atom)?;
+                }
+                self.change_set = Some(change_set);
             }
 
             RunEnded(ending) => {
@@ -2623,6 +2652,54 @@ mod tests {
             matches!(err, AppViewError::NoResourcesTree { .. }),
             "got {err:?}"
         );
+    }
+
+    /// The answer of a preview for the atom [`resource_leaf`] makes for
+    /// `path`, which stands as the plan wants it.
+    fn stands(path: &str) -> AtomAnswer {
+        let PlanTree::Leaf { node: atom, .. } = resource_leaf(path) else {
+            unreachable!("`resource_leaf` makes a leaf");
+        };
+        AtomAnswer::new(&atom, false, None)
+    }
+
+    #[test]
+    fn a_change_set_is_kept_as_it_was_sent() {
+        let change_set = ChangeSet::new(vec![stands("/a"), stands("/b")], vec![]);
+        let digest = change_set.digest().to_string();
+
+        let v = app_view_with_two_leaves()
+            .update(AppUpdate::ChangeSet(change_set))
+            .unwrap();
+
+        let kept = v.change_set.expect("the view keeps the change set");
+        assert_eq!(kept.digest(), digest);
+        assert_eq!(kept.answers().len(), 2);
+    }
+
+    #[test]
+    fn a_change_set_that_names_an_atom_the_tree_does_not_hold_is_rejected() {
+        let answered = ChangeSet::new(vec![stands("/a"), stands("/nowhere")], vec![]);
+        let fired = ChangeSet::new(
+            vec![stands("/a")],
+            vec![FiredHandler {
+                item: "item".parse().expect("the test's path is one"),
+                atoms: vec![key("/nowhere")],
+                operations: vec![command_op("reload")],
+            }],
+        );
+        for change_set in [answered, fired] {
+            let err = app_view_with_two_leaves()
+                .update(AppUpdate::ChangeSet(change_set))
+                .unwrap_err();
+            assert!(
+                matches!(
+                    &err,
+                    AppViewError::UnknownAtom { event: "ChangeSet", atom } if *atom == key("/nowhere")
+                ),
+                "got {err:?}"
+            );
+        }
     }
 
     /// Every event that names an atom names it by its key, under `atom`,

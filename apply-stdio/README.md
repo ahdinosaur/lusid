@@ -32,7 +32,7 @@ The examples below show the `event` alone.
 The first line of every stream is the version:
 
 ```json
-{"seq":0,"event":{"StreamVersion":{"version":6}}}
+{"seq":0,"event":{"StreamVersion":{"version":7}}}
 ```
 
 `version` is [`STREAM_VERSION`](src/lib.rs), a whole number. It goes up by
@@ -183,12 +183,20 @@ Outline:
    halts. Atoms not attributed to the failed op keep whatever state their
    prior events established.
 
+   Under `--preview` each epoch is (a) to (c) alone: no confirm and no
+   operation run, so every atom is probed before any change is made. After the
+   last epoch comes one `ChangeSet` event, see
+   [The change set](#the-change-set), and then the final event (5). A
+   preview that fails sends no `ChangeSet`.
+
 5. `RunEnded`, the final event. It is the last line of every run's stream,
    written once, and says how the run ended:
 
    - `{"RunEnded":{"Succeeded":{"had_changes":true}}}` - every epoch was
      processed, or the plan parsed under `--parse-only`. `had_changes` says
-     whether the run changed anything on the target. `lusid-apply` exits 0.
+     whether the run changed anything on the target. A preview changes
+     nothing, so it ends with `had_changes` `false` whatever its change set
+     holds. `lusid-apply` exits 0.
    - `{"RunEnded":{"Aborted":{"resource_epoch":0}}}` - the run stopped at
      the confirm (4d) of that epoch, zero-based, before any of its ops.
      `lusid-apply` exits 130.
@@ -257,6 +265,65 @@ Outline:
 across both phases; multiple events can share a `resource_epoch`. Empty
 resource epochs / empty phases emit no event and consume no index.
 
+## The change set
+
+A preview's stream holds one `ChangeSet` event, on the line before the
+final event: what the whole plan would change on the machine.
+
+```json
+{"ChangeSet":{"digest":"sha256:8101967993583f7a...","answers":[...],"handlers":[...]}}
+```
+
+`answers` holds one entry for every atom of the tree, in the order of the
+keys:
+
+```json
+{"atom":"directory:/srv/data","paths":["data"],"resource_type":"directory","follows_a_change":false,"answer":{"Change":{"kind":"Added","change":{"Directory":{"Create":{"path":"/srv/data"}}}}}}
+```
+
+- `atom` is the atom's key and `paths` its paths, as the tree holds them.
+- `resource_type` is the type of the key, as a plan names it after
+  `@resource/`.
+- `answer` is `{"NoChange":{}}` for an atom that is as the plan wants it,
+  and `{"Change":{"kind":...,"change":...}}` for one that would change.
+  `kind` is `Added`, `Removed` or `Modified`. `change` is the change
+  itself, as `ResourceChangesNode` (4b) holds it for the atom. A secret's
+  content is redacted in it, to its length and its hash.
+- `follows_a_change` says whether an apply would probe this atom
+  after it has made a change: the atom is in a later resource epoch than an
+  atom that would change. The preview probed it before that change, so its
+  answer is a prediction that the earlier change may alter, in either
+  direction. It is `true` of every atom of such an epoch, whether or not
+  the atom requires what would change. Where it is `false`, the answer is
+  what an apply would find on a machine nothing else has moved.
+
+`handlers` holds one entry for each plan item whose `on_change` would
+fire, in the order of the items' paths. An item none of whose atoms would
+change has no entry.
+
+```json
+{"item":"web/conf","atoms":["file:/etc/nginx/nginx.conf"],"operations":[{"Systemd":{"Reload":{"name":"nginx","user":false}}}]}
+```
+
+- `item` is the path of the item.
+- `atoms` holds the keys of its atoms that would change, in the order of
+  the keys.
+- `operations` holds its `on_change` operations, as the plan declares
+  them. An apply may run fewer: equal operations of handlers that fire in
+  one epoch run once.
+
+`digest` names the change set, as `sha256:` and 64 hex digits. It is a
+function of `answers` and `handlers` and of nothing else: two previews
+that found the same give one digest, and it differs where the answer of
+any atom differs, or any handler. It is the SHA-256 of the JSON object
+`{"answers":[...],"handlers":[...]}`, written with no space between its
+parts, as [`ChangeSet`](src/change_set.rs) writes it.
+
+A `ChangeSet` is checked as it is read: one whose digest is not that of
+what it holds does not read, and nor does one that answers twice for an
+atom or holds an item's handlers twice. The `StreamReader` refuses its
+line as `NotAnEvent`.
+
 ## AppView
 
 A per-leaf state machine over the atoms tree, plus the operations apply
@@ -297,6 +364,10 @@ operations) of the leaf states, built on demand by
 [`AppView::resources_view`](src/lib.rs) and friends. Each projection is a
 `ProjectedTree<T>` over the structured payload `T`; the TUI lowers nodes to
 ratatui text by calling `lusid_render::Render::render`.
+
+`AppView::change_set` holds a preview's change set once `ChangeSet` is
+folded, and nothing in any other run. The view refuses a change set that
+names a key the tree does not hold, as `UnknownAtom`.
 
 `AppView::ending` holds how the run ended once `RunEnded` is folded, with
 the error of a failed run. The view cannot see its stream end: the
