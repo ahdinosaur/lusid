@@ -19,6 +19,21 @@ lusid CLI ──spawn──> lusid-apply ──stdout: AppUpdate JSON──> TUI
 
 `lusid-apply` ships the structured domain types ([`ResourceParams`](../resource), [`Resource`](../resource), [`Operation`](../operation), …) on the wire; the TUI folds them into [`AppView`](../apply-stdio) and lowers them to ratatui text through [`lusid-render`](../render).
 
+## Reaching a machine
+
+`local`, `dev` and `remote` differ only in how they reach the machine the worker runs on. Each is a way in: a type that meets the `Way` trait of [`src/reach.rs`](./src/reach.rs). A way stages lusid's own files on its machine and starts the worker, then gives back what it took.
+
+| Way | The worker runs | Staged before it starts | Given back after it ends |
+|---|---|---|---|
+| `local` | as a child of `lusid` | the worker, in lusid's cache | nothing |
+| `dev` | in the machine's VM, over SSH | in the home of the VM's user: the worker, the plan's directory and, where the machine has secrets, the VM's own key and the secrets re-encrypted for it | the SSH session |
+| `remote` | on the machine, over SSH | under `/var/lib/lusid`: the secrets re-encrypted for the machine's host key, the plan's directory and the worker | those secrets and the SSH session |
+
+- One function, `run_worker`, runs a worker by any way in. Every command and every MCP tool that runs a worker starts it there.
+- What a way gives back, it gives back however the worker ended.
+- The dev and the remote way take every step on their machine through a `Session`: an SSH session, or in a test a stand-in that records each step and starts a worker of its own. So their steps run in a test with no connection.
+- A new way in is one more type that meets `Way`.
+
 ## `lusid.toml`
 
 ```toml

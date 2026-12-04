@@ -1,0 +1,408 @@
+//! How `lusid` reaches a machine to run a worker there.
+//!
+//! A [`Way`] is one way in. `local`, `dev` and `remote` are three, each a
+//! type in the crate root, and [`run_worker`] runs a worker by any of them:
+//! it is the one place a worker is started.
+//!
+//! The dev and the remote way hold a [`Session`], which every step they
+//! take on their machine goes through: an SSH session, or in a test a
+//! stand-in that records each step and starts a worker of its own. So the
+//! steps before a worker starts, and what a way gives back after it, run in
+//! a test with no connection.
+
+use std::{ffi::OsString, path::Path, pin::Pin};
+
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
+
+use lusid_cmd::Command;
+use lusid_ssh::{Ssh, SshVolume};
+
+use crate::tui::TuiError;
+use crate::worker::{WorkerEnd, WorkerFailure};
+use crate::{AppError, Renderer, render};
+
+/// What one run asks of its worker, the same whatever the way in.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Job<'a> {
+    /// The project's root on the operator's machine, the worker's `--root`.
+    ///
+    /// TODO(cc): audit `--root` semantics for remote/dev apply. We pass the
+    /// operator's local path, but `lusid-apply` uses it on the guest to
+    /// anchor relative `host-path` resolution and the cache dir - and plans
+    /// typically anchor host-paths on the source span (the uploaded plan
+    /// file's location), making the operator-side path largely ineffective.
+    pub root: &'a Path,
+
+    /// The machine's plan file on the operator's machine. A way that
+    /// stages the plan uploads the directory that holds it.
+    pub plan: &'a Path,
+
+    pub log: &'a str,
+
+    /// The machine's `params` in `lusid.toml`, handed to the worker as
+    /// JSON.
+    pub params: Option<&'a toml::Value>,
+
+    pub parse_only: bool,
+
+    pub yes: bool,
+}
+
+impl Job<'_> {
+    /// What a renderer calls the run: the way's word, then what the run
+    /// does, as `remote parse`.
+    pub fn label(&self, way: &str) -> String {
+        let verb = if self.parse_only { "parse" } else { "apply" };
+        format!("{way} {verb}")
+    }
+
+    /// The command that starts the worker at `worker` over the plan file at
+    /// `plan`, both as the worker's own machine names them. `secrets` is
+    /// the arguments that say where the worker's secrets are, which each
+    /// way in gives its own.
+    pub fn command(
+        &self,
+        worker: impl Into<OsString>,
+        plan: &str,
+        secrets: Vec<String>,
+    ) -> Result<WorkerCommand, AppError> {
+        let mut args = vec![
+            "--root".to_owned(),
+            self.root.to_string_lossy().into_owned(),
+            "--plan".to_owned(),
+            plan.to_owned(),
+            "--log".to_owned(),
+            self.log.to_owned(),
+        ];
+        args.extend(secrets);
+        if self.parse_only {
+            args.push("--parse-only".to_owned());
+        }
+        if self.yes {
+            args.push("--yes".to_owned());
+        }
+        if let Some(params) = self.params {
+            args.push("--params".to_owned());
+            args.push(serde_json::to_string(params)?);
+        }
+        Ok(WorkerCommand::new(worker, args))
+    }
+}
+
+/// The arguments that point a worker at secrets staged for its machine
+/// alone: `dir` holds them, re-encrypted for the key at `identity`, both as
+/// the worker's machine names them.
+pub(crate) fn staged_secrets(identity: &str, dir: &str) -> Vec<String> {
+    vec![
+        "--guest-mode".to_owned(),
+        "--identity".to_owned(),
+        identity.to_owned(),
+        "--secrets-dir".to_owned(),
+        dir.to_owned(),
+    ]
+}
+
+/// The command that starts a worker, as its words: the program, then each
+/// argument. A machine that takes a line for its shell is given
+/// [`shell_line`](Self::shell_line), where each word is quoted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WorkerCommand {
+    program: OsString,
+    args: Vec<String>,
+}
+
+impl WorkerCommand {
+    pub fn new(program: impl Into<OsString>, args: Vec<String>) -> Self {
+        Self {
+            program: program.into(),
+            args,
+        }
+    }
+
+    /// The same command as root, through a `sudo` that never asks for a
+    /// password.
+    pub fn under_sudo(self) -> Self {
+        let mut args = vec!["-n".to_owned(), self.program.to_string_lossy().into_owned()];
+        args.extend(self.args);
+        Self {
+            program: "sudo".into(),
+            args,
+        }
+    }
+
+    /// The command as one line for a POSIX shell, each word quoted where it
+    /// needs to be.
+    pub fn shell_line(&self) -> String {
+        let program = self.program.to_string_lossy();
+        shell_words::join(std::iter::once(&*program).chain(self.args.iter().map(String::as_str)))
+    }
+}
+
+/// A worker that has started: its three streams, and how it ends.
+pub(crate) struct Worker {
+    /// Where an epoch's answer is written. Nothing else goes there.
+    pub stdin: Pin<Box<dyn AsyncWrite + Send>>,
+
+    /// The worker's event stream.
+    pub stdout: Pin<Box<dyn AsyncRead + Send>>,
+
+    pub stderr: Pin<Box<dyn AsyncRead + Send>>,
+
+    /// Resolves once the worker has ended, with how its machine says it
+    /// ended, or with why that could not be read.
+    pub ended: Pin<Box<dyn Future<Output = Result<WorkerEnd, TuiError>> + Send>>,
+}
+
+/// One way into a machine: what `lusid` needs of a machine to run a worker
+/// on it. `local`, `dev` and `remote` each meet it, and a new way in, such
+/// as a root that is entered and not booted, is one more type that does.
+pub(crate) trait Way {
+    /// Put on the machine what the worker needs there, lusid's own files
+    /// and no more, and start the worker. A step that fails ends the run
+    /// before any worker starts.
+    async fn start(&mut self) -> Result<Worker, AppError>;
+
+    /// Give back what the way took for this run: what it staged for this
+    /// run alone, and its session. It cannot fail the run, so it logs what
+    /// goes wrong.
+    async fn give_back(&mut self);
+}
+
+/// Run a worker on the machine `way` reaches, render its stream to its end
+/// with `renderer`, then give back what the way took, however the run
+/// ended. Fails with a [`WorkerFailure`] when the worker ended any way but
+/// cleanly, or with the refusal of a stream its reader would not take
+/// ([`TuiError::Stream`]).
+///
+/// Every command and every MCP tool that runs a worker starts it here.
+///
+/// TODO(cc): a `start` that fails gives nothing back, so its session stays
+/// open and what it had staged stays on the machine until the next run.
+pub(crate) async fn run_worker<W, Out>(
+    mut way: W,
+    label: &str,
+    renderer: Renderer<'_, Out>,
+) -> Result<(), AppError>
+where
+    W: Way,
+    Out: AsyncWrite + Unpin,
+{
+    let Worker {
+        stdin,
+        stdout,
+        stderr,
+        ended,
+    } = way.start().await?;
+
+    let wait = Box::pin(async move {
+        WorkerFailure::from_end(ended.await?)?;
+        Ok::<_, TuiError>(())
+    });
+    let result = render(label, renderer, stdin, stdout, stderr, wait).await;
+
+    way.give_back().await;
+
+    result?;
+    Ok(())
+}
+
+/// Start the worker `command` names as a child of this process, on this
+/// machine.
+pub(crate) async fn start_here(command: &WorkerCommand) -> Result<Worker, AppError> {
+    let output = Command::new(&command.program)
+        .args(&command.args)
+        .output()
+        .await?;
+    let status = output.status;
+    Ok(Worker {
+        stdin: Box::pin(output.stdin),
+        stdout: Box::pin(output.stdout),
+        stderr: Box::pin(output.stderr),
+        ended: Box::pin(async move { Ok(WorkerEnd::Status(status.await?)) }),
+    })
+}
+
+/// What a short command on a machine came to: the exit status its session
+/// reported, or `None` where it reported none, then all of its stdout and
+/// of its stderr.
+pub(crate) type Ran = (Option<u32>, String, String);
+
+/// The connection the dev and the remote way reach their machine over.
+/// Every step either takes on its machine is one of these four, so a
+/// stand-in for the session sees them all.
+pub(crate) trait Session {
+    /// Run a short **one-shot** command to its end, where the caller wants
+    /// to inspect the output (bootstrap, install, cleanup).
+    ///
+    /// Don't use this for long-running or self-daemonizing commands: it
+    /// blocks until both stdout and stderr hit EOF, which only happens when
+    /// the remote process closes its file descriptors. The worker is
+    /// started through [`start`](Self::start).
+    async fn run(&mut self, command: &str) -> Result<Ran, AppError>;
+
+    /// Put one of lusid's own files, or a directory of them, on the
+    /// machine.
+    async fn put(&mut self, volume: SshVolume) -> Result<(), AppError>;
+
+    /// Start the worker, through the machine's shell.
+    async fn start(&mut self, command: &WorkerCommand) -> Result<Worker, AppError>;
+
+    /// Close the session. It cannot fail the run, so it logs what goes
+    /// wrong.
+    async fn close(&mut self);
+}
+
+impl Session for Ssh {
+    /// Drains both streams concurrently so a stuck buffer can't deadlock
+    /// waiting on the other.
+    async fn run(&mut self, command: &str) -> Result<Ran, AppError> {
+        let mut handle = self.command(command).await?;
+        let mut stdout = String::new();
+        let mut stderr = String::new();
+        let stdout_fut = handle.stdout.read_to_string(&mut stdout);
+        let stderr_fut = handle.stderr.read_to_string(&mut stderr);
+        tokio::try_join!(stdout_fut, stderr_fut).map_err(AppError::ReadSshOutput)?;
+        let exit = handle.channel.wait().await?;
+        Ok((exit, stdout, stderr))
+    }
+
+    async fn put(&mut self, volume: SshVolume) -> Result<(), AppError> {
+        self.sync(volume).await?;
+        Ok(())
+    }
+
+    /// The worker's stdin is taken before the channel moves into the future
+    /// that waits for its end, so the renderer keeps a writer for an
+    /// epoch's answer while that future owns the channel.
+    async fn start(&mut self, command: &WorkerCommand) -> Result<Worker, AppError> {
+        let handle = self.command(&command.shell_line()).await?;
+        let stdin = Box::pin(handle.channel.stdin());
+        let mut channel = handle.channel;
+        Ok(Worker {
+            stdin,
+            stdout: Box::pin(handle.stdout),
+            stderr: Box::pin(handle.stderr),
+            ended: Box::pin(async move { Ok(WorkerEnd::Channel(channel.wait().await?)) }),
+        })
+    }
+
+    async fn close(&mut self) {
+        if let Err(err) = self.disconnect().await {
+            tracing::debug!(?err, "ssh disconnect failed");
+        }
+    }
+}
+
+/// A [`Session`] with no machine behind it, for the tests of the dev and
+/// the remote way.
+#[cfg(test)]
+pub(crate) mod stand_in {
+    use std::io::Cursor;
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+
+    /// What a stand-in session was asked for, in order, each step a line:
+    /// `run <command>`, `put <what> at <where>`, `start <command line>`,
+    /// `the worker ended` and `close`. A test keeps a handle to it, since
+    /// the session moves into the way under test.
+    #[derive(Debug, Clone, Default)]
+    pub(crate) struct Steps(Arc<Mutex<Vec<String>>>);
+
+    impl Steps {
+        fn push(&self, step: String) {
+            self.0.lock().unwrap().push(step);
+        }
+
+        /// The steps taken so far.
+        pub fn taken(&self) -> Vec<String> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    /// A session that records each step it is asked for and reaches no
+    /// machine. Its worker writes `stream` on its stdout and ends as `end`
+    /// says.
+    pub(crate) struct StandIn {
+        steps: Steps,
+        stream: String,
+        end: WorkerEnd,
+        refuses: Option<&'static str>,
+    }
+
+    impl StandIn {
+        pub fn new(stream: &str, end: WorkerEnd) -> Self {
+            Self {
+                steps: Steps::default(),
+                stream: stream.to_owned(),
+                end,
+                refuses: None,
+            }
+        }
+
+        /// The same session, where a short command that holds `text` exits
+        /// 1 and writes `refused` on its stderr. Every other one exits 0.
+        pub fn refusing(mut self, text: &'static str) -> Self {
+            self.refuses = Some(text);
+            self
+        }
+
+        pub fn steps(&self) -> Steps {
+            self.steps.clone()
+        }
+    }
+
+    impl Session for StandIn {
+        async fn run(&mut self, command: &str) -> Result<Ran, AppError> {
+            self.steps.push(format!("run {command}"));
+            let refused = self.refuses.is_some_and(|text| command.contains(text));
+            Ok(if refused {
+                (Some(1), String::new(), "refused".to_owned())
+            } else {
+                (Some(0), String::new(), String::new())
+            })
+        }
+
+        async fn put(&mut self, volume: SshVolume) -> Result<(), AppError> {
+            self.steps.push(match volume {
+                SshVolume::DirPath { local, remote } => {
+                    format!("put the directory {} at {remote}", local.display())
+                }
+                SshVolume::FilePath { local, remote } => {
+                    format!("put the file {} at {remote}", local.display())
+                }
+                SshVolume::FileBytes {
+                    local,
+                    permissions,
+                    remote,
+                } => {
+                    let bytes = String::from_utf8_lossy(&local);
+                    match permissions {
+                        Some(mode) => format!("put {bytes:?} at {remote}, mode {mode:o}"),
+                        None => format!("put {bytes:?} at {remote}"),
+                    }
+                }
+            });
+            Ok(())
+        }
+
+        async fn start(&mut self, command: &WorkerCommand) -> Result<Worker, AppError> {
+            self.steps.push(format!("start {}", command.shell_line()));
+            let steps = self.steps.clone();
+            let end = self.end;
+            Ok(Worker {
+                stdin: Box::pin(tokio::io::sink()),
+                stdout: Box::pin(Cursor::new(self.stream.clone().into_bytes())),
+                stderr: Box::pin(tokio::io::empty()),
+                ended: Box::pin(async move {
+                    steps.push("the worker ended".to_owned());
+                    Ok(end)
+                }),
+            })
+        }
+
+        async fn close(&mut self) {
+            self.steps.push("close".to_owned());
+        }
+    }
+}

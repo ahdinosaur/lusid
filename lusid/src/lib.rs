@@ -12,10 +12,14 @@
 //! `lusid mcp` serves a project to an agent over the Model Context
 //! Protocol, see [`mcp`]. A tool of it that runs a worker reads the
 //! worker's events itself, through [`Renderer::Events`].
+//!
+//! Every path reaches its machine through one interface, [`reach::Way`],
+//! and starts its worker in one function, [`reach::run_worker`].
 
 mod config;
 mod embedded;
 mod mcp;
+mod reach;
 #[cfg(test)]
 mod test_stream;
 mod tui;
@@ -35,28 +39,29 @@ use std::{
 use clap::{Args, Parser, Subcommand};
 use comfy_table::Table;
 use lusid_apply_stdio::AppUpdate;
-use lusid_cmd::{Command, CommandError};
+use lusid_cmd::CommandError;
 use lusid_ctx::{Context, ContextError};
 use lusid_machine::Remote;
 use lusid_secrets::cli::{CliEnv as SecretsCliEnv, CliError as SecretsCliError, SecretsCommand};
 use lusid_secrets::{
-    RecipientsError, ReencryptForTargetError, reencrypt_for_declared_machine, reencrypt_for_target,
+    RecipientsError, ReencryptForTargetError, ReencryptedSecret, reencrypt_for_declared_machine,
+    reencrypt_for_target,
 };
 use lusid_ssh::{
-    HostKeyVerification, Ssh, SshConnectOptions, SshConnectRetry, SshError, SshKeypairError,
-    SshVolume, load_private_key,
+    HostKeyVerification, Ssh, SshConnectOptions, SshConnectRetry, SshError, SshKeypair,
+    SshKeypairError, SshVolume, load_private_key,
 };
 use lusid_system::Arch;
 use lusid_vm::{Vm, VmError, VmOptions};
 use thiserror::Error;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncWrite};
 
 pub use crate::config::DEFAULT_LOG;
 use crate::config::{Config, ConfigError, ListedMachine, ListedRemote, MachineConfig};
 use crate::embedded::EmbeddedError;
 use crate::mcp::McpError;
+use crate::reach::{Job, Session, Way, Worker, run_worker, staged_secrets, start_here};
 use crate::tui::{TuiError, collect, is_tty_stdout, pass_through, plain, tui};
-use crate::worker::WorkerFailure;
 
 /// Parsed CLI. The `lusid-apply` worker is baked into this binary at build
 /// time for each supported target arch (see [`crate::embedded`] /
@@ -655,70 +660,51 @@ where
     Out: AsyncWrite + Unpin,
 {
     let MachineConfig { plan, params, .. } = machine;
-
-    let apply_bin = embedded::resolve_or_extract_for_arch(Arch::get()).await?;
-
-    let mut command = Command::new(&apply_bin);
-    command
-        .args(["--root", &config.root().to_string_lossy()])
-        .args(["--plan", &plan.to_string_lossy()])
-        .args(["--log", &config.log])
-        .args(["--secrets-dir", &secrets_dir.to_string_lossy()]);
-
-    if let Some(identity_path) = identity_path.as_deref() {
-        command.args(["--identity", &identity_path.to_string_lossy()]);
-    }
-
-    if parse_only {
-        command.arg("--parse-only");
-    }
-    if yes {
-        command.arg("--yes");
-    }
-
-    if let Some(params) = params {
-        let params_json = serde_json::to_string(&params)?;
-        command.args(["--params", &params_json]);
-    }
-
-    let subcommand = if parse_only {
-        "local parse"
-    } else {
-        "local apply"
+    let job = Job {
+        root: config.root(),
+        plan: &plan,
+        log: &config.log,
+        params: params.as_ref(),
+        parse_only,
+        yes,
     };
-    run_local_worker(command, subcommand, renderer).await
+    let way = LocalWay {
+        job,
+        secrets_dir: &secrets_dir,
+        identity_path: identity_path.as_deref(),
+    };
+    run_worker(way, &job.label("local"), renderer).await
 }
 
-/// Start the worker `command` names on this machine, render its stream to
-/// its end, and fail with a [`WorkerFailure`] when it ended any way but
-/// cleanly, or with the refusal of a stream its reader would not take
-/// ([`TuiError::Stream`]).
-async fn run_local_worker<Out>(
-    mut command: Command,
-    subcommand: &str,
-    renderer: Renderer<'_, Out>,
-) -> Result<(), AppError>
-where
-    Out: AsyncWrite + Unpin,
-{
-    let output = command.output().await?;
+/// The `local` way in: the worker is a child of this process. It stages the
+/// worker alone, written out of this binary into lusid's cache, since the
+/// worker reads the plan and the project's secrets where they are. It takes
+/// nothing it has to give back.
+struct LocalWay<'a> {
+    job: Job<'a>,
+    secrets_dir: &'a Path,
+    identity_path: Option<&'a Path>,
+}
 
-    let wait = Box::pin(async move {
-        let status = output.status.await?;
-        WorkerFailure::from_status(status)?;
-        Ok::<_, TuiError>(())
-    });
-    render(
-        subcommand,
-        renderer,
-        output.stdin,
-        output.stdout,
-        output.stderr,
-        wait,
-    )
-    .await?;
+impl Way for LocalWay<'_> {
+    async fn start(&mut self) -> Result<Worker, AppError> {
+        let worker = embedded::resolve_or_extract_for_arch(Arch::get()).await?;
 
-    Ok(())
+        let mut secrets = vec![
+            "--secrets-dir".to_owned(),
+            self.secrets_dir.to_string_lossy().into_owned(),
+        ];
+        if let Some(identity_path) = self.identity_path {
+            secrets.push("--identity".to_owned());
+            secrets.push(identity_path.to_string_lossy().into_owned());
+        }
+        let command = self
+            .job
+            .command(worker, &self.job.plan.to_string_lossy(), secrets)?;
+        start_here(&command).await
+    }
+
+    async fn give_back(&mut self) {}
 }
 
 /// Hand a started worker's three streams to `renderer`, to the worker's
@@ -751,64 +737,47 @@ where
     }
 }
 
-/// Render the stream of a worker started over SSH to its end, then run
-/// `after`, and fail with a [`WorkerFailure`] when the worker ended any way
-/// but cleanly, or with the refusal of a stream its reader would not take
-/// ([`TuiError::Stream`]). It is `dev apply` and `remote apply` from the
-/// started worker to the result.
-///
-/// `exit` resolves with what the worker's channel reports once it closes:
-/// the exit status, or `None` when it closed with none. `after` is what the
-/// path does once the worker has ended, with the session the worker ran in.
-/// It runs however the run ended, since it gives back what the path took:
-/// the session, and the secrets it staged on the target.
-///
-/// Neither names the SSH types, so a test stands in for both with no
-/// connection.
-async fn run_ssh_worker<Stdin, Stdout, Stderr, Exit, After, Out>(
-    subcommand: &str,
-    renderer: Renderer<'_, Out>,
-    stdin: Stdin,
-    stdout: Stdout,
-    stderr: Stderr,
-    exit: Exit,
-    after: After,
-) -> Result<(), AppError>
-where
-    Stdin: AsyncWrite + Unpin,
-    Stdout: AsyncRead + Unpin,
-    Stderr: AsyncRead + Unpin,
-    Exit: Future<Output = Result<Option<u32>, SshError>>,
-    After: Future<Output = ()>,
-    Out: AsyncWrite + Unpin,
-{
-    let wait = Box::pin(async move {
-        WorkerFailure::from_channel_exit(exit.await?)?;
-        Ok::<_, TuiError>(())
-    });
-    let result = render(subcommand, renderer, stdin, stdout, stderr, wait).await;
-
-    after.await;
-
-    result?;
-    Ok(())
-}
-
 /// Working directory on the target for `remote apply`. Persistent across
 /// applies. Holds the uploaded `lusid-apply` binary, the uploaded plan dir,
 /// and (transiently) the per-apply re-encrypted secrets ciphertexts.
 const REMOTE_ROOT: &str = "/var/lib/lusid";
 
-/// `remote apply`: connect to the target over SSH, ship the plan + binary
-/// (+ optionally re-encrypted secrets), then exec `lusid-apply` and stream
-/// its output through the TUI. Mirrors `cmd_dev_apply` but without VM
-/// bring-up; the guest's age identity is the target's existing
-/// `/etc/ssh/ssh_host_ed25519_key`.
+/// The project's secrets as one run forwards them: a future that
+/// re-encrypts them for the run's machine. The way awaits it where it
+/// stages them, so a run that fails before that step has decrypted nothing.
+type Forwarding<'a, Secrets> = Pin<Box<dyn Future<Output = Result<Secrets, AppError>> + Send + 'a>>;
+
+/// The secrets a run forwards, of what re-encrypting them for its machine
+/// came to. A project with no `lusid-secrets.toml`, and a machine its
+/// `[machines]` does not list, both forward none: operators can set
+/// `--identity` globally and only configure machines that need secrets.
+/// Plans that reference `@resource/secret` will fail at apply time with a
+/// clear missing-secret error.
 ///
-/// Note(cc): `cmd_dev_apply` and `cmd_remote_apply` share most of what
-/// they stage over SSH before the worker starts. From the started worker on
-/// they are one function, `run_ssh_worker`. Once both settle, extract a
-/// shared helper for the staging too.
+/// An unknown machine is warn-logged - a typo'd `--machine` would otherwise
+/// silently produce a run with no secrets and an opaque plan failure later.
+fn secrets_to_forward(
+    reencrypted: Result<Vec<ReencryptedSecret>, ReencryptForTargetError>,
+) -> Result<Vec<ReencryptedSecret>, AppError> {
+    match reencrypted {
+        Ok(secrets) => Ok(secrets),
+        Err(ReencryptForTargetError::Recipients(RecipientsError::Missing { .. })) => Ok(Vec::new()),
+        Err(ReencryptForTargetError::UnknownMachine { machine_id }) => {
+            tracing::warn!(
+                machine_id,
+                "machine not in [machines] in lusid-secrets.toml; \
+                 proceeding without secrets (check --machine for typos)"
+            );
+            Ok(Vec::new())
+        }
+        Err(other) => Err(other.into()),
+    }
+}
+
+/// `remote apply` and `remote parse`: connect to the target over SSH, then
+/// run the worker there by the [`RemoteWay`]. The secrets are re-encrypted
+/// for the target's existing `/etc/ssh/ssh_host_ed25519_key`, when
+/// `--identity` is supplied.
 async fn cmd_remote_apply<Out>(
     config: Config,
     machine_id: String,
@@ -833,186 +802,185 @@ where
             machine_id: machine_id.clone(),
         })?;
     validate_ssh_user(remote.user())?;
+    let worker = embedded::embedded_lusid_apply(machine.arch)?;
 
-    let mut ssh = connect_remote(remote).await?;
+    let session = connect_remote(remote).await?;
 
-    let guest_secrets_dir = format!("{REMOTE_ROOT}/secrets");
-    let guest_plan_dir = format!("{REMOTE_ROOT}/plan");
-    let guest_apply_path = format!("{REMOTE_ROOT}/lusid-apply");
-
-    // 1. Bootstrap (non-root only): create dirs and chown them so SFTP can write.
-    if !remote.is_root() {
-        bootstrap_remote_dirs(&mut ssh, remote.user(), REMOTE_ROOT).await?;
-    }
-
-    // 2. Pre-cleanup: drop any leftover ciphertexts from a previous run.
-    //    Best-effort - never fail the apply over this. We log either way so a
-    //    silent failure doesn't strand stale `.age` files alongside whatever
-    //    we're about to upload; if we know we're about to forward secrets,
-    //    escalate to `warn!` because we'd be writing into a dir whose state
-    //    we couldn't confirm.
-    if let Err(err) = clear_remote_secrets_dir(&mut ssh, &guest_secrets_dir, remote.is_root()).await
-    {
-        if identity_path.is_some() {
-            tracing::warn!(
-                ?err,
-                "pre-apply secrets dir cleanup failed; new ciphertexts may \
-                 land alongside leftovers from a previous run"
-            );
-        } else {
-            tracing::debug!(?err, "pre-apply secrets dir cleanup failed");
-        }
-    }
-
-    // 3. Re-encrypt secrets per-target if --identity supplied AND machine is
-    //    listed in lusid-secrets.toml. Missing toml or absent [machines]
-    //    entry both fall through to "no secrets forwarded" - operators can
-    //    set --identity globally and only configure machines that need
-    //    secrets. Plans that reference @core/secret will fail at apply time
-    //    with a clear missing-secret error.
-    let forward_secrets = if let Some(host_identity_path) = identity_path.as_deref() {
-        match reencrypt_for_declared_machine(host_identity_path, &secrets_dir, &machine_id).await {
-            Ok(reencrypted) => {
-                for secret in reencrypted.iter() {
-                    ssh.sync(SshVolume::FileBytes {
-                        local: Cow::Owned(secret.ciphertext.clone()),
-                        permissions: Some(0o600),
-                        remote: format!("{guest_secrets_dir}/{}.age", secret.stem),
-                    })
-                    .await?;
-                }
-                !reencrypted.is_empty()
+    let job = Job {
+        root: config.root(),
+        plan: &plan,
+        log: &config.log,
+        params: params.as_ref(),
+        parse_only,
+        yes,
+    };
+    let way = RemoteWay {
+        session,
+        job,
+        remote,
+        worker,
+        identity_given: identity_path.is_some(),
+        secrets: Box::pin(async {
+            match identity_path.as_deref() {
+                Some(host_identity_path) => secrets_to_forward(
+                    reencrypt_for_declared_machine(host_identity_path, &secrets_dir, &machine_id)
+                        .await,
+                ),
+                None => Ok(Vec::new()),
             }
-            Err(ReencryptForTargetError::Recipients(RecipientsError::Missing { .. })) => false,
-            Err(ReencryptForTargetError::UnknownMachine { machine_id }) => {
+        }),
+        secrets_staged: false,
+    };
+    run_worker(way, &job.label("remote"), renderer).await
+}
+
+/// The `remote` way in: the worker runs on the target itself, over SSH. It
+/// stages under [`REMOTE_ROOT`] the secrets re-encrypted for the target,
+/// the plan's directory and the worker, and gives back those secrets and
+/// the session.
+struct RemoteWay<'a, S> {
+    session: S,
+
+    job: Job<'a>,
+
+    remote: &'a Remote,
+
+    /// The worker built for the target's architecture. The embedded bytes
+    /// are a `&'static [u8]` so `Cow::Borrowed` ships them to SFTP without
+    /// a copy.
+    worker: &'static [u8],
+
+    /// Whether the operator gave a key that opens the project's secrets,
+    /// which says how loudly a cleanup that fails before the run is logged.
+    identity_given: bool,
+
+    secrets: Forwarding<'a, Vec<ReencryptedSecret>>,
+
+    /// Whether this run put secrets on the target, which it then clears.
+    secrets_staged: bool,
+}
+
+impl<S: Session> Way for RemoteWay<'_, S> {
+    async fn start(&mut self) -> Result<Worker, AppError> {
+        let remote = self.remote;
+        let guest_secrets_dir = format!("{REMOTE_ROOT}/secrets");
+        let guest_plan_dir = format!("{REMOTE_ROOT}/plan");
+        let guest_apply_path = format!("{REMOTE_ROOT}/lusid-apply");
+
+        // 1. Bootstrap (non-root only): create dirs and chown them so SFTP can write.
+        if !remote.is_root() {
+            bootstrap_remote_dirs(&mut self.session, remote.user(), REMOTE_ROOT).await?;
+        }
+
+        // 2. Pre-cleanup: drop any leftover ciphertexts from a previous run.
+        //    Best-effort - never fail the apply over this. We log either way so a
+        //    silent failure doesn't strand stale `.age` files alongside whatever
+        //    we're about to upload; if we know we're about to forward secrets,
+        //    escalate to `warn!` because we'd be writing into a dir whose state
+        //    we couldn't confirm.
+        if let Err(err) =
+            clear_remote_secrets_dir(&mut self.session, &guest_secrets_dir, remote.is_root()).await
+        {
+            if self.identity_given {
                 tracing::warn!(
-                    machine_id,
-                    "machine not in [machines] in lusid-secrets.toml; \
-                     proceeding without secrets (check --machine for typos)"
+                    ?err,
+                    "pre-apply secrets dir cleanup failed; new ciphertexts may \
+                     land alongside leftovers from a previous run"
                 );
-                false
+            } else {
+                tracing::debug!(?err, "pre-apply secrets dir cleanup failed");
             }
-            Err(other) => return Err(other.into()),
         }
-    } else {
-        false
-    };
 
-    // 4. Upload plan dir.
-    let plan_local_dir = plan.parent().unwrap();
-    let plan_filename = plan.file_name().unwrap().to_string_lossy().to_string();
-    ssh.sync(SshVolume::DirPath {
-        local: plan_local_dir.to_path_buf(),
-        remote: guest_plan_dir.clone(),
-    })
-    .await?;
-
-    // 5. Upload binary. For non-root, install root-owned via sudo to defend
-    //    against between-SFTP-and-exec swaps. The embedded bytes are a
-    //    `&'static [u8]` so `Cow::Borrowed` ships them to SFTP without a copy.
-    let apply_bytes = Cow::Borrowed(embedded::embedded_lusid_apply(machine.arch)?);
-    if remote.is_root() {
-        ssh.sync(SshVolume::FileBytes {
-            local: apply_bytes,
-            permissions: Some(0o755),
-            remote: guest_apply_path.clone(),
-        })
-        .await?;
-    } else {
-        let upload_path = format!("{REMOTE_ROOT}/lusid-apply.upload");
-        ssh.sync(SshVolume::FileBytes {
-            local: apply_bytes,
-            permissions: Some(0o755),
-            remote: upload_path.clone(),
-        })
-        .await?;
-        let install_cmd = format!(
-            "sudo -n install -m 0755 -o root -g root {} {} && rm -f {}",
-            shell_words::quote(&upload_path),
-            shell_words::quote(&guest_apply_path),
-            shell_words::quote(&upload_path),
-        );
-        let (exit, _, stderr) = ssh_run(&mut ssh, &install_cmd).await?;
-        if exit != Some(0) {
-            return Err(AppError::InstallApplyBinary { exit, stderr });
+        // 3. Re-encrypt the secrets for the target, and upload them.
+        let secrets = (&mut self.secrets).await?;
+        let forward_secrets = !secrets.is_empty();
+        for secret in secrets {
+            self.session
+                .put(SshVolume::FileBytes {
+                    local: Cow::Owned(secret.ciphertext),
+                    permissions: Some(0o600),
+                    remote: format!("{guest_secrets_dir}/{}.age", secret.stem),
+                })
+                .await?;
         }
+        self.secrets_staged = forward_secrets;
+
+        // 4. Upload plan dir.
+        let plan_local_dir = self.job.plan.parent().unwrap();
+        let plan_filename = self.job.plan.file_name().unwrap().to_string_lossy();
+        self.session
+            .put(SshVolume::DirPath {
+                local: plan_local_dir.to_path_buf(),
+                remote: guest_plan_dir.clone(),
+            })
+            .await?;
+
+        // 5. Upload binary. For non-root, install root-owned via sudo to defend
+        //    against between-SFTP-and-exec swaps.
+        let apply_bytes = Cow::Borrowed(self.worker);
+        if remote.is_root() {
+            self.session
+                .put(SshVolume::FileBytes {
+                    local: apply_bytes,
+                    permissions: Some(0o755),
+                    remote: guest_apply_path.clone(),
+                })
+                .await?;
+        } else {
+            let upload_path = format!("{REMOTE_ROOT}/lusid-apply.upload");
+            self.session
+                .put(SshVolume::FileBytes {
+                    local: apply_bytes,
+                    permissions: Some(0o755),
+                    remote: upload_path.clone(),
+                })
+                .await?;
+            let install_cmd = format!(
+                "sudo -n install -m 0755 -o root -g root {} {} && rm -f {}",
+                shell_words::quote(&upload_path),
+                shell_words::quote(&guest_apply_path),
+                shell_words::quote(&upload_path),
+            );
+            let (exit, _, stderr) = self.session.run(&install_cmd).await?;
+            if exit != Some(0) {
+                return Err(AppError::InstallApplyBinary { exit, stderr });
+            }
+        }
+
+        // 6. Build the apply command.
+        let secrets = if forward_secrets {
+            staged_secrets("/etc/ssh/ssh_host_ed25519_key", &guest_secrets_dir)
+        } else {
+            Vec::new()
+        };
+        let mut command = self.job.command(
+            &guest_apply_path,
+            &format!("{guest_plan_dir}/{plan_filename}"),
+            secrets,
+        )?;
+        if !remote.is_root() {
+            command = command.under_sudo();
+        }
+
+        // 7. Start the worker.
+        self.session.start(&command).await
     }
 
-    // 6. Build the apply command.
-    //
-    // TODO(cc): audit `--root` semantics for remote/dev apply. We pass the
-    // operator's local path, but `lusid-apply` uses it on the guest to
-    // anchor relative `host-path` resolution and the cache dir - and plans
-    // typically anchor host-paths on the source span (the uploaded plan
-    // file's location), making the operator-side path largely ineffective.
-    let log = &config.log;
-    let mut command = format!(
-        "{} --root {} --plan {}/{} --log {}",
-        shell_words::quote(&guest_apply_path),
-        shell_words::quote(&config.root().to_string_lossy()),
-        shell_words::quote(&guest_plan_dir),
-        shell_words::quote(&plan_filename),
-        shell_words::quote(log),
-    );
-    if forward_secrets {
-        command.push_str(&format!(
-            " --guest-mode --identity /etc/ssh/ssh_host_ed25519_key --secrets-dir {}",
-            shell_words::quote(&guest_secrets_dir),
-        ));
-    }
-    if parse_only {
-        command.push_str(" --parse-only");
-    }
-    if yes {
-        command.push_str(" --yes");
-    }
-    if let Some(params) = params {
-        let params_json = serde_json::to_string(&params)?;
-        command.push_str(&format!(" --params {}", shell_words::quote(&params_json)));
-    }
-    if !remote.is_root() {
-        command = format!("sudo -n {command}");
-    }
-
-    // 7. Stream apply output through the renderer. The `async move {
-    //    handle.channel.wait()... }` future field-captures
-    //    `handle.channel`, leaving `handle.stdout`/`handle.stderr`
-    //    borrowable in the surrounding scope. `stdin` is grabbed before
-    //    that move so the renderer keeps a writer for confirm acks
-    //    while the exit future owns the channel.
-    let mut handle = ssh.command(&command).await?;
-    let stdin = Box::pin(handle.channel.stdin());
-    let exit = async move { handle.channel.wait().await };
-    let subcommand = if parse_only {
-        "remote parse"
-    } else {
-        "remote apply"
-    };
-
-    // 8. Best-effort post-cleanup, run whether the apply failed or not.
-    //    Never shadows the apply's result.
-    let after = async {
-        if forward_secrets
-            && let Err(err) =
-                clear_remote_secrets_dir(&mut ssh, &guest_secrets_dir, remote.is_root()).await
+    /// Best-effort, and never shadows the run's result.
+    async fn give_back(&mut self) {
+        if self.secrets_staged
+            && let Err(err) = clear_remote_secrets_dir(
+                &mut self.session,
+                &format!("{REMOTE_ROOT}/secrets"),
+                self.remote.is_root(),
+            )
+            .await
         {
             tracing::debug!(?err, "post-apply secrets dir cleanup failed");
         }
-        if let Err(err) = ssh.disconnect().await {
-            tracing::debug!(?err, "ssh disconnect failed");
-        }
-    };
-
-    run_ssh_worker(
-        subcommand,
-        renderer,
-        stdin,
-        &mut handle.stdout,
-        &mut handle.stderr,
-        exit,
-        after,
-    )
-    .await
+        self.session.close().await;
+    }
 }
 
 /// `remote ssh`: open an interactive shell on the target over SSH.
@@ -1180,26 +1148,6 @@ fn validate_ssh_user(user: &str) -> Result<(), AppError> {
     Ok(())
 }
 
-/// Run a remote command, return (exit_code, stdout, stderr). For short
-/// **one-shot** commands where the caller wants to inspect the output
-/// (bootstrap, install, cleanup). Drains both streams concurrently so a
-/// stuck buffer can't deadlock waiting on the other.
-///
-/// Don't use this for long-running or self-daemonizing commands: it blocks
-/// until both stdout and stderr hit EOF, which only happens when the remote
-/// process closes its file descriptors. For streaming apply use the same
-/// pattern as `cmd_remote_apply` (handle.stdout/stderr + a wait future).
-async fn ssh_run(ssh: &mut Ssh, command: &str) -> Result<(Option<u32>, String, String), AppError> {
-    let mut handle = ssh.command(command).await?;
-    let mut stdout = String::new();
-    let mut stderr = String::new();
-    let stdout_fut = handle.stdout.read_to_string(&mut stdout);
-    let stderr_fut = handle.stderr.read_to_string(&mut stderr);
-    tokio::try_join!(stdout_fut, stderr_fut).map_err(AppError::ReadSshOutput)?;
-    let exit = handle.channel.wait().await?;
-    Ok((exit, stdout, stderr))
-}
-
 /// Run the per-image `ready_check` snippet over SSH and block on its exit.
 ///
 /// Bridges between "guest port 22 answers" (what `Vm::run` waits for) and
@@ -1211,12 +1159,15 @@ async fn ssh_run(ssh: &mut Ssh, command: &str) -> Result<(Option<u32>, String, S
 /// Non-zero exit is logged but not propagated: cloud-init's `--wait` exits
 /// 1 on warnings, 2 on errors, and aborting here would mask the more
 /// useful failure that the subsequent apply will surface.
-async fn wait_for_vm_ready(ssh: &mut Ssh, ready_check: Option<&str>) -> Result<(), AppError> {
+async fn wait_for_vm_ready<S: Session>(
+    session: &mut S,
+    ready_check: Option<&str>,
+) -> Result<(), AppError> {
     let Some(snippet) = ready_check else {
         return Ok(());
     };
     tracing::info!(snippet, "running VM ready_check");
-    let (exit, stdout, stderr) = ssh_run(ssh, snippet).await?;
+    let (exit, stdout, stderr) = session.run(snippet).await?;
     if exit != Some(0) {
         tracing::warn!(
             exit = ?exit,
@@ -1235,14 +1186,18 @@ async fn wait_for_vm_ready(ssh: &mut Ssh, ready_check: Option<&str>) -> Result<(
 /// `user` is expected to be validated by `validate_ssh_user`; we still apply
 /// `shell_words::quote` as defense in depth so the shell command remains safe
 /// if the validator is ever relaxed.
-async fn bootstrap_remote_dirs(ssh: &mut Ssh, user: &str, root: &str) -> Result<(), AppError> {
+async fn bootstrap_remote_dirs<S: Session>(
+    session: &mut S,
+    user: &str,
+    root: &str,
+) -> Result<(), AppError> {
     let cmd = format!(
         "sudo -n mkdir -p {root} {root}/plan {root}/secrets \
          && sudo -n chown {user} {root} {root}/plan {root}/secrets",
         root = shell_words::quote(root),
         user = shell_words::quote(user),
     );
-    let (exit, _stdout, stderr) = ssh_run(ssh, &cmd).await?;
+    let (exit, _stdout, stderr) = session.run(&cmd).await?;
     if exit != Some(0) {
         return Err(AppError::BootstrapRemoteDir { exit, stderr });
     }
@@ -1251,7 +1206,11 @@ async fn bootstrap_remote_dirs(ssh: &mut Ssh, user: &str, root: &str) -> Result<
 
 /// Best-effort: clear the secrets dir on the target and recreate it empty.
 /// Idempotent. Errors are not propagated (caller uses `let _ = ...`).
-async fn clear_remote_secrets_dir(ssh: &mut Ssh, dir: &str, is_root: bool) -> Result<(), AppError> {
+async fn clear_remote_secrets_dir<S: Session>(
+    session: &mut S,
+    dir: &str,
+    is_root: bool,
+) -> Result<(), AppError> {
     let dir_q = shell_words::quote(dir).into_owned();
     let cmd = if is_root {
         format!("rm -rf {dir_q} && mkdir -p {dir_q}")
@@ -1263,7 +1222,7 @@ async fn clear_remote_secrets_dir(ssh: &mut Ssh, dir: &str, is_root: bool) -> Re
             "sudo -n rm -rf {dir_q} && sudo -n mkdir -p {dir_q} && sudo -n chown $(id -un) {dir_q}"
         )
     };
-    let (_exit, _stdout, _stderr) = ssh_run(ssh, &cmd).await?;
+    let (_exit, _stdout, _stderr) = session.run(&cmd).await?;
     Ok(())
 }
 
@@ -1272,19 +1231,53 @@ async fn clear_remote_secrets_dir(ssh: &mut Ssh, dir: &str, is_root: bool) -> Re
 /// minute for a Debian 13 cloud image under KVM.
 const DEV_VM_SSH_TIMEOUT: Duration = Duration::from_secs(180);
 
-// `dev apply`: boot a local QEMU VM matching the machine spec, upload the
-// plan directory and a prebuilt `lusid-apply` binary over SFTP, then run
-// apply remotely and stream its stdout/stderr through the TUI just like
-// local apply. The VM's SSH keypair lives inside its instance dir (see
-// `lusid_vm`).
-//
-// Secrets are forwarded via per-target re-encryption: when `identity_path`
-// is set, the host decrypts every `*.age` with the operator identity,
-// re-encrypts each plaintext to the VM's SSH keypair alone, ships the
-// ciphertexts to `<dev_dir>/secrets/`, and points the guest's
-// `lusid-apply` at `<dev_dir>/identity` (the same VM keypair in OpenSSH
-// PEM form) via `--identity --guest-mode`. The operator identity never
-// leaves the host.
+/// What a dev VM is handed of the project's secrets: the files
+/// re-encrypted for the VM's own keypair alone, and that keypair's private
+/// half in OpenSSH PEM form, which the worker in the guest opens them with.
+struct VmSecrets {
+    identity: String,
+    secrets: Vec<ReencryptedSecret>,
+}
+
+/// The secrets `dev apply` forwards, and `None` where it forwards none.
+///
+/// The dev VM SHADOWS the production target named by `--machine`: it
+/// should see exactly the [files]-scoped subset that `lusid remote apply
+/// --machine <id>` would ship, just under the VM's ephemeral keypair. Same
+/// scoping as remote, different cryptographic recipient (the VM's own
+/// pubkey). The operator identity never leaves the host.
+///
+/// The VM keypair is the encryption recipient (host side) AND the guest's
+/// decryption identity (guest side). Re-using it avoids a second keygen
+/// and a separate cloud-init injection path.
+async fn vm_secrets(
+    identity_path: Option<&Path>,
+    secrets_dir: &Path,
+    machine_id: &str,
+    vm_keypair: &SshKeypair,
+) -> Result<Option<VmSecrets>, AppError> {
+    // No --identity supplied: no secrets.
+    let Some(identity_path) = identity_path else {
+        return Ok(None);
+    };
+    let vm_pubkey = vm_keypair.public_openssh()?;
+    let secrets = secrets_to_forward(
+        reencrypt_for_target(identity_path, secrets_dir, machine_id, &vm_pubkey).await,
+    )?;
+    // Machine declared but on no [files] entry - nothing to ship.
+    if secrets.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(VmSecrets {
+        identity: vm_keypair.private_openssh()?,
+        secrets,
+    }))
+}
+
+/// `dev apply` and `dev parse`: boot a local QEMU VM matching the machine
+/// spec, connect to it over SSH, then run the worker there by the
+/// [`DevWay`]. The VM's SSH keypair lives inside its instance dir (see
+/// `lusid_vm`).
 async fn cmd_dev_apply<Out>(
     config: Config,
     machine_id: String,
@@ -1305,6 +1298,7 @@ where
 
     let root = config.root();
     let mut ctx = Context::create(root).map_err(AppError::DevContext)?;
+    let worker = embedded::embedded_lusid_apply(machine.arch)?;
 
     let instance_id = &machine_id;
     let ports = vec![];
@@ -1317,7 +1311,7 @@ where
 
     let vm_keypair = vm.ssh_keypair().await?;
 
-    let mut ssh = Ssh::connect(SshConnectOptions {
+    let session = Ssh::connect(SshConnectOptions {
         private_key: vm_keypair.private_key.clone(),
         addrs: (Ipv4Addr::LOCALHOST, vm.ssh_port),
         username: vm.user.clone(),
@@ -1329,133 +1323,116 @@ where
     })
     .await?;
 
-    wait_for_vm_ready(&mut ssh, vm.ready_check.as_deref()).await?;
+    let job = Job {
+        root,
+        plan: &plan,
+        log: &config.log,
+        params: params.as_ref(),
+        parse_only,
+        yes,
+    };
+    let way = DevWay {
+        session,
+        job,
+        user: &vm.user,
+        ready_check: vm.ready_check.as_deref(),
+        worker,
+        secrets: Box::pin(vm_secrets(
+            identity_path.as_deref(),
+            &secrets_dir,
+            &machine_id,
+            &vm_keypair,
+        )),
+    };
+    run_worker(way, &job.label("dev"), renderer).await
+}
 
-    let dev_dir = format!("/home/{}", vm.user);
-    let plan_dir = plan.parent().unwrap();
-    let plan_filename = plan.file_name().unwrap().to_string_lossy();
+/// The `dev` way in, from the point where the machine's VM is up: the
+/// worker runs in the VM, over SSH. It stages in the home of the VM's user
+/// the worker, the plan's directory and, where the project has secrets for
+/// the machine, the VM's own key and the secrets re-encrypted for it. It
+/// gives back the session alone: the VM is the operator's own, and keeps
+/// what was staged.
+struct DevWay<'a, S> {
+    session: S,
 
-    let mut volumes = vec![
-        SshVolume::FileBytes {
-            local: Cow::Borrowed(embedded::embedded_lusid_apply(machine.arch)?),
-            permissions: Some(0o755),
-            remote: format!("{dev_dir}/lusid-apply"),
-        },
-        SshVolume::DirPath {
-            local: plan_dir.to_path_buf(),
-            remote: format!("{dev_dir}/plan"),
-        },
-    ];
+    job: Job<'a>,
 
-    // Secrets forwarding. The dev VM SHADOWS the production target named
-    // by `--machine`: it should see exactly the [files]-scoped subset
-    // that `lusid remote apply --machine <id>` would ship, just under
-    // the VM's ephemeral keypair. Same scoping as remote, different
-    // cryptographic recipient (the VM's own pubkey).
-    //
-    // Gracefully fall through to "no secrets" when:
-    //   - no --identity supplied,
-    //   - lusid-secrets.toml absent (no project secrets at all).
-    // Plans referencing `@resource/secret` will fail at apply time with a
-    // clear missing-secret error.
-    //
-    // Unknown-machine is warn-logged and treated as no-secrets - a
-    // typo'd --machine would otherwise silently produce a successful VM
-    // boot with no secrets and an opaque plan failure later.
-    let guest_identity_path = format!("{dev_dir}/identity");
-    let guest_secrets_dir = format!("{dev_dir}/secrets");
-    let forward_secrets = if let Some(identity_path) = identity_path.as_deref() {
-        // The VM keypair: the encryption recipient (host side) AND the
-        // guest's decryption identity (guest side). Re-using it avoids
-        // a second keygen and a separate cloud-init injection path.
-        let vm_pubkey = vm_keypair.public_openssh()?;
-        match reencrypt_for_target(identity_path, &secrets_dir, &machine_id, &vm_pubkey).await {
-            Ok(reencrypted) if !reencrypted.is_empty() => {
-                let private_pem = vm_keypair.private_openssh()?;
+    /// The VM's login user.
+    user: &'a str,
+
+    /// The image's snippet that waits out the guest's first boot.
+    ready_check: Option<&'a str>,
+
+    /// The worker built for the VM's architecture.
+    worker: &'static [u8],
+
+    secrets: Forwarding<'a, Option<VmSecrets>>,
+}
+
+impl<S: Session> Way for DevWay<'_, S> {
+    async fn start(&mut self) -> Result<Worker, AppError> {
+        wait_for_vm_ready(&mut self.session, self.ready_check).await?;
+
+        let dev_dir = format!("/home/{}", self.user);
+        let plan_dir = self.job.plan.parent().unwrap();
+        let plan_filename = self.job.plan.file_name().unwrap().to_string_lossy();
+
+        let mut volumes = vec![
+            SshVolume::FileBytes {
+                local: Cow::Borrowed(self.worker),
+                permissions: Some(0o755),
+                remote: format!("{dev_dir}/lusid-apply"),
+            },
+            SshVolume::DirPath {
+                local: plan_dir.to_path_buf(),
+                remote: format!("{dev_dir}/plan"),
+            },
+        ];
+
+        // The worker in the guest is pointed at `<dev_dir>/identity`, the
+        // VM's own key, via `--identity --guest-mode`.
+        let mut secrets = Vec::new();
+        if let Some(VmSecrets {
+            identity,
+            secrets: reencrypted,
+        }) = (&mut self.secrets).await?
+        {
+            let guest_identity_path = format!("{dev_dir}/identity");
+            let guest_secrets_dir = format!("{dev_dir}/secrets");
+            volumes.push(SshVolume::FileBytes {
+                local: Cow::Owned(identity.into_bytes()),
+                permissions: Some(0o600),
+                remote: guest_identity_path.clone(),
+            });
+            for secret in reencrypted {
                 volumes.push(SshVolume::FileBytes {
-                    local: Cow::Owned(private_pem.into_bytes()),
-                    permissions: Some(0o600),
-                    remote: guest_identity_path.clone(),
+                    local: Cow::Owned(secret.ciphertext),
+                    permissions: None,
+                    remote: format!("{guest_secrets_dir}/{}.age", secret.stem),
                 });
-                for secret in reencrypted {
-                    volumes.push(SshVolume::FileBytes {
-                        local: Cow::Owned(secret.ciphertext),
-                        permissions: None,
-                        remote: format!("{guest_secrets_dir}/{}.age", secret.stem),
-                    });
-                }
-                true
             }
-            // Machine declared but on no [files] entry - nothing to ship.
-            Ok(_) => false,
-            Err(ReencryptForTargetError::Recipients(RecipientsError::Missing { .. })) => false,
-            Err(ReencryptForTargetError::UnknownMachine { machine_id }) => {
-                tracing::warn!(
-                    machine_id,
-                    "machine not in [machines] in lusid-secrets.toml; \
-                     proceeding without secrets (check --machine for typos)"
-                );
-                false
-            }
-            Err(other) => return Err(other.into()),
+            secrets = staged_secrets(&guest_identity_path, &guest_secrets_dir);
         }
-    } else {
-        false
-    };
 
-    // TODO(cc): quote each word for the guest's shell, as `cmd_remote_apply`
-    // does. A root or a plan file name with a space splits into two
-    // arguments here.
-    let log = &config.log;
-    let mut command = format!(
-        "{dev_dir}/lusid-apply --root {} --plan {dev_dir}/plan/{plan_filename} --log {log}",
-        root.display()
-    );
-    if forward_secrets {
-        command.push_str(&format!(
-            " --guest-mode --identity {guest_identity_path} --secrets-dir {guest_secrets_dir}"
-        ));
-    }
-    if parse_only {
-        command.push_str(" --parse-only");
-    }
-    if yes {
-        command.push_str(" --yes");
-    }
-    if let Some(params) = params {
-        let params_json = serde_json::to_string(&params)?;
-        // `shell_words::quote` correctly POSIX-escapes embedded single quotes;
-        // serde_json doesn't.
-        command.push_str(&format!(" --params {}", shell_words::quote(&params_json)));
-    }
+        let command = self.job.command(
+            format!("{dev_dir}/lusid-apply"),
+            &format!("{dev_dir}/plan/{plan_filename}"),
+            secrets,
+        )?;
 
-    for volume in volumes {
-        ssh.sync(volume).await?;
-    }
-
-    let mut handle = ssh.command(&command).await?;
-    let stdin = Box::pin(handle.channel.stdin());
-    let exit = async move { handle.channel.wait().await };
-    let subcommand = if parse_only { "dev parse" } else { "dev apply" };
-
-    // Run whether the apply failed or not, so a failed run leaves no
-    // session open.
-    let after = async {
-        if let Err(err) = ssh.disconnect().await {
-            tracing::debug!(?err, "ssh disconnect failed");
+        for volume in volumes {
+            self.session.put(volume).await?;
         }
-    };
 
-    run_ssh_worker(
-        subcommand,
-        renderer,
-        stdin,
-        &mut handle.stdout,
-        &mut handle.stderr,
-        exit,
-        after,
-    )
-    .await
+        self.session.start(&command).await
+    }
+
+    /// Run whether the apply failed or not, so a failed run leaves no
+    /// session open.
+    async fn give_back(&mut self) {
+        self.session.close().await;
+    }
 }
 
 // `dev ssh`: boot the VM (idempotent - reuses the instance if it already
@@ -1505,13 +1482,15 @@ async fn cmd_dev_ssh(config: Config, machine_id: String) -> Result<(), AppError>
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
     use std::ffi::OsStr;
 
     use lusid_apply_stdio::{STREAM_VERSION, StreamError};
 
     use super::*;
+    use crate::reach::WorkerCommand;
+    use crate::reach::stand_in::StandIn;
     use crate::test_stream::{SUCCEEDED_LINE, clean_stream, version_line};
+    use crate::worker::{WorkerEnd, WorkerFailure};
 
     #[test]
     fn expand_tilde_bare() {
@@ -1675,6 +1654,19 @@ mod tests {
         }
     }
 
+    /// A way in whose worker is a shell script on this machine, started as
+    /// the local way starts its worker.
+    struct Shell(String);
+
+    impl Way for Shell {
+        async fn start(&mut self) -> Result<Worker, AppError> {
+            let script = vec!["-c".to_owned(), self.0.clone()];
+            start_here(&WorkerCommand::new("sh", script)).await
+        }
+
+        async fn give_back(&mut self) {}
+    }
+
     #[tokio::test]
     async fn local_worker_exit_maps_to_lusid_exit_code() {
         // A shell stands in for the worker. It writes a whole stream, then
@@ -1690,9 +1682,8 @@ mod tests {
             ("kill -TERM $$", Some(128 + 15)),
         ];
         for (script, expected) in cases {
-            let mut command = Command::new("sh");
-            command.args(["-c", &format!("printf %s '{stream}'; {script}")]);
-            let run = run_local_worker(command, "local apply", PLAIN);
+            let way = Shell(format!("printf %s '{stream}'; {script}"));
+            let run = run_worker(way, "local apply", PLAIN);
             let exit_code = tokio::time::timeout(STAND_IN_BUDGET, run)
                 .await
                 .expect("the stand-in worker ended")
@@ -1706,40 +1697,111 @@ mod tests {
         assert_eq!(WorkerFailure::NoStatus.exit_code(), 1);
     }
 
-    /// The end of one stand-in run: what the run returned, and what
-    /// happened in which order.
-    struct StandInRun {
-        result: Result<(), AppError>,
-        order: Vec<&'static str>,
+    /// What every stand-in run asks of its worker, over a plan file that no
+    /// stand-in reads.
+    fn job() -> Job<'static> {
+        Job {
+            root: Path::new("/project"),
+            plan: Path::new("/project/plans/web.lusid"),
+            log: "info",
+            params: None,
+            parse_only: false,
+            yes: true,
+        }
     }
 
-    /// Run `run_ssh_worker`, the part of `dev apply` and of `remote apply`
-    /// from the started worker to the result, with no connection: a future
-    /// stands in for the SSH channel and resolves with `exit`, and another
-    /// stands in for the step that follows the worker. The stand-in worker
-    /// writes a whole stream.
-    async fn run_stand_in_ssh_worker(exit: Option<u32>) -> StandInRun {
-        let order = RefCell::new(Vec::new());
-        let stream = clean_stream();
-        let run = run_ssh_worker(
-            "remote apply",
-            PLAIN,
-            tokio::io::sink(),
-            stream.as_bytes(),
-            tokio::io::empty(),
-            async {
-                order.borrow_mut().push("worker ended");
-                Ok(exit)
-            },
-            async { order.borrow_mut().push("step after the worker") },
-        );
-        let result = tokio::time::timeout(STAND_IN_BUDGET, run)
-            .await
-            .expect("the stand-in worker ended");
-        StandInRun {
-            result,
-            order: order.into_inner(),
+    /// A remote machine whose SSH user is `user`.
+    fn remote_as(user: &str) -> Remote {
+        Remote {
+            host: "target".to_owned(),
+            port: None,
+            user: Some(user.to_owned()),
+            ssh_key: None,
         }
+    }
+
+    /// One secret, as re-encryption hands it to a way.
+    fn sealed_secret() -> Vec<ReencryptedSecret> {
+        vec![ReencryptedSecret {
+            stem: "api_token".to_owned(),
+            ciphertext: b"sealed".to_vec(),
+        }]
+    }
+
+    /// The remote way over a stand-in for its SSH session, with `secrets`
+    /// as what re-encryption gave.
+    fn remote_way<'a>(
+        session: StandIn,
+        job: Job<'a>,
+        remote: &'a Remote,
+        secrets: Vec<ReencryptedSecret>,
+    ) -> RemoteWay<'a, StandIn> {
+        RemoteWay {
+            session,
+            job,
+            remote,
+            worker: b"worker",
+            identity_given: !secrets.is_empty(),
+            secrets: Box::pin(async move { Ok(secrets) }),
+            secrets_staged: false,
+        }
+    }
+
+    /// The dev way from the point where its VM is up, over a stand-in for
+    /// the SSH session into the VM.
+    fn dev_way(session: StandIn, job: Job<'_>, secrets: Option<VmSecrets>) -> DevWay<'_, StandIn> {
+        DevWay {
+            session,
+            job,
+            user: "debian",
+            ready_check: Some("cloud-init status --wait"),
+            worker: b"worker",
+            secrets: Box::pin(async move { Ok(secrets) }),
+        }
+    }
+
+    /// Run a worker through [`run_worker`], and fail the test where the
+    /// run hangs.
+    async fn run_within_budget<W: Way>(way: W, label: &str) -> Result<(), AppError> {
+        tokio::time::timeout(STAND_IN_BUDGET, run_worker(way, label, PLAIN))
+            .await
+            .expect("the stand-in worker ended")
+    }
+
+    /// Run a worker through [`run_worker`] with no connection: by the dev
+    /// way where `label` opens with `dev`, and else by the remote way as
+    /// root, each over `session` and with no secrets to forward. A label
+    /// that ends in `parse` runs a parse.
+    async fn run_over<Out>(
+        label: &str,
+        session: StandIn,
+        renderer: Renderer<'_, Out>,
+    ) -> Result<(), AppError>
+    where
+        Out: AsyncWrite + Unpin,
+    {
+        let remote = remote_as("root");
+        let job = Job {
+            parse_only: label.ends_with("parse"),
+            ..job()
+        };
+        let run = async {
+            if label.starts_with("dev") {
+                run_worker(dev_way(session, job, None), label, renderer).await
+            } else {
+                let way = remote_way(session, job, &remote, Vec::new());
+                run_worker(way, label, renderer).await
+            }
+        };
+        tokio::time::timeout(STAND_IN_BUDGET, run)
+            .await
+            .expect("the stand-in worker ended")
+    }
+
+    /// A stand-in session whose worker writes a whole stream and ends by
+    /// `exit`, as an SSH channel reports it.
+    fn clean_session(exit: Option<u32>) -> StandIn {
+        StandIn::new(&clean_stream(), WorkerEnd::Channel(exit))
     }
 
     #[tokio::test]
@@ -1761,22 +1823,24 @@ mod tests {
                 Some((WorkerFailure::Exited { code: i32::MAX }, 1)),
             ),
         ];
-        for (exit, expected) in cases {
-            let run = run_stand_in_ssh_worker(exit).await;
-            let failed = run.result.err().map(|error| {
-                let exit_code = error.exit_code();
-                match error {
-                    AppError::Tui(TuiError::Worker(failure)) => (failure, exit_code),
-                    other => panic!("a worker that ends by {exit:?} failed with {other}"),
-                }
-            });
-            assert_eq!(failed, expected, "a worker that ends by {exit:?}");
+        for label in ["dev apply", "remote apply"] {
+            for (exit, expected) in cases {
+                let result = run_over(label, clean_session(exit), PLAIN).await;
+                let failed = result.err().map(|error| {
+                    let exit_code = error.exit_code();
+                    match error {
+                        AppError::Tui(TuiError::Worker(failure)) => (failure, exit_code),
+                        other => {
+                            panic!("{label}, a worker that ends by {exit:?} failed with {other}")
+                        }
+                    }
+                });
+                assert_eq!(failed, expected, "{label}, a worker that ends by {exit:?}");
+            }
         }
     }
 
-    /// `dev` and `remote` are one function from the started worker on, and
-    /// differ there by the label alone, which the pass-through never reads.
-    /// So each label stands for its path, as in the tests above.
+    /// Each label is run by its own way, as in the test above.
     #[tokio::test]
     async fn dev_and_remote_json_writes_the_workers_lines_to_stdout_unchanged_and_in_order() {
         // A stream as a worker writes it, with a last line that has no
@@ -1791,18 +1855,9 @@ mod tests {
         for subcommand in ["dev apply", "dev parse", "remote apply", "remote parse"] {
             for (exit, expected) in [(Some(0), None), (Some(1), Some(1))] {
                 let mut written = Vec::new();
-                let run = run_ssh_worker(
-                    subcommand,
-                    Renderer::Json(&mut written),
-                    tokio::io::sink(),
-                    lines.as_bytes(),
-                    tokio::io::empty(),
-                    async { Ok(exit) },
-                    async {},
-                );
-                let exit_code = tokio::time::timeout(STAND_IN_BUDGET, run)
+                let session = StandIn::new(&lines, WorkerEnd::Channel(exit));
+                let exit_code = run_over(subcommand, session, Renderer::Json(&mut written))
                     .await
-                    .expect("the stand-in worker ended")
                     .err()
                     .map(|error| error.exit_code());
 
@@ -1827,32 +1882,26 @@ mod tests {
         written: String,
     }
 
-    /// Run `run_ssh_worker` once under each renderer a test can drive, the
-    /// plain log, the pass-through of `--json` and the one that keeps the
-    /// events for a caller, over a stand-in worker that writes `stream` by
-    /// hand and then ends by `exit`. The TUI needs a terminal, and its
-    /// reading has a test of its own beside it.
+    /// Run a worker by the remote way once under each renderer a test can
+    /// drive, the plain log, the pass-through of `--json` and the one that
+    /// keeps the events for a caller, over a stand-in worker that writes
+    /// `stream` by hand and then ends by `exit`. The TUI needs a terminal,
+    /// and its reading has a test of its own beside it.
     async fn read_by_each_renderer(stream: &str, exit: Option<u32>) -> Vec<RenderedRun> {
         let mut reads = Vec::new();
         for renderer in ["plain", "json", "events"] {
             let mut written = Vec::new();
             let mut events = Vec::new();
-            let run = run_ssh_worker(
+            let result = run_over(
                 "remote apply",
+                StandIn::new(stream, WorkerEnd::Channel(exit)),
                 match renderer {
                     "plain" => Renderer::Plain,
                     "json" => Renderer::Json(&mut written),
                     _ => Renderer::Events(&mut events),
                 },
-                tokio::io::sink(),
-                stream.as_bytes(),
-                tokio::io::empty(),
-                async { Ok(exit) },
-                async {},
-            );
-            let result = tokio::time::timeout(STAND_IN_BUDGET, run)
-                .await
-                .expect("the stand-in worker ended");
+            )
+            .await;
             reads.push(RenderedRun {
                 renderer,
                 result,
@@ -1968,16 +2017,216 @@ mod tests {
         }
     }
 
+    /// What a remote run as a user who is not root clears of its secrets,
+    /// before it stages any and after its worker has ended.
+    const CLEAR_AS_DEPLOY: &str = "run sudo -n rm -rf /var/lib/lusid/secrets \
+        && sudo -n mkdir -p /var/lib/lusid/secrets \
+        && sudo -n chown $(id -un) /var/lib/lusid/secrets";
+
     #[tokio::test]
-    async fn dev_and_remote_step_after_the_worker_runs_whatever_its_exit() {
-        for exit in [Some(0), Some(1), None] {
-            let run = run_stand_in_ssh_worker(exit).await;
+    async fn the_remote_way_stages_in_order_then_starts_the_worker_and_gives_back_its_secrets_and_session()
+     {
+        let session = clean_session(Some(0));
+        let steps = session.steps();
+        let remote = remote_as("deploy");
+        // A value the target's shell would split, and would end a quote in.
+        let params: toml::Value = toml::from_str(r#"greeting = "it's on""#).unwrap();
+        let job = Job {
+            params: Some(&params),
+            ..job()
+        };
+
+        let way = remote_way(session, job, &remote, sealed_secret());
+        run_within_budget(way, "remote apply").await.unwrap();
+
+        assert_eq!(
+            steps.taken(),
+            [
+                "run sudo -n mkdir -p /var/lib/lusid /var/lib/lusid/plan /var/lib/lusid/secrets \
+                 && sudo -n chown deploy /var/lib/lusid /var/lib/lusid/plan /var/lib/lusid/secrets",
+                CLEAR_AS_DEPLOY,
+                r#"put "sealed" at /var/lib/lusid/secrets/api_token.age, mode 600"#,
+                "put the directory /project/plans at /var/lib/lusid/plan",
+                r#"put "worker" at /var/lib/lusid/lusid-apply.upload, mode 755"#,
+                "run sudo -n install -m 0755 -o root -g root /var/lib/lusid/lusid-apply.upload \
+                 /var/lib/lusid/lusid-apply && rm -f /var/lib/lusid/lusid-apply.upload",
+                r#"start sudo -n /var/lib/lusid/lusid-apply --root /project --plan /var/lib/lusid/plan/web.lusid --log info --guest-mode --identity /etc/ssh/ssh_host_ed25519_key --secrets-dir /var/lib/lusid/secrets --yes --params '{"greeting":"it'\''s on"}'"#,
+                "the worker ended",
+                CLEAR_AS_DEPLOY,
+                "close",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_remote_way_as_root_needs_no_sudo_and_with_no_secrets_clears_none_after() {
+        let session = clean_session(Some(0));
+        let steps = session.steps();
+        let remote = remote_as("root");
+        let job = Job {
+            parse_only: true,
+            ..job()
+        };
+
+        let way = remote_way(session, job, &remote, Vec::new());
+        run_within_budget(way, "remote parse").await.unwrap();
+
+        assert_eq!(
+            steps.taken(),
+            [
+                "run rm -rf /var/lib/lusid/secrets && mkdir -p /var/lib/lusid/secrets",
+                "put the directory /project/plans at /var/lib/lusid/plan",
+                r#"put "worker" at /var/lib/lusid/lusid-apply, mode 755"#,
+                "start /var/lib/lusid/lusid-apply --root /project \
+                 --plan /var/lib/lusid/plan/web.lusid --log info --parse-only --yes",
+                "the worker ended",
+                "close",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_dev_way_stages_in_order_from_a_vm_that_is_up_then_starts_the_worker_and_closes_its_session()
+     {
+        let session = clean_session(Some(0));
+        let steps = session.steps();
+        let secrets = VmSecrets {
+            identity: "the vm's key".to_owned(),
+            secrets: sealed_secret(),
+        };
+
+        let way = dev_way(session, job(), Some(secrets));
+        run_within_budget(way, "dev apply").await.unwrap();
+
+        assert_eq!(
+            steps.taken(),
+            [
+                "run cloud-init status --wait",
+                r#"put "worker" at /home/debian/lusid-apply, mode 755"#,
+                "put the directory /project/plans at /home/debian/plan",
+                r#"put "the vm's key" at /home/debian/identity, mode 600"#,
+                r#"put "sealed" at /home/debian/secrets/api_token.age"#,
+                "start /home/debian/lusid-apply --root /project \
+                 --plan /home/debian/plan/web.lusid --log info --guest-mode \
+                 --identity /home/debian/identity --secrets-dir /home/debian/secrets --yes",
+                "the worker ended",
+                "close",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_dev_way_with_no_secrets_stages_no_key_and_a_word_with_a_space_stays_one_argument()
+    {
+        let session = clean_session(Some(0));
+        let steps = session.steps();
+        let job = Job {
+            root: Path::new("/my project"),
+            plan: Path::new("/my project/web plan.lusid"),
+            ..job()
+        };
+
+        run_within_budget(dev_way(session, job, None), "dev apply")
+            .await
+            .unwrap();
+
+        assert_eq!(
+            steps.taken(),
+            [
+                "run cloud-init status --wait",
+                r#"put "worker" at /home/debian/lusid-apply, mode 755"#,
+                "put the directory /my project at /home/debian/plan",
+                "start /home/debian/lusid-apply --root '/my project' \
+                 --plan '/home/debian/plan/web plan.lusid' --log info --yes",
+                "the worker ended",
+                "close",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn what_the_dev_and_the_remote_way_give_back_runs_however_the_worker_ended() {
+        // A whole stream from a worker that ends each way a channel
+        // reports, then a stream its reader refuses.
+        let unknown_version = format!("{}\n", version_line(STREAM_VERSION + 1));
+        let runs = [
+            (clean_stream(), Some(0), true),
+            (clean_stream(), Some(1), false),
+            (clean_stream(), None, false),
+            (unknown_version, Some(0), false),
+        ];
+        for (stream, exit, succeeds) in runs {
+            let case = format!("a worker that writes {stream:?} and ends by {exit:?}");
+            let remote = remote_as("deploy");
+
+            let session = StandIn::new(&stream, WorkerEnd::Channel(exit));
+            let steps = session.steps();
+            let way = remote_way(session, job(), &remote, sealed_secret());
+            let result = run_within_budget(way, "remote apply").await;
+            assert_eq!(result.is_ok(), succeeds, "remote, {case}: {result:?}");
+            let steps = steps.taken();
             assert_eq!(
-                run.order,
-                ["worker ended", "step after the worker"],
-                "a worker that ends by {exit:?}"
+                steps[steps.len() - 2..],
+                [CLEAR_AS_DEPLOY, "close"],
+                "remote, {case}"
+            );
+
+            let session = StandIn::new(&stream, WorkerEnd::Channel(exit));
+            let steps = session.steps();
+            let result = run_within_budget(dev_way(session, job(), None), "dev apply").await;
+            assert_eq!(result.is_ok(), succeeds, "dev, {case}: {result:?}");
+            let steps = steps.taken();
+            assert_eq!(
+                steps.last().map(String::as_str),
+                Some("close"),
+                "dev, {case}"
+            );
+            // The session is closed once, after the worker was started.
+            let closes = steps.iter().filter(|step| *step == "close").count();
+            assert_eq!(closes, 1, "dev, {case}: {steps:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_remote_step_the_target_refuses_fails_the_run_before_any_worker_starts() {
+        let remote = remote_as("deploy");
+        for refused in ["mkdir -p /var/lib/lusid ", "install -m 0755"] {
+            let session = clean_session(Some(0)).refusing(refused);
+            let steps = session.steps();
+            let way = remote_way(session, job(), &remote, Vec::new());
+
+            let error = run_within_budget(way, "remote apply").await.unwrap_err();
+
+            let (exit, stderr) = match (refused, &error) {
+                ("mkdir -p /var/lib/lusid ", AppError::BootstrapRemoteDir { exit, stderr })
+                | ("install -m 0755", AppError::InstallApplyBinary { exit, stderr }) => {
+                    (exit, stderr)
+                }
+                _ => panic!("a refused `{refused}` failed with {error:?}"),
+            };
+            assert_eq!((*exit, stderr.as_str()), (Some(1), "refused"), "{refused}");
+            let steps = steps.taken();
+            assert!(
+                !steps.iter().any(|step| step.starts_with("start ")),
+                "a refused `{refused}`: {steps:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_dev_ready_check_that_exits_non_zero_does_not_fail_the_run() {
+        let session = clean_session(Some(0)).refusing("cloud-init");
+        let steps = session.steps();
+
+        run_within_budget(dev_way(session, job(), None), "dev apply")
+            .await
+            .unwrap();
+
+        let steps = steps.taken();
+        assert!(
+            steps.iter().any(|step| step.starts_with("start ")),
+            "{steps:?}"
+        );
     }
 
     #[test]

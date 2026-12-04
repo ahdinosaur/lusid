@@ -28,7 +28,27 @@ pub enum WorkerFailure {
     NoStatus,
 }
 
+/// How a worker ended, as the machine it ran on reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerEnd {
+    /// A child of this process ended with this status.
+    Status(ExitStatus),
+
+    /// The worker's SSH channel closed with this exit status, or with
+    /// none.
+    Channel(Option<u32>),
+}
+
 impl WorkerFailure {
+    /// `Ok` for a worker that ended cleanly, and the failure for any other
+    /// end, by the rule of the machine that reports it.
+    pub fn from_end(end: WorkerEnd) -> Result<(), Self> {
+        match end {
+            WorkerEnd::Status(status) => Self::from_status(status),
+            WorkerEnd::Channel(exit) => Self::from_channel_exit(exit),
+        }
+    }
+
     /// `Ok` for a worker that exited 0, and the failure for any other end.
     pub fn from_status(status: ExitStatus) -> Result<(), Self> {
         match (status.code(), status.signal()) {

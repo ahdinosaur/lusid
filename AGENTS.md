@@ -43,7 +43,8 @@ To understand the runtime behavior, read in this order:
 5. `causality/src/epoch.rs` (dependency scheduling)
 6. `apply-stdio/src/lib.rs` (structured wire types: `AppUpdate`, `AppView`, `LeafState`)
 7. `render/src/lib.rs` (`Render` trait, `RenderedNode`, `Palette`)
-8. `lusid/src/tui.rs` (how updates are rendered)
+8. `lusid/src/tui/mod.rs` (how updates are rendered)
+9. `lusid/src/reach.rs` (how the CLI reaches a machine and starts the worker there)
 
 ## Gotchas / invariants to preserve
 
@@ -116,6 +117,14 @@ The protocol is bidirectional: at each resource-epoch boundary the producer emit
 A tool is a `#[tool]` method of `Server`. Every tool changes nothing a plan manages, and its description holds the sentence "Changes nothing a plan manages.", which a test reads in every tool the server lists. A tool reads `lusid.toml` through `Server::project`, as it stands at the call. It returns one object that holds a list and its `cut`, with the list bounded through `bound::fit`. An item's text that can be of any length is cut first, through `bound::shorten`, and the item says so. It answers a failure of its own with `tool_error`, not a protocol error, whose message the caller would not see.
 
 A tool that needs a worker's run starts it through `Server::run`, which never passes `--yes`. It runs the worker with `Renderer::Events` (`lusid/src/lib.rs`), which hands the run's events back, and holds `Server::one_run` for the length of the run, so the session runs one worker at a time. The reader behind that renderer, `collect` (`lusid/src/tui/collect.rs`), answers an epoch that asks to be applied with an abort, so no tool can approve one. A tool reads how a run ended from its final event and from how the worker exited, both, never from one alone: `succeeded` does it for a run that must succeed, as the plan tree's must, and `told_no_at` for the preview's run, which ends as aborted with a worker that exits 130, or as succeeded where nothing would change. Its description says what reaching the machine does, for each way it offers.
+
+### Reaching a machine
+`lusid` reaches the machine a worker runs on through one interface, `Way` in `lusid/src/reach.rs`: `start` stages lusid's own files and starts the worker, and `give_back` returns what the way took. `local`, `dev` and `remote` are `LocalWay`, `DevWay` and `RemoteWay` in `lusid/src/lib.rs`. `lusid/README.md`, "Reaching a machine", says what each stages and gives back.
+
+- Start a worker only through `run_worker` (`lusid/src/reach.rs`). It renders the worker's stream and then calls `give_back`, however the run ended.
+- The dev and the remote way take every step on their machine through their `Session`: `run`, `put`, `start` and `close`. A new step goes through it too, never around it to `Ssh`, so the stand-in of the tests (`reach::stand_in::StandIn`) records it and the tests in `lusid/src/lib.rs` hold its place in the order.
+- The worker's command line is built once, by `Job::command`, for every way in. A new argument of the worker goes there. A way hands in the arguments that say where its secrets are: `staged_secrets` gives them for secrets staged for the machine's own key, as the dev and the remote way stage them.
+- What a way needs from the operator's machine, it is handed: the worker's bytes, and the secrets as a future it awaits where it stages them. So a test runs a way with no embedded worker and no key.
 
 ### Resources, operations, and `on_change` hooks
 
