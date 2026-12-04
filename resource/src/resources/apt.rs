@@ -48,7 +48,7 @@ impl Display for AptParams {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AptResource {
     pub package: String,
 }
@@ -209,7 +209,8 @@ impl ResourceType for Apt {
 #[cfg(test)]
 mod key_tests {
     use super::*;
-    use crate::key::written_keys;
+    use crate::ResourceParams;
+    use crate::key::{agreement, written_keys};
 
     #[test]
     fn an_apt_atom_s_key_is_its_package() {
@@ -222,5 +223,18 @@ mod key_tests {
             packages: vec!["curl".into(), "git".into()],
         };
         assert_eq!(written_keys::<Apt>(packages), ["apt:curl", "apt:git"]);
+    }
+
+    /// An apt atom is its package and nothing more, so two of one key are
+    /// always equal.
+    #[test]
+    fn two_apt_atoms_of_one_package_always_agree() {
+        let one = ResourceParams::Apt(AptParams::Package {
+            package: "curl".into(),
+        });
+        let other = ResourceParams::Apt(AptParams::Packages {
+            packages: vec!["git".into(), "curl".into()],
+        });
+        assert_eq!(agreement(one, other), ["apt:curl agrees"]);
     }
 }

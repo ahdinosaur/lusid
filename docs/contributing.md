@@ -128,10 +128,11 @@ Anything that needs root wraps its command in `Command::sudo()`. Only escalate w
 1. New module under `resource/src/resources/`.
 2. Implement `ResourceType` for a zero-sized marker (`struct MyResource;`).
 3. Give its atoms a [key](./reference/resources.md#keys) in `ResourceType::key`, with a test beside it that holds the key of each kind of atom the type makes. [`resource/README.md`](../resource/README.md) says what goes into one.
-4. Add a variant to each of `ResourceParams`, `Resource`, `ResourceState`, `ResourceStateError`, `ResourceChange` in `resource/src/lib.rs`.
-5. Thread it through the match arms in `resource/src/lib.rs`, `Resource::key` among them.
-6. Register the module in `plan/src/resource.rs` so plans can reference `@resource/<id>`.
-7. Document it in [`docs/reference/resources.md`](./reference/resources.md), with its row in the table of keys.
+4. Derive `PartialEq` and `Eq` on its atom, with a test that holds when two atoms of one key [agree](./reference/resources.md#two-items-one-key).
+5. Add a variant to each of `ResourceParams`, `Resource`, `ResourceState`, `ResourceStateError`, `ResourceChange` in `resource/src/lib.rs`.
+6. Thread it through the match arms in `resource/src/lib.rs`, `Resource::key` among them.
+7. Register the module in `plan/src/resource.rs` so plans can reference `@resource/<id>`.
+8. Document it in [`docs/reference/resources.md`](./reference/resources.md), with its row in the table of keys and in the table of what two atoms compare.
 
 If the resource needs new operation types, follow the same pattern in `operation/`.
 

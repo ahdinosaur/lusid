@@ -8,8 +8,9 @@ Shipped as both a library (`lusid_apply::apply`) and a binary (`lusid-apply`). E
 
 1. **Plan** - [`lusid_plan::plan`] evaluates Rimu, produces `PlanTree<ResourceParams>`.
 2. **Resources** - each plan node expands into 1+ typed resource atoms ([`map_plan_subitems`] scopes intra-resource ids). `on_change` operations stay on each plan-item branch's `PlanMeta::handlers`; they are not lifted into the atom tree.
-3. **Epoch scheduling** - [`lusid_causality::compute_epochs`] orders atoms into topological layers.
-4. **Per-epoch processing** - for each layer in order:
+3. **Key check** - [`lusid_plan::check_keys`] groups the atoms by key and holds that the atoms of each key are equal. Atoms of one key that differ end the run as a key conflict, before the tree of atoms is sent and before any probe.
+4. **Epoch scheduling** - [`lusid_causality::compute_epochs`] orders atoms into topological layers.
+5. **Per-epoch processing** - for each layer in order:
    - **Change phase** (`Phase::Change`): probe state for atoms in parallel, compute change per atom, run change ops through `compute_epochs` + `Operation::merge` and apply. When an atom changes, the apply loop walks parent links to find the nearest enclosing plan-item branch whose `meta.handlers` is non-empty and marks it in `changed_branches`.
    - **On-change phase** (`Phase::OnChange`): for every handler-bearing branch whose latest atom is in this epoch and which is in `changed_branches`, collect its `on_change` operations and apply them through the same merge + apply flow. The on-change phase fires after the change phase's ops complete and before the next epoch's change phase begins, so handlers run strictly after the atoms they watch and strictly before any dependent's atoms.
 
@@ -24,7 +25,7 @@ JSON `AppUpdate`s on stdout; tracing on stderr - nothing else. See [`apply-stdio
 Every line of stdout is one JSON object: an event, in an envelope that numbers it.
 
 ```json
-{"seq":0,"event":{"StreamVersion":{"version":2}}}
+{"seq":0,"event":{"StreamVersion":{"version":3}}}
 {"seq":2,"event":{"ResourcesStart":{}}}
 ```
 
@@ -33,7 +34,7 @@ Every line of stdout is one JSON object: an event, in an envelope that numbers i
 
 `lusid --json` passes each event's line on as the bytes the worker wrote, so what the worker writes here is what a program reads from `lusid`.
 
-The last line of stdout is the final event, `RunEnded`, which says how the run ended: succeeded, failed or aborted. It is written once, on every ending the worker returns from: a clean apply, a `--parse-only` run, an abort at a confirm, and any error, from a plan that does not load to an operation that fails. A failed run's error is in the event, as its kind and its message, and the worker logs it on stderr after. A failed probe names its atom, which no event before the final one marks: the worker's error carries the atom out of the join that runs an epoch's probes together. A plan error says where it is too: the plan file as the worker sees it, and the line and column where the error carries a span. The worker reads that file again to turn the span into lines, so a span in a file it can no longer read leaves the error with its file alone, and a warning on stderr. The mapping from the worker's error to the event is `run_ending` in `src/lib.rs`, and the kinds follow the exit codes in `src/main.rs`.
+The last line of stdout is the final event, `RunEnded`, which says how the run ended: succeeded, failed or aborted. It is written once, on every ending the worker returns from: a clean apply, a `--parse-only` run, an abort at a confirm, and any error, from a plan that does not load to an operation that fails. A failed run's error is in the event, as its kind and its message, and the worker logs it on stderr after. A failed probe names its atom, which no event before the final one marks: the worker's error carries the atom out of the join that runs an epoch's probes together. A key conflict names its key and the items that declare it. A plan error says where it is too: the plan file as the worker sees it, and the line and column where the error carries a span. The worker reads that file again to turn the span into lines, so a span in a file it can no longer read leaves the error with its file alone, and a warning on stderr. The mapping from the worker's error to the event is `run_ending` in `src/lib.rs`, and the kinds follow the exit codes in `src/main.rs`.
 
 A worker that panics, that a signal ends, or that cannot read its own command line writes no final event, and the last of these writes no version either. A reader treats a stream that ends without a final event as a failed run.
 

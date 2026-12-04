@@ -61,12 +61,52 @@ What a key leaves out:
 - What the item asks of the thing: its `state`, its content, a package's being installed. Two items that ask different things of one file have one key.
 - `sudo` on a file, a directory, a secret or a command, which is how the thing is reached. On a podman container or compose project `sudo` picks root's, another container of the same name, so it is in the key.
 
+Two items whose atoms have one key manage one thing, and [must agree on it](#two-items-one-key).
+
 A key goes by the plan's text and its type, so it does not tell that two keys are one thing in these cases:
 
 - Two types that manage one thing: a `file` and a `directory` at one location, a `pacman` and an `aur` item for one package, an `apt-repo` and a `file` at its sources file.
 - A name the machine reads two ways: `nginx` and `nginx.service` for one unit.
 - A run as root, where the user's own containers are root's.
 - Two locations that reach one file through a symlink.
+
+### Two items, one key
+
+Two items may declare one thing, in one plan file or in two. Their atoms of one key must agree. Where they do not, the run ends as a key conflict that names the key and every item that declares it, before any resource is probed or changed:
+
+```text
+run failed (key-conflict): items that declare file:/etc/motd want different things for it: motd in /project/plan.lusid, web/motd in /project/web.lusid
+```
+
+Two atoms agree when they ask the same of the thing and reach it the same way:
+
+- **Every field the item sets is the same.** A field left out is its default, so `remote: "flathub"` agrees with no `remote`.
+- **A list is compared as it is written**, in its order. `keep_only: ["a", "b"]` and `keep_only: ["b", "a"]` do not agree. Nor do two `append_users` or `append_groups` lists that name different accounts: the lists are not joined.
+- **A source is compared by its location**, never by what it holds. Two files sourced from two host files do not agree, though the two hold the same bytes today, since they part once one is edited.
+- **A source's location is the plan file's directory, then what the plan writes, with nothing tidied.** So `./motd` and `./files/../motd` do not agree. Nor does one host file that plan files in two directories each reach by a relative path: source it from one item, or from plan files in one directory.
+- **`sudo` is compared too.** Two items that reach one file, one with `sudo: true` and one without, do not agree: `sudo` decides who a new file belongs to.
+- **Each key is compared apart.** Two `file` items that agree on a file's content and not on its `mode` conflict on `file.mode:<path>` alone.
+
+What the atoms of each type compare:
+
+| Resource | Two atoms of one key agree when they have the same |
+| --- | --- |
+| `apt`, `aur`, `pacman` | Nothing more than the package, so they always agree. |
+| `apt-repo` | `uris`, `suites`, `components`, `types`, `architectures`, `enabled`, `key_url` and `key_fingerprints`. |
+| `command` | Every field. Two command atoms have one key only where two items have one path, a [duplicate id](../concepts/dependencies.md#causality-ids-must-be-unique). Where the two differ, the key conflict comes first and names that path twice. |
+| `directory` | `directory:<path>`: `state`, and `source` where it has one. `directory.keep-only:<path>`: the list. `directory.mode:<path>`, `directory.user:<path>` and `directory.group:<path>`: the value. Each of them: `sudo`. |
+| `file` | `file:<path>`: `state`, and `source` where it has one. `file.mode:<path>`, `file.user:<path>` and `file.group:<path>`: the value. Each of them: `sudo`. |
+| `flatpak` | `state`, then `remote` where present and `delete_data` where absent. |
+| `flatpak-remote` | `state`, and `url` where present. |
+| `git` | `repo`, `version`, `update` and `force`. |
+| `group` | `state`, then `gid`, `system` and `append_users` where present. |
+| `podman` | `state`, then every field of a present container. |
+| `podman-compose` | `state`, then `files`, `working_dir` and `env_file` where present, and what those files hold as the plan is read. |
+| `secret` | As a `file`, with the secret's `name` where a file has its `source`. A secret and a `file` item at one path never agree on `file:<path>`. |
+| `systemd` | `enabled` and `active`. |
+| `user` | `state`, then every field of a present account, or `remove_home` where absent. |
+
+Two items that agree stay two atoms: each is probed, and each is applied where it differs from the machine.
 
 ---
 

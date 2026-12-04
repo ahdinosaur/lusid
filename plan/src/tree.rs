@@ -7,7 +7,7 @@ use lusid_operation::Operation;
 use lusid_tree::{FlatTree, FlatTreeNode, Tree};
 use serde::{Deserialize, Serialize};
 
-use crate::{ItemAtom, PlanNodeId, PlanPath, SubItemScope};
+use crate::{ItemAtom, PlanId, PlanNodeId, PlanPath, SubItemScope};
 
 /// A nested planned tree. Branch/leaf metadata carries [`PlanNodeId`] identifiers
 /// for dependency scheduling, plus any `on_change` handler operations parsed at
@@ -45,8 +45,14 @@ impl PlanMeta {
     /// The path of the plan item this node is, where a plan item declared
     /// it: a resource item's leaf or branch, or a plan call's branch.
     pub fn item_path(&self) -> Option<&PlanPath> {
+        self.item().map(|(path, _)| path)
+    }
+
+    /// The path of the plan item this node is and the plan file that
+    /// declares the item, where a plan item declared the node.
+    pub fn item(&self) -> Option<(&PlanPath, &PlanId)> {
         match &self.id {
-            Some(PlanNodeId::PlanItem { path, .. }) => Some(path),
+            Some(PlanNodeId::PlanItem { path, plan_id }) => Some((path, plan_id)),
             _ => None,
         }
     }
@@ -101,36 +107,53 @@ where
     })
 }
 
-/// Each leaf of a planned tree as an atom of its plan item, by the arena
-/// index the leaf has under `lusid_tree::FlatTree::from` (pre-order, branches
-/// and leaves both taking a slot).
+/// One leaf of a planned tree, with the plan item that declared it.
+#[derive(Debug)]
+pub struct ItemLeaf<'a, Node> {
+    /// The leaf's arena index under `lusid_tree::FlatTree::from` (pre-order,
+    /// branches and leaves both taking a slot).
+    pub index: usize,
+    /// The item's path, which is the path of each of its leaves.
+    pub path: &'a PlanPath,
+    /// The plan file the item is declared in.
+    pub plan_id: &'a PlanId,
+    /// Which of the item's leaves this is, counted from 0 in the tree's
+    /// order.
+    pub nth: usize,
+    /// What the leaf holds.
+    pub node: &'a Node,
+}
+
+/// Each leaf of a planned tree with its plan item, in the tree's order.
 ///
 /// A leaf's item is the nearest node at or above it that a plan item
 /// declared: the branch its atoms were expanded under in a tree of atoms,
 /// the leaf itself in a tree of resource params. A leaf under no plan item
-/// has no entry, and a tree that [`plan`](crate::plan) made holds none.
-pub fn item_atoms<Node>(tree: &PlanTree<Node>) -> BTreeMap<usize, ItemAtom> {
-    struct Walk<'a> {
+/// is left out, and a tree that [`plan`](crate::plan) made holds none.
+pub fn item_leaves<Node>(tree: &PlanTree<Node>) -> Vec<ItemLeaf<'_, Node>> {
+    struct Walk<'a, Node> {
         next_index: usize,
-        /// The item the walk is inside, and how many of its atoms it has
+        /// The item the walk is inside, and how many of its leaves it has
         /// passed.
-        item: Option<(&'a PlanPath, usize)>,
-        atoms: BTreeMap<usize, ItemAtom>,
+        item: Option<((&'a PlanPath, &'a PlanId), usize)>,
+        leaves: Vec<ItemLeaf<'a, Node>>,
     }
 
-    fn walk<'a, Node>(tree: &'a PlanTree<Node>, state: &mut Walk<'a>) {
+    fn walk<'a, Node>(tree: &'a PlanTree<Node>, state: &mut Walk<'a, Node>) {
         let (Tree::Branch { meta, .. } | Tree::Leaf { meta, .. }) = tree;
         let index = state.next_index;
         state.next_index += 1;
-        let outer = meta.item_path().map(|path| state.item.replace((path, 0)));
+        let outer = meta.item().map(|item| state.item.replace((item, 0)));
         match tree {
-            Tree::Leaf { .. } => {
-                if let Some((path, passed)) = &mut state.item {
-                    let atom = ItemAtom {
-                        path: path.clone(),
+            Tree::Leaf { node, .. } => {
+                if let Some(((path, plan_id), passed)) = &mut state.item {
+                    state.leaves.push(ItemLeaf {
+                        index,
+                        path,
+                        plan_id,
                         nth: *passed,
-                    };
-                    state.atoms.insert(index, atom);
+                        node,
+                    });
                     *passed += 1;
                 }
             }
@@ -148,10 +171,25 @@ pub fn item_atoms<Node>(tree: &PlanTree<Node>) -> BTreeMap<usize, ItemAtom> {
     let mut state = Walk {
         next_index: 0,
         item: None,
-        atoms: BTreeMap::new(),
+        leaves: Vec::new(),
     };
     walk(tree, &mut state);
-    state.atoms
+    state.leaves
+}
+
+/// Each leaf of a planned tree as an atom of its plan item, by the leaf's
+/// arena index. [`item_leaves`] says which item a leaf is of.
+pub fn item_atoms<Node>(tree: &PlanTree<Node>) -> BTreeMap<usize, ItemAtom> {
+    item_leaves(tree)
+        .into_iter()
+        .map(|leaf| {
+            let atom = ItemAtom {
+                path: leaf.path.clone(),
+                nth: leaf.nth,
+            };
+            (leaf.index, atom)
+        })
+        .collect()
 }
 
 #[cfg(test)]

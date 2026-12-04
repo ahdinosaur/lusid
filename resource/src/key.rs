@@ -222,28 +222,57 @@ impl From<AtomKey> for String {
     }
 }
 
-/// The written key of each atom `params` expands into, in the order the
-/// type makes them, for an item declared at `web/item`.
+/// The leaves of `trees`, in order.
 #[cfg(test)]
-pub(crate) fn written_keys<R: crate::ResourceType>(params: R::Params) -> Vec<String> {
-    fn leaves<Node>(tree: lusid_causality::CausalityTree<Node>, out: &mut Vec<Node>) {
+fn leaves<Node>(trees: Vec<lusid_causality::CausalityTree<Node>>) -> Vec<Node> {
+    fn collect<Node>(tree: lusid_causality::CausalityTree<Node>, out: &mut Vec<Node>) {
         match tree {
             lusid_causality::CausalityTree::Leaf { node, .. } => out.push(node),
             lusid_causality::CausalityTree::Branch { children, .. } => {
                 for child in children {
-                    leaves(child, out);
+                    collect(child, out);
                 }
             }
         }
     }
 
-    let mut atoms = Vec::new();
-    for tree in R::resources(params) {
-        leaves(tree, &mut atoms);
+    let mut out = Vec::new();
+    for tree in trees {
+        collect(tree, &mut out);
     }
-    atoms
+    out
+}
+
+/// The written key of each atom `params` expands into, in the order the
+/// type makes them, for an item declared at `web/item`.
+#[cfg(test)]
+pub(crate) fn written_keys<R: crate::ResourceType>(params: R::Params) -> Vec<String> {
+    leaves(R::resources(params))
         .iter()
         .map(|atom| R::key(atom, &"web/item").to_string())
+        .collect()
+}
+
+/// For each atom `one` expands into whose key an atom of `other` has too,
+/// in the order `one` makes them: the written key, then `agrees` where the
+/// two atoms are equal and `differs` where they are not. Both items are
+/// declared at `web/item`, and the secrets directory is `/plan/secrets`.
+#[cfg(test)]
+pub(crate) fn agreement(one: crate::ResourceParams, other: crate::ResourceParams) -> Vec<String> {
+    let atoms = |params: crate::ResourceParams| -> Vec<(AtomKey, crate::Resource)> {
+        leaves(params.resources(std::path::Path::new("/plan/secrets")))
+            .into_iter()
+            .map(|atom| (atom.key(&"web/item"), atom))
+            .collect()
+    };
+    let other = atoms(other);
+    atoms(one)
+        .into_iter()
+        .filter_map(|(key, atom)| {
+            let (_, twin) = other.iter().find(|(twin_key, _)| *twin_key == key)?;
+            let verdict = if atom == *twin { "agrees" } else { "differs" };
+            Some(format!("{key} {verdict}"))
+        })
         .collect()
 }
 

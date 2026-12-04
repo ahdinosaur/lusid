@@ -83,7 +83,7 @@ impl Display for FlatpakRemoteParams {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FlatpakRemoteResource {
     Present {
         name: String,
@@ -540,7 +540,8 @@ mod tests {
 #[cfg(test)]
 mod key_tests {
     use super::*;
-    use crate::key::written_keys;
+    use crate::ResourceParams;
+    use crate::key::{agreement, written_keys};
 
     #[test]
     fn a_flatpak_remote_atom_s_key_is_the_remote_s_name_in_its_installation() {
@@ -559,5 +560,36 @@ mod key_tests {
         assert_eq!(written_keys::<FlatpakRemote>(absent(Some(false))), system);
         assert_eq!(written_keys::<FlatpakRemote>(present(Some(true))), user);
         assert_eq!(written_keys::<FlatpakRemote>(absent(Some(true))), user);
+    }
+
+    #[test]
+    fn two_flatpak_remote_atoms_of_one_key_agree_on_one_state_and_one_url() {
+        let present = |url: &str| {
+            ResourceParams::FlatpakRemote(FlatpakRemoteParams::Present {
+                name: "flathub".into(),
+                url: url.into(),
+                user: None,
+            })
+        };
+        let absent = || {
+            ResourceParams::FlatpakRemote(FlatpakRemoteParams::Absent {
+                name: "flathub".into(),
+                user: None,
+            })
+        };
+        let url = "https://flathub.org/repo/flathub.flatpakrepo";
+        let key = "flatpak-remote:flathub";
+        assert_eq!(
+            agreement(present(url), present(url)),
+            [format!("{key} agrees")]
+        );
+        assert_eq!(
+            agreement(present(url), present("https://example.com/repo")),
+            [format!("{key} differs")]
+        );
+        assert_eq!(
+            agreement(present(url), absent()),
+            [format!("{key} differs")]
+        );
     }
 }

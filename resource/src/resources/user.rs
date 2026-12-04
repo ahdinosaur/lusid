@@ -87,7 +87,7 @@ impl Display for UserParams {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UserResource {
     Present {
         name: String,
@@ -593,7 +593,8 @@ async fn get_supplementary_groups(
 #[cfg(test)]
 mod key_tests {
     use super::*;
-    use crate::key::written_keys;
+    use crate::ResourceParams;
+    use crate::key::{agreement, written_keys};
 
     #[test]
     fn a_user_atom_s_key_is_the_account_s_name() {
@@ -614,5 +615,45 @@ mod key_tests {
         };
         assert_eq!(written_keys::<User>(present), ["user:deploy"]);
         assert_eq!(written_keys::<User>(absent), ["user:deploy"]);
+    }
+
+    #[test]
+    fn two_user_atoms_of_one_name_agree_on_one_state_and_one_account() {
+        let present = |shell: &str, groups: &[&str]| {
+            ResourceParams::User(UserParams::Present {
+                name: "deploy".into(),
+                uid: None,
+                group: None,
+                append_groups: Some(groups.iter().map(|group| group.to_string()).collect()),
+                comment: None,
+                home: Some(FilePath::new("/srv/deploy")),
+                shell: Some(shell.into()),
+                system: None,
+                create_home: None,
+            })
+        };
+        let absent = |remove_home| {
+            ResourceParams::User(UserParams::Absent {
+                name: "deploy".into(),
+                remove_home,
+            })
+        };
+        let plain = || present("/bin/sh", &["docker"]);
+        assert_eq!(agreement(plain(), plain()), ["user:deploy agrees"]);
+        assert_eq!(
+            agreement(plain(), present("/bin/bash", &["docker"])),
+            ["user:deploy differs"]
+        );
+        // Two items that each append one account to a group ask two things
+        // of it: the lists are not joined.
+        assert_eq!(
+            agreement(plain(), present("/bin/sh", &["sudo"])),
+            ["user:deploy differs"]
+        );
+        assert_eq!(agreement(plain(), absent(None)), ["user:deploy differs"]);
+        assert_eq!(
+            agreement(absent(None), absent(Some(true))),
+            ["user:deploy differs"]
+        );
     }
 }

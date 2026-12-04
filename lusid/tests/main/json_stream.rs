@@ -6,11 +6,13 @@ use std::{fs, path::Path};
 
 use lusid_apply_stdio::{
     AppUpdate, AppView, LeafState, ResourcesNode, RunEnding, RunErrorKind, STREAM_VERSION,
-    Sequenced, SourcePosition,
+    SourcePosition,
 };
 use serde_json::Value;
 
-use crate::harness::{FAILING_PROBE_PLAN, NO_SUCH_PROGRAM, Run, ScratchProject, directory_plan};
+use crate::harness::{
+    FAILING_PROBE_PLAN, NO_SUCH_PROGRAM, Run, ScratchProject, directory_plan, ending, events, lines,
+};
 
 /// A plan whose one command exits non-zero, and needs no root: the probe
 /// says "not installed", so the apply runs `install`.
@@ -40,47 +42,6 @@ setup: (params, system) =>
       is_installed: "false"
       install: "i=0; while [ $i -lt 40 ]; do echo out; echo err >&2; i=$((i+1)); done"
 "#;
-
-/// The lines `run` wrote on stdout, in order. Panics unless stdout is whole
-/// lines, each one JSON object that reads as an event with its sequence
-/// number.
-fn lines(run: &Run) -> Vec<Sequenced> {
-    assert!(
-        run.stdout.is_empty() || run.stdout.ends_with('\n'),
-        "stdout ends with a whole line: {run}"
-    );
-    run.stdout
-        .lines()
-        .map(|line| {
-            let value: Value = serde_json::from_str(line)
-                .unwrap_or_else(|error| panic!("{line:?} is not JSON ({error}): {run}"));
-            assert!(value.is_object(), "{line:?} is not a JSON object: {run}");
-            serde_json::from_value(value)
-                .unwrap_or_else(|error| panic!("{line:?} is not an event ({error}): {run}"))
-        })
-        .collect()
-}
-
-/// The events `run` wrote on stdout, in order.
-fn events(run: &Run) -> Vec<AppUpdate> {
-    lines(run).into_iter().map(|line| line.event).collect()
-}
-
-/// How the stream of `run` says the run ended: its last event, which is the
-/// only final event in it.
-fn ending(run: &Run) -> RunEnding {
-    let mut events = events(run);
-    let Some(AppUpdate::RunEnded(ending)) = events.pop() else {
-        panic!("the final event is the last line: {run}");
-    };
-    assert!(
-        !events
-            .iter()
-            .any(|event| matches!(event, AppUpdate::RunEnded(_))),
-        "one final event: {run}"
-    );
-    ending
-}
 
 #[test]
 fn json_stdout_is_one_json_object_per_line_and_the_log_lines_are_on_stderr() {

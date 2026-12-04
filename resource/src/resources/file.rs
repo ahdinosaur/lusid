@@ -269,7 +269,7 @@ impl Display for FileParams {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FileResource {
     Sourced {
         source: FilePath,
@@ -1413,7 +1413,8 @@ mod sudo_tests {
 #[cfg(test)]
 mod key_tests {
     use super::*;
-    use crate::key::written_keys;
+    use crate::ResourceParams;
+    use crate::key::{agreement, written_keys};
 
     fn span() -> Span {
         Span::new(rimu::SourceId::empty(), 0, 0)
@@ -1466,5 +1467,68 @@ mod key_tests {
             sudo: false,
         };
         assert_eq!(written_keys::<File>(absent), ["file:/etc/nftables.conf"]);
+    }
+
+    #[test]
+    fn two_file_atoms_of_one_key_agree_on_one_state_one_source_one_value_and_one_sudo() {
+        let path = || FilePath::new("/etc/nftables.conf");
+        let sourced = |source: &str, mode, sudo| {
+            ResourceParams::File(FileParams::Sourced {
+                source: FilePath::new(source),
+                source_span: span(),
+                path: path(),
+                mode: Some(FileMode::new(mode)),
+                user: None,
+                group: None,
+                sudo,
+            })
+        };
+        let plain = || sourced("/plan/nftables.conf", 0o644, false);
+        let content = "file:/etc/nftables.conf";
+        let mode = "file.mode:/etc/nftables.conf";
+
+        assert_eq!(
+            agreement(plain(), plain()),
+            [format!("{content} agrees"), format!("{mode} agrees")]
+        );
+        // Two sources are two wants, whatever bytes the two hold: the atom
+        // holds where its content comes from, and reads nothing of it.
+        assert_eq!(
+            agreement(plain(), sourced("/plan/other.conf", 0o644, false)),
+            [format!("{content} differs"), format!("{mode} agrees")]
+        );
+        // A source is compared as it is spelled.
+        assert_eq!(
+            agreement(plain(), sourced("/plan/./nftables.conf", 0o644, false)),
+            [format!("{content} differs"), format!("{mode} agrees")]
+        );
+        // Each aspect is an atom of its own, so only the one that is asked
+        // two ways differs.
+        assert_eq!(
+            agreement(plain(), sourced("/plan/nftables.conf", 0o600, false)),
+            [format!("{content} agrees"), format!("{mode} differs")]
+        );
+        // `sudo` is how each atom is reached, and two ways are no one way.
+        assert_eq!(
+            agreement(plain(), sourced("/plan/nftables.conf", 0o644, true)),
+            [format!("{content} differs"), format!("{mode} differs")]
+        );
+
+        // Another state is another want, where the two could both hold too.
+        let present = ResourceParams::File(FileParams::Present {
+            path: path(),
+            mode: None,
+            user: None,
+            group: None,
+            sudo: false,
+        });
+        let linked = ResourceParams::File(FileParams::Linked {
+            source: FilePath::new("/plan/nftables.conf"),
+            source_span: span(),
+            path: path(),
+            sudo: false,
+        });
+        assert_eq!(agreement(plain(), present), [format!("{content} differs")]);
+        assert_eq!(agreement(plain(), linked), [format!("{content} differs")]);
     }
 }

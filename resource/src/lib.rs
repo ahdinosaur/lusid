@@ -194,7 +194,16 @@ impl Display for ResourceParams {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// An atom: one indivisible thing lusid holds to a wanted state.
+///
+/// Two atoms are equal when they ask the same of the machine and reach it
+/// the same way, which is every field equal: the state, each value, the
+/// source of what a file holds as it is spelled, a list in its order, and
+/// `sudo`. Two atoms of one [key](AtomKey) that are not equal are a plan
+/// mistake, since one thing cannot be held to two wants. A field that is
+/// neither what an item asks nor how it is reached does not belong in an
+/// atom.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Resource {
     Apt(AptResource),
     AptRepo(AptRepoResource),

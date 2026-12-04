@@ -63,9 +63,9 @@ use std::collections::HashMap;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD_NO_PAD;
 use lusid_operation::Operation;
-use lusid_plan::{PlanMeta, PlanTree};
+use lusid_plan::{PlanMeta, PlanPath, PlanTree};
 pub use lusid_resource::ChangeKind;
-use lusid_resource::{Resource, ResourceChange, ResourceParams, ResourceState};
+use lusid_resource::{AtomKey, Resource, ResourceChange, ResourceParams, ResourceState};
 use lusid_tree::Tree;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
@@ -82,7 +82,7 @@ pub use reader::{StreamError, StreamReader};
 /// before would misread or refuse: an event added, or an event or a field
 /// renamed, removed or given another meaning. A [`StreamReader`] refuses an
 /// event it does not know, and skips a field it does not know.
-pub const STREAM_VERSION: u32 = 2;
+pub const STREAM_VERSION: u32 = 3;
 
 /// One line of the stream: an event, and its place in the run's stream.
 ///
@@ -315,6 +315,17 @@ pub enum RunErrorKind {
         span: Option<SourceSpan>,
     },
 
+    /// Two or more items declare one thing and want different things for
+    /// it. `key` is the key their atoms share, and `places` holds every
+    /// item that declares an atom of that key, in the plan's order, those
+    /// that agree with another among them. Two items of one path are two
+    /// places, so a duplicate id whose items differ on a key ends as this
+    /// kind, ahead of [`Self::Dependencies`]. Nothing was probed.
+    KeyConflict {
+        key: AtomKey,
+        places: Vec<ConflictPlace>,
+    },
+
     /// The plan's `requires` and `required_by` do not make an order: a
     /// cycle, a duplicate id, or a reference to an id that is not there.
     Dependencies,
@@ -342,6 +353,17 @@ pub enum RunErrorKind {
     /// The worker's own environment is wrong: its directories, the system
     /// it inspects, its parameters, or the pipes it reads and writes.
     Environment,
+}
+
+/// One item of a [`RunErrorKind::KeyConflict`]: its path, and the plan
+/// file it is declared in, named as the worker sees it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConflictPlace {
+    /// The item's path.
+    pub path: PlanPath,
+    /// The plan file the item stands in, named as [`RunErrorKind::Plan`]
+    /// names its file.
+    pub file: String,
 }
 
 /// A stretch of a source file, from `start` up to `end`, which is the
@@ -2273,6 +2295,27 @@ mod tests {
                     },
                 },
                 r#"{"RunEnded":{"Failed":{"error":{"kind":"Plan","file":"/project/plan.lusid","span":null,"message":"bad"}}}}"#,
+            ),
+            (
+                RunEnding::Failed {
+                    error: RunError {
+                        kind: RunErrorKind::KeyConflict {
+                            key: "file.mode:/etc/motd".parse().unwrap(),
+                            places: vec![
+                                ConflictPlace {
+                                    path: "motd".parse().unwrap(),
+                                    file: "/project/plan.lusid".into(),
+                                },
+                                ConflictPlace {
+                                    path: "web/motd".parse().unwrap(),
+                                    file: "/project/web.lusid".into(),
+                                },
+                            ],
+                        },
+                        message: "bad".into(),
+                    },
+                },
+                r#"{"RunEnded":{"Failed":{"error":{"kind":"KeyConflict","key":"file.mode:/etc/motd","places":[{"path":"motd","file":"/project/plan.lusid"},{"path":"web/motd","file":"/project/web.lusid"}],"message":"bad"}}}}"#,
             ),
             (
                 RunEnding::Failed {

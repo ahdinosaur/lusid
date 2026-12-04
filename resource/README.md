@@ -29,9 +29,10 @@ Every atom has a key, an [`AtomKey`](./src/key.rs): its resource type, what name
    - A name that can be two things on one machine takes a `Scope`.
    - Each atom beyond the thing itself takes an aspect.
    - A location comes from a `target-path` field, which is spelled one way.
-4. Add a variant to each of: `ResourceParams`, `Resource`, `ResourceState`, `ResourceStateError`, `ResourceChange`.
-5. Thread it through the match arms in `src/lib.rs`, `Resource::key` among them.
-6. Register the module in [`lusid-plan`](../plan) so plans can reference `@resource/<id>`.
+4. Derive `PartialEq` and `Eq` on its atom, with a test beside the key's that holds when two atoms of one key agree. Two atoms of one key that are not equal are a key conflict, so an atom holds only what its item asks and how the thing is reached.
+5. Add a variant to each of: `ResourceParams`, `Resource`, `ResourceState`, `ResourceStateError`, `ResourceChange`.
+6. Thread it through the match arms in `src/lib.rs`, `Resource::key` among them.
+7. Register the module in [`lusid-plan`](../plan) so plans can reference `@resource/<id>`.
 
 ## Notes
 

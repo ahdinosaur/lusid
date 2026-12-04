@@ -178,7 +178,8 @@ impl ResourceType for Secret {
 #[cfg(test)]
 mod key_tests {
     use super::*;
-    use crate::key::written_keys;
+    use crate::ResourceParams;
+    use crate::key::{agreement, written_keys};
 
     /// A secret's atoms are file atoms, so the file a secret writes and a
     /// file an `@resource/file` item writes at one location have one key.
@@ -201,5 +202,53 @@ mod key_tests {
                 "file.group:/etc/myapp/token",
             ]
         );
+    }
+
+    /// A secret's atoms are file atoms, so they agree as a file's do, and a
+    /// secret and a file at one location never agree on what it holds.
+    #[test]
+    fn two_secret_atoms_of_one_key_agree_on_one_secret_one_value_and_one_sudo() {
+        let secret = |name: &str, mode, sudo| {
+            ResourceParams::Secret(SecretParams {
+                name: name.into(),
+                path: FilePath::new("/etc/myapp/token"),
+                mode,
+                user: None,
+                group: None,
+                sudo,
+            })
+        };
+        let plain = || secret("api_token", None, false);
+        let content = "file:/etc/myapp/token";
+        let mode = "file.mode:/etc/myapp/token";
+
+        assert_eq!(
+            agreement(plain(), plain()),
+            [format!("{content} agrees"), format!("{mode} agrees")]
+        );
+        assert_eq!(
+            agreement(plain(), secret("other_token", None, false)),
+            [format!("{content} differs"), format!("{mode} agrees")]
+        );
+        assert_eq!(
+            agreement(
+                plain(),
+                secret("api_token", Some(FileMode::new(0o640)), false)
+            ),
+            [format!("{content} agrees"), format!("{mode} differs")]
+        );
+        assert_eq!(
+            agreement(plain(), secret("api_token", None, true)),
+            [format!("{content} differs"), format!("{mode} differs")]
+        );
+
+        let file = ResourceParams::File(crate::file::FileParams::Present {
+            path: FilePath::new("/etc/myapp/token"),
+            mode: None,
+            user: None,
+            group: None,
+            sudo: false,
+        });
+        assert_eq!(agreement(plain(), file), [format!("{content} differs")]);
     }
 }

@@ -26,6 +26,7 @@ use rimu::{Span, Spanned, Value};
 use std::{path::PathBuf, string::FromUtf8Error};
 use thiserror::Error;
 
+mod conflict;
 mod eval;
 mod id;
 mod load;
@@ -35,6 +36,7 @@ mod path;
 mod resource;
 mod tree;
 
+pub use crate::conflict::{ItemPlace, KeyConflict, atoms_by_key, check_keys};
 pub use crate::id::{ItemAtom, PlanId, PlanNodeId, SubItemScope};
 pub use crate::path::{ItemId, ItemIdError, PlanPath, PlanPathError};
 pub use crate::tree::*;

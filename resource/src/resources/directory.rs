@@ -175,7 +175,7 @@ impl Display for DirectoryParams {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DirectoryResource {
     Sourced {
         source: FilePath,
@@ -1239,7 +1239,8 @@ mod keep_only_parse_tests {
 #[cfg(test)]
 mod key_tests {
     use super::*;
-    use crate::key::written_keys;
+    use crate::ResourceParams;
+    use crate::key::{agreement, written_keys};
 
     fn span() -> Span {
         Span::new(rimu::SourceId::empty(), 0, 0)
@@ -1294,5 +1295,81 @@ mod key_tests {
             sudo: false,
         };
         assert_eq!(written_keys::<Directory>(absent), ["directory:/srv/www"]);
+    }
+
+    #[test]
+    fn two_directory_atoms_of_one_key_agree_on_one_state_one_value_and_one_sudo() {
+        let path = || FilePath::new("/srv/www");
+        let present = |mode, keep_only: &[&str], sudo| {
+            ResourceParams::Directory(DirectoryParams::Present {
+                path: path(),
+                mode: Some(FileMode::new(mode)),
+                user: None,
+                group: None,
+                keep_only: Some(keep_only.iter().map(|entry| entry.to_string()).collect()),
+                sudo,
+            })
+        };
+        let sourced = |source: &str| {
+            ResourceParams::Directory(DirectoryParams::Sourced {
+                source: FilePath::new(source),
+                source_span: span(),
+                path: path(),
+                mode: None,
+                user: None,
+                group: None,
+                sudo: false,
+            })
+        };
+        let plain = || present(0o755, &["a", "b"], false);
+
+        assert_eq!(
+            agreement(plain(), plain()),
+            [
+                "directory:/srv/www agrees",
+                "directory.keep-only:/srv/www agrees",
+                "directory.mode:/srv/www agrees",
+            ]
+        );
+        // Each aspect is an atom of its own, so only the one that is asked
+        // two ways differs.
+        assert_eq!(
+            agreement(plain(), present(0o700, &["a", "b"], false)),
+            [
+                "directory:/srv/www agrees",
+                "directory.keep-only:/srv/www agrees",
+                "directory.mode:/srv/www differs",
+            ]
+        );
+        // A list is compared as it is written, its order included.
+        assert_eq!(
+            agreement(plain(), present(0o755, &["b", "a"], false)),
+            [
+                "directory:/srv/www agrees",
+                "directory.keep-only:/srv/www differs",
+                "directory.mode:/srv/www agrees",
+            ]
+        );
+        // `sudo` is how each atom is reached, and two ways are no one way.
+        assert_eq!(
+            agreement(plain(), present(0o755, &["a", "b"], true)),
+            [
+                "directory:/srv/www differs",
+                "directory.keep-only:/srv/www differs",
+                "directory.mode:/srv/www differs",
+            ]
+        );
+        assert_eq!(
+            agreement(plain(), sourced("/plan/www")),
+            ["directory:/srv/www differs"]
+        );
+        assert_eq!(
+            agreement(sourced("/plan/www"), sourced("/plan/other")),
+            ["directory:/srv/www differs"]
+        );
+        assert_eq!(
+            agreement(sourced("/plan/www"), sourced("/plan/www")),
+            ["directory:/srv/www agrees"]
+        );
     }
 }

@@ -207,7 +207,7 @@ impl Display for PodmanComposeParams {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PodmanComposeResource {
     Present {
         project: String,
@@ -1175,7 +1175,8 @@ mod tests {
 #[cfg(test)]
 mod key_tests {
     use super::*;
-    use crate::key::written_keys;
+    use crate::ResourceParams;
+    use crate::key::{agreement, written_keys};
 
     fn span() -> Span {
         Span::new(rimu::SourceId::empty(), 0, 0)
@@ -1206,5 +1207,41 @@ mod key_tests {
         assert_eq!(written_keys::<PodmanCompose>(absent(false)), user);
         assert_eq!(written_keys::<PodmanCompose>(present(true)), root);
         assert_eq!(written_keys::<PodmanCompose>(absent(true)), root);
+    }
+
+    #[test]
+    fn two_podman_compose_atoms_of_one_key_agree_on_one_state_and_one_set_of_files() {
+        let present = |file: &str, config_hash: &str| {
+            ResourceParams::PodmanCompose(PodmanComposeParams::Present {
+                project: "blog".into(),
+                project_span: span(),
+                files: vec![FilePath::new(file)],
+                files_spans: vec![span()],
+                working_dir: FilePath::new("/plan"),
+                working_dir_span: span(),
+                env_file: None,
+                env_file_span: None,
+                config_hash: Some(config_hash.repeat(64)),
+                sudo: false,
+            })
+        };
+        let absent = ResourceParams::PodmanCompose(PodmanComposeParams::Absent {
+            project: "blog".into(),
+            project_span: span(),
+            sudo: false,
+        });
+        let plain = || present("/plan/compose.yaml", "0");
+        let key = "podman-compose@user:blog";
+        assert_eq!(agreement(plain(), plain()), [format!("{key} agrees")]);
+        assert_eq!(
+            agreement(plain(), present("/plan/other.yaml", "0")),
+            [format!("{key} differs")]
+        );
+        // The hash is of what the files hold as the plan is read.
+        assert_eq!(
+            agreement(plain(), present("/plan/compose.yaml", "1")),
+            [format!("{key} differs")]
+        );
+        assert_eq!(agreement(plain(), absent), [format!("{key} differs")]);
     }
 }

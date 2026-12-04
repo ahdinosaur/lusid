@@ -66,7 +66,7 @@ impl Display for GroupParams {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GroupResource {
     Present {
         name: String,
@@ -425,7 +425,8 @@ async fn get_group_entry(name: &str) -> Result<Option<GroupEntry>, GroupStateErr
 #[cfg(test)]
 mod key_tests {
     use super::*;
-    use crate::key::written_keys;
+    use crate::ResourceParams;
+    use crate::key::{agreement, written_keys};
 
     #[test]
     fn a_group_atom_s_key_is_the_group_s_name() {
@@ -440,5 +441,33 @@ mod key_tests {
         };
         assert_eq!(written_keys::<Group>(present), ["group:deploy"]);
         assert_eq!(written_keys::<Group>(absent), ["group:deploy"]);
+    }
+
+    #[test]
+    fn two_group_atoms_of_one_name_agree_on_one_state_one_gid_and_one_list_of_users() {
+        let present = |gid, users: &[&str]| {
+            ResourceParams::Group(GroupParams::Present {
+                name: "deploy".into(),
+                gid: Some(gid),
+                system: None,
+                append_users: Some(users.iter().map(|user| user.to_string()).collect()),
+            })
+        };
+        let absent = ResourceParams::Group(GroupParams::Absent {
+            name: "deploy".into(),
+        });
+        let plain = || present(1500, &["alice"]);
+        assert_eq!(agreement(plain(), plain()), ["group:deploy agrees"]);
+        assert_eq!(
+            agreement(plain(), present(1501, &["alice"])),
+            ["group:deploy differs"]
+        );
+        // Two items that each append a user to one group ask two things of
+        // it: the lists are not joined.
+        assert_eq!(
+            agreement(plain(), present(1500, &["bob"])),
+            ["group:deploy differs"]
+        );
+        assert_eq!(agreement(plain(), absent), ["group:deploy differs"]);
     }
 }

@@ -5,7 +5,9 @@
 //! passes that line through. The two are told apart by how they start: the
 //! renderer's line starts with `run `, the worker's with its timestamp.
 
-use crate::harness::{FAILING_PROBE_PLAN, NO_SUCH_PROGRAM, Run, ScratchProject, directory_plan};
+use crate::harness::{
+    FAILING_PROBE_PLAN, NO_SUCH_PROGRAM, Run, ScratchProject, directory_plan, final_line,
+};
 
 /// A plan whose one command exits non-zero, and needs no root: the probe
 /// says "not installed", so the apply runs `install`.
@@ -20,18 +22,6 @@ setup: (params, system) =>
       is_installed: "false"
       install: "exit 1"
 "#;
-
-/// The renderer's own line for the final event. Panics unless `run` printed
-/// exactly one.
-fn final_line(run: &Run) -> &str {
-    let lines: Vec<&str> = run
-        .stderr
-        .lines()
-        .filter(|line| line.starts_with("run "))
-        .collect();
-    assert_eq!(lines.len(), 1, "one line for the final event: {run}");
-    lines[0]
-}
 
 /// The worker's own log line for a failed run's error, which carries
 /// `message` too. Panics unless `run` passed one through.

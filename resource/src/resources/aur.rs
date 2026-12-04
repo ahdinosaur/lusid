@@ -46,7 +46,7 @@ impl Display for AurParams {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AurResource {
     pub package: String,
 }
@@ -215,7 +215,8 @@ impl ResourceType for Aur {
 #[cfg(test)]
 mod key_tests {
     use super::*;
-    use crate::key::written_keys;
+    use crate::ResourceParams;
+    use crate::key::{agreement, written_keys};
 
     #[test]
     fn an_aur_atom_s_key_is_its_package() {
@@ -228,5 +229,18 @@ mod key_tests {
             packages: vec!["curl".into(), "git".into()],
         };
         assert_eq!(written_keys::<Aur>(packages), ["aur:curl", "aur:git"]);
+    }
+
+    /// An aur atom is its package and nothing more, so two of one key are
+    /// always equal.
+    #[test]
+    fn two_aur_atoms_of_one_package_always_agree() {
+        let one = ResourceParams::Aur(AurParams::Package {
+            package: "curl".into(),
+        });
+        let other = ResourceParams::Aur(AurParams::Packages {
+            packages: vec!["git".into(), "curl".into()],
+        });
+        assert_eq!(agreement(one, other), ["aur:curl agrees"]);
     }
 }

@@ -32,7 +32,7 @@ The examples below show the `event` alone.
 The first line of every stream is the version:
 
 ```json
-{"seq":0,"event":{"StreamVersion":{"version":2}}}
+{"seq":0,"event":{"StreamVersion":{"version":3}}}
 ```
 
 `version` is [`STREAM_VERSION`](src/lib.rs), a whole number. It goes up by
@@ -76,6 +76,9 @@ Outline:
    has it.
 1. `ResourceParams { resource_params: PlanTree<ResourceParams> }` - the plan
    tree with typed params filled in.
+
+   A plan in which two items want different things for one key goes from
+   here to the final event (5), whose error is a `KeyConflict`.
 2. `ResourcesStart` / `ResourcesNode { index: 0, tree: PlanTree<Resource> }`
    / `ResourcesComplete` carrying the full atoms tree, one leaf per resource
    atom.
@@ -148,6 +151,7 @@ Outline:
    | `kind` | The error |
    | --- | --- |
    | `Plan` | The plan did not load, evaluate or validate. `file` and `span` beside `kind` say where, see below. |
+   | `KeyConflict` | Two or more items declare one thing and want different things for it. `key` and `places` beside `kind` say which, see below. |
    | `Dependencies` | `requires` and `required_by` make no order: a cycle, a duplicate id, or an id that is not there. |
    | `Secrets` | The secrets could not be loaded or decrypted. |
    | `HostPath` | A host-path source is missing or of the wrong type. |
@@ -174,6 +178,24 @@ Outline:
      the next line.
    - `span` is `null` for an error that points nowhere in the file, as when
      the file cannot be read. `file` is always there.
+
+   A key conflict names the key and every item that declares it:
+
+   ```json
+   {"kind":"KeyConflict","key":"file:/etc/motd","places":[{"path":"motd","file":"/project/plan.lusid"},{"path":"web/motd","file":"/project/web.lusid"}],"message":"..."}
+   ```
+
+   - `key` is the key the items' atoms share, in its
+     [written form](../docs/reference/resources.md#keys).
+   - `places` holds one entry for each atom of that key, in the plan's
+     order: the `path` of the item that declares it, and the plan `file` the
+     item stands in, named as a plan error's is. Items that agree with
+     another are among them, so there are two or more. Two items of one
+     path are two places: a duplicate id whose items differ on a key ends
+     as this kind, and as `Dependencies` where they agree.
+   - The `message` names the key and each place too.
+   - Nothing was probed: the conflict is found once the atoms are known, and
+     the tree of atoms is not sent.
 
    A stream that ends with no final event is a run whose worker could not
    write one: it panicked, was killed, or could not read its own command

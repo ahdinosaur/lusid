@@ -105,7 +105,7 @@ impl Display for PodmanParams {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PodmanResource {
     Present {
         name: String,
@@ -1225,7 +1225,8 @@ mod tests {
 #[cfg(test)]
 mod key_tests {
     use super::*;
-    use crate::key::written_keys;
+    use crate::ResourceParams;
+    use crate::key::{agreement, written_keys};
 
     /// A rootless container and a rootful one of the same name are two
     /// containers, so `sudo` is part of what names one.
@@ -1254,5 +1255,45 @@ mod key_tests {
         assert_eq!(written_keys::<Podman>(absent(false)), ["podman@user:redis"]);
         assert_eq!(written_keys::<Podman>(present(true)), ["podman:redis"]);
         assert_eq!(written_keys::<Podman>(absent(true)), ["podman:redis"]);
+    }
+
+    #[test]
+    fn two_podman_atoms_of_one_key_agree_on_one_state_and_one_container() {
+        let present = |image: &str, env: &[&str], running| {
+            ResourceParams::Podman(PodmanParams::Present {
+                name: "redis".into(),
+                image: image.into(),
+                command: None,
+                env: Some(env.iter().map(|entry| entry.to_string()).collect()),
+                ports: None,
+                volumes: None,
+                restart_policy: None,
+                network: None,
+                running,
+                sudo: false,
+            })
+        };
+        let absent = ResourceParams::Podman(PodmanParams::Absent {
+            name: "redis".into(),
+            sudo: false,
+        });
+        let image = "docker.io/redis:7";
+        let plain = || present(image, &["A=1", "B=2"], None);
+        let key = "podman@user:redis";
+        assert_eq!(agreement(plain(), plain()), [format!("{key} agrees")]);
+        assert_eq!(
+            agreement(plain(), present("docker.io/redis:8", &["A=1", "B=2"], None)),
+            [format!("{key} differs")]
+        );
+        // A list is compared as it is written, its order included.
+        assert_eq!(
+            agreement(plain(), present(image, &["B=2", "A=1"], None)),
+            [format!("{key} differs")]
+        );
+        assert_eq!(
+            agreement(plain(), present(image, &["A=1", "B=2"], Some(false))),
+            [format!("{key} differs")]
+        );
+        assert_eq!(agreement(plain(), absent), [format!("{key} differs")]);
     }
 }

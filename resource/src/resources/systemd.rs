@@ -53,7 +53,7 @@ impl Display for SystemdParams {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SystemdResource {
     pub name: String,
     pub enabled: bool,
@@ -346,7 +346,8 @@ fn parse_unit_file_state(state: &str) -> Result<bool, SystemdStateError> {
 #[cfg(test)]
 mod key_tests {
     use super::*;
-    use crate::key::written_keys;
+    use crate::ResourceParams;
+    use crate::key::{agreement, written_keys};
 
     /// The system's units and those of a user's own instance are two sets,
     /// so one name in each is two keys. The name is taken as it is written.
@@ -373,6 +374,31 @@ mod key_tests {
         assert_eq!(
             written_keys::<Systemd>(unit("nginx", None)),
             ["systemd:nginx"]
+        );
+    }
+
+    #[test]
+    fn two_systemd_atoms_of_one_key_agree_on_enabled_and_on_active() {
+        let unit = |enabled, active| {
+            ResourceParams::Systemd(SystemdParams {
+                name: "nginx.service".into(),
+                enabled,
+                active,
+                user: None,
+            })
+        };
+        let key = "systemd:nginx.service";
+        assert_eq!(
+            agreement(unit(Some(true), Some(true)), unit(Some(true), Some(true))),
+            [format!("{key} agrees")]
+        );
+        assert_eq!(
+            agreement(unit(Some(true), Some(true)), unit(Some(false), Some(true))),
+            [format!("{key} differs")]
+        );
+        assert_eq!(
+            agreement(unit(Some(true), Some(true)), unit(Some(true), Some(false))),
+            [format!("{key} differs")]
         );
     }
 }

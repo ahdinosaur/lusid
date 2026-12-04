@@ -99,7 +99,7 @@ impl Display for FlatpakParams {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FlatpakResource {
     Present {
         name: String,
@@ -441,7 +441,8 @@ mod tests {
 #[cfg(test)]
 mod key_tests {
     use super::*;
-    use crate::key::written_keys;
+    use crate::ResourceParams;
+    use crate::key::{agreement, written_keys};
 
     /// The system's installation and the user's are two sets of apps, so
     /// one name in each is two keys.
@@ -464,5 +465,41 @@ mod key_tests {
         assert_eq!(written_keys::<Flatpak>(absent(None)), system);
         assert_eq!(written_keys::<Flatpak>(present(Some(true))), user);
         assert_eq!(written_keys::<Flatpak>(absent(Some(true))), user);
+    }
+
+    #[test]
+    fn two_flatpak_atoms_of_one_key_agree_on_one_state_and_one_remote() {
+        let present = |remote: Option<&str>| {
+            ResourceParams::Flatpak(FlatpakParams::Present {
+                name: "org.signal.Signal".into(),
+                remote: remote.map(Into::into),
+                user: None,
+            })
+        };
+        let absent = |delete_data| {
+            ResourceParams::Flatpak(FlatpakParams::Absent {
+                name: "org.signal.Signal".into(),
+                user: None,
+                delete_data,
+            })
+        };
+        let key = "flatpak:org.signal.Signal";
+        // A field left out is the default written out.
+        assert_eq!(
+            agreement(present(None), present(Some(DEFAULT_REMOTE))),
+            [format!("{key} agrees")]
+        );
+        assert_eq!(
+            agreement(present(None), present(Some("flathub-beta"))),
+            [format!("{key} differs")]
+        );
+        assert_eq!(
+            agreement(present(None), absent(None)),
+            [format!("{key} differs")]
+        );
+        assert_eq!(
+            agreement(absent(None), absent(Some(true))),
+            [format!("{key} differs")]
+        );
     }
 }

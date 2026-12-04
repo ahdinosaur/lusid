@@ -119,6 +119,10 @@ A `requires: [resource-id]` waits for both the resource's own operations *and* i
 
 ## Causality IDs must be unique
 
-An `id` must be unique among the items of one plan file, in one call of it. Two items of one file with the same `id` are an error before anything is applied. The same `id` may appear in another plan file, and in two calls of one nested plan, since each call's own `id` tells its items apart. `requires` and `required_by` name an `id` of the same plan file, in the same call. What an `id` may hold is on the [plan syntax](../reference/plan-syntax.md#what-an-id-may-hold) page.
+An `id` must be unique among the items of one plan file, in one call of it. Two items of one file with the same `id` are an error before anything is applied: a dependency error, or a [key conflict](./plans.md#two-items-one-thing) that names the `id` twice where the two also want different things for one thing. The same `id` may appear in another plan file, and in two calls of one nested plan, since each call's own `id` tells its items apart. `requires` and `required_by` name an `id` of the same plan file, in the same call. What an `id` may hold is on the [plan syntax](../reference/plan-syntax.md#what-an-id-may-hold) page.
 
 If you find yourself wanting the same id twice in one file, you probably want a single shared `@resource/*` upstream both depend on.
+
+## One thing, declared twice
+
+An `id` names an item. What the item manages is named by its atoms' [keys](../reference/resources.md#keys). Two items with two ids may manage one thing, and then they [must agree on it](./plans.md#two-items-one-thing): where they want different things for it, the run ends as a key conflict before the epochs are computed, so before any resource is probed.

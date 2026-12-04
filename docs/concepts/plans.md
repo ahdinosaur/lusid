@@ -111,6 +111,25 @@ Every item in the `setup` list declares a `module` and an `id`, and can carry th
 
 An item with no `id` is a plan error that names the plan file and the item's place. `requires` / `required_by` shape the [dependency graph](./dependencies.md). `on_change` declares [hooks](./dependencies.md#on_change-hooks).
 
+## Two items, one thing
+
+Two items may manage one thing: the same file, the same package, the same unit. They can stand in one plan file or in two, as when two nested plans each need one directory.
+
+- Where they agree on the thing, the plan applies.
+- Where they want different things for it, the run ends as a key conflict that names both items, before any resource is probed or changed. One thing cannot be held to two wants.
+
+```yaml
+- module: "@resource/file"
+  id: "motd"
+  params: { state: "sourced", source: "./motd", path: "/etc/motd" }
+
+- module: "@resource/file"
+  id: "banner"
+  params: { state: "sourced", source: "./banner", path: "/etc/motd" }   # key conflict
+```
+
+lusid tells that two items manage one thing by their atoms' [keys](../reference/resources.md#keys). What agreeing means for each resource type is on the [resources reference](../reference/resources.md#two-items-one-key).
+
 ## Idempotence
 
 Re-applying is always safe. See [Resources](./resources.md#resources-are-idempotent) for how.

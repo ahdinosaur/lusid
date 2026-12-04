@@ -13,16 +13,16 @@ use std::path::PathBuf;
 use std::sync::LazyLock;
 
 use lusid_apply_stdio::{
-    AckAction, AppUpdate, ChangeLabel, EpochSummary, Phase, RunEnding, RunError, RunErrorKind,
-    STREAM_VERSION, Sequenced, SourcePosition, SourceSpan,
+    AckAction, AppUpdate, ChangeLabel, ConflictPlace, EpochSummary, Phase, RunEnding, RunError,
+    RunErrorKind, STREAM_VERSION, Sequenced, SourcePosition, SourceSpan,
 };
 use lusid_causality::{EpochError, compute_epochs};
 use lusid_ctx::{Context, ContextError};
 use lusid_operation::{Operation, OperationApplyError};
 use lusid_params::ParamsContext;
 use lusid_plan::{
-    self, PlanError, PlanFlatTree, PlanFlatTreeNode, PlanId, PlanMeta, PlanNodeId, PlanTree,
-    SubItemScope, item_atoms, map_plan_subitems, plan,
+    self, KeyConflict, PlanError, PlanFlatTree, PlanFlatTreeNode, PlanId, PlanMeta, PlanNodeId,
+    PlanTree, SubItemScope, check_keys, item_atoms, map_plan_subitems, plan,
 };
 use lusid_resource::{
     HostPathValidationError, Resource, ResourceChangeTrait, ResourcePrepareError,
@@ -64,9 +64,10 @@ pub struct ApplyOptions {
     pub secrets_dir: Option<PathBuf>,
     pub guest_mode: bool,
     /// Short-circuit after planning + validation: parse the plan, expand
-    /// resource params, validate host-paths, build the atoms tree, and run
-    /// `compute_epochs` to catch cyclic dependencies. No probes, no changes,
-    /// no operations. Emits `ResourceParams`, `ResourcesStart`, `ResourcesNode`,
+    /// resource params, validate host-paths, build the atoms tree, hold
+    /// that atoms of one key agree, and run `compute_epochs` to catch
+    /// cyclic dependencies. No probes, no changes, no operations. Emits
+    /// `ResourceParams`, `ResourcesStart`, `ResourcesNode`,
     /// `ResourcesComplete`, `PipelineInfo` and the final event, and exits
     /// without running the per-epoch loop.
     pub parse_only: bool,
@@ -106,6 +107,11 @@ pub enum ApplyError {
 
     #[error(transparent)]
     Plan(#[from] PlanError),
+
+    /// Two or more items declare one thing and want different things for
+    /// it. Raised once the tree of atoms is built, before any probe.
+    #[error(transparent)]
+    KeyConflict(#[from] KeyConflict),
 
     #[error(transparent)]
     Epoch(#[from] EpochError<PlanNodeId>),
@@ -238,6 +244,17 @@ fn run_ending(
         | ApplyError::FlushStdout(_) => RunErrorKind::Environment,
 
         ApplyError::Plan(error) => plan_error_kind(error, plan_id, read_source),
+        ApplyError::KeyConflict(conflict) => RunErrorKind::KeyConflict {
+            key: conflict.key.clone(),
+            places: conflict
+                .places
+                .iter()
+                .map(|place| ConflictPlace {
+                    path: place.path.clone(),
+                    file: place.file(),
+                })
+                .collect(),
+        },
         ApplyError::Epoch(_) => RunErrorKind::Dependencies,
         ApplyError::Secrets(_) => RunErrorKind::Secrets,
         ApplyError::HostPathValidation(_) => RunErrorKind::HostPath,
@@ -467,6 +484,10 @@ async fn run(options: ApplyOptions) -> Result<bool, ApplyError> {
         .await?;
     let atoms_nested: PlanTree<Resource> = resources.into();
     debug!("Atoms tree: {atoms_nested:?}");
+
+    // Two items that manage one thing must agree on it. Checked before the
+    // tree is sent and the epochs are computed, so before any probe.
+    check_keys(&atoms_nested)?;
 
     emit(AppUpdate::ResourcesStart {}).await?;
     emit(AppUpdate::ResourcesNode {
@@ -1269,6 +1290,7 @@ mod tests {
     #[test]
     fn run_ending_gives_each_error_its_kind() {
         use lusid_operation::operations::file::FileApplyError;
+        use lusid_plan::ItemPlace;
         use lusid_resource::file::FileStateError;
         use lusid_resource::podman_compose::PodmanComposePrepareError;
 
@@ -1281,6 +1303,35 @@ mod tests {
                 RunErrorKind::Plan {
                     file: "/project/plan.lusid".into(),
                     span: None,
+                },
+            ),
+            (
+                KeyConflict {
+                    key: "file:/etc/motd".parse().unwrap(),
+                    places: vec![
+                        ItemPlace {
+                            path: "motd".parse().unwrap(),
+                            plan_id: plan_id.clone(),
+                        },
+                        ItemPlace {
+                            path: "web/motd".parse().unwrap(),
+                            plan_id: PlanId::Path(PathBuf::from("/project/web.lusid")),
+                        },
+                    ],
+                }
+                .into(),
+                RunErrorKind::KeyConflict {
+                    key: "file:/etc/motd".parse().unwrap(),
+                    places: vec![
+                        ConflictPlace {
+                            path: "motd".parse().unwrap(),
+                            file: "/project/plan.lusid".into(),
+                        },
+                        ConflictPlace {
+                            path: "web/motd".parse().unwrap(),
+                            file: "/project/web.lusid".into(),
+                        },
+                    ],
                 },
             ),
             (

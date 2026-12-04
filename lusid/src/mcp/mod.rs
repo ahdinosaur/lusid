@@ -342,7 +342,7 @@ enum NotSucceeded {
         worker_end(.worker.as_deref())
     )]
     Failed {
-        error: RunError,
+        error: Box<RunError>,
         #[source]
         worker: Option<Box<AppError>>,
     },
@@ -399,7 +399,7 @@ fn succeeded(events: &[AppUpdate], result: Result<(), AppError>) -> Result<(), N
             Err(NotSucceeded::AfterSuccess(Box::new(error)))
         }
         (Some(RunEnding::Failed { error }), result) => Err(NotSucceeded::Failed {
-            error: error.clone(),
+            error: Box::new(error.clone()),
             worker: result.err().map(Box::new),
         }),
         (Some(RunEnding::Aborted { resource_epoch }), result) => Err(NotSucceeded::Aborted {

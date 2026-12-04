@@ -22,6 +22,7 @@ use rmcp::{
     model::ProtocolVersion,
     service::{ClientLifecycleMode, RunningService},
 };
+use serde_json::Value;
 use tempfile::TempDir;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -30,6 +31,7 @@ use tokio::{
     time::timeout,
 };
 
+use lusid_apply_stdio::{AppUpdate, RunEnding, Sequenced};
 use lusid_system::{Arch, Hostname};
 
 /// How long one run of `lusid` may take before the harness ends it and
@@ -91,6 +93,12 @@ plan = "./plan.lusid"
     /// that plan to call as a nested plan.
     pub fn write_nested_plan(&self, name: &str, plan: &str) {
         fs::write(self.root().join(name), plan).expect("write the nested plan file");
+    }
+
+    /// Write `text` as the file `name` beside the project's plan file, for
+    /// a plan to take as a `host-path` source.
+    pub fn write_source(&self, name: &str, text: &str) {
+        fs::write(self.root().join(name), text).expect("write the source file");
     }
 
     /// The project's `lusid.toml`, as `lusid` names it in an error.
@@ -280,6 +288,59 @@ impl fmt::Display for Run {
             self.code, self.stdout, self.stderr
         )
     }
+}
+
+/// The lines `run` wrote on stdout, in order. Panics unless stdout is whole
+/// lines, each one JSON object that reads as an event with its sequence
+/// number.
+pub fn lines(run: &Run) -> Vec<Sequenced> {
+    assert!(
+        run.stdout.is_empty() || run.stdout.ends_with('\n'),
+        "stdout ends with a whole line: {run}"
+    );
+    run.stdout
+        .lines()
+        .map(|line| {
+            let value: Value = serde_json::from_str(line)
+                .unwrap_or_else(|error| panic!("{line:?} is not JSON ({error}): {run}"));
+            assert!(value.is_object(), "{line:?} is not a JSON object: {run}");
+            serde_json::from_value(value)
+                .unwrap_or_else(|error| panic!("{line:?} is not an event ({error}): {run}"))
+        })
+        .collect()
+}
+
+/// The events `run` wrote on stdout, in order.
+pub fn events(run: &Run) -> Vec<AppUpdate> {
+    lines(run).into_iter().map(|line| line.event).collect()
+}
+
+/// How the stream of `run` says the run ended: its last event, which is the
+/// only final event in it.
+pub fn ending(run: &Run) -> RunEnding {
+    let mut events = events(run);
+    let Some(AppUpdate::RunEnded(ending)) = events.pop() else {
+        panic!("the final event is the last line: {run}");
+    };
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, AppUpdate::RunEnded(_))),
+        "one final event: {run}"
+    );
+    ending
+}
+
+/// The renderer's own line for the final event. Panics unless `run` printed
+/// exactly one.
+pub fn final_line(run: &Run) -> &str {
+    let lines: Vec<&str> = run
+        .stderr
+        .lines()
+        .filter(|line| line.starts_with("run "))
+        .collect();
+    assert_eq!(lines.len(), 1, "one line for the final event: {run}");
+    lines[0]
 }
 
 /// A plan that holds the directory at `path` present, and manages nothing

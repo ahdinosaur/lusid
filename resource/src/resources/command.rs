@@ -109,13 +109,13 @@ impl Display for CommandParams {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CommandStatus {
     Install,
     Uninstall,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommandResource {
     pub status: CommandStatus,
     pub is_installed: Option<String>,
@@ -394,7 +394,8 @@ mod tests {
 #[cfg(test)]
 mod key_tests {
     use super::*;
-    use crate::key::written_keys;
+    use crate::ResourceParams;
+    use crate::key::{agreement, written_keys};
 
     /// [`written_keys`] declares its item at `web/item`. The commands and
     /// `sudo` have no part in the key.
@@ -414,5 +415,29 @@ mod key_tests {
         };
         assert_eq!(written_keys::<Command>(install), ["command:web/item"]);
         assert_eq!(written_keys::<Command>(uninstall), ["command:web/item"]);
+    }
+
+    /// Two command atoms have one key only where two items have one path,
+    /// which is an error of its own. They agree where every field is equal.
+    #[test]
+    fn two_command_atoms_of_one_path_agree_on_the_same_commands_run_the_same_way() {
+        let install = |install: &str, sudo| {
+            ResourceParams::Command(CommandParams::Install {
+                is_installed: Some("test -f /etc/foo".into()),
+                install: install.into(),
+                uninstall: None,
+                sudo,
+            })
+        };
+        let touch = || install("touch /etc/foo", false);
+        assert_eq!(agreement(touch(), touch()), ["command:web/item agrees"]);
+        assert_eq!(
+            agreement(touch(), install("touch /etc/bar", false)),
+            ["command:web/item differs"]
+        );
+        assert_eq!(
+            agreement(touch(), install("touch /etc/foo", true)),
+            ["command:web/item differs"]
+        );
     }
 }

@@ -12,9 +12,10 @@ Lusid takes a `.lusid` plan (written in the **Rimu** language), optionally a par
    - Or nested plans (module path) → recursively planned.
 3. Validates parameter schemas and values (with span/source error reporting).
 4. Expands ResourceParams into a tree of resource **atoms**. `on_change` operations stay on each plan-item branch's `PlanMeta::handlers`.
-5. Computes dependency **epochs** over the atom tree (topological layers via Kahn's algorithm).
-6. For each epoch in order: probe state for atoms in that epoch, compute changes, then pause for an operator ack (skipped with `--yes` or when the epoch is empty) before applying the change operations (change phase, `Phase::Change`), then applying `on_change` ops for any plan item whose last atom is in this epoch and which had at least one atom change (on-change phase, `Phase::OnChange`). Streams structured updates as JSON to stdout; reads `AckAction` JSON from stdin at each epoch boundary.
-7. The `lusid` CLI renders a TUI from those updates.
+5. Checks that atoms of one key agree (`check_keys` in `plan/src/conflict.rs`): two items that manage one thing and want different things for it end the run as a key conflict, before any probe.
+6. Computes dependency **epochs** over the atom tree (topological layers via Kahn's algorithm).
+7. For each epoch in order: probe state for atoms in that epoch, compute changes, then pause for an operator ack (skipped with `--yes` or when the epoch is empty) before applying the change operations (change phase, `Phase::Change`), then applying `on_change` ops for any plan item whose last atom is in this epoch and which had at least one atom change (on-change phase, `Phase::OnChange`). Streams structured updates as JSON to stdout; reads `AckAction` JSON from stdin at each epoch boundary.
+8. The `lusid` CLI renders a TUI from those updates.
 
 ## Principles
 
@@ -64,6 +65,7 @@ An atom's key (`AtomKey` in `resource/src/key.rs`) is its identity: what it is o
 
 - A new resource type gives its key, with a test that holds the key of each kind of atom it makes, and its row in that page's table. `resource/README.md` says what goes into one.
 - A written key always holds a `:`, which no `id` and no written path can. Keep it so: a selection and `requires` tell the three apart by their text.
+- Two atoms of one key must be equal, by the `PartialEq` every atom derives, or the run ends as a key conflict. So an atom holds what its item asks and how the thing is reached, and nothing else: a field that is neither would make two items that agree differ. A new resource type gets a test of when two of its atoms agree, and its row in that page's second table, under "Two items, one key".
 
 ### `state: "sourced"` vs `state: "linked"`
 

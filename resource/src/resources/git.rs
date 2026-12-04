@@ -54,7 +54,7 @@ impl Display for GitParams {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitResource {
     pub repo: String,
     pub path: FilePath,
@@ -602,7 +602,8 @@ mod tests {
 #[cfg(test)]
 mod key_tests {
     use super::*;
-    use crate::key::written_keys;
+    use crate::ResourceParams;
+    use crate::key::{agreement, written_keys};
 
     /// A checkout is keyed by where it is, whichever repository and
     /// version it is asked to hold.
@@ -616,5 +617,45 @@ mod key_tests {
             force: None,
         };
         assert_eq!(written_keys::<Git>(params), ["git:/home/me/dotfiles"]);
+    }
+
+    #[test]
+    fn two_git_atoms_of_one_location_agree_on_one_repo_one_version_and_one_way_to_update() {
+        let checkout = |repo: &str, version: &str, update, force| {
+            ResourceParams::Git(GitParams {
+                repo: repo.into(),
+                path: FilePath::new("/home/me/dotfiles"),
+                version: Some(version.into()),
+                update,
+                force,
+            })
+        };
+        let repo = "https://example.com/dotfiles.git";
+        let plain = || checkout(repo, "main", None, None);
+        let key = "git:/home/me/dotfiles";
+        // A field left out is the default written out.
+        assert_eq!(
+            agreement(plain(), checkout(repo, "main", Some(true), Some(false))),
+            [format!("{key} agrees")]
+        );
+        assert_eq!(
+            agreement(
+                plain(),
+                checkout("https://example.com/other.git", "main", None, None)
+            ),
+            [format!("{key} differs")]
+        );
+        assert_eq!(
+            agreement(plain(), checkout(repo, "v1", None, None)),
+            [format!("{key} differs")]
+        );
+        assert_eq!(
+            agreement(plain(), checkout(repo, "main", Some(false), None)),
+            [format!("{key} differs")]
+        );
+        assert_eq!(
+            agreement(plain(), checkout(repo, "main", None, Some(true))),
+            [format!("{key} differs")]
+        );
     }
 }

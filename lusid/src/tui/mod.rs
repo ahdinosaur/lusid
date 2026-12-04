@@ -76,6 +76,7 @@ use crate::worker::WorkerFailure;
 pub(crate) fn kind_word(kind: &RunErrorKind) -> &'static str {
     match kind {
         RunErrorKind::Plan { .. } => "plan",
+        RunErrorKind::KeyConflict { .. } => "key-conflict",
         RunErrorKind::Dependencies => "dependencies",
         RunErrorKind::Secrets => "secrets",
         RunErrorKind::HostPath => "host-path",
@@ -3185,7 +3186,9 @@ fn walk_branch_leaves<F: FnMut(&LeafState)>(
 mod tests {
     use std::path::PathBuf;
 
-    use lusid_apply_stdio::{AppUpdate, RunError, STREAM_VERSION, SourcePosition, SourceSpan};
+    use lusid_apply_stdio::{
+        AppUpdate, ConflictPlace, RunError, STREAM_VERSION, SourcePosition, SourceSpan,
+    };
     use lusid_operation::operations::file::FilePath;
     use lusid_plan::{PlanId, PlanMeta, PlanNodeId, PlanTree, SubItemScope};
     use lusid_resource::{
@@ -5439,6 +5442,36 @@ mod tests {
 
         let outcome = Err(TuiError::Worker(WorkerFailure::Exited { code: 1 }));
         assert_eq!(status_summary(&app, Some(&outcome)).0, status);
+    }
+
+    /// A key conflict has no one place: its message names each item, and
+    /// the header shows it under the kind's own word.
+    #[test]
+    fn status_shows_a_failed_run_after_a_key_conflict() {
+        let message = "items that declare file:/etc/motd want different things for it: \
+                       motd in /project/plan.lusid, web/motd in /project/web.lusid";
+        let app = app_ended(RunEnding::Failed {
+            error: RunError {
+                kind: RunErrorKind::KeyConflict {
+                    key: "file:/etc/motd".parse().unwrap(),
+                    places: vec![
+                        ConflictPlace {
+                            path: "motd".parse().unwrap(),
+                            file: "/project/plan.lusid".into(),
+                        },
+                        ConflictPlace {
+                            path: "web/motd".parse().unwrap(),
+                            file: "/project/web.lusid".into(),
+                        },
+                    ],
+                },
+                message: message.into(),
+            },
+        });
+
+        let (status, style) = status_summary(&app, None);
+        assert_eq!(status, format!("failed (key-conflict): {message}"));
+        assert_eq!(style.fg, Some(Color::Red));
     }
 
     #[test]

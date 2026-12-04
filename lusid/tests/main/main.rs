@@ -4,6 +4,7 @@
 mod final_event;
 mod harness;
 mod json_stream;
+mod key_conflict;
 mod local_apply;
 mod machines_list;
 mod mcp;

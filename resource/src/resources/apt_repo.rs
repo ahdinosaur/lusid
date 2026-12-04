@@ -199,7 +199,7 @@ impl Display for AptRepoParams {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AptRepoResource {
     pub name: String,
     pub sources_path: FilePath,
@@ -995,7 +995,8 @@ Signed-By: /etc/apt/keyrings/repo.asc
 #[cfg(test)]
 mod key_tests {
     use super::*;
-    use crate::key::written_keys;
+    use crate::ResourceParams;
+    use crate::key::{agreement, written_keys};
 
     #[test]
     fn an_apt_repo_atom_s_key_is_the_repository_s_name() {
@@ -1011,5 +1012,33 @@ mod key_tests {
             enabled: None,
         };
         assert_eq!(written_keys::<AptRepo>(params), ["apt-repo:docker"]);
+    }
+
+    #[test]
+    fn two_apt_repo_atoms_of_one_name_agree_on_one_source_and_one_signing_key() {
+        let repo = |suite: &str, key_url: &str| {
+            ResourceParams::AptRepo(AptRepoParams {
+                name: "docker".into(),
+                uris: vec!["https://download.docker.com/linux/debian".into()],
+                suites: vec![suite.into()],
+                components: vec!["stable".into()],
+                key_url: key_url.into(),
+                key_fingerprints: None,
+                types: None,
+                architectures: None,
+                enabled: None,
+            })
+        };
+        let key_url = "https://download.docker.com/linux/debian/gpg";
+        let trixie = || repo("trixie", key_url);
+        assert_eq!(agreement(trixie(), trixie()), ["apt-repo:docker agrees"]);
+        assert_eq!(
+            agreement(trixie(), repo("bookworm", key_url)),
+            ["apt-repo:docker differs"]
+        );
+        assert_eq!(
+            agreement(trixie(), repo("trixie", "https://example.com/gpg")),
+            ["apt-repo:docker differs"]
+        );
     }
 }

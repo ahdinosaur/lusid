@@ -108,8 +108,8 @@ async fn main() {
 }
 
 /// Map [`ApplyError`] to a process exit code. `1` means the plan or its
-/// declared targets are wrong (validation, cycles, missing secrets, bad
-/// host-paths, probe / apply failures); `2` means the operator's
+/// declared targets are wrong (validation, key conflicts, cycles, missing
+/// secrets, bad host-paths, probe / apply failures); `2` means the operator's
 /// environment is wrong (IO, context, system inspection, JSON parameters);
 /// `130` means the operator aborted the per-epoch confirm prompt (mirrors
 /// the SIGINT convention). Kept as an exhaustive `match` so new error
@@ -126,6 +126,7 @@ fn exit_code(error: &ApplyError) -> i32 {
         | ApplyError::FlushStdout(_) => 2,
 
         ApplyError::Plan(_)
+        | ApplyError::KeyConflict(_)
         | ApplyError::Epoch(_)
         | ApplyError::ResourceState { .. }
         | ApplyError::OperationApply { .. }

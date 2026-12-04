@@ -46,7 +46,7 @@ impl Display for PacmanParams {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PacmanResource {
     pub package: String,
 }
@@ -198,7 +198,8 @@ impl ResourceType for Pacman {
 #[cfg(test)]
 mod key_tests {
     use super::*;
-    use crate::key::written_keys;
+    use crate::ResourceParams;
+    use crate::key::{agreement, written_keys};
 
     #[test]
     fn a_pacman_atom_s_key_is_its_package() {
@@ -214,5 +215,18 @@ mod key_tests {
             written_keys::<Pacman>(packages),
             ["pacman:curl", "pacman:git"]
         );
+    }
+
+    /// A pacman atom is its package and nothing more, so two of one key
+    /// are always equal.
+    #[test]
+    fn two_pacman_atoms_of_one_package_always_agree() {
+        let one = ResourceParams::Pacman(PacmanParams::Package {
+            package: "curl".into(),
+        });
+        let other = ResourceParams::Pacman(PacmanParams::Packages {
+            packages: vec!["git".into(), "curl".into()],
+        });
+        assert_eq!(agreement(one, other), ["pacman:curl agrees"]);
     }
 }
