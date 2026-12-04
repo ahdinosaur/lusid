@@ -19,6 +19,7 @@ version: "0.1.0"
 
 setup: (params, system) =>
   - module: "@resource/command"
+    id: "fails"
     params:
       status: "install"
       is_installed: "false"
@@ -33,6 +34,7 @@ version: "0.1.0"
 
 setup: (params, system) =>
   - module: "@resource/command"
+    id: "noisy"
     params:
       status: "install"
       is_installed: "false"
@@ -318,18 +320,106 @@ fn json_stream_of_a_plan_mistake_ends_with_the_error_and_its_place() {
             project.plan_file().display().to_string(),
             "{args:?}: {run}"
         );
-        // The mistake is on line 7 of `directory_plan`, and its value
+        // The mistake is on line 8 of `directory_plan`, and its value
         // starts at column 14.
         assert_eq!(
             span.start,
             SourcePosition {
-                line: 7,
+                line: 8,
                 column: 14
             },
             "{args:?}: {run}"
         );
         assert!(error.message.contains("presnt"), "{args:?}: {run}");
     }
+}
+
+/// A plan whose one item declares no `id`. The item is the object from
+/// line 5, column 5.
+const ITEM_WITH_NO_ID_PLAN: &str = r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/command"
+    params:
+      status: "install"
+      is_installed: "true"
+      install: "true"
+"#;
+
+/// A plan whose one item calls the nested plan `nested.lusid` and declares
+/// no `id`. The item is the object from line 5, column 5.
+const CALL_WITH_NO_ID_PLAN: &str = r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "nested.lusid"
+"#;
+
+/// A nested plan with nothing wrong in it, for [`CALL_WITH_NO_ID_PLAN`] to
+/// call.
+const NESTED_PLAN: &str = r#"name: "nested"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/command"
+    id: "nothing"
+    params:
+      status: "install"
+      is_installed: "true"
+      install: "true"
+"#;
+
+/// Run `lusid` over `project` to apply, and to parse, and hold that each run
+/// exits non-zero with a final event that is a plan error naming an item
+/// with no `id` at line 5, column 5 of the project's plan file.
+fn assert_item_with_no_id_is_placed(project: &ScratchProject) {
+    for args in [
+        &["local", "apply", "-y", "--json"][..],
+        &["local", "parse", "--json"][..],
+    ] {
+        let run = project.lusid(args);
+
+        assert_eq!(run.code, Some(1), "{args:?}: {run}");
+        let RunEnding::Failed { error } = ending(&run) else {
+            panic!("{args:?}: the run ended failed: {run}");
+        };
+        assert!(error.message.contains("\"id\""), "{args:?}: {run}");
+        let RunErrorKind::Plan {
+            file,
+            span: Some(span),
+        } = error.kind
+        else {
+            panic!("{args:?}: a plan error with its place: {run}");
+        };
+        assert_eq!(
+            file,
+            project.plan_file().display().to_string(),
+            "{args:?}: {run}"
+        );
+        assert_eq!(
+            span.start,
+            SourcePosition { line: 5, column: 5 },
+            "{args:?}: {run}"
+        );
+    }
+}
+
+#[test]
+fn json_stream_of_a_plan_item_with_no_id_ends_with_a_plan_error_at_the_item() {
+    let project = ScratchProject::new();
+    project.write_plan(ITEM_WITH_NO_ID_PLAN);
+
+    assert_item_with_no_id_is_placed(&project);
+}
+
+#[test]
+fn json_stream_of_a_nested_plan_call_with_no_id_ends_with_a_plan_error_at_the_call() {
+    let project = ScratchProject::new();
+    project.write_plan(CALL_WITH_NO_ID_PLAN);
+    project.write_nested_plan("nested.lusid", NESTED_PLAN);
+
+    assert_item_with_no_id_is_placed(&project);
 }
 
 #[test]

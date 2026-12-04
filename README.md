@@ -53,6 +53,7 @@ version: "0.1.0"
 
 setup: (params, system) =>
   - module: "@resource/apt"
+    id: "tools"
     params:
       packages: ["curl", "git", "htop"]
 ```
@@ -125,6 +126,7 @@ params:
 
 setup: (params, system) =>
   - module: "@resource/file"
+    id: "gitconfig"
     params:
       state: "sourced"
       source: "./gitconfig"
@@ -136,6 +138,7 @@ setup: (params, system) =>
       package: "curl"
 
   - module: "@resource/command"
+    id: "ripgrep"
     params:
       status: "install"
       install: "curl -LO 'https://github.com/BurntSushi/ripgrep/releases/download/15.1.0/ripgrep_15.1.0-1_amd64.deb' && sudo dpkg -i ripgrep_15.1.0-1_amd64.deb && rm ripgrep_15.1.0-1_amd64.deb"

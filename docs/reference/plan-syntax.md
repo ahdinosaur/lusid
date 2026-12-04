@@ -14,6 +14,7 @@ params:
 
 setup: (params, system) =>
   - module: "@resource/file"
+    id: "hello"
     params:
       state: "sourced"
       source: "./hello.txt"
@@ -35,7 +36,7 @@ Each item in `setup`'s output list is an object:
 
 ```yaml
 - module: "@resource/apt"      # or "@operation/..." (inside on_change) or "./nested.lusid"
-  id: "install-nginx"          # optional; identifier other items can `requires:` against
+  id: "install-nginx"          # required; identifier other items can `requires:` against
   params:                      # optional; required if the module expects them
     package: "nginx"
   requires:                    # optional; ids of items this depends on
@@ -50,11 +51,13 @@ Each item in `setup`'s output list is an object:
 | Field | Where it's allowed |
 | --- | --- |
 | `module` | every item |
-| `id` | every item except those inside `on_change` |
+| `id` | every item except those inside `on_change`, and required on each |
 | `params` | every item, if the module accepts them |
 | `requires` | every item except those inside `on_change` |
 | `required_by` | every item except those inside `on_change` |
 | `on_change` | only on `@resource/*` items |
+
+An item with no `id` is an error that names the plan file and the item's place, a call of a nested plan included. An item of a nested plan names the nested plan's file. An `id` is unique among the items of one plan file, in one call of it, as the [dependencies](../concepts/dependencies.md#causality-ids-must-be-unique) page says.
 
 Any other field is an error that names it and points at its value, so `require:` written for `requires:` stops the plan instead of ordering nothing. The same holds inside `on_change`, where `id`, `requires` and `required_by` each have an error of their own.
 

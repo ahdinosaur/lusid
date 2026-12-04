@@ -16,6 +16,7 @@ params:           # optional - declares what params the plan accepts
 
 setup: (params, system) =>
   - module: "@resource/file"
+    id: "hello"
     params:
       state: "sourced"
       source: "./hello.txt"
@@ -80,21 +81,23 @@ A `module:` that isn't a `@resource/*` or `@operation/*` is resolved as a file p
 ```yaml
 setup: (params, system) =>
   - module: "./web-stack.lusid"
+    id: "web"
     params:
       domain: "example.com"
 
   - module: "./database.lusid"
+    id: "database"
 ```
 
 This is the composition mechanism - split a large machine config into per-role plans, share plans across machines.
 
-## Plan items: optional fields
+## Plan item fields
 
-Every item in the `setup` list can carry these fields:
+Every item in the `setup` list declares a `module` and an `id`, and can carry the other fields:
 
 ```yaml
 - module: "@resource/apt"
-  id: "install-nginx"           # label this item; others can `requires: ["install-nginx"]`
+  id: "install-nginx"           # required; others can `requires: ["install-nginx"]`
   params:
     package: "nginx"
   requires:                     # depend on other items by id
@@ -106,7 +109,7 @@ Every item in the `setup` list can carry these fields:
       params: { name: "nginx", action: "reload" }
 ```
 
-`requires` / `required_by` shape the [dependency graph](./dependencies.md). `on_change` declares [hooks](./dependencies.md#on_change-hooks).
+An item with no `id` is a plan error that names the plan file and the item's place. `requires` / `required_by` shape the [dependency graph](./dependencies.md). `on_change` declares [hooks](./dependencies.md#on_change-hooks).
 
 ## Idempotence
 

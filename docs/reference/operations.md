@@ -4,6 +4,7 @@ Operations are imperative actions invoked from a `@resource/*` plan item's `on_c
 
 ```yaml
 - module: "@resource/file"
+  id: "nginx-conf"
   params:
     path: "/etc/nginx/nginx.conf"
     source: "./nginx.conf"

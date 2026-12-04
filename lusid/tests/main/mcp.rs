@@ -71,6 +71,7 @@ version: "0.1.0"
 
 setup: (params, system) =>
   - module: "@resource/file"
+    id: "hello"
     params:
       state: "sourced"
       source: "./hello.txt"
@@ -115,6 +116,7 @@ setup: (params, system) =>
       state: "present"
       path: "{target}"
   - module: "@resource/directory"
+    id: "child"
     requires: ["parent"]
     params:
       state: "present"
@@ -145,7 +147,7 @@ fn directories_plan(project: &ScratchProject, count: usize) -> String {
         "name: \"scratch\"\nversion: \"0.1.0\"\n\nsetup: (params, system) =>\n".to_owned();
     for index in 0..count {
         plan.push_str(&format!(
-            "  - module: \"@resource/directory\"\n    params:\n      state: \"present\"\n      path: \"{}/d-{index:04}\"\n",
+            "  - module: \"@resource/directory\"\n    id: \"d-{index:04}\"\n    params:\n      state: \"present\"\n      path: \"{}/d-{index:04}\"\n",
             project.target().display()
         ));
     }
@@ -401,12 +403,14 @@ fn the_plan_tree_tool_returns_the_tree_of_a_scratch_plan_and_leaves_the_target_a
     let value = value(&result);
     assert_eq!(value["cut"], Value::Null, "{run}");
     // The stream's own tree, flat: the root, the plan's one item, and the
-    // item's one atom, each named by its index as the stream names it.
+    // item's one atom, each named by its index as the stream names it. The
+    // item carries its id, and the root none.
     let nodes = value["nodes"].as_array().expect("nodes is an array");
     assert_eq!(nodes.len(), 3, "{run}");
-    let branch = |index: usize, parent: Value| json!({ "index": index, "parent": parent, "meta": {}, "atom": null, "epoch": null });
-    assert_eq!(nodes[0], branch(0, Value::Null), "{run}");
-    assert_eq!(nodes[1], branch(1, json!(0)), "{run}");
+    let branch = |index: usize, parent: Value, meta: Value| json!({ "index": index, "parent": parent, "meta": meta, "atom": null, "epoch": null });
+    assert_eq!(nodes[0], branch(0, Value::Null, json!({})), "{run}");
+    let item_id = json!({ "id": { "PlanItem": { "item_id": "directory", "plan_id": { "Path": project.plan_file() } } } });
+    assert_eq!(nodes[1], branch(1, json!(0), item_id), "{run}");
     let atom = &nodes[2];
     assert_eq!(atom["index"], 2, "{run}");
     assert_eq!(atom["parent"], 1, "{run}");
@@ -442,9 +446,9 @@ fn a_plan_mistake_is_a_tool_error_with_the_message_the_file_and_the_place() {
     assert_eq!(result.is_error, Some(true), "{result:?}");
     assert_eq!(result.structured_content, None, "{result:?}");
     let message = text(&result);
-    // The mistake is on line 7 of `directory_plan`, and its value starts
+    // The mistake is on line 8 of `directory_plan`, and its value starts
     // at column 14.
-    let place = format!("{}:7:14: ", project.plan_file().display());
+    let place = format!("{}:8:14: ", project.plan_file().display());
     assert!(
         message.starts_with("the run failed (plan): ") && message.contains(&place),
         "the error names the file and the place: {message:?}"

@@ -6,6 +6,7 @@ When a resource changes, you often want something else to happen - reload a serv
 
 ```yaml
 - module: "@resource/file"
+  id: "nginx-conf"
   params:
     path: "/etc/nginx/nginx.conf"
     source: "./nginx.conf"
@@ -46,12 +47,14 @@ If ten resources in the same epoch each declare `on_change: reload nginx`, all t
 
 ```yaml
 - module: "@resource/file"
+  id: "site-a"
   params: { path: "/etc/nginx/conf.d/site-a.conf", source: "./a.conf", state: "sourced" }
   on_change:
     - module: "@operation/systemd"
       params: { name: "nginx", action: "reload" }
 
 - module: "@resource/file"
+  id: "site-b"
   params: { path: "/etc/nginx/conf.d/site-b.conf", source: "./b.conf", state: "sourced" }
   on_change:
     - module: "@operation/systemd"
@@ -66,6 +69,7 @@ Two file edits, one reload.
 
 ```yaml
 - module: "@resource/file"
+  id: "backup-cron"
   params: { path: "/etc/cron.d/backup", source: "./backup.cron", state: "sourced" }
   on_change:
     - module: "@operation/command"
@@ -76,6 +80,7 @@ Two file edits, one reload.
 
 ```yaml
 - module: "@resource/apt"
+  id: "postfix"
   params:
     package: "postfix"
   on_change:

@@ -12,10 +12,12 @@ Install Debian/Ubuntu packages.
 
 ```yaml
 - module: "@resource/apt"
+  id: "nginx"
   params:
     package: "nginx"
 # or
 - module: "@resource/apt"
+  id: "packages"
   params:
     packages: ["nginx", "curl", "git"]
 ```
@@ -35,6 +37,7 @@ Manage a third-party APT repository.
 
 ```yaml
 - module: "@resource/apt-repo"
+  id: "nodesource"
   params:
     name: "nodesource"
     uris: ["https://deb.nodesource.com/node_20.x"]
@@ -61,6 +64,7 @@ apt trusts every key in the key file for every package the repository serves. `k
 
 ```yaml
 - module: "@resource/apt-repo"
+  id: "docker"
   params:
     name: "docker"
     uris: ["https://download.docker.com/linux/debian"]
@@ -84,6 +88,7 @@ A flat repository's suite is an exact path under the URI, ending in `/`, and it 
 
 ```yaml
 - module: "@resource/apt-repo"
+  id: "example"
   params:
     name: "example"
     uris: ["https://example.com/debian13/x86_64/"]
@@ -101,6 +106,7 @@ Install Arch User Repository packages (requires an AUR helper on the target).
 
 ```yaml
 - module: "@resource/aur"
+  id: "aur-helpers"
   params:
     packages: ["yay", "paru"]
 ```
@@ -118,6 +124,7 @@ Run a shell command idempotently - gated by an `is_installed` probe.
 
 ```yaml
 - module: "@resource/command"
+  id: "my-tool"
   params:
     status: "install"
     install: "curl -sSL https://example.com/install.sh | sh"
@@ -142,6 +149,7 @@ Create / source / link / remove a directory.
 ```yaml
 # Just ensure it exists
 - module: "@resource/directory"
+  id: "myapp-dir"
   params:
     state: "present"
     path: "/etc/myapp"
@@ -151,6 +159,7 @@ Create / source / link / remove a directory.
 
 # Recursive copy from a source
 - module: "@resource/directory"
+  id: "myapp-configs"
   params:
     state: "sourced"
     source: "./configs/myapp"
@@ -158,6 +167,7 @@ Create / source / link / remove a directory.
 
 # Symlink to a source
 - module: "@resource/directory"
+  id: "helix"
   params:
     state: "linked"
     source: "./dotfiles/helix"
@@ -165,12 +175,14 @@ Create / source / link / remove a directory.
 
 # Remove it
 - module: "@resource/directory"
+  id: "old-app"
   params:
     state: "absent"
     path: "/etc/old-app"
 
 # Hold it to the entries a list names
 - module: "@resource/directory"
+  id: "conf-d"
   params:
     state: "present"
     path: "/etc/myapp/conf.d"
@@ -220,6 +232,7 @@ Create / source / link / remove a file. Same state vocabulary as `@resource/dire
 
 ```yaml
 - module: "@resource/file"
+  id: "nginx-conf"
   params:
     state: "sourced"
     source: "./config/nginx.conf"
@@ -250,6 +263,7 @@ Install a Flatpak app.
 
 ```yaml
 - module: "@resource/flatpak"
+  id: "signal"
   params:
     state: "present"
     name: "org.signal.Signal"
@@ -272,6 +286,7 @@ Manage a Flatpak remote.
 
 ```yaml
 - module: "@resource/flatpak-remote"
+  id: "flathub"
   params:
     state: "present"
     name: "flathub"
@@ -291,6 +306,7 @@ Clone or update a git working tree.
 
 ```yaml
 - module: "@resource/git"
+  id: "dotfiles"
   params:
     repo: "https://github.com/user/dotfiles"
     path: "/home/me/repos/dotfiles"
@@ -314,6 +330,7 @@ Manage a Unix group.
 
 ```yaml
 - module: "@resource/group"
+  id: "deploy-group"
   params:
     state: "present"
     name: "deploy"
@@ -335,6 +352,7 @@ Install Arch Linux packages.
 
 ```yaml
 - module: "@resource/pacman"
+  id: "desktop"
   params:
     packages: ["xorg-server", "xfce4"]
 ```
@@ -354,6 +372,7 @@ Manage a podman container.
 
 ```yaml
 - module: "@resource/podman"
+  id: "redis"
   params:
     state: "present"
     name: "redis"
@@ -379,6 +398,7 @@ Manage a podman-compose project.
 
 ```yaml
 - module: "@resource/podman-compose"
+  id: "my-app"
   params:
     state: "present"
     project: "my_app"
@@ -417,6 +437,7 @@ Materialise an age-encrypted secret as a file on the target.
 
 ```yaml
 - module: "@resource/secret"
+  id: "api-token"
   params:
     name: "api_token"           # → secrets/api_token.age
     path: "/etc/myapp/token"
@@ -443,6 +464,7 @@ Enable / start / stop a systemd unit.
 
 ```yaml
 - module: "@resource/systemd"
+  id: "nginx"
   params:
     name: "nginx"
     enabled: true
@@ -465,6 +487,7 @@ Manage a Unix user.
 
 ```yaml
 - module: "@resource/user"
+  id: "deploy-user"
   params:
     state: "present"
     name: "deploy"

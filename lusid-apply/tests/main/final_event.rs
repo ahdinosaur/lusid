@@ -123,6 +123,7 @@ version: "0.1.0"
 
 setup: (params, system) =>
   - module: "@resource/directory"
+    id: "directory"
     params:
       state: "present"
       path: "{}"

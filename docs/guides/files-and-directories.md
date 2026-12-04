@@ -6,6 +6,7 @@
 
 ```yaml
 - module: "@resource/file"
+  id: "nginx-conf"
   params:
     state: "sourced"
     source: "./config/nginx.conf"
@@ -26,6 +27,7 @@ For directories, `sourced` recursively copies the tree.
 
 ```yaml
 - module: "@resource/file"
+  id: "zshrc"
   params:
     state: "linked"
     source: "./dotfiles/zshrc"
@@ -54,6 +56,7 @@ For files/directories you don't need to source:
 
 ```yaml
 - module: "@resource/file"
+  id: "myapp-config"
   params:
     state: "present"
     path: "/etc/myapp/config"

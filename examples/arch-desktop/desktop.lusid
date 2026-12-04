@@ -60,6 +60,7 @@ setup: (params) =>
   # `active: true` starts it right now. LightDM then launches the greeter
   # on the console, which offers the XFCE session.
   - module: "@resource/systemd"
+    id: "lightdm"
     requires:
       - "install-desktop"
       - "set-login-password"

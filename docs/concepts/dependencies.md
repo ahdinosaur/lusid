@@ -4,7 +4,7 @@ lusid runs operations in dependency order, not in source order. Two resources th
 
 ## `requires` / `required_by`
 
-Every plan item can carry an `id`, plus `requires` and `required_by` lists referencing other ids:
+Every plan item declares an `id`, and can carry `requires` and `required_by` lists referencing other ids:
 
 ```yaml
 setup: (params, system) =>
@@ -23,6 +23,7 @@ setup: (params, system) =>
       - "install-nginx"
 
   - module: "@resource/systemd"
+    id: "start-nginx"
     params:
       name: "nginx"
       enabled: true
@@ -60,6 +61,7 @@ When a `requires:` references the id of a nested plan (a `module: "./other.lusid
   id: "web"
 
 - module: "@resource/systemd"
+  id: "monitor"
   params: { name: "monitor", enabled: true, active: true }
   requires: ["web"]    # waits for every resource in web-stack.lusid
 ```
@@ -70,6 +72,7 @@ A resource can declare operations to run when it changes. The classic case: edit
 
 ```yaml
 - module: "@resource/file"
+  id: "nginx-conf"
   params:
     path: "/etc/nginx/nginx.conf"
     source: "./nginx.conf"
@@ -98,6 +101,7 @@ A `requires: [resource-id]` waits for both the resource's own operations *and* i
       params: { name: "nginx", action: "reload" }
 
 - module: "@resource/command"
+  id: "check"
   params:
     status: "install"
     install: "curl http://localhost/ > /tmp/check"
@@ -115,6 +119,6 @@ A `requires: [resource-id]` waits for both the resource's own operations *and* i
 
 ## Causality IDs must be unique
 
-Every `id` must be unique across the whole plan tree (including nested plans). Duplicates are a hard error at planning time.
+An `id` must be unique among the items of one plan file, in one call of it. Two items of one file with the same `id` are an error before anything is applied. The same `id` may appear in another plan file, and in two calls of one nested plan, since each call's own `id` tells its items apart. `requires` and `required_by` name an `id` of the same plan file, in the same call.
 
-If you find yourself wanting the same id in two places, you probably want a single shared `@resource/*` upstream both depend on.
+If you find yourself wanting the same id twice in one file, you probably want a single shared `@resource/*` upstream both depend on.

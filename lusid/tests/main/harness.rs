@@ -87,6 +87,12 @@ plan = "./plan.lusid"
         fs::write(self.plan_file(), plan).expect("write the plan file");
     }
 
+    /// Write `plan` as the file `name` beside the project's plan file, for
+    /// that plan to call as a nested plan.
+    pub fn write_nested_plan(&self, name: &str, plan: &str) {
+        fs::write(self.root().join(name), plan).expect("write the nested plan file");
+    }
+
     /// The project's `lusid.toml`, as `lusid` names it in an error.
     pub fn config_file(&self) -> PathBuf {
         self.root().join("lusid.toml")
@@ -285,6 +291,7 @@ version: "0.1.0"
 
 setup: (params, system) =>
   - module: "@resource/directory"
+    id: "directory"
     params:
       state: "present"
       path: "{}"
@@ -311,11 +318,13 @@ version: "0.1.0"
 
 setup: (params, system) =>
   - module: "@resource/command"
+    id: "found"
     params:
       status: "install"
       is_installed: "true"
       install: "true"
   - module: "@resource/command"
+    id: "not-found"
     params:
       status: "install"
       is_installed: "lusid-test-no-such-program"

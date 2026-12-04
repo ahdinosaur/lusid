@@ -19,6 +19,7 @@ Operations can only appear inside an [`on_change` block](./dependencies.md#on_ch
 
 ```yaml
 - module: "@resource/file"
+  id: "nginx-conf"
   params:
     path: "/etc/nginx/nginx.conf"
     source: "./nginx.conf"

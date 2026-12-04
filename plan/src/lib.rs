@@ -238,8 +238,7 @@ impl PlanItemToResourceError {
 /// `scope_path` is the chain of outer invocation ids of the current plan
 /// (empty at the top level). It's used to scope this item's PlanNodeId so
 /// items inside two invocations of the same subplan don't collide. When
-/// this item is itself a nested-plan invocation, its outer id (or a
-/// cuid2-minted fallback when no id is declared) is appended before
+/// this item is itself a nested-plan invocation, its id is appended before
 /// recursing so the inner items pick up the deeper scope.
 async fn plan_item_to_resource(
     plan_item: Spanned<crate::model::PlanItem>,
@@ -278,11 +277,11 @@ async fn plan_item_to_resource(
         parse_on_change(on_change)?
     };
 
-    let item_id_str = item_id.map(|id| id.into_inner());
-    let id = item_id_str.clone().map(|item_id| PlanNodeId::PlanItem {
+    let item_id = item_id.into_inner();
+    let id = Some(PlanNodeId::PlanItem {
         scope_path: scope_path.to_vec(),
         plan_id: current_plan_id.clone(),
-        item_id,
+        item_id: item_id.clone(),
     });
     let requires = requires
         .into_iter()
@@ -317,13 +316,11 @@ async fn plan_item_to_resource(
     } else {
         let path = PathBuf::from(module.inner());
         let plan_id = current_plan_id.join(path);
-        // Descending into a nested invocation: extend the scope chain so the
-        // subplan's items get a unique scope. Prefer the user-declared `id`
-        // for readability; mint a cuid2 only when no id is declared (which
-        // also implies the invocation can't be referenced by `requires:` -
-        // anonymous invocations are leaves of the dependency graph).
+        // Descending into a nested invocation: extend the scope chain with
+        // the invocation's id, so two invocations of one subplan give their
+        // items different scopes.
         let mut child_scope = scope_path.to_vec();
-        child_scope.push(item_id_str.unwrap_or_else(cuid2::create_id));
+        child_scope.push(item_id);
         let children = plan_recursive(
             plan_id.clone(),
             &child_scope,

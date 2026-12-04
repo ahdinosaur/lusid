@@ -36,6 +36,7 @@ version: "0.1.0"
 
 setup: (params, system) =>
   - module: "@resource/apt"
+    id: "tools"
     params:
       packages: ["curl", "git", "htop"]
 ```

@@ -46,6 +46,7 @@ setup: (params, system) =>
   #    resource only needs to depend on `install-nginx` - the previous extra
   #    `requires: ["publish-index"]` is no longer necessary.
   - module: "@resource/systemd"
+    id: "nginx"
     requires:
       - "install-nginx"
     params:

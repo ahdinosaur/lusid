@@ -126,6 +126,7 @@ Plans refer to secrets by name via `@resource/secret`:
 
 ```rimu
 - module: "@resource/secret"
+  id: "api-token"
   params:
     name: "api_token"           # -> secrets/api_token.age on the host
     path: "/etc/myapp/token"    # where the plaintext lands on the target

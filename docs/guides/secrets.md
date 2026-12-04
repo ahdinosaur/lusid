@@ -78,6 +78,7 @@ You (operator `mikey`) are an implicit recipient on every file. The `recipients`
 
 ```yaml
 - module: "@resource/secret"
+  id: "api-token"
   params:
     name: "api_token"           # → secrets/api_token.age
     path: "/etc/myapp/token"    # where plaintext lands

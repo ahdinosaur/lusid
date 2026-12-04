@@ -1465,12 +1465,13 @@ version: "0.1.0"
 
 setup: (params, system) =>
   - module: nope
+    id: "nope"
 "#;
         assert_placed(plan, (5, 13), (5, 17)).await;
     }
 
     /// A plan item whose parameters no resource takes: `"presnt"`, on line
-    /// 7 at columns 14 to 21, is no state of a directory.
+    /// 8 at columns 14 to 21, is no state of a directory.
     #[tokio::test]
     async fn a_conversion_error_maps_to_the_plan_file_and_the_place() {
         let plan = r#"name: "scratch"
@@ -1478,11 +1479,12 @@ version: "0.1.0"
 
 setup: (params, system) =>
   - module: "@resource/directory"
+    id: "directory"
     params:
       state: "presnt"
       path: "/tmp/x"
 "#;
-        assert_placed(plan, (7, 14), (7, 22)).await;
+        assert_placed(plan, (8, 14), (8, 22)).await;
     }
 
     /// A plan file that stops short, after a multi-byte character. Rimu
@@ -1518,12 +1520,14 @@ version: "0.1.0"
 
 setup: (params, system) =>
   - module: "nested.lusid"
+    id: "nested"
 "#;
         let nested = r#"name: "nested"
 version: "0.1.0"
 
 setup: (params, system) =>
   - module: nope
+    id: "nope"
 "#;
 
         let plans = ScratchPlans::new(&[("plan.lusid", root)]);
@@ -1544,6 +1548,38 @@ setup: (params, system) =>
                 span: spanning((5, 13), (5, 17)),
             },
             "a nested plan file with a mistake",
+        );
+    }
+
+    /// An item of a nested plan that declares no `id` names the nested
+    /// file, at the item: the object from line 5, column 5, through the end
+    /// of its block.
+    #[tokio::test]
+    async fn a_nested_plan_s_item_with_no_id_names_the_nested_file() {
+        let root = r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "nested.lusid"
+    id: "nested"
+"#;
+        let nested = r#"name: "nested"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/directory"
+    params:
+      state: "present"
+      path: "/tmp/x"
+"#;
+
+        let plans = ScratchPlans::new(&[("plan.lusid", root), ("nested.lusid", nested)]);
+        assert_eq!(
+            plans.failed_kind().await,
+            RunErrorKind::Plan {
+                file: plans.file("nested.lusid"),
+                span: spanning((5, 5), (9, 1)),
+            },
         );
     }
 

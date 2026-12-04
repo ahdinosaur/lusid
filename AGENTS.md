@@ -116,6 +116,7 @@ A resource may declare a list of operations to run when it changes. Hooks fire o
 
 ```rimu
 - module: "@resource/file"
+  id: "nginx-conf"
   params: { path: "/etc/nginx/nginx.conf", source: "./nginx.conf", state: "sourced" }
   on_change:
     - module: "@operation/systemd"

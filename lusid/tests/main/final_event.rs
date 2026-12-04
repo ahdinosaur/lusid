@@ -14,6 +14,7 @@ version: "0.1.0"
 
 setup: (params, system) =>
   - module: "@resource/command"
+    id: "fails"
     params:
       status: "install"
       is_installed: "false"
@@ -135,9 +136,9 @@ fn plan_mistake_prints_a_final_line_with_the_file_and_the_place() {
 
         assert_eq!(run.code, Some(1), "{args:?}: {run}");
         let line = final_line(&run);
-        // The mistake is on line 7 of `directory_plan`, and its value
+        // The mistake is on line 8 of `directory_plan`, and its value
         // starts at column 14.
-        let place = format!("{}:7:14: ", project.plan_file().display());
+        let place = format!("{}:8:14: ", project.plan_file().display());
         assert!(
             line.starts_with(&format!("run failed (plan): {place}")),
             "{args:?}: {run}"

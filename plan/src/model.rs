@@ -76,7 +76,7 @@ fn unknown_field(object: &ValueObject, known: &[&str]) -> Option<(String, Span)>
 ///   { module: "@resource/pkg", id: "install-nvim", params: { package: "nvim" } }
 #[derive(Debug, Clone)]
 pub struct PlanItem {
-    pub id: Option<Spanned<String>>,
+    pub id: Spanned<String>,
     pub module: Spanned<String>,
     pub params: Option<Spanned<Value>>,
     pub requires: Vec<Spanned<String>>,
@@ -114,6 +114,8 @@ pub enum IntoPlanItemError {
     ModuleMissing,
     /// Property "module" must be a string
     ModuleNotAString { span: Span },
+    /// Missing property: "id"
+    IdMissing,
     /// Property "id" must be a string
     IdNotAString { span: Span },
     /// Property "requires" must be a list
@@ -166,7 +168,7 @@ impl IntoPlanItemError {
             | Self::OnChangeItemNotAnObject { item_span }
             | Self::OnChangeItemModuleMissing { item_span }
             | Self::OnChangeItemModuleNotAString { item_span } => Some(item_span.clone()),
-            Self::NotAnObject | Self::ModuleMissing => None,
+            Self::NotAnObject | Self::ModuleMissing | Self::IdMissing => None,
         }
     }
 }
@@ -198,16 +200,16 @@ impl FromRimu for PlanItem {
             None => return Err(IntoPlanItemError::ModuleMissing),
         };
 
-        let id = object
-            .swap_remove("id")
-            .map(|sp| {
-                let (value, span) = sp.clone().take();
+        let id = match object.swap_remove("id") {
+            Some(sp) => {
+                let (value, span) = sp.take();
                 match value {
-                    Value::String(s) => Ok(Spanned::new(s, span)),
-                    _ => Err(IntoPlanItemError::IdNotAString { span }),
+                    Value::String(s) => Spanned::new(s, span),
+                    _ => return Err(IntoPlanItemError::IdNotAString { span }),
                 }
-            })
-            .transpose()?;
+            }
+            None => return Err(IntoPlanItemError::IdMissing),
+        };
 
         let params = object.swap_remove("params");
 
@@ -478,7 +480,7 @@ mod tests {
 
     #[test]
     fn an_on_change_entry_with_a_field_lusid_does_not_know_is_an_error_naming_it() {
-        let code = "module: \"@resource/file\"\non_change:\n  - module: \"@operation/systemd\"\n    parms: { name: \"nginx\" }\n";
+        let code = "module: \"@resource/file\"\nid: \"conf\"\non_change:\n  - module: \"@operation/systemd\"\n    parms: { name: \"nginx\" }\n";
         let error = PlanItem::from_rimu(item_value(code).into_inner())
             .expect_err("`parms` is no field of an on_change entry");
         let IntoPlanItemError::OnChangeItemUnknownField { field, span } = &error else {
@@ -494,7 +496,7 @@ mod tests {
     fn an_on_change_entry_keeps_its_own_error_for_each_field_of_a_plan_item() {
         for field in ["id", "requires", "required_by"] {
             let code = format!(
-                "module: \"@resource/file\"\non_change:\n  - module: \"@operation/systemd\"\n    {field}: \"a\"\n"
+                "module: \"@resource/file\"\nid: \"conf\"\non_change:\n  - module: \"@operation/systemd\"\n    {field}: \"a\"\n"
             );
             let error = PlanItem::from_rimu(item_value(&code).into_inner())
                 .expect_err("an on_change entry cannot declare a plan item's own field");
@@ -508,6 +510,17 @@ mod tests {
             };
             assert!(kept, "{field}: {error:?}");
         }
+    }
+
+    #[test]
+    fn an_item_with_no_id_is_an_error_with_no_span_of_its_own() {
+        let code = "module: \"@resource/apt\"\nparams: { package: \"nvim\" }\n";
+        let error = PlanItem::from_rimu(item_value(code).into_inner())
+            .expect_err("every plan item declares an id");
+        assert!(matches!(error, IntoPlanItemError::IdMissing), "{error:?}");
+        // The item's own span places it, as the caller holds it.
+        assert_eq!(error.span(), None);
+        assert!(error.to_string().contains("\"id\""), "{error}");
     }
 
     #[test]
@@ -536,10 +549,7 @@ on_change:
         let item = PlanItem::from_rimu(item_value(code).into_inner())
             .expect("every field here is one lusid knows");
         assert_eq!(item.module.inner(), "@resource/file");
-        assert_eq!(
-            item.id.as_ref().map(|id| id.inner().as_str()),
-            Some("nginx-conf")
-        );
+        assert_eq!(item.id.inner(), "nginx-conf");
         assert!(item.params.is_some());
         assert_eq!(item.requires.len(), 1);
         assert_eq!(item.required_by.len(), 1);

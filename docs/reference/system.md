@@ -5,6 +5,7 @@
 ```yaml
 setup: (params, system) =>
   - module: "@resource/file"
+    id: "zshrc"
     params:
       state: "linked"
       source: "./zshrc"
@@ -38,6 +39,7 @@ The shape is `non_exhaustive` - new fields may be added without breaking existin
 ```yaml
 setup: (params, system) =>
   - module: "@resource/file"
+    id: "zshrc"
     params:
       state: "linked"
       source: "./" + system.os.linux + "/zshrc"   # ./debian/zshrc, ./arch/zshrc

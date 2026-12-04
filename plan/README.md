@@ -23,7 +23,7 @@ The returned [`PlanTree<ResourceParams>`] preserves `id` / `requires` / `require
 Three kinds of [`PlanNodeId`]:
 
 - **`Plan`** - the root of a plan.
-- **`PlanItem { plan_id, item_id }`** - user-authored `id:`, scoped by its plan.
+- **`PlanItem { scope_path, plan_id, item_id }`** - the `id:` every plan item declares, scoped by its plan file and by `scope_path`, the chain of call ids from the root.
 - **`SubItem { scope_id, item_id }`** - minted *inside* a resource's expansion (e.g. ordering `chmod` after the initial write). Each `map_plan_subitems` call mints a fresh `scope_id`, so inner ids can never collide.
 
 ## Resource modules

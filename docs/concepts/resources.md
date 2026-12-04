@@ -6,6 +6,7 @@ Resources live in the `@resource/<id>` namespace.
 
 ```yaml
 - module: "@resource/apt"
+  id: "install-nginx"
   params:
     package: "nginx"
 ```
