@@ -1,33 +1,33 @@
 //! Pipeline orchestrator. Public surface: [`apply`] + [`ApplyOptions`].
 //! See the crate README for the phase-by-phase pipeline.
 //!
+//! Once a plan is a tree of atoms in epochs, the run is a core and a
+//! driver: the core, `Run` in `run.rs`, decides each step, and the driver,
+//! `drive`, does what it asks.
+//!
 //! Stdout is reserved for the newline-delimited [`AppUpdate`] protocol;
 //! human-facing output goes to stderr via `tracing`. The stream's first
 //! line is its version, [`AppUpdate::StreamVersion`], every line carries a
 //! sequence number, and the last line is the final event,
 //! [`AppUpdate::RunEnded`], on every ending.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::mem::Discriminant;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::LazyLock;
 
 use lusid_apply_stdio::{
-    AckAction, AppUpdate, ChangeLabel, ConflictPlace, EpochSummary, Phase, RunEnding, RunError,
-    RunErrorKind, STREAM_VERSION, Sequenced, SourcePosition, SourceSpan,
+    AckAction, AppUpdate, ConflictPlace, RunEnding, RunError, RunErrorKind, STREAM_VERSION,
+    Sequenced, SourcePosition, SourceSpan,
 };
 use lusid_causality::{EpochError, compute_epochs};
 use lusid_ctx::{Context, ContextError};
 use lusid_operation::{Operation, OperationApplyError};
 use lusid_params::ParamsContext;
 use lusid_plan::{
-    self, KeyConflict, PlanError, PlanFlatTree, PlanFlatTreeNode, PlanId, PlanMeta, PlanNodeId,
-    PlanTree, SubItemScope, check_keys, item_atoms, map_plan_subitems, name_atoms, plan,
+    self, KeyConflict, PlanError, PlanId, PlanMeta, PlanNodeId, PlanTree, SubItemScope, check_keys,
+    map_plan_subitems, name_atoms, plan,
 };
-use lusid_resource::{
-    HostPathValidationError, Resource, ResourceChangeTrait, ResourcePrepareError,
-    ResourceStateError,
-};
+use lusid_resource::{HostPathValidationError, Resource, ResourcePrepareError, ResourceStateError};
 use lusid_secrets::{LoadError, Redactor, Secrets};
 use lusid_store::Store;
 use lusid_system::{GetSystemError, System};
@@ -38,6 +38,10 @@ use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
+
+use crate::run::{Effect, Ending, Input, Probe, Run};
+
+mod run;
 
 /// Inputs for [`apply`]. `root_path` is the lusid working-dir root passed to
 /// [`Context::create`]; `plan_id` selects a plan; `params_json` is an
@@ -497,26 +501,11 @@ async fn run(options: ApplyOptions) -> Result<bool, ApplyError> {
     .await?;
     emit(AppUpdate::ResourcesComplete {}).await?;
 
-    // Which atom of which plan item each leaf is, by arena index: what the
-    // ids of an atom's operations are scoped by.
-    let item_atom_of = item_atoms(&atoms_nested);
-
-    // Build the arena once. `FlatTree::from` walks in pre-order, matching
-    // `item_atoms` above, `enumerate_atoms` below and the indices the
-    // consumer's `ResourcesTree` assigns when it folds the
+    // Tag each leaf with its arena index, so that an epoch holds
+    // `(arena_index, atom)` pairs. `enumerate_atoms` numbers the leaves as
+    // the consumer's `ResourcesTree` does when it folds the
     // `ResourcesNode { index: 0, tree }` event above.
-    let atoms_flat: PlanFlatTree<Resource> = atoms_nested.clone().into();
-    debug_assert!(
-        item_atom_of
-            .keys()
-            .all(|&index| matches!(atoms_flat.get(index), Ok(PlanFlatTreeNode::Leaf { .. }))),
-        "`item_atoms` numbers the leaves as the arena does",
-    );
-    let parent_of: HashMap<usize, usize> = atoms_flat.parent_of();
-
-    // Tag each leaf with its arena index so the per-epoch loop can carry
-    // `(arena_index, atom)` pairs through `compute_epochs`.
-    let indexed_atoms: PlanTree<(usize, Resource)> = enumerate_atoms(atoms_nested);
+    let indexed_atoms: PlanTree<(usize, Resource)> = enumerate_atoms(atoms_nested.clone());
     let atom_epochs = compute_epochs(indexed_atoms.map(Some).map_meta(PlanMeta::to_causality))?;
     let epochs_count = atom_epochs.len();
     info!(epochs = epochs_count, "scheduled resource epochs");
@@ -532,343 +521,219 @@ async fn run(options: ApplyOptions) -> Result<bool, ApplyError> {
         return Ok(false);
     }
 
-    // For each handler-bearing plan-item branch, the latest resource epoch
-    // any of its descendant atoms appears in. The on-change phase fires that
-    // branch's handlers at the end of its latest epoch. BTreeMap so the
-    // on-change phase's iteration order is stable across runs.
-    let latest_epoch_by_branch: BTreeMap<usize, usize> =
-        build_latest_epoch_by_branch(&atom_epochs, &parent_of, &atoms_flat);
-
+    // From here the core decides and the driver does. The plan is loaded
+    // and planned, so nothing below reads a plan file.
+    let (run, opening) = Run::start(atoms_nested, atom_epochs);
     // Per-epoch confirm: a reader over stdin that produces one [`AckAction`]
-    // per `EpochReady`. With `yes` we skip both the emit and the read.
+    // per `EpochReady`. With `yes` no line is read.
     let mut ack_reader = AckReader::new(yes);
+    let ending = drive(
+        run,
+        opening,
+        epochs_count,
+        &mut ctx,
+        &redactor,
+        &mut ack_reader,
+    )
+    .await?;
 
-    // Process each resource epoch in causality order.
-    //
-    // Within each epoch:
-    //   - Change phase: probe state for atoms (after prior epochs' ops have
-    //     already been applied, so probes see fresh-from-disk state),
-    //     compute changes, and apply the change ops. Atoms that change record
-    //     their arena index under their nearest handler-bearing ancestor in
-    //     `changed_atoms_by_branch`. Tracking *which* atoms changed (not just
-    //     which branches) lets handler-op failures attribute back to the exact
-    //     leaves whose changes triggered the handler.
-    //   - On-change phase: for every handler-bearing branch whose latest
-    //     epoch is this one and which has at least one changed atom recorded,
-    //     apply its on_change operations. The on-change phase runs after the
-    //     change phase's ops complete and before the next epoch's change phase
-    //     begins, so handlers fire strictly after the resource atoms they
-    //     watch and strictly before any dependent's atoms.
-    let mut changed_atoms_by_branch: HashMap<usize, BTreeSet<usize>> = HashMap::new();
-    let mut had_changes = false;
-    let mut op_epoch_counter: usize = 0;
-
-    for (resource_epoch_idx, atoms) in atom_epochs.into_iter().enumerate() {
-        info!(
-            epoch = resource_epoch_idx,
-            total = epochs_count,
-            "processing resource epoch"
-        );
-
-        let atoms_total = atoms.len();
-
-        // Change phase: probe states in parallel, then walk results
-        // sequentially to emit events, compute changes, collect op subtrees,
-        // and mark each changed atom's nearest handler-bearing ancestor.
-        let probes = atoms.into_iter().map(|(idx, resource)| {
-            let mut ctx = ctx.clone();
-            async move {
-                emit(AppUpdate::ResourceStatesNodeStart { index: idx }).await?;
-                // The error carries its atom: the join below returns the
-                // first failure alone, with nothing to say whose it was.
-                let state = resource
-                    .state(&mut ctx)
-                    .await
-                    .map_err(|error| ApplyError::ResourceState { error, atom: idx })?;
-                Ok::<_, ApplyError>((idx, resource, state))
+    match ending {
+        Ending::Succeeded { had_changes } => {
+            if !had_changes {
+                info!("No changes to apply");
+            } else {
+                info!("Apply completed");
             }
-        });
-        let probed = futures_util::future::try_join_all(probes).await?;
-
-        let mut atom_op_subtrees: Vec<(BTreeSet<usize>, PlanTree<Operation>)> = Vec::new();
-        let mut change_labels: Vec<ChangeLabel> = Vec::new();
-        for (idx, resource, state) in probed {
-            emit(AppUpdate::ResourceStatesNodeComplete {
-                index: idx,
-                state: state.clone(),
-            })
-            .await?;
-
-            let change = resource.change(&state);
-
-            if let Some(change) = &change {
-                had_changes = true;
-                if let Some(branch_idx) = nearest_handler_ancestor(idx, &parent_of, &atoms_flat) {
-                    changed_atoms_by_branch
-                        .entry(branch_idx)
-                        .or_default()
-                        .insert(idx);
-                }
-                change_labels.push(ChangeLabel {
-                    atom_id: resource.to_string(),
-                    kind: change.kind(),
-                    summary: change.to_string(),
-                });
-            }
-
-            emit(AppUpdate::ResourceChangesNode {
-                index: idx,
-                change: change.clone(),
-            })
-            .await?;
-
-            if let Some(change) = change {
-                let item_atom = item_atom_of
-                    .get(&idx)
-                    .expect("every atom stands under the plan item that made it")
-                    .clone();
-                let scoped: Vec<PlanTree<Operation>> =
-                    map_plan_subitems(SubItemScope::Operations(item_atom), change, |c| {
-                        c.operations()
-                    })
-                    .collect();
-
-                emit(AppUpdate::OperationsNode {
-                    index: idx,
-                    operations: PlanTree::Branch {
-                        meta: PlanMeta::default(),
-                        children: scoped.clone(),
-                    },
-                })
-                .await?;
-
-                let source_atoms: BTreeSet<usize> = BTreeSet::from([idx]);
-                atom_op_subtrees.extend(scoped.into_iter().map(|s| (source_atoms.clone(), s)));
-            }
+            Ok(had_changes)
         }
-
-        // Count handler-bearing plan-item branches whose latest atom landed
-        // in this epoch and which have at least one descendant change marked
-        // (possibly from an earlier epoch). These are the on-change-phase
-        // handlers queued for after the change phase.
-        let handlers_pending = latest_epoch_by_branch
-            .iter()
-            .filter(|(branch_idx, latest)| {
-                **latest == resource_epoch_idx && changed_atoms_by_branch.contains_key(branch_idx)
+        Ending::Aborted { resource_epoch } => {
+            info!(epoch = resource_epoch, "aborted by user");
+            Err(ApplyError::AbortedByUser {
+                resource_epoch,
+                total: epochs_count,
             })
-            .count();
-
-        let atoms_changed = change_labels.len();
-
-        // Per-epoch confirm gate. Empty epochs (no atom changes AND no
-        // handlers pending) skip the prompt to reduce fatigue: nothing in
-        // them mutates the target, so the operator never has to ack a no-op.
-        if atoms_changed > 0 || handlers_pending > 0 {
-            let summary =
-                build_epoch_summary(atoms_total, atoms_changed, handlers_pending, change_labels);
-            emit(AppUpdate::EpochReady {
-                resource_epoch: resource_epoch_idx,
-                summary,
-            })
-            .await?;
-
-            match ack_reader.next_ack().await {
-                AckAction::Apply => {}
-                AckAction::Abort => {
-                    info!(epoch = resource_epoch_idx, "aborted by user");
-                    return Err(ApplyError::AbortedByUser {
-                        resource_epoch: resource_epoch_idx,
-                        total: epochs_count,
-                    });
-                }
-            }
         }
-
-        apply_op_phase(
-            atom_op_subtrees,
-            resource_epoch_idx,
-            Phase::Change,
-            &mut op_epoch_counter,
-            &mut ctx,
-            &redactor,
-        )
-        .await?;
-
-        // On-change phase: collect handlers for branches whose latest epoch
-        // is this one and which had at least one atom change. Each handler
-        // is attributed to its branch's triggering atoms so a failure marks
-        // only those, not unchanged siblings under the same branch.
-        let mut handler_leaves: Vec<(BTreeSet<usize>, PlanTree<Operation>)> = Vec::new();
-        for (branch_idx, latest) in &latest_epoch_by_branch {
-            if *latest != resource_epoch_idx || !changed_atoms_by_branch.contains_key(branch_idx) {
-                continue;
-            }
-            // Take the entry as we fire so any unintended re-entry fails
-            // loudly under the debug_assert below.
-            let trigger_atoms = changed_atoms_by_branch
-                .remove(branch_idx)
-                .expect("checked contains_key above");
-            debug_assert!(
-                !trigger_atoms.is_empty(),
-                "on-change phase fired without any triggering atoms",
-            );
-
-            let handlers = match atoms_flat.get(*branch_idx) {
-                Ok(PlanFlatTreeNode::Branch { meta, .. }) => &meta.handlers,
-                _ => unreachable!("latest_epoch_by_branch only contains handler-bearing branches"),
-            };
-            handler_leaves.extend(handlers.iter().cloned().map(|op| {
-                (
-                    trigger_atoms.clone(),
-                    PlanTree::Leaf {
-                        meta: PlanMeta::default(),
-                        node: op,
-                    },
-                )
-            }));
-        }
-        apply_op_phase(
-            handler_leaves,
-            resource_epoch_idx,
-            Phase::OnChange,
-            &mut op_epoch_counter,
-            &mut ctx,
-            &redactor,
-        )
-        .await?;
+        Ending::ProbeFailed { atom, error } => Err(ApplyError::ResourceState { error, atom }),
+        Ending::OperationFailed { atoms, failure } => Err(match failure {
+            OperationFailure::Operation(error) => ApplyError::OperationApply { error, atoms },
+            OperationFailure::Output(error) => error,
+        }),
+        Ending::Unordered(error) => Err(ApplyError::Epoch(error)),
     }
-
-    if !had_changes {
-        info!("No changes to apply");
-    } else {
-        info!("Apply completed");
-    }
-
-    Ok(had_changes)
 }
 
-/// Apply a batch of operation subtrees: compute their internal operation
-/// epochs, merge same-family ops within each, and execute sequentially.
-/// `op_epoch_counter` advances per internal op-epoch so the change and
-/// on-change phases within the same resource epoch keep emitting
-/// strictly-increasing `OperationsApplyEpochAdded.epoch_index` values.
-/// `resource_epoch` and `phase` are stamped on every emitted
-/// `OperationsApplyEpochAdded` so the consumer can group ops by outer epoch
-/// and separate change-phase ops from on-change-phase handlers.
+/// Why an operation did not run to a good end, as the driver tells the
+/// core. Which atoms the operation ran for is the core's to say, so the
+/// error the run returns is made from this once the core has ended the run.
+#[derive(Error, Debug)]
+enum OperationFailure {
+    /// The operation failed, or could not be started.
+    #[error("{0}")]
+    Operation(#[source] OperationApplyError),
+
+    /// The operation's output could not be read, or a chunk of it could
+    /// not be written to the stream.
+    #[error("{0}")]
+    Output(#[source] ApplyError),
+}
+
+/// The driver of a run. It does each effect the core asks for, in order,
+/// and feeds the core what came of it, until the run ends. `Ok` holds how
+/// the core ended the run. `Err` is an event that could not be written,
+/// which is the driver's own failure and ends the run at once.
 ///
-/// Each subtree carries the atom arena indices that produced it - one atom
-/// for change-phase subtrees, the branch's triggering atoms for on-change
-/// handlers. Merging unions atom sets within a family, so a merged op's
-/// failure maps back to every contributing atom.
+/// What it does for each effect:
 ///
-/// Returns early on the first operation failure, emitting
-/// `OperationApplyComplete { error: Some(..) }` and one
-/// `ResourceApplyFailed` per attributed atom before propagating. An
-/// operation that cannot be started, such as a program that is not there,
-/// fails the same way as one that starts and then fails.
-async fn apply_op_phase(
-    subtrees: Vec<(BTreeSet<usize>, PlanTree<Operation>)>,
-    resource_epoch: usize,
-    phase: Phase,
-    op_epoch_counter: &mut usize,
+/// - An event is written through [`emit`].
+/// - An epoch's probes are made together, through `Resource::state`, each
+///   after its start event is written.
+/// - An ask is answered from `acks`: a yes is an approval. A no, a line
+///   that does not parse and an input that has closed or cannot be read
+///   are each a cancel. Nothing else cancels a run, so none is cancelled
+///   in the middle of an epoch.
+/// - An operation is run to its end, its output streamed as it comes.
+async fn drive<R>(
+    mut run: Run,
+    opening: Vec<Effect<OperationFailure>>,
+    epochs_count: usize,
     ctx: &mut Context,
     redactor: &Redactor,
-) -> Result<(), ApplyError> {
-    if subtrees.is_empty() {
-        return Ok(());
+    acks: &mut AckReader<R>,
+) -> Result<Ending<OperationFailure>, ApplyError>
+where
+    R: AsyncBufReadExt + Unpin,
+{
+    let mut effects: VecDeque<Effect<OperationFailure>> = opening.into();
+    loop {
+        let effect = effects
+            .pop_front()
+            .expect("a run that has not ended has asked for something");
+        match effect {
+            Effect::Emit(update) => emit(update).await?,
+
+            Effect::Probe {
+                resource_epoch,
+                probes,
+            } => {
+                info!(
+                    epoch = resource_epoch,
+                    total = epochs_count,
+                    "processing resource epoch"
+                );
+                for input in probe_together(probes, ctx).await? {
+                    effects.extend(run.step(input));
+                }
+            }
+
+            Effect::AskApproval => {
+                let input = match acks.next_ack().await {
+                    AckAction::Apply => Input::Approved,
+                    AckAction::Abort => Input::Cancelled,
+                };
+                effects.extend(run.step(input));
+            }
+
+            Effect::RunOperation { index, operation } => {
+                let done = run_operation(index, &operation, ctx, redactor).await;
+                effects.extend(run.step(Input::OperationDone(done)));
+            }
+
+            Effect::End(ending) => return Ok(ending),
+        }
+    }
+}
+
+/// Make the probes of one epoch together, and return what to feed the
+/// core: every atom's state, or the first failure alone. Each probe's start
+/// event is written as that probe starts. The join returns at the first
+/// probe that fails and drops the rest, so the core hears of no other, and
+/// a probe the join never started is never said to have started. `Err` is
+/// a start event that could not be written.
+async fn probe_together<F>(probes: Vec<Probe>, ctx: &Context) -> Result<Vec<Input<F>>, ApplyError> {
+    /// Why one probe ended the join.
+    enum Cut {
+        /// Its start event could not be written.
+        Unsent(ApplyError),
+
+        /// It could not read its atom's state. It carries its atom, since
+        /// the join returns it alone, with nothing to say whose it was.
+        Failed {
+            atom: usize,
+            error: ResourceStateError,
+        },
     }
 
-    // Tag each operation leaf with its source-atom set so attributions ride
-    // alongside the op all the way through `compute_epochs` and merge.
-    let tagged_children: Vec<PlanTree<(BTreeSet<usize>, Operation)>> = subtrees
-        .into_iter()
-        .map(|(atoms, subtree)| tag_subtree_with_atoms(&atoms, subtree))
-        .collect();
-    let combined: PlanTree<(BTreeSet<usize>, Operation)> = PlanTree::Branch {
-        meta: PlanMeta::default(),
-        children: tagged_children,
-    };
-    let op_epochs = compute_epochs(combined.map(Some).map_meta(PlanMeta::to_causality))?;
-    debug!(
-        ?phase,
-        resource_epoch,
-        op_epochs = op_epochs.len(),
-        "phase produced internal op epochs"
-    );
-
-    for ops_in_epoch in op_epochs {
-        let merged_with_atoms = merge_with_attributions(ops_in_epoch);
-        let merged: Vec<Operation> = merged_with_atoms.iter().map(|(_, op)| op.clone()).collect();
-
-        emit(AppUpdate::OperationsApplyEpochAdded {
-            epoch_index: *op_epoch_counter,
-            resource_epoch,
-            phase,
-            operations: merged.clone(),
-        })
-        .await?;
-
-        for (op_idx, (op_atoms, operation)) in merged_with_atoms.iter().enumerate() {
-            let index = (*op_epoch_counter, op_idx);
-            emit(AppUpdate::OperationApplyStart { index }).await?;
-
-            debug_assert!(
-                !op_atoms.is_empty(),
-                "an operation ran for no atom, so its failure would name none",
-            );
-            let operation_failed = |error| ApplyError::OperationApply {
-                error,
-                atoms: op_atoms.iter().copied().collect(),
-            };
-            let result = match operation.apply(ctx).await {
-                Err(error) => Err(operation_failed(error)),
-                Ok((output, stdout, stderr)) => {
-                    let output_task = async { output.await.map_err(operation_failed) };
-
-                    let stdout_task =
-                        stream_operation_chunks(stdout, redactor.clone(), move |data| {
-                            AppUpdate::OperationApplyStdout {
-                                index,
-                                stdout: data,
-                            }
-                        });
-
-                    let stderr_task =
-                        stream_operation_chunks(stderr, redactor.clone(), move |data| {
-                            AppUpdate::OperationApplyStderr {
-                                index,
-                                stderr: data,
-                            }
-                        });
-
-                    drive_operation(output_task, stdout_task, stderr_task).await
-                }
-            };
-
-            if let Err(error) = result {
-                let error_message = error.to_string();
-                emit(AppUpdate::OperationApplyComplete {
-                    index,
-                    error: Some(error_message.clone()),
-                })
-                .await?;
-                for &atom_idx in op_atoms {
-                    emit(AppUpdate::ResourceApplyFailed {
-                        index: atom_idx,
-                        error: error_message.clone(),
-                    })
-                    .await?;
-                }
-                return Err(error);
-            } else {
-                emit(AppUpdate::OperationApplyComplete { index, error: None }).await?;
+    let probing = probes.into_iter().map(|probe| {
+        let mut ctx = ctx.clone();
+        async move {
+            let Probe {
+                atom,
+                resource,
+                started,
+            } = probe;
+            emit(started).await.map_err(Cut::Unsent)?;
+            match resource.state(&mut ctx).await {
+                Ok(state) => Ok((atom, state)),
+                Err(error) => Err(Cut::Failed { atom, error }),
             }
         }
-
-        *op_epoch_counter += 1;
+    });
+    match futures_util::future::try_join_all(probing).await {
+        Ok(probed) => Ok(probed
+            .into_iter()
+            .map(|(atom, state)| Input::Probed {
+                atom,
+                found: Ok(state),
+            })
+            .collect()),
+        Err(Cut::Failed { atom, error }) => Ok(vec![Input::Probed {
+            atom,
+            found: Err(error),
+        }]),
+        Err(Cut::Unsent(error)) => Err(error),
     }
+}
 
-    Ok(())
+/// Run one operation to its end, streaming its output as it comes, each
+/// chunk under the operation's `index`. An operation that cannot be
+/// started, such as a program that is not there, fails the same way as one
+/// that starts and then fails.
+async fn run_operation(
+    index: (usize, usize),
+    operation: &Operation,
+    ctx: &mut Context,
+    redactor: &Redactor,
+) -> Result<(), OperationFailure> {
+    let (output, stdout, stderr) = operation
+        .apply(ctx)
+        .await
+        .map_err(OperationFailure::Operation)?;
+
+    let output_task = async { output.await.map_err(OperationFailure::Operation) };
+
+    let stdout_task = async {
+        stream_operation_chunks(stdout, redactor.clone(), move |data| {
+            AppUpdate::OperationApplyStdout {
+                index,
+                stdout: data,
+            }
+        })
+        .await
+        .map_err(OperationFailure::Output)
+    };
+
+    let stderr_task = async {
+        stream_operation_chunks(stderr, redactor.clone(), move |data| {
+            AppUpdate::OperationApplyStderr {
+                index,
+                stderr: data,
+            }
+        })
+        .await
+        .map_err(OperationFailure::Output)
+    };
+
+    drive_operation(output_task, stdout_task, stderr_task).await
 }
 
 /// Drive an operation and both of its output streams to their ends, then
@@ -881,17 +746,17 @@ async fn apply_op_phase(
 // Note(cc): a command that leaves a background child holding its stdout or
 // stderr open keeps a stream from ending, so the apply waits on that child,
 // on success as on failure.
-async fn drive_operation(
-    output: impl Future<Output = Result<(), ApplyError>>,
-    stdout: impl Future<Output = Result<(), ApplyError>>,
-    stderr: impl Future<Output = Result<(), ApplyError>>,
-) -> Result<(), ApplyError> {
+async fn drive_operation<E>(
+    output: impl Future<Output = Result<(), E>>,
+    stdout: impl Future<Output = Result<(), E>>,
+    stderr: impl Future<Output = Result<(), E>>,
+) -> Result<(), E> {
     let (output, stdout, stderr) = tokio::join!(output, stdout, stderr);
     output.and(stdout).and(stderr)
 }
 
 /// Read one operation pipe chunk-at-a-time as raw bytes, redact, and emit
-/// each chunk via `make_update`. Used by `apply_op_phase` for both stdout
+/// each chunk via `make_update`. Used by `run_operation` for both stdout
 /// and stderr - the only thing that differs is which event variant the
 /// bytes get wrapped in.
 ///
@@ -966,85 +831,6 @@ where
     }
 }
 
-/// Walk a `PlanTree<Operation>` and tag every leaf with `atoms`, preserving
-/// branch metadata. Used by `apply_op_phase` to thread per-subtree atom
-/// attributions through `compute_epochs` without changing the causality
-/// types.
-fn tag_subtree_with_atoms(
-    atoms: &BTreeSet<usize>,
-    subtree: PlanTree<Operation>,
-) -> PlanTree<(BTreeSet<usize>, Operation)> {
-    match subtree {
-        Tree::Leaf { meta, node } => Tree::Leaf {
-            meta,
-            node: (atoms.clone(), node),
-        },
-        Tree::Branch { meta, children } => Tree::Branch {
-            meta,
-            children: children
-                .into_iter()
-                .map(|c| tag_subtree_with_atoms(atoms, c))
-                .collect(),
-        },
-    }
-}
-
-/// Merge an op-epoch's worth of attributed ops, preserving each merged op's
-/// source-atom attribution.
-///
-/// `Operation::merge` partitions inputs by family and produces outputs of
-/// the same family, so we record the per-family atom-set union pre-merge
-/// and look it back up per merged op. Distinct ops within a family (e.g.
-/// `apt install` vs `apt remove`) all inherit that family-wide union -
-/// over-attribution that is acceptable since apply halts on the first
-/// failure anyway.
-fn merge_with_attributions(
-    ops: Vec<(BTreeSet<usize>, Operation)>,
-) -> Vec<(BTreeSet<usize>, Operation)> {
-    let mut atoms_per_family: HashMap<Discriminant<Operation>, BTreeSet<usize>> = HashMap::new();
-    let plain_ops: Vec<Operation> = ops
-        .into_iter()
-        .map(|(atoms, op)| {
-            atoms_per_family
-                .entry(std::mem::discriminant(&op))
-                .or_default()
-                .extend(atoms);
-            op
-        })
-        .collect();
-
-    Operation::merge(plain_ops)
-        .into_iter()
-        .map(|op| {
-            let atoms = atoms_per_family
-                .get(&std::mem::discriminant(&op))
-                .cloned()
-                .unwrap_or_default();
-            (atoms, op)
-        })
-        .collect()
-}
-
-/// Walk up `parent_of` from `leaf_idx` until we hit a branch whose
-/// `meta.handlers` is non-empty. Returns that branch's arena index, or
-/// `None` if no ancestor has handlers.
-fn nearest_handler_ancestor(
-    leaf_idx: usize,
-    parent_of: &HashMap<usize, usize>,
-    flat: &PlanFlatTree<Resource>,
-) -> Option<usize> {
-    let mut cur = parent_of.get(&leaf_idx).copied();
-    while let Some(idx) = cur {
-        if let Ok(PlanFlatTreeNode::Branch { meta, .. }) = flat.get(idx)
-            && !meta.handlers.is_empty()
-        {
-            return Some(idx);
-        }
-        cur = parent_of.get(&idx).copied();
-    }
-    None
-}
-
 /// Flatten `compute_epochs` output to a `leaf_arena_index -> resource_epoch`
 /// map for the wire's `PipelineInfo` payload. Only leaves are keys; branch
 /// arena slots are absent. Every leaf in the original atoms tree appears
@@ -1059,28 +845,6 @@ fn build_atom_epoch_map(epochs: &[Vec<(usize, Resource)>]) -> HashMap<usize, usi
                 .map(move |(atom_idx, _)| (*atom_idx, epoch_idx))
         })
         .collect()
-}
-
-/// For every handler-bearing plan-item branch reachable from any leaf in
-/// `epochs`, record the max resource-epoch any descendant atom appears in.
-/// Used by the on-change phase to decide when to fire each branch's handlers.
-fn build_latest_epoch_by_branch(
-    epochs: &[Vec<(usize, Resource)>],
-    parent_of: &HashMap<usize, usize>,
-    flat: &PlanFlatTree<Resource>,
-) -> BTreeMap<usize, usize> {
-    let mut latest: BTreeMap<usize, usize> = BTreeMap::new();
-    for (epoch_idx, atoms) in epochs.iter().enumerate() {
-        for (atom_idx, _) in atoms {
-            if let Some(branch_idx) = nearest_handler_ancestor(*atom_idx, parent_of, flat) {
-                latest
-                    .entry(branch_idx)
-                    .and_modify(|e| *e = (*e).max(epoch_idx))
-                    .or_insert(epoch_idx);
-            }
-        }
-    }
-    latest
 }
 
 /// Tag each leaf with the arena index it would have under
@@ -1108,34 +872,6 @@ fn enumerate_atoms<T>(tree: PlanTree<T>) -> PlanTree<(usize, T)> {
         }
     }
     walk(tree, &mut 0)
-}
-
-/// Cap on the number of [`ChangeLabel`]s the producer includes in an
-/// [`EpochSummary`]. Beyond this the count survives via
-/// `truncated_count`, so the consumer can show "and N more". Sized for a
-/// reasonable terminal screen of "what's about to apply".
-const MAX_CHANGE_LABELS: usize = 16;
-
-/// Build an [`EpochSummary`] for the confirm prompt, truncating
-/// `change_labels` at [`MAX_CHANGE_LABELS`] so a wide-fanout epoch can't
-/// produce an unbounded wire payload.
-fn build_epoch_summary(
-    atoms_total: usize,
-    atoms_changed: usize,
-    handlers_pending: usize,
-    mut change_labels: Vec<ChangeLabel>,
-) -> EpochSummary {
-    let truncated_count = change_labels.len().saturating_sub(MAX_CHANGE_LABELS);
-    if change_labels.len() > MAX_CHANGE_LABELS {
-        change_labels.truncate(MAX_CHANGE_LABELS);
-    }
-    EpochSummary {
-        atoms_total,
-        atoms_changed,
-        handlers_pending,
-        change_labels,
-        truncated_count,
-    }
 }
 
 /// Source of [`AckAction`]s for the per-epoch confirm prompt. `yes` mode
@@ -1245,8 +981,6 @@ async fn emit(update: AppUpdate) -> Result<(), ApplyError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lusid_apply_stdio::ChangeKind;
-    use lusid_operation::operations::command::{CommandExecutor, CommandOperation};
     use lusid_operation::operations::file::FilePath;
     use lusid_resource::file::FileResource;
     use lusid_system::{Arch, Hostname, Linux, Os, User};
@@ -1679,173 +1413,6 @@ setup: (params, system) =>
         assert_eq!(source_position("", 0), position(1, 1));
     }
 
-    fn handler_op() -> Operation {
-        Operation::Command(CommandOperation {
-            command: "true".to_string(),
-            executor: CommandExecutor::Shell,
-            sudo: false,
-        })
-    }
-
-    fn resource_leaf(path: &str) -> PlanTree<Resource> {
-        PlanTree::Leaf {
-            meta: PlanMeta::default(),
-            node: Resource::File(FileResource::Present {
-                path: FilePath::new(path),
-                sudo: false,
-            }),
-        }
-    }
-
-    fn handler_branch(children: Vec<PlanTree<Resource>>) -> PlanTree<Resource> {
-        PlanTree::Branch {
-            meta: PlanMeta {
-                handlers: vec![handler_op()],
-                ..PlanMeta::default()
-            },
-            children,
-        }
-    }
-
-    fn plain_branch(children: Vec<PlanTree<Resource>>) -> PlanTree<Resource> {
-        PlanTree::Branch {
-            meta: PlanMeta::default(),
-            children,
-        }
-    }
-
-    /// Pre-order arena layout: root branch is 0; its handler-bearing child
-    /// branch is 1; that branch's two leaves are 2 and 3.
-    #[test]
-    fn parent_of_records_each_node_pointing_at_its_branch() {
-        let tree = plain_branch(vec![handler_branch(vec![
-            resource_leaf("/a"),
-            resource_leaf("/b"),
-        ])]);
-        let flat: PlanFlatTree<Resource> = tree.into();
-        let parent_of = flat.parent_of();
-
-        assert_eq!(parent_of.get(&0), None, "root has no parent entry");
-        assert_eq!(
-            parent_of.get(&1),
-            Some(&0),
-            "handler branch's parent is root"
-        );
-        assert_eq!(
-            parent_of.get(&2),
-            Some(&1),
-            "leaf /a's parent is handler branch"
-        );
-        assert_eq!(
-            parent_of.get(&3),
-            Some(&1),
-            "leaf /b's parent is handler branch"
-        );
-    }
-
-    #[test]
-    fn nearest_handler_ancestor_skips_intermediate_no_handler_branches() {
-        // root (no handlers) -> handler-bearing branch -> no-handler branch -> leaf.
-        // The leaf's nearest handler ancestor is the handler-bearing branch
-        // (two parent hops), not the immediate no-handler parent.
-        let tree = plain_branch(vec![handler_branch(vec![plain_branch(vec![
-            resource_leaf("/a"),
-        ])])]);
-        let flat: PlanFlatTree<Resource> = tree.into();
-        let parent_of = flat.parent_of();
-
-        // Arena layout: 0=root, 1=handler-branch, 2=no-handler-branch, 3=leaf.
-        let leaf_idx = 3;
-        let handler_branch_idx = 1;
-        assert_eq!(
-            nearest_handler_ancestor(leaf_idx, &parent_of, &flat),
-            Some(handler_branch_idx),
-        );
-    }
-
-    #[test]
-    fn nearest_handler_ancestor_returns_nearest_not_outermost() {
-        // outer (handlers) -> inner (handlers) -> leaf. The innermost
-        // handler-bearing branch wins regardless of how deep the nesting is.
-        let tree = plain_branch(vec![handler_branch(vec![handler_branch(vec![
-            resource_leaf("/a"),
-        ])])]);
-        let flat: PlanFlatTree<Resource> = tree.into();
-        let parent_of = flat.parent_of();
-
-        // Arena layout: 0=root, 1=outer-handler, 2=inner-handler, 3=leaf.
-        let leaf_idx = 3;
-        let inner_handler_idx = 2;
-        assert_eq!(
-            nearest_handler_ancestor(leaf_idx, &parent_of, &flat),
-            Some(inner_handler_idx),
-        );
-    }
-
-    #[test]
-    fn nearest_handler_ancestor_returns_none_when_no_ancestor_has_handlers() {
-        let tree = plain_branch(vec![resource_leaf("/a")]);
-        let flat: PlanFlatTree<Resource> = tree.into();
-        let parent_of = flat.parent_of();
-
-        assert_eq!(nearest_handler_ancestor(1, &parent_of, &flat), None);
-    }
-
-    #[test]
-    fn build_latest_epoch_records_max_epoch_per_handler_branch() {
-        // Two leaves under one handler-bearing branch, placed in epochs 0 and 2.
-        let tree = plain_branch(vec![handler_branch(vec![
-            resource_leaf("/a"),
-            resource_leaf("/b"),
-        ])]);
-        let flat: PlanFlatTree<Resource> = tree.into();
-        let parent_of = flat.parent_of();
-
-        // Arena layout: 0=root, 1=handler-branch, 2=leaf /a, 3=leaf /b.
-        let epochs = vec![
-            vec![(
-                2,
-                Resource::File(FileResource::Present {
-                    path: FilePath::new("/a"),
-                    sudo: false,
-                }),
-            )],
-            vec![],
-            vec![(
-                3,
-                Resource::File(FileResource::Present {
-                    path: FilePath::new("/b"),
-                    sudo: false,
-                }),
-            )],
-        ];
-
-        let latest = build_latest_epoch_by_branch(&epochs, &parent_of, &flat);
-        assert_eq!(latest.get(&1), Some(&2), "branch's latest epoch is 2");
-        assert_eq!(
-            latest.len(),
-            1,
-            "only the handler-bearing branch is tracked"
-        );
-    }
-
-    #[test]
-    fn build_latest_epoch_skips_branches_without_handlers() {
-        let tree = plain_branch(vec![resource_leaf("/a")]);
-        let flat: PlanFlatTree<Resource> = tree.into();
-        let parent_of = flat.parent_of();
-
-        let epochs = vec![vec![(
-            1,
-            Resource::File(FileResource::Present {
-                path: FilePath::new("/a"),
-                sudo: false,
-            }),
-        )]];
-        let latest = build_latest_epoch_by_branch(&epochs, &parent_of, &flat);
-        assert!(latest.is_empty());
-    }
-
     fn file_resource(path: &str) -> Resource {
         Resource::File(FileResource::Present {
             path: FilePath::new(path),
@@ -1943,36 +1510,6 @@ setup: (params, system) =>
     }
 
     #[test]
-    fn build_epoch_summary_truncates_long_change_lists() {
-        let labels: Vec<ChangeLabel> = (0..MAX_CHANGE_LABELS + 5)
-            .map(|i| ChangeLabel {
-                atom_id: format!("/etc/foo-{i}"),
-                kind: ChangeKind::Modified,
-                summary: "modify".into(),
-            })
-            .collect();
-        let total_labels = labels.len();
-        let summary = build_epoch_summary(20, total_labels, 0, labels);
-        assert_eq!(summary.change_labels.len(), MAX_CHANGE_LABELS);
-        assert_eq!(summary.truncated_count, 5);
-        // atoms_changed mirrors the producer's count, not the truncated
-        // list length, so the consumer can report "5 changes (showing 16)".
-        assert_eq!(summary.atoms_changed, total_labels);
-    }
-
-    #[test]
-    fn build_epoch_summary_under_cap_keeps_everything() {
-        let labels = vec![ChangeLabel {
-            atom_id: "/etc/foo".into(),
-            kind: ChangeKind::Modified,
-            summary: "modify".into(),
-        }];
-        let summary = build_epoch_summary(1, 1, 0, labels);
-        assert_eq!(summary.change_labels.len(), 1);
-        assert_eq!(summary.truncated_count, 0);
-    }
-
-    #[test]
     fn format_aborted_by_user_handles_epoch_zero() {
         // Abort at the first epoch: don't claim earlier work happened.
         let msg = format_aborted_by_user(0, 3);
@@ -1998,82 +1535,6 @@ setup: (params, system) =>
         let msg = format_aborted_by_user(2, 4);
         assert!(msg.contains("resource epoch 3 of 4"));
         assert!(msg.contains("epochs 1 through 2"));
-    }
-
-    fn shell_op(cmd: &str) -> Operation {
-        Operation::Command(CommandOperation {
-            command: cmd.to_string(),
-            executor: CommandExecutor::Shell,
-            sudo: false,
-        })
-    }
-
-    #[test]
-    fn tag_subtree_attaches_atoms_to_every_leaf() {
-        // Branch with two leaves: every descendant leaf inherits the same
-        // atom set; branch metadata is preserved.
-        let subtree: PlanTree<Operation> = PlanTree::Branch {
-            meta: PlanMeta::default(),
-            children: vec![
-                PlanTree::Leaf {
-                    meta: PlanMeta::default(),
-                    node: shell_op("echo a"),
-                },
-                PlanTree::Leaf {
-                    meta: PlanMeta::default(),
-                    node: shell_op("echo b"),
-                },
-            ],
-        };
-        let atoms: BTreeSet<usize> = [3, 4].into_iter().collect();
-        let tagged = tag_subtree_with_atoms(&atoms, subtree);
-        let leaves = collect_leaves(&tagged);
-        assert_eq!(leaves.len(), 2);
-        for (leaf_atoms, _) in &leaves {
-            assert_eq!(leaf_atoms, &atoms);
-        }
-    }
-
-    fn collect_leaves<T: Clone>(tree: &PlanTree<T>) -> Vec<T> {
-        match tree {
-            Tree::Leaf { node, .. } => vec![node.clone()],
-            Tree::Branch { children, .. } => children.iter().flat_map(collect_leaves).collect(),
-        }
-    }
-
-    #[test]
-    fn merge_with_attributions_unions_atoms_across_dedup() {
-        // Two identical Command ops from different atoms collapse to one
-        // merged op carrying the union of their atom sets.
-        let op = shell_op("reload nginx");
-        let merged = merge_with_attributions(vec![
-            (BTreeSet::from([1]), op.clone()),
-            (BTreeSet::from([7]), op),
-        ]);
-        assert_eq!(merged.len(), 1);
-        let (atoms, _) = &merged[0];
-        assert_eq!(atoms, &BTreeSet::from([1, 7]));
-    }
-
-    #[test]
-    fn merge_with_attributions_keeps_distinct_ops_separate_but_unions_family() {
-        // Two distinct Command ops won't dedup, but both inherit the family
-        // union - this is the conservative over-attribution noted in the
-        // function's doc-comment.
-        let merged = merge_with_attributions(vec![
-            (BTreeSet::from([1]), shell_op("echo a")),
-            (BTreeSet::from([2]), shell_op("echo b")),
-        ]);
-        assert_eq!(merged.len(), 2);
-        for (atoms, _) in &merged {
-            assert_eq!(atoms, &BTreeSet::from([1, 2]));
-        }
-    }
-
-    #[test]
-    fn merge_with_attributions_empty_input_is_empty_output() {
-        let merged = merge_with_attributions(Vec::new());
-        assert!(merged.is_empty());
     }
 
     /// Drain `input` through `read_chunk` and return one `Vec<u8>` per

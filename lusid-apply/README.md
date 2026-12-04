@@ -11,12 +11,38 @@ Shipped as both a library (`lusid_apply::apply`) and a binary (`lusid-apply`). E
 3. **Key check** - [`lusid_plan::check_keys`] groups the atoms by key and holds that the atoms of each key are equal. Atoms of one key that differ end the run as a key conflict, before the tree of atoms is sent and before any probe.
 4. **Epoch scheduling** - [`lusid_causality::compute_epochs`] orders atoms into topological layers.
 5. **Per-epoch processing** - for each layer in order:
-   - **Change phase** (`Phase::Change`): probe state for atoms in parallel, compute change per atom, run change ops through `compute_epochs` + `Operation::merge` and apply. When an atom changes, the apply loop walks parent links to find the nearest enclosing plan-item branch whose `meta.handlers` is non-empty and marks it in `changed_branches`.
-   - **On-change phase** (`Phase::OnChange`): for every handler-bearing branch whose latest atom is in this epoch and which is in `changed_branches`, collect its `on_change` operations and apply them through the same merge + apply flow. The on-change phase fires after the change phase's ops complete and before the next epoch's change phase begins, so handlers run strictly after the atoms they watch and strictly before any dependent's atoms.
+   - **Probes**: probe state for the layer's atoms together, then compute the change per atom, in the layer's order. When an atom changes, it is recorded under the nearest enclosing plan-item branch whose `meta.handlers` is non-empty (`changed_atoms_by_branch`).
+   - **Ask**: where an atom changes or a handler is due, send `EpochReady` and read one answer from stdin. Under `--yes` no answer is read, and the layer goes on. A layer with nothing to do asks nothing.
+   - **Change phase** (`Phase::Change`): run the change ops through `compute_epochs` + `Operation::merge`, one at a time.
+   - **On-change phase** (`Phase::OnChange`): for every handler-bearing branch whose latest atom is in this epoch and which has a changed atom recorded, collect its `on_change` operations and apply them through the same merge + apply flow. The on-change phase fires after the change phase's ops complete and before the next epoch's change phase begins, so handlers run strictly after the atoms they watch and strictly before any dependent's atoms.
 
 State is probed *per epoch*, not upfront. By the time atoms in epoch N are probed, every atom in epochs 0..N has already been applied, so probes see fresh-from-disk state. This matters when a prior epoch creates the file or installs the package being probed.
 
 Within each epoch, [`Operation::merge`] coalesces like-typed operations (e.g. multiple `apt install` → one multi-package call) per phase. Coalescing does NOT cross epochs; identical operations in two different epochs run twice.
+
+## The core and the driver
+
+Steps 1 to 4 load and plan, and read the project's files. Step 5 is a core and a driver.
+
+- **The core** (`src/run.rs`, `Run`) decides. It holds where the run stands: which atoms are probed, which epoch waits on an approval, which operation is out. `Run::step` takes one input and returns the effects to do, in order. It reads no machine, no clock and no stream, so its tests step a whole run, a failure and a cancel included, with values alone.
+- **The driver** (`src/lib.rs`, `drive`) does. It makes each probe, runs each operation and streams its output, reads each answer from stdin, writes each event, and feeds the core what came of it.
+
+| Input | When the driver feeds it |
+| --- | --- |
+| `Probed` | a probe is back, with the atom's state or the failure |
+| `OperationDone` | the operation that was out has ended, well or not |
+| `Approved` | the answer to an ask was `apply`, or `--yes` was given and none is read |
+| `Cancelled` | the answer to an ask was `abort` or did not parse, or stdin had closed or could not be read |
+
+| Effect | What it asks of the driver |
+| --- | --- |
+| `Emit` | write this event to the stream |
+| `Probe` | make these probes, an epoch's, together, and write each one's start event as it starts |
+| `AskApproval` | get an answer for the epoch `EpochReady` just described |
+| `RunOperation` | run this operation |
+| `End` | the run has ended, thus |
+
+The core takes a cancel at any step: it asks for nothing more and ends the run as aborted at the epoch it stands in. The driver sends one only in answer to an ask, so a run of the binary is aborted before any of that epoch's operations, never in the middle of one.
 
 ## Protocol
 

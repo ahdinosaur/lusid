@@ -191,7 +191,7 @@ impl ResourceType for Aur {
         // Note(cc): in plans that mix `@resource/aur` with `@resource/pacman`,
         // the AUR install's epoch is independent of pacman's `-Syu`.
         // Operations within an epoch run serially (see
-        // `lusid-apply/src/lib.rs`), so there's no `db.lck` contention.
+        // `lusid-apply/src/run.rs`), so there's no `db.lck` contention.
         // But `Operation::merge` chains families in a fixed order
         // (`Apt → AptRepo → Aur → Pacman → …`), which means a shared
         // epoch consistently runs `paru -S` *before* `pacman -Syu` - the

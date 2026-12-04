@@ -36,13 +36,14 @@ Lusid takes a `.lusid` plan (written in the **Rimu** language), optionally a par
 ## Reading order
 
 To understand the runtime behavior, read in this order:
-1. `lusid-apply/src/lib.rs` (full pipeline)
-2. `plan/src/lib.rs` (planning recursion + resource modules)
-3. `params/src/lib.rs` (schema/value validation)
-4. `causality/src/epoch.rs` (dependency scheduling)
-5. `apply-stdio/src/lib.rs` (structured wire types: `AppUpdate`, `AppView`, `LeafState`)
-6. `render/src/lib.rs` (`Render` trait, `RenderedNode`, `Palette`)
-7. `lusid/src/tui.rs` (how updates are rendered)
+1. `lusid-apply/src/lib.rs` (full pipeline, and the driver of a run)
+2. `lusid-apply/src/run.rs` (the core of a run: what each resource epoch decides)
+3. `plan/src/lib.rs` (planning recursion + resource modules)
+4. `params/src/lib.rs` (schema/value validation)
+5. `causality/src/epoch.rs` (dependency scheduling)
+6. `apply-stdio/src/lib.rs` (structured wire types: `AppUpdate`, `AppView`, `LeafState`)
+7. `render/src/lib.rs` (`Render` trait, `RenderedNode`, `Palette`)
+8. `lusid/src/tui.rs` (how updates are rendered)
 
 ## Gotchas / invariants to preserve
 
@@ -149,14 +150,22 @@ A plan item's `id` registers its hooks too: a `requires: [<id>]` dependent waits
 
 Handlers are parsed alongside the rest of a plan item and stashed in `PlanMeta::handlers` on the plan-item branch. They are never lifted into the atom tree.
 
-Before the per-epoch loop, `lusid-apply::apply` walks the atom tree once to build a `parent_of: Vec<Option<usize>>` (child arena idx → parent arena idx) and a `latest_epoch_by_branch: BTreeMap<usize, usize>` (for each handler-bearing plan-item branch, the max resource epoch any of its descendant atoms lives in).
+A run is a core and a driver. The core, `Run` in `lusid-apply/src/run.rs`, decides: it holds where the run stands, takes one `Input` at each `step`, and returns the `Effect`s to do, in order. It reads no machine and no stream, so a test steps a whole run with values alone. The driver, `drive` in `lusid-apply/src/lib.rs`, does each effect and feeds back what came of it. `lusid-apply/README.md`, "The core and the driver", lists the inputs and the effects.
 
-Per resource epoch K:
+The core holds every decision of the per-epoch loop, and its tests step each one. The driver holds what touches the machine or the stream. The core makes every event of the per-epoch loop but two: the chunks of an operation's output, `OperationApplyStdout` and `OperationApplyStderr`, which the driver writes as they come. The event that says a probe has started is the core's too, handed to the driver with the probe and written as the probe starts.
 
-- **Change phase** (`Phase::Change`): probe each atom in parallel, compute its change, accumulate change ops, apply through `compute_epochs` + `Operation::merge`. When an atom changes, the apply loop walks `parent_of` upward to find the nearest enclosing plan-item branch whose `meta.handlers` is non-empty and inserts that branch's arena index into `changed_branches: HashSet<usize>`.
-- **On-change phase** (`Phase::OnChange`): iterate `latest_epoch_by_branch` in (deterministic) BTreeMap order. For each `(branch_idx, latest)` where `latest == K && changed_branches.contains(&branch_idx)`, read the handlers off `atoms_flat.get(branch_idx).meta.handlers` and apply them through the same merge + apply flow. The branch is removed from `changed_branches` to enforce fire-once via a `debug_assert!`.
+`Run::start` walks the atom tree once to build a `parent_of: HashMap<usize, usize>` (child arena idx → parent arena idx) and a `latest_epoch_by_branch: BTreeMap<usize, usize>` (for each handler-bearing plan-item branch, the max resource epoch any of its descendant atoms lives in).
+
+Per resource epoch K, the core:
+
+- **Probes**: asks for a probe of each atom, all in one effect. When every probe is back it takes the atoms in the epoch's order, whatever order the probes came back in, and computes each atom's change. When an atom changes, the core walks `parent_of` upward to find the nearest enclosing plan-item branch whose `meta.handlers` is non-empty and records the atom under that branch in `changed_atoms_by_branch: HashMap<usize, BTreeSet<usize>>`.
+- **Ask**: sends `EpochReady` and asks for an approval, where an atom changes or a handler is due. An epoch with neither asks nothing.
+- **Change phase** (`Phase::Change`): orders the change ops through `compute_epochs` + `Operation::merge`, and asks for them one at a time.
+- **On-change phase** (`Phase::OnChange`): iterates `latest_epoch_by_branch` in (deterministic) BTreeMap order. For each `(branch_idx, latest)` where `latest == K` and `changed_atoms_by_branch` holds `branch_idx`, it reads the handlers off that branch's `meta.handlers` and runs them through the same merge + apply flow. The branch's entry is taken as its handlers are, so a handler fires once.
 
 The on-change phase's ordering inside K means handlers fire strictly after the resource atoms they watch and strictly before the next epoch's change phase. Since a dependent's atoms (with `requires: [<plan-item-id>]`) land in an epoch strictly later than the plan item's latest atom, the on-change phase of that latest epoch has already run before the dependent probes.
+
+The first probe or operation that fails ends the run, and `Cancelled` ends it as aborted at the epoch it stands in. `lusid-apply/README.md` says when the driver sends one.
 
 
 ## Build / run / test (agent checklist)
