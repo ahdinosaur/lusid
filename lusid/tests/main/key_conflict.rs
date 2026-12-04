@@ -1,12 +1,15 @@
 //! Two items that manage one thing: where they want different things for
 //! it the run ends as a key conflict that names both, before anything is
-//! probed, and where they agree the run applies.
+//! probed, and where they agree they are one atom, which the tree holds
+//! once with both paths and the run probes and changes once.
 
 use std::{fs, path::Path};
 
 use lusid_apply_stdio::{AppUpdate, RunEnding, RunErrorKind};
 
+use crate::atom_names::{stream_names, tool_names};
 use crate::harness::{Run, ScratchProject, ending, events, final_line};
+use crate::mcp::plan_tree;
 
 /// The file every plan here manages, inside `project`'s target directory.
 fn motd(project: &ScratchProject) -> String {
@@ -187,6 +190,102 @@ fn two_items_that_agree_on_one_file_still_apply_cleanly() {
     let second = project.lusid(&["--no-tui", "local", "apply", "-y"]);
     assert_eq!(second.code, Some(0), "{second}");
     assert_eq!(final_line(&second), "run succeeded: no changes", "{second}");
+}
+
+/// A project whose plan has two items, `one` and `again`, that hold the
+/// managed file to one source. `again` has `more` too, further lines of
+/// the item.
+fn project_with_two_items_that_agree(more: &str) -> ScratchProject {
+    let project = project_with_two_sources();
+    let path = motd(&project);
+    project.write_plan(&plan(
+        "scratch",
+        &[
+            sourced_item("one", "one.txt", &path),
+            sourced_item("again", "one.txt", &path) + more,
+        ],
+    ));
+    project
+}
+
+#[test]
+fn two_items_that_agree_on_one_file_are_one_atom_with_two_paths_and_an_apply_writes_the_file_with_one_operation()
+ {
+    let project = project_with_two_items_that_agree("");
+    let path = motd(&project);
+
+    let run = project.lusid(&["local", "apply", "-y", "--json"]);
+
+    assert_eq!(run.code, Some(0), "{run}");
+    let both = vec!["one".to_owned(), "again".to_owned()];
+    assert_eq!(
+        stream_names(&run),
+        [(format!("file:{path}"), both)],
+        "{run}"
+    );
+    let events = events(&run);
+    let count = |is: fn(&AppUpdate) -> bool| events.iter().filter(|event| is(event)).count();
+    assert_eq!(
+        count(|event| matches!(event, AppUpdate::ResourceStatesNodeStart { .. })),
+        1,
+        "one probe: {run}"
+    );
+    assert_eq!(
+        count(|event| matches!(event, AppUpdate::OperationApplyStart { .. })),
+        1,
+        "one operation: {run}"
+    );
+    let held = fs::read_to_string(&path).expect("read the managed file");
+    assert_eq!(held, "one\n", "{run}");
+}
+
+#[test]
+fn the_plan_tree_tool_returns_an_atom_that_two_items_agree_on_once_with_both_paths() {
+    let project = project_with_two_items_that_agree("");
+
+    let (tree, run) = project.mcp(&["mcp"], async |client| {
+        plan_tree(client, "scratch", "local").await
+    });
+
+    assert_eq!(run.code, Some(0), "{run}");
+    let both = vec!["one".to_owned(), "again".to_owned()];
+    assert_eq!(
+        tool_names(&tree),
+        [(format!("file:{}", motd(&project)), both)],
+        "{run}"
+    );
+    assert_target_is_as_it_was(&project, &run);
+}
+
+/// `again` requires `one`, and the two are one atom, which cannot wait on
+/// itself.
+#[test]
+fn two_items_that_agree_on_one_file_where_one_requires_the_other_end_the_run_before_any_probe() {
+    let project = project_with_two_items_that_agree("    requires: [\"one\"]\n");
+
+    let run = project.lusid(&["local", "apply", "-y", "--json"]);
+
+    assert_eq!(run.code, Some(1), "{run}");
+    let RunEnding::Failed { error } = ending(&run) else {
+        panic!("the run ended failed: {run}");
+    };
+    assert_eq!(error.kind, RunErrorKind::Dependencies, "{run}");
+    assert_eq!(
+        error.message,
+        format!(
+            "items that agree on a key are one atom, and the plan's order then has a cycle, \
+             through file:{} (declared by one, again)",
+            motd(&project)
+        ),
+        "{run}"
+    );
+    assert!(
+        !events(&run)
+            .iter()
+            .any(|event| matches!(event, AppUpdate::ResourceStatesNodeStart { .. })),
+        "nothing was probed: {run}"
+    );
+    assert_target_is_as_it_was(&project, &run);
 }
 
 #[test]

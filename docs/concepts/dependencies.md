@@ -126,3 +126,38 @@ If you find yourself wanting the same id twice in one file, you probably want a 
 ## One thing, declared twice
 
 An `id` names an item. What the item manages is named by its atoms' [keys](../reference/resources.md#keys). Two items with two ids may manage one thing, and then they [must agree on it](./plans.md#two-items-one-thing): where they want different things for it, the run ends as a key conflict before the epochs are computed, so before any resource is probed.
+
+Where they agree, the thing is one atom, in one epoch. It keeps the order of every item that declares it:
+
+- It waits on everything any of those items requires.
+- Whatever requires one of those items waits on it.
+- What an item orders after it inside the item still comes after it, as a file's `mode` comes after its content.
+
+```yaml
+- module: "@resource/directory"
+  id: "data"
+  params: { state: "present", path: "/srv/data" }
+
+- module: "@resource/directory"
+  id: "data-again"
+  params: { state: "present", path: "/srv/data" }
+  requires: ["mount"]          # another item of this file: /srv/data waits on it too
+
+- module: "@resource/command"
+  id: "seed"
+  params: { status: "install", install: "seed /srv/data" }
+  requires: ["data"]           # waits on /srv/data
+```
+
+One atom cannot come before itself. Where one of the items requires another, or requires something that waits on another, the order has a cycle, and the run ends as a dependency error that names the atom's key and the items, before any resource is probed:
+
+```yaml
+- module: "@resource/directory"
+  id: "data"
+  params: { state: "present", path: "/srv/data" }
+
+- module: "@resource/directory"
+  id: "data-again"
+  params: { state: "present", path: "/srv/data" }
+  requires: ["data"]           # a cycle: /srv/data would wait on itself
+```

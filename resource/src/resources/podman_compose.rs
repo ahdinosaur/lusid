@@ -571,7 +571,7 @@ fn up_ops(
     let up_meta = CausalityMeta {
         id: Some("compose_up".into()),
         requires: after_down_id.map(|id| vec![id.into()]).unwrap_or_default(),
-        required_by: vec![],
+        ..CausalityMeta::default()
     };
     ops.push(CausalityTree::leaf(
         up_meta,

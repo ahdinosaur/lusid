@@ -10,9 +10,8 @@ use crate::{ItemLeaf, PlanId, PlanPath, PlanTree, item_leaves};
 
 /// The atoms of a tree of atoms by key: under each key, every atom that has
 /// it, in the tree's order. Two atoms under one key manage one thing.
-///
-/// Note(cc): public with one caller, [`check_keys`]. The merge of equal
-/// atoms of one key into one atom is the second, and reads this grouping.
+/// [`check_keys`] holds that they agree, and
+/// [`merge_atoms`](crate::merge_atoms) makes one atom of them.
 pub fn atoms_by_key(tree: &PlanTree<Resource>) -> BTreeMap<AtomKey, Vec<ItemLeaf<'_, Resource>>> {
     let mut by_key: BTreeMap<AtomKey, Vec<ItemLeaf<'_, Resource>>> = BTreeMap::new();
     for atom in item_leaves(tree) {

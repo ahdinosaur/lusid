@@ -37,6 +37,12 @@ pub struct PlanMeta {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub required_by: Vec<PlanNodeId>,
 
+    /// The ids that name this node beside its own, as
+    /// `CausalityMeta::answers_to` has them. The merge of equal atoms
+    /// fills it, for the places the one atom was also declared at.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub answers_to: Vec<PlanNodeId>,
+
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub handlers: Vec<Operation>,
 }
@@ -67,6 +73,7 @@ impl PlanMeta {
             id: self.id,
             requires: self.requires,
             required_by: self.required_by,
+            answers_to: self.answers_to,
         }
     }
 }
@@ -102,6 +109,7 @@ where
             id: meta.id.map(&scoped),
             requires: meta.requires.into_iter().map(&scoped).collect(),
             required_by: meta.required_by.into_iter().map(&scoped).collect(),
+            answers_to: meta.answers_to.into_iter().map(&scoped).collect(),
             handlers: Vec::new(),
         })
     })

@@ -74,7 +74,7 @@ setup: (params, system) =>
 }
 
 /// An atom's key, and its paths.
-type Name = (String, Vec<String>);
+pub(crate) type Name = (String, Vec<String>);
 
 /// The name of `atom`, an atom as the stream's tree holds it. Panics
 /// unless it has a key, written as a key is, and at least one path.
@@ -95,7 +95,7 @@ fn name(atom: &Value) -> Name {
 
 /// The name of each atom of a plan tree tool's `result`, in the tree's
 /// order.
-fn tool_names(result: &CallToolResult) -> Vec<Name> {
+pub(crate) fn tool_names(result: &CallToolResult) -> Vec<Name> {
     let value = value(result);
     assert_eq!(value["cut"], Value::Null, "the tree is whole");
     value["nodes"]
@@ -109,7 +109,7 @@ fn tool_names(result: &CallToolResult) -> Vec<Name> {
 
 /// The name of each atom of the tree `run` sent on its stream, in the
 /// tree's order, read from the bytes on the wire.
-fn stream_names(run: &Run) -> Vec<Name> {
+pub(crate) fn stream_names(run: &Run) -> Vec<Name> {
     fn leaves(tree: &Value, names: &mut Vec<Name>) {
         if let Some(leaf) = tree.get("Leaf") {
             names.push(name(&leaf["node"]));

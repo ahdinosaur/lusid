@@ -664,12 +664,16 @@ impl Server {
             `local`, `dev` or `remote`. \
             Returns `nodes`, in the tree's own order: for each node its `index`, which is how \
             lusid's event stream names it, its `parent`'s index, or null for the root, \
-            and its `meta`, the `id`, `requires`, `required_by` and `handlers` the plan gives it. \
+            and its `meta`, the `id`, `requires`, `required_by` and `handlers` the plan gives it, \
+            and for an atom that several items declare its `answers_to`, \
+            the ids of the other places it was declared at. \
             An atom has the `atom` itself and the `epoch` it runs in, and both are null \
             for a branch. \
             The `atom` holds its `key`, which says what the atom is on the machine, \
             as `apt:curl` or `file.mode:/etc/motd`, its `paths`, the path of each plan item \
             that declares it, as `web/nginx/conf`, and its `resource`, what the plan asks. \
+            A key names one atom: a thing that several items declare is listed once, \
+            under the first of them, with the path of each. \
             The `key` and the `paths` name the atom: they are the same on every run \
             of one plan, and an item added or dropped changes no other atom's. \
             An `index` is the same only while the plan makes the same tree. \

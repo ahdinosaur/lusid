@@ -31,15 +31,17 @@ mod conflict;
 mod eval;
 mod id;
 mod load;
+mod merge;
 mod model;
 mod operation;
 mod path;
 mod resource;
 mod tree;
 
-pub use crate::atom::{Atom, name_atoms};
+pub use crate::atom::Atom;
 pub use crate::conflict::{ItemPlace, KeyConflict, atoms_by_key, check_keys};
 pub use crate::id::{ItemAtom, PlanId, PlanNodeId, SubItemScope};
+pub use crate::merge::{MergeCycle, MergeError, merge_atoms};
 pub use crate::path::{ItemId, ItemIdError, PlanPath, PlanPathError};
 pub use crate::tree::*;
 use crate::{
@@ -303,6 +305,7 @@ async fn plan_item_to_resource(
                 requires,
                 required_by,
                 handlers,
+                ..PlanMeta::default()
             },
             node: params,
         })
@@ -329,7 +332,7 @@ async fn plan_item_to_resource(
                 id,
                 requires,
                 required_by,
-                handlers: Vec::new(),
+                ..PlanMeta::default()
             },
             children,
         })

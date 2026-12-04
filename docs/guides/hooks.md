@@ -24,6 +24,8 @@ If you re-apply and the file already matches, the hook doesn't fire. Hooks run o
 
 Any non-empty change to the resource - new bytes, different mode, different owner, anything that makes the resource emit at least one operation. There's no per-field granularity today; it's "the resource changed" vs. "the resource didn't change".
 
+Where [two items declare one thing](../concepts/plans.md#two-items-one-thing) and agree on it, the thing is one atom of both. A change to it fires the hooks of each item, once each, and each item's hooks run in that item's own last epoch.
+
 ## What can go inside `on_change`
 
 Inline `@operation/*` items only:

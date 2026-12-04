@@ -8,13 +8,13 @@ Shipped as both a library (`lusid_apply::apply`) and a binary (`lusid-apply`). E
 
 1. **Plan** - [`lusid_plan::plan`] evaluates Rimu, produces `PlanTree<ResourceParams>`.
 2. **Resources** - each plan node expands into 1+ typed resource atoms ([`map_plan_subitems`] scopes intra-resource ids). `on_change` operations stay on each plan-item branch's `PlanMeta::handlers`; they are not lifted into the atom tree.
-3. **Key check** - [`lusid_plan::check_keys`] groups the atoms by key and holds that the atoms of each key are equal. Atoms of one key that differ end the run as a key conflict, before the tree of atoms is sent and before any probe.
+3. **Merge** - [`lusid_plan::merge_atoms`] groups the atoms by key, holds that the atoms of each key are equal, and makes one atom of them, which lists the path of every item that declares it. From here a key names one atom. Atoms of one key that differ end the run as a key conflict, and a merge that gives the order a cycle ends it as a dependency error, both before the tree of atoms is sent and before any probe.
 4. **Epoch scheduling** - [`lusid_causality::compute_epochs`] orders atoms into topological layers.
 5. **Per-epoch processing** - for each layer in order:
-   - **Probes**: probe state for the layer's atoms together, then compute the change per atom, in the layer's order. When an atom changes, it is recorded under the nearest enclosing plan-item branch whose `meta.handlers` is non-empty (`changed_atoms_by_branch`).
+   - **Probes**: probe state for the layer's atoms together, then compute the change per atom, in the layer's order. When an atom changes, it is recorded under the plan-item branch of each item that declares it and has `meta.handlers` (`changed_atoms_by_branch`).
    - **Ask**: where an atom changes or a handler is due, send `EpochReady` and read one answer from stdin. Under `--yes` no answer is read, and the layer goes on. A layer with nothing to do asks nothing.
    - **Change phase** (`Phase::Change`): run the change ops through `compute_epochs` + `Operation::merge`, one at a time.
-   - **On-change phase** (`Phase::OnChange`): for every handler-bearing branch whose latest atom is in this epoch and which has a changed atom recorded, collect its `on_change` operations and apply them through the same merge + apply flow. The on-change phase fires after the change phase's ops complete and before the next epoch's change phase begins, so handlers run strictly after the atoms they watch and strictly before any dependent's atoms.
+   - **On-change phase** (`Phase::OnChange`): for every handler-bearing branch whose item's latest atom is in this epoch and which has a changed atom recorded, collect its `on_change` operations and apply them through the same merge + apply flow. The on-change phase fires after the change phase's ops complete and before the next epoch's change phase begins, so handlers run strictly after the atoms they watch and strictly before any dependent's atoms.
 
 State is probed *per epoch*, not upfront. By the time atoms in epoch N are probed, every atom in epochs 0..N has already been applied, so probes see fresh-from-disk state. This matters when a prior epoch creates the file or installs the package being probed.
 
@@ -51,7 +51,7 @@ JSON `AppUpdate`s on stdout; tracing on stderr - nothing else. See [`apply-stdio
 Every line of stdout is one JSON object: an event, in an envelope that numbers it.
 
 ```json
-{"seq":0,"event":{"StreamVersion":{"version":4}}}
+{"seq":0,"event":{"StreamVersion":{"version":5}}}
 {"seq":2,"event":{"ResourcesStart":{}}}
 ```
 

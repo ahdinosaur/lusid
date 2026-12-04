@@ -32,7 +32,7 @@ The examples below show the `event` alone.
 The first line of every stream is the version:
 
 ```json
-{"seq":0,"event":{"StreamVersion":{"version":4}}}
+{"seq":0,"event":{"StreamVersion":{"version":5}}}
 ```
 
 `version` is [`STREAM_VERSION`](src/lib.rs), a whole number. It goes up by
@@ -78,7 +78,9 @@ Outline:
    tree with typed params filled in.
 
    A plan in which two items want different things for one key goes from
-   here to the final event (5), whose error is a `KeyConflict`.
+   here to the final event (5), whose error is a `KeyConflict`. So does a
+   plan whose order has a cycle once the items that agree on a key are one
+   atom, with the error `Dependencies`.
 2. `ResourcesStart` / `ResourcesNode { index: 0, tree: PlanTree<Atom> }`
    / `ResourcesComplete` carrying the full atoms tree, one leaf per resource
    atom.
@@ -92,12 +94,19 @@ Outline:
 
    - `key` says what the atom is on the machine, as a key is written.
    - `paths` holds the path of each plan item that declares the atom, as a
-     path is written. It is a list so that one atom can hold the path of
-     every item that declares it. The worker sends each atom an item makes
-     as an atom of its own, with that item's path alone. So two atoms have
-     one key where two items declare one thing, and where one item declares
-     it twice, as a list that names one package twice does.
+     path is written, each once, in the plan's order.
    - `resource` is what the plan asks of the thing.
+
+   A key names one leaf. Where two items declare one thing, or one item
+   declares it twice, the worker sends one atom for it:
+
+   - The atom stands where the first of them stood, with the path of each
+     item in `paths`.
+   - Every other item's branch stays, with its `id` and its `handlers`,
+     and holds the atoms that only it declares, which may be none.
+   - The leaf's `meta` holds what the atom keeps of its other places:
+     their `requires` and `required_by`, and under `answers_to` the ids
+     that named them, each of which names this atom too.
 
    The key and the paths are the same on every run of one plan, and adding
    or dropping an item changes no other atom's. An atom's arena index, which
@@ -173,7 +182,7 @@ Outline:
    | --- | --- |
    | `Plan` | The plan did not load, evaluate or validate. `file` and `span` beside `kind` say where, see below. |
    | `KeyConflict` | Two or more items declare one thing and want different things for it. `key` and `places` beside `kind` say which, see below. |
-   | `Dependencies` | `requires` and `required_by` make no order: a cycle, a duplicate id, or an id that is not there. |
+   | `Dependencies` | `requires` and `required_by` make no order: a cycle, a duplicate id, or an id that is not there. A cycle may come of items that agree on a key being one atom, and the message then names each such key and its items. |
    | `Secrets` | The secrets could not be loaded or decrypted. |
    | `HostPath` | A host-path source is missing or of the wrong type. |
    | `ResourcePrepare` | A resource could not be prepared for expansion. |
@@ -234,6 +243,10 @@ NoChange | Changed { ops: None } -> Changed { ops: Some } -> Failed`;
 per-leaf events trigger transitions and invalid (state, event) pairs return
 `AppViewError::InvalidLeafTransition`. `Failed` is terminal and only
 reachable from `Changed { ops: Some }`. See [`LeafState`](src/lib.rs).
+
+An atom that several items declare is one leaf of the tree, so the view
+holds it once, where it stands, and the TUI and the plain log each show it
+once.
 
 The final event ends every probe still out, so no atom is `Probing` once
 it is folded. Both of these are terminal and only reachable from `Probing`:

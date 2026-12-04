@@ -72,7 +72,7 @@ A key goes by the plan's text and its type, so it does not tell that two keys ar
 
 ### Two items, one key
 
-Two items may declare one thing, in one plan file or in two. Their atoms of one key must agree. Where they do not, the run ends as a key conflict that names the key and every item that declares it, before any resource is probed or changed:
+Two items may declare one thing, in one plan file or in two. Their atoms of one key must agree, and are then [one atom](../concepts/plans.md#two-items-one-thing). Where they do not, the run ends as a key conflict that names the key and every item that declares it, before any resource is probed or changed:
 
 ```text
 run failed (key-conflict): items that declare file:/etc/motd want different things for it: motd in /project/plan.lusid, web/motd in /project/web.lusid

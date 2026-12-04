@@ -146,8 +146,10 @@ impl OperationType for PodmanCompose {
     // Note(cc): merge is a no-op. Each op targets a single named project and
     // intra-project ordering matters (down before up, marker uninstall before
     // down, marker install after up) - the causality tree already expresses
-    // that. Coalescing duplicate projects would mask a plan-level bug; let
-    // it surface.
+    // that. Duplicate projects never reach here: a project's key names
+    // one atom, since two items that declare one project either differ,
+    // which is a key conflict, or are one atom (`merge_atoms` in
+    // `lusid-plan`).
     fn merge(operations: Vec<Self::Operation>) -> Vec<Self::Operation> {
         operations
     }

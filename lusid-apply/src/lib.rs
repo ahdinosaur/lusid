@@ -24,8 +24,8 @@ use lusid_ctx::{Context, ContextError};
 use lusid_operation::{Operation, OperationApplyError};
 use lusid_params::ParamsContext;
 use lusid_plan::{
-    self, KeyConflict, PlanError, PlanId, PlanMeta, PlanNodeId, PlanTree, SubItemScope, check_keys,
-    map_plan_subitems, name_atoms, plan,
+    self, Atom, KeyConflict, MergeCycle, MergeError, PlanError, PlanId, PlanMeta, PlanNodeId,
+    PlanTree, SubItemScope, map_plan_subitems, merge_atoms, plan,
 };
 use lusid_resource::{HostPathValidationError, Resource, ResourcePrepareError, ResourceStateError};
 use lusid_secrets::{LoadError, Redactor, Secrets};
@@ -69,8 +69,8 @@ pub struct ApplyOptions {
     pub guest_mode: bool,
     /// Short-circuit after planning + validation: parse the plan, expand
     /// resource params, validate host-paths, build the atoms tree, hold
-    /// that atoms of one key agree, and run `compute_epochs` to catch
-    /// cyclic dependencies. No probes, no changes, no operations. Emits
+    /// that atoms of one key agree and make one atom of them, and run
+    /// `compute_epochs` to catch cyclic dependencies. No probes, no changes, no operations. Emits
     /// `ResourceParams`, `ResourcesStart`, `ResourcesNode`,
     /// `ResourcesComplete`, `PipelineInfo` and the final event, and exits
     /// without running the per-epoch loop.
@@ -117,6 +117,12 @@ pub enum ApplyError {
     #[error(transparent)]
     KeyConflict(#[from] KeyConflict),
 
+    /// Items that agree on a key cannot be one atom: the plan's order
+    /// would then have a cycle. Raised as a key conflict is, before any
+    /// probe.
+    #[error("{0}")]
+    MergeCycle(#[from] MergeCycle),
+
     #[error(transparent)]
     Epoch(#[from] EpochError<PlanNodeId>),
 
@@ -157,6 +163,15 @@ pub enum ApplyError {
         format_aborted_by_user(*resource_epoch, *total)
     )]
     AbortedByUser { resource_epoch: usize, total: usize },
+}
+
+impl From<MergeError> for ApplyError {
+    fn from(error: MergeError) -> Self {
+        match error {
+            MergeError::KeyConflict(conflict) => conflict.into(),
+            MergeError::Cycle(cycle) => cycle.into(),
+        }
+    }
 }
 
 /// Build the operator-facing message for [`ApplyError::AbortedByUser`]. The
@@ -259,7 +274,7 @@ fn run_ending(
                 })
                 .collect(),
         },
-        ApplyError::Epoch(_) => RunErrorKind::Dependencies,
+        ApplyError::MergeCycle(_) | ApplyError::Epoch(_) => RunErrorKind::Dependencies,
         ApplyError::Secrets(_) => RunErrorKind::Secrets,
         ApplyError::HostPathValidation(_) => RunErrorKind::HostPath,
         ApplyError::ResourcePrepare(_) => RunErrorKind::ResourcePrepare,
@@ -489,14 +504,17 @@ async fn run(options: ApplyOptions) -> Result<bool, ApplyError> {
     let atoms_nested: PlanTree<Resource> = resources.into();
     debug!("Atoms tree: {atoms_nested:?}");
 
-    // Two items that manage one thing must agree on it. Checked before the
-    // tree is sent and the epochs are computed, so before any probe.
-    check_keys(&atoms_nested)?;
+    // Two items that manage one thing must agree on it, and what they
+    // agree on is one atom, probed once and changed once. Merged before
+    // the tree is sent and the epochs are computed, so before any probe.
+    // From here on a key names one atom, and an arena index is one of the
+    // merged tree.
+    let atoms: PlanTree<Atom> = merge_atoms(&atoms_nested)?;
 
     emit(AppUpdate::ResourcesStart {}).await?;
     emit(AppUpdate::ResourcesNode {
         index: 0,
-        tree: name_atoms(atoms_nested.clone()),
+        tree: atoms.clone(),
     })
     .await?;
     emit(AppUpdate::ResourcesComplete {}).await?;
@@ -505,7 +523,8 @@ async fn run(options: ApplyOptions) -> Result<bool, ApplyError> {
     // `(arena_index, atom)` pairs. `enumerate_atoms` numbers the leaves as
     // the consumer's `ResourcesTree` does when it folds the
     // `ResourcesNode { index: 0, tree }` event above.
-    let indexed_atoms: PlanTree<(usize, Resource)> = enumerate_atoms(atoms_nested.clone());
+    let indexed_atoms: PlanTree<(usize, Resource)> =
+        enumerate_atoms(atoms.clone()).map(|(index, atom)| (index, atom.resource));
     let atom_epochs = compute_epochs(indexed_atoms.map(Some).map_meta(PlanMeta::to_causality))?;
     let epochs_count = atom_epochs.len();
     info!(epochs = epochs_count, "scheduled resource epochs");
@@ -523,7 +542,7 @@ async fn run(options: ApplyOptions) -> Result<bool, ApplyError> {
 
     // From here the core decides and the driver does. The plan is loaded
     // and planned, so nothing below reads a plan file.
-    let (run, opening) = Run::start(atoms_nested, atom_epochs);
+    let (run, opening) = Run::start(atoms, atom_epochs);
     // Per-epoch confirm: a reader over stdin that produces one [`AckAction`]
     // per `EpochReady`. With `yes` no line is read.
     let mut ack_reader = AckReader::new(yes);
@@ -1069,7 +1088,21 @@ mod tests {
                 },
             ),
             (
-                EpochError::CycleDetected { remaining: 2 }.into(),
+                EpochError::CycleDetected {
+                    remaining: 2,
+                    on_cycle: vec![0, 1],
+                }
+                .into(),
+                RunErrorKind::Dependencies,
+            ),
+            (
+                MergeCycle {
+                    atoms: vec![(
+                        "file:/etc/motd".parse().unwrap(),
+                        vec!["motd".parse().unwrap(), "web/motd".parse().unwrap()],
+                    )],
+                }
+                .into(),
                 RunErrorKind::Dependencies,
             ),
             (LoadError::NoAliasForIdentity.into(), RunErrorKind::Secrets),

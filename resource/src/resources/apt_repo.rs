@@ -442,7 +442,7 @@ impl ResourceType for AptRepo {
                         } else {
                             vec![]
                         },
-                        required_by: vec![],
+                        ..CausalityMeta::default()
                     };
                     ops.push(CausalityTree::leaf(
                         meta,

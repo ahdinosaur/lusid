@@ -1,0 +1,632 @@
+//! The merge of equal atoms: the atoms of one key become one atom that
+//! lists the path of every item that declares it.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+};
+
+use thiserror::Error;
+
+use lusid_causality::{EpochError, compute_epochs};
+use lusid_resource::{AtomKey, Resource};
+use lusid_tree::Tree;
+
+use crate::{
+    Atom, KeyConflict, PlanMeta, PlanNodeId, PlanPath, PlanTree, atoms_by_key, check_keys,
+};
+
+/// Name each atom of a tree of atoms, and make one atom of the atoms of
+/// each key. In the tree it returns a key names one atom, which is probed
+/// once and changed once.
+///
+/// The one atom stands where the first of its key stood in `tree`, and
+/// lists every item that declares it. The others are dropped, and their
+/// items' branches stay, with their ids and their handlers, so the tree
+/// keeps its shape where nothing was merged. What the one atom keeps of
+/// each place it was declared at:
+///
+/// - It waits on everything that place waited on, and whatever was to
+///   wait for that place waits for it.
+/// - It answers to each id that named that place: the dropped atom's own,
+///   which an atom beside it may require, as a file's mode requires its
+///   content, and the id of each branch above it, its item's among them.
+///   So whatever requires one of its items waits on it.
+///
+/// # Errors
+///
+/// - [`MergeError::KeyConflict`] where the atoms of one key differ, as
+///   [`check_keys`] says. Atoms that are equal have nothing to choose
+///   between.
+/// - [`MergeError::Cycle`] where the order has a cycle that `tree` as it
+///   was declared does not have. An order that is wrong as declared, by a
+///   cycle or an id, is no error here: the epochs refuse it.
+///
+/// # Panics
+///
+/// On an atom under no plan item. A tree that [`plan`](crate::plan) made
+/// and the worker expanded holds none.
+pub fn merge_atoms(tree: &PlanTree<Resource>) -> Result<PlanTree<Atom>, MergeError> {
+    check_keys(tree)?;
+
+    let nodes = nodes_by_index(tree);
+    // From a node up to the root, the node first.
+    let up = |index: usize| std::iter::successors(Some(index), |&at| nodes[at].1);
+
+    // What each leaf becomes, by its arena index: the atom of its key, or
+    // `None` for a leaf that is dropped, since the first of its key stands
+    // for it.
+    let mut fates: BTreeMap<usize, Option<Kept>> = BTreeMap::new();
+    let mut merged_keys: BTreeSet<AtomKey> = BTreeSet::new();
+    for (key, leaves) in atoms_by_key(tree) {
+        let first = &leaves[0];
+        let above_first: BTreeSet<usize> = up(first.index).collect();
+        let mut paths = vec![first.path.clone()];
+        let mut joined = Joined::default();
+        for other in &leaves[1..] {
+            if !paths.contains(other.path) {
+                paths.push(other.path.clone());
+            }
+            // What holds at the other place and not at the first: the
+            // dropped atom's own meta, and that of each branch above it
+            // that is not above the first too.
+            for index in up(other.index).take_while(|index| !above_first.contains(index)) {
+                let meta = nodes[index].0;
+                joined.answers_to.extend(meta.id.iter().cloned());
+                joined.answers_to.extend(meta.answers_to.iter().cloned());
+                joined.requires.extend(meta.requires.iter().cloned());
+                joined.required_by.extend(meta.required_by.iter().cloned());
+            }
+            fates.insert(other.index, None);
+        }
+        if leaves.len() > 1 {
+            merged_keys.insert(key.clone());
+        }
+        let atom = Atom {
+            key,
+            paths,
+            resource: first.node.clone(),
+        };
+        fates.insert(first.index, Some(Kept { atom, joined }));
+    }
+
+    let merged = rebuild(tree, &mut 0, &mut fates).expect("the root of a tree is never dropped");
+    if merged_keys.is_empty() {
+        return Ok(merged);
+    }
+
+    // A cycle of the merged tree that the declared tree has too is the
+    // plan's own, and is left for the epochs to refuse.
+    if let Some(on_cycle) = cycle_of(&merged)
+        && cycle_of(tree).is_none()
+    {
+        let leaves = leaves(&merged);
+        let atoms: Vec<(AtomKey, Vec<PlanPath>)> = on_cycle
+            .into_iter()
+            .map(|nth| leaves[nth])
+            .filter(|atom| merged_keys.contains(&atom.key))
+            .map(|atom| (atom.key.clone(), atom.paths.clone()))
+            .collect();
+        debug_assert!(
+            !atoms.is_empty(),
+            "a cycle the declared tree lacks runs through a merged atom",
+        );
+        return Err(MergeCycle { atoms }.into());
+    }
+    Ok(merged)
+}
+
+/// The atom of a key, with what the dropped atoms of that key bring to its
+/// meta.
+struct Kept {
+    atom: Atom,
+    joined: Joined,
+}
+
+/// What the places of its dropped atoms add to a kept atom's meta.
+#[derive(Default)]
+struct Joined {
+    requires: Vec<PlanNodeId>,
+    required_by: Vec<PlanNodeId>,
+    answers_to: Vec<PlanNodeId>,
+}
+
+/// Each node's meta and its parent's arena index, by the node's own arena
+/// index: pre-order, as `lusid_tree::FlatTree::from` numbers a tree.
+fn nodes_by_index(tree: &PlanTree<Resource>) -> Vec<(&PlanMeta, Option<usize>)> {
+    fn walk<'a>(
+        tree: &'a PlanTree<Resource>,
+        parent: Option<usize>,
+        nodes: &mut Vec<(&'a PlanMeta, Option<usize>)>,
+    ) {
+        let (Tree::Branch { meta, .. } | Tree::Leaf { meta, .. }) = tree;
+        let index = nodes.len();
+        nodes.push((meta, parent));
+        if let Tree::Branch { children, .. } = tree {
+            for child in children {
+                walk(child, Some(index), nodes);
+            }
+        }
+    }
+
+    let mut nodes = Vec::new();
+    walk(tree, None, &mut nodes);
+    nodes
+}
+
+/// The tree with each leaf as `fates` has it, or `None` for a leaf that is
+/// dropped. `next` is the arena index of `tree`'s root in the declared
+/// tree.
+fn rebuild(
+    tree: &PlanTree<Resource>,
+    next: &mut usize,
+    fates: &mut BTreeMap<usize, Option<Kept>>,
+) -> Option<PlanTree<Atom>> {
+    let index = *next;
+    *next += 1;
+    match tree {
+        Tree::Branch { meta, children } => Some(Tree::Branch {
+            meta: meta.clone(),
+            children: children
+                .iter()
+                .filter_map(|child| rebuild(child, next, fates))
+                .collect(),
+        }),
+        Tree::Leaf { meta, .. } => {
+            let Kept { atom, joined } = fates
+                .remove(&index)
+                .expect("every atom of a planned tree is under a plan item")?;
+            let mut meta = meta.clone();
+            join(&mut meta.requires, joined.requires);
+            join(&mut meta.required_by, joined.required_by);
+            join(&mut meta.answers_to, joined.answers_to);
+            Some(Tree::Leaf { meta, node: atom })
+        }
+    }
+}
+
+/// Add each id of `more` that `ids` does not hold yet.
+fn join(ids: &mut Vec<PlanNodeId>, more: Vec<PlanNodeId>) {
+    for id in more {
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+}
+
+/// The leaves on a cycle of `tree`'s order, where it has one, each by its
+/// place among the tree's leaves. `None` where the leaves have an order,
+/// and where the order is refused for an id.
+fn cycle_of<Node>(tree: &PlanTree<Node>) -> Option<Vec<usize>>
+where
+    Node: fmt::Debug + Clone,
+{
+    let causality = tree.clone().map(Some).map_meta(PlanMeta::to_causality);
+    match compute_epochs(causality) {
+        Err(EpochError::CycleDetected { on_cycle, .. }) => Some(on_cycle),
+        _ => None,
+    }
+}
+
+/// The atoms of `tree`, in the tree's order.
+fn leaves(tree: &PlanTree<Atom>) -> Vec<&Atom> {
+    match tree {
+        Tree::Leaf { node, .. } => vec![node],
+        Tree::Branch { children, .. } => children.iter().flat_map(leaves).collect(),
+    }
+}
+
+/// Why a tree of atoms could not be merged.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum MergeError {
+    /// The atoms of one key differ, so there is no one atom to make of
+    /// them.
+    #[error("{0}")]
+    KeyConflict(#[from] KeyConflict),
+
+    /// The atoms agree, and as one atom the plan's order has a cycle.
+    #[error("{0}")]
+    Cycle(#[from] MergeCycle),
+}
+
+/// Items that agree on a key and cannot be one atom: as one atom, the
+/// plan's order puts it before something it waits on. One of the items
+/// requires another, or something between them does.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub struct MergeCycle {
+    /// Each merged atom on the cycle, in the tree's order: its key, and
+    /// the path of each item that declares it.
+    pub atoms: Vec<(AtomKey, Vec<PlanPath>)>,
+}
+
+impl fmt::Display for MergeCycle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let atoms: Vec<String> = self
+            .atoms
+            .iter()
+            .map(|(key, paths)| {
+                let paths: Vec<String> = paths.iter().map(PlanPath::to_string).collect();
+                format!("{key} (declared by {})", paths.join(", "))
+            })
+            .collect();
+        write!(
+            f,
+            "items that agree on a key are one atom, and the plan's order then has a cycle, \
+             through {}",
+            atoms.join("; ")
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use lusid_operation::operations::file::{FileMode, FilePath};
+    use lusid_resource::{
+        apt::AptResource,
+        command::{CommandResource, CommandStatus},
+        file::FileResource,
+    };
+    use lusid_tree::{FlatTree, FlatTreeNode};
+
+    use super::*;
+    use crate::{PlanId, SubItemScope, item_atoms};
+
+    fn item_id(path: &str) -> PlanNodeId {
+        PlanNodeId::PlanItem {
+            path: path.parse().expect("the test's path is one"),
+            plan_id: PlanId::Path(PathBuf::from("/p/plan.lusid")),
+        }
+    }
+
+    /// An id an item at `path` gives one of its own atoms.
+    fn atom_id(path: &str, id: &str) -> PlanNodeId {
+        PlanNodeId::SubItem {
+            scope: SubItemScope::Atoms(path.parse().expect("the test's path is one")),
+            item_id: id.to_string(),
+        }
+    }
+
+    fn leaf(meta: PlanMeta, node: Resource) -> PlanTree<Resource> {
+        PlanTree::Leaf { meta, node }
+    }
+
+    /// The item at `path`, which requires the items at `requires`, expanded
+    /// into `atoms` as the worker expands one.
+    fn item(path: &str, requires: &[&str], atoms: Vec<PlanTree<Resource>>) -> PlanTree<Resource> {
+        let meta = PlanMeta {
+            id: Some(item_id(path)),
+            requires: requires.iter().copied().map(item_id).collect(),
+            ..PlanMeta::default()
+        };
+        PlanTree::branch(meta, atoms)
+    }
+
+    fn root(children: Vec<PlanTree<Resource>>) -> PlanTree<Resource> {
+        PlanTree::branch(PlanMeta::default(), children)
+    }
+
+    fn file(path: &str) -> PlanTree<Resource> {
+        let resource = Resource::File(FileResource::Present {
+            path: FilePath::new(path),
+            sudo: false,
+        });
+        leaf(PlanMeta::default(), resource)
+    }
+
+    fn mode(path: &str) -> Resource {
+        Resource::File(FileResource::Mode {
+            path: FilePath::new(path),
+            mode: FileMode::new(0o644),
+            sudo: false,
+        })
+    }
+
+    fn apt(package: &str) -> PlanTree<Resource> {
+        let resource = Resource::Apt(AptResource {
+            package: package.into(),
+        });
+        leaf(PlanMeta::default(), resource)
+    }
+
+    fn command() -> PlanTree<Resource> {
+        let resource = Resource::Command(CommandResource {
+            status: CommandStatus::Install,
+            is_installed: None,
+            install: Some("true".into()),
+            uninstall: None,
+            sudo: false,
+        });
+        leaf(PlanMeta::default(), resource)
+    }
+
+    /// Each atom of `tree` by its arena index, as its written key and its
+    /// written paths.
+    fn names(tree: &PlanTree<Atom>) -> Vec<(usize, String, Vec<String>)> {
+        FlatTree::from(tree.clone())
+            .nodes_indexed()
+            .filter_map(|(index, node)| match node {
+                FlatTreeNode::Leaf { node, .. } => Some((
+                    index,
+                    node.key.to_string(),
+                    node.paths.iter().map(PlanPath::to_string).collect(),
+                )),
+                FlatTreeNode::Branch { .. } => None,
+            })
+            .collect()
+    }
+
+    fn name(index: usize, key: &str, paths: &[&str]) -> (usize, String, Vec<String>) {
+        let paths = paths.iter().map(|path| path.to_string()).collect();
+        (index, key.to_string(), paths)
+    }
+
+    /// The epochs of `tree`, each as its atoms' written keys, sorted: the
+    /// order within an epoch says nothing.
+    fn epochs(tree: &PlanTree<Atom>) -> Vec<Vec<String>> {
+        let causality = tree
+            .clone()
+            .map(|atom| Some(atom.key.to_string()))
+            .map_meta(PlanMeta::to_causality);
+        let mut epochs = compute_epochs(causality).expect("the merged tree has an order");
+        epochs.iter_mut().for_each(|epoch| epoch.sort());
+        epochs
+    }
+
+    #[test]
+    fn where_no_two_atoms_have_one_key_each_atom_gets_its_names_where_it_stood() {
+        let tree = root(vec![
+            item(
+                "motd",
+                &[],
+                vec![
+                    file("/etc/motd"),
+                    leaf(PlanMeta::default(), mode("/etc/motd")),
+                ],
+            ),
+            item(
+                "web",
+                &[],
+                vec![
+                    item("web/tools", &[], vec![apt("curl")]),
+                    item("web/migrate", &[], vec![command()]),
+                ],
+            ),
+        ]);
+        let items: Vec<(usize, String)> = item_atoms(&tree)
+            .into_iter()
+            .map(|(index, atom)| (index, atom.path.to_string()))
+            .collect();
+
+        let names = names(&merge_atoms(&tree).expect("no two atoms differ"));
+
+        assert_eq!(
+            names,
+            [
+                name(2, "file:/etc/motd", &["motd"]),
+                name(3, "file.mode:/etc/motd", &["motd"]),
+                name(6, "apt:curl", &["web/tools"]),
+                // Nothing on the machine names a command, so its path does.
+                name(8, "command:web/migrate", &["web/migrate"]),
+            ]
+        );
+        // The tree kept its shape, and each atom's item is the one
+        // `item_atoms` gives it.
+        let named: Vec<(usize, String)> = names
+            .into_iter()
+            .map(|(index, _, paths)| (index, paths.join(" ")))
+            .collect();
+        assert_eq!(named, items);
+    }
+
+    /// One item names the package twice, and another names it again. The
+    /// item's path is listed once, and the second item's branch stays, with
+    /// no atom under it.
+    #[test]
+    fn the_atoms_of_one_key_become_one_atom_where_the_first_stood_with_each_path_once() {
+        let tree = root(vec![
+            item("tools", &[], vec![apt("curl"), apt("curl"), apt("jq")]),
+            item("more", &[], vec![apt("curl")]),
+        ]);
+
+        let merged = merge_atoms(&tree).expect("the atoms of the key are equal");
+
+        assert_eq!(
+            names(&merged),
+            [
+                name(2, "apt:curl", &["tools", "more"]),
+                name(3, "apt:jq", &["tools"]),
+            ]
+        );
+        let flat = FlatTree::from(merged);
+        let Ok(FlatTreeNode::Branch { meta, children }) = flat.get(4) else {
+            panic!("the second item's branch stays");
+        };
+        assert_eq!(meta.id, Some(item_id("more")));
+        assert!(children.is_empty());
+    }
+
+    /// `again` requires `base`, so the one atom of `/m` waits on `base`,
+    /// though `one`, where it stands, requires nothing. `late` requires
+    /// `again` and `later` requires `one`, and both wait on that atom.
+    #[test]
+    fn the_merged_atom_waits_on_what_each_of_its_paths_requires_and_what_requires_either_item_waits_on_it()
+     {
+        let tree = root(vec![
+            item("late", &["again"], vec![file("/late")]),
+            item("later", &["one"], vec![file("/later")]),
+            item("one", &[], vec![file("/m")]),
+            item("again", &["base"], vec![file("/m")]),
+            item("base", &[], vec![file("/base")]),
+        ]);
+
+        let merged = merge_atoms(&tree).expect("the order holds");
+
+        assert_eq!(
+            names(&merged),
+            [
+                name(2, "file:/late", &["late"]),
+                name(4, "file:/later", &["later"]),
+                name(6, "file:/m", &["one", "again"]),
+                name(9, "file:/base", &["base"]),
+            ]
+        );
+        assert_eq!(
+            epochs(&merged),
+            [
+                vec!["file:/base"],
+                vec!["file:/m"],
+                vec!["file:/late", "file:/later"]
+            ]
+        );
+    }
+
+    /// `again` names `after` in its `required_by`, so `after` waits on the
+    /// one atom of `/m`, which stands under `one`.
+    #[test]
+    fn what_one_of_its_items_is_required_by_waits_on_the_merged_atom() {
+        let mut again = item("again", &[], vec![file("/m")]);
+        let PlanTree::Branch { meta, .. } = &mut again else {
+            unreachable!("an item is a branch");
+        };
+        meta.required_by = vec![item_id("after")];
+        let tree = root(vec![
+            item("after", &[], vec![file("/after")]),
+            item("one", &[], vec![file("/m")]),
+            again,
+        ]);
+
+        let merged = merge_atoms(&tree).expect("the order holds");
+
+        assert_eq!(epochs(&merged), [vec!["file:/m"], vec!["file:/after"]]);
+    }
+
+    /// Both items hold the file, and `again` alone asks for a mode, which
+    /// waits on the content inside its item, by the id the item gives that
+    /// atom. `base` is required by `again`, so the content waits on it.
+    #[test]
+    fn an_aspect_only_one_item_asks_for_stays_an_atom_beside_the_merged_one_and_still_waits_on_it()
+    {
+        let content = |path: &str| {
+            let PlanTree::Leaf { node, .. } = file("/etc/motd") else {
+                unreachable!("a file is a leaf");
+            };
+            let meta = PlanMeta {
+                id: Some(atom_id(path, "file")),
+                ..PlanMeta::default()
+            };
+            leaf(meta, node)
+        };
+        let mode_of = |path: &str| {
+            let meta = PlanMeta {
+                requires: vec![atom_id(path, "file")],
+                ..PlanMeta::default()
+            };
+            leaf(meta, mode("/etc/motd"))
+        };
+        let tree = root(vec![
+            item("one", &[], vec![content("one")]),
+            item("again", &["base"], vec![content("again"), mode_of("again")]),
+            item("base", &[], vec![file("/base")]),
+        ]);
+
+        let merged = merge_atoms(&tree).expect("the order holds");
+
+        assert_eq!(
+            names(&merged),
+            [
+                name(2, "file:/etc/motd", &["one", "again"]),
+                name(4, "file.mode:/etc/motd", &["again"]),
+                name(6, "file:/base", &["base"]),
+            ]
+        );
+        assert_eq!(
+            epochs(&merged),
+            [
+                vec!["file:/base"],
+                vec!["file:/etc/motd"],
+                vec!["file.mode:/etc/motd"]
+            ]
+        );
+    }
+
+    /// `again` requires `one`, and both declare `/m`: as one atom it would
+    /// wait on itself. `other` waits on it and is on no cycle.
+    #[test]
+    fn a_merge_that_turns_the_order_into_a_cycle_is_an_error_that_names_the_merged_atom() {
+        let tree = root(vec![
+            item("one", &[], vec![file("/m"), file("/one")]),
+            item("again", &["one"], vec![file("/m")]),
+            item("other", &["again"], vec![file("/other")]),
+        ]);
+
+        let error = merge_atoms(&tree).expect_err("the atom would wait on itself");
+
+        let MergeError::Cycle(cycle) = &error else {
+            panic!("a cycle: {error}");
+        };
+        let atoms: Vec<(String, Vec<String>)> = cycle
+            .atoms
+            .iter()
+            .map(|(key, paths)| {
+                let paths = paths.iter().map(PlanPath::to_string).collect();
+                (key.to_string(), paths)
+            })
+            .collect();
+        assert_eq!(
+            atoms,
+            [(
+                "file:/m".to_string(),
+                vec!["one".to_string(), "again".to_string()]
+            )]
+        );
+        assert_eq!(
+            error.to_string(),
+            "items that agree on a key are one atom, and the plan's order then has a cycle, \
+             through file:/m (declared by one, again)"
+        );
+    }
+
+    /// `one` and `again` require each other as written, which the epochs
+    /// refuse. The merged atom is on that cycle and did not make it.
+    #[test]
+    fn a_cycle_the_plan_has_as_declared_is_not_the_merge_s() {
+        let tree = root(vec![
+            item("one", &["again"], vec![file("/m")]),
+            item("again", &["one"], vec![file("/m")]),
+        ]);
+
+        let merged = merge_atoms(&tree).expect("the merge made no cycle");
+
+        assert_eq!(names(&merged), [name(2, "file:/m", &["one", "again"])]);
+        let causality = merged.map(Some).map_meta(PlanMeta::to_causality);
+        assert!(matches!(
+            compute_epochs(causality),
+            Err(EpochError::CycleDetected { .. })
+        ));
+    }
+
+    #[test]
+    fn atoms_of_one_key_that_differ_are_a_key_conflict() {
+        let tree = root(vec![
+            item("one", &[], vec![leaf(PlanMeta::default(), mode("/m"))]),
+            item(
+                "other",
+                &[],
+                vec![leaf(
+                    PlanMeta::default(),
+                    Resource::File(FileResource::Mode {
+                        path: FilePath::new("/m"),
+                        mode: FileMode::new(0o600),
+                        sudo: false,
+                    }),
+                )],
+            ),
+        ]);
+
+        let error = merge_atoms(&tree).expect_err("two modes for one file");
+
+        assert!(matches!(error, MergeError::KeyConflict(_)), "{error}");
+    }
+}

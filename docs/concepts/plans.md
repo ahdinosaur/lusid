@@ -115,7 +115,7 @@ An item with no `id` is a plan error that names the plan file and the item's pla
 
 Two items may manage one thing: the same file, the same package, the same unit. They can stand in one plan file or in two, as when two nested plans each need one directory.
 
-- Where they agree on the thing, the plan applies.
+- Where they agree on the thing, it is one atom, which the tree lists once with the path of each item that declares it. It is probed once and changed once.
 - Where they want different things for it, the run ends as a key conflict that names both items, before any resource is probed or changed. One thing cannot be held to two wants.
 
 ```yaml
@@ -129,6 +129,12 @@ Two items may manage one thing: the same file, the same package, the same unit. 
 ```
 
 lusid tells that two items manage one thing by their atoms' [keys](../reference/resources.md#keys). What agreeing means for each resource type is on the [resources reference](../reference/resources.md#two-items-one-key).
+
+The one atom belongs to each item that declares it:
+
+- It stands in the tree under the first of them. The other items keep their place in the tree, each with what only it asks for, as a `mode` the first does not set.
+- It takes part in each item's [order](./dependencies.md#one-thing-declared-twice): it waits on what any of them requires, and what requires any of them waits on it.
+- A change to it fires the [`on_change` hooks](../guides/hooks.md#what-fires-a-hook) of each of them.
 
 ## Idempotence
 

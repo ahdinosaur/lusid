@@ -127,6 +127,7 @@ fn exit_code(error: &ApplyError) -> i32 {
 
         ApplyError::Plan(_)
         | ApplyError::KeyConflict(_)
+        | ApplyError::MergeCycle(_)
         | ApplyError::Epoch(_)
         | ApplyError::ResourceState { .. }
         | ApplyError::OperationApply { .. }

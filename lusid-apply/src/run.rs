@@ -22,7 +22,8 @@
 //! - **The on-change phase** ([`Phase::OnChange`]). The handlers of each
 //!   plan item whose last atom is in this epoch, and of which an atom
 //!   changed in this epoch or an earlier one, run the same way. A handler
-//!   fires once.
+//!   fires once. An atom that several items declare is an atom of each of
+//!   them, so a change to it fires the handlers of each, once each.
 //! - **A failure.** The first probe or operation that fails ends the run.
 //!
 //! An atom is addressed by its arena index in the tree, as the events
@@ -36,8 +37,8 @@ use lusid_apply_stdio::{AppUpdate, ChangeLabel, EpochSummary, Phase};
 use lusid_causality::{EpochError, compute_epochs};
 use lusid_operation::Operation;
 use lusid_plan::{
-    ItemAtom, PlanFlatTree, PlanFlatTreeNode, PlanMeta, PlanNodeId, PlanTree, SubItemScope,
-    item_atoms, map_plan_subitems,
+    Atom, ItemAtom, PlanFlatTree, PlanFlatTreeNode, PlanMeta, PlanNodeId, PlanPath, PlanTree,
+    SubItemScope, item_atoms, map_plan_subitems,
 };
 use lusid_resource::{Resource, ResourceChangeTrait, ResourceState, ResourceStateError};
 use lusid_tree::Tree;
@@ -148,22 +149,25 @@ type Attributed<T> = (BTreeSet<usize>, T);
 /// One run of a planned tree, and where it stands.
 pub(crate) struct Run {
     /// The tree of atoms, by arena index.
-    tree: PlanFlatTree<Resource>,
-    /// Each node's parent in `tree`.
-    parent_of: HashMap<usize, usize>,
+    tree: PlanFlatTree<Atom>,
     /// Which atom of which plan item each leaf is: what scopes the ids of
-    /// an atom's operations.
+    /// an atom's operations. An atom that several items declare is here an
+    /// atom of the first.
     item_atom_of: BTreeMap<usize, ItemAtom>,
+    /// For each atom, the branches whose handlers a change to it fires:
+    /// one for each of its items that has handlers.
+    handler_branches_of: HashMap<usize, BTreeSet<usize>>,
     /// For each plan-item branch with handlers, the last resource epoch an
-    /// atom under it is in, which is the epoch its handlers fire in. A
+    /// atom that fires them is in, which is the epoch its handlers fire in. A
     /// `BTreeMap` so that handlers fire in the same order on every run.
     latest_epoch_by_branch: BTreeMap<usize, usize>,
     /// The atoms of each resource epoch not yet begun. An epoch's atoms
     /// are taken as it begins.
     epochs: Vec<Vec<(usize, Resource)>>,
-    /// The atoms that changed, under their nearest branch with handlers,
-    /// until that branch's handlers fire. Which atoms, and not only which
-    /// branches, so a handler that fails names the atoms that fired it.
+    /// The atoms that changed, under each branch whose handlers they
+    /// fire, until that branch's handlers fire. Which atoms, and not only
+    /// which branches, so a handler that fails names the atoms that fired
+    /// it.
     changed_atoms_by_branch: HashMap<usize, BTreeSet<usize>>,
     had_changes: bool,
     /// How many operation epochs the run has sent, which numbers the next.
@@ -212,30 +216,30 @@ struct OperationQueue {
 }
 
 impl Run {
-    /// A run of `tree`, whose atoms `epochs` orders, each atom with its
-    /// arena index in `tree`. Returns the run at its start and the effects
-    /// that open it.
+    /// A run of `tree`, in which a key names one atom, and whose atoms
+    /// `epochs` orders, each atom with its arena index in `tree`. Returns
+    /// the run at its start and the effects that open it.
     pub(crate) fn start<F>(
-        tree: PlanTree<Resource>,
+        tree: PlanTree<Atom>,
         epochs: Vec<Vec<(usize, Resource)>>,
     ) -> (Self, Vec<Effect<F>>) {
         let item_atom_of = item_atoms(&tree);
         // `FlatTree::from` walks in pre-order, as `item_atoms` does, and as
         // the reader of the stream numbers the tree it is sent.
-        let tree: PlanFlatTree<Resource> = tree.into();
+        let tree: PlanFlatTree<Atom> = tree.into();
         debug_assert!(
             item_atom_of
                 .keys()
                 .all(|&index| matches!(tree.get(index), Ok(PlanFlatTreeNode::Leaf { .. }))),
             "`item_atoms` numbers the leaves as the arena does",
         );
-        let parent_of = tree.parent_of();
-        let latest_epoch_by_branch = build_latest_epoch_by_branch(&epochs, &parent_of, &tree);
+        let handler_branches_of = build_handler_branches_of(&tree);
+        let latest_epoch_by_branch = build_latest_epoch_by_branch(&epochs, &handler_branches_of);
 
         let mut run = Run {
             tree,
-            parent_of,
             item_atom_of,
+            handler_branches_of,
             latest_epoch_by_branch,
             epochs,
             changed_atoms_by_branch: HashMap::new(),
@@ -423,7 +427,7 @@ impl Run {
 
             if let Some(change) = &change {
                 self.had_changes = true;
-                if let Some(branch) = nearest_handler_ancestor(atom, &self.parent_of, &self.tree) {
+                for &branch in self.handler_branches_of.get(&atom).into_iter().flatten() {
                     self.changed_atoms_by_branch
                         .entry(branch)
                         .or_default()
@@ -716,15 +720,18 @@ fn merge_with_attributions(ops: Vec<Attributed<Operation>>) -> Vec<Attributed<Op
         .collect()
 }
 
-/// Walk up `parent_of` from `leaf_idx` until we hit a branch whose
-/// `meta.handlers` is non-empty. Returns that branch's arena index, or
-/// `None` if no ancestor has handlers.
-fn nearest_handler_ancestor(
-    leaf_idx: usize,
+/// Walk up `parent_of` from `from`, the node itself first, until we hit a
+/// branch whose `meta.handlers` is non-empty. Returns that branch's arena
+/// index, or `None` if neither the node nor an ancestor has handlers.
+fn nearest_handler_branch<Node>(
+    from: usize,
     parent_of: &HashMap<usize, usize>,
-    flat: &PlanFlatTree<Resource>,
-) -> Option<usize> {
-    let mut cur = parent_of.get(&leaf_idx).copied();
+    flat: &PlanFlatTree<Node>,
+) -> Option<usize>
+where
+    Node: Clone,
+{
+    let mut cur = Some(from);
     while let Some(idx) = cur {
         if let Ok(PlanFlatTreeNode::Branch { meta, .. }) = flat.get(idx)
             && !meta.handlers.is_empty()
@@ -736,18 +743,58 @@ fn nearest_handler_ancestor(
     None
 }
 
-/// For every handler-bearing plan-item branch reachable from any leaf in
-/// `epochs`, record the max resource-epoch any descendant atom appears in.
-/// Used by the on-change phase to decide when to fire each branch's handlers.
+/// For each atom, the branches whose handlers a change to it fires: for
+/// each plan item that declares the atom, the nearest branch with
+/// handlers, from the item's own branch up. An atom of which no item has
+/// handlers has no entry.
+///
+/// An atom that several items declare stands under the first of them
+/// alone, so each item is found by its path, and not by where the atom
+/// stands.
+fn build_handler_branches_of(flat: &PlanFlatTree<Atom>) -> HashMap<usize, BTreeSet<usize>> {
+    let parent_of = flat.parent_of();
+    let item_index: HashMap<&PlanPath, usize> = flat
+        .nodes_indexed()
+        .filter_map(|(index, node)| {
+            let (PlanFlatTreeNode::Branch { meta, .. } | PlanFlatTreeNode::Leaf { meta, .. }) =
+                node;
+            meta.item_path().map(|path| (path, index))
+        })
+        .collect();
+
+    let mut handler_branches_of = HashMap::new();
+    for (index, node) in flat.nodes_indexed() {
+        let PlanFlatTreeNode::Leaf { node: atom, .. } = node else {
+            continue;
+        };
+        let branches: BTreeSet<usize> = atom
+            .paths
+            .iter()
+            .filter_map(|path| {
+                let item = *item_index
+                    .get(path)
+                    .expect("each path of an atom is that of a plan item in the tree");
+                nearest_handler_branch(item, &parent_of, flat)
+            })
+            .collect();
+        if !branches.is_empty() {
+            handler_branches_of.insert(index, branches);
+        }
+    }
+    handler_branches_of
+}
+
+/// For every handler-bearing plan-item branch that an atom in `epochs`
+/// fires, record the max resource-epoch any such atom appears in. Used by
+/// the on-change phase to decide when to fire each branch's handlers.
 fn build_latest_epoch_by_branch(
     epochs: &[Vec<(usize, Resource)>],
-    parent_of: &HashMap<usize, usize>,
-    flat: &PlanFlatTree<Resource>,
+    handler_branches_of: &HashMap<usize, BTreeSet<usize>>,
 ) -> BTreeMap<usize, usize> {
     let mut latest: BTreeMap<usize, usize> = BTreeMap::new();
     for (epoch_idx, atoms) in epochs.iter().enumerate() {
         for (atom_idx, _) in atoms {
-            if let Some(branch_idx) = nearest_handler_ancestor(*atom_idx, parent_of, flat) {
+            for &branch_idx in handler_branches_of.get(atom_idx).into_iter().flatten() {
                 latest
                     .entry(branch_idx)
                     .and_modify(|e| *e = (*e).max(epoch_idx))
@@ -793,7 +840,7 @@ mod tests {
     use lusid_apply_stdio::ChangeKind;
     use lusid_operation::operations::command::{CommandExecutor, CommandOperation};
     use lusid_operation::operations::file::FilePath;
-    use lusid_plan::PlanId;
+    use lusid_plan::{PlanId, merge_atoms};
     use lusid_resource::file::{FileResource, FileState, FileStateError};
 
     use super::*;
@@ -842,6 +889,12 @@ mod tests {
         }
     }
 
+    /// The tree a run is given: `tree` with its atoms named, and those of
+    /// one key as one atom.
+    fn atoms(tree: PlanTree<Resource>) -> PlanTree<Atom> {
+        merge_atoms(&tree).expect("the test's atoms agree, and have an order")
+    }
+
     /// Three items of one file each. In the arena the root is 0, the items
     /// are 1, 3 and 5, and their atoms are 2 (`/a`), 4 (`/b`) and 6
     /// (`/c`). `/a` and `/b` are in epoch 0 and `/c` in epoch 1.
@@ -855,7 +908,7 @@ mod tests {
             vec![(2, file("/a")), (4, file("/b"))],
             vec![(6, file("/c"))],
         ];
-        Run::start(tree, epochs)
+        Run::start(atoms(tree), epochs)
     }
 
     /// One line for each effect: an event by its name on the wire and what
@@ -1124,7 +1177,7 @@ mod tests {
     fn item_with_a_handler() -> (Run, Vec<Effect<Failure>>) {
         let tree = plain_branch(vec![item("conf", vec![handler_op()], &["/a", "/b"])]);
         let epochs = vec![vec![(2, file("/a"))], vec![(3, file("/b"))]];
-        Run::start(tree, epochs)
+        Run::start(atoms(tree), epochs)
     }
 
     #[test]
@@ -1237,9 +1290,95 @@ mod tests {
         );
     }
 
+    /// The shell command of each operation `effects` asks to run.
+    fn commands(effects: &[Effect<Failure>]) -> Vec<&str> {
+        effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::RunOperation {
+                    operation: Operation::Command(operation),
+                    ..
+                } => Some(operation.command.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// `one` and `again` both declare `/a`, which is one atom (2), under
+    /// `one` (1). `again` (3) declares `/b` (4) too, in epoch 1. Each item
+    /// has a handler of its own, which fires in its item's last epoch:
+    /// that of `one` in epoch 0, and that of `again` in epoch 1, though
+    /// `/b` does not change, and though `/a` does not stand under it.
+    #[test]
+    fn a_change_to_an_atom_that_two_items_declare_fires_a_handler_of_each_item_once() {
+        let tree = plain_branch(vec![
+            item("one", vec![shell_op("reload one")], &["/a"]),
+            item("again", vec![shell_op("reload again")], &["/a", "/b"]),
+        ]);
+        let epochs = vec![vec![(2, file("/a"))], vec![(4, file("/b"))]];
+        let (mut run, _) = Run::start::<Failure>(atoms(tree), epochs);
+
+        assert_eq!(
+            step(&mut run, probed(2, absent())),
+            [
+                "ResourceStatesNodeComplete 2: Absent",
+                "ResourceChangesNode 2: a change",
+                "OperationsNode 2",
+                "EpochReady 0: 1 of 1 atoms change, 1 handlers due",
+                "-> ask",
+            ],
+        );
+        step(&mut run, Input::Approved);
+        let on_change = run.step(Input::OperationDone(Ok(())));
+        assert_eq!(
+            told(&on_change),
+            [
+                "OperationApplyComplete 0.0",
+                "OperationsApplyEpochAdded 1: epoch 0, OnChange, 1 operations",
+                "OperationApplyStart 1.0",
+                "-> run 1.0",
+            ],
+        );
+        assert_eq!(commands(&on_change), ["reload one"]);
+        assert_eq!(
+            step(&mut run, Input::OperationDone(Ok(()))),
+            [
+                "OperationApplyComplete 1.0",
+                "-> probe, of epoch 1: 4 (ResourceStatesNodeStart 4)",
+            ],
+        );
+
+        assert_eq!(
+            step(&mut run, probed(4, present())),
+            [
+                "ResourceStatesNodeComplete 4: Present",
+                "ResourceChangesNode 4: no change",
+                "EpochReady 1: 0 of 1 atoms change, 1 handlers due",
+                "-> ask",
+            ],
+        );
+        let on_change = run.step(Input::Approved);
+        assert_eq!(
+            told(&on_change),
+            [
+                "OperationsApplyEpochAdded 2: epoch 1, OnChange, 1 operations",
+                "OperationApplyStart 2.0",
+                "-> run 2.0",
+            ],
+        );
+        assert_eq!(commands(&on_change), ["reload again"]);
+        assert_eq!(
+            step(&mut run, Input::OperationDone(Ok(()))),
+            [
+                "OperationApplyComplete 2.0",
+                "-> end: succeeded, with changes",
+            ],
+        );
+    }
+
     #[test]
     fn a_run_of_no_epochs_ends_at_its_start_with_no_change() {
-        let (_, opening) = Run::start::<Failure>(plain_branch(vec![]), vec![]);
+        let (_, opening) = Run::start::<Failure>(atoms(plain_branch(vec![])), vec![]);
         assert_eq!(told(&opening), ["-> end: succeeded, with no change"]);
     }
 
@@ -1308,7 +1447,7 @@ mod tests {
     }
 
     #[test]
-    fn nearest_handler_ancestor_skips_intermediate_no_handler_branches() {
+    fn nearest_handler_branch_skips_intermediate_no_handler_branches() {
         // root (no handlers) -> handler-bearing branch -> no-handler branch -> leaf.
         // The leaf's nearest handler ancestor is the handler-bearing branch
         // (two parent hops), not the immediate no-handler parent.
@@ -1322,13 +1461,13 @@ mod tests {
         let leaf_idx = 3;
         let handler_branch_idx = 1;
         assert_eq!(
-            nearest_handler_ancestor(leaf_idx, &parent_of, &flat),
+            nearest_handler_branch(leaf_idx, &parent_of, &flat),
             Some(handler_branch_idx),
         );
     }
 
     #[test]
-    fn nearest_handler_ancestor_returns_nearest_not_outermost() {
+    fn nearest_handler_branch_returns_nearest_not_outermost() {
         // outer (handlers) -> inner (handlers) -> leaf. The innermost
         // handler-bearing branch wins regardless of how deep the nesting is.
         let tree = plain_branch(vec![handler_branch(vec![handler_branch(vec![
@@ -1341,34 +1480,30 @@ mod tests {
         let leaf_idx = 3;
         let inner_handler_idx = 2;
         assert_eq!(
-            nearest_handler_ancestor(leaf_idx, &parent_of, &flat),
+            nearest_handler_branch(leaf_idx, &parent_of, &flat),
             Some(inner_handler_idx),
         );
     }
 
     #[test]
-    fn nearest_handler_ancestor_returns_none_when_no_ancestor_has_handlers() {
+    fn nearest_handler_branch_returns_none_when_no_ancestor_has_handlers() {
         let tree = plain_branch(vec![resource_leaf("/a")]);
         let flat: PlanFlatTree<Resource> = tree.into();
         let parent_of = flat.parent_of();
 
-        assert_eq!(nearest_handler_ancestor(1, &parent_of, &flat), None);
+        assert_eq!(nearest_handler_branch(1, &parent_of, &flat), None);
     }
 
     #[test]
     fn build_latest_epoch_records_max_epoch_per_handler_branch() {
-        // Two leaves under one handler-bearing branch, placed in epochs 0 and 2.
-        let tree = plain_branch(vec![handler_branch(vec![
-            resource_leaf("/a"),
-            resource_leaf("/b"),
-        ])]);
-        let flat: PlanFlatTree<Resource> = tree.into();
-        let parent_of = flat.parent_of();
+        // Two atoms of one item with a handler, placed in epochs 0 and 2.
+        let tree = plain_branch(vec![item("conf", vec![handler_op()], &["/a", "/b"])]);
+        let flat: PlanFlatTree<Atom> = atoms(tree).into();
 
-        // Arena layout: 0=root, 1=handler-branch, 2=leaf /a, 3=leaf /b.
+        // Arena layout: 0=root, 1=the item's branch, 2=leaf /a, 3=leaf /b.
         let epochs = vec![vec![(2, file("/a"))], vec![], vec![(3, file("/b"))]];
 
-        let latest = build_latest_epoch_by_branch(&epochs, &parent_of, &flat);
+        let latest = build_latest_epoch_by_branch(&epochs, &build_handler_branches_of(&flat));
         assert_eq!(latest.get(&1), Some(&2), "branch's latest epoch is 2");
         assert_eq!(
             latest.len(),
@@ -1379,12 +1514,11 @@ mod tests {
 
     #[test]
     fn build_latest_epoch_skips_branches_without_handlers() {
-        let tree = plain_branch(vec![resource_leaf("/a")]);
-        let flat: PlanFlatTree<Resource> = tree.into();
-        let parent_of = flat.parent_of();
+        let tree = plain_branch(vec![item("conf", vec![], &["/a"])]);
+        let flat: PlanFlatTree<Atom> = atoms(tree).into();
 
-        let epochs = vec![vec![(1, file("/a"))]];
-        let latest = build_latest_epoch_by_branch(&epochs, &parent_of, &flat);
+        let epochs = vec![vec![(2, file("/a"))]];
+        let latest = build_latest_epoch_by_branch(&epochs, &build_handler_branches_of(&flat));
         assert!(latest.is_empty());
     }
 

@@ -12,9 +12,9 @@ Lusid takes a `.lusid` plan (written in the **Rimu** language), optionally a par
    - Or nested plans (module path) → recursively planned.
 3. Validates parameter schemas and values (with span/source error reporting).
 4. Expands ResourceParams into a tree of resource **atoms**. `on_change` operations stay on each plan-item branch's `PlanMeta::handlers`.
-5. Checks that atoms of one key agree (`check_keys` in `plan/src/conflict.rs`): two items that manage one thing and want different things for it end the run as a key conflict, before any probe.
+5. Makes one atom of the atoms of each key (`merge_atoms` in `plan/src/merge.rs`). Two items that manage one thing and want different things for it end the run as a key conflict, before any probe (`check_keys` in `plan/src/conflict.rs`). Where they agree, the thing is one atom that lists each item's path, and is probed once and changed once.
 6. Computes dependency **epochs** over the atom tree (topological layers via Kahn's algorithm).
-7. For each epoch in order: probe state for atoms in that epoch, compute changes, then pause for an operator ack (skipped with `--yes` or when the epoch is empty) before applying the change operations (change phase, `Phase::Change`), then applying `on_change` ops for any plan item whose last atom is in this epoch and which had at least one atom change (on-change phase, `Phase::OnChange`). Streams structured updates as JSON to stdout; reads `AckAction` JSON from stdin at each epoch boundary.
+7. For each epoch in order: probe state for atoms in that epoch, compute changes, then pause for an operator ack (skipped with `--yes` or when the epoch is empty) before applying the change operations (change phase, `Phase::Change`), then applying `on_change` ops for any plan item whose last atom is in this epoch and which had at least one atom change (on-change phase, `Phase::OnChange`). An atom that several items declare is an atom of each of them. Streams structured updates as JSON to stdout; reads `AckAction` JSON from stdin at each epoch boundary.
 8. The `lusid` CLI renders a TUI from those updates.
 
 ## Principles
@@ -66,8 +66,9 @@ An atom's key (`AtomKey` in `resource/src/key.rs`) is its identity: what it is o
 
 - A new resource type gives its key, with a test that holds the key of each kind of atom it makes, and its row in that page's table. `resource/README.md` says what goes into one.
 - A written key always holds a `:`, which no `id` and no written path can. Keep it so: a selection and `requires` tell the three apart by their text.
-- The tree the worker sends holds each atom with its key and its paths, as an `Atom` (`plan/src/atom.rs`), which `name_atoms` makes of the tree of atoms. The worker's own tree holds the `Resource` alone, and every event after the tree names an atom by its arena index.
+- The tree the worker sends and runs holds each atom with its key and its paths, as an `Atom` (`plan/src/atom.rs`), which `merge_atoms` makes of the tree of atoms as the items declare them. Every event after the tree names an atom by its arena index in that tree.
 - Two atoms of one key must be equal, by the `PartialEq` every atom derives, or the run ends as a key conflict. So an atom holds what its item asks and how the thing is reached, and nothing else: a field that is neither would make two items that agree differ. A new resource type gets a test of when two of its atoms agree, and its row in that page's second table, under "Two items, one key".
+- In the tree `merge_atoms` returns a key names one atom. Equal atoms of one key are one atom, under the first item that declares it, with the path of each. So an atom's items are its `paths`, never its place in the tree: an item's branch may hold fewer atoms than the item declares, or none. The atom's meta keeps the order of each place it was declared at: its `requires` and `required_by`, and under `answers_to` the ids that named it (`CausalityMeta::answers_to`). A merge that gives the order a cycle is a `MergeCycle`, raised where a key conflict is, before any probe, and sent as a dependency error (`RunErrorKind::Dependencies`).
 
 ### `state: "sourced"` vs `state: "linked"`
 
@@ -154,11 +155,11 @@ A run is a core and a driver. The core, `Run` in `lusid-apply/src/run.rs`, decid
 
 The core holds every decision of the per-epoch loop, and its tests step each one. The driver holds what touches the machine or the stream. The core makes every event of the per-epoch loop but two: the chunks of an operation's output, `OperationApplyStdout` and `OperationApplyStderr`, which the driver writes as they come. The event that says a probe has started is the core's too, handed to the driver with the probe and written as the probe starts.
 
-`Run::start` walks the atom tree once to build a `parent_of: HashMap<usize, usize>` (child arena idx → parent arena idx) and a `latest_epoch_by_branch: BTreeMap<usize, usize>` (for each handler-bearing plan-item branch, the max resource epoch any of its descendant atoms lives in).
+`Run::start` walks the atom tree once to build `handler_branches_of: HashMap<usize, BTreeSet<usize>>` (for each atom, the branches whose handlers a change to it fires: for each item in its `paths`, the nearest branch with handlers from the item's own branch up) and a `latest_epoch_by_branch: BTreeMap<usize, usize>` (for each handler-bearing plan-item branch, the max resource epoch any atom that fires it lives in). An atom that two items declare stands under the first and fires the handlers of both.
 
 Per resource epoch K, the core:
 
-- **Probes**: asks for a probe of each atom, all in one effect. When every probe is back it takes the atoms in the epoch's order, whatever order the probes came back in, and computes each atom's change. When an atom changes, the core walks `parent_of` upward to find the nearest enclosing plan-item branch whose `meta.handlers` is non-empty and records the atom under that branch in `changed_atoms_by_branch: HashMap<usize, BTreeSet<usize>>`.
+- **Probes**: asks for a probe of each atom, all in one effect. When every probe is back it takes the atoms in the epoch's order, whatever order the probes came back in, and computes each atom's change. When an atom changes, the core records it under each branch of `handler_branches_of` in `changed_atoms_by_branch: HashMap<usize, BTreeSet<usize>>`.
 - **Ask**: sends `EpochReady` and asks for an approval, where an atom changes or a handler is due. An epoch with neither asks nothing.
 - **Change phase** (`Phase::Change`): orders the change ops through `compute_epochs` + `Operation::merge`, and asks for them one at a time.
 - **On-change phase** (`Phase::OnChange`): iterates `latest_epoch_by_branch` in (deterministic) BTreeMap order. For each `(branch_idx, latest)` where `latest == K` and `changed_atoms_by_branch` holds `branch_idx`, it reads the handlers off that branch's `meta.handlers` and runs them through the same merge + apply flow. The branch's entry is taken as its handlers are, so a handler fires once.

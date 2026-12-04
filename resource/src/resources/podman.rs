@@ -634,7 +634,7 @@ fn create_ops(
     let create_meta = CausalityMeta {
         id: Some("create".into()),
         requires: remove_id.map(|id| vec![id.into()]).unwrap_or_default(),
-        required_by: vec![],
+        ..CausalityMeta::default()
     };
     ops.push(CausalityTree::leaf(
         create_meta,

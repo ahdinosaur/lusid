@@ -30,7 +30,11 @@ An `id` is an [`ItemId`](src/path.rs): the letters `a` to `z` and `A` to `Z`, di
 
 The atoms of one item share its path. `item_atoms` says of each leaf of a planned tree which atom of which item it is: the item's path, and the atom's place among the item's atoms.
 
-`name_atoms` gives each atom of a tree of atoms its names, as an [`Atom`](src/atom.rs): its key, the path of each item that declares it, and its resource. The tree keeps its shape. It is the tree the worker sends.
+`merge_atoms` (`src/merge.rs`) gives each atom of a tree of atoms its names, as an [`Atom`](src/atom.rs): its key, the path of each item that declares it, and its resource. It is the tree the worker sends and runs.
+
+- **A key names one atom.** The atoms of one key become one, which stands where the first stood and lists every item's path. The others are dropped, and their items' branches stay. Where no two atoms have one key the tree keeps its shape.
+- **The atom keeps each place's order.** Its meta takes the `requires` and `required_by` that held at each dropped place, and under `answers_to` the ids that named that place: the dropped atom's own, and that of each branch above it. So it waits on what any of its items requires, and what requires any of them waits on it.
+- **Two errors.** Atoms of one key that differ are a `KeyConflict`, by `check_keys`. An order that has a cycle only once the atoms are one is a `MergeCycle`, which names each merged atom on the cycle. A cycle the plan has as declared is left for the epochs to refuse.
 
 ## Resource modules
 

@@ -24,7 +24,9 @@
 //! 2. Resource expansion -> [`AppUpdate::ResourcesNode`] carrying the full
 //!    atoms tree (one event at index 0, bracketed by `ResourcesStart` and
 //!    `ResourcesComplete`). One leaf per resource atom, an [`Atom`]: its
-//!    key, its paths and its resource. No synthetic nodes for `on_change`
+//!    key, its paths and its resource. A key names one leaf: an atom that
+//!    several items declare is sent once, under the first of them, with
+//!    the path of each. No synthetic nodes for `on_change`
 //!    handlers (those fire in the `OnChange` phase and appear only in the
 //!    apply pane).
 //! 3. Per resource epoch (in causality order):
@@ -83,7 +85,7 @@ pub use reader::{StreamError, StreamReader};
 /// before would misread or refuse: an event added, or an event or a field
 /// renamed, removed or given another meaning. A [`StreamReader`] refuses an
 /// event it does not know, and skips a field it does not know.
-pub const STREAM_VERSION: u32 = 4;
+pub const STREAM_VERSION: u32 = 5;
 
 /// One line of the stream: an event, and its place in the run's stream.
 ///
@@ -171,7 +173,10 @@ pub enum AppUpdate {
     ResourcesStart {},
     /// The whole atoms tree, sent once, at index 0. Each leaf is an
     /// [`Atom`]: the atom's key and its paths, which name it from run to
-    /// run, and its resource.
+    /// run, and its resource. A key names one leaf. An atom that several
+    /// items declare stands under the first of them, and lists the path of
+    /// each, so an item's branch may hold fewer atoms than the item
+    /// declares, or none.
     ResourcesNode {
         index: usize,
         tree: PlanTree<Atom>,
@@ -332,6 +337,9 @@ pub enum RunErrorKind {
 
     /// The plan's `requires` and `required_by` do not make an order: a
     /// cycle, a duplicate id, or a reference to an id that is not there.
+    /// A cycle may come of items that agree on a key being one atom. The
+    /// message then names each such key and its items, and nothing was
+    /// probed.
     Dependencies,
 
     /// The secrets could not be loaded or decrypted.
@@ -2377,6 +2385,7 @@ mod tests {
                 requires: vec![upstream_id.clone()],
                 required_by: vec![downstream_id.clone()],
                 handlers: vec![command_op("systemctl reload nginx")],
+                ..PlanMeta::default()
             },
             children: vec![resource_leaf("/etc/nginx/nginx.conf")],
         };
