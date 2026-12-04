@@ -34,7 +34,7 @@ use lusid_ssh::{
 use lusid_system::Arch;
 use lusid_vm::{Vm, VmError, VmOptions};
 use thiserror::Error;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 
 pub use crate::config::DEFAULT_LOG;
 use crate::config::{Config, ConfigError, MachineConfig};
@@ -520,6 +520,51 @@ async fn run_local_worker(
     Ok(())
 }
 
+/// Render the stream of a worker started over SSH to its end, then run
+/// `after`, and fail with a [`WorkerFailure`] when the worker ended any way
+/// but cleanly. It is `dev apply` and `remote apply` from the started worker
+/// to the result.
+///
+/// `exit` resolves with what the worker's channel reports once it closes:
+/// the exit status, or `None` when it closed with none. `after` is what the
+/// path does once the worker has ended, with the session the worker ran in.
+/// It runs however the run ended, since it gives back what the path took:
+/// the session, and the secrets it staged on the target.
+///
+/// Neither names the SSH types, so a test stands in for both with no
+/// connection.
+async fn run_ssh_worker<Stdin, Stdout, Stderr, Exit, After>(
+    subcommand: &str,
+    use_tui: bool,
+    stdin: Stdin,
+    stdout: Stdout,
+    stderr: Stderr,
+    exit: Exit,
+    after: After,
+) -> Result<(), AppError>
+where
+    Stdin: AsyncWrite + Unpin,
+    Stdout: AsyncRead + Unpin,
+    Stderr: AsyncRead + Unpin,
+    Exit: Future<Output = Result<Option<u32>, SshError>>,
+    After: Future<Output = ()>,
+{
+    let wait = Box::pin(async move {
+        WorkerFailure::from_channel_exit(exit.await?)?;
+        Ok::<_, TuiError>(())
+    });
+    let result = if use_tui {
+        tui(subcommand, stdin, stdout, stderr, wait).await
+    } else {
+        plain(stdin, stdout, stderr, wait).await
+    };
+
+    after.await;
+
+    result?;
+    Ok(())
+}
+
 /// Working directory on the target for `remote apply`. Persistent across
 /// applies. Holds the uploaded `lusid-apply` binary, the uploaded plan dir,
 /// and (transiently) the per-apply re-encrypted secrets ciphertexts.
@@ -531,8 +576,10 @@ const REMOTE_ROOT: &str = "/var/lib/lusid";
 /// bring-up; the guest's age identity is the target's existing
 /// `/etc/ssh/ssh_host_ed25519_key`.
 ///
-/// Note(cc): `cmd_dev_apply` and `cmd_remote_apply` share ~85% of the
-/// SSH-and-stream flow. After both stabilise, extract a shared helper.
+/// Note(cc): `cmd_dev_apply` and `cmd_remote_apply` share most of what
+/// they stage over SSH before the worker starts. From the started worker on
+/// they are one function, `run_ssh_worker`. Once both settle, extract a
+/// shared helper for the staging too.
 async fn cmd_remote_apply(
     config: Config,
     machine_id: String,
@@ -695,49 +742,45 @@ async fn cmd_remote_apply(
         command = format!("sudo -n {command}");
     }
 
-    // 7. Stream apply output through the TUI. The `async move {
+    // 7. Stream apply output through the renderer. The `async move {
     //    handle.channel.wait()... }` future field-captures
     //    `handle.channel`, leaving `handle.stdout`/`handle.stderr`
     //    borrowable in the surrounding scope. `stdin` is grabbed before
     //    that move so the renderer keeps a writer for confirm acks
-    //    while the wait future owns the channel.
+    //    while the exit future owns the channel.
     let mut handle = ssh.command(&command).await?;
     let stdin = Box::pin(handle.channel.stdin());
-    let wait = Box::pin(async move {
-        handle.channel.wait().await?;
-        Ok::<_, SshError>(())
-    });
+    let exit = async move { handle.channel.wait().await };
     let subcommand = if parse_only {
         "remote parse"
     } else {
         "remote apply"
     };
-    let apply_result = if use_tui {
-        tui(
-            subcommand,
-            stdin,
-            &mut handle.stdout,
-            &mut handle.stderr,
-            wait,
-        )
-        .await
-    } else {
-        plain(stdin, &mut handle.stdout, &mut handle.stderr, wait).await
+
+    // 8. Best-effort post-cleanup, run whether the apply failed or not.
+    //    Never shadows the apply's result.
+    let after = async {
+        if forward_secrets
+            && let Err(err) =
+                clear_remote_secrets_dir(&mut ssh, &guest_secrets_dir, remote.is_root()).await
+        {
+            tracing::debug!(?err, "post-apply secrets dir cleanup failed");
+        }
+        if let Err(err) = ssh.disconnect().await {
+            tracing::debug!(?err, "ssh disconnect failed");
+        }
     };
 
-    // 8. Best-effort post-cleanup. Never shadows apply_result.
-    if forward_secrets
-        && let Err(err) =
-            clear_remote_secrets_dir(&mut ssh, &guest_secrets_dir, remote.is_root()).await
-    {
-        tracing::debug!(?err, "post-apply secrets dir cleanup failed");
-    }
-    if let Err(err) = ssh.disconnect().await {
-        tracing::debug!(?err, "ssh disconnect failed");
-    }
-
-    apply_result?;
-    Ok(())
+    run_ssh_worker(
+        subcommand,
+        use_tui,
+        stdin,
+        &mut handle.stdout,
+        &mut handle.stderr,
+        exit,
+        after,
+    )
+    .await
 }
 
 /// `remote ssh`: open an interactive shell on the target over SSH.
@@ -1157,30 +1200,27 @@ async fn cmd_dev_apply(
 
     let mut handle = ssh.command(&command).await?;
     let stdin = Box::pin(handle.channel.stdin());
-    let wait = Box::pin(async move {
-        handle.channel.wait().await?;
-        Ok::<_, SshError>(())
-    });
-
+    let exit = async move { handle.channel.wait().await };
     let subcommand = if parse_only { "dev parse" } else { "dev apply" };
-    if use_tui {
-        tui(
-            subcommand,
-            stdin,
-            &mut handle.stdout,
-            &mut handle.stderr,
-            wait,
-        )
-        .await?;
-    } else {
-        plain(stdin, &mut handle.stdout, &mut handle.stderr, wait).await?;
-    }
 
-    if let Err(err) = ssh.disconnect().await {
-        tracing::debug!(?err, "ssh disconnect failed");
-    }
+    // Run whether the apply failed or not, so a failed run leaves no
+    // session open.
+    let after = async {
+        if let Err(err) = ssh.disconnect().await {
+            tracing::debug!(?err, "ssh disconnect failed");
+        }
+    };
 
-    Ok(())
+    run_ssh_worker(
+        subcommand,
+        use_tui,
+        stdin,
+        &mut handle.stdout,
+        &mut handle.stderr,
+        exit,
+        after,
+    )
+    .await
 }
 
 // `dev ssh`: boot the VM (idempotent - reuses the instance if it already
@@ -1230,6 +1270,7 @@ async fn cmd_dev_ssh(config: Config, machine_id: String) -> Result<(), AppError>
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
     use std::ffi::OsStr;
 
     use super::*;
@@ -1392,6 +1433,84 @@ mod tests {
         // No process on this machine ends with no status, so no stand-in
         // can: the failure is made by hand.
         assert_eq!(WorkerFailure::NoStatus.exit_code(), 1);
+    }
+
+    /// The end of one stand-in run: what the run returned, and what
+    /// happened in which order.
+    struct StandInRun {
+        result: Result<(), AppError>,
+        order: Vec<&'static str>,
+    }
+
+    /// Run `run_ssh_worker`, the part of `dev apply` and of `remote apply`
+    /// from the started worker to the result, with no connection: a future
+    /// stands in for the SSH channel and resolves with `exit`, and another
+    /// stands in for the step that follows the worker.
+    async fn run_stand_in_ssh_worker(exit: Option<u32>) -> StandInRun {
+        let order = RefCell::new(Vec::new());
+        let run = run_ssh_worker(
+            "remote apply",
+            false,
+            tokio::io::sink(),
+            tokio::io::empty(),
+            tokio::io::empty(),
+            async {
+                order.borrow_mut().push("worker ended");
+                Ok(exit)
+            },
+            async { order.borrow_mut().push("step after the worker") },
+        );
+        let result = tokio::time::timeout(STAND_IN_BUDGET, run)
+            .await
+            .expect("the stand-in worker ended");
+        StandInRun {
+            result,
+            order: order.into_inner(),
+        }
+    }
+
+    #[tokio::test]
+    async fn dev_and_remote_worker_exit_maps_to_lusid_exit_code() {
+        // The codes `lusid-apply` gives and the code of a Rust panic, as on
+        // the local path. Then a channel that closed with no exit status,
+        // and two codes no process exits with, which must not reach the
+        // shell as a 0.
+        let cases = [
+            (Some(0), None),
+            (Some(1), Some((WorkerFailure::Exited { code: 1 }, 1))),
+            (Some(2), Some((WorkerFailure::Exited { code: 2 }, 2))),
+            (Some(130), Some((WorkerFailure::Exited { code: 130 }, 130))),
+            (Some(101), Some((WorkerFailure::Exited { code: 101 }, 101))),
+            (None, Some((WorkerFailure::NoStatus, 1))),
+            (Some(256), Some((WorkerFailure::Exited { code: 256 }, 1))),
+            (
+                Some(u32::MAX),
+                Some((WorkerFailure::Exited { code: i32::MAX }, 1)),
+            ),
+        ];
+        for (exit, expected) in cases {
+            let run = run_stand_in_ssh_worker(exit).await;
+            let failed = run.result.err().map(|error| {
+                let exit_code = error.exit_code();
+                match error {
+                    AppError::Tui(TuiError::Worker(failure)) => (failure, exit_code),
+                    other => panic!("a worker that ends by {exit:?} failed with {other}"),
+                }
+            });
+            assert_eq!(failed, expected, "a worker that ends by {exit:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn dev_and_remote_step_after_the_worker_runs_whatever_its_exit() {
+        for exit in [Some(0), Some(1), None] {
+            let run = run_stand_in_ssh_worker(exit).await;
+            assert_eq!(
+                run.order,
+                ["worker ended", "step after the worker"],
+                "a worker that ends by {exit:?}"
+            );
+        }
     }
 
     #[test]

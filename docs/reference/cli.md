@@ -85,7 +85,7 @@ Manage age-encrypted secrets in the project's `secrets/` directory. See the [sec
 
 ## Exit codes
 
-`local apply` and `local parse` exit as their `lusid-apply` worker does:
+`local apply`, `dev apply` and `remote apply`, and the `parse` command beside each, exit as their `lusid-apply` worker does:
 
 | Code | When |
 | --- | --- |
@@ -93,12 +93,13 @@ Manage age-encrypted secrets in the project's `secrets/` directory. See the [sec
 | `1` | The plan, or what it targets, is wrong: a plan that does not load or validate, a dependency cycle, a missing secret, a bad host path, a resource that cannot be prepared, a probe or an operation that failed. |
 | `2` | The environment is wrong: lusid's own directories or its HTTP client cannot be set up, the system cannot be inspected, the params are not valid, an operation's output cannot be read, or the worker's own output cannot be written. |
 | `130` | The run was aborted at a per-epoch confirm: the operator said no, or the worker got no answer it could read. Epochs applied before it stay applied. |
-| `128 + n` | Signal `n` ended the worker, e.g. `143` for `SIGTERM`. A worker ended by `SIGINT` gives `130` too. |
+| `128 + n` | Signal `n` ended a local worker, e.g. `143` for `SIGTERM`. A worker ended by `SIGINT` gives `130` too. |
 | any other | The worker's own code, passed on as it is, e.g. `101` when the worker panicked. |
 
-Every other failure exits `1`: a config that does not load, no machine for this host, a worker that cannot be started or that ends with no exit status, an SSH connection that fails, a `secrets` command that fails. A command line lusid cannot read exits `2`.
+A dev or a remote worker runs over SSH, where lusid reads the exit status the server reports and nothing else. A server reports a command that a signal ended in a message with no exit status, so such a worker exits `1`, unless something between the server and the worker, such as a shell, turned the signal into a status of its own. A status above `255`, which no process exits with, exits `1` too.
 
-Two cases exit `0` over a worker that did not succeed:
+Every other failure exits `1`: a config that does not load, no machine for this host, a worker that cannot be started or that ends with no exit status, an SSH connection that fails or is lost, a `secrets` command that fails. A command line lusid cannot read exits `2`.
 
-- `dev apply`, `remote apply` and their `parse` commands do not report their worker's exit.
-- Quitting the TUI with `q` before the worker has ended.
+After a dev or a remote worker fails, lusid still closes its SSH session, and a remote apply still clears the secrets it staged on the target.
+
+One case exits `0` over a worker that did not succeed: quitting the TUI with `q` before the worker has ended.
