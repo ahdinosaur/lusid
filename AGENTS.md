@@ -88,6 +88,8 @@ The first line is the version, `AppUpdate::StreamVersion`, which holds `STREAM_V
 
 The last line of the stream is the final event, `AppUpdate::RunEnded`, written once on every ending `apply` returns from: succeeded, failed with the error's kind and message, or aborted at an epoch. A new `ApplyError` variant gets its kind in `run_ending` (`lusid-apply/src/lib.rs`). A stream that ends without it is a failed run to a consumer, and `lusid` exits non-zero over one even when its worker exited 0.
 
+A failed probe has no event of its own: the final event's error names its atom (`RunErrorKind::Probe`). The fold, `AppView::update` (`apply-stdio/src/lib.rs`), ends that atom as `ProbeFailed` and every other atom still probing as `ProbeCut`, so a new way for a probe to end goes through the final event too.
+
 A plan error's kind holds its plan file and its place there, found by `PlanError::span`, which walks to the innermost span: a new variant under `PlanError` gets an arm in its type's `span`.
 
 The protocol is bidirectional: at each resource-epoch boundary the producer emits `AppUpdate::EpochReady` and blocks reading one line of `AckAction` JSON (`{"action":"apply"}` / `{"action":"abort"}`) from stdin before running any op. `--yes` skips both the emission and the read. EOF or a parse error halts the apply. The reverse channel sees no other traffic; never write anything else to the child's stdin.

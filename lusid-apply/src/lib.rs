@@ -110,8 +110,14 @@ pub enum ApplyError {
     #[error(transparent)]
     Epoch(#[from] EpochError<PlanNodeId>),
 
-    #[error(transparent)]
-    ResourceState(#[from] ResourceStateError),
+    /// An atom's state could not be probed. `atom` is the arena index of
+    /// the atom, already sent a `ResourceStatesNodeStart`.
+    #[error("{error}")]
+    ResourceState {
+        #[source]
+        error: ResourceStateError,
+        atom: usize,
+    },
 
     /// An operation failed. `atoms` are the arena indices of the atoms it
     /// was run for, each already sent a `ResourceApplyFailed`.
@@ -169,7 +175,8 @@ fn format_aborted_by_user(resource_epoch: usize, total: usize) -> String {
 /// "no changes" case after every epoch is processed, and a `parse_only`
 /// run) or the first fatal error. On operation failure, an
 /// `OperationApplyComplete { error: Some(..) }` is emitted before the error
-/// propagates so the TUI can show which operation failed.
+/// propagates so the TUI can show which operation failed. A failed probe has
+/// no such event: the final event's error names its atom.
 ///
 /// The final event is written once, on every ending this function returns
 /// from. A panic, or a signal that ends the process, writes none.
@@ -235,7 +242,7 @@ fn run_ending(
         ApplyError::Secrets(_) => RunErrorKind::Secrets,
         ApplyError::HostPathValidation(_) => RunErrorKind::HostPath,
         ApplyError::ResourcePrepare(_) => RunErrorKind::ResourcePrepare,
-        ApplyError::ResourceState(_) => RunErrorKind::Probe,
+        ApplyError::ResourceState { atom, .. } => RunErrorKind::Probe { atom: *atom },
         ApplyError::OperationApply { atoms, .. } => RunErrorKind::Operation {
             atoms: atoms.clone(),
         },
@@ -537,7 +544,12 @@ async fn run(options: ApplyOptions) -> Result<bool, ApplyError> {
             let mut ctx = ctx.clone();
             async move {
                 emit(AppUpdate::ResourceStatesNodeStart { index: idx }).await?;
-                let state = resource.state(&mut ctx).await?;
+                // The error carries its atom: the join below returns the
+                // first failure alone, with nothing to say whose it was.
+                let state = resource
+                    .state(&mut ctx)
+                    .await
+                    .map_err(|error| ApplyError::ResourceState { error, atom: idx })?;
                 Ok::<_, ApplyError>((idx, resource, state))
             }
         });
@@ -1292,9 +1304,13 @@ mod tests {
                 RunErrorKind::ResourcePrepare,
             ),
             (
-                ResourceStateError::File(FileStateError::MissingSecret { name: "key".into() })
-                    .into(),
-                RunErrorKind::Probe,
+                ApplyError::ResourceState {
+                    error: ResourceStateError::File(FileStateError::MissingSecret {
+                        name: "key".into(),
+                    }),
+                    atom: 3,
+                },
+                RunErrorKind::Probe { atom: 3 },
             ),
             (
                 ApplyError::OperationApply {

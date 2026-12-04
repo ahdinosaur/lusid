@@ -127,7 +127,7 @@ fn exit_code(error: &ApplyError) -> i32 {
 
         ApplyError::Plan(_)
         | ApplyError::Epoch(_)
-        | ApplyError::ResourceState(_)
+        | ApplyError::ResourceState { .. }
         | ApplyError::OperationApply { .. }
         | ApplyError::Secrets(_)
         | ApplyError::HostPathValidation(_)

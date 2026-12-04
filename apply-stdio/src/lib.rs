@@ -39,12 +39,14 @@
 //!      counter.
 //! 4. [`AppUpdate::RunEnded`], the last event of every run, which says how
 //!    it ended. A run that fails before or between the steps above ends with
-//!    it too.
+//!    it too. A probe that fails has no event of its own: this event's error
+//!    names its atom.
 //!
 //! Events for different leaves interleave: state events for atoms in epoch 1
 //! arrive after apply events for epoch 0's ops, and per-epoch atoms probe in
 //! parallel. Each per-leaf event drives one leaf's state machine; invalid
 //! (prior-state, event) pairs return [`AppViewError::InvalidLeafTransition`].
+//! The final event drives every leaf whose probe is still out.
 //!
 //! ## State model
 //!
@@ -326,8 +328,10 @@ pub enum RunErrorKind {
     /// A resource could not be prepared for expansion.
     ResourcePrepare,
 
-    /// The state of an atom could not be probed.
-    Probe,
+    /// The state of an atom could not be probed. `atom` is the arena index
+    /// of that atom, which was sent [`AppUpdate::ResourceStatesNodeStart`]
+    /// and no event after it: this error is the only word of its failure.
+    Probe { atom: usize },
 
     /// An operation failed. `atoms` are the arena indices of the atoms it
     /// was run for: one for a change operation, and the atoms that
@@ -442,8 +446,16 @@ impl OperationView {
 ///
 /// ```text
 /// Planned -> Probing -> Probed -> NoChange   (terminal)
-///                            \-> Changed { ops: None } -> Changed { ops: Some } -> Failed   (terminal)
+///                  |         \-> Changed { ops: None } -> Changed { ops: Some } -> Failed   (terminal)
+///                  |-> ProbeFailed   (terminal)
+///                  \-> ProbeCut      (terminal)
 /// ```
+///
+/// A probe has no event for its failure. The final event,
+/// [`AppUpdate::RunEnded`], ends every probe still out: the atom its error
+/// names, where the run failed on a probe, goes to `ProbeFailed`, and every
+/// other atom in `Probing` goes to `ProbeCut`. So no atom is `Probing` once
+/// the final event is folded.
 ///
 /// The lifecycle is per-leaf; events for different leaves interleave because
 /// the apply loop probes each epoch's atoms in parallel.
@@ -484,6 +496,19 @@ pub enum LeafState {
         ops: (PlanTree<Operation>, u64),
         error: String,
     },
+    /// The atom's probe failed, which ended the run: `error` is the final
+    /// event's message. No state was read, so there is no change and no
+    /// operation to show.
+    ProbeFailed {
+        resource: Resource,
+        error: String,
+    },
+    /// The atom's probe was started and the run ended before it answered,
+    /// most often because another atom's probe failed. Its state is not
+    /// known, and nothing says its own probe would have failed.
+    ProbeCut {
+        resource: Resource,
+    },
 }
 
 impl LeafState {
@@ -497,6 +522,8 @@ impl LeafState {
             LeafState::Changed { ops: None, .. } => "Changed { ops: None }",
             LeafState::Changed { ops: Some(_), .. } => "Changed { ops: Some }",
             LeafState::Failed { .. } => "Failed",
+            LeafState::ProbeFailed { .. } => "ProbeFailed",
+            LeafState::ProbeCut { .. } => "ProbeCut",
         }
     }
 
@@ -507,7 +534,9 @@ impl LeafState {
             | LeafState::Probed { resource, .. }
             | LeafState::NoChange { resource, .. }
             | LeafState::Changed { resource, .. }
-            | LeafState::Failed { resource, .. } => resource,
+            | LeafState::Failed { resource, .. }
+            | LeafState::ProbeFailed { resource, .. }
+            | LeafState::ProbeCut { resource } => resource,
         }
     }
 }
@@ -999,9 +1028,28 @@ impl AppView {
             }
 
             RunEnded(ending) => {
-                if let RunEnding::Succeeded { had_changes } = ending {
-                    self.had_changes = self.had_changes || had_changes;
+                match &ending {
+                    RunEnding::Succeeded { had_changes } => {
+                        self.had_changes = self.had_changes || *had_changes;
+                    }
+                    RunEnding::Failed {
+                        error:
+                            RunError {
+                                kind: RunErrorKind::Probe { atom },
+                                message,
+                            },
+                    } => {
+                        self.transition_leaf("RunEnded", *atom, |prev| match prev {
+                            LeafState::Probing { resource } => Ok(LeafState::ProbeFailed {
+                                resource: resource.clone(),
+                                error: message.clone(),
+                            }),
+                            other => Err(other.name()),
+                        })?;
+                    }
+                    RunEnding::Failed { .. } | RunEnding::Aborted { .. } => {}
                 }
+                self.cut_unanswered_probes();
                 self.ending = Some(ending);
                 self.pending_epoch = None;
             }
@@ -1051,13 +1099,34 @@ impl AppView {
                 self.last_activity_atom = Some(index);
                 self.auto_follow_armed = true;
             }
-            LeafState::Probed { .. } | LeafState::Changed { .. } | LeafState::Failed { .. } => {
+            LeafState::Probed { .. }
+            | LeafState::Changed { .. }
+            | LeafState::Failed { .. }
+            | LeafState::ProbeFailed { .. } => {
                 self.last_activity_atom = Some(index);
             }
-            LeafState::Planned { .. } | LeafState::NoChange { .. } => {}
+            LeafState::Planned { .. } | LeafState::NoChange { .. } | LeafState::ProbeCut { .. } => {
+            }
         }
         *state = next;
         Ok(())
+    }
+
+    /// Move every leaf still in `Probing` to `ProbeCut`: the run has ended,
+    /// so no answer to its probe will come.
+    fn cut_unanswered_probes(&mut self) {
+        let Some(resources) = self.resources.as_mut() else {
+            return;
+        };
+        for node in resources.nodes.iter_mut().flatten() {
+            if let ResourcesNode::Leaf { state } = node
+                && let LeafState::Probing { resource } = state
+            {
+                *state = LeafState::ProbeCut {
+                    resource: resource.clone(),
+                };
+            }
+        }
     }
 
     fn op_mut(&mut self, e: usize, o: usize) -> Result<&mut OperationView, AppViewError> {
@@ -1157,7 +1226,11 @@ impl AppView {
                     has_resolved = true;
                 }
                 LeafState::Probing { .. } | LeafState::Probed { .. } => has_probing = true,
-                LeafState::Planned { .. } => {}
+                // `ProbeFailed` and `ProbeCut` are set by the final event
+                // alone, which returned `Done` above.
+                LeafState::Planned { .. }
+                | LeafState::ProbeFailed { .. }
+                | LeafState::ProbeCut { .. } => {}
             }
         }
         if has_ops {
@@ -1181,11 +1254,14 @@ impl AppView {
     }
 
     /// Project per-leaf probe progress: `NotStarted` -> `Started` -> the
-    /// probed state value.
+    /// probed state value. A probe that failed or was cut short read no
+    /// state, and is `NotStarted` again.
     pub fn resource_states_view(&self) -> Option<ProjectedTree<ResourceState>> {
         let tree = self.resources.as_ref()?;
         Some(project(tree, |state| match state {
-            LeafState::Planned { .. } => Some(Lifecycle::NotStarted),
+            LeafState::Planned { .. }
+            | LeafState::ProbeFailed { .. }
+            | LeafState::ProbeCut { .. } => Some(Lifecycle::NotStarted),
             LeafState::Probing { .. } => Some(Lifecycle::Started),
             LeafState::Probed { state, .. }
             | LeafState::NoChange { state, .. }
@@ -1199,9 +1275,11 @@ impl AppView {
     pub fn resource_changes_view(&self) -> Option<ProjectedTree<ResourceChange>> {
         let tree = self.resources.as_ref()?;
         Some(project(tree, |state| match state {
-            LeafState::Planned { .. } | LeafState::Probing { .. } | LeafState::Probed { .. } => {
-                Some(Lifecycle::NotStarted)
-            }
+            LeafState::Planned { .. }
+            | LeafState::Probing { .. }
+            | LeafState::Probed { .. }
+            | LeafState::ProbeFailed { .. }
+            | LeafState::ProbeCut { .. } => Some(Lifecycle::NotStarted),
             LeafState::NoChange { .. } => None,
             LeafState::Changed { change, .. } | LeafState::Failed { change, .. } => {
                 Some(Lifecycle::Complete(change.clone()))
@@ -1965,6 +2043,119 @@ mod tests {
         assert_eq!(v.ending, Some(RunEnding::Failed { error }));
     }
 
+    /// Two atoms of one epoch, each sent `ResourceStatesNodeStart` and
+    /// neither answered: what the worker has written when a probe ends the
+    /// run.
+    fn app_view_with_two_leaves_probing() -> AppView {
+        app_view_with_two_leaves()
+            .update(AppUpdate::ResourceStatesNodeStart { index: 1 })
+            .unwrap()
+            .update(AppUpdate::ResourceStatesNodeStart { index: 2 })
+            .unwrap()
+    }
+
+    /// The final event of a run that ended on the probe of `atom`.
+    fn failed_probe_ending(atom: usize) -> AppUpdate {
+        AppUpdate::RunEnded(RunEnding::Failed {
+            error: RunError {
+                kind: RunErrorKind::Probe { atom },
+                message: "no such program".into(),
+            },
+        })
+    }
+
+    fn probing_leaves(view: &AppView) -> usize {
+        let tree = view.resources.as_ref().unwrap();
+        tree.leaves()
+            .filter(|state| matches!(state, LeafState::Probing { .. }))
+            .count()
+    }
+
+    #[test]
+    fn a_failed_probe_ends_its_atom_as_failed_and_leaves_no_atom_probing() {
+        let v = app_view_with_two_leaves_probing();
+        assert_eq!(probing_leaves(&v), 2);
+
+        let v = v.update(failed_probe_ending(1)).unwrap();
+
+        match leaf_state(&v, 1) {
+            LeafState::ProbeFailed { error, .. } => assert_eq!(error, "no such program"),
+            other => panic!("expected ProbeFailed, got {other:?}"),
+        }
+        assert_eq!(probing_leaves(&v), 0);
+        assert_eq!(v.last_activity_atom, Some(1), "follow-mode goes to it");
+        assert_eq!(v.changed_count(), 0, "a failed probe computed no change");
+    }
+
+    #[test]
+    fn a_probe_the_ending_cut_short_is_not_marked_failed() {
+        // The other atom's probe failed.
+        let v = app_view_with_two_leaves_probing()
+            .update(failed_probe_ending(1))
+            .unwrap();
+        assert!(matches!(leaf_state(&v, 2), LeafState::ProbeCut { .. }));
+
+        // The run ended on an error that is no atom's.
+        let v = app_view_with_two_leaves_probing()
+            .update(AppUpdate::RunEnded(RunEnding::Failed {
+                error: RunError {
+                    kind: RunErrorKind::Environment,
+                    message: "failed to write to stdout".into(),
+                },
+            }))
+            .unwrap();
+        for index in [1, 2] {
+            assert!(matches!(leaf_state(&v, index), LeafState::ProbeCut { .. }));
+        }
+    }
+
+    /// The worker names the atom whose probe it started and saw fail, so an
+    /// ending that names any other atom is a stream out of step.
+    #[test]
+    fn a_failed_probe_ending_is_rejected_unless_its_atom_was_probing() {
+        let err = app_view_with_two_leaves()
+            .update(failed_probe_ending(1))
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                AppViewError::InvalidLeafTransition {
+                    event: "RunEnded",
+                    index: 1,
+                    state: "Planned",
+                }
+            ),
+            "got {err:?}"
+        );
+    }
+
+    /// Neither a failed probe nor one cut short read a state, so each
+    /// projection past the resources shows nothing for it.
+    #[test]
+    fn a_probe_that_gave_no_state_projects_as_not_started() {
+        let v = app_view_with_two_leaves_probing()
+            .update(failed_probe_ending(1))
+            .unwrap();
+        for index in [1, 2] {
+            assert!(matches!(
+                leaf_lifecycle(&v.resources_view().unwrap(), index),
+                Lifecycle::Complete(_)
+            ));
+            assert!(matches!(
+                leaf_lifecycle(&v.resource_states_view().unwrap(), index),
+                Lifecycle::NotStarted
+            ));
+            assert!(matches!(
+                leaf_lifecycle(&v.resource_changes_view().unwrap(), index),
+                Lifecycle::NotStarted
+            ));
+            assert!(matches!(
+                leaf_lifecycle(&v.operations_tree_view().unwrap(), index),
+                Lifecycle::NotStarted
+            ));
+        }
+    }
+
     /// A reader of the stream takes each line as a JSON object, so an
     /// event with no fields must not be the bare string a unit variant is.
     #[test]
@@ -2092,6 +2283,15 @@ mod tests {
                     },
                 },
                 r#"{"RunEnded":{"Failed":{"error":{"kind":"Operation","atoms":[2,5],"message":"bad"}}}}"#,
+            ),
+            (
+                RunEnding::Failed {
+                    error: RunError {
+                        kind: RunErrorKind::Probe { atom: 3 },
+                        message: "bad".into(),
+                    },
+                },
+                r#"{"RunEnded":{"Failed":{"error":{"kind":"Probe","atom":3,"message":"bad"}}}}"#,
             ),
         ];
         for (ending, line) in cases {

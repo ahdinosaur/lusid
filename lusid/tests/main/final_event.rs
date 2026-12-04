@@ -5,7 +5,7 @@
 //! passes that line through. The two are told apart by how they start: the
 //! renderer's line starts with `run `, the worker's with its timestamp.
 
-use crate::harness::{Run, ScratchProject, directory_plan};
+use crate::harness::{FAILING_PROBE_PLAN, NO_SUCH_PROGRAM, Run, ScratchProject, directory_plan};
 
 /// A plan whose one command exits non-zero, and needs no root: the probe
 /// says "not installed", so the apply runs `install`.
@@ -73,6 +73,50 @@ fn failed_command_fails_the_run_and_the_final_line_names_the_atom() {
 
     assert!(
         !worker_error_line(&run, message).starts_with("run "),
+        "{run}"
+    );
+}
+
+#[test]
+fn failed_probe_fails_the_run_reports_its_atom_failed_and_the_final_line_names_it() {
+    let project = ScratchProject::new();
+    project.write_plan(FAILING_PROBE_PLAN);
+
+    let run = project.lusid(&["--no-tui", "local", "apply", "-y"]);
+
+    assert_eq!(run.code, Some(1), "{run}");
+    // The atom is reported failed, as one whose operation failed is: one
+    // `[failed]` line, which holds its index, its label and the error.
+    let failed: Vec<&str> = run
+        .stderr
+        .lines()
+        .filter_map(|line| line.strip_prefix("[failed] "))
+        .collect();
+    assert_eq!(failed.len(), 1, "one atom failed: {run}");
+    let failed = failed[0];
+    // It is the atom whose probe names the program: the `[probe]` line of
+    // that atom holds its index and its label, and no error.
+    let probed = run
+        .stderr
+        .lines()
+        .filter_map(|line| line.strip_prefix("[probe] "))
+        .find(|atom| atom.contains(NO_SUCH_PROGRAM))
+        .unwrap_or_else(|| panic!("a `[probe]` line for the atom: {run}"));
+    assert!(probed.starts_with('#'), "{run}");
+    assert!(failed.starts_with(&format!("{probed}: ")), "{run}");
+
+    // The final line names the atom as the `[failed]` line does, with the
+    // same error after it.
+    assert_eq!(
+        final_line(&run),
+        format!("run failed (probe): {failed}"),
+        "{run}"
+    );
+
+    // The probe ended the run before any operation.
+    assert!(!run.stderr.contains("[op] "), "{run}");
+    assert!(
+        !worker_error_line(&run, NO_SUCH_PROGRAM).starts_with("run "),
         "{run}"
     );
 }

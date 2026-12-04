@@ -283,3 +283,32 @@ setup: (params, system) =>
         path.display()
     )
 }
+
+/// The program the failing probe of [`FAILING_PROBE_PLAN`] names, which is
+/// on no machine.
+pub const NO_SUCH_PROGRAM: &str = "lusid-test-no-such-program";
+
+/// A plan whose second probe fails, and needs no root. A probe reads a
+/// non-zero status as a fact, so this one names a program that does not
+/// exist, which cannot be started at all.
+///
+/// The two atoms are in one epoch, and the worker starts their probes in
+/// the plan's order, each start written before the next. So the first
+/// atom's probe is started before the second's fails, and is never
+/// answered: the worker sends an epoch's answers only once every probe of
+/// it has succeeded.
+pub const FAILING_PROBE_PLAN: &str = r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/command"
+    params:
+      status: "install"
+      is_installed: "true"
+      install: "true"
+  - module: "@resource/command"
+    params:
+      status: "install"
+      is_installed: "lusid-test-no-such-program"
+      install: "true"
+"#;

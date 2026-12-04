@@ -5,7 +5,7 @@ use ratatui::style::{Color, Modifier, Style};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Badge {
-    /// Not started yet.
+    /// Not started, or probed with no answer before the run ended.
     Planned,
     /// Probing or applying.
     Running,
@@ -13,7 +13,7 @@ pub enum Badge {
     Ok,
     /// Resolved with a pending or applied change.
     Changed,
-    /// Failed during apply.
+    /// Failed: the atom's probe, or an operation during apply.
     Failed,
 }
 

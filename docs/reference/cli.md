@@ -196,7 +196,7 @@ For a program that reads it:
 
 - Every line holds one event, under `event`, and its sequence number, under `seq`. The numbers start at `0` on the first line and rise by one, with none missing, so a reader can tell that it has every line up to the one it holds.
 - The first line is the version of the stream, the event `StreamVersion`. Check it before you read on: a reader written for one version may misread another.
-- The last line is the final event, `RunEnded`, which says how the run ended: succeeded and whether anything changed, failed with the error, or aborted. A failed operation names its atoms, and a plan error its file, and its place there where the error points at one. It carries the highest sequence number.
+- The last line is the final event, `RunEnded`, which says how the run ended: succeeded and whether anything changed, failed with the error, or aborted. A failed operation names its atoms, a failed probe its atom, and a plan error its file, and its place there where the error points at one. It carries the highest sequence number.
 - A stream that ends on any other line is a failed run: the worker panicked or was killed before it could say how it ended. The exit code is not `0`, even where the worker's own was.
 - An empty stream with an exit code that is not `0` is a run that failed in lusid itself, before the worker wrote a line: a config that does not load, a machine that is not in it, no worker embedded for the target, a connection that fails. The error is on stderr.
 - An apply needs `--yes`. Without it lusid exits `1` before it starts a worker, since it passes no answer on to a per-epoch confirm.

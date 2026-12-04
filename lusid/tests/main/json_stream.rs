@@ -5,11 +5,12 @@
 use std::fs;
 
 use lusid_apply_stdio::{
-    AppUpdate, RunEnding, RunErrorKind, STREAM_VERSION, Sequenced, SourcePosition,
+    AppUpdate, AppView, LeafState, ResourcesNode, RunEnding, RunErrorKind, STREAM_VERSION,
+    Sequenced, SourcePosition,
 };
 use serde_json::Value;
 
-use crate::harness::{Run, ScratchProject, directory_plan};
+use crate::harness::{FAILING_PROBE_PLAN, NO_SUCH_PROGRAM, Run, ScratchProject, directory_plan};
 
 /// A plan whose one command exits non-zero, and needs no root: the probe
 /// says "not installed", so the apply runs `install`.
@@ -113,20 +114,23 @@ fn json_stdout_is_one_json_object_per_line_and_the_log_lines_are_on_stderr() {
 fn json_stream_opens_with_the_version_and_numbers_its_events_by_one_to_the_final_event() {
     // Each way a stream runs: an apply that changes something, one that
     // changes nothing, a parse, a command whose output is written from two
-    // futures at once, a command that fails, and a plan that does not load,
-    // whose stream is the version and the final event alone.
+    // futures at once, a command that fails, a probe that fails beside one
+    // that is never answered, and a plan that does not load, whose stream
+    // is the version and the final event alone.
     type Plan = fn(&ScratchProject) -> String;
     let directory: Plan = |project| directory_plan(&project.target());
     let mistake: Plan = |project| directory_plan(&project.target()).replace("present", "presnt");
     let noisy: Plan = |_| NOISY_COMMAND_PLAN.to_string();
     let failing: Plan = |_| FAILING_COMMAND_PLAN.to_string();
+    let failing_probe: Plan = |_| FAILING_PROBE_PLAN.to_string();
     let apply = &["local", "apply", "-y", "--json"][..];
     let parse = &["local", "parse", "--json"][..];
-    let cases: [(&str, Plan, &[&[&str]], usize); 5] = [
+    let cases: [(&str, Plan, &[&[&str]], usize); 6] = [
         ("a directory, applied twice", directory, &[apply, apply], 0),
         ("a directory, parsed", directory, &[parse], 0),
         ("a noisy command", noisy, &[apply], 80),
         ("a failing command", failing, &[apply], 0),
+        ("a failing probe", failing_probe, &[apply], 0),
         ("a plan mistake", mistake, &[apply, parse], 0),
     ];
     for (name, plan, runs, output_events) in cases {
@@ -225,6 +229,65 @@ fn json_stream_of_a_failed_command_reports_the_step_failed_and_ends_naming_the_a
             .contains("command failed: sh -c 'exit 1' (exit status: 1)"),
         "{run}"
     );
+}
+
+#[test]
+fn json_stream_of_a_failed_probe_ends_naming_its_atom_and_folds_to_that_atom_failed() {
+    let project = ScratchProject::new();
+    project.write_plan(FAILING_PROBE_PLAN);
+
+    let run = project.lusid(&["local", "apply", "-y", "--json"]);
+
+    assert_eq!(run.code, Some(1), "{run}");
+    let RunEnding::Failed { error } = ending(&run) else {
+        panic!("the run ended failed: {run}");
+    };
+    let RunErrorKind::Probe { atom } = error.kind else {
+        panic!("a probe's error, with its atom: {run}");
+    };
+    assert!(error.message.contains(NO_SUCH_PROGRAM), "{run}");
+
+    let events = events(&run);
+    // The probe ended the run before any operation.
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, AppUpdate::OperationsApplyEpochAdded { .. })),
+        "{run}"
+    );
+
+    // The stream folds, as a renderer folds it, to the named atom failed
+    // with the error. The other atom's probe was started and never
+    // answered: it is held cut short, neither failed nor still probing.
+    let view = events
+        .into_iter()
+        .try_fold(AppView::default(), AppView::update)
+        .unwrap_or_else(|refusal| panic!("the stream folds ({refusal}): {run}"));
+    let tree = view.resources.as_ref().expect("the atoms tree");
+    let mut cut_short = 0;
+    for (index, node) in tree.nodes.iter().enumerate() {
+        let Some(ResourcesNode::Leaf { state }) = node else {
+            continue;
+        };
+        if index == atom {
+            let LeafState::ProbeFailed {
+                resource,
+                error: held,
+            } = state
+            else {
+                panic!("atom #{atom} is held failed, not {state:?}: {run}");
+            };
+            assert!(resource.to_string().contains(NO_SUCH_PROGRAM), "{run}");
+            assert_eq!(held, &error.message, "{run}");
+        } else {
+            assert!(
+                matches!(state, LeafState::ProbeCut { .. }),
+                "atom #{index} is {state:?}: {run}"
+            );
+            cut_short += 1;
+        }
+    }
+    assert_eq!(cut_short, 1, "the plan's other atom: {run}");
 }
 
 #[test]

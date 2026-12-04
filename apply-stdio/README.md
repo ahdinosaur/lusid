@@ -92,6 +92,11 @@ Outline:
       `ResourceStatesNodeComplete { state: ResourceState }`. Atoms in the
       same epoch probe in parallel, so their events interleave.
 
+      A probe that fails ends the run, and no event marks its atom: the
+      final event's error names it (5). No atom of that epoch is sent
+      `ResourceStatesNodeComplete`, so every atom of it that was sent
+      `ResourceStatesNodeStart` has a probe with no answer.
+
    b. **Diff**: per-atom `ResourceChangesNode { change: Option<ResourceChange> }`.
       `None` is a no-op leaf and prunes the leaf from later projections.
 
@@ -147,7 +152,7 @@ Outline:
    | `Secrets` | The secrets could not be loaded or decrypted. |
    | `HostPath` | A host-path source is missing or of the wrong type. |
    | `ResourcePrepare` | A resource could not be prepared for expansion. |
-   | `Probe` | An atom's state could not be probed. |
+   | `Probe` | An atom's state could not be probed. `atom` beside `kind` holds the arena index of that atom, as in `{"kind":"Probe","atom":2,"message":"..."}`. It was sent `ResourceStatesNodeStart`, and no event after. |
    | `Operation` | An operation failed. `atoms` beside `kind` holds the arena indices of the atoms it ran for, the ones sent `ResourceApplyFailed`. |
    | `Environment` | The worker's own environment is wrong: its directories, the system, its parameters, or its pipes. |
 
@@ -186,6 +191,16 @@ NoChange | Changed { ops: None } -> Changed { ops: Some } -> Failed`;
 per-leaf events trigger transitions and invalid (state, event) pairs return
 `AppViewError::InvalidLeafTransition`. `Failed` is terminal and only
 reachable from `Changed { ops: Some }`. See [`LeafState`](src/lib.rs).
+
+The final event ends every probe still out, so no atom is `Probing` once
+it is folded. Both of these are terminal and only reachable from `Probing`:
+
+- `ProbeFailed`: the atom the error of a run that failed on a probe names,
+  with the error's message. A final event that names an atom in any other
+  state is an invalid transition.
+- `ProbeCut`: every other atom still `Probing`, whatever the ending. Its
+  probe was started and never answered, so its state is not known, and it
+  is not failed.
 
 The TUI navigates four per-stage projections (resources / states / changes /
 operations) of the leaf states, built on demand by

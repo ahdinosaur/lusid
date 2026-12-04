@@ -117,10 +117,11 @@ where
     }
 }
 
-/// Render one [`AppUpdate`] into a one-line digest. `None` for events the
-/// plain log intentionally suppresses (`ResourcesStart`/`ResourcesComplete`
-/// only bracket the single tree event, and `StreamVersion` is the reader's
-/// to check).
+/// Render one [`AppUpdate`] into its digest: one line, or two for the final
+/// event of a run that failed on a probe, whose atom is reported failed
+/// first. `None` for events the plain log intentionally suppresses
+/// (`ResourcesStart`/`ResourcesComplete` only bracket the single tree event,
+/// and `StreamVersion` is the reader's to check).
 ///
 /// `app` is the *pre-fold* view, used to resolve the `resource` label for
 /// a leaf-indexed event from the resources tree that arrived earlier.
@@ -216,8 +217,29 @@ pub(crate) fn digest(update: &AppUpdate, app: &AppView) -> Option<String> {
             summary.atoms_changed,
             summary.handlers_pending,
         )),
-        AppUpdate::RunEnded(ending) => Some(ending_line(ending, app)),
+        AppUpdate::RunEnded(ending) => {
+            let line = ending_line(ending, app);
+            Some(match failed_probe_line(ending, app) {
+                Some(failed) => format!("{failed}\n{line}"),
+                None => line,
+            })
+        }
     }
+}
+
+/// The `[failed]` line for the atom whose probe ended the run, as
+/// `ResourceApplyFailed` gives one to an atom whose operation failed. A
+/// failed probe has no event of its own: the final event's error names its
+/// atom. `None` for every other ending.
+fn failed_probe_line(ending: &RunEnding, app: &AppView) -> Option<String> {
+    let RunEnding::Failed { error } = ending else {
+        return None;
+    };
+    let RunErrorKind::Probe { atom } = &error.kind else {
+        return None;
+    };
+    let id = leaf_label(app, *atom);
+    Some(format!("[failed] #{atom} {id}: {}", error.message))
 }
 
 /// The line for the final event, which says how the run ended. It starts
@@ -227,8 +249,9 @@ pub(crate) fn digest(update: &AppUpdate, app: &AppView) -> Option<String> {
 /// through beside this one, before it or after.
 ///
 /// A failed operation names its atoms as a `[failed]` line does, by index
-/// and label. A plan error says where it is, as `<file>:<line>:<column>`,
-/// or its file alone where it has no span.
+/// and label, and so does a failed probe its one atom. A plan error says
+/// where it is, as `<file>:<line>:<column>`, or its file alone where it has
+/// no span.
 fn ending_line(ending: &RunEnding, app: &AppView) -> String {
     match ending {
         RunEnding::Succeeded { had_changes } => {
@@ -251,13 +274,14 @@ fn ending_line(ending: &RunEnding, app: &AppView) -> String {
         RunEnding::Failed { error } => {
             let kind = kind_word(&error.kind);
             let message = &error.message;
+            let named = |index: &usize| format!("#{index} {}", leaf_label(app, *index));
             match &error.kind {
                 RunErrorKind::Operation { atoms } if !atoms.is_empty() => {
-                    let atoms: Vec<String> = atoms
-                        .iter()
-                        .map(|index| format!("#{index} {}", leaf_label(app, *index)))
-                        .collect();
+                    let atoms: Vec<String> = atoms.iter().map(named).collect();
                     format!("run failed ({kind}): {}: {message}", atoms.join(", "))
+                }
+                RunErrorKind::Probe { atom } => {
+                    format!("run failed ({kind}): {}: {message}", named(atom))
                 }
                 _ => format!("run failed ({kind}): {}", placed(&error.kind, message)),
             }
@@ -620,6 +644,42 @@ mod tests {
         assert_eq!(
             line,
             format!("run failed (operation): #1 {label}: command failed")
+        );
+    }
+
+    /// A failed probe has no event of its own, so the final event's digest
+    /// reports its atom failed, as a `[failed]` line, and then says how the
+    /// run ended, naming the atom the same way.
+    #[test]
+    fn digest_failed_probe_reports_its_atom_failed_and_names_it() {
+        let tree = PlanTree::Branch {
+            meta: PlanMeta::default(),
+            children: vec![resource_leaf("/a")],
+        };
+        let app = folded(vec![
+            AppUpdate::ResourcesStart {},
+            AppUpdate::ResourcesNode { index: 0, tree },
+            AppUpdate::ResourceStatesNodeStart { index: 1 },
+        ]);
+        let label = leaf_label(&app, 1);
+        assert!(label.contains("/a"), "the atom's label: {label}");
+
+        let digest = digest(
+            &ended(RunEnding::Failed {
+                error: RunError {
+                    kind: RunErrorKind::Probe { atom: 1 },
+                    message: "no such program".into(),
+                },
+            }),
+            &app,
+        )
+        .unwrap();
+        assert_eq!(
+            digest.lines().collect::<Vec<_>>(),
+            [
+                format!("[failed] #1 {label}: no such program"),
+                format!("run failed (probe): #1 {label}: no such program"),
+            ]
         );
     }
 

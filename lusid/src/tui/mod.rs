@@ -74,7 +74,7 @@ fn kind_word(kind: &RunErrorKind) -> &'static str {
         RunErrorKind::Secrets => "secrets",
         RunErrorKind::HostPath => "host-path",
         RunErrorKind::ResourcePrepare => "resource-prepare",
-        RunErrorKind::Probe => "probe",
+        RunErrorKind::Probe { .. } => "probe",
         RunErrorKind::Operation { .. } => "operation",
         RunErrorKind::Environment => "environment",
     }
@@ -2091,6 +2091,21 @@ fn detail_for_leaf(
                 lines.push(Line::from(line.to_string()));
             }
         }
+        LeafState::ProbeFailed { error, .. } => {
+            lines.push(blank_line());
+            lines.push(status_line("Probe failed"));
+            lines.push(blank_line());
+            lines.push(section_header("Error"));
+            for line in error.lines() {
+                lines.push(Line::from(line.to_string()));
+            }
+        }
+        LeafState::ProbeCut { .. } => {
+            lines.push(blank_line());
+            lines.push(status_line(
+                "Not probed (the run ended before its probe answered)",
+            ));
+        }
     }
 
     Text::from(lines)
@@ -3072,11 +3087,13 @@ fn is_branch(view: &AppView, arena_index: usize) -> bool {
 
 fn badge_for_leaf(state: &LeafState) -> Badge {
     match state {
-        LeafState::Planned { .. } => Badge::Planned,
+        // A probe the run's end cut short gave no state: the atom is where
+        // one not yet started is.
+        LeafState::Planned { .. } | LeafState::ProbeCut { .. } => Badge::Planned,
         LeafState::Probing { .. } | LeafState::Probed { .. } => Badge::Running,
         LeafState::NoChange { .. } => Badge::Ok,
         LeafState::Changed { .. } => Badge::Changed,
-        LeafState::Failed { .. } => Badge::Failed,
+        LeafState::Failed { .. } | LeafState::ProbeFailed { .. } => Badge::Failed,
     }
 }
 
@@ -3353,6 +3370,59 @@ mod tests {
             .unwrap();
         let resources = view.resources.as_ref().unwrap();
         assert_eq!(rollup_for_branch(resources, 1), Badge::Failed);
+    }
+
+    /// A run that ended on the probe of atom 2, with atom 3 of the same
+    /// epoch sent its start and no answer.
+    fn view_ended_on_a_failed_probe() -> AppView {
+        view_with_two_branches()
+            .update(AppUpdate::ResourceStatesNodeStart { index: 2 })
+            .unwrap()
+            .update(AppUpdate::ResourceStatesNodeStart { index: 3 })
+            .unwrap()
+            .update(AppUpdate::RunEnded(RunEnding::Failed {
+                error: RunError {
+                    kind: RunErrorKind::Probe { atom: 2 },
+                    message: "no such program\nsecond line".into(),
+                },
+            }))
+            .unwrap()
+    }
+
+    /// An atom whose probe failed is drawn as one whose operation failed,
+    /// and an atom whose probe was only cut short is drawn as not started:
+    /// neither failed nor running.
+    #[test]
+    fn a_failed_probe_is_badged_failed_and_a_probe_cut_short_is_not() {
+        let view = view_ended_on_a_failed_probe();
+        let resources = view.resources.as_ref().unwrap();
+        // Arena: 0=root, 1=alpha, 2=/a/1, 3=/a/2, 4=beta, 5=/b/1
+        assert_eq!(badge_for_leaf(leaf_at(&view, 2).unwrap()), Badge::Failed);
+        assert_eq!(badge_for_leaf(leaf_at(&view, 3).unwrap()), Badge::Planned);
+        assert_eq!(rollup_for_branch(resources, 1), Badge::Failed);
+        assert_eq!(rollup_for_branch(resources, 4), Badge::Planned);
+    }
+
+    #[test]
+    fn detail_for_a_failed_probe_shows_its_error_and_for_one_cut_short_says_so() {
+        let view = view_ended_on_a_failed_probe();
+        let palette = RenderPalette::default();
+        let detail = |index| {
+            let state = leaf_at(&view, index).unwrap();
+            text_to_plain(&detail_for_leaf(state, &palette, DiffOptions::default()))
+        };
+
+        let failed = detail(2);
+        assert!(failed.contains("Probe failed"), "rendered:\n{failed}");
+        assert!(
+            failed.contains("Error") && failed.contains("no such program\nsecond line"),
+            "the whole error under its header; rendered:\n{failed}"
+        );
+
+        let cut = detail(3);
+        assert!(cut.contains("Not probed"), "rendered:\n{cut}");
+        assert!(!cut.contains("Error"), "rendered:\n{cut}");
+        assert!(!cut.contains("Probing"), "rendered:\n{cut}");
     }
 
     #[test]
