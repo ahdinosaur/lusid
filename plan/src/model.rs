@@ -2,7 +2,7 @@
 
 use displaydoc::Display;
 use lusid_params::{ParamTypes, ParamTypesFromRimuError, innermost_span};
-use rimu::{Function, Span, Spanned, Value};
+use rimu::{Function, Span, Spanned, Value, ValueObject};
 use rimu_interop::FromRimu;
 use thiserror::Error;
 
@@ -44,6 +44,31 @@ impl FromRimu for Version {
         };
         Ok(Version(string))
     }
+}
+
+/// The fields of a plan item. Any other is an error, so that a misspelled
+/// field such as `require:` is reported, not dropped.
+const PLAN_ITEM_FIELDS: [&str; 6] = [
+    "module",
+    "id",
+    "params",
+    "requires",
+    "required_by",
+    "on_change",
+];
+
+/// The fields an `on_change` entry may hold, and those of a plan item it
+/// refuses with errors of their own. Any other is an unknown field.
+const INLINE_OPERATION_FIELDS: [&str; 5] = ["module", "params", "id", "requires", "required_by"];
+
+/// The first field of `object` not in `known`, with its value's span. An
+/// evaluated Rimu object keeps no key's span, so the value's span is the
+/// nearest place to point at.
+fn unknown_field(object: &ValueObject, known: &[&str]) -> Option<(String, Span)> {
+    object
+        .iter()
+        .find(|(key, _)| !known.contains(&key.as_str()))
+        .map(|(key, value)| (key.clone(), value.span()))
 }
 
 /// An item from setup's returned list.
@@ -114,6 +139,12 @@ pub enum IntoPlanItemError {
     InlineOperationHasRequires { span: Span },
     /// "on_change" items cannot declare "required_by" - see `InlineOperationHasRequires`.
     InlineOperationHasRequiredBy { span: Span },
+
+    /// Unknown property "{field}": a plan item has only "module", "id", "params", "requires", "required_by" and "on_change"
+    UnknownField { field: String, span: Span },
+
+    /// Unknown property "{field}" on an "on_change" item: it has only "module" and "params"
+    OnChangeItemUnknownField { field: String, span: Span },
 }
 
 impl IntoPlanItemError {
@@ -127,7 +158,9 @@ impl IntoPlanItemError {
             | Self::OnChangeNotAList { span }
             | Self::InlineOperationHasId { span }
             | Self::InlineOperationHasRequires { span }
-            | Self::InlineOperationHasRequiredBy { span } => Some(span.clone()),
+            | Self::InlineOperationHasRequiredBy { span }
+            | Self::UnknownField { span, .. }
+            | Self::OnChangeItemUnknownField { span, .. } => Some(span.clone()),
             Self::RequiresItemNotAString { item_span }
             | Self::RequiredByItemNotAString { item_span }
             | Self::OnChangeItemNotAnObject { item_span }
@@ -145,6 +178,12 @@ impl FromRimu for PlanItem {
         let Value::Object(mut object) = value else {
             return Err(IntoPlanItemError::NotAnObject);
         };
+
+        // Checked first, so that `modul:` is named rather than reported as a
+        // missing `module`.
+        if let Some((field, span)) = unknown_field(&object, &PLAN_ITEM_FIELDS) {
+            return Err(IntoPlanItemError::UnknownField { field, span });
+        }
 
         let module = match object.swap_remove("module") {
             Some(sp) => {
@@ -265,6 +304,10 @@ fn parse_inline_operation(
     let Value::Object(mut object) = value else {
         return Err(IntoPlanItemError::OnChangeItemNotAnObject { item_span });
     };
+
+    if let Some((field, span)) = unknown_field(&object, &INLINE_OPERATION_FIELDS) {
+        return Err(IntoPlanItemError::OnChangeItemUnknownField { field, span });
+    }
 
     // Reject disallowed fields with span pointing at the offending key's
     // value. See `InlineOperation`'s TODO(cc) for the named-hooks fix that
@@ -398,5 +441,109 @@ impl FromRimu for Plan {
             params,
             setup,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{cell::RefCell, rc::Rc};
+
+    use rimu::SourceId;
+
+    use super::*;
+
+    /// Evaluate `code`, a Rimu object, into the spanned value a plan's
+    /// `setup` would return as one item.
+    fn item_value(code: &str) -> Spanned<Value> {
+        let (ast, errors) = rimu::parse(code, SourceId::empty());
+        assert!(errors.is_empty(), "the test's Rimu must parse: {errors:?}");
+        let env = Rc::new(RefCell::new(rimu::Environment::new()));
+        rimu::evaluate(&ast.expect("the test's Rimu has code"), env)
+            .expect("the test's Rimu must evaluate")
+    }
+
+    #[test]
+    fn an_item_with_a_field_lusid_does_not_know_is_an_error_naming_it() {
+        let code = "module: \"@resource/apt\"\nrequire: [\"firewall\"]\n";
+        let error = PlanItem::from_rimu(item_value(code).into_inner())
+            .expect_err("`require` is no field of a plan item");
+        let IntoPlanItemError::UnknownField { field, span } = &error else {
+            panic!("expected UnknownField, got {error:?}");
+        };
+        assert_eq!(field, "require");
+        assert_eq!(&code[span.range()], "[\"firewall\"]");
+        assert_eq!(error.span(), Some(span.clone()));
+        assert!(error.to_string().contains("\"require\""), "{error}");
+    }
+
+    #[test]
+    fn an_on_change_entry_with_a_field_lusid_does_not_know_is_an_error_naming_it() {
+        let code = "module: \"@resource/file\"\non_change:\n  - module: \"@operation/systemd\"\n    parms: { name: \"nginx\" }\n";
+        let error = PlanItem::from_rimu(item_value(code).into_inner())
+            .expect_err("`parms` is no field of an on_change entry");
+        let IntoPlanItemError::OnChangeItemUnknownField { field, span } = &error else {
+            panic!("expected OnChangeItemUnknownField, got {error:?}");
+        };
+        assert_eq!(field, "parms");
+        assert_eq!(&code[span.range()], "{ name: \"nginx\" }");
+        assert_eq!(error.span(), Some(span.clone()));
+        assert!(error.to_string().contains("\"parms\""), "{error}");
+    }
+
+    #[test]
+    fn an_on_change_entry_keeps_its_own_error_for_each_field_of_a_plan_item() {
+        for field in ["id", "requires", "required_by"] {
+            let code = format!(
+                "module: \"@resource/file\"\non_change:\n  - module: \"@operation/systemd\"\n    {field}: \"a\"\n"
+            );
+            let error = PlanItem::from_rimu(item_value(&code).into_inner())
+                .expect_err("an on_change entry cannot declare a plan item's own field");
+            let kept = match field {
+                "id" => matches!(error, IntoPlanItemError::InlineOperationHasId { .. }),
+                "requires" => matches!(error, IntoPlanItemError::InlineOperationHasRequires { .. }),
+                _ => matches!(
+                    error,
+                    IntoPlanItemError::InlineOperationHasRequiredBy { .. }
+                ),
+            };
+            assert!(kept, "{field}: {error:?}");
+        }
+    }
+
+    #[test]
+    fn a_misspelled_module_is_named_rather_than_reported_missing() {
+        let code = "modul: \"@resource/apt\"\n";
+        let error = PlanItem::from_rimu(item_value(code).into_inner())
+            .expect_err("`modul` is no field of a plan item");
+        assert!(
+            matches!(&error, IntoPlanItemError::UnknownField { field, .. } if field == "modul"),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn an_item_with_every_known_field_parses() {
+        let code = r#"
+module: "@resource/file"
+id: "nginx-conf"
+params: { path: "/etc/nginx/nginx.conf" }
+requires: ["firewall"]
+required_by: ["nginx"]
+on_change:
+  - module: "@operation/systemd"
+    params: { name: "nginx", action: "reload" }
+"#;
+        let item = PlanItem::from_rimu(item_value(code).into_inner())
+            .expect("every field here is one lusid knows");
+        assert_eq!(item.module.inner(), "@resource/file");
+        assert_eq!(
+            item.id.as_ref().map(|id| id.inner().as_str()),
+            Some("nginx-conf")
+        );
+        assert!(item.params.is_some());
+        assert_eq!(item.requires.len(), 1);
+        assert_eq!(item.required_by.len(), 1);
+        assert_eq!(item.on_change.len(), 1);
+        assert!(item.on_change[0].inner().params.is_some());
     }
 }

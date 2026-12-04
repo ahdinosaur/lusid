@@ -56,6 +56,8 @@ Each item in `setup`'s output list is an object:
 | `required_by` | every item except those inside `on_change` |
 | `on_change` | only on `@resource/*` items |
 
+Any other field is an error that names it and points at its value, so `require:` written for `requires:` stops the plan instead of ordering nothing. The same holds inside `on_change`, where `id`, `requires` and `required_by` each have an error of their own.
+
 ## Module forms
 
 | Prefix | Resolution |
