@@ -10,8 +10,10 @@
 //! [`bound::fit`], and answers a failure of its own with [`tool_error`].
 //!
 //! A tool that needs a machine's plan read runs the worker through
-//! [`Server::parse`], which returns the run's events, and reads how the run
-//! ended through [`succeeded`].
+//! [`Server::run`], which returns the run's events, and reads how the run
+//! ended through [`succeeded`]. No run is told `--yes`, and the reader of
+//! its events answers an epoch that asks with an abort, so no tool can
+//! apply one.
 
 mod bound;
 
@@ -32,12 +34,14 @@ use serde_json::json;
 use thiserror::Error;
 use tokio::sync::Mutex;
 
-use lusid_apply_stdio::{AppUpdate, RunEnding, RunError};
+use lusid_apply_stdio::{AppUpdate, RunEnding, RunError, RunErrorKind};
 use lusid_plan::{PlanFlatTree, PlanFlatTreeNode, PlanMeta, PlanTree};
-use lusid_resource::Resource;
+use lusid_render::{DiffOptions, render_change};
+use lusid_resource::{ChangeKind, Resource, ResourceChange, ResourceChangeTrait};
 
 use crate::config::{Config, ConfigError};
-use crate::tui::{kind_word, placed};
+use crate::tui::{TuiError, kind_word, placed};
+use crate::worker::WorkerFailure;
 use crate::{AppError, Renderer};
 
 /// Why `lusid mcp` ended, where it was not its client closing stdin.
@@ -131,10 +135,10 @@ enum Via {
     Remote,
 }
 
-/// What the plan tree tool takes.
+/// What a tool that reaches a machine takes.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
-struct PlanTreeArgs {
+struct MachineArgs {
     /// The machine's id in `lusid.toml`, as `machines_list` gives it.
     machine: String,
 
@@ -162,6 +166,65 @@ struct TreeNode<'tree> {
     epoch: Option<usize>,
 }
 
+/// How far a tool's run goes.
+#[derive(Debug, Clone, Copy)]
+enum Extent {
+    /// The worker parses the plan and no more.
+    Parse,
+
+    /// The worker goes on as an apply does, epoch by epoch, to the first
+    /// epoch that asks to be applied, where it is told no. A plan with no
+    /// such epoch is probed to its end.
+    FirstAsk,
+}
+
+/// One atom a preview's epoch would change.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+struct PreviewedChange {
+    /// The atom's index in the plan's tree, as the plan tree tool lists it.
+    index: usize,
+
+    /// The atom, as lusid names it to a person.
+    atom: String,
+
+    kind: ChangeKind,
+
+    /// The change, as lusid shows it to a person: a file's write as a diff
+    /// of its text.
+    change: String,
+
+    /// Each text above that was cut to fit [`bound::MAX_TEXT_BYTES`].
+    shortened: Vec<Shortened>,
+}
+
+/// What an item says of a text of its own that was cut.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+struct Shortened {
+    /// The key of the text in the item.
+    field: &'static str,
+
+    /// The whole text's length.
+    bytes: usize,
+}
+
+/// What a preview's run found.
+#[derive(Debug, PartialEq, Eq)]
+struct Preview {
+    /// The first changing epoch, which is the one that asked, and `None`
+    /// where no epoch asked: nothing would change.
+    epoch: Option<usize>,
+
+    /// How many epochs the plan has.
+    epochs_total: usize,
+
+    /// How many plan items would run their `on_change` handlers at the end
+    /// of `epoch`.
+    handlers_pending: usize,
+
+    /// The atoms `epoch` would change, in the order of their indices.
+    changes: Vec<PreviewedChange>,
+}
+
 impl Server {
     /// The project as `lusid.toml` stands now.
     async fn project(&self) -> Result<Config, ConfigError> {
@@ -169,25 +232,27 @@ impl Server {
     }
 
     /// Run the worker for the machine `machine_id` names, reached `via`,
-    /// to parse its plan and no more. Returns the events the worker wrote,
-    /// which hold the final event of a run that failed too, and how the
-    /// run ended.
+    /// as far as `extent` says. Returns the events the worker wrote, which
+    /// hold the final event of a run that failed too, and how the run
+    /// ended.
     ///
-    /// The worker is not told `--yes`. Should one ever go on past the
-    /// parse, it asks before its first operation, and the reader of its
-    /// events says no ([`Renderer::Events`]).
-    async fn parse(
+    /// The worker is never told `--yes`, so it asks before the first
+    /// operation of any epoch, and the reader of its events says no
+    /// ([`Renderer::Events`]). Nothing here can say yes.
+    async fn run(
         &self,
         config: Config,
         machine_id: String,
         via: Via,
+        extent: Extent,
     ) -> (Vec<AppUpdate>, Result<(), AppError>) {
         let _one_run = self.one_run.lock().await;
         let mut events = Vec::new();
         let renderer = Renderer::<tokio::io::Sink>::Events(&mut events);
         let secrets_dir = self.secrets_dir.clone();
         let identity_path = self.identity_path.clone();
-        let (parse_only, yes) = (true, false);
+        let parse_only = matches!(extent, Extent::Parse);
+        let yes = false;
         let result = match via {
             Via::Local => match config.this_machine(&machine_id) {
                 Ok(machine) => {
@@ -229,9 +294,33 @@ impl Server {
                 .await
             }
         };
+        // What every tool reads its run's ending from, as it was read.
+        let worker = worker_end(result.as_ref().err());
+        match events.last() {
+            Some(AppUpdate::RunEnded(ending)) => tracing::info!(
+                ending = ending_word(ending),
+                event = ?ending,
+                %worker,
+                "a tool's run ended"
+            ),
+            _ => tracing::warn!(%worker, "a tool's run ended with no final event"),
+        }
         (events, result)
     }
 }
+
+/// How a run ended in a word, as its final event says it, for the log.
+fn ending_word(ending: &RunEnding) -> &'static str {
+    match ending {
+        RunEnding::Succeeded { .. } => "succeeded",
+        RunEnding::Failed { .. } => "failed",
+        RunEnding::Aborted { .. } => "aborted",
+    }
+}
+
+/// The code a worker exits with when it was told no at an epoch's confirm
+/// (`lusid-apply/src/main.rs`, `exit_code`).
+const WORKER_TOLD_NO: i32 = 130;
 
 /// How a run ended, where it did not succeed: what its final event said,
 /// and how its worker ended. Its message is a tool error's text. `worker`
@@ -245,12 +334,12 @@ enum NotSucceeded {
     AfterSuccess(#[source] Box<AppError>),
 
     /// The final event says the run failed. A plan error's place stands
-    /// before its message.
+    /// before its message, and so does the atom of a probe that failed.
     #[error(
         "the run failed ({}): {} ({})",
         kind_word(&.error.kind),
-        placed(&.error.kind, &.error.message),
-        worker_end(.worker)
+        with_place(.error),
+        worker_end(.worker.as_deref())
     )]
     Failed {
         error: RunError,
@@ -259,7 +348,7 @@ enum NotSucceeded {
     },
 
     /// The final event says the run stopped at an epoch's confirm.
-    #[error("the run was aborted at epoch {resource_epoch} ({})", worker_end(.worker))]
+    #[error("the run was aborted at epoch {resource_epoch} ({})", worker_end(.worker.as_deref()))]
     Aborted {
         resource_epoch: usize,
         #[source]
@@ -277,12 +366,22 @@ enum NotSucceeded {
     Silent,
 }
 
-/// How a run's worker ended, in words, for an error that holds the run's
-/// own failure as `worker`.
-fn worker_end(worker: &Option<Box<AppError>>) -> String {
+/// How a run's worker ended, in words, from the run's own failure,
+/// `worker`, which is `None` for a worker that exited 0.
+fn worker_end(worker: Option<&AppError>) -> String {
     match worker {
         None => "lusid-apply exited with code 0".to_owned(),
         Some(error) => error.to_string(),
+    }
+}
+
+/// A failed run's message with where the error is before it: a plan
+/// error's place in its file, and the index of the atom whose probe failed,
+/// as the plan tree tool lists that atom.
+fn with_place(error: &RunError) -> String {
+    match error.kind {
+        RunErrorKind::Probe { atom } => format!("atom {atom}: {}", error.message),
+        _ => placed(&error.kind, &error.message),
     }
 }
 
@@ -356,6 +455,166 @@ fn tree_nodes<'tree>(
             }
         })
         .collect()
+}
+
+/// The epoch a preview's run was told no at, read from its final event
+/// and from how its worker ended, `result`: both must say so. `None` is a
+/// run that succeeded, where no epoch asked.
+///
+/// A run that the reader of its events told no is the preview that worked:
+/// its final event says it was aborted, and its worker exited
+/// [`WORKER_TOLD_NO`]. Any ending but these two is an `Err`.
+fn told_no_at(
+    events: &[AppUpdate],
+    result: Result<(), AppError>,
+) -> Result<Option<usize>, NotSucceeded> {
+    match succeeded(events, result) {
+        Ok(()) => Ok(None),
+        Err(NotSucceeded::Aborted {
+            resource_epoch,
+            worker: Some(worker),
+        }) if matches!(
+            *worker,
+            AppError::Tui(TuiError::Worker(WorkerFailure::Exited {
+                code: WORKER_TOLD_NO
+            }))
+        ) =>
+        {
+            Ok(Some(resource_epoch))
+        }
+        Err(ending) => Err(ending),
+    }
+}
+
+/// Why a run that ended as a preview's does gave no preview. Its message
+/// is a tool error's text.
+#[derive(Error, Debug)]
+enum NoPreview {
+    /// The run went to its end and says it changed the machine. No run of
+    /// a tool is told `--yes`, so no worker should get that far.
+    #[error(
+        "the run ended as succeeded and says the plan changed the machine, \
+         though no epoch of it was approved"
+    )]
+    Changed,
+
+    /// The stream holds no such event.
+    #[error("the run ended as a preview's does, and its stream lacks {0}")]
+    Lacks(&'static str),
+}
+
+/// What a preview's run found, read from its events. `told_no_at` is the
+/// epoch the run was told no at ([`told_no_at`]).
+fn preview(events: Vec<AppUpdate>, told_no_at: Option<usize>) -> Result<Preview, NoPreview> {
+    let mut tree = None;
+    let mut epochs_total = None;
+    let mut asked = None;
+    let mut changed = Vec::new();
+    let mut said_changed = false;
+    let mut atom_epoch = AtomEpochs::new();
+    for event in events {
+        match event {
+            // The worker sends the whole tree once, at the root.
+            AppUpdate::ResourcesNode { index: 0, tree: at } => tree = Some(at),
+            AppUpdate::PipelineInfo {
+                resource_epochs_total,
+                atom_epoch: of,
+            } => {
+                epochs_total = Some(resource_epochs_total);
+                atom_epoch = of;
+            }
+            AppUpdate::ResourceChangesNode {
+                index,
+                change: Some(change),
+            } => changed.push((index, change)),
+            AppUpdate::EpochReady {
+                resource_epoch,
+                summary,
+            } => asked = Some((resource_epoch, summary.handlers_pending)),
+            AppUpdate::RunEnded(RunEnding::Succeeded { had_changes }) => said_changed = had_changes,
+            _ => {}
+        }
+    }
+    let tree = PlanFlatTree::from(tree.ok_or(NoPreview::Lacks("the tree of its atoms"))?);
+    let epochs_total = epochs_total.ok_or(NoPreview::Lacks("the count of its epochs"))?;
+
+    // An epoch that would change nothing does not ask, so every change the
+    // stream holds is the asking epoch's.
+    let (epoch, handlers_pending) = match (told_no_at, asked) {
+        (None, _) if said_changed || !changed.is_empty() => return Err(NoPreview::Changed),
+        (None, _) => (None, 0),
+        (Some(told_no_at), Some((epoch, handlers_pending))) if epoch == told_no_at => {
+            (Some(epoch), handlers_pending)
+        }
+        (Some(_), _) => return Err(NoPreview::Lacks("the epoch that asked to be applied")),
+    };
+    debug_assert!(
+        changed
+            .iter()
+            .all(|(index, _)| atom_epoch.get(index).copied() == epoch),
+        "a change of an atom outside epoch {epoch:?}, the one that asked",
+    );
+
+    changed.sort_by_key(|(index, _)| *index);
+    let changes = changed
+        .into_iter()
+        .map(|(index, change)| {
+            let Ok(PlanFlatTreeNode::Leaf { node: atom, .. }) = tree.get(index) else {
+                return Err(NoPreview::Lacks("the atom of a change"));
+            };
+            Ok(previewed_change(index, atom, &change))
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(Preview {
+        epoch,
+        epochs_total,
+        handlers_pending,
+        changes,
+    })
+}
+
+/// `change`, which `atom` at `index` would make, as a preview lists it:
+/// each of its texts cut to [`bound::MAX_TEXT_BYTES`].
+fn previewed_change(index: usize, atom: &Resource, change: &ResourceChange) -> PreviewedChange {
+    let texts = [
+        ("atom", atom.to_string()),
+        (
+            "change",
+            render_change(change, DiffOptions::default()).to_plain_string(),
+        ),
+    ];
+    let mut shortened = Vec::new();
+    let [atom, change_text] = texts.map(|(field, text)| {
+        let (text, whole) = bound::shorten(&text, bound::MAX_TEXT_BYTES);
+        shortened.extend(whole.map(|bytes| Shortened { field, bytes }));
+        text
+    });
+    PreviewedChange {
+        index,
+        atom,
+        kind: change.kind(),
+        change: change_text,
+        shortened,
+    }
+}
+
+/// What a preview covers, in a sentence for its reader: the first changing
+/// epoch `epoch` of `epochs_total` and nothing after it, or the whole plan
+/// where nothing would change.
+fn covers(epoch: Option<usize>, epochs_total: usize) -> String {
+    match epoch {
+        Some(epoch) => format!(
+            "The first changing epoch only: epoch {epoch} of the plan's {epochs_total}, \
+             counted from 0. \
+             Every epoch before it was probed and would change nothing. \
+             No epoch after it was probed, since what it would change \
+             depends on this one being applied."
+        ),
+        None => format!(
+            "The whole plan: every atom of every epoch was probed, {epochs_total} in all, \
+             and nothing would change."
+        ),
+    }
 }
 
 /// A tool's failure, as a result its caller reads. A protocol error would
@@ -433,13 +692,13 @@ impl Server {
     )]
     async fn plan_tree(
         &self,
-        Parameters(PlanTreeArgs { machine, via }): Parameters<PlanTreeArgs>,
+        Parameters(MachineArgs { machine, via }): Parameters<MachineArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         let config = match self.project().await {
             Ok(config) => config,
             Err(error) => return Ok(tool_error("plan_tree", error)),
         };
-        let (events, result) = self.parse(config, machine, via).await;
+        let (events, result) = self.run(config, machine, via, Extent::Parse).await;
         if let Err(ending) = succeeded(&events, result) {
             return Ok(tool_error("plan_tree", ending));
         }
@@ -459,6 +718,88 @@ impl Server {
             ),
         })
     }
+
+    #[tool(
+        name = "plan_preview",
+        description = "Preview what applying a machine's plan would change first: \
+            the changes of the plan's first changing epoch, with nothing applied. \
+            Takes `machine`, the machine's id in `lusid.toml`, and `via`, the way to reach it: \
+            `local`, `dev` or `remote`. \
+            Returns `changes`, in the order of their atoms: for each atom that epoch would \
+            change its `index`, which is the atom's in `plan_tree`, the `atom` as lusid names it, \
+            the `kind` of change, `Added`, `Removed` or `Modified`, and the `change` as lusid \
+            shows it to a person, a file's write as a diff of its text. \
+            `epoch` is the first changing epoch, counted from 0, `epochs_total` how many epochs \
+            the plan has, and `handlers_pending` how many plan items would run their `on_change` \
+            handlers at that epoch's end. \
+            `covers` says in a sentence what the result covers: that epoch only. \
+            No later epoch is probed, since what it would change depends on that one \
+            being applied. \
+            Where nothing would change, `changes` is empty, `epoch` is null, \
+            and `covers` says that the whole plan was probed. \
+            The run probes the machine and runs no operation: \
+            it is told no at the first epoch that asks to be applied, and ends there. \
+            A probe reads the machine, and the probe of a `@resource/command` atom runs \
+            the command the plan gives it as `is_installed`. \
+            Changes nothing a plan manages. \
+            What reaching the machine does, by the way. \
+            `local` runs lusid's worker on this machine, \
+            and writes the worker into lusid's cache directory here. \
+            The machine named must be this one. \
+            `dev` boots the machine's VM where it is not running, as `lusid dev apply` does, \
+            and copies into it the worker, the plan directory, \
+            and the plan's secrets where it has any, which stay there. \
+            The secrets go with the VM's own key, which reads them. \
+            A VM that does not exist yet is made first, from a cloud image lusid downloads, \
+            and the VM is left running. \
+            `remote` connects to the machine over SSH and stages lusid's own files \
+            under /var/lib/lusid there, with sudo for a user other than root: \
+            the worker, the plan directory, and the plan's secrets where it has any. \
+            The secrets are cleared afterwards, and the worker and the plan directory stay. \
+            A host key seen for the first time is added to ~/.ssh/known_hosts here. \
+            A file's diff holds the text the file has on the machine and the text the plan \
+            would write. A file whose contents are a secret is shown by its length and its hash. \
+            A run that failed is a tool error that holds the message: a plan error with its \
+            place in the plan file, and a failed probe with its atom's index. \
+            A text that is over 4 KiB as a JSON string, an `atom` or a `change`, \
+            is cut to its first 4 KiB, \
+            and the item's `shortened` then holds its `field` and its whole length in `bytes`. \
+            A list over 24 KiB is cut at a whole change: `cut` is then `returned` and `total`, \
+            how many of how many changes the list holds, and is null for a whole list.",
+        annotations(read_only_hint = false)
+    )]
+    async fn plan_preview(
+        &self,
+        Parameters(MachineArgs { machine, via }): Parameters<MachineArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let config = match self.project().await {
+            Ok(config) => config,
+            Err(error) => return Ok(tool_error("plan_preview", error)),
+        };
+        let (events, result) = self.run(config, machine, via, Extent::FirstAsk).await;
+        let told_no_at = match told_no_at(&events, result) {
+            Ok(told_no_at) => told_no_at,
+            Err(ending) => return Ok(tool_error("plan_preview", ending)),
+        };
+        let preview = match preview(events, told_no_at) {
+            Ok(preview) => preview,
+            Err(error) => return Ok(tool_error("plan_preview", error)),
+        };
+        Ok(match bound::fit(&preview.changes, bound::MAX_LIST_BYTES) {
+            Ok((changes, cut)) => CallToolResult::structured(json!({
+                "changes": changes,
+                "cut": cut,
+                "epoch": preview.epoch,
+                "epochs_total": preview.epochs_total,
+                "handlers_pending": preview.handlers_pending,
+                "covers": covers(preview.epoch, preview.epochs_total),
+            })),
+            Err(error) => tool_error(
+                "plan_preview",
+                format!("failed to encode the changes as JSON: {error}"),
+            ),
+        })
+    }
 }
 
 #[tool_handler(name = "lusid")]
@@ -466,11 +807,11 @@ impl ServerHandler for Server {}
 
 #[cfg(test)]
 mod tests {
-    use lusid_apply_stdio::{RunErrorKind, SourcePosition, SourceSpan};
+    use lusid_apply_stdio::{EpochSummary, SourcePosition, SourceSpan};
+    use lusid_operation::operations::file::FilePath;
+    use lusid_resource::file::{FileChange, FileResource};
 
     use super::*;
-    use crate::tui::TuiError;
-    use crate::worker::WorkerFailure;
 
     /// The events of a run that ended as `ending` says.
     fn ended(ending: RunEnding) -> Vec<AppUpdate> {
@@ -506,6 +847,12 @@ mod tests {
             },
         });
         let aborted = ended(RunEnding::Aborted { resource_epoch: 2 });
+        let failed_probe = ended(RunEnding::Failed {
+            error: RunError {
+                kind: RunErrorKind::Probe { atom: 4 },
+                message: "no such program".to_owned(),
+            },
+        });
         let no_final_event = [AppUpdate::ResourcesStart {}];
 
         assert!(succeeded(&said_succeeded, Ok(())).is_ok());
@@ -527,6 +874,11 @@ mod tests {
                  (lusid-apply exited with code 0)",
             ),
             (
+                succeeded(&failed_probe, exited(1)),
+                "the run failed (probe): atom 4: no such program \
+                 (lusid-apply exited with code 1)",
+            ),
+            (
                 succeeded(&aborted, exited(130)),
                 "the run was aborted at epoch 2 (lusid-apply exited with code 130)",
             ),
@@ -543,5 +895,188 @@ mod tests {
             let ending = ending.expect_err(words);
             assert_eq!(ending.to_string(), words);
         }
+    }
+
+    /// The events of a run over a plan of two epochs and one atom, the
+    /// file `/srv/www` held absent, with `rest` after its tree.
+    fn probed(rest: Vec<AppUpdate>) -> Vec<AppUpdate> {
+        let atom = PlanTree::Leaf {
+            meta: PlanMeta::default(),
+            node: Resource::File(FileResource::Absent {
+                path: FilePath::new("/srv/www"),
+                sudo: false,
+            }),
+        };
+        let mut events = vec![
+            AppUpdate::ResourcesNode {
+                index: 0,
+                tree: PlanTree::Branch {
+                    meta: PlanMeta::default(),
+                    children: vec![atom],
+                },
+            },
+            AppUpdate::PipelineInfo {
+                resource_epochs_total: 2,
+                atom_epoch: HashMap::from([(1, 0)]),
+            },
+        ];
+        events.extend(rest);
+        events
+    }
+
+    /// The atom of [`probed`] would be removed.
+    fn would_remove() -> AppUpdate {
+        AppUpdate::ResourceChangesNode {
+            index: 1,
+            change: Some(ResourceChange::File(FileChange::Remove {
+                path: FilePath::new("/srv/www"),
+                sudo: false,
+            })),
+        }
+    }
+
+    /// Epoch 0 asks to be applied.
+    fn asks() -> AppUpdate {
+        AppUpdate::EpochReady {
+            resource_epoch: 0,
+            summary: EpochSummary {
+                atoms_total: 1,
+                atoms_changed: 1,
+                handlers_pending: 1,
+                change_labels: Vec::new(),
+                truncated_count: 0,
+            },
+        }
+    }
+
+    fn told_no() -> AppUpdate {
+        AppUpdate::RunEnded(RunEnding::Aborted { resource_epoch: 0 })
+    }
+
+    /// What the preview tool makes of a run: its preview, or the text of
+    /// its tool error.
+    fn previewed(events: Vec<AppUpdate>, result: Result<(), AppError>) -> Result<Preview, String> {
+        let told_no_at = told_no_at(&events, result).map_err(|ending| ending.to_string())?;
+        preview(events, told_no_at).map_err(|error| error.to_string())
+    }
+
+    #[test]
+    fn a_run_told_no_at_the_epoch_that_asked_is_the_preview_of_that_epoch() {
+        let events = probed(vec![would_remove(), asks(), told_no()]);
+
+        let preview = previewed(events, exited(WORKER_TOLD_NO)).expect("a preview");
+
+        assert_eq!(
+            preview,
+            Preview {
+                epoch: Some(0),
+                epochs_total: 2,
+                handlers_pending: 1,
+                changes: vec![PreviewedChange {
+                    index: 1,
+                    atom: "FileAbsent(/srv/www)".to_owned(),
+                    kind: ChangeKind::Removed,
+                    change: "File::Remove(path = /srv/www)".to_owned(),
+                    shortened: Vec::new(),
+                }],
+            }
+        );
+    }
+
+    #[test]
+    fn a_run_that_ended_with_no_change_is_a_preview_of_nothing() {
+        let events = probed(vec![AppUpdate::RunEnded(RunEnding::Succeeded {
+            had_changes: false,
+        })]);
+
+        let preview = previewed(events, Ok(())).expect("a preview");
+
+        assert_eq!(
+            preview,
+            Preview {
+                epoch: None,
+                epochs_total: 2,
+                handlers_pending: 0,
+                changes: Vec::new(),
+            }
+        );
+    }
+
+    #[test]
+    fn a_run_that_ended_any_other_way_is_no_preview() {
+        let aborted = || probed(vec![would_remove(), asks(), told_no()]);
+        let cases = [
+            // Aborted, by a worker that did not exit as one told no.
+            (
+                previewed(aborted(), exited(1)),
+                "the run was aborted at epoch 0 (lusid-apply exited with code 1)",
+            ),
+            (
+                previewed(aborted(), Ok(())),
+                "the run was aborted at epoch 0 (lusid-apply exited with code 0)",
+            ),
+            // Aborted, at an epoch that never asked.
+            (
+                previewed(
+                    probed(vec![would_remove(), told_no()]),
+                    exited(WORKER_TOLD_NO),
+                ),
+                "the run ended as a preview's does, \
+                 and its stream lacks the epoch that asked to be applied",
+            ),
+            // Run to its end, with a change made.
+            (
+                previewed(
+                    probed(vec![AppUpdate::RunEnded(RunEnding::Succeeded {
+                        had_changes: true,
+                    })]),
+                    Ok(()),
+                ),
+                "the run ended as succeeded and says the plan changed the machine, \
+                 though no epoch of it was approved",
+            ),
+            // No tree to name a change's atom by.
+            (
+                previewed(
+                    vec![would_remove(), asks(), told_no()],
+                    exited(WORKER_TOLD_NO),
+                ),
+                "the run ended as a preview's does, and its stream lacks the tree of its atoms",
+            ),
+        ];
+        for (preview, words) in cases {
+            assert_eq!(preview.expect_err(words), words);
+        }
+    }
+
+    #[test]
+    fn a_previewed_change_cuts_a_long_text_and_says_which() {
+        let path = "/srv/".to_owned() + &"w".repeat(bound::MAX_TEXT_BYTES);
+        let atom = Resource::File(FileResource::Absent {
+            path: FilePath::new(path.clone()),
+            sudo: false,
+        });
+        let change = ResourceChange::File(FileChange::Remove {
+            path: FilePath::new(path),
+            sudo: false,
+        });
+
+        let previewed = previewed_change(7, &atom, &change);
+
+        assert_eq!(previewed.atom.len(), bound::MAX_TEXT_BYTES);
+        assert_eq!(previewed.change.len(), bound::MAX_TEXT_BYTES);
+        assert_eq!(
+            previewed.shortened,
+            [
+                Shortened {
+                    field: "atom",
+                    bytes: "FileAbsent()".len() + 5 + bound::MAX_TEXT_BYTES
+                },
+                Shortened {
+                    field: "change",
+                    bytes: "File::Remove(path = )".len() + 5 + bound::MAX_TEXT_BYTES
+                },
+            ]
+        );
     }
 }

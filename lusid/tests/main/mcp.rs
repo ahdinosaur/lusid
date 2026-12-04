@@ -10,14 +10,20 @@ use rmcp::{
 };
 use serde_json::{Value, json};
 
-use crate::harness::{McpClient, ScratchProject, directory_plan};
+use crate::harness::{
+    FAILING_PROBE_PLAN, McpClient, NO_SUCH_PROGRAM, Run, ScratchProject, directory_plan,
+};
 
 /// What every tool of the server says in its description.
 const CHANGES_NOTHING: &str = "Changes nothing a plan manages.";
 
-/// The most bytes of JSON the machines tool returns as its list
-/// (`MAX_LIST_BYTES` in `lusid/src/mcp/bound.rs`).
+/// The most bytes of JSON a tool returns as its list (`MAX_LIST_BYTES` in
+/// `lusid/src/mcp/bound.rs`).
 const MAX_LIST_BYTES: usize = 24 * 1024;
+
+/// The most bytes of JSON one text of a previewed change takes
+/// (`MAX_TEXT_BYTES` in `lusid/src/mcp/bound.rs`).
+const MAX_TEXT_BYTES: usize = 4 * 1024;
 
 /// Call the machines tool. Panics on a protocol error, and returns a tool
 /// error as the result it is.
@@ -28,15 +34,108 @@ async fn machines_list(client: &McpClient) -> CallToolResult {
         .expect("call the machines tool")
 }
 
-/// Call the plan tree tool for `machine`, reached `via`. Panics on a
-/// protocol error, and returns a tool error as the result it is.
-async fn plan_tree(client: &McpClient, machine: &str, via: &str) -> CallToolResult {
+/// Call `tool`, one that reaches a machine, for `machine`, reached `via`.
+/// Panics on a protocol error, and returns a tool error as the result it
+/// is.
+async fn call_for_machine(
+    client: &McpClient,
+    tool: &'static str,
+    machine: &str,
+    via: &str,
+) -> CallToolResult {
     let arguments = json!({ "machine": machine, "via": via });
     let arguments = arguments.as_object().expect("an object").clone();
     client
-        .call_tool(CallToolRequestParams::new("plan_tree").with_arguments(arguments))
+        .call_tool(CallToolRequestParams::new(tool).with_arguments(arguments))
         .await
-        .expect("call the plan tree tool")
+        .unwrap_or_else(|error| panic!("call {tool}: {error}"))
+}
+
+/// Call the plan tree tool for `machine`, reached `via`.
+async fn plan_tree(client: &McpClient, machine: &str, via: &str) -> CallToolResult {
+    call_for_machine(client, "plan_tree", machine, via).await
+}
+
+/// Call the preview tool for `machine`, reached `via`.
+async fn plan_preview(client: &McpClient, machine: &str, via: &str) -> CallToolResult {
+    call_for_machine(client, "plan_preview", machine, via).await
+}
+
+/// A plan that holds a file at the scratch target with `contents`, which
+/// this writes to `hello.txt` beside the plan file.
+fn file_plan(project: &ScratchProject, contents: &str) -> String {
+    fs::write(file_source(project), contents).expect("write the file's source");
+    format!(
+        r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/file"
+    params:
+      state: "sourced"
+      source: "./hello.txt"
+      path: "{}"
+"#,
+        project.target().display()
+    )
+}
+
+/// The source of [`file_plan`]'s file, as the plan's `./hello.txt` resolves
+/// against the plan file's directory: the `.` stays.
+fn file_source(project: &ScratchProject) -> String {
+    let directory = project.plan_file().with_file_name(".");
+    format!("{}/hello.txt", directory.display())
+}
+
+/// What the preview shows for the write of [`file_plan`]'s file with
+/// `contents`, where no file is at the target.
+fn new_file_text(project: &ScratchProject, contents: &str) -> String {
+    let mut text = format!(
+        "path: {}\nsource: host path {}\n\n(no file)\n---\n",
+        project.target().display(),
+        file_source(project)
+    );
+    for line in contents.lines() {
+        text.push_str(&format!("+ {line}\n"));
+    }
+    text
+}
+
+/// A plan of two epochs: the directory at the scratch target, then the
+/// directory `child` in it, which requires the first.
+fn two_epochs_plan(project: &ScratchProject) -> String {
+    format!(
+        r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/directory"
+    id: "parent"
+    params:
+      state: "present"
+      path: "{target}"
+  - module: "@resource/directory"
+    requires: ["parent"]
+    params:
+      state: "present"
+      path: "{target}/child"
+"#,
+        target = project.target().display()
+    )
+}
+
+/// The line of the server's log, at `--log info`, that says how a tool's
+/// run ended, as the tool read it: the run's final event, and how its
+/// worker exited.
+fn run_ended_line(run: &Run) -> &str {
+    let mut lines = run
+        .stderr
+        .lines()
+        .filter(|line| line.contains("a tool's run ended"));
+    match (lines.next(), lines.next()) {
+        (Some(line), None) => line,
+        _ => panic!("the log holds one line for the one run: {run}"),
+    }
 }
 
 /// A plan that holds `count` directories present under the scratch target,
@@ -116,7 +215,11 @@ fn a_client_lists_the_tools_and_each_says_it_changes_nothing_a_plan_manages() {
     let lusid = ("lusid".to_owned(), env!("CARGO_PKG_VERSION").to_owned());
     assert_eq!(server, Some(lusid), "the server names itself: {run}");
     let names: Vec<&str> = tools.iter().map(|tool| tool.name.as_ref()).collect();
-    assert_eq!(names, ["machines_list", "plan_tree"], "{run}");
+    assert_eq!(
+        names,
+        ["machines_list", "plan_preview", "plan_tree"],
+        "{run}"
+    );
     for tool in &tools {
         let description = tool.description.as_deref().unwrap_or_default();
         assert!(
@@ -143,7 +246,7 @@ fn a_client_that_opens_with_initialize_is_served_too() {
         });
 
     assert_eq!(run.code, Some(0), "{run}");
-    assert_eq!(tools.len(), 2, "{run}");
+    assert_eq!(tools.len(), 3, "{run}");
     assert_eq!(value(&result)["machines"][0]["id"], "scratch", "{run}");
 }
 
@@ -394,7 +497,7 @@ fn a_plan_tree_over_the_bound_is_cut_and_says_so() {
 }
 
 #[test]
-fn the_plan_tree_tool_says_what_reaching_a_machine_does_each_way() {
+fn each_tool_that_reaches_a_machine_says_what_that_does_each_way() {
     let project = ScratchProject::new();
 
     let (tools, run) = project.mcp(&["mcp"], async |client| {
@@ -402,41 +505,61 @@ fn the_plan_tree_tool_says_what_reaching_a_machine_does_each_way() {
     });
 
     assert_eq!(run.code, Some(0), "{run}");
-    let tool = tools
-        .iter()
-        .find(|tool| tool.name == "plan_tree")
-        .unwrap_or_else(|| panic!("the server lists plan_tree: {run}"));
-    let description = tool.description.as_deref().unwrap_or_default();
-    // The ways it offers are the three its schema takes, and no other.
-    let schema = serde_json::to_string(&tool.input_schema).expect("encode the schema");
-    for way in ["local", "dev", "remote"] {
-        assert!(schema.contains(&format!("\"{way}\"")), "{way}: {schema}");
-    }
-    let says = [
-        CHANGES_NOTHING,
-        // Whatever the way: the run only parses.
-        "The run only parses: it probes nothing and runs no operation.",
-        // `local`.
-        "`local` runs lusid's worker on this machine, \
-         and writes the worker into lusid's cache directory here.",
-        // `dev`.
-        "`dev` boots the machine's VM where it is not running, as `lusid dev parse` does, \
-         and copies into it the worker, the plan directory, \
-         and the plan's secrets where it has any, which stay there. \
-         The secrets go with the VM's own key, which reads them. \
-         A VM that does not exist yet is made first, from a cloud image lusid downloads, \
-         and the VM is left running.",
-        // `remote`.
-        "`remote` connects to the machine over SSH and stages lusid's own files \
-         under /var/lib/lusid there, with sudo for a user other than root: \
-         the worker, the plan directory, and the plan's secrets where it has any. \
-         The secrets are cleared afterwards, and the worker and the plan directory stay.",
+    // Each tool, the command its run is, and what it says of the run
+    // whatever the way.
+    let reaching = [
+        (
+            "plan_tree",
+            "lusid dev parse",
+            "The run only parses: it probes nothing and runs no operation.",
+        ),
+        (
+            "plan_preview",
+            "lusid dev apply",
+            "The run probes the machine and runs no operation: \
+             it is told no at the first epoch that asks to be applied, and ends there.",
+        ),
     ];
-    for sentence in says {
-        assert!(
-            description.contains(sentence),
-            "plan_tree says {sentence:?}: {description:?}"
-        );
+    for (name, dev_command, of_the_run) in reaching {
+        let tool = tools
+            .iter()
+            .find(|tool| tool.name == name)
+            .unwrap_or_else(|| panic!("the server lists {name}: {run}"));
+        let description = tool.description.as_deref().unwrap_or_default();
+        // The ways it offers are the three its schema takes, and no other.
+        let schema = serde_json::to_string(&tool.input_schema).expect("encode the schema");
+        for way in ["local", "dev", "remote"] {
+            assert!(schema.contains(&format!("\"{way}\"")), "{way}: {schema}");
+        }
+        let says = [
+            CHANGES_NOTHING.to_owned(),
+            of_the_run.to_owned(),
+            // `local`.
+            "`local` runs lusid's worker on this machine, \
+             and writes the worker into lusid's cache directory here."
+                .to_owned(),
+            // `dev`.
+            format!(
+                "`dev` boots the machine's VM where it is not running, as `{dev_command}` does, \
+                 and copies into it the worker, the plan directory, \
+                 and the plan's secrets where it has any, which stay there. \
+                 The secrets go with the VM's own key, which reads them. \
+                 A VM that does not exist yet is made first, from a cloud image lusid downloads, \
+                 and the VM is left running."
+            ),
+            // `remote`.
+            "`remote` connects to the machine over SSH and stages lusid's own files \
+             under /var/lib/lusid there, with sudo for a user other than root: \
+             the worker, the plan directory, and the plan's secrets where it has any. \
+             The secrets are cleared afterwards, and the worker and the plan directory stay."
+                .to_owned(),
+        ];
+        for sentence in says {
+            assert!(
+                description.contains(&sentence),
+                "{name} says {sentence:?}: {description:?}"
+            );
+        }
     }
 }
 
@@ -510,4 +633,272 @@ fn calls_made_at_once_each_get_the_tree() {
         let nodes = value(&result)["nodes"].as_array().map(Vec::len);
         assert_eq!(nodes, Some(3), "{run}");
     }
+}
+
+#[test]
+fn the_preview_tool_returns_the_change_of_a_plan_that_would_write_a_file_and_leaves_the_target_as_it_was()
+ {
+    let project = ScratchProject::new();
+    project.write_plan(&file_plan(&project, "hello\nworld\n"));
+    assert!(!project.target().exists(), "nothing is at the target yet");
+
+    let ((preview, tree), run) = project.mcp(&["mcp"], async |client| {
+        (
+            plan_preview(client, "scratch", "local").await,
+            plan_tree(client, "scratch", "local").await,
+        )
+    });
+
+    assert_eq!(run.code, Some(0), "{run}");
+    let preview = value(&preview);
+    assert_eq!(preview["cut"], Value::Null, "{run}");
+    assert_eq!(preview["epoch"], 0, "{run}");
+    assert_eq!(preview["epochs_total"], 1, "{run}");
+    assert_eq!(preview["handlers_pending"], 0, "{run}");
+    let changes = preview["changes"].as_array().expect("changes is an array");
+    assert_eq!(changes.len(), 1, "{run}");
+    let change = &changes[0];
+    // The atom is named as the plan tree names it.
+    let nodes = value(&tree)["nodes"].as_array().expect("nodes is an array");
+    let atoms: Vec<&Value> = nodes
+        .iter()
+        .filter(|node| !node["atom"].is_null())
+        .collect();
+    assert_eq!(atoms.len(), 1, "the plan's one atom: {run}");
+    assert_eq!(change["index"], atoms[0]["index"], "{run}");
+    assert_eq!(
+        change["atom"],
+        format!(
+            "FileSourced({} -> {})",
+            file_source(&project),
+            project.target().display()
+        ),
+        "{run}"
+    );
+    assert_eq!(change["kind"], "Added", "{run}");
+    let shown = new_file_text(&project, "hello\nworld\n");
+    assert!(shown.ends_with("\n---\n+ hello\n+ world\n"), "{shown:?}");
+    assert_eq!(change["change"], shown, "{run}");
+    assert_eq!(change["shortened"], json!([]), "{run}");
+
+    assert!(
+        !project.target().exists(),
+        "the file the plan manages was not written: {run}"
+    );
+}
+
+#[test]
+fn the_run_the_preview_tool_started_ended_as_aborted() {
+    let project = ScratchProject::new();
+    project.write_plan(&directory_plan(&project.target()));
+
+    let (result, run) = project.mcp(&["--log", "info", "mcp"], async |client| {
+        plan_preview(client, "scratch", "local").await
+    });
+
+    assert_eq!(run.code, Some(0), "{run}");
+    assert_eq!(value(&result)["epoch"], 0, "the preview worked: {run}");
+    // What the tool read, where it read it: the final event, and the exit
+    // of a worker that was told no.
+    let ended = run_ended_line(&run);
+    assert!(
+        ended.contains("\"aborted\""),
+        "the final event says the run was aborted: {ended:?}"
+    );
+    assert!(
+        ended.contains("lusid-apply exited with code 130"),
+        "the worker exited as one that was told no: {ended:?}"
+    );
+}
+
+#[test]
+fn the_preview_tool_says_nothing_would_change_on_a_plan_already_applied() {
+    let project = ScratchProject::new();
+    project.write_plan(&directory_plan(&project.target()));
+    let applied = project.lusid(&["--no-tui", "local", "apply", "-y"]);
+    assert_eq!(applied.code, Some(0), "{applied}");
+    assert!(project.target().is_dir(), "{applied}");
+
+    let (result, run) = project.mcp(&["--log", "info", "mcp"], async |client| {
+        plan_preview(client, "scratch", "local").await
+    });
+
+    assert_eq!(run.code, Some(0), "{run}");
+    let value = value(&result);
+    assert_eq!(value["changes"], json!([]), "{run}");
+    assert_eq!(value["cut"], Value::Null, "{run}");
+    assert_eq!(value["epoch"], Value::Null, "{run}");
+    assert_eq!(value["epochs_total"], 1, "{run}");
+    assert_eq!(
+        value["covers"],
+        "The whole plan: every atom of every epoch was probed, 1 in all, \
+         and nothing would change.",
+        "{run}"
+    );
+    // No epoch asked, so the run ended by itself.
+    let ended = run_ended_line(&run);
+    assert!(
+        ended.contains("\"succeeded\"") && ended.contains("lusid-apply exited with code 0"),
+        "{ended:?}"
+    );
+}
+
+#[test]
+fn the_preview_tool_covers_the_first_of_two_changing_epochs_and_says_so() {
+    let project = ScratchProject::new();
+    project.write_plan(&two_epochs_plan(&project));
+
+    let (result, run) = project.mcp(&["mcp"], async |client| {
+        plan_preview(client, "scratch", "local").await
+    });
+
+    assert_eq!(run.code, Some(0), "{run}");
+    let value = value(&result);
+    assert_eq!(value["epoch"], 0, "{run}");
+    assert_eq!(value["epochs_total"], 2, "{run}");
+    let changes = value["changes"].as_array().expect("changes is an array");
+    assert_eq!(changes.len(), 1, "the first epoch's one change: {run}");
+    assert_eq!(
+        changes[0]["atom"],
+        format!("DirectoryPresent({})", project.target().display()),
+        "{run}"
+    );
+    assert_eq!(
+        value["covers"],
+        "The first changing epoch only: epoch 0 of the plan's 2, counted from 0. \
+         Every epoch before it was probed and would change nothing. \
+         No epoch after it was probed, since what it would change \
+         depends on this one being applied.",
+        "{run}"
+    );
+    assert!(!project.target().exists(), "nothing was made: {run}");
+}
+
+#[test]
+fn the_preview_tool_passes_an_epoch_that_would_change_nothing() {
+    let project = ScratchProject::new();
+    project.write_plan(&two_epochs_plan(&project));
+    // The first epoch's directory is there already.
+    fs::create_dir(project.target()).expect("make the target");
+
+    let (result, run) = project.mcp(&["mcp"], async |client| {
+        plan_preview(client, "scratch", "local").await
+    });
+
+    assert_eq!(run.code, Some(0), "{run}");
+    let value = value(&result);
+    assert_eq!(value["epoch"], 1, "{run}");
+    assert_eq!(value["epochs_total"], 2, "{run}");
+    let changes = value["changes"].as_array().expect("changes is an array");
+    assert_eq!(changes.len(), 1, "{run}");
+    assert_eq!(
+        changes[0]["atom"],
+        format!("DirectoryPresent({}/child)", project.target().display()),
+        "{run}"
+    );
+    assert!(
+        !project.target().join("child").exists(),
+        "nothing was made: {run}"
+    );
+}
+
+#[test]
+fn a_failed_probe_is_a_preview_tool_error_that_names_the_atom() {
+    let project = ScratchProject::new();
+    project.write_plan(FAILING_PROBE_PLAN);
+
+    let ((preview, tree), run) = project.mcp(&["mcp"], async |client| {
+        (
+            plan_preview(client, "scratch", "local").await,
+            plan_tree(client, "scratch", "local").await,
+        )
+    });
+
+    assert_eq!(run.code, Some(0), "{run}");
+    assert_eq!(preview.is_error, Some(true), "{preview:?}");
+    assert_eq!(preview.structured_content, None, "{preview:?}");
+    // The plan's second atom, by its index in the plan tree.
+    let nodes = value(&tree)["nodes"].as_array().expect("nodes is an array");
+    let atoms: Vec<&Value> = nodes
+        .iter()
+        .filter(|node| !node["atom"].is_null())
+        .collect();
+    assert_eq!(atoms.len(), 2, "{run}");
+    let message = text(&preview);
+    assert!(
+        message.starts_with(&format!(
+            "the run failed (probe): atom {}: ",
+            atoms[1]["index"]
+        )),
+        "the error names the atom whose probe failed: {message:?}"
+    );
+    assert!(
+        message.contains(NO_SUCH_PROGRAM),
+        "the error holds the probe's own message: {message:?}"
+    );
+    assert!(
+        message.contains("lusid-apply exited with code 1"),
+        "the error says how the worker exited: {message:?}"
+    );
+}
+
+#[test]
+fn a_long_change_is_shortened_and_says_so() {
+    let project = ScratchProject::new();
+    // Over the bound on a whole list by itself.
+    let contents = "a line of the file\n".repeat(2 * MAX_LIST_BYTES / 19);
+    project.write_plan(&file_plan(&project, &contents));
+
+    let (result, run) = project.mcp(&["mcp"], async |client| {
+        plan_preview(client, "scratch", "local").await
+    });
+
+    assert_eq!(run.code, Some(0), "{run}");
+    let value = value(&result);
+    assert_eq!(value["cut"], Value::Null, "the list holds its one change");
+    let change = &value["changes"][0];
+    let text = change["change"].as_str().expect("the change is text");
+    let whole = new_file_text(&project, &contents);
+    assert!(whole.starts_with(text), "the first of the text: {text:?}");
+    let as_json = |text: &str| serde_json::to_string(text).expect("encode").len() - 2;
+    assert!(as_json(text) <= MAX_TEXT_BYTES, "within the bound");
+    // A newline is two bytes of JSON, so one character more may be two.
+    assert!(as_json(text) + 2 > MAX_TEXT_BYTES, "cut at the bound");
+    assert_eq!(
+        change["shortened"],
+        json!([{ "field": "change", "bytes": whole.len() }]),
+        "the item says which text was cut, and its whole length"
+    );
+}
+
+#[test]
+fn a_preview_over_the_bound_is_cut_and_says_so() {
+    let project = ScratchProject::new();
+    let items = 400;
+    project.write_plan(&directories_plan(&project, items));
+
+    let (result, run) = project.mcp(&["mcp"], async |client| {
+        plan_preview(client, "scratch", "local").await
+    });
+
+    assert_eq!(run.code, Some(0), "{run}");
+    let value = value(&result);
+    let changes = value["changes"].as_array().expect("changes is an array");
+    assert_eq!(
+        value["cut"],
+        json!({ "returned": changes.len(), "total": items })
+    );
+    let bytes = |changes: &[Value]| serde_json::to_string(changes).expect("encode").len();
+    assert!(
+        bytes(changes) <= MAX_LIST_BYTES,
+        "what is returned is within the bound"
+    );
+    // The changes are in the order of their atoms, and the names are of
+    // one length, so the change left out first is no shorter than the last.
+    let like_the_next = &changes[changes.len() - 1..];
+    assert!(
+        bytes(changes) + 1 + bytes(like_the_next) - 2 > MAX_LIST_BYTES,
+        "one change more would be over it"
+    );
+    assert!(!project.target().exists(), "nothing was made: {run}");
 }

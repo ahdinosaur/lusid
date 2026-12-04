@@ -131,6 +131,7 @@ Every tool changes nothing a plan manages, and its description says so in those 
 | --- | --- | --- |
 | `machines_list` | None. | The project's machines, as [`machines list --json`](#machines-list) prints them. |
 | `plan_tree` | `machine`, a machine's id. `via`, the way to reach it: `local`, `dev` or `remote`. | The tree of atoms the machine's plan makes, as a list of its nodes. |
+| `plan_preview` | The same two. | What the plan's first changing epoch would change on the machine, as a list of changes, with nothing applied. |
 
 A result is one JSON object, as the call's `structuredContent`, and the same JSON as its one block of text.
 
@@ -201,6 +202,51 @@ The tree holds what the plan evaluates to, so a value that `params` in `lusid.to
 
 It sets `readOnlyHint` to `false`, since reaching a machine writes lusid's own files. It leaves `destructiveHint` unset, which the protocol reads as true: a `remote` run replaces the files lusid staged before and clears its secrets directory there. Both are hints.
 
+`plan_preview` returns what the plan's first changing epoch would change, under `changes`. It starts a run as `local apply`, `dev apply` or `remote apply` does, without `--yes`: the worker probes the machine epoch by epoch, and the first epoch that would change something asks to be applied. The tool answers no, and the worker ends there, before any operation. The tool has no way to answer yes.
+
+```json
+{
+  "changes": [
+    {
+      "atom": "FileSourced(/home/me/infra/motd -> /etc/motd)",
+      "change": "path: /etc/motd\nsource: host path /home/me/infra/motd\n\n--- before\n+++ after\n- hello\n+ hello, world\n",
+      "index": 2,
+      "kind": "Modified",
+      "shortened": []
+    }
+  ],
+  "covers": "The first changing epoch only: epoch 0 of the plan's 2, counted from 0. Every epoch before it was probed and would change nothing. No epoch after it was probed, since what it would change depends on this one being applied.",
+  "cut": null,
+  "epoch": 0,
+  "epochs_total": 2,
+  "handlers_pending": 0
+}
+```
+
+- `changes` holds one item for each atom the epoch would change, in the order of their indices. An atom the epoch would leave as it is has no item.
+- `index` is the atom's index in the tree, as `plan_tree` lists it. `atom` is the atom as lusid names it to a person.
+- `kind` is `Added`, `Removed` or `Modified`.
+- `change` is the change as lusid shows it to a person. The write of a file is a diff of the text the file has on the machine and the text the plan would write, so the result can hold both. A file whose contents are a secret is shown by its length and its hash, and a file that is no text by its length.
+- `shortened` says which of the item's two texts were cut, `atom` or `change`: see [A bounded result](#a-bounded-result).
+- `epoch` is the first changing epoch, counted from `0` as `plan_tree` counts it, and `epochs_total` is how many epochs the plan has. `handlers_pending` is how many plan items would run their `on_change` handlers at that epoch's end.
+- `covers` says in a sentence what the result covers. A preview covers one epoch: what a later epoch would change depends on this one being applied, so no later epoch is probed.
+
+Where nothing would change, no epoch asks and the run ends by itself. `changes` is then empty, `epoch` is `null`, and `covers` says that the whole plan was probed.
+
+A probe reads the machine. The probe of a `@resource/command` atom runs the command its plan gives as `is_installed`, and the probe of an atom with `sudo: true` runs under `sudo -n`.
+
+Reaching the machine does what the table above says for each `via`, and the tool's description says it too.
+
+The tool reads how the run ended from the stream's final event and from how the worker exited. A preview is a run whose final event says it was aborted and whose worker exited `130`, or one that succeeded with no change. Any other ending is a tool error, with the text `plan_tree` gives it. A failed probe names its atom by its index:
+
+```
+the run failed (probe): atom 4: <message> (lusid-apply exited with code 1)
+```
+
+Under `--log debug` the log on stderr holds each result whole, a file's diff included.
+
+It sets `readOnlyHint` to `false` and leaves `destructiveHint` unset, as `plan_tree` does and for the same reasons.
+
 ### A bounded result
 
 A tool's result holds one list, and the list's JSON is at most 24 KiB, 24,576 bytes. `cut`, beside the list, says whether that is all of it:
@@ -209,6 +255,11 @@ A tool's result holds one list, and the list's JSON is at most 24 KiB, 24,576 by
 - `{ "returned": 140, "total": 400 }`: the list was cut. It holds the first 140 of 400 items.
 
 The cut falls at a whole item, so the list is always valid JSON. An item that is over the bound by itself is left out with every item after it, so `returned` can be `0`. The bound is on the list alone: the result carries it twice, as structured content and as text. `machines list --json` prints every machine, whatever their number.
+
+An item of `plan_preview` holds two texts that can be of any length, `atom` and `change`. Each is cut to its first 4 KiB, 4,096 bytes, counted as the JSON string it makes, so that no item is over the list's bound by itself. The item's `shortened` then names each text that was cut and gives its whole length:
+
+- `[]`: both texts are whole.
+- `[{ "field": "change", "bytes": 51234 }]`: `change` holds the first of a text of 51,234 bytes.
 
 ## Output
 

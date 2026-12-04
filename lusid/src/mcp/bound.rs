@@ -4,6 +4,9 @@
 //! list is cut at a whole item to fit [`MAX_LIST_BYTES`], and `cut` is
 //! `null` for a whole list or says how many of how many items the list
 //! holds. Every tool of the server bounds its list through [`fit`].
+//!
+//! A tool whose item holds a text of any length cuts the text first,
+//! through [`shorten`], so that no item is over the list's bound by itself.
 
 use serde::Serialize;
 use serde_json::Value;
@@ -20,6 +23,15 @@ use serde_json::Value;
 /// Each tool's description states the number, and so does
 /// `docs/reference/cli.md`, "A bounded result".
 pub const MAX_LIST_BYTES: usize = 24 * 1024;
+
+/// The most bytes of JSON one text of an item takes, where the text can be
+/// of any length, as a file's diff can. An item of two such texts is then
+/// about a third of [`MAX_LIST_BYTES`], so a list of them is never cut to
+/// nothing.
+///
+/// The preview tool's description states the number, and so does
+/// `docs/reference/cli.md`, "A bounded result".
+pub const MAX_TEXT_BYTES: usize = 4 * 1024;
 
 /// What a result says of a list that was cut to fit the bound.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -58,6 +70,32 @@ pub fn fit<T: Serialize>(
         fitted.push(value);
     }
     Ok((fitted, None))
+}
+
+/// `text` from its first character, as much as makes a JSON string of at
+/// most `max_bytes` between its quotes, and the whole text's length in
+/// bytes where that is not all of it.
+///
+/// The bound is on the JSON and not on the text, since a character JSON
+/// escapes, a newline or a quote, takes more bytes there than in the text.
+/// The cut falls between two characters.
+pub fn shorten(text: &str, max_bytes: usize) -> (String, Option<usize>) {
+    let mut bytes = 0;
+    for (at, character) in text.char_indices() {
+        bytes += json_bytes(character);
+        if bytes > max_bytes {
+            return (text[..at].to_owned(), Some(text.len()));
+        }
+    }
+    (text.to_owned(), None)
+}
+
+/// How many bytes `character` takes inside a JSON string, as `serde_json`
+/// writes it.
+fn json_bytes(character: char) -> usize {
+    let quoted = Value::String(character.to_string()).to_string();
+    // The two quotes around it.
+    quoted.len() - 2
 }
 
 #[cfg(test)]
@@ -127,5 +165,45 @@ mod tests {
                 total: 2
             })
         );
+    }
+
+    /// The length of `text` as JSON, between its quotes.
+    fn string_bytes(text: &str) -> usize {
+        serde_json::to_string(text).expect("encode").len() - 2
+    }
+
+    #[test]
+    fn a_text_within_the_bound_is_whole_and_says_nothing_of_a_cut() {
+        assert_eq!(shorten("héllo", 6), ("héllo".to_owned(), None));
+        assert_eq!(shorten("", 0), (String::new(), None));
+    }
+
+    #[test]
+    fn a_text_over_the_bound_is_cut_between_characters_and_says_its_whole_length() {
+        // `é` is two bytes, so a bound of two falls inside it, and the cut
+        // falls before it.
+        assert_eq!(shorten("héllo", 5), ("héll".to_owned(), Some(6)));
+        assert_eq!(shorten("héllo", 2), ("h".to_owned(), Some(6)));
+        assert_eq!(shorten("héllo", 0), (String::new(), Some(6)));
+    }
+
+    #[test]
+    fn the_bound_is_on_the_text_as_json_which_escapes_take_more_of() {
+        // A newline is two bytes of JSON, a quote two, and a control
+        // character with no short escape six.
+        let text = "a\n\"\u{1}b";
+        assert_eq!(string_bytes(text), 12);
+
+        for max_bytes in 0..=string_bytes(text) {
+            let (cut, whole) = shorten(text, max_bytes);
+
+            assert!(
+                string_bytes(&cut) <= max_bytes,
+                "{cut:?} for a bound of {max_bytes}"
+            );
+            assert!(text.starts_with(&cut), "{cut:?} is the first of the text");
+            assert_eq!(whole.is_none(), cut == text);
+        }
+        assert_eq!(shorten(text, 4).0, "a\n", "a quote more would be over it");
     }
 }
