@@ -8,6 +8,7 @@ User-facing CLI. Reads `lusid.toml`, spawns the [`lusid-apply`](../lusid-apply) 
 - `local apply` - apply locally; matches the entry whose `hostname` is `$(hostname)`.
 - `dev {apply,ssh} --machine <id>` - bring up a QEMU VM via [`lusid-vm`](../vm), then apply or shell into it.
 - `remote {apply,ssh} --machine <id>` - over SSH to a machine with a `remote = { host = "..." }` block.
+- `local preview`, `dev preview --machine <id>`, `remote preview --machine <id>` - show what the whole plan would change on the machine, with a digest, and change nothing a plan manages. A plain log on stderr, or the worker's stream under `--json`.
 - `mcp` - a Model Context Protocol server on stdin and stdout, for an agent to read the project through. Its tools change nothing a plan manages.
 
 ## Architecture
@@ -30,6 +31,7 @@ lusid CLI ──spawn──> lusid-apply ──stdout: AppUpdate JSON──> TUI
 | `remote` | on the machine, over SSH | under `/var/lib/lusid`: the secrets re-encrypted for the machine's host key, the plan's directory and the worker | those secrets and the SSH session |
 
 - One function, `run_worker`, runs a worker by any way in. Every command and every MCP tool that runs a worker starts it there.
+- What the worker does with the plan is the run's `Mode`: an apply, a parse or a preview. It is one word of the worker's command line, the same by every way in.
 - What a way gives back, it gives back however the worker ended.
 - The dev and the remote way take every step on their machine through a `Session`: an SSH session, or in a test a stand-in that records each step and starts a worker of its own. So their steps run in a test with no connection.
 - A new way in is one more type that meets `Way`.

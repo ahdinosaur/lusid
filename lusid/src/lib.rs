@@ -6,8 +6,8 @@
 //! to render a live pipeline view. stderr is buffered into a separate pane.
 //!
 //! Stdout is the terminal UI's, or under `--json` the worker's stream and
-//! nothing else. Every other line of an apply or a parse goes to stderr:
-//! the plain digest, the worker's stderr, and this crate's own log.
+//! nothing else. Every other line of an apply, a parse or a preview goes to
+//! stderr: the plain digest, the worker's stderr, and this crate's own log.
 //!
 //! `lusid mcp` serves a project to an agent over the Model Context
 //! Protocol, see [`mcp`]. A tool of it that runs a worker reads the
@@ -60,7 +60,7 @@ pub use crate::config::DEFAULT_LOG;
 use crate::config::{Config, ConfigError, ListedMachine, ListedRemote, MachineConfig};
 use crate::embedded::EmbeddedError;
 use crate::mcp::McpError;
-use crate::reach::{Job, Session, Way, Worker, run_worker, staged_secrets, start_here};
+use crate::reach::{Job, Mode, Session, Way, Worker, run_worker, staged_secrets, start_here};
 use crate::tui::{TuiError, collect, is_tty_stdout, pass_through, plain, tui};
 
 /// Parsed CLI. The `lusid-apply` worker is baked into this binary at build
@@ -92,16 +92,16 @@ pub struct Cli {
 
     /// Skip the ratatui TUI even when stdout is a terminal. Emits a line-
     /// buffered digest to stderr instead. Always implied when stdout is not
-    /// a terminal (CI, pipes, redirects). An `apply` or a `parse` under
-    /// `--json` does neither.
+    /// a terminal (CI, pipes, redirects), and for a `preview`, which draws
+    /// no TUI. A command under `--json` does neither.
     #[arg(long = "no-tui", env = "LUSID_NO_TUI", global = true)]
     pub no_tui: bool,
 }
 
 /// How a command that runs a worker writes what the worker reports. Each
-/// `apply` and `parse` takes it. `machines list` has a `--json` of its own,
-/// and no other command takes one, so `--json` is refused where it would do
-/// nothing.
+/// `apply`, `parse` and `preview` takes it. `machines list` has a `--json`
+/// of its own, and no other command takes one, so `--json` is refused where
+/// it would do nothing.
 #[derive(Args, Debug, Clone, Copy)]
 pub struct OutputArgs {
     /// Write the worker's event stream on stdout, one JSON object per line,
@@ -156,6 +156,7 @@ pub enum MachinesCmd {
 
 #[derive(Subcommand, Debug)]
 pub enum LocalCmd {
+    #[doc = " Apply the plan to this machine"]
     Apply {
         /// Skip the per-epoch confirm prompt; auto-accept every epoch.
         /// Required in non-TTY environments (CI, pipes, --no-tui) since the
@@ -170,10 +171,25 @@ pub enum LocalCmd {
         #[command(flatten)]
         output: OutputArgs,
     },
+    /// Show what the whole plan would change on this machine, without
+    /// applying it.
+    ///
+    /// Every atom is probed, nothing is asked and no operation is run, so
+    /// nothing a plan manages is changed. A probe is a read, except the
+    /// probe of a `@resource/command` item, which runs the plan's own
+    /// `is_installed`. The plain log is printed on stderr, on a terminal
+    /// too. Its last lines are the change set, which is its digest, each
+    /// atom that would change and each handler that would fire, and then
+    /// how the run ended.
+    Preview {
+        #[command(flatten)]
+        output: OutputArgs,
+    },
 }
 
 #[derive(Subcommand, Debug)]
 pub enum RemoteCmd {
+    #[doc = " Apply the plan to the target over SSH"]
     Apply {
         #[doc = " Machine identifier"]
         #[arg(long = "machine")]
@@ -194,6 +210,24 @@ pub enum RemoteCmd {
         #[command(flatten)]
         output: OutputArgs,
     },
+    /// Show what the whole plan would change on the target, without
+    /// applying it.
+    ///
+    /// lusid's own files are staged on the target, as for an apply. Every
+    /// atom is probed there, nothing is asked and no operation is run, so
+    /// nothing a plan manages is changed. A probe is a read, except the
+    /// probe of a `@resource/command` item, which runs the plan's own
+    /// `is_installed`. The plain log is printed on stderr, on a terminal
+    /// too. Its last lines are the change set, which is its digest, each
+    /// atom that would change and each handler that would fire, and then
+    /// how the run ended.
+    Preview {
+        #[doc = " Machine identifier"]
+        #[arg(long = "machine")]
+        machine_id: String,
+        #[command(flatten)]
+        output: OutputArgs,
+    },
     Ssh {
         #[arg(long = "machine")]
         machine_id: String,
@@ -202,6 +236,7 @@ pub enum RemoteCmd {
 
 #[derive(Subcommand, Debug)]
 pub enum DevCmd {
+    #[doc = " Apply the plan in the dev VM"]
     Apply {
         #[doc = " Machine identifier"]
         #[arg(long = "machine")]
@@ -216,6 +251,24 @@ pub enum DevCmd {
     },
     #[doc = " Parse + validate the plan in the dev VM without probing or mutating state"]
     Parse {
+        #[doc = " Machine identifier"]
+        #[arg(long = "machine")]
+        machine_id: String,
+        #[command(flatten)]
+        output: OutputArgs,
+    },
+    /// Show what the whole plan would change in the dev VM, without
+    /// applying it.
+    ///
+    /// The VM is booted and lusid's own files are staged in it, as for an
+    /// apply. Every atom is probed there, nothing is asked and no
+    /// operation is run, so nothing a plan manages is changed. A probe is
+    /// a read, except the probe of a `@resource/command` item, which runs
+    /// the plan's own `is_installed`. The plain log is printed on stderr,
+    /// on a terminal too. Its last lines are the change set, which is its
+    /// digest, each atom that would change and each handler that would
+    /// fire, and then how the run ended.
+    Preview {
         #[doc = " Machine identifier"]
         #[arg(long = "machine")]
         machine_id: String,
@@ -413,6 +466,15 @@ pub async fn run(cli: Cli, config: Config) -> Result<(), AppError> {
     let identity_path = resolve_identity_path(cli.identity.as_deref());
     let no_tui = cli.no_tui;
     let pick = |output: OutputArgs| Renderer::pick(output.json, no_tui, is_tty_stdout());
+    // The terminal UI has no flow over a preview, so a preview's changes
+    // are a plain log on a terminal too.
+    let pick_for_preview = |output: OutputArgs| {
+        if output.json {
+            Renderer::Json(tokio::io::stdout())
+        } else {
+            Renderer::Plain
+        }
+    };
     match cli.command {
         Cmd::Machines { command } => match command {
             MachinesCmd::List { json } => cmd_machines_list(config, json).await,
@@ -427,9 +489,8 @@ pub async fn run(cli: Cli, config: Config) -> Result<(), AppError> {
                     machine,
                     secrets_dir,
                     identity_path,
-                    false,
+                    Mode::Apply { yes },
                     renderer,
-                    yes,
                 )
                 .await
             }
@@ -440,9 +501,20 @@ pub async fn run(cli: Cli, config: Config) -> Result<(), AppError> {
                     machine,
                     secrets_dir,
                     identity_path,
-                    true,
+                    Mode::Parse,
                     pick(output),
-                    true,
+                )
+                .await
+            }
+            LocalCmd::Preview { output } => {
+                let machine = config.local_machine()?;
+                cmd_local_apply(
+                    config,
+                    machine,
+                    secrets_dir,
+                    identity_path,
+                    Mode::Preview,
+                    pick_for_preview(output),
                 )
                 .await
             }
@@ -460,9 +532,8 @@ pub async fn run(cli: Cli, config: Config) -> Result<(), AppError> {
                     machine_id,
                     secrets_dir,
                     identity_path,
-                    false,
+                    Mode::Apply { yes },
                     renderer,
-                    yes,
                 )
                 .await
             }
@@ -472,9 +543,19 @@ pub async fn run(cli: Cli, config: Config) -> Result<(), AppError> {
                     machine_id,
                     secrets_dir,
                     identity_path,
-                    true,
+                    Mode::Parse,
                     pick(output),
-                    true,
+                )
+                .await
+            }
+            RemoteCmd::Preview { machine_id, output } => {
+                cmd_remote_apply(
+                    config,
+                    machine_id,
+                    secrets_dir,
+                    identity_path,
+                    Mode::Preview,
+                    pick_for_preview(output),
                 )
                 .await
             }
@@ -493,9 +574,8 @@ pub async fn run(cli: Cli, config: Config) -> Result<(), AppError> {
                     machine_id,
                     secrets_dir,
                     identity_path,
-                    false,
+                    Mode::Apply { yes },
                     renderer,
-                    yes,
                 )
                 .await
             }
@@ -505,9 +585,19 @@ pub async fn run(cli: Cli, config: Config) -> Result<(), AppError> {
                     machine_id,
                     secrets_dir,
                     identity_path,
-                    true,
+                    Mode::Parse,
                     pick(output),
-                    true,
+                )
+                .await
+            }
+            DevCmd::Preview { machine_id, output } => {
+                cmd_dev_apply(
+                    config,
+                    machine_id,
+                    secrets_dir,
+                    identity_path,
+                    Mode::Preview,
+                    pick_for_preview(output),
                 )
                 .await
             }
@@ -574,8 +664,8 @@ fn resolve_identity_path_with_home(
 /// Refuse to start an apply that would block on a per-epoch confirm we
 /// cannot display: plain-log mode, `--json` and CI pipes have no
 /// interactive prompt. The operator must either run in a real terminal or
-/// pass `--yes` to auto-accept. Parse mode never prompts, so it never calls
-/// this.
+/// pass `--yes` to auto-accept. A parse and a preview never prompt, so
+/// neither calls this.
 fn require_yes_when_non_tui(use_tui: bool, yes: bool) -> Result<(), AppError> {
     if !use_tui && !yes {
         Err(AppError::NeedsYesForNonTty)
@@ -645,16 +735,16 @@ async fn cmd_secrets(
     Ok(())
 }
 
-/// `local apply` and `local parse`: run the worker on this machine, over
-/// the plan of `machine`, which the caller has found to be this machine.
+/// `local apply`, `local parse` and `local preview`: run the worker on
+/// this machine, over the plan of `machine`, which the caller has found to
+/// be this machine.
 async fn cmd_local_apply<Out>(
     config: Config,
     machine: MachineConfig,
     secrets_dir: PathBuf,
     identity_path: Option<PathBuf>,
-    parse_only: bool,
+    mode: Mode,
     renderer: Renderer<'_, Out>,
-    yes: bool,
 ) -> Result<(), AppError>
 where
     Out: AsyncWrite + Unpin,
@@ -665,8 +755,7 @@ where
         plan: &plan,
         log: &config.log,
         params: params.as_ref(),
-        parse_only,
-        yes,
+        mode,
     };
     let way = LocalWay {
         job,
@@ -774,18 +863,17 @@ fn secrets_to_forward(
     }
 }
 
-/// `remote apply` and `remote parse`: connect to the target over SSH, then
-/// run the worker there by the [`RemoteWay`]. The secrets are re-encrypted
-/// for the target's existing `/etc/ssh/ssh_host_ed25519_key`, when
-/// `--identity` is supplied.
+/// `remote apply`, `remote parse` and `remote preview`: connect to the
+/// target over SSH, then run the worker there by the [`RemoteWay`]. The
+/// secrets are re-encrypted for the target's existing
+/// `/etc/ssh/ssh_host_ed25519_key`, when `--identity` is supplied.
 async fn cmd_remote_apply<Out>(
     config: Config,
     machine_id: String,
     secrets_dir: PathBuf,
     identity_path: Option<PathBuf>,
-    parse_only: bool,
+    mode: Mode,
     renderer: Renderer<'_, Out>,
-    yes: bool,
 ) -> Result<(), AppError>
 where
     Out: AsyncWrite + Unpin,
@@ -811,8 +899,7 @@ where
         plan: &plan,
         log: &config.log,
         params: params.as_ref(),
-        parse_only,
-        yes,
+        mode,
     };
     let way = RemoteWay {
         session,
@@ -1274,18 +1361,17 @@ async fn vm_secrets(
     }))
 }
 
-/// `dev apply` and `dev parse`: boot a local QEMU VM matching the machine
-/// spec, connect to it over SSH, then run the worker there by the
-/// [`DevWay`]. The VM's SSH keypair lives inside its instance dir (see
-/// `lusid_vm`).
+/// `dev apply`, `dev parse` and `dev preview`: boot a local QEMU VM
+/// matching the machine spec, connect to it over SSH, then run the worker
+/// there by the [`DevWay`]. The VM's SSH keypair lives inside its instance
+/// dir (see `lusid_vm`).
 async fn cmd_dev_apply<Out>(
     config: Config,
     machine_id: String,
     secrets_dir: PathBuf,
     identity_path: Option<PathBuf>,
-    parse_only: bool,
+    mode: Mode,
     renderer: Renderer<'_, Out>,
-    yes: bool,
 ) -> Result<(), AppError>
 where
     Out: AsyncWrite + Unpin,
@@ -1328,8 +1414,7 @@ where
         plan: &plan,
         log: &config.log,
         params: params.as_ref(),
-        parse_only,
-        yes,
+        mode,
     };
     let way = DevWay {
         session,
@@ -1484,7 +1569,7 @@ async fn cmd_dev_ssh(config: Config, machine_id: String) -> Result<(), AppError>
 mod tests {
     use std::ffi::OsStr;
 
-    use lusid_apply_stdio::{STREAM_VERSION, StreamError};
+    use lusid_apply_stdio::{ChangeSet, STREAM_VERSION, StreamError};
 
     use super::*;
     use crate::reach::WorkerCommand;
@@ -1705,8 +1790,7 @@ mod tests {
             plan: Path::new("/project/plans/web.lusid"),
             log: "info",
             params: None,
-            parse_only: false,
-            yes: true,
+            mode: Mode::Apply { yes: true },
         }
     }
 
@@ -1771,7 +1855,8 @@ mod tests {
     /// Run a worker through [`run_worker`] with no connection: by the dev
     /// way where `label` opens with `dev`, and else by the remote way as
     /// root, each over `session` and with no secrets to forward. A label
-    /// that ends in `parse` runs a parse.
+    /// that ends in `parse` runs a parse, and one that ends in `preview` a
+    /// preview.
     async fn run_over<Out>(
         label: &str,
         session: StandIn,
@@ -1781,10 +1866,12 @@ mod tests {
         Out: AsyncWrite + Unpin,
     {
         let remote = remote_as("root");
-        let job = Job {
-            parse_only: label.ends_with("parse"),
-            ..job()
+        let mode = match label.rsplit(' ').next() {
+            Some("parse") => Mode::Parse,
+            Some("preview") => Mode::Preview,
+            _ => job().mode,
         };
+        let job = Job { mode, ..job() };
         let run = async {
             if label.starts_with("dev") {
                 run_worker(dev_way(session, job, None), label, renderer).await
@@ -2064,7 +2151,7 @@ mod tests {
         let steps = session.steps();
         let remote = remote_as("root");
         let job = Job {
-            parse_only: true,
+            mode: Mode::Parse,
             ..job()
         };
 
@@ -2078,7 +2165,7 @@ mod tests {
                 "put the directory /project/plans at /var/lib/lusid/plan",
                 r#"put "worker" at /var/lib/lusid/lusid-apply, mode 755"#,
                 "start /var/lib/lusid/lusid-apply --root /project \
-                 --plan /var/lib/lusid/plan/web.lusid --log info --parse-only --yes",
+                 --plan /var/lib/lusid/plan/web.lusid --log info --parse-only",
                 "the worker ended",
                 "close",
             ]
@@ -2113,6 +2200,92 @@ mod tests {
                 "close",
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn the_dev_and_the_remote_way_start_the_worker_in_its_preview_mode_as_the_local_way_does()
+    {
+        let job = Job {
+            mode: Mode::Preview,
+            ..job()
+        };
+
+        // The local way hands `Job::command` the worker and the plan file
+        // where they are, and its own arguments for the secrets, left out
+        // here.
+        let local = job
+            .command("lusid-apply", "/project/plans/web.lusid", Vec::new())
+            .unwrap();
+        assert_eq!(
+            local.shell_line(),
+            "lusid-apply --root /project --plan /project/plans/web.lusid --log info --preview"
+        );
+
+        // A preview's stream: the change set, on the line before the final
+        // event.
+        let change_set = serde_json::to_string(&ChangeSet::new(Vec::new(), Vec::new())).unwrap();
+        let stream = format!(
+            "{}\n\
+             {{\"seq\":1,\"event\":{{\"ChangeSet\":{change_set}}}}}\n\
+             {{\"seq\":2,\"event\":{{\"RunEnded\":{{\"Succeeded\":{{\"had_changes\":false}}}}}}}}\n",
+            version_line(STREAM_VERSION)
+        );
+        let starts = [
+            (
+                "dev preview",
+                "start /home/debian/lusid-apply --root /project \
+                 --plan /home/debian/plan/web.lusid --log info --preview",
+            ),
+            (
+                "remote preview",
+                "start /var/lib/lusid/lusid-apply --root /project \
+                 --plan /var/lib/lusid/plan/web.lusid --log info --preview",
+            ),
+        ];
+        for (label, start) in starts {
+            let session = StandIn::new(&stream, WorkerEnd::Channel(Some(0)));
+            let steps = session.steps();
+            let mut written = Vec::new();
+
+            run_over(label, session, Renderer::Json(&mut written))
+                .await
+                .unwrap();
+
+            // The worker is started once, in its preview mode, and under
+            // `--json` its stream, the change set in it, is passed on as
+            // it is.
+            let started: Vec<String> = steps
+                .taken()
+                .into_iter()
+                .filter(|step| step.starts_with("start "))
+                .collect();
+            assert_eq!(started, [start], "{label}");
+            assert_eq!(String::from_utf8_lossy(&written), stream, "{label}");
+        }
+    }
+
+    #[test]
+    fn a_job_s_mode_is_the_worker_s_flag_and_the_run_s_verb() {
+        // The mode, then the worker's arguments after its log level, then
+        // what a renderer calls the run.
+        let cases = [
+            (Mode::Apply { yes: false }, "", "local apply"),
+            (Mode::Apply { yes: true }, " --yes", "local apply"),
+            (Mode::Parse, " --parse-only", "local parse"),
+            (Mode::Preview, " --preview", "local preview"),
+        ];
+        for (mode, flag, label) in cases {
+            let job = Job { mode, ..job() };
+            let command = job
+                .command("lusid-apply", "/plan.lusid", Vec::new())
+                .unwrap();
+            assert_eq!(
+                command.shell_line(),
+                format!("lusid-apply --root /project --plan /plan.lusid --log info{flag}"),
+                "{mode:?}"
+            );
+            assert_eq!(job.label("local"), label, "{mode:?}");
+        }
     }
 
     #[tokio::test]

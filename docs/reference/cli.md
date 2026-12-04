@@ -95,6 +95,52 @@ Open an interactive shell on a remote machine.
 lusid --config ./lusid.toml remote ssh --machine my-server
 ```
 
+## `preview`
+
+Show what a whole plan would change on a machine, and change nothing a plan manages. Each way in has one, beside its `apply`:
+
+```sh
+lusid --config ./lusid.toml local preview
+lusid --config ./lusid.toml dev preview --machine my-server
+lusid --config ./lusid.toml remote preview --machine my-server
+```
+
+A preview reaches its machine as the `apply` beside it does, and starts the worker there in its preview mode, `lusid-apply --preview`. The worker probes every atom of every epoch and computes each change. It asks nothing and runs no operation, so a preview takes no `--yes` and needs no terminal. Its last word is the change set: for every atom whether it would change, each `on_change` handler that would fire, and a digest of both. See [Epochs](../concepts/dependencies.md#epochs) for what a preview predicts.
+
+- Reaching the machine writes lusid's own files, as for an apply. `dev preview` boots the machine's VM where it is not running. `remote preview` stages the worker, the plan directory and the plan's secrets under `/var/lib/lusid`, and clears the secrets afterwards. The table under [Tools](#tools) has each way in full.
+- A probe reads the machine, with one exception a preview cannot rule out: the probe of a `@resource/command` atom runs the command its plan gives as `is_installed`. The probe of an atom with `sudo: true` runs under `sudo -n`.
+
+For a person, a preview prints the [plain log](#output) on stderr, on a terminal too: it draws no TUI. The log ends with the change set and the final line, the digest cut short here:
+
+```
+[change set] sha256:eba06f56...: 2 of 2 atom(s) would change, 1 handler(s) would fire
+[would change] directory:/srv/www DirectoryPresent(/srv/www): added: Directory::Create(path = /srv/www)
+[would change] file:/srv/www/motd FileSourced(/home/me/infra/motd -> /srv/www/motd): added, follows a change: File::Write(path = /srv/www/motd, source = Path(/home/me/infra/motd))
+[would fire] motd: Command(echo reloaded), on a change of file:/srv/www/motd FileSourced(/home/me/infra/motd -> /srv/www/motd)
+run succeeded: 2 atom(s) would change
+```
+
+- The `[change set]` line holds the digest, written `sha256:` and 64 hex digits, then how many of the plan's atoms would change and how many plan items would run their handlers.
+- Each atom that would change has a `[would change]` line, in the order of the keys: the atom by its [key](./resources.md#keys) and by what the plan asks of it, the kind of the change, `added`, `removed` or `modified`, and the change.
+- `follows a change` marks a prediction: the atom is in a later epoch than an atom that would change, so an apply would probe it again after that change, and may find another answer.
+- Each plan item whose handlers would fire has a `[would fire]` line: the item's [path](./plan-syntax.md#paths), its `on_change` operations, and the atoms whose change fires them, each named as on its own line.
+- An atom that would not change has no line. Where nothing would change, the `[change set]` line stands alone and the final line reads `run succeeded: nothing would change`.
+
+Under [`--json`](#--json) stdout is the worker's stream, and the change set is the event `ChangeSet`, on the line before the final event. The last two lines of the stream of another plan's preview, the digest cut short here:
+
+```json
+{"seq":14,"event":{"ChangeSet":{"digest":"sha256:41c7d09a...","answers":[{"atom":"apt:curl","paths":["tools"],"resource_type":"apt","follows_a_change":false,"answer":{"NoChange":{}}},{"atom":"directory:/srv/www","paths":["www"],"resource_type":"directory","follows_a_change":false,"answer":{"Change":{"kind":"Added","change":{"Directory":{"Create":{"path":"/srv/www"}}}}}}],"handlers":[]}}}
+{"seq":15,"event":{"RunEnded":{"Succeeded":{"had_changes":false}}}}
+```
+
+- `answers` holds one entry for every atom of the plan, in the order of the keys: its key under `atom`, the `paths` of the plan items that declare it, its `resource_type`, `follows_a_change`, and its `answer`, which is `NoChange` or a `Change` with its `kind` and the `change` itself.
+- `handlers` holds one entry for each plan item whose handlers would fire: its `item`, the `atoms` whose change fires it, and its `operations`.
+- The final event of a preview that succeeded says `had_changes` is `false`, since the run changed nothing. What would change is in the change set alone.
+- A preview that fails sends no change set.
+- [`apply-stdio`](../../apply-stdio/README.md) says what the digest is computed over.
+
+A preview that succeeded exits `0` whether or not it found a change: the change set says which. A preview that fails exits as an apply that fails the same way does, see [Exit codes](#exit-codes).
+
 ## `secrets <subcommand>`
 
 Manage age-encrypted secrets in the project's `secrets/` directory. See the [secrets guide](../guides/secrets.md) for a walkthrough.
@@ -239,7 +285,7 @@ It sets `readOnlyHint` to `false`, since reaching a machine writes lusid's own f
 - `change` is the change as lusid shows it to a person. The write of a file is a diff of the text the file has on the machine and the text the plan would write, so the result can hold both. A file whose contents are a secret is shown by its length and its hash, and a file that is no text by its length.
 - `shortened` says which of the item's two texts were cut, `atom` or `change`: see [A bounded result](#a-bounded-result).
 - `epoch` is the first changing epoch, counted from `0` as `plan_tree` counts it, and `epochs_total` is how many epochs the plan has. `handlers_pending` is how many plan items would run their `on_change` handlers at that epoch's end.
-- `covers` says in a sentence what the result covers. The tool's preview covers one epoch: what a later epoch would change depends on this one being applied, so no later epoch is probed. The worker's own `--preview` is another run, which probes every epoch: see [Epochs](../concepts/dependencies.md#epochs).
+- `covers` says in a sentence what the result covers. The tool's preview covers one epoch: what a later epoch would change depends on this one being applied, so no later epoch is probed. The [`preview`](#preview) command is another run, the worker's own `--preview`, which probes every epoch.
 
 Where nothing would change, no epoch asks and the run ends by itself. `changes` is then empty, `epoch` is `null`, and `covers` says that the whole plan was probed.
 
@@ -275,12 +321,12 @@ The item's `key` and its `paths` are names, so they are never cut. An item they 
 
 ## Output
 
-What an `apply` or a `parse` writes, and where:
+What an `apply`, a `parse` or a `preview` writes, and where:
 
 | Mode | When | Stdout | Stderr |
 | --- | --- | --- | --- |
-| TUI | Stdout is a terminal, with neither `--no-tui` nor `--json`. | The terminal UI. | lusid's log. |
-| Plain log | Stdout is not a terminal, or `--no-tui`. | Nothing. | A digest, one line per event. The worker's stderr. lusid's log. |
+| TUI | Stdout is a terminal, with neither `--no-tui` nor `--json`. Never a `preview`. | The terminal UI. | lusid's log. |
+| Plain log | Stdout is not a terminal, or `--no-tui`, or a `preview` without `--json`. | Nothing. | A digest, one line per event. The worker's stderr. lusid's log. |
 | JSON | `--json`, whatever stdout is. | The worker's event stream, and nothing else. | The worker's stderr. lusid's log. |
 
 A line of the plain log that is about an atom names it by its [key](./resources.md#keys), then by what the plan asks of it:
@@ -297,11 +343,12 @@ lusid's own log lines go to stderr in every mode, for every command, at the leve
 
 ### `--json`
 
-Each `apply` and each `parse`, of `local`, `dev` and `remote`, takes `--json` after the subcommand. [`machines list`](#machines-list) has a `--json` of its own, which prints a JSON array, and no other command takes one.
+Each `apply`, each `parse` and each `preview`, of `local`, `dev` and `remote`, takes `--json` after the subcommand. [`machines list`](#machines-list) has a `--json` of its own, which prints a JSON array, and no other command takes one.
 
 ```sh
 lusid --config ./lusid.toml local apply --yes --json
 lusid --config ./lusid.toml remote parse --machine my-server --json
+lusid --config ./lusid.toml remote preview --machine my-server --json
 ```
 
 Stdout is then the stream of the `lusid-apply` worker: one JSON object per line, each line the bytes the worker wrote, written as it arrives. lusid draws no TUI, prints no digest and adds no line of its own. [`apply-stdio`](../../apply-stdio/README.md) lists the events.
@@ -322,18 +369,19 @@ For a program that reads it:
 - The last line is the final event, `RunEnded`, which says how the run ended: succeeded and whether anything changed, failed with the error, or aborted. A failed operation names its atoms, a failed probe its atom, each by its key, a key conflict its key and the items that declare it, and a plan error its file, and its place there where the error points at one. It carries the highest sequence number.
 - A stream that ends on any other line is a failed run: the worker panicked or was killed before it could say how it ended. The exit code is not `0`, even where the worker's own was.
 - An empty stream with an exit code that is not `0` is a run that failed in lusid itself, before the worker wrote a line: a config that does not load, a machine that is not in it, no worker embedded for the target, a connection that fails. The error is on stderr.
-- An apply needs `--yes`. Without it lusid exits `1` before it starts a worker, since it passes no answer on to a per-epoch confirm.
+- An apply needs `--yes`. Without it lusid exits `1` before it starts a worker, since it passes no answer on to a per-epoch confirm. A parse and a preview ask nothing, and take no `--yes`.
+- A preview's stream holds the change set, the event `ChangeSet`, on the line before the final event: see [`preview`](#preview).
 - The exit code is the worker's, as [Exit codes](#exit-codes) gives it, except over a stream lusid refuses. lusid reads each line before it passes it on, and exits `1` over a stream that opens with a version it does not know or with none, over a line that is no event, and over a stream whose worker exited `0` with no final event. Over a version it does not know, the error on stderr names the version lusid read and the one it knows. A refused line is not passed on, and no line after it is. lusid embeds its worker, so the two are one version, and none of these happens in a run that works.
 - A stdout that lusid cannot write to exits `1`.
 - The stream may change between versions of lusid, and the version on its first line changes with it. Nothing more is promised yet.
 
 ## Exit codes
 
-`local apply`, `dev apply` and `remote apply`, and the `parse` command beside each, exit as their `lusid-apply` worker does:
+`local apply`, `dev apply` and `remote apply`, and the `parse` and the `preview` command beside each, exit as their `lusid-apply` worker does:
 
 | Code | When |
 | --- | --- |
-| `0` | The apply or the parse succeeded. An apply that changed nothing counts. |
+| `0` | The apply, the parse or the preview succeeded. An apply that changed nothing counts, and so does a preview that found changes: its change set says what it found, and its exit code does not. |
 | `1` | The plan, or what it targets, is wrong: a plan that does not load or validate, two items that want different things for one key, a dependency cycle, a missing secret, a bad host path, a resource that cannot be prepared, a probe or an operation that failed. |
 | `2` | The environment is wrong: lusid's own directories or its HTTP client cannot be set up, the system cannot be inspected, the params are not valid, an operation's output cannot be read, or the worker's own output cannot be written. |
 | `130` | The run was aborted at a per-epoch confirm: the operator said no, or the worker got no answer it could read. Epochs applied before it stay applied. |

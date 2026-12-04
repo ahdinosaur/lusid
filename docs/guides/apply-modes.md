@@ -1,6 +1,6 @@
 # Apply modes
 
-lusid has three ways to apply a plan, depending on where the target machine is.
+lusid has three ways to apply a plan, depending on where the target machine is. Each way has a `preview` beside its `apply`, which reaches the machine the same way, shows what the plan would change there, and changes nothing a plan manages: see [Preview first](#preview-first).
 
 ## Local
 
@@ -70,12 +70,32 @@ Trust-on-first-use against `~/.ssh/known_hosts`. The first connection pins whate
 
 > **The first apply assumes the network path between you and the target is clean.** If there's any doubt - applying across the public internet, on captive Wi-Fi, to a fresh cloud VM - verify the target's `/etc/ssh/ssh_host_ed25519_key.pub` out-of-band and seed `~/.ssh/known_hosts` yourself before the first run.
 
+## Preview first
+
+Each way in has a `preview`, which takes what its `apply` takes, except `--yes`:
+
+```sh
+lusid --config ./lusid.toml local preview
+lusid --config ./lusid.toml dev preview --machine my-server
+lusid --config ./lusid.toml remote preview --machine my-server
+```
+
+A preview probes everything the plan manages and prints a digest that names the set of changes an apply would make, then each of those changes. It asks nothing and runs no operation.
+
+- It reaches the machine as the apply does, so `dev preview` boots the VM, and `remote preview` connects over SSH and stages lusid's own files on the target.
+- A probe reads the machine, with one exception: the probe of a `@resource/command` item runs the command its plan gives as `is_installed`. Write one that only reads.
+- A change marked `follows a change` is a prediction. The thing was probed before an earlier change of the same plan was made, and an apply probes it again after that change.
+- Add `--json` for a program: the change set is then an event of the stream on stdout.
+
+The [CLI reference](../reference/cli.md#preview) has the output, the JSON and the exit codes.
+
 ## Which one when
 
 | Use case | Mode |
 | --- | --- |
 | Editing your own laptop's config | `local apply` |
 | Iterating on a plan before deploying it | `dev apply` |
+| Seeing what an apply would change, before it | `local preview` / `dev preview` / `remote preview` |
 | Configuring a real server (cloud, homelab, SBC) | `remote apply` |
 | Quick shell on the target | `remote ssh` / `dev ssh` |
 | One-off CI run that applies to a fresh ephemeral box | `remote apply` |

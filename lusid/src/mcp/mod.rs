@@ -40,6 +40,7 @@ use lusid_render::{DiffOptions, render_change};
 use lusid_resource::{AtomKey, ChangeKind, ResourceChange, ResourceChangeTrait};
 
 use crate::config::{Config, ConfigError};
+use crate::reach::Mode;
 use crate::tui::{TuiError, kind_word, placed};
 use crate::worker::WorkerFailure;
 use crate::{AppError, Renderer};
@@ -256,8 +257,10 @@ impl Server {
         let renderer = Renderer::<tokio::io::Sink>::Events(&mut events);
         let secrets_dir = self.secrets_dir.clone();
         let identity_path = self.identity_path.clone();
-        let parse_only = matches!(extent, Extent::Parse);
-        let yes = false;
+        let mode = match extent {
+            Extent::Parse => Mode::Parse,
+            Extent::FirstAsk => Mode::Apply { yes: false },
+        };
         let result = match via {
             Via::Local => match config.this_machine(&machine_id) {
                 Ok(machine) => {
@@ -266,9 +269,8 @@ impl Server {
                         machine,
                         secrets_dir,
                         identity_path,
-                        parse_only,
+                        mode,
                         renderer,
-                        yes,
                     )
                     .await
                 }
@@ -280,9 +282,8 @@ impl Server {
                     machine_id,
                     secrets_dir,
                     identity_path,
-                    parse_only,
+                    mode,
                     renderer,
-                    yes,
                 )
                 .await
             }
@@ -292,9 +293,8 @@ impl Server {
                     machine_id,
                     secrets_dir,
                     identity_path,
-                    parse_only,
+                    mode,
                     renderer,
-                    yes,
                 )
                 .await
             }

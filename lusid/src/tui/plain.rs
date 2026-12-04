@@ -11,7 +11,8 @@ use std::future::Future;
 use std::pin::Pin;
 
 use lusid_apply_stdio::{
-    AppUpdate, AppView, LeafState, Phase, RunEnding, RunErrorKind, StreamError, StreamReader,
+    Answer, AppUpdate, AppView, ChangeKind, ChangeSet, LeafState, Phase, RunEnding, RunErrorKind,
+    StreamError, StreamReader,
 };
 use lusid_render::Render;
 use lusid_resource::AtomKey;
@@ -117,9 +118,11 @@ where
     }
 }
 
-/// Render one [`AppUpdate`] into its digest: one line, or two for the final
-/// event of a run that failed on a probe, whose atom is reported failed
-/// first. `None` for events the plain log intentionally suppresses
+/// Render one [`AppUpdate`] into its digest: one line, except for two
+/// events. The final event of a run that failed on a probe has two, whose
+/// atom is reported failed first, and a preview's change set has a line
+/// more for each change and each handler. `None` for events the plain log
+/// intentionally suppresses
 /// (`ResourcesStart`/`ResourcesComplete` only bracket the single tree event,
 /// and `StreamVersion` is the reader's to check).
 ///
@@ -214,18 +217,7 @@ pub(crate) fn digest(update: &AppUpdate, app: &AppView) -> Option<String> {
             summary.atoms_changed,
             summary.handlers_pending,
         )),
-        // A preview's last word before the final event. Each atom that
-        // would change has its `[change]` line above.
-        AppUpdate::ChangeSet(change_set) => {
-            let answers = change_set.answers();
-            let changing = answers.iter().filter(|answer| answer.is_change()).count();
-            Some(format!(
-                "[change set] {}: {changing} of {} atom(s) would change, {} handler(s) would fire",
-                change_set.digest(),
-                answers.len(),
-                change_set.handlers().len(),
-            ))
-        }
+        AppUpdate::ChangeSet(change_set) => Some(change_set_lines(change_set, app)),
         AppUpdate::RunEnded(ending) => {
             let line = ending_line(ending, app);
             Some(match failed_probe_line(ending, app) {
@@ -234,6 +226,74 @@ pub(crate) fn digest(update: &AppUpdate, app: &AppView) -> Option<String> {
             })
         }
     }
+}
+
+/// The lines for a preview's change set, its last word before the final
+/// event, and what a person reads a preview for.
+///
+/// The first line holds the digest and the counts. Then each atom that
+/// would change has a `[would change]` line, in the order of the keys: the
+/// atom as every line names one, the kind of the change, `follows a change`
+/// where the atom would be probed again after a change of this plan's, and
+/// the change as its `[change]` line gave it. Then each plan item whose
+/// `on_change` handlers would fire has a `[would fire]` line: the item's
+/// path, its operations as the plan declares them, and the atoms whose
+/// change fires them, each named as every line names one.
+fn change_set_lines(change_set: &ChangeSet, app: &AppView) -> String {
+    let answers = change_set.answers();
+    let handlers = change_set.handlers();
+    let mut lines = vec![format!(
+        "[change set] {}: {} of {} atom(s) would change, {} handler(s) would fire",
+        change_set.digest(),
+        count_changes(change_set),
+        answers.len(),
+        handlers.len(),
+    )];
+    for answer in answers {
+        let Answer::Change { kind, change } = &answer.answer else {
+            continue;
+        };
+        let kind = match kind {
+            ChangeKind::Added => "added",
+            ChangeKind::Removed => "removed",
+            ChangeKind::Modified => "modified",
+        };
+        let follows = if answer.follows_a_change {
+            ", follows a change"
+        } else {
+            ""
+        };
+        lines.push(format!(
+            "[would change] {}: {kind}{follows}: {}",
+            atom_name(app, &answer.atom),
+            change.render().to_plain_string()
+        ));
+    }
+    for handler in handlers {
+        let operations: Vec<String> = handler
+            .operations
+            .iter()
+            .map(|operation| operation.render().to_plain_string())
+            .collect();
+        let atoms: Vec<String> = handler
+            .atoms
+            .iter()
+            .map(|atom| atom_name(app, atom))
+            .collect();
+        lines.push(format!(
+            "[would fire] {}: {}, on a change of {}",
+            handler.item,
+            operations.join(", "),
+            atoms.join(", ")
+        ));
+    }
+    lines.join("\n")
+}
+
+/// How many atoms `change_set` says would change.
+fn count_changes(change_set: &ChangeSet) -> usize {
+    let answers = change_set.answers().iter();
+    answers.filter(|answer| answer.is_change()).count()
 }
 
 /// The `[failed]` line for the atom whose probe ended the run, as
@@ -260,26 +320,35 @@ fn failed_probe_line(ending: &RunEnding, app: &AppView) -> Option<String> {
 /// a failed run's error after its last event, and that line is passed
 /// through beside this one, before it or after.
 ///
+/// A preview that succeeded says what it found, from its change set: its
+/// run changed nothing, which is all its final event says.
+///
 /// A failed operation names its atoms as a `[failed]` line does, by key
 /// and label, and so does a failed probe its one atom. A plan error says
 /// where it is, as `<file>:<line>:<column>`, or its file alone where it has
 /// no span.
 fn ending_line(ending: &RunEnding, app: &AppView) -> String {
     match ending {
-        RunEnding::Succeeded { had_changes } => {
-            let n = count_changed_leaves(app);
-            // Producer is authoritative on the boolean; the count is a hint.
-            // When the count is 0 but `had_changes` is true (e.g. an event
-            // got dropped), surface the boolean rather than misreporting
-            // zero.
-            if *had_changes && n > 0 {
-                format!("run succeeded: {n} change(s)")
-            } else if *had_changes {
-                "run succeeded: changes applied".to_string()
-            } else {
-                "run succeeded: no changes".to_string()
+        RunEnding::Succeeded { had_changes } => match &app.change_set {
+            Some(change_set) => match count_changes(change_set) {
+                0 => "run succeeded: nothing would change".to_string(),
+                n => format!("run succeeded: {n} atom(s) would change"),
+            },
+            None => {
+                let n = count_changed_leaves(app);
+                // Producer is authoritative on the boolean; the count is a
+                // hint. When the count is 0 but `had_changes` is true (e.g.
+                // an event got dropped), surface the boolean rather than
+                // misreporting zero.
+                if *had_changes && n > 0 {
+                    format!("run succeeded: {n} change(s)")
+                } else if *had_changes {
+                    "run succeeded: changes applied".to_string()
+                } else {
+                    "run succeeded: no changes".to_string()
+                }
             }
-        }
+        },
         RunEnding::Aborted { resource_epoch } => {
             format!("run aborted at epoch {}", resource_epoch + 1)
         }
@@ -391,14 +460,17 @@ fn count_changed_leaves(app: &AppView) -> usize {
 mod tests {
     use super::*;
     use lusid_apply_stdio::{
-        AppUpdate, AtomAnswer, ChangeSet, RunError, SourcePosition, SourceSpan,
+        AppUpdate, AtomAnswer, ChangeSet, FiredHandler, RunError, SourcePosition, SourceSpan,
     };
+    use lusid_operation::Operation;
     use lusid_operation::operations::file::FilePath;
+    use lusid_operation::operations::systemd::SystemdOperation;
     use lusid_plan::{Atom, PlanMeta, PlanTree};
     use lusid_resource::{
         Resource, ResourceChange, ResourceParams, ResourceState,
         apt::{AptChange, AptParams},
         file::{FileResource, FileState},
+        group::GroupChange,
     };
 
     /// The key of the atom [`resource_leaf`] makes for `path`.
@@ -559,30 +631,116 @@ mod tests {
         AppUpdate::RunEnded(ending)
     }
 
-    #[test]
-    fn digest_change_set_counts_what_would_change_and_gives_the_digest() {
-        let answer = |path: &str, change: Option<ResourceChange>| {
-            let PlanTree::Leaf { node: atom, .. } = resource_leaf(path) else {
-                unreachable!("`resource_leaf` makes a leaf");
-            };
-            AtomAnswer::new(&atom, false, change)
+    /// The answer of a preview for the atom [`resource_leaf`] makes for
+    /// `path`: `change`, or no change.
+    fn answer(path: &str, follows_a_change: bool, change: Option<ResourceChange>) -> AtomAnswer {
+        let PlanTree::Leaf { node: atom, .. } = resource_leaf(path) else {
+            unreachable!("`resource_leaf` makes a leaf");
         };
-        let install = ResourceChange::Apt(AptChange::Install {
+        AtomAnswer::new(&atom, follows_a_change, change)
+    }
+
+    fn install_nginx() -> ResourceChange {
+        ResourceChange::Apt(AptChange::Install {
             package: "nginx".into(),
+        })
+    }
+
+    /// A view that holds the tree of the files `/a`, `/b` and `/c`, as a
+    /// preview's does by the time its change set comes.
+    fn three_leaf_view() -> AppView {
+        let tree = PlanTree::Branch {
+            meta: PlanMeta::default(),
+            children: vec![
+                resource_leaf("/a"),
+                resource_leaf("/b"),
+                resource_leaf("/c"),
+            ],
+        };
+        folded(vec![
+            AppUpdate::ResourcesStart {},
+            AppUpdate::ResourcesNode { tree },
+        ])
+    }
+
+    #[test]
+    fn digest_change_set_gives_the_digest_then_each_change_with_its_kind_and_each_handler() {
+        let delete = ResourceChange::Group(GroupChange::Delete { name: "web".into() });
+        let reload = Operation::Systemd(SystemdOperation::Reload {
+            name: "nginx".into(),
+            user: false,
         });
         let change_set = ChangeSet::new(
-            vec![answer("/a", Some(install)), answer("/b", None)],
-            vec![],
+            vec![
+                answer("/a", false, Some(install_nginx())),
+                answer("/b", false, None),
+                answer("/c", true, Some(delete)),
+            ],
+            vec![FiredHandler {
+                item: "web/conf".parse().expect("a path"),
+                atoms: vec![key("/a"), key("/c")],
+                operations: vec![reload],
+            }],
         );
         let digest_of_set = change_set.digest().to_string();
 
-        let line = digest(&AppUpdate::ChangeSet(change_set), &AppView::default()).unwrap();
+        let lines = digest(&AppUpdate::ChangeSet(change_set), &three_leaf_view()).unwrap();
+
+        // An atom that would not change has no line. One that would is
+        // named as every line names an atom, then its kind, the mark of a
+        // change that follows another, and the change as its `[change]`
+        // line gives it. A handler is named by its item's path.
+        assert_eq!(
+            lines.lines().collect::<Vec<_>>(),
+            [
+                format!(
+                    "[change set] {digest_of_set}: 2 of 3 atom(s) would change, 1 handler(s) would fire"
+                )
+                .as_str(),
+                "[would change] file:/a FilePresent(/a): added: Apt::Install(nginx)",
+                "[would change] file:/c FilePresent(/c): removed, follows a change: Group::Delete(name = web)",
+                "[would fire] web/conf: Systemd::Reload(nginx), on a change of file:/a FilePresent(/a), file:/c FilePresent(/c)",
+            ]
+        );
+    }
+
+    #[test]
+    fn digest_change_set_of_no_change_is_its_one_line() {
+        let change_set = ChangeSet::new(vec![answer("/a", false, None)], vec![]);
+        let digest_of_set = change_set.digest().to_string();
+
+        let line = digest(&AppUpdate::ChangeSet(change_set), &three_leaf_view()).unwrap();
 
         assert_eq!(
             line,
             format!(
-                "[change set] {digest_of_set}: 1 of 2 atom(s) would change, 0 handler(s) would fire"
+                "[change set] {digest_of_set}: 0 of 1 atom(s) would change, 0 handler(s) would fire"
             )
+        );
+    }
+
+    /// A preview's run changed nothing, so its final event says no change.
+    /// The line says what the preview found, from the change set.
+    #[test]
+    fn digest_succeeded_after_a_change_set_says_what_would_change() {
+        let after = |answers: Vec<AtomAnswer>| {
+            let app = three_leaf_view()
+                .update(AppUpdate::ChangeSet(ChangeSet::new(answers, vec![])))
+                .expect("the view takes the change set");
+            digest(&ended(RunEnding::Succeeded { had_changes: false }), &app).unwrap()
+        };
+
+        assert_eq!(
+            after(vec![
+                answer("/a", false, Some(install_nginx())),
+                answer("/b", false, None),
+                answer("/c", true, Some(install_nginx())),
+            ]),
+            "run succeeded: 2 atom(s) would change"
+        );
+        assert_eq!(
+            after(vec![answer("/a", false, None), answer("/b", false, None)]),
+            "run succeeded: nothing would change"
         );
     }
 

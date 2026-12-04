@@ -21,6 +21,22 @@ use crate::tui::TuiError;
 use crate::worker::{WorkerEnd, WorkerFailure};
 use crate::{AppError, Renderer, render};
 
+/// What a run has its worker do with the plan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mode {
+    /// Apply the plan. The worker asks before each epoch that has
+    /// something to do, and with `yes` it answers each ask itself.
+    Apply { yes: bool },
+
+    /// Read the plan as far as its tree of atoms in epochs, and probe
+    /// nothing.
+    Parse,
+
+    /// Probe every atom and change nothing: the worker's preview, whose
+    /// stream holds the change set. It asks nothing.
+    Preview,
+}
+
 /// What one run asks of its worker, the same whatever the way in.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Job<'a> {
@@ -43,16 +59,18 @@ pub(crate) struct Job<'a> {
     /// JSON.
     pub params: Option<&'a toml::Value>,
 
-    pub parse_only: bool,
-
-    pub yes: bool,
+    pub mode: Mode,
 }
 
 impl Job<'_> {
     /// What a renderer calls the run: the way's word, then what the run
     /// does, as `remote parse`.
     pub fn label(&self, way: &str) -> String {
-        let verb = if self.parse_only { "parse" } else { "apply" };
+        let verb = match self.mode {
+            Mode::Apply { .. } => "apply",
+            Mode::Parse => "parse",
+            Mode::Preview => "preview",
+        };
         format!("{way} {verb}")
     }
 
@@ -75,11 +93,11 @@ impl Job<'_> {
             self.log.to_owned(),
         ];
         args.extend(secrets);
-        if self.parse_only {
-            args.push("--parse-only".to_owned());
-        }
-        if self.yes {
-            args.push("--yes".to_owned());
+        match self.mode {
+            Mode::Apply { yes: true } => args.push("--yes".to_owned()),
+            Mode::Apply { yes: false } => {}
+            Mode::Parse => args.push("--parse-only".to_owned()),
+            Mode::Preview => args.push("--preview".to_owned()),
         }
         if let Some(params) = self.params {
             args.push("--params".to_owned());
