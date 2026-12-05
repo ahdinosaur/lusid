@@ -56,6 +56,13 @@
 //! apply probes an atom once what it requires has been applied, so there
 //! such a probe has always failed.
 //!
+//! A run may cover a part of the plan alone: the atoms a selection names,
+//! and every atom those require ([`Selected`]). An atom that is left out is
+//! in no epoch, so it is never probed and never changed, and a handler
+//! fires as it would in a run of the whole plan, for the atoms that are
+//! covered. A preview's change set then holds the selection's names, and
+//! marks each atom that was pulled in.
+//!
 //! The core addresses an atom by its arena index in the tree, which is its
 //! own address for the atom, and the driver's in a probe and its answer.
 //! Every event the core makes names the atom by its key, and so does the
@@ -72,8 +79,8 @@ use lusid_apply_stdio::{
 use lusid_causality::{EpochError, compute_epochs};
 use lusid_operation::Operation;
 use lusid_plan::{
-    Atom, PlanFlatTree, PlanFlatTreeNode, PlanMeta, PlanNodeId, PlanPath, PlanTree, SubItemScope,
-    map_plan_subitems,
+    Atom, PlanFlatTree, PlanFlatTreeNode, PlanMeta, PlanNodeId, PlanPath, PlanTree, Selected,
+    SubItemScope, map_plan_subitems,
 };
 use lusid_resource::{AtomKey, Resource, ResourceChangeTrait, ResourceState, ResourceStateError};
 use lusid_tree::Tree;
@@ -233,9 +240,12 @@ pub(crate) struct Run {
     /// atom that fires them is in, which is the epoch its handlers fire in. A
     /// `BTreeMap` so that handlers fire in the same order on every run.
     latest_epoch_by_branch: BTreeMap<usize, usize>,
-    /// The atoms of each resource epoch not yet begun. An epoch's atoms
-    /// are taken as it begins.
+    /// The atoms of each resource epoch not yet begun, those the run
+    /// covers alone. An epoch's atoms are taken as it begins.
     epochs: Vec<Vec<(usize, Resource)>>,
+    /// The part of the plan the run covers, and `None` for the whole
+    /// plan.
+    cover: Option<Selected>,
     /// For each atom, the atoms it requires directly. An atom with no
     /// entry requires none.
     requires: HashMap<usize, BTreeSet<usize>>,
@@ -305,12 +315,16 @@ impl Run {
     /// `epochs` orders, each atom with its arena index in `tree`.
     /// `requires` holds, for each atom that requires another, the atoms it
     /// requires directly, each by its arena index: the edges `epochs` was
-    /// ordered by. `writes` says whether it is an apply or a preview.
-    /// Returns the run at its start and the effects that open it.
+    /// ordered by. `cover` is the part of the plan the run covers, and
+    /// `None` for the whole plan: an atom it leaves out is dropped from
+    /// its epoch, which keeps its number. `writes` says whether it is an
+    /// apply or a preview. Returns the run at its start and the effects
+    /// that open it.
     pub(crate) fn start<F>(
         tree: PlanTree<Atom>,
-        epochs: Vec<Vec<(usize, Resource)>>,
+        mut epochs: Vec<Vec<(usize, Resource)>>,
         requires: HashMap<usize, BTreeSet<usize>>,
+        cover: Option<Selected>,
         writes: Writes,
     ) -> (Self, Vec<Effect<F>>) {
         let tree: PlanFlatTree<Atom> = tree.into();
@@ -321,7 +335,21 @@ impl Run {
                 .all(|(atom, _)| matches!(tree.get(*atom), Ok(PlanFlatTreeNode::Leaf { .. }))),
             "an epoch holds each atom with the arena index of its leaf",
         );
+        if let Some(cover) = &cover {
+            debug_assert!(
+                cover.named().iter().chain(cover.pulled_in()).all(|atom| {
+                    let mut required = requires.get(atom).into_iter().flatten();
+                    required.all(|required| cover.covers(*required))
+                }),
+                "a selection covers what each atom it covers requires",
+            );
+            for epoch in &mut epochs {
+                epoch.retain(|(atom, _)| cover.covers(*atom));
+            }
+        }
         let handler_branches_of = build_handler_branches_of(&tree);
+        // Over the atoms the run covers alone, so a handler is due in the
+        // last epoch of an atom that can fire it in this run.
         let latest_epoch_by_branch = build_latest_epoch_by_branch(&epochs, &handler_branches_of);
 
         let mut run = Run {
@@ -329,6 +357,7 @@ impl Run {
             handler_branches_of,
             latest_epoch_by_branch,
             epochs,
+            cover,
             requires,
             unsettled: BTreeSet::new(),
             changed_atoms_by_branch: HashMap::new(),
@@ -476,6 +505,20 @@ impl Run {
         self.atom_at(atom).key.clone()
     }
 
+    /// `answer`, a preview's answer for the atom at `atom`, marked as
+    /// pulled in where the run covers the atom only because a selected
+    /// atom requires it.
+    fn marked(&self, atom: usize, answer: AtomAnswer) -> AtomAnswer {
+        let pulled_in = self
+            .cover
+            .as_ref()
+            .is_some_and(|cover| cover.pulled_in().contains(&atom));
+        AtomAnswer {
+            pulled_in,
+            ..answer
+        }
+    }
+
     /// Whether something `atom` requires is still to be applied, as a
     /// preview has found so far: an atom it requires would change or is
     /// unknown, or requires one that is, however far back. Every atom an
@@ -572,7 +615,7 @@ impl Run {
                     "an apply holds no unknown atom",
                 );
                 let answer = AtomAnswer::unknown(self.atom_at(atom), follows_a_change);
-                self.answers.push(answer);
+                self.answers.push(self.marked(atom, answer));
                 self.unsettled.insert(atom);
                 continue;
             };
@@ -596,7 +639,7 @@ impl Run {
                 Writes::Off => {
                     let answer =
                         AtomAnswer::new(self.atom_at(atom), follows_a_change, change.clone());
-                    self.answers.push(answer);
+                    self.answers.push(self.marked(atom, answer));
                     if change.is_some() || self.requires_unsettled(atom) {
                         self.unsettled.insert(atom);
                     }
@@ -889,13 +932,19 @@ impl Run {
     /// kept for each atom, and the handlers of every branch under which an
     /// atom would change. An apply fires those handlers in each branch's
     /// last epoch, and no others, where the machine is as it was probed.
+    /// The change set of a run that covers a part of the plan holds the
+    /// names of its selection.
     fn take_change_set(&mut self) -> ChangeSet {
         let handlers = self
             .changed_atoms_by_branch
             .iter()
             .map(|(branch, atoms)| self.fired_handler(*branch, atoms))
             .collect();
-        ChangeSet::new(std::mem::take(&mut self.answers), handlers)
+        let selection = match &self.cover {
+            Some(cover) => cover.names().to_vec(),
+            None => Vec::new(),
+        };
+        ChangeSet::of_selection(selection, std::mem::take(&mut self.answers), handlers)
     }
 }
 
@@ -1099,7 +1148,7 @@ mod tests {
     use lusid_apply_stdio::ChangeKind;
     use lusid_operation::operations::command::{CommandExecutor, CommandOperation};
     use lusid_operation::operations::file::FilePath;
-    use lusid_plan::{PlanId, merge_atoms};
+    use lusid_plan::{PlanId, SelectionName, merge_atoms, select};
     use lusid_resource::file::{Content, FileResource, FileState, FileStateError};
 
     use super::*;
@@ -1183,7 +1232,7 @@ mod tests {
             vec![(2, file("/a")), (4, file("/b"))],
             vec![(6, file("/c"))],
         ];
-        Run::start(atoms(tree), epochs, requires(&[(6, 2)]), writes)
+        Run::start(atoms(tree), epochs, requires(&[(6, 2)]), None, writes)
     }
 
     /// One line for each effect: an event by its name on the wire and what
@@ -1570,7 +1619,7 @@ mod tests {
             vec![(6, file("/c"))],
         ];
         let requires = requires(&[(4, 2), (6, 4)]);
-        Run::start::<Failure>(atoms(tree), epochs, requires, Writes::Off).0
+        Run::start::<Failure>(atoms(tree), epochs, requires, None, Writes::Off).0
     }
 
     /// What an atom requires reaches as far back as the chain does: `/c`
@@ -1749,7 +1798,7 @@ mod tests {
     fn item_with_a_handler_with(writes: Writes) -> (Run, Vec<Effect<Failure>>) {
         let tree = plain_branch(vec![item("conf", vec![handler_op()], &["/a", "/b"])]);
         let epochs = vec![vec![(2, file("/a"))], vec![(3, file("/b"))]];
-        Run::start(atoms(tree), epochs, requires(&[(3, 2)]), writes)
+        Run::start(atoms(tree), epochs, requires(&[(3, 2)]), None, writes)
     }
 
     #[test]
@@ -1888,8 +1937,13 @@ mod tests {
             item("again", vec![shell_op("reload again")], &["/a", "/b"]),
         ]);
         let epochs = vec![vec![(2, file("/a"))], vec![(4, file("/b"))]];
-        let (mut run, _) =
-            Run::start::<Failure>(atoms(tree), epochs, requires(&[(4, 2)]), Writes::Asked);
+        let (mut run, _) = Run::start::<Failure>(
+            atoms(tree),
+            epochs,
+            requires(&[(4, 2)]),
+            None,
+            Writes::Asked,
+        );
 
         assert_eq!(
             step(&mut run, probed(2, absent())),
@@ -1957,7 +2011,7 @@ mod tests {
             vec![(2, file("/a")), (4, file("/b"))],
             vec![(6, file("/c"))],
         ];
-        Run::start(handlers_tree(), epochs, requires(&[(6, 2)]), writes)
+        Run::start(handlers_tree(), epochs, requires(&[(6, 2)]), None, writes)
     }
 
     fn handlers_tree() -> PlanTree<Atom> {
@@ -2019,7 +2073,8 @@ mod tests {
             item("b", vec![], &["/b"]),
             item("c", vec![], &["/c"]),
         ]));
-        let approved = Approved::of(change_set, &tree).expect("the change set is of this plan");
+        let approved =
+            Approved::of(change_set, &tree, None).expect("the change set is of this plan");
         two_epochs_with(Writes::Approved(approved))
     }
 
@@ -2142,7 +2197,15 @@ mod tests {
             }
             atoms(plain_branch(vec![item]))
         };
-        let run = |writes| Run::start(tree(), vec![vec![(2, sourced())]], requires(&[]), writes);
+        let run = |writes| {
+            Run::start(
+                tree(),
+                vec![vec![(2, sourced())]],
+                requires(&[]),
+                None,
+                writes,
+            )
+        };
         let not_sourced = |current: Option<&str>| {
             ResourceState::File(FileState::NotSourced {
                 current: current.map(|bytes| Content::Bytes(bytes.into())),
@@ -2152,7 +2215,7 @@ mod tests {
 
         let preview = stepped_to_its_end(run(Writes::Off), |atom| probed(atom, not_sourced(None)));
         let held = || {
-            let approved = Approved::of(&change_set_of(&preview), &tree());
+            let approved = Approved::of(&change_set_of(&preview), &tree(), None);
             run(Writes::Approved(
                 approved.expect("the change set is of this plan"),
             ))
@@ -2275,7 +2338,7 @@ mod tests {
             for applied in machines(false) {
                 runs += 1;
                 let said = format!("previewed {previewed:?}, applied to {applied:?}");
-                let approved = Approved::of(&change_set, &handlers_tree()).expect(&said);
+                let approved = Approved::of(&change_set, &handlers_tree(), None).expect(&said);
                 let apply = stepped_to_its_end(
                     two_epochs_with_handlers(Writes::Approved(approved)),
                     found(applied),
@@ -2351,14 +2414,16 @@ mod tests {
     fn a_handler_that_the_change_set_does_not_hold_stops_the_run_before_its_epoch_s_operations() {
         let conf = |handlers| atoms(plain_branch(vec![item("conf", handlers, &["/a"])]));
         let epochs = || vec![vec![(2, file("/a"))]];
-        let preview = Run::start(conf(vec![]), epochs(), requires(&[]), Writes::Off);
+        let preview = Run::start(conf(vec![]), epochs(), requires(&[]), None, Writes::Off);
         let change_set = change_set_of(&stepped_to_its_end(preview, |atom| probed(atom, absent())));
 
-        let approved = Approved::of(&change_set, &conf(vec![handler_op()])).expect("its atoms");
+        let approved =
+            Approved::of(&change_set, &conf(vec![handler_op()]), None).expect("its atoms");
         let (mut run, _) = Run::start::<Failure>(
             conf(vec![handler_op()]),
             epochs(),
             requires(&[]),
+            None,
             Writes::Approved(approved),
         );
         assert_eq!(
@@ -2379,13 +2444,13 @@ mod tests {
     fn a_change_set_of_another_plan_is_refused() {
         let plan = |items: Vec<PlanTree<Resource>>| atoms(plain_branch(items));
         let change_set_of_plan = |tree: PlanTree<Atom>, epochs| {
-            let preview = Run::start(tree, epochs, requires(&[]), Writes::Off);
+            let preview = Run::start(tree, epochs, requires(&[]), None, Writes::Off);
             change_set_of(&stepped_to_its_end(preview, |atom| probed(atom, absent())))
         };
         let a = || item("a", vec![handler_op()], &["/a"]);
         let change_set = change_set_of_plan(plan(vec![a()]), vec![vec![(2, file("/a"))]]);
         let refused = |tree: PlanTree<Atom>| {
-            let refusal = Approved::of(&change_set, &tree).expect_err("another plan");
+            let refusal = Approved::of(&change_set, &tree, None).expect_err("another plan");
             refusal.to_string()
         };
 
@@ -2411,7 +2476,194 @@ mod tests {
             "the change set holds `on_change` operations for the item a, and the plan declares \
              others for it, or none",
         );
-        assert!(Approved::of(&change_set, &plan(vec![a()])).is_ok());
+        assert!(Approved::of(&change_set, &plan(vec![a()]), None).is_ok());
+    }
+
+    /// The part of [`handlers_tree`] that the names of `selection` cover,
+    /// where `/c` requires `/a`.
+    fn part_of_two_epochs(selection: &[&str]) -> Selected {
+        let names: Vec<SelectionName> = selection
+            .iter()
+            .map(|name| name.parse().expect("the test's name is one"))
+            .collect();
+        select(&handlers_tree(), &requires(&[(6, 2)]), &names).expect("each name names an atom")
+    }
+
+    /// [`two_epochs_with_handlers`], as a run that covers `cover` alone.
+    fn two_epochs_covering(cover: Selected, writes: Writes) -> (Run, Vec<Effect<Failure>>) {
+        let epochs = vec![
+            vec![(2, file("/a")), (4, file("/b"))],
+            vec![(6, file("/c"))],
+        ];
+        Run::start(
+            handlers_tree(),
+            epochs,
+            requires(&[(6, 2)]),
+            Some(cover),
+            writes,
+        )
+    }
+
+    /// The atoms `effects` ask a probe of, and then the atoms they ask an
+    /// operation for, each in the order asked.
+    fn probed_and_operated(effects: &[Effect<Failure>]) -> (Vec<usize>, Vec<String>) {
+        let mut probed = Vec::new();
+        let mut operated = Vec::new();
+        for effect in effects {
+            match effect {
+                Effect::Probe { probes, .. } => probed.extend(probes.iter().map(|p| p.atom)),
+                Effect::RunOperation { atoms, .. } => {
+                    operated.extend(atoms.iter().map(AtomKey::to_string));
+                }
+                _ => {}
+            }
+        }
+        (probed, operated)
+    }
+
+    /// A selection of `c` covers `/c` and `/a`, which it requires. `/b` is
+    /// left out: no probe is asked for it, and the change set has no
+    /// answer for it.
+    #[test]
+    fn a_preview_of_a_selection_answers_for_what_it_covers_and_marks_what_was_pulled_in() {
+        let preview = two_epochs_covering(part_of_two_epochs(&["c"]), Writes::Off);
+
+        let effects = stepped_to_its_end(preview, |atom| probed(atom, absent()));
+
+        assert_eq!(probed_and_operated(&effects), (vec![2, 6], vec![]));
+        let change_set = change_set_of(&effects);
+        let selection: Vec<String> = change_set
+            .selection()
+            .iter()
+            .map(SelectionName::to_string)
+            .collect();
+        assert_eq!(selection, ["c"]);
+        let answers: Vec<(String, bool, bool)> = change_set
+            .answers()
+            .iter()
+            .map(|answer| {
+                (
+                    answer.atom.to_string(),
+                    answer.pulled_in,
+                    answer.is_change(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            answers,
+            [
+                ("file:/a".to_string(), true, true),
+                ("file:/c".to_string(), false, true),
+            ]
+        );
+        // A handler fires as it would in a whole run, for the atoms that
+        // are covered.
+        let fired: Vec<String> = change_set
+            .handlers()
+            .iter()
+            .map(|fired| fired.item.to_string())
+            .collect();
+        assert_eq!(fired, ["a", "c"]);
+    }
+
+    #[test]
+    fn an_apply_held_to_a_selection_s_change_set_covers_what_the_preview_did_and_no_other_atom() {
+        let cover = part_of_two_epochs(&["c"]);
+        let preview = two_epochs_covering(cover.clone(), Writes::Off);
+        let change_set = change_set_of(&stepped_to_its_end(preview, |atom| probed(atom, absent())));
+        let approved = Approved::of(&change_set, &handlers_tree(), Some(&cover))
+            .expect("the change set is of this plan and this selection");
+
+        let run = two_epochs_covering(cover, Writes::Approved(approved));
+        let effects = stepped_to_its_end(run, |atom| probed(atom, absent()));
+
+        // Each covered atom's change, then its item's handler. `/b` would
+        // change too, and is neither probed nor changed.
+        assert_eq!(
+            probed_and_operated(&effects),
+            (
+                vec![2, 6],
+                vec![
+                    "file:/a".to_string(),
+                    "file:/a".to_string(),
+                    "file:/c".to_string(),
+                    "file:/c".to_string(),
+                ]
+            )
+        );
+        assert!(
+            matches!(
+                effects.last(),
+                Some(Effect::End(Ending::Succeeded { had_changes: true }))
+            ),
+            "{:?}",
+            told(&effects)
+        );
+    }
+
+    /// A change set of a selection approves the part its names cover in
+    /// the plan as it is, so it is held against that part and no other.
+    #[test]
+    fn a_selection_s_change_set_is_refused_where_it_does_not_answer_for_exactly_what_it_covers() {
+        let preview = two_epochs_covering(part_of_two_epochs(&["c"]), Writes::Off);
+        let change_set = change_set_of(&stepped_to_its_end(preview, |atom| probed(atom, absent())));
+        let refused = |cover: Option<&Selected>| {
+            Approved::of(&change_set, &handlers_tree(), cover)
+                .expect_err("the change set covers another part")
+                .to_string()
+        };
+
+        assert_eq!(
+            refused(None),
+            "the plan holds the atom file:/b, and the change set has no answer for it",
+        );
+        assert_eq!(
+            refused(Some(&part_of_two_epochs(&["b", "c"]))),
+            "the change set's selection covers the atom file:/b in the plan as it is, and the \
+             change set has no answer for it",
+        );
+        assert_eq!(
+            refused(Some(&part_of_two_epochs(&["a"]))),
+            "the change set answers for the atom file:/c, which its selection does not cover in \
+             the plan as it is",
+        );
+    }
+
+    /// An item's handlers are due in the last epoch of an atom the run
+    /// covers. In a whole run this item's would wait for `/later`, in
+    /// epoch 1. A selection of `/first` alone leaves `/later` out, so
+    /// they are due with `/first`, and epoch 1 has nothing to do.
+    #[test]
+    fn a_handler_is_due_in_the_last_epoch_of_an_atom_the_run_covers() {
+        let tree = atoms(plain_branch(vec![item(
+            "conf",
+            vec![handler_op()],
+            &["/first", "/later"],
+        )]));
+        let epochs = vec![vec![(2, file("/first"))], vec![(3, file("/later"))]];
+        let requires = requires(&[(3, 2)]);
+        let names = ["file:/first".parse().expect("a key")];
+        let cover = select(&tree, &requires, &names).expect("the key names an atom");
+        let (mut run, _) =
+            Run::start::<Failure>(tree, epochs, requires, Some(cover), Writes::Asked);
+
+        let asked = step(&mut run, probed(2, absent()));
+        assert_eq!(
+            asked[asked.len() - 2..],
+            [
+                "EpochReady 0: 1 of 1 atoms change, 1 handlers due",
+                "-> ask"
+            ]
+        );
+        step(&mut run, Input::Approved);
+        step(&mut run, Input::OperationDone(Ok(())));
+        assert_eq!(
+            step(&mut run, Input::OperationDone(Ok(()))),
+            [
+                "OperationApplyComplete 1.0",
+                "-> end: succeeded, with changes"
+            ]
+        );
     }
 
     #[test]
@@ -2420,6 +2672,7 @@ mod tests {
             atoms(plain_branch(vec![])),
             vec![],
             requires(&[]),
+            None,
             Writes::Asked,
         );
         assert_eq!(told(&opening), ["-> end: succeeded, with no change"]);

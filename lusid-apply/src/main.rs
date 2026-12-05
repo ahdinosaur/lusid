@@ -9,7 +9,8 @@
 //! - `1` on plan / validation / cycle / secrets / host-path errors - the
 //!   plan or its declared targets are wrong.
 //! - `2` on IO / context / system / JSON-parameter errors - the operator's
-//!   environment is wrong.
+//!   environment is wrong - and on a `--select` name that names no atom of
+//!   the plan, as on a command line that does not read.
 //! - `3` where the change set of `--change-set` was not applied in full:
 //!   it was refused before any probe, or the run stopped at an epoch that
 //!   is not as it approved: the machine has moved since the preview, or
@@ -20,7 +21,7 @@
 //!   "something broke").
 
 use clap::Parser;
-use lusid_plan::PlanId;
+use lusid_plan::{PlanId, SelectionName};
 use std::path::PathBuf;
 use tracing::{debug, error};
 use tracing_subscriber::{EnvFilter, fmt};
@@ -97,6 +98,18 @@ struct Cli {
     #[arg(long = "change-set", conflicts_with_all = ["parse_only", "preview", "yes"])]
     change_set: Option<PathBuf>,
 
+    /// Cover only the atoms this name selects and every atom they require.
+    /// May be given more than once.
+    ///
+    /// NAME is an atom's key, as `apt:curl`, or a path, as `web/nginx`. A
+    /// path names the atoms of the item at it, or every atom under the
+    /// plan call at it. An atom that is left out is neither probed nor
+    /// changed, what depends on a selected atom among them. A name that
+    /// names no atom fails the run before any probe. Refused beside
+    /// `--change-set`, which holds the selection of its own preview.
+    #[arg(long = "select", value_name = "NAME", conflicts_with_all = ["parse_only", "change_set"])]
+    select: Vec<SelectionName>,
+
     /// Log level (e.g., trace, debug, info, warn, error). Default: info.
     #[arg(long = "log", default_value = "info")]
     log: String,
@@ -123,12 +136,15 @@ async fn main() {
         mode: if cli.parse_only {
             Mode::ParseOnly
         } else if cli.preview {
-            Mode::Preview
+            Mode::Preview {
+                selection: cli.select,
+            }
         } else {
+            let selection = cli.select;
             let approval = match (cli.change_set, cli.yes) {
                 (Some(path), _) => Approval::ChangeSet(path),
-                (None, true) => Approval::Yes,
-                (None, false) => Approval::Asked,
+                (None, true) => Approval::Yes { selection },
+                (None, false) => Approval::Asked { selection },
             };
             Mode::Apply { approval }
         },
@@ -143,7 +159,8 @@ async fn main() {
 /// Map [`ApplyError`] to a process exit code. `1` means the plan or its
 /// declared targets are wrong (validation, key conflicts, cycles, missing
 /// secrets, bad host-paths, probe / apply failures); `2` means the operator's
-/// environment is wrong (IO, context, system inspection, JSON parameters);
+/// environment is wrong (IO, context, system inspection, JSON parameters),
+/// or what the run was told to select names nothing in the plan;
 /// `3` means the run's change set was not applied in full (it was refused,
 /// or an epoch is not as it approved), which a fresh preview mends; `130` means the operator aborted the per-epoch confirm prompt
 /// (mirrors the SIGINT convention). Kept as an exhaustive `match` so new
@@ -157,7 +174,8 @@ fn exit_code(error: &ApplyError) -> i32 {
         | ApplyError::JsonOutput(_)
         | ApplyError::ReadOperationStdio(_)
         | ApplyError::WriteStdout(_)
-        | ApplyError::FlushStdout(_) => 2,
+        | ApplyError::FlushStdout(_)
+        | ApplyError::Selection(_) => 2,
 
         ApplyError::Plan(_)
         | ApplyError::KeyConflict(_)

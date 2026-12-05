@@ -108,6 +108,15 @@ lusid --config ./lusid.toml remote preview --machine my-server
 
 A preview prints a plain log on stderr, on a terminal too, and exits `0` whether or not it found a change. See the [CLI reference](docs/reference/cli.md#preview).
 
+**A part of a plan.** Pass `--select <name>` to an `apply` or a `preview` to cover a part of the plan: the atoms the name selects, and everything those require. A name is an atom's key, as `apt:curl`, or a path, as `web/nginx` for an item or `web` for everything under a plan call. `--select` may be repeated.
+
+```sh
+lusid --config ./lusid.toml local preview --select web/nginx
+lusid --config ./lusid.toml local apply --select web/nginx
+```
+
+What depends on a selected atom is left out, and an atom that is left out is neither probed nor changed. A preview marks each atom it pulled in because a selected atom requires it. A name that selects nothing fails the run before anything is probed, and exits `2`. See the [CLI reference](docs/reference/cli.md#selecting-a-part-of-a-plan).
+
 **Per-epoch confirm.** Apply pauses between resource epochs and shows a footer prompt summarizing what's about to run; press `↵` to apply, `Esc` to abort. A yes approves that epoch's changes, as the prompt showed them. Pass `-y` / `--yes` to skip every prompt and run straight through: it approves each epoch unseen, whatever the epoch turns out to hold. The confirm prompt is always interactive: lusid refuses to start an apply that would block on a prompt it cannot show, so any non-interactive invocation (CI, pipes, redirects, `--no-tui`, `--json`) must pass `-y`, or hand the apply a change set.
 
 **Approved change set.** Pass `--change-set <file>` to apply exactly what a preview found. The file is what the `preview` beside the apply wrote on stdout under `--json`, and the change set in it is the approval, given whole: the apply asks nothing, so it needs no terminal and no `-y`.
@@ -117,7 +126,7 @@ lusid --config ./lusid.toml local preview --json > preview.jsonl
 lusid --config ./lusid.toml local apply --change-set preview.jsonl
 ```
 
-The apply probes each epoch again, and applies it only where it is as the change set holds it. Where it is not, as when the machine has moved since the preview, the run stops before that epoch's first operation, says so on its `run failed (moved)` line and exits `3`. A fresh preview and an apply of its change set carry on from there. `-y` beside a change set is refused, since it would approve what the change set does not hold. See the [CLI reference](docs/reference/cli.md#approving-an-apply).
+The apply probes each epoch again, and applies it only where it is as the change set holds it. Where it is not, as when the machine has moved since the preview, the run stops before that epoch's first operation, says so on its `run failed (moved)` line and exits `3`. A fresh preview and an apply of its change set carry on from there. `-y` beside a change set is refused, since it would approve what the change set does not hold. So is `--select`: the change set of a preview that was given a selection holds it, and the apply covers the same part. See the [CLI reference](docs/reference/cli.md#approving-an-apply).
 
 **Plain-log mode.** Pass `--no-tui` to skip the ratatui TUI and emit a line-buffered digest to stderr instead. lusid switches to plain-log automatically whenever stdout is not a terminal, unless `--json` is passed. A `preview` draws no TUI, so it is a plain log on a terminal too. This only affects rendering; the confirm requirement above is independent. The digest says how the run ended in a line of its own that starts with `run `: `run succeeded: ...`, `run failed (<kind>): ...` with the error, or `run aborted at epoch N`. A plan error says where it is before its message, as `run failed (plan): <file>:<line>:<column>: ...`, or its file alone where the error points nowhere in it. A line about an atom names it by its key, then by what the plan asks of it, as `[probe] file:/etc/motd FilePresent(/etc/motd)`. A failed operation or probe names its atoms so on the `run failed` line, and each has a `[failed]` line of its own before. A worker that ends without saying how, as when it is killed, gives `run failed: the worker's stream ended with no final event`.
 

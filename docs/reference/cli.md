@@ -57,7 +57,7 @@ lusid --config ./lusid.toml local apply
 
 Errors out if no machine matches the host's `hostname`.
 
-How an apply is approved, by any of the three ways in, is under [Approving an apply](#approving-an-apply).
+How an apply is approved, by any of the three ways in, is under [Approving an apply](#approving-an-apply). How it is held to a part of the plan is under [Selecting a part of a plan](#selecting-a-part-of-a-plan).
 
 ## `dev apply --machine <id>`
 
@@ -99,7 +99,7 @@ lusid --config ./lusid.toml remote ssh --machine my-server
 
 ## `preview`
 
-Show what a whole plan would change on a machine, and change nothing a plan manages. Each way in has one, beside its `apply`:
+Show what a plan would change on a machine, and change nothing a plan manages. Each way in has one, beside its `apply`:
 
 ```sh
 lusid --config ./lusid.toml local preview
@@ -107,7 +107,7 @@ lusid --config ./lusid.toml dev preview --machine my-server
 lusid --config ./lusid.toml remote preview --machine my-server
 ```
 
-A preview reaches its machine as the `apply` beside it does, and starts the worker there in its preview mode, `lusid-apply --preview`. The worker probes every atom of every epoch and computes each change. It asks nothing and runs no operation, so a preview takes no `--yes` and needs no terminal. Its last word is the change set: for every atom whether it would change, or that the preview could not know, each `on_change` handler that would fire, and a digest of both. See [Epochs](../concepts/dependencies.md#epochs) for what a preview predicts.
+A preview reaches its machine as the `apply` beside it does, and starts the worker there in its preview mode, `lusid-apply --preview`. The worker probes every atom of every epoch and computes each change, or with [`--select`](#selecting-a-part-of-a-plan) every atom of a part of the plan. It asks nothing and runs no operation, so a preview takes no `--yes` and needs no terminal. Its last word is the change set: for every atom whether it would change, or that the preview could not know, each `on_change` handler that would fire, and a digest of what it holds. See [Epochs](../concepts/dependencies.md#epochs) for what a preview predicts.
 
 - Reaching the machine writes lusid's own files, as for an apply. `dev preview` boots the machine's VM where it is not running. `remote preview` stages the worker, the plan directory and the plan's secrets under `/var/lib/lusid`, and clears the secrets afterwards. The table under [Tools](#tools) has each way in full.
 - A probe reads the machine, with one exception a preview cannot rule out: the probe of a `@resource/command` atom runs the command its plan gives as `is_installed`. The probe of an atom with `sudo: true` runs under `sudo -n`.
@@ -140,17 +140,81 @@ An atom is unknown where its probe needs something an earlier item of the plan i
 Under [`--json`](#--json) stdout is the worker's stream, and the change set is the event `ChangeSet`, on the line before the final event. The last two lines of the stream of another plan's preview, the digest cut short here:
 
 ```json
-{"seq":14,"event":{"ChangeSet":{"digest":"sha256:41c7d09a...","answers":[{"atom":"apt:curl","paths":["tools"],"resource_type":"apt","follows_a_change":false,"answer":{"NoChange":{}}},{"atom":"directory:/srv/www","paths":["www"],"resource_type":"directory","follows_a_change":false,"answer":{"Change":{"kind":"Added","change":{"Directory":{"Create":{"path":"/srv/www"}}}}}}],"handlers":[]}}}
+{"seq":14,"event":{"ChangeSet":{"digest":"sha256:41c7d09a...","selection":[],"answers":[{"atom":"apt:curl","paths":["tools"],"resource_type":"apt","follows_a_change":false,"pulled_in":false,"answer":{"NoChange":{}}},{"atom":"directory:/srv/www","paths":["www"],"resource_type":"directory","follows_a_change":false,"pulled_in":false,"answer":{"Change":{"kind":"Added","change":{"Directory":{"Create":{"path":"/srv/www"}}}}}}],"handlers":[]}}}
 {"seq":15,"event":{"RunEnded":{"Succeeded":{"had_changes":false}}}}
 ```
 
-- `answers` holds one entry for every atom of the plan, in the order of the keys: its key under `atom`, the `paths` of the plan items that declare it, its `resource_type`, `follows_a_change`, and its `answer`. An `answer` is `NoChange`, a `Change` with its `kind` and the `change` itself, or `Unknown`, which holds neither.
+- `selection` holds the names `--select` gave, each once, the keys before the paths, and is empty for a preview of the whole plan.
+- `answers` holds one entry for every atom the preview covers, in the order of the keys: its key under `atom`, the `paths` of the plan items that declare it, its `resource_type`, `follows_a_change`, `pulled_in`, and its `answer`. An `answer` is `NoChange`, a `Change` with its `kind` and the `change` itself, or `Unknown`, which holds neither. `pulled_in` is `true` for an atom that no name of the selection names, which the preview covers because a selected atom requires it.
 - `handlers` holds one entry for each plan item whose handlers would fire: its `item`, the `atoms` whose change fires it, and its `operations`.
 - The final event of a preview that succeeded says `had_changes` is `false`, since the run changed nothing. What would change is in the change set alone.
 - A preview that fails sends no change set.
 - [`apply-stdio`](../../apply-stdio/README.md) says what the digest is computed over.
 
 A preview that succeeded exits `0` whether or not it found a change: the change set says which. A preview that fails exits as an apply that fails the same way does, see [Exit codes](#exit-codes).
+
+## Selecting a part of a plan
+
+`--select <name>`, after an `apply` or a `preview` of any way in, has the run cover a part of the plan: the atoms the name selects, and every atom those require. It may be given more than once.
+
+```sh
+lusid --config ./lusid.toml local preview --select web/nginx
+lusid --config ./lusid.toml remote apply --machine my-server --select apt:curl --select web
+```
+
+A name is a key or a path, written as [`plan_tree`](#tools) and the [event stream](#--json) give them:
+
+| Name | Selects |
+| --- | --- |
+| A [key](./resources.md#keys), as `apt:curl` | The atom that has the key. |
+| An item's [path](./plan-syntax.md#paths), as `web/nginx` | Every atom the item declares. |
+| A plan call's path, as `web` | Every atom under the call, at any depth. |
+
+- A name with a `:` in it is read as a key, and any other as a path: a key always holds one, and a path never does.
+- A name is a whole key or a whole path. It is no pattern, and there is no way to select by a resource's type or by any other property of an atom.
+- A key that holds a space, or anything else the shell reads, needs its quotes: `--select 'file:/srv/my file'`.
+- An atom that [two items declare](../concepts/plans.md#two-items-one-thing) is selected by the path of either.
+
+The run covers each selected atom, and every atom a covered atom requires, however far back. What depends on a selected atom is left out, unless a name selects it too. [What a selection covers](../concepts/dependencies.md#what-a-selection-covers) says which edges that follows.
+
+- An atom that is left out is neither probed nor changed. The tree a run sends holds the whole plan, and no event after it names an atom that was left out. The plain log has no line for one.
+- An item's `on_change` handlers fire as they do in a run of the whole plan, for the atoms that are covered: when a covered atom of the item changes. The change of an atom that two items declare fires the handlers of each, whichever path selected it.
+- The epochs keep their numbers. An epoch whose atoms are all left out has nothing to probe and nothing to apply.
+- An apply of a selection is approved as any apply is, see [Approving an apply](#approving-an-apply).
+- A `parse` takes no `--select`, and neither MCP tool has one.
+
+A name that selects nothing fails the run before anything is probed. The run ends as failed with the kind `selection`, and lusid exits `2`. The final line names each such name, where several names are given too:
+
+```
+run failed (selection): web/ngnix names no atom: no item and no plan call at that path declares one; nothing was probed
+```
+
+Under [`--json`](#--json) the final event's error has the kind `Selection`, with each such name under `names`.
+
+A preview of a selection gives the change set of that part. Its plain log has a `[selection]` line after the `[change set]` line, and marks each atom that was pulled in:
+
+```
+[change set] sha256:5d1c0e7a...: 2 of 2 atom(s) would change, 0 handler(s) would fire
+[selection] motd: 1 atom(s) selected and 1 pulled in, of the plan's 6
+[would change] directory:/srv/www DirectoryPresent(/srv/www): added, pulled in: Directory::Create(path = /srv/www)
+[would change] file:/srv/www/motd FileSourced(/home/me/infra/motd -> /srv/www/motd): added, follows a change: File::Write(path = /srv/www/motd, source = Path(/home/me/infra/motd))
+run succeeded: 2 atom(s) would change
+```
+
+- The `[change set]` line counts the atoms the preview covers.
+- The `[selection]` line holds the names, how many atoms they select, how many more were pulled in, and how many atoms the plan has.
+- `pulled in` marks an atom that no name selects, which is covered because a selected atom requires it. Such an atom that would not change has a `[pulled in]` line, where an atom of the whole plan that would not change has none.
+- Under `--json` the change set holds the names under `selection`, and `pulled_in` on each answer: see [`preview`](#preview).
+
+An apply that is handed that change set covers the same part, with no `--select`:
+
+```sh
+lusid --config ./lusid.toml local preview --select motd --json > preview.jsonl
+lusid --config ./lusid.toml local apply --change-set preview.jsonl
+```
+
+- `--select` beside `--change-set` is refused as a command line lusid cannot read, and exits `2`: the change set holds the selection of its own preview.
+- The worker works out what the change set's names cover in the plan as it is at the apply. Where that is not exactly the atoms the change set answers for, as when an item gained a `requires` after the preview, the change set is refused before any probe as one of another plan, and lusid exits `3`.
 
 ## Approving an apply
 
@@ -178,7 +242,7 @@ The file holds what the [`preview`](#preview) beside the apply wrote on stdout u
 - lusid hands the worker the change set as a file of its own, where it stages its other files, and starts the worker as `lusid-apply --change-set`. `local apply` writes the file into lusid's cache directory, and removes it once the worker has ended. `dev apply` puts it in the home of the VM's user, where it stays. `remote apply` puts it under `/var/lib/lusid`, and clears it once the worker has ended. A run whose worker could not be started leaves the file where it was put.
 - The run asks nothing. Its stream holds no `EpochReady`, and its plain log no `[epoch N ready]` line.
 - Each epoch is probed again. Where it is as the change set holds it, its operations run. Where it is not, the run stops before that epoch's first operation, and the epochs before it stay applied.
-- The worker refuses a change set of another plan before any probe: one that does not answer for exactly the plan's atoms, or that holds handlers the plan does not declare. The run ends as failed with the kind `change-set`, and lusid exits `3`.
+- The worker refuses a change set of another plan before any probe: one that does not answer for exactly the plan's atoms, or for exactly the atoms [its selection](#selecting-a-part-of-a-plan) covers, or that holds handlers the plan does not declare. The run ends as failed with the kind `change-set`, and lusid exits `3`.
 - [`lusid-apply`](../../lusid-apply/README.md#an-approved-change-set) says in full what a run is held to: what counts as the same change, and what becomes of an atom the preview marked unknown.
 - The file holds what a preview's stream holds: the bytes of each file the plan would write, and the bytes it would replace. The content of a secret is in neither, only its length and its hash.
 
@@ -408,7 +472,7 @@ Stdout is then the stream of the `lusid-apply` worker: one JSON object per line,
 Three lines of one run's fifteen:
 
 ```json
-{"seq":0,"event":{"StreamVersion":{"version":9}}}
+{"seq":0,"event":{"StreamVersion":{"version":10}}}
 {"seq":2,"event":{"ResourcesStart":{}}}
 {"seq":14,"event":{"RunEnded":{"Succeeded":{"had_changes":true}}}}
 ```
@@ -418,7 +482,7 @@ For a program that reads it:
 - Every line holds one event, under `event`, and its sequence number, under `seq`. The numbers start at `0` on the first line and rise by one, with none missing, so a reader can tell that it has every line up to the one it holds.
 - The first line is the version of the stream, the event `StreamVersion`. Check it before you read on: a reader written for one version may misread another.
 - An event names an atom by its [key](./resources.md#keys): under `atom`, under `atoms` for a list, and as a key of `atom_epoch` in the event `PipelineInfo`. The tree of atoms, the event `ResourcesNode`, holds each atom's key with its paths. A key is the same on every run of one plan, and no event holds an atom's place in the tree.
-- The last line is the final event, `RunEnded`, which says how the run ended: succeeded and whether anything changed, failed with the error, or aborted. A failed operation names its atoms, a failed probe its atom, each by its key, a key conflict its key and the items that declare it, and a plan error its file, and its place there where the error points at one. It carries the highest sequence number.
+- The last line is the final event, `RunEnded`, which says how the run ended: succeeded and whether anything changed, failed with the error, or aborted. A failed operation names its atoms, a failed probe its atom, each by its key, a key conflict its key and the items that declare it, a selection that selects nothing its names, and a plan error its file, and its place there where the error points at one. It carries the highest sequence number.
 - A stream that ends on any other line is a failed run: the worker panicked or was killed before it could say how it ended. The exit code is not `0`, even where the worker's own was.
 - An empty stream with an exit code that is not `0` is a run that failed in lusid itself, before the worker wrote a line: a config that does not load, a machine that is not in it, no worker embedded for the target, a connection that fails. The error is on stderr.
 - An apply needs `--yes` or `--change-set`. With neither lusid exits `1` before it starts a worker, since it passes no answer on to a per-epoch confirm. An apply of a change set asks nothing, so its stream holds no `EpochReady`: see [Approving an apply](#approving-an-apply). A parse and a preview ask nothing, and take no `--yes`.
@@ -435,7 +499,7 @@ For a program that reads it:
 | --- | --- |
 | `0` | The apply, the parse or the preview succeeded. An apply that changed nothing counts, and so does a preview that found changes: its change set says what it found, and its exit code does not. |
 | `1` | The plan, or what it targets, is wrong: a plan that does not load or validate, two items that want different things for one key, a dependency cycle, a missing secret, a bad host path, a resource that cannot be prepared, a probe or an operation that failed. |
-| `2` | The environment is wrong: lusid's own directories or its HTTP client cannot be set up, the system cannot be inspected, the params are not valid, an operation's output cannot be read, or the worker's own output cannot be written. |
+| `2` | The environment is wrong: lusid's own directories or its HTTP client cannot be set up, the system cannot be inspected, the params are not valid, an operation's output cannot be read, or the worker's own output cannot be written. Or the run was asked for what the plan does not hold: a name of `--select` selects no atom. |
 | `3` | The change set of an apply's `--change-set` was not applied in full. The worker refused it before any probe, or the run stopped before the first operation of an epoch that is not as the change set holds it, as when the machine has moved since the preview. Epochs applied before it stay applied. lusid exits `3` itself, before any worker starts, over a file it read and can take no change set from. A fresh preview gives a change set that fits: see [Approving an apply](#approving-an-apply). |
 | `130` | The run was aborted at a per-epoch confirm: the operator said no, or the worker got no answer it could read. Epochs applied before it stay applied. |
 | `128 + n` | Signal `n` ended a local worker, e.g. `143` for `SIGTERM`. A worker ended by `SIGINT` gives `130` too. |

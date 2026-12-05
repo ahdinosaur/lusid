@@ -84,7 +84,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD_NO_PAD;
 use lusid_operation::Operation;
-use lusid_plan::{Atom, PlanMeta, PlanPath, PlanTree};
+use lusid_plan::{Atom, PlanMeta, PlanPath, PlanTree, SelectionName};
 pub use lusid_resource::ChangeKind;
 use lusid_resource::{AtomKey, Resource, ResourceChange, ResourceParams, ResourceState};
 use lusid_tree::Tree;
@@ -105,7 +105,7 @@ pub use reader::{StreamError, StreamReader};
 /// before would misread or refuse: an event added, or an event or a field
 /// renamed, removed or given another meaning. A [`StreamReader`] refuses an
 /// event it does not know, and skips a field it does not know.
-pub const STREAM_VERSION: u32 = 9;
+pub const STREAM_VERSION: u32 = 10;
 
 /// One line of the stream: an event, and its place in the run's stream.
 ///
@@ -305,11 +305,12 @@ pub enum AppUpdate {
         summary: EpochSummary,
     },
 
-    /// What the whole plan would change, as a preview found it: the answer
-    /// for every atom, the handlers that would fire, and the digest of
-    /// both. A preview sends it once, after its last epoch is probed and
-    /// before the final event, and no other run sends one. A preview that
-    /// fails sends none.
+    /// What the plan would change, as a preview found it: the answer for
+    /// every atom the preview covers, the handlers that would fire, the
+    /// names of the selection where the preview was given one, and the
+    /// digest of the three. A preview sends it once, after its last epoch
+    /// is probed and before the final event, and no other run sends one.
+    /// A preview that fails sends none.
     ChangeSet(ChangeSet),
 
     /// The final event: the last line of every run's stream, written once,
@@ -428,6 +429,12 @@ pub enum RunErrorKind {
         resource_epoch: usize,
         atoms: Vec<AtomKey>,
     },
+
+    /// The run was given a selection, and `names` are the names of it
+    /// that name no atom of the plan, the keys before the paths, each
+    /// once: a key no atom has, or a path that no item and no plan call that
+    /// declares an atom stands at. Nothing was probed.
+    Selection { names: Vec<SelectionName> },
 
     /// The worker's own environment is wrong: its directories, the system
     /// it inspects, its parameters, or the pipes it reads and writes.

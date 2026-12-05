@@ -65,7 +65,7 @@ fn previewed(project: &ScratchProject) -> String {
 }
 
 /// The names of what the directory at `path` holds, in order.
-fn holds(path: &Path) -> Vec<String> {
+pub(crate) fn holds(path: &Path) -> Vec<String> {
     let mut names: Vec<String> = fs::read_dir(path)
         .expect("read the directory")
         .map(|entry| entry.expect("read an entry").file_name())

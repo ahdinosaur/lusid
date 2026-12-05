@@ -1,29 +1,36 @@
-//! A change set: what a whole plan would change on a machine, as a preview
-//! found it.
+//! A change set: what a plan, or the part of one a selection covers, would
+//! change on a machine, as a preview found it.
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use lusid_operation::Operation;
-use lusid_plan::{Atom, PlanPath};
+use lusid_plan::{Atom, PlanPath, SelectionName};
 use lusid_resource::{AtomKey, ChangeKind, ResourceChange, ResourceChangeTrait};
 
-/// What a whole plan would change on a machine: for every atom whether it
-/// would change, or that the preview could not know, and every `on_change`
-/// handler that would fire. A preview ends by sending one, as
+/// What a plan would change on a machine: for every atom it covers whether
+/// the atom would change, or that the preview could not know, and every
+/// `on_change` handler that would fire. A preview ends by sending one, as
 /// [`AppUpdate::ChangeSet`](crate::AppUpdate).
+///
+/// A change set covers the whole plan, or the part of it a selection
+/// covers: the atoms the selection's names name, and every atom those
+/// require. It holds the names, and no answer for an atom that is left
+/// out. An answer says which its atom is: named, or pulled in.
 ///
 /// A change set is a value with a digest. The digest is a pure function of
 /// what the change set holds: two previews that found the same give one
-/// digest, and it differs where the answer of any atom differs, or a
-/// handler. So a digest names one change set, and an approval can name the
-/// digest.
+/// digest, and it differs where the selection differs, the answer of any
+/// atom, or a handler. So a digest names one change set, and an approval
+/// can name the digest.
 ///
-/// The digest is the SHA-256 of the change set's `answers` and `handlers`,
-/// written as one JSON object with no space in it, the answers in the
-/// order of their keys and the handlers in the order of their items'
-/// paths. It is written `sha256:` and 64 hex digits.
+/// The digest is the SHA-256 of the change set's `selection`, `answers`
+/// and `handlers`, written as one JSON object with no space in it, the
+/// names in their order, every key before every path, the answers in the
+/// order of their keys and
+/// the handlers in the order of their items' paths. It is written
+/// `sha256:` and 64 hex digits.
 ///
 /// A change set that is read has its digest checked: one whose digest is
 /// not that of what it holds does not read
@@ -33,12 +40,13 @@ use lusid_resource::{AtomKey, ChangeKind, ResourceChange, ResourceChangeTrait};
 /// On the wire:
 ///
 /// ```json
-/// {"digest":"sha256:9f2c...","answers":[...],"handlers":[...]}
+/// {"digest":"sha256:9f2c...","selection":[],"answers":[...],"handlers":[...]}
 /// ```
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(try_from = "Stated")]
 pub struct ChangeSet {
     digest: String,
+    selection: Vec<SelectionName>,
     answers: Vec<AtomAnswer>,
     handlers: Vec<FiredHandler>,
 }
@@ -48,7 +56,7 @@ pub struct ChangeSet {
 /// On the wire:
 ///
 /// ```json
-/// {"atom":"file:/etc/motd","paths":["web/motd"],"resource_type":"file","follows_a_change":false,"answer":{"Change":{"kind":"Added","change":{...}}}}
+/// {"atom":"file:/etc/motd","paths":["web/motd"],"resource_type":"file","follows_a_change":false,"pulled_in":false,"answer":{"Change":{"kind":"Added","change":{...}}}}
 /// ```
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AtomAnswer {
@@ -72,6 +80,12 @@ pub struct AtomAnswer {
     /// requires what would change. Where this is `false` the answer is what
     /// an apply would find, on a machine nothing else has moved.
     pub follows_a_change: bool,
+
+    /// Whether the atom is covered only because an atom the selection
+    /// names requires it, directly or through other atoms. `false` for an
+    /// atom a name of the selection names, and for every atom of a change
+    /// set of the whole plan.
+    pub pulled_in: bool,
 
     /// Whether the atom would change, and how, or that the preview could
     /// not know.
@@ -159,6 +173,7 @@ pub enum ChangeSetError {
 #[derive(Deserialize)]
 struct Stated {
     digest: String,
+    selection: Vec<SelectionName>,
     answers: Vec<AtomAnswer>,
     handlers: Vec<FiredHandler>,
 }
@@ -167,14 +182,16 @@ impl TryFrom<Stated> for ChangeSet {
     type Error = ChangeSetError;
 
     fn try_from(stated: Stated) -> Result<Self, Self::Error> {
-        let (answers, handlers) = in_order(stated.answers, stated.handlers);
+        let (selection, answers, handlers) =
+            in_order(stated.selection, stated.answers, stated.handlers);
         if let Some(error) = repeated(&answers, &handlers) {
             return Err(error);
         }
-        let digest = digest_of(&answers, &handlers);
+        let digest = digest_of(&selection, &answers, &handlers);
         if digest == stated.digest {
             Ok(Self {
                 digest,
+                selection,
                 answers,
                 handlers,
             })
@@ -188,17 +205,33 @@ impl TryFrom<Stated> for ChangeSet {
 }
 
 impl ChangeSet {
-    /// The change set of these answers and handlers, in whatever order
-    /// they are given.
+    /// The change set of a whole plan, of these answers and handlers, in
+    /// whatever order they are given.
     pub fn new(answers: Vec<AtomAnswer>, handlers: Vec<FiredHandler>) -> Self {
-        let (answers, handlers) = in_order(answers, handlers);
+        Self::of_selection(Vec::new(), answers, handlers)
+    }
+
+    /// The change set of the part of a plan that `selection` covers, of
+    /// these answers and handlers, in whatever order each is given. With
+    /// no name it is the change set of the whole plan.
+    pub fn of_selection(
+        selection: Vec<SelectionName>,
+        answers: Vec<AtomAnswer>,
+        handlers: Vec<FiredHandler>,
+    ) -> Self {
+        let (selection, answers, handlers) = in_order(selection, answers, handlers);
         debug_assert_eq!(
             repeated(&answers, &handlers),
             None,
             "a key names one atom and a path one item, so a preview holds each once",
         );
+        debug_assert!(
+            !selection.is_empty() || answers.iter().all(|answer| !answer.pulled_in),
+            "a change set of the whole plan pulls no atom in",
+        );
         Self {
-            digest: digest_of(&answers, &handlers),
+            digest: digest_of(&selection, &answers, &handlers),
+            selection,
             answers,
             handlers,
         }
@@ -210,7 +243,15 @@ impl ChangeSet {
         &self.digest
     }
 
-    /// The answer for every atom of the plan, in the order of the keys.
+    /// The names of the selection the change set covers, in their own
+    /// order, each once. Empty for a change set of the whole plan.
+    pub fn selection(&self) -> &[SelectionName] {
+        &self.selection
+    }
+
+    /// The answer for every atom the change set covers, in the order of
+    /// the keys: every atom of the plan, or with a selection each atom it
+    /// names and each that was pulled in.
     pub fn answers(&self) -> &[AtomAnswer] {
         &self.answers
     }
@@ -223,13 +264,15 @@ impl ChangeSet {
 
 impl AtomAnswer {
     /// The answer for `atom`: `change` is what its probe and its diff
-    /// found, `None` for an atom that is as the plan wants it.
+    /// found, `None` for an atom that is as the plan wants it. The atom
+    /// is not marked as pulled in.
     pub fn new(atom: &Atom, follows_a_change: bool, change: Option<ResourceChange>) -> Self {
         Self {
             atom: atom.key.clone(),
             paths: atom.paths.clone(),
             resource_type: atom.key.resource_type().to_string(),
             follows_a_change,
+            pulled_in: false,
             answer: match change {
                 None => Answer::NoChange {},
                 Some(change) => Answer::Change {
@@ -259,17 +302,19 @@ impl AtomAnswer {
     }
 }
 
-/// The digest of a change set that holds `answers` and `handlers`, each in
-/// its order.
-/// The answers in the order of their keys, and the handlers in the order
-/// of their items' paths.
+/// The names in their order, every key before every path, each once, the
+/// answers in the order of their keys, and the handlers in the order of
+/// their items' paths.
 fn in_order(
+    mut selection: Vec<SelectionName>,
     mut answers: Vec<AtomAnswer>,
     mut handlers: Vec<FiredHandler>,
-) -> (Vec<AtomAnswer>, Vec<FiredHandler>) {
+) -> (Vec<SelectionName>, Vec<AtomAnswer>, Vec<FiredHandler>) {
+    selection.sort();
+    selection.dedup();
     answers.sort_by(|a, b| a.atom.cmp(&b.atom));
     handlers.sort_by(|a, b| a.item.cmp(&b.item));
-    (answers, handlers)
+    (selection, answers, handlers)
 }
 
 /// The first atom with two answers, or the first item with two entries,
@@ -288,17 +333,28 @@ fn repeated(answers: &[AtomAnswer], handlers: &[FiredHandler]) -> Option<ChangeS
     })
 }
 
-fn digest_of(answers: &[AtomAnswer], handlers: &[FiredHandler]) -> String {
+/// The digest of a change set that holds `selection`, `answers` and
+/// `handlers`, each in its order.
+fn digest_of(
+    selection: &[SelectionName],
+    answers: &[AtomAnswer],
+    handlers: &[FiredHandler],
+) -> String {
     #[derive(Serialize)]
     struct Content<'a> {
+        selection: &'a [SelectionName],
         answers: &'a [AtomAnswer],
         handlers: &'a [FiredHandler],
     }
 
     // Every type in a change set goes on the wire in an event of its own
     // too, so each is one that JSON can hold.
-    let content = serde_json::to_vec(&Content { answers, handlers })
-        .expect("what a change set holds is written as JSON");
+    let content = serde_json::to_vec(&Content {
+        selection,
+        answers,
+        handlers,
+    })
+    .expect("what a change set holds is written as JSON");
     let hex: String = Sha256::digest(&content)
         .iter()
         .map(|byte| format!("{byte:02x}"))
@@ -345,6 +401,21 @@ mod tests {
         AtomAnswer::new(&atom(path, item), true, Some(change))
     }
 
+    /// An answer for an atom that stands, and that was pulled in.
+    fn pulled_in(path: &str, item: &str) -> AtomAnswer {
+        AtomAnswer {
+            pulled_in: true,
+            ..stands(path, item)
+        }
+    }
+
+    fn names(names: &[&str]) -> Vec<SelectionName> {
+        names
+            .iter()
+            .map(|name| name.parse().expect("the test's name is one"))
+            .collect()
+    }
+
     fn reload(item: &str, atoms: &[&str]) -> FiredHandler {
         FiredHandler {
             item: item.parse().expect("the test's path is one"),
@@ -361,7 +432,7 @@ mod tests {
     }
 
     #[test]
-    fn a_change_set_goes_on_the_wire_as_its_digest_its_answers_and_its_handlers() {
+    fn a_change_set_goes_on_the_wire_as_its_digest_its_selection_its_answers_and_its_handlers() {
         let change_set = ChangeSet::new(
             vec![changes("/etc/b", "web/b", b"new"), stands("/etc/a", "a")],
             vec![reload("web/b", &["file:/etc/b"])],
@@ -373,6 +444,8 @@ mod tests {
         let hex = digest.strip_prefix("sha256:").expect("the digest's form");
         assert_eq!(hex.len(), 64, "{digest}");
         assert!(hex.chars().all(|c| c.is_ascii_hexdigit()), "{digest}");
+        // A change set of the whole plan holds no name.
+        assert_eq!(wire["selection"], json!([]));
         // The answers stand in the order of their keys, whatever order
         // they were found in.
         assert_eq!(
@@ -382,6 +455,7 @@ mod tests {
                 "paths": ["a"],
                 "resource_type": "file",
                 "follows_a_change": false,
+                "pulled_in": false,
                 "answer": { "NoChange": {} },
             })
         );
@@ -407,17 +481,50 @@ mod tests {
     /// Each digest here was computed apart, by `sha256sum` over the text
     /// beside it.
     #[test]
-    fn the_digest_is_the_sha_256_of_the_answers_and_the_handlers_as_json() {
-        // {"answers":[],"handlers":[]}
+    fn the_digest_is_the_sha_256_of_the_selection_the_answers_and_the_handlers_as_json() {
+        // {"selection":[],"answers":[],"handlers":[]}
         assert_eq!(
             ChangeSet::new(vec![], vec![]).digest(),
-            "sha256:0d0b7f35dc22ca64f22e84a14565eb0825173398d4fa9e86fb5e5c10a23cf4f4"
+            "sha256:8b948c19d85ce0c91884ab8aa76d3d6ada1b4b99118529340522c17b932da70a"
         );
-        // {"answers":[{"atom":"file:/etc/a","paths":["a"],"resource_type":"file","follows_a_change":false,"answer":{"NoChange":{}}}],"handlers":[]}
+        // {"selection":[],"answers":[{"atom":"file:/etc/a","paths":["a"],"resource_type":"file","follows_a_change":false,"pulled_in":false,"answer":{"NoChange":{}}}],"handlers":[]}
         assert_eq!(
             ChangeSet::new(vec![stands("/etc/a", "a")], vec![]).digest(),
-            "sha256:4e1a2c78bd631710a0835f1ce15a0a1aca4605e6f2c3c4dcb9028fa3b02e348d"
+            "sha256:1c6244f056ed4f64c5acd6daeb3c9a743b68afef911144c7580b948430abb99b"
         );
+        // {"selection":["web"],"answers":[{"atom":"file:/etc/a","paths":["a"],"resource_type":"file","follows_a_change":false,"pulled_in":true,"answer":{"NoChange":{}}}],"handlers":[]}
+        assert_eq!(
+            ChangeSet::of_selection(names(&["web"]), vec![pulled_in("/etc/a", "a")], vec![])
+                .digest(),
+            "sha256:c25e7983756a211594afc8eb095b38d58ff3a6a0fc318a00c3f2eb7dcbd1e029"
+        );
+    }
+
+    /// A change set of a selection holds the selection's names, and marks
+    /// the answer of each atom that was pulled in.
+    #[test]
+    fn a_change_set_of_a_selection_holds_its_names_and_marks_what_was_pulled_in() {
+        let change_set = ChangeSet::of_selection(
+            names(&["b", "file:/etc/c", "b"]),
+            vec![changes("/etc/b", "b", b"new"), pulled_in("/etc/a", "a")],
+            vec![],
+        );
+
+        // The names stand in their order, each once, whatever order they
+        // were given in: a key before a path, though `b` is written
+        // before `file:/etc/c` as text.
+        assert_eq!(change_set.selection(), names(&["file:/etc/c", "b"]));
+        let wire = serde_json::to_value(&change_set).expect("a change set encodes");
+        assert_eq!(wire["selection"], json!(["file:/etc/c", "b"]));
+        assert_eq!(wire["answers"][0]["atom"], "file:/etc/a");
+        assert_eq!(wire["answers"][0]["pulled_in"], true);
+        assert_eq!(wire["answers"][1]["atom"], "file:/etc/b");
+        assert_eq!(wire["answers"][1]["pulled_in"], false);
+
+        let read: ChangeSet = serde_json::from_value(wire).expect("a change set decodes");
+        assert_eq!(read.digest(), change_set.digest());
+        assert_eq!(read.selection(), change_set.selection());
+        assert!(read.answers()[0].pulled_in && !read.answers()[1].pulled_in);
     }
 
     /// The third answer holds the atom's key, its paths and its resource
@@ -437,6 +544,7 @@ mod tests {
                 "paths": ["web/b"],
                 "resource_type": "file",
                 "follows_a_change": true,
+                "pulled_in": false,
                 "answer": { "Unknown": {} },
             }])
         );
@@ -503,6 +611,22 @@ mod tests {
                 ChangeSet::new(
                     vec![stands("/etc/a", "a"), changes("/etc/b", "b", b"new")],
                     vec![],
+                ),
+            ),
+            (
+                "a selection that covers the same atoms",
+                ChangeSet::of_selection(
+                    names(&["a", "b"]),
+                    vec![stands("/etc/a", "a"), changes("/etc/b", "b", b"new")],
+                    vec![reload("b", &["file:/etc/b"])],
+                ),
+            ),
+            (
+                "an atom that was pulled in",
+                ChangeSet::of_selection(
+                    names(&["b"]),
+                    vec![pulled_in("/etc/a", "a"), changes("/etc/b", "b", b"new")],
+                    vec![reload("b", &["file:/etc/b"])],
                 ),
             ),
         ];

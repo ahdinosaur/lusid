@@ -43,6 +43,7 @@ use lusid_apply_stdio::{AppUpdate, ChangeSet};
 use lusid_cmd::CommandError;
 use lusid_ctx::{Context, ContextError};
 use lusid_machine::Remote;
+use lusid_plan::SelectionName;
 use lusid_secrets::cli::{CliEnv as SecretsCliEnv, CliError as SecretsCliError, SecretsCommand};
 use lusid_secrets::{
     RecipientsError, ReencryptForTargetError, ReencryptedSecret, reencrypt_for_declared_machine,
@@ -134,17 +135,39 @@ pub struct ApprovalArgs {
     /// stops before the first operation of an epoch that is not as the
     /// change set holds it, as when the machine has moved since the
     /// preview. Refused beside --yes, which would approve what the change
-    /// set does not hold.
-    #[arg(long = "change-set", value_name = "FILE", conflicts_with = "yes")]
+    /// set does not hold, and beside --select: the apply covers what the
+    /// change set does, the selection of its preview included.
+    #[arg(long = "change-set", value_name = "FILE", conflicts_with_all = ["yes", "select"])]
     pub change_set: Option<PathBuf>,
+}
+
+/// The part of the plan an `apply` or a `preview` covers. Each takes it.
+/// With no `--select` a run covers the whole plan.
+#[derive(Args, Debug, Clone)]
+pub struct SelectArgs {
+    /// Cover only what NAME selects and what that requires. May be given
+    /// more than once.
+    ///
+    /// NAME is an atom's key, as `apt:curl`, or a path, as `web/nginx`. A
+    /// key names its atom. A path names the atoms of the item at it, or
+    /// every atom under the plan call at it. The run covers each atom a
+    /// name names and every atom those require, and probes and changes no
+    /// other: what depends on a selected atom is left out. A name that
+    /// names no atom of the plan fails the run before anything is probed.
+    #[arg(long = "select", value_name = "NAME")]
+    pub select: Vec<SelectionName>,
 }
 
 impl ApprovalArgs {
     /// What approves the apply these flags were given to, where the
-    /// terminal UI is there to ask in or not. A change set's file is read
-    /// here, so a file that holds none is refused before any machine is
-    /// reached.
-    async fn settle(self, use_tui: bool) -> Result<Approval, AppError> {
+    /// terminal UI is there to ask in or not, and `selection` is the
+    /// names `--select` gave. A change set's file is read here, so a file
+    /// that holds none is refused before any machine is reached.
+    async fn settle(
+        self,
+        use_tui: bool,
+        selection: Vec<SelectionName>,
+    ) -> Result<Approval, AppError> {
         let change_set = match self.change_set {
             Some(path) => match change_set::read(&path).await {
                 Ok(change_set) => Some(change_set),
@@ -152,7 +175,7 @@ impl ApprovalArgs {
             },
             None => None,
         };
-        approval(change_set, self.yes, use_tui)
+        approval(change_set, self.yes, use_tui, selection)
     }
 }
 
@@ -206,6 +229,8 @@ pub enum LocalCmd {
         #[command(flatten)]
         approval: ApprovalArgs,
         #[command(flatten)]
+        select: SelectArgs,
+        #[command(flatten)]
         output: OutputArgs,
     },
     #[doc = " Parse + validate the plan without probing or mutating state"]
@@ -225,6 +250,8 @@ pub enum LocalCmd {
     /// how the run ended.
     Preview {
         #[command(flatten)]
+        select: SelectArgs,
+        #[command(flatten)]
         output: OutputArgs,
     },
 }
@@ -238,6 +265,8 @@ pub enum RemoteCmd {
         machine_id: String,
         #[command(flatten)]
         approval: ApprovalArgs,
+        #[command(flatten)]
+        select: SelectArgs,
         #[command(flatten)]
         output: OutputArgs,
     },
@@ -265,6 +294,8 @@ pub enum RemoteCmd {
         #[arg(long = "machine")]
         machine_id: String,
         #[command(flatten)]
+        select: SelectArgs,
+        #[command(flatten)]
         output: OutputArgs,
     },
     Ssh {
@@ -282,6 +313,8 @@ pub enum DevCmd {
         machine_id: String,
         #[command(flatten)]
         approval: ApprovalArgs,
+        #[command(flatten)]
+        select: SelectArgs,
         #[command(flatten)]
         output: OutputArgs,
     },
@@ -308,6 +341,8 @@ pub enum DevCmd {
         #[doc = " Machine identifier"]
         #[arg(long = "machine")]
         machine_id: String,
+        #[command(flatten)]
+        select: SelectArgs,
         #[command(flatten)]
         output: OutputArgs,
     },
@@ -565,9 +600,13 @@ pub async fn run(cli: Cli, config: Config) -> Result<(), AppError> {
             MachinesCmd::List { json } => cmd_machines_list(config, json).await,
         },
         Cmd::Local { command } => match command {
-            LocalCmd::Apply { approval, output } => {
+            LocalCmd::Apply {
+                approval,
+                select,
+                output,
+            } => {
                 let renderer = pick(output);
-                let approval = approval.settle(renderer.is_tui()).await?;
+                let approval = approval.settle(renderer.is_tui(), select.select).await?;
                 let machine = config.local_machine()?;
                 cmd_local_apply(
                     config,
@@ -591,14 +630,16 @@ pub async fn run(cli: Cli, config: Config) -> Result<(), AppError> {
                 )
                 .await
             }
-            LocalCmd::Preview { output } => {
+            LocalCmd::Preview { select, output } => {
                 let machine = config.local_machine()?;
                 cmd_local_apply(
                     config,
                     machine,
                     secrets_dir,
                     identity_path,
-                    Mode::Preview,
+                    Mode::Preview {
+                        selection: select.select,
+                    },
                     pick_for_preview(output),
                 )
                 .await
@@ -608,10 +649,11 @@ pub async fn run(cli: Cli, config: Config) -> Result<(), AppError> {
             RemoteCmd::Apply {
                 machine_id,
                 approval,
+                select,
                 output,
             } => {
                 let renderer = pick(output);
-                let approval = approval.settle(renderer.is_tui()).await?;
+                let approval = approval.settle(renderer.is_tui(), select.select).await?;
                 cmd_remote_apply(
                     config,
                     machine_id,
@@ -633,13 +675,19 @@ pub async fn run(cli: Cli, config: Config) -> Result<(), AppError> {
                 )
                 .await
             }
-            RemoteCmd::Preview { machine_id, output } => {
+            RemoteCmd::Preview {
+                machine_id,
+                select,
+                output,
+            } => {
                 cmd_remote_apply(
                     config,
                     machine_id,
                     secrets_dir,
                     identity_path,
-                    Mode::Preview,
+                    Mode::Preview {
+                        selection: select.select,
+                    },
                     pick_for_preview(output),
                 )
                 .await
@@ -650,10 +698,11 @@ pub async fn run(cli: Cli, config: Config) -> Result<(), AppError> {
             DevCmd::Apply {
                 machine_id,
                 approval,
+                select,
                 output,
             } => {
                 let renderer = pick(output);
-                let approval = approval.settle(renderer.is_tui()).await?;
+                let approval = approval.settle(renderer.is_tui(), select.select).await?;
                 cmd_dev_apply(
                     config,
                     machine_id,
@@ -675,13 +724,19 @@ pub async fn run(cli: Cli, config: Config) -> Result<(), AppError> {
                 )
                 .await
             }
-            DevCmd::Preview { machine_id, output } => {
+            DevCmd::Preview {
+                machine_id,
+                select,
+                output,
+            } => {
                 cmd_dev_apply(
                     config,
                     machine_id,
                     secrets_dir,
                     identity_path,
-                    Mode::Preview,
+                    Mode::Preview {
+                        selection: select.select,
+                    },
                     pick_for_preview(output),
                 )
                 .await
@@ -754,14 +809,29 @@ fn resolve_identity_path_with_home(
 /// pair, and a caller that makes it approves no more than the change set
 /// holds.
 ///
+/// `selection` is the part of the plan an apply with no change set
+/// covers. A change set holds the selection of its own preview, so the
+/// command line refuses `--select` beside one.
+///
 /// With neither, an apply that would block on a per-epoch confirm nothing
 /// can display is refused: the plain log, `--json` and a pipe have no
 /// prompt. A parse and a preview never prompt, so neither calls this.
-fn approval(change_set: Option<ChangeSet>, yes: bool, use_tui: bool) -> Result<Approval, AppError> {
+fn approval(
+    change_set: Option<ChangeSet>,
+    yes: bool,
+    use_tui: bool,
+    selection: Vec<SelectionName>,
+) -> Result<Approval, AppError> {
     match (change_set, yes) {
-        (Some(change_set), _) => Ok(Approval::ChangeSet(change_set)),
-        (None, true) => Ok(Approval::Yes),
-        (None, false) if use_tui => Ok(Approval::Asked),
+        (Some(change_set), _) => {
+            debug_assert!(
+                selection.is_empty(),
+                "the command line refuses `--select` beside a change set"
+            );
+            Ok(Approval::ChangeSet(change_set))
+        }
+        (None, true) => Ok(Approval::Yes { selection }),
+        (None, false) if use_tui => Ok(Approval::Asked { selection }),
         (None, false) => Err(AppError::NeedsApproval),
     }
 }
@@ -1985,7 +2055,9 @@ mod tests {
             log: "info",
             params: None,
             mode: Mode::Apply {
-                approval: Approval::Yes,
+                approval: Approval::Yes {
+                    selection: Vec::new(),
+                },
             },
         }
     }
@@ -2065,7 +2137,9 @@ mod tests {
         let remote = remote_as("root");
         let mode = match label.rsplit(' ').next() {
             Some("parse") => Mode::Parse,
-            Some("preview") => Mode::Preview,
+            Some("preview") => Mode::Preview {
+                selection: Vec::new(),
+            },
             _ => job().mode,
         };
         let job = Job { mode, ..job() };
@@ -2403,7 +2477,9 @@ mod tests {
     async fn the_dev_and_the_remote_way_start_the_worker_in_its_preview_mode_as_the_local_way_does()
     {
         let job = Job {
-            mode: Mode::Preview,
+            mode: Mode::Preview {
+                selection: Vec::new(),
+            },
             ..job()
         };
 
@@ -2466,11 +2542,26 @@ mod tests {
         // The mode, then the worker's arguments after its log level, then
         // what a renderer calls the run.
         let apply = |approval| Mode::Apply { approval };
+        let whole = Vec::new;
         let cases = [
-            (apply(Approval::Asked), "", "local apply"),
-            (apply(Approval::Yes), " --yes", "local apply"),
+            (
+                apply(Approval::Asked { selection: whole() }),
+                "",
+                "local apply",
+            ),
+            (
+                apply(Approval::Yes { selection: whole() }),
+                " --yes",
+                "local apply",
+            ),
             (Mode::Parse, " --parse-only", "local parse"),
-            (Mode::Preview, " --preview", "local preview"),
+            (
+                Mode::Preview {
+                    selection: Vec::new(),
+                },
+                " --preview",
+                "local preview",
+            ),
         ];
         for (mode, flag, label) in cases {
             let job = Job { mode, ..job() };
@@ -2486,6 +2577,40 @@ mod tests {
             assert_eq!(job.label("local"), label, "{:?}", job.mode);
             // A run held to no change set has no file for a way to stage.
             assert_eq!(job.change_set_file().unwrap(), None, "{:?}", job.mode);
+        }
+    }
+
+    #[test]
+    fn a_job_hands_its_worker_each_name_of_its_selection_as_one_word() {
+        let selection: Vec<SelectionName> = ["web/nginx", "file:/etc/my motd"]
+            .iter()
+            .map(|name| name.parse().expect("the test's name is one"))
+            .collect();
+        let cases = [
+            (
+                Mode::Apply {
+                    approval: Approval::Yes {
+                        selection: selection.clone(),
+                    },
+                },
+                " --yes",
+            ),
+            (Mode::Preview { selection }, " --preview"),
+        ];
+        for (mode, flag) in cases {
+            let job = Job { mode, ..job() };
+            let command = job
+                .command("lusid-apply", "/plan.lusid", Vec::new(), None)
+                .unwrap();
+            assert_eq!(
+                command.shell_line(),
+                format!(
+                    "lusid-apply --root /project --plan /plan.lusid --log info{flag} \
+                     --select web/nginx --select 'file:/etc/my motd'"
+                ),
+                "{:?}",
+                job.mode
+            );
         }
     }
 
@@ -2741,14 +2866,25 @@ mod tests {
                 "a change set {}, --yes {yes}, a terminal UI {use_tui}",
                 change_set.is_some()
             );
-            let approved = match approval(change_set, yes, use_tui) {
-                Ok(Approval::Asked) => Some("asked"),
-                Ok(Approval::Yes) => Some("yes"),
+            let approved = match approval(change_set, yes, use_tui, Vec::new()) {
+                Ok(Approval::Asked { .. }) => Some("asked"),
+                Ok(Approval::Yes { .. }) => Some("yes"),
                 Ok(Approval::ChangeSet(_)) => Some("change set"),
                 Err(AppError::NeedsApproval) => None,
                 Err(other) => panic!("{case}: {other}"),
             };
             assert_eq!(approved, expected, "{case}");
         }
+    }
+
+    #[test]
+    fn an_apply_with_no_change_set_holds_the_selection_it_was_given() {
+        let selection: Vec<SelectionName> = vec!["web/nginx".parse().expect("a path")];
+
+        let yes = approval(None, true, false, selection.clone()).expect("--yes approves");
+        let asked = approval(None, false, true, selection.clone()).expect("the prompt approves");
+
+        assert!(matches!(yes, Approval::Yes { selection: held } if held == selection));
+        assert!(matches!(asked, Approval::Asked { selection: held } if held == selection));
     }
 }

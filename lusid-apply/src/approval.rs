@@ -5,13 +5,16 @@
 //! holds what each epoch finds against it ([`Approved::difference`],
 //! [`Approved::covers`]) before it asks for an operation of that epoch.
 //!
+//! A change set of a selection approves the part of the plan its names
+//! cover in the plan as it is now, and the run covers that part alone.
+//!
 //! Two changes are the same where they are written the same on the wire,
 //! which is what a change set's digest is computed over. So an approved
 //! change is one the person who approved it could have read, to the last
 //! field: a file's bytes before and after among them, a secret's by their
 //! length and hash.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use serde::Serialize;
@@ -19,13 +22,14 @@ use thiserror::Error;
 
 use lusid_apply_stdio::{Answer, AtomAnswer, ChangeSet, FiredHandler};
 use lusid_operation::Operation;
-use lusid_plan::{Atom, PlanPath, PlanTree};
+use lusid_plan::{Atom, NothingNamed, PlanPath, PlanTree, Selected, item_leaves};
 use lusid_resource::{AtomKey, ResourceChange};
 use lusid_tree::Tree;
 
 /// A change set that is of the run's plan: it answers for each atom of the
-/// plan and for no other, and each handler it holds is one the plan
-/// declares.
+/// plan that it covers and for no other, and each handler it holds is one
+/// the plan declares. It covers the whole plan, or the part its selection
+/// covers.
 #[derive(Debug)]
 pub(crate) struct Approved {
     answers: BTreeMap<AtomKey, AtomAnswer>,
@@ -38,13 +42,34 @@ pub(crate) struct Approved {
 /// order of the keys or the paths.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum OtherPlan {
-    /// The plan holds an atom that the change set has no answer for.
+    /// The plan holds an atom that the change set, which is of a whole
+    /// plan, has no answer for.
     #[error("the plan holds the atom {atom}, and the change set has no answer for it")]
     Unanswered { atom: AtomKey },
+
+    /// The change set's selection covers an atom in the plan as it is,
+    /// and the change set has no answer for it: a name names the atom, or
+    /// an atom a name names requires it.
+    #[error(
+        "the change set's selection covers the atom {atom} in the plan as it is, and the change set has no answer for it"
+    )]
+    UnansweredInSelection { atom: AtomKey },
 
     /// The change set answers for an atom that the plan does not hold.
     #[error("the change set answers for the atom {atom}, which the plan does not hold")]
     NoSuchAtom { atom: AtomKey },
+
+    /// The change set answers for an atom that its selection does not
+    /// cover in the plan as it is: no name names the atom, and no atom a
+    /// name names requires it.
+    #[error(
+        "the change set answers for the atom {atom}, which its selection does not cover in the plan as it is"
+    )]
+    NotCovered { atom: AtomKey },
+
+    /// A name of the change set's selection names no atom of the plan.
+    #[error("in the change set's selection, {0}")]
+    NothingNamed(#[source] NothingNamed),
 
     /// The items that declare an atom are not those the change set lists
     /// for it.
@@ -151,11 +176,22 @@ impl fmt::Display for Unapproved {
 
 impl Approved {
     /// `change_set` as the approval of a run of `tree`, where it is of
-    /// that plan.
-    pub(crate) fn of(change_set: &ChangeSet, tree: &PlanTree<Atom>) -> Result<Self, OtherPlan> {
-        let mut atoms = BTreeMap::new();
+    /// that plan. `cover` is the part of `tree` that the change set's
+    /// selection covers, and `None` for a change set of the whole plan.
+    pub(crate) fn of(
+        change_set: &ChangeSet,
+        tree: &PlanTree<Atom>,
+        cover: Option<&Selected>,
+    ) -> Result<Self, OtherPlan> {
+        let leaves = item_leaves(tree);
+        let held: BTreeSet<&AtomKey> = leaves.iter().map(|leaf| &leaf.node.key).collect();
+        let atoms: BTreeMap<&AtomKey, &Vec<PlanPath>> = leaves
+            .iter()
+            .filter(|leaf| cover.is_none_or(|cover| cover.covers(leaf.index)))
+            .map(|leaf| (&leaf.node.key, &leaf.node.paths))
+            .collect();
         let mut declared = BTreeMap::new();
-        read_plan(tree, &mut atoms, &mut declared);
+        read_handlers(tree, &mut declared);
 
         let answers: BTreeMap<AtomKey, AtomAnswer> = change_set
             .answers()
@@ -164,7 +200,13 @@ impl Approved {
             .collect();
         for (&key, &paths) in &atoms {
             match answers.get(key) {
-                None => return Err(OtherPlan::Unanswered { atom: key.clone() }),
+                None => {
+                    let atom = key.clone();
+                    return Err(match cover {
+                        None => OtherPlan::Unanswered { atom },
+                        Some(_) => OtherPlan::UnansweredInSelection { atom },
+                    });
+                }
                 Some(answer) if answer.paths != *paths => {
                     return Err(OtherPlan::OtherItems { atom: key.clone() });
                 }
@@ -172,7 +214,12 @@ impl Approved {
             }
         }
         if let Some(key) = answers.keys().find(|key| !atoms.contains_key(key)) {
-            return Err(OtherPlan::NoSuchAtom { atom: key.clone() });
+            let atom = key.clone();
+            return Err(if held.contains(key) {
+                OtherPlan::NotCovered { atom }
+            } else {
+                OtherPlan::NoSuchAtom { atom }
+            });
         }
 
         let handlers: BTreeMap<PlanPath, FiredHandler> = change_set
@@ -224,26 +271,19 @@ impl Approved {
     }
 }
 
-/// Read off `tree` each atom's key with its paths, and each item that has
-/// handlers with their operations.
-fn read_plan<'tree>(
+/// Read off `tree` each item that has handlers, with their operations.
+fn read_handlers<'tree>(
     tree: &'tree PlanTree<Atom>,
-    atoms: &mut BTreeMap<&'tree AtomKey, &'tree Vec<PlanPath>>,
     declared: &mut BTreeMap<&'tree PlanPath, &'tree Vec<Operation>>,
 ) {
-    match tree {
-        Tree::Leaf { node, .. } => {
-            atoms.insert(&node.key, &node.paths);
+    if let Tree::Branch { meta, children } = tree {
+        if let Some(item) = meta.item_path()
+            && !meta.handlers.is_empty()
+        {
+            declared.insert(item, &meta.handlers);
         }
-        Tree::Branch { meta, children } => {
-            if let Some(item) = meta.item_path()
-                && !meta.handlers.is_empty()
-            {
-                declared.insert(item, &meta.handlers);
-            }
-            for child in children {
-                read_plan(child, atoms, declared);
-            }
+        for child in children {
+            read_handlers(child, declared);
         }
     }
 }

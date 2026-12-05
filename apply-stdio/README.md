@@ -32,7 +32,7 @@ The examples below show the `event` alone.
 The first line of every stream is the version:
 
 ```json
-{"seq":0,"event":{"StreamVersion":{"version":9}}}
+{"seq":0,"event":{"StreamVersion":{"version":10}}}
 ```
 
 `version` is [`STREAM_VERSION`](src/lib.rs), a whole number. It goes up by
@@ -212,8 +212,8 @@ Outline:
      the run stopped on an error, at any step above, the first included: a
      plan that does not load ends the stream with this event, straight
      after the version.
-     `lusid-apply` exits 2 for the kind `Environment`, 3 for the kinds
-     `ChangeSet` and `Moved`, and 1 for every other.
+     `lusid-apply` exits 2 for the kinds `Environment` and `Selection`, 3
+     for the kinds `ChangeSet` and `Moved`, and 1 for every other.
 
    The error's `kind` is one of:
 
@@ -229,6 +229,7 @@ Outline:
    | `Operation` | An operation failed. `atoms` beside `kind` holds the keys of the atoms it ran for, in the tree's order, the ones sent `ResourceApplyFailed`. |
    | `ChangeSet` | The change set the run was to apply cannot be applied: its file cannot be read, it does not read as a change set whose digest is its content's, or it is of another plan. Nothing was probed. The message says which. |
    | `Moved` | What the run found at an epoch is not what its change set approved, so it stopped before that epoch's first op. The machine has moved since the preview, or one of the two things below. `resource_epoch` beside `kind` holds the epoch, zero-based, and `atoms` the keys of the atoms that are not as approved, each once, as in `{"kind":"Moved","resource_epoch":1,"atoms":["file:/etc/motd"],"message":"..."}`. First, in the epoch's order, the atoms of the epoch whose own change is not as approved. An atom is among them too where an earlier change of the run did other to it than the preview predicted, and where the preview could not probe it and it turned out to change. After them, the atoms whose changes fire an item's `on_change` that the change set does not hold for those atoms, item by item in the tree's order and by key within an item: such an atom's own change may be as approved, and may be of an earlier epoch, already applied. The message says which each is, of as many as it names. Epochs before it stay applied. |
+   | `Selection` | A name of the run's selection names no atom of the plan. `names` beside `kind` holds each such name as it is written, a key or a path, the keys before the paths, as in `{"kind":"Selection","names":["web/ngnix"],"message":"..."}`. Nothing was probed. |
    | `Environment` | The worker's own environment is wrong: its directories, the system, its parameters, or its pipes. |
 
    A plan error says where it is:
@@ -279,17 +280,25 @@ resource epochs / empty phases emit no event and consume no index.
 ## The change set
 
 A preview's stream holds one `ChangeSet` event, on the line before the
-final event: what the whole plan would change on the machine.
+final event: what the plan would change on the machine, or what the part
+of it that the run's selection covers would.
 
 ```json
-{"ChangeSet":{"digest":"sha256:8101967993583f7a...","answers":[...],"handlers":[...]}}
+{"ChangeSet":{"digest":"sha256:8101967993583f7a...","selection":[...],"answers":[...],"handlers":[...]}}
 ```
 
-`answers` holds one entry for every atom of the tree, in the order of the
-keys:
+`selection` holds the names of the run's selection, each as it is written,
+a key or a path, each once: `["apt:curl","web"]`. Every key comes first,
+in the order of the keys, then every path, in the order of the paths.
+It is empty for a preview of the whole plan. The change set covers each
+atom a name names and every atom those require.
+
+`answers` holds one entry for every atom the change set covers, in the
+order of the keys. Those are the atoms of the tree where `selection` is
+empty:
 
 ```json
-{"atom":"directory:/srv/data","paths":["data"],"resource_type":"directory","follows_a_change":false,"answer":{"Change":{"kind":"Added","change":{"Directory":{"Create":{"path":"/srv/data"}}}}}}
+{"atom":"directory:/srv/data","paths":["data"],"resource_type":"directory","follows_a_change":false,"pulled_in":false,"answer":{"Change":{"kind":"Added","change":{"Directory":{"Create":{"path":"/srv/data"}}}}}}
 ```
 
 - `atom` is the atom's key and `paths` its paths, as the tree holds them.
@@ -306,6 +315,10 @@ keys:
   direction. It is `true` of every atom of such an epoch, whether or not
   the atom requires what would change. Where it is `false`, the answer is
   what an apply would find on a machine nothing else has moved.
+- `pulled_in` says whether the atom is covered only because another
+  requires it: no name of `selection` names it, and an atom that a name
+  names requires it, directly or through other atoms. It is `false` of
+  every atom where `selection` is empty.
 
 `handlers` holds one entry for each plan item whose `on_change` would
 fire, in the order of the items' paths. An item none of whose atoms would
@@ -325,11 +338,12 @@ An atom that is unknown fires nothing here: whether its item's handlers fire is 
   one epoch run once.
 
 `digest` names the change set, as `sha256:` and 64 hex digits. It is a
-function of `answers` and `handlers` and of nothing else: two previews
-that found the same give one digest, and it differs where the answer of
-any atom differs, or any handler. It is the SHA-256 of the JSON object
-`{"answers":[...],"handlers":[...]}`, written with no space between its
-parts, as [`ChangeSet`](src/change_set.rs) writes it.
+function of `selection`, `answers` and `handlers` and of nothing else: two
+previews of one selection that found the same give one digest, and it
+differs where a name differs, the answer of any atom, or any handler. It
+is the SHA-256 of the JSON object
+`{"selection":[...],"answers":[...],"handlers":[...]}`, written with no
+space between its parts, as [`ChangeSet`](src/change_set.rs) writes it.
 
 A `ChangeSet` is checked as it is read: one whose digest is not that of
 what it holds does not read, and nor does one that answers twice for an

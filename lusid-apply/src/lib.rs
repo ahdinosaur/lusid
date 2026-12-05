@@ -10,6 +10,10 @@
 //! held to such a change set ([`Approval::ChangeSet`]): it then asks
 //! nothing, and does what the change set holds or stops.
 //!
+//! An apply and a preview may be given a selection, a list of names, and
+//! then cover the atoms it names and every atom those require, and probe
+//! and change no other (`lusid_plan::select`).
+//!
 //! Stdout is reserved for the newline-delimited [`AppUpdate`] protocol;
 //! human-facing output goes to stderr via `tracing`. The stream's first
 //! line is its version, [`AppUpdate::StreamVersion`], every line carries a
@@ -29,8 +33,9 @@ use lusid_ctx::{Context, ContextError};
 use lusid_operation::{Operation, OperationApplyError};
 use lusid_params::ParamsContext;
 use lusid_plan::{
-    self, Atom, KeyConflict, MergeCycle, MergeError, PlanError, PlanId, PlanMeta, PlanNodeId,
-    PlanPath, PlanTree, SubItemScope, map_plan_subitems, merge_atoms, plan,
+    self, Atom, KeyConflict, MergeCycle, MergeError, NothingNamed, PlanError, PlanId, PlanMeta,
+    PlanNodeId, PlanPath, PlanTree, Selected, SelectionName, SubItemScope, map_plan_subitems,
+    merge_atoms, plan, select,
 };
 use lusid_resource::{
     AtomKey, HostPathValidationError, Resource, ResourcePrepareError, ResourceStateError,
@@ -90,10 +95,13 @@ pub enum Mode {
 
     /// Probe every atom of every epoch and change nothing: no ask and no
     /// operation. The run ends by sending [`AppUpdate::ChangeSet`], what
-    /// the whole plan would change. An atom is probed before any change is
+    /// the plan would change. An atom is probed before any change is
     /// made, so the answer for one in an epoch that follows a change is a
     /// prediction from what is there now.
-    Preview,
+    ///
+    /// `selection` is the names of the part of the plan to cover, and
+    /// empty for the whole plan: see [`Approval::Asked`].
+    Preview { selection: Vec<SelectionName> },
 
     /// Stop after planning and validation: parse the plan, expand resource
     /// params, validate host-paths, build the atoms tree, hold that atoms
@@ -113,11 +121,17 @@ pub enum Approval {
     /// [`AppUpdate::EpochReady`] before the operations of each epoch that
     /// has any, and reads one line of [`AckAction`] JSON from stdin: a yes
     /// approves what that event showed.
-    Asked,
+    ///
+    /// `selection` is the names of the part of the plan to cover, and
+    /// empty for the whole plan. With a name the run covers each atom a
+    /// name names and every atom those require, and probes and changes no
+    /// other. A name that names no atom fails the run before any probe
+    /// ([`ApplyError::Selection`]).
+    Asked { selection: Vec<SelectionName> },
 
     /// Each epoch as it comes, unseen: every ask is answered `Apply`, and
-    /// no line is read.
-    Yes,
+    /// no line is read. `selection` is as [`Asked`](Self::Asked) has it.
+    Yes { selection: Vec<SelectionName> },
 
     /// The change set in this file, which a preview of the same plan gave:
     /// the value of its [`AppUpdate::ChangeSet`] event, as JSON. It
@@ -125,6 +139,10 @@ pub enum Approval {
     /// reads nothing from stdin. It applies each epoch that it finds as
     /// the change set holds it, and stops before the first operation of
     /// one that it does not.
+    ///
+    /// It takes no selection: the run covers what the change set does,
+    /// the whole plan or the part the selection of its preview covers in
+    /// the plan as it is now.
     ChangeSet(PathBuf),
 }
 
@@ -214,6 +232,11 @@ pub enum ApplyError {
 
     #[error("resource preparation failed: {0}")]
     ResourcePrepare(#[from] ResourcePrepareError),
+
+    /// A name of the run's selection names no atom of the plan. Raised
+    /// once the plan has its epochs, before any probe.
+    #[error("{0}; nothing was probed")]
+    Selection(#[from] NothingNamed),
 
     /// Operator rejected the per-epoch confirm prompt (sent `{"action": "abort"}`),
     /// or stdin closed / produced a malformed ack. The producer treats any of
@@ -368,7 +391,8 @@ pub async fn apply(options: ApplyOptions) -> Result<(), ApplyError> {
 /// `Ok` holds whether the run changed anything. Kept as an exhaustive
 /// `match` so a new error variant is given its kind on purpose. The kinds
 /// follow the exit codes (`exit_code` in `main.rs`): `Environment` is every
-/// error that exits 2, and an abort is no failure.
+/// error that exits 2 but a selection that names nothing, which has a kind
+/// of its own, and an abort is no failure.
 ///
 /// A plan error says where it is. `plan_id` is the plan the run was given,
 /// and `read_source` returns the text of the plan file a span names, which
@@ -418,6 +442,9 @@ fn run_ending(
         ApplyError::Secrets(_) => RunErrorKind::Secrets,
         ApplyError::HostPathValidation(_) => RunErrorKind::HostPath,
         ApplyError::ResourcePrepare(_) => RunErrorKind::ResourcePrepare,
+        ApplyError::Selection(nothing_named) => RunErrorKind::Selection {
+            names: nothing_named.names.clone(),
+        },
         ApplyError::ResourceState { atom, .. } => RunErrorKind::Probe { atom: atom.clone() },
         ApplyError::OperationApply { atoms, .. } => RunErrorKind::Operation {
             atoms: atoms.clone(),
@@ -720,31 +747,45 @@ async fn run(options: ApplyOptions) -> Result<bool, ApplyError> {
         .collect();
 
     // A preview asks nothing, and so does an apply held to a change set,
-    // so neither ever reads an answer.
-    let (writes, yes) = match mode {
+    // so neither ever reads an answer. `cover` is the part of the plan
+    // the run covers: what its selection covers, or its change set's.
+    let (writes, yes, cover) = match mode {
         Mode::ParseOnly => {
             info!("parse-only: skipping per-epoch apply loop");
             return Ok(false);
         }
         Mode::Apply {
-            approval: Approval::Asked,
-        } => (Writes::Asked, false),
+            approval: Approval::Asked { selection },
+        } => (
+            Writes::Asked,
+            false,
+            covered(&atoms, &requires, &selection)?,
+        ),
         Mode::Apply {
-            approval: Approval::Yes,
-        } => (Writes::Asked, true),
+            approval: Approval::Yes { selection },
+        } => (Writes::Asked, true, covered(&atoms, &requires, &selection)?),
         Mode::Apply {
             approval: Approval::ChangeSet(path),
-        } => match read_approved(&path, &atoms).await {
-            Ok(approved) => (Writes::Approved(approved), false),
+        } => match read_approved(&path, &atoms, &requires).await {
+            Ok((approved, cover)) => (Writes::Approved(approved), false, cover),
             Err(reason) => return Err(ApplyError::ChangeSet { path, reason }),
         },
-        Mode::Preview => (Writes::Off, false),
+        Mode::Preview { selection } => {
+            (Writes::Off, false, covered(&atoms, &requires, &selection)?)
+        }
     };
     let previews = matches!(writes, Writes::Off);
+    if let Some(cover) = &cover {
+        info!(
+            named = cover.named().len(),
+            pulled_in = cover.pulled_in().len(),
+            "covering the atoms the selection names and those they require, and no other"
+        );
+    }
 
     // From here the core decides and the driver does. The plan is loaded
     // and planned, so nothing below reads a plan file.
-    let (run, opening) = Run::start(atoms, atom_epochs, requires, writes);
+    let (run, opening) = Run::start(atoms, atom_epochs, requires, cover, writes);
     // Per-epoch confirm: a reader over stdin that produces one [`AckAction`]
     // per `EpochReady`. With `yes` no line is read.
     let mut ack_reader = AckReader::new(yes);
@@ -797,17 +838,41 @@ async fn run(options: ApplyOptions) -> Result<bool, ApplyError> {
     }
 }
 
-/// Read the change set at `path` as the approval of a run of `atoms`. A
-/// change set reads only where its digest is that of what it holds, and
-/// approves only the plan it was made of.
-async fn read_approved(path: &Path, atoms: &PlanTree<Atom>) -> Result<Approved, ChangeSetRefusal> {
+/// The part of `atoms` that the names of `selection` cover, by the edges
+/// `requires` holds, and `None` for no name, which is the whole plan.
+fn covered(
+    atoms: &PlanTree<Atom>,
+    requires: &HashMap<usize, BTreeSet<usize>>,
+    selection: &[SelectionName],
+) -> Result<Option<Selected>, NothingNamed> {
+    if selection.is_empty() {
+        return Ok(None);
+    }
+    select(atoms, requires, selection).map(Some)
+}
+
+/// Read the change set at `path` as the approval of a run of `atoms`,
+/// whose edges `requires` holds. A change set reads only where its digest
+/// is that of what it holds, and approves only the plan it was made of.
+/// It is returned with the part of the plan it covers: what its selection
+/// covers in `atoms`, and `None` for a change set of the whole plan.
+async fn read_approved(
+    path: &Path,
+    atoms: &PlanTree<Atom>,
+    requires: &HashMap<usize, BTreeSet<usize>>,
+) -> Result<(Approved, Option<Selected>), ChangeSetRefusal> {
     let written = tokio::fs::read(path)
         .await
         .map_err(ChangeSetRefusal::Unread)?;
     let change_set: ChangeSet =
         serde_json::from_slice(&written).map_err(ChangeSetRefusal::Unparsed)?;
     info!(digest = change_set.digest(), "applying a change set");
-    Approved::of(&change_set, atoms).map_err(ChangeSetRefusal::OtherPlan)
+    let cover = covered(atoms, requires, change_set.selection()).map_err(|nothing_named| {
+        ChangeSetRefusal::OtherPlan(OtherPlan::NothingNamed(nothing_named))
+    })?;
+    let approved =
+        Approved::of(&change_set, atoms, cover.as_ref()).map_err(ChangeSetRefusal::OtherPlan)?;
+    Ok((approved, cover))
 }
 
 /// Why an operation did not run to a good end, as the driver tells the
@@ -1395,6 +1460,16 @@ mod tests {
                 },
                 RunErrorKind::Operation {
                     atoms: vec![AtomKey::new("apt", "curl"), AtomKey::new("apt", "vim")],
+                },
+            ),
+            (
+                NothingNamed {
+                    names: vec!["web/nginx".parse().expect("a path")],
+                    types: vec!["apt".into()],
+                }
+                .into(),
+                RunErrorKind::Selection {
+                    names: vec!["web/nginx".parse().expect("a path")],
                 },
             ),
             (

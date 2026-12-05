@@ -68,6 +68,41 @@ When a `requires:` references the id of a nested plan (a `module: "./other.lusid
   requires: ["web"]    # waits for every resource in web-stack.lusid
 ```
 
+## What a selection covers
+
+An apply or a preview may be told to cover a part of the plan, with [`--select`](../reference/cli.md#selecting-a-part-of-a-plan). A selection is a list of names, each an atom's [key](../reference/resources.md#keys) or a [path](../reference/plan-syntax.md#paths). The run covers each atom a name selects, and every atom a covered atom requires, however far back. It covers nothing else.
+
+```yaml
+- module: "@resource/apt"
+  id: "install-nginx"
+  params: { package: "nginx" }
+
+- module: "@resource/file"
+  id: "write-config"
+  params: { path: "/etc/nginx/nginx.conf", source: "./nginx.conf", state: "sourced" }
+  requires: ["install-nginx"]
+
+- module: "@resource/systemd"
+  id: "start-nginx"
+  params: { name: "nginx", enabled: true, active: true }
+  requires: ["write-config"]
+```
+
+`--select write-config` covers the config file and the package it requires. It leaves the service out, though the service requires the config: a selection goes to what an atom requires, never to what requires it. To cover the service too, select it: `--select start-nginx` covers all three.
+
+What a covered atom requires is every edge the epochs are computed from:
+
+- An item's `requires`, and another item's `required_by` that names it.
+- A `requires` on a nested plan, which is every atom under that plan call.
+- The order inside an item: a file's `mode` requires its content. So the key `file.mode:/etc/motd` covers the file's content too, and the key `file:/etc/motd` leaves the mode out. The item's path selects both.
+- For an atom that [two items declare](#one-thing-declared-twice), what either item requires, whichever path selected the atom.
+
+An atom that is left out is neither probed nor changed. The epochs are those of the whole plan, without the atoms that are left out, so a covered atom is probed and changed in the order a whole run would give it.
+
+An item's `on_change` hooks fire as in a whole run, for the atoms that are covered: when one of them changes. The hooks of an item whose atoms are all left out never fire, and nothing is pulled in for a hook's sake. An atom that two items declare fires the hooks of both when it changes.
+
+A selection is worked out from the plan alone, before anything is probed: the tree of atoms, their edges and the names. So a preview of a selection and an apply of the same selection over the same plan cover the same atoms, and a name that selects nothing is refused before the machine is read.
+
 ## `on_change` hooks
 
 A resource can declare operations to run when it changes. The classic case: edit a config file, reload the service.

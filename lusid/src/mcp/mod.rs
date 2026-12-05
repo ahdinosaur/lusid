@@ -260,7 +260,9 @@ impl Server {
         let mode = match extent {
             Extent::Parse => Mode::Parse,
             Extent::FirstAsk => Mode::Apply {
-                approval: Approval::Asked,
+                approval: Approval::Asked {
+                    selection: Vec::new(),
+                },
             },
         };
         let result = match via {

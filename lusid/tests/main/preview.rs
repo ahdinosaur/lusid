@@ -40,7 +40,7 @@ setup: (params, system) =>
 
 /// The plain log's line for each atom that would change, without its tag,
 /// in the log's order.
-fn would_change(run: &Run) -> Vec<&str> {
+pub(crate) fn would_change(run: &Run) -> Vec<&str> {
     run.stderr
         .lines()
         .filter_map(|line| line.strip_prefix("[would change] "))
@@ -69,7 +69,7 @@ fn is_a_digest(digest: &str) -> bool {
 
 /// The change set in the stream `run` wrote on stdout: its one `ChangeSet`
 /// event, which stands just before the final event.
-fn change_set(run: &Run) -> ChangeSet {
+pub(crate) fn change_set(run: &Run) -> ChangeSet {
     let mut events = events(run);
     events.pop();
     let Some(AppUpdate::ChangeSet(change_set)) = events.pop() else {
@@ -260,7 +260,7 @@ fn program_then_command(is_installed: &str) -> ScratchProject {
 }
 
 /// The answer of `change_set` for the atom of `key`.
-fn answer_for<'set>(change_set: &'set ChangeSet, key: &str) -> &'set AtomAnswer {
+pub(crate) fn answer_for<'set>(change_set: &'set ChangeSet, key: &str) -> &'set AtomAnswer {
     let mut answers = change_set.answers().iter();
     answers
         .find(|answer| answer.atom.to_string() == key)

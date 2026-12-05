@@ -36,6 +36,7 @@ mod model;
 mod operation;
 mod path;
 mod resource;
+mod select;
 mod tree;
 
 pub use crate::atom::Atom;
@@ -43,6 +44,7 @@ pub use crate::conflict::{ItemPlace, KeyConflict, atoms_by_key, check_keys};
 pub use crate::id::{PlanId, PlanNodeId, SubItemScope};
 pub use crate::merge::{MergeCycle, MergeError, merge_atoms};
 pub use crate::path::{ItemId, ItemIdError, PlanPath, PlanPathError};
+pub use crate::select::{NothingNamed, Selected, SelectionName, SelectionNameError, select};
 pub use crate::tree::*;
 use crate::{
     eval::{EvalError, evaluate},

@@ -14,6 +14,7 @@ use lusid_apply_stdio::{
     Answer, AppUpdate, AppView, ChangeKind, ChangeSet, LeafState, Phase, RunEnding, RunErrorKind,
     StreamError, StreamReader,
 };
+use lusid_plan::SelectionName;
 use lusid_render::Render;
 use lusid_resource::AtomKey;
 use lusid_tree::Tree;
@@ -242,6 +243,13 @@ pub(crate) fn digest(update: &AppUpdate, app: &AppView) -> Option<String> {
 /// whose `on_change` handlers would fire has a `[would fire]` line: the
 /// item's path, its operations as the plan declares them, and the atoms
 /// whose change fires them, each named as every line names one.
+///
+/// The change set of a selection counts the atoms it covers, and has a
+/// `[selection]` line after its first: the selection's names, how many
+/// atoms they name, how many were pulled in, and how many atoms the plan
+/// has. `pulled in` then marks the line of each atom that no name names,
+/// which is covered because a selected atom requires it, and such an atom
+/// that would not change has a `[pulled in]` line, at its key's place.
 fn change_set_lines(change_set: &ChangeSet, app: &AppView) -> String {
     let answers = change_set.answers();
     let handlers = change_set.handlers();
@@ -256,13 +264,23 @@ fn change_set_lines(change_set: &ChangeSet, app: &AppView) -> String {
         answers.len(),
         handlers.len(),
     )];
+    lines.extend(selection_line(change_set, app));
     for answer in answers {
         let (kind, change) = match &answer.answer {
-            Answer::NoChange {} => continue,
+            Answer::NoChange {} => {
+                if answer.pulled_in {
+                    lines.push(format!(
+                        "[pulled in] {}: would not change",
+                        atom_name(app, &answer.atom),
+                    ));
+                }
+                continue;
+            }
             Answer::Change { kind, change } => (kind, change),
             Answer::Unknown {} => {
+                let pulled_in = if answer.pulled_in { "pulled in, " } else { "" };
                 lines.push(format!(
-                    "[unknown] {}: cannot be probed until what it requires is applied",
+                    "[unknown] {}: {pulled_in}cannot be probed until what it requires is applied",
                     atom_name(app, &answer.atom),
                 ));
                 continue;
@@ -278,8 +296,9 @@ fn change_set_lines(change_set: &ChangeSet, app: &AppView) -> String {
         } else {
             ""
         };
+        let pulled_in = if answer.pulled_in { ", pulled in" } else { "" };
         lines.push(format!(
-            "[would change] {}: {kind}{follows}: {}",
+            "[would change] {}: {kind}{follows}{pulled_in}: {}",
             atom_name(app, &answer.atom),
             change.render().to_plain_string()
         ));
@@ -303,6 +322,27 @@ fn change_set_lines(change_set: &ChangeSet, app: &AppView) -> String {
         ));
     }
     lines.join("\n")
+}
+
+/// The `[selection]` line of the change set of a selection, and `None` for
+/// a change set of the whole plan.
+fn selection_line(change_set: &ChangeSet, app: &AppView) -> Option<String> {
+    let selection = change_set.selection();
+    if selection.is_empty() {
+        return None;
+    }
+    let names: Vec<String> = selection.iter().map(SelectionName::to_string).collect();
+    let answers = change_set.answers();
+    let pulled_in = answers.iter().filter(|answer| answer.pulled_in).count();
+    let of_the_plan = match &app.resources {
+        Some(tree) => format!(", of the plan's {}", tree.leaves().count()),
+        None => String::new(),
+    };
+    Some(format!(
+        "[selection] {}: {} atom(s) selected and {pulled_in} pulled in{of_the_plan}",
+        names.join(", "),
+        answers.len() - pulled_in,
+    ))
 }
 
 /// How many atoms `change_set` says would change.
@@ -725,6 +765,53 @@ mod tests {
                 "[would change] file:/a FilePresent(/a): added: Apt::Install(nginx)",
                 "[would change] file:/c FilePresent(/c): removed, follows a change: Group::Delete(name = web)",
                 "[would fire] web/conf: Systemd::Reload(nginx), on a change of file:/a FilePresent(/a), file:/c FilePresent(/c)",
+            ]
+        );
+    }
+
+    /// The change set of a selection says what was selected and marks
+    /// each atom that was pulled in, one that would not change included.
+    #[test]
+    fn digest_change_set_of_a_selection_gives_its_names_and_marks_what_was_pulled_in() {
+        let pulled_in = |answer: AtomAnswer| AtomAnswer {
+            pulled_in: true,
+            ..answer
+        };
+        let change_set = ChangeSet::of_selection(
+            vec![
+                "web".parse().expect("a path"),
+                SelectionName::Key(key("/c")),
+            ],
+            vec![
+                pulled_in(answer("/a", false, Some(install_nginx()))),
+                pulled_in(answer("/b", false, None)),
+                answer("/c", true, Some(install_nginx())),
+            ],
+            vec![],
+        );
+        let digest_of_set = change_set.digest().to_string();
+        let tree = PlanTree::Branch {
+            meta: PlanMeta::default(),
+            children: ["/a", "/b", "/c", "/d"].map(resource_leaf).into(),
+        };
+        let app = folded(vec![
+            AppUpdate::ResourcesStart {},
+            AppUpdate::ResourcesNode { tree },
+        ]);
+
+        let lines = digest(&AppUpdate::ChangeSet(change_set), &app).unwrap();
+
+        assert_eq!(
+            lines.lines().collect::<Vec<_>>(),
+            [
+                format!(
+                    "[change set] {digest_of_set}: 2 of 3 atom(s) would change, 0 handler(s) would fire"
+                )
+                .as_str(),
+                "[selection] file:/c, web: 1 atom(s) selected and 2 pulled in, of the plan's 4",
+                "[would change] file:/a FilePresent(/a): added, pulled in: Apt::Install(nginx)",
+                "[pulled in] file:/b FilePresent(/b): would not change",
+                "[would change] file:/c FilePresent(/c): added, follows a change: Apt::Install(nginx)",
             ]
         );
     }

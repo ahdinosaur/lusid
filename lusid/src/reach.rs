@@ -16,6 +16,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 
 use lusid_apply_stdio::ChangeSet;
 use lusid_cmd::Command;
+use lusid_plan::SelectionName;
 use lusid_ssh::{Ssh, SshVolume};
 
 use crate::tui::TuiError;
@@ -23,18 +24,25 @@ use crate::worker::{WorkerEnd, WorkerFailure};
 use crate::{AppError, Renderer, render};
 
 /// What approves the operations of an apply.
+///
+/// An apply that is held to no change set holds a `selection`: the names
+/// of the part of the plan the run covers, each as `--select` gave it,
+/// and none for the whole plan. The worker covers the atoms the names
+/// name and every atom those require, and probes and changes no other.
 #[derive(Debug, Clone)]
 pub(crate) enum Approval {
     /// The worker asks before each epoch that has something to do, and
     /// whoever reads its stream answers.
-    Asked,
+    Asked { selection: Vec<SelectionName> },
 
     /// The worker answers each ask itself, unseen: `--yes`.
-    Yes,
+    Yes { selection: Vec<SelectionName> },
 
     /// The change set a preview gave, which was approved whole. The worker
     /// asks nothing: it applies each epoch it finds as the change set
     /// holds it, and stops before the first operation of one that is not.
+    /// It takes no selection: the change set holds that of its own
+    /// preview, and the run covers the same part.
     ChangeSet(ChangeSet),
 }
 
@@ -49,8 +57,26 @@ pub(crate) enum Mode {
     Parse,
 
     /// Probe every atom and change nothing: the worker's preview, whose
-    /// stream holds the change set. It asks nothing.
-    Preview,
+    /// stream holds the change set. It asks nothing. `selection` is as an
+    /// [`Approval`] has it.
+    Preview { selection: Vec<SelectionName> },
+}
+
+impl Mode {
+    /// The names of the part of the plan the run covers, and none for the
+    /// whole plan.
+    fn selection(&self) -> &[SelectionName] {
+        match self {
+            Mode::Apply {
+                approval: Approval::Asked { selection } | Approval::Yes { selection },
+            }
+            | Mode::Preview { selection } => selection,
+            Mode::Apply {
+                approval: Approval::ChangeSet(_),
+            }
+            | Mode::Parse => &[],
+        }
+    }
 }
 
 /// What one run asks of its worker, the same whatever the way in.
@@ -85,7 +111,7 @@ impl Job<'_> {
         let verb = match self.mode {
             Mode::Apply { .. } => "apply",
             Mode::Parse => "parse",
-            Mode::Preview => "preview",
+            Mode::Preview { .. } => "preview",
         };
         format!("{way} {verb}")
     }
@@ -102,10 +128,10 @@ impl Job<'_> {
                 .map(Some)
                 .map_err(AppError::ChangeSetToJson),
             Mode::Apply {
-                approval: Approval::Asked | Approval::Yes,
+                approval: Approval::Asked { .. } | Approval::Yes { .. },
             }
             | Mode::Parse
-            | Mode::Preview => Ok(None),
+            | Mode::Preview { .. } => Ok(None),
         }
     }
 
@@ -118,6 +144,8 @@ impl Job<'_> {
     ///
     /// An apply held to a change set that the way staged nowhere is
     /// refused: its worker would be started with no approval, and ask.
+    ///
+    /// Each name of the run's selection is handed on as `--select <name>`.
     pub fn command(
         &self,
         worker: impl Into<OsString>,
@@ -146,10 +174,10 @@ impl Job<'_> {
         );
         match &self.mode {
             Mode::Apply {
-                approval: Approval::Asked,
+                approval: Approval::Asked { .. },
             } => {}
             Mode::Apply {
-                approval: Approval::Yes,
+                approval: Approval::Yes { .. },
             } => args.push("--yes".to_owned()),
             Mode::Apply {
                 approval: Approval::ChangeSet(_),
@@ -159,7 +187,12 @@ impl Job<'_> {
                 args.push(staged.to_owned());
             }
             Mode::Parse => args.push("--parse-only".to_owned()),
-            Mode::Preview => args.push("--preview".to_owned()),
+            Mode::Preview { .. } => args.push("--preview".to_owned()),
+        }
+        // Each name is one word, passed on as it was given.
+        for name in self.mode.selection() {
+            args.push("--select".to_owned());
+            args.push(name.to_string());
         }
         if let Some(params) = self.params {
             args.push("--params".to_owned());
