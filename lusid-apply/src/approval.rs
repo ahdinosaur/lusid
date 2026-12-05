@@ -8,18 +8,17 @@
 //! A change set of a selection approves the part of the plan its names
 //! cover in the plan as it is now, and the run covers that part alone.
 //!
-//! Two changes are the same where they are written the same on the wire,
-//! which is what a change set's digest is computed over. So an approved
+//! Two changes are the same where they are written the same on the wire
+//! ([`written_alike`]), which is what a change set's digest is computed over. So an approved
 //! change is one the person who approved it could have read, to the last
 //! field: a file's bytes before and after among them, a secret's by their
 //! length and hash.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use serde::Serialize;
 use thiserror::Error;
 
-use lusid_apply_stdio::{Answer, AtomAnswer, ChangeSet, Difference, FiredHandler};
+use lusid_apply_stdio::{Answer, AtomAnswer, ChangeSet, Difference, FiredHandler, written_alike};
 use lusid_operation::Operation;
 use lusid_plan::{Atom, NothingNamed, PlanPath, PlanTree, Selected, item_leaves};
 use lusid_resource::{AtomKey, ResourceChange};
@@ -194,14 +193,5 @@ fn read_handlers<'tree>(
         for child in children {
             read_handlers(child, declared);
         }
-    }
-}
-
-/// Whether two values are written the same on the wire. A value that
-/// cannot be written is like no other.
-fn written_alike<T: Serialize + ?Sized>(one: &T, other: &T) -> bool {
-    match (serde_json::to_value(one), serde_json::to_value(other)) {
-        (Ok(one), Ok(other)) => one == other,
-        _ => false,
     }
 }

@@ -33,6 +33,7 @@ What the TUI draws of any run, a preview's or an apply's:
 - The header's `epoch K/N` of a failed run is the epoch it failed in: that of the atom or the operation the stream last named at work before the final event, in a probe, a change or an operation. The atoms a failed operation was run for are named after it, and may be of an earlier epoch, as the atom that fired a handler is, so they do not move the label. A run that failed before it named one keeps the label it had.
 - The detail of a plan item lists each atom it declares. An atom that several items declare stands once in the tree, under the first of them, and is listed in the detail of each.
 - An entry of `requires` that is a key reads as the key, as `apt:curl`.
+- An apply held to a change set that stopped short of it has a pane above the pages that says why: `Stop` reads the three endings a fresh preview mends off the final event, a change set that was refused, an epoch that is not as approved and a run that needs approval. It holds the worker's reason for the first, and for the other two each difference as `Unapproved` writes it, with one line more under a difference on an answer that was no prediction. The pane is sized to hold its whole text (`wrapped_rows`), and where the differences do not all fit half of the screen it names as many as fit and counts the rest.
 
 ### A preview's screen
 
@@ -43,6 +44,7 @@ The TUI draws a preview on the pages it draws an apply on. What it adds, it read
 - `would fire`, with the operations, on the row of each plan item whose handlers would fire.
 - The header reads `preview ended`, with how many atoms would change and how many are unknown.
 - When the change set comes, follow-mode ends and the selection goes back to the top of the tree.
+- A preview made after an apply stopped is read against the change set that apply was held to (`TuiApp::approved`), once, as its own change set comes: `ChangeSetDiff::between` in [`apply-stdio`](../apply-stdio/README.md#the-change-set). The pane counts what differs and names what the approved change set alone holds (`since_approved`). The Tree page marks each row that differs with what was approved for it, and shows those rows alone until `d` (`Differing`).
 
 [The CLI reference](../docs/reference/cli.md#preview) says what a person sees.
 
@@ -57,6 +59,8 @@ The TUI draws a preview on the pages it draws an apply on. What it adds, it read
 - The apply's `Approval::ChangeSet` holds the change set the fold kept, so the one the screen showed is the one the worker is held to. It is watched, and it is named `the preview shown before this apply`, since no file holds it.
 - `tui` takes the terminal for one run and gives it back at the run's end. So between the two runs lusid's own log lines show, and Ctrl-C raises its signal.
 - A no, or a screen left before a yes, is `AppError::NotApproved`, and lusid exits `130`.
+- The apply's screen offers a fresh preview once its run has stopped short of its change set and its worker has ended (`TuiApp::offered`). On a yes the flow starts over, and hands the next preview's screen the change set the apply was held to. So the two runs are a loop, taken for as long as an apply stops and the operator says yes.
+- The flow goes round only over the worker's own exit. An apply that failed any other way ends the command, whatever the operator answered.
 
 ## Reaching a machine
 

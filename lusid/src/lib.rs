@@ -8,8 +8,10 @@
 //! On a terminal `lusid apply` runs two workers, one after the other: a
 //! preview, which the terminal UI shows whole and asks about once, and on a
 //! yes the apply held to that preview's change set
-//! ([`tui::preview_then_apply`]). A flag that approves the apply, or no
-//! terminal, starts the apply alone ([`approval`]).
+//! ([`tui::preview_then_apply`]). Where that apply stops short of its
+//! change set, the terminal UI says why and offers the two again. A flag
+//! that approves the apply, or no terminal, starts the apply alone
+//! ([`approval`]).
 //!
 //! Stdout is the terminal UI's, or under `--json` the worker's stream and
 //! nothing else. Every other line of an apply, a parse or a preview goes to
@@ -302,8 +304,10 @@ pub enum Cmd {
     /// plan is previewed first. The terminal UI shows the whole preview
     /// and asks once, and a yes applies exactly the change set it showed.
     /// A no applies nothing, and exits 130. A preview that finds nothing
-    /// to change asks nothing. With no terminal an apply needs --yes or
-    /// --change-set.
+    /// to change asks nothing. Where the apply stops short of the change
+    /// set, the terminal UI says why, and offers a fresh preview, shown
+    /// as what differs from the one that was approved. With no terminal
+    /// an apply needs --yes or --change-set.
     Apply {
         #[command(flatten)]
         machine: MachineArgs,
@@ -502,8 +506,9 @@ pub enum AppError {
 
     /// The terminal UI showed an apply's preview and was left with no yes
     /// to it: the operator said no, or left before the ask or at it. No
-    /// apply was started.
-    #[error("nothing was applied: the terminal UI was left with no yes to the preview")]
+    /// apply of that preview was started. Where the preview was made
+    /// after an apply stopped, what that apply had applied stays applied.
+    #[error("the terminal UI was left with no yes to the preview, so no apply of it was started")]
     NotApproved,
 
     /// The file `--change-set` names holds no change set an apply can
@@ -684,7 +689,7 @@ pub async fn run(cli: Cli, config: Config) -> Result<(), AppError> {
                     )
                     .await
                 }
-                // Each of the two runs reaches the machine anew, as a
+                // Each run of the flow reaches the machine anew, as a
                 // `preview` and then an `apply --change-set` would.
                 ApplyFlow::PreviewFirst { selection } => {
                     let run = async |mode: Mode, screen: &mut Screen| {

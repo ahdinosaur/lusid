@@ -351,10 +351,44 @@ With no flag that approves it, an apply on a terminal is two runs, one after the
 - A no applies nothing, and lusid exits `130`. So does leaving the preview's screen with `q` or Ctrl-C before a yes.
 - A preview that finds nothing to change, with no atom unknown, says so in its footer, asks nothing and starts no apply. Leaving its screen exits `0`.
 - A preview that failed is shown as any failed run is, and lusid exits as for that run.
-- Each of the two runs reaches the machine anew. Between them the TUI gives the terminal back for a moment.
-- The apply stops where an epoch is [not as approved](#--change-set-file), and exits `3`. Where the worker refuses the change set, as when the plan was edited after the preview, its message calls it `the preview shown before this apply`.
+- Each run reaches the machine anew. Between two of them the TUI gives the terminal back for a moment.
 - [A change the preview could not know](#a-change-the-preview-could-not-know) is asked about on the apply's screen.
 - A letter typed into the filter's prompt, opened with `/`, is the filter's, and answers nothing.
+
+#### After a stop
+
+An apply held to a change set stops short of it in three ways, and a fresh preview mends each. So where the apply stops, the two runs are offered again:
+
+1. The apply's screen says why it stopped, in a pane above the pages, and its footer asks `Preview again?`. Enter or `y` is a yes, and Esc is a no.
+2. On a yes, a preview of the plan as it is now, on the machine as it is now. Its Tree page shows what differs from the change set that was approved, and nothing else.
+3. Once that preview has ended, the footer asks `Apply this change set?`, as before. A yes approves the new change set, whole, and starts an apply held to it.
+
+What the pane says of each stop:
+
+| The stop | The pane |
+| --- | --- |
+| The worker refused the change set before any probe, as when the plan was edited after the preview. | The worker's reason, whole. It calls the change set `the preview shown before this apply`. |
+| An epoch is [not as approved](#--change-set-file). | The epoch, then each difference: the atom, and how it differs from what was approved. A difference whose approved answer was a prediction is marked `a prediction`. Where they do not all fit the pane, it names as many as fit and counts the rest. |
+| The run [needs approval](#a-change-the-preview-could-not-know), and nobody could be asked. | The epoch, then each change the preview could not know. An apply the TUI shows is watched, so it asks where such a run would end this way. |
+
+- Under a difference on an answer that was no prediction, the pane says that the machine or the plan has changed since the preview: the run had made no change before it probed that atom. It says nothing more of a cause. The worker's message says what else it knows of one, as that an item gained an `on_change`: the header has its first words, and the Stderr page the whole of it.
+- An apply handed its change set as `--change-set <file>` shows the same pane where it stops, and offers nothing: lusid has no preview of its own to make again.
+
+What the fresh preview's Tree page shows:
+
+- Each atom the two change sets answer differently for, with what was approved after what the preview finds now: `would not change (approved: would change: added)` for a file an earlier epoch of the stopped run wrote.
+- Each atom the approved change set had no answer for, as `not in the approved change set`.
+- Each plan item whose handlers would fire for other atoms or with other operations than approved, as `other than approved`, and each whose handlers the approved change set did not hold, as `not approved`.
+- The pane with the digest counts the atoms and the items that differ. It names what only the approved change set holds, which the plan may no longer hold: the atoms it alone answers for, and the items whose handlers would fire in it alone.
+- `d` shows the whole preview, with the same marks, and `d` again shows what differs alone. The Epochs page shows the whole preview always.
+- Two answers are the same where both say no change, both say unknown, or both hold the same change, to the last byte it would write and the last byte it would replace. Whether an answer is a prediction is not compared, so an atom that is no longer one, and would change as approved, is not listed.
+
+How the flow ends from there:
+
+- A no to `Preview again?`, or leaving that screen with `q` or Ctrl-C, ends lusid as the run ended: `3`, or `4` for a run that needs approval.
+- A no to the fresh preview exits `130`. What the stopped apply had applied stays applied.
+- A fresh preview that finds nothing to change asks nothing, and leaving its screen exits `0`.
+- An apply of the fresh change set that stops is offered a preview again, and so on, for as long as the operator says yes.
 
 ### `--change-set <file>`
 
@@ -771,7 +805,7 @@ For a program that reads it:
 | `2` | The environment is wrong: lusid's own directories or its HTTP client cannot be set up, [the run's record](#the-record-of-a-run) cannot be kept, the system cannot be inspected, the params are not valid, an operation's output cannot be read, or the worker's own output cannot be written. Or the run was asked for what the plan does not hold: a name of `--select` selects no atom. |
 | `3` | The change set of an apply's `--change-set` was not applied in full. The worker refused it before any probe, or the run stopped before the first operation of an epoch that is not as the change set holds it, as when the machine or the plan has changed since the preview. Epochs applied before it stay applied. lusid exits `3` itself, before any worker starts, over a file it read and can take no change set from. A fresh preview gives a change set that fits: see [Approving an apply](#approving-an-apply). |
 | `4` | An apply of a change set needs approval: it found a change the preview could not know, and nobody is watching the run to approve it. Nothing failed. Epochs applied before it stay applied, and no operation of that epoch has run. A fresh preview gives a change set that holds the change: see [A change the preview could not know](#a-change-the-preview-could-not-know). |
-| `130` | The run was aborted at a confirm, a per-epoch one or the one about a change the preview could not know: the operator said no, or the worker got no answer it could read. Epochs applied before it stay applied. lusid exits `130` itself where an apply [on a terminal](#on-a-terminal) got no yes to its preview: nothing was applied. |
+| `130` | The run was aborted at a confirm, a per-epoch one or the one about a change the preview could not know: the operator said no, or the worker got no answer it could read. Epochs applied before it stay applied. lusid exits `130` itself where an apply [on a terminal](#on-a-terminal) got no yes to a preview it showed: no apply of that preview was started. |
 | `128 + n` | Signal `n` ended a local worker, e.g. `143` for `SIGTERM`. A worker ended by `SIGINT` gives `130` too. |
 | any other | The worker's own code, passed on as it is, e.g. `101` when the worker panicked. |
 

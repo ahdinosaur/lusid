@@ -101,7 +101,10 @@ mod reader;
 mod started;
 mod unapproved;
 
-pub use change_set::{Answer, AtomAnswer, ChangeSet, ChangeSetError, FiredHandler};
+pub use change_set::{
+    Answer, AtomAnswer, AtomDiff, ChangeSet, ChangeSetDiff, ChangeSetError, Differs, FiredHandler,
+    HandlerDiff, written_alike,
+};
 pub use reader::{StreamError, StreamReader};
 pub use started::{RunKind, RunName, RunNameError, RunStart, RunStartError};
 pub use unapproved::{Difference, Unapproved};

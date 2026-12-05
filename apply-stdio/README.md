@@ -416,6 +416,24 @@ what it holds does not read, and nor does one that answers twice for an
 atom or holds an item's handlers twice. The `StreamReader` refuses its
 line as `NotAnEvent`.
 
+`ChangeSetDiff::between` says what differs between two change sets, the
+first and the second. It is no event: a front end that previews again after
+an apply stopped calls it, to show the fresh change set as what changed
+since the one that was approved.
+
+- `atoms` holds each atom that differs, in the order of the keys, and
+  `handlers` each item whose handlers differ, in the order of the paths.
+  Each says how, as a `Differs`: `Changed` where both change sets hold it
+  and say otherwise of it, `OnlyFirst` and `OnlySecond` where one of them
+  alone does.
+- Two answers are the same where their `answer` is written the same on the
+  wire (`written_alike`), which is what an apply held to a change set
+  compares. Two entries of `handlers` are the same where the whole entry
+  is.
+- `follows_a_change`, `pulled_in`, `paths` and `selection` are not
+  compared: they say how an answer was come by, and not what an apply
+  would do. So two change sets of different digests may differ in nothing.
+
 ## AppView
 
 A per-leaf state machine over the atoms tree, plus the operations each op

@@ -471,14 +471,9 @@ fn format_not_as_approved(
 ) -> String {
     let one_based = resource_epoch + 1;
     let gained = gained_on_change(differences);
-    let unpredicted = differences.iter().any(|unapproved| {
-        matches!(
-            unapproved.difference,
-            Difference::Change { predicted: false }
-                | Difference::NoChange { predicted: false }
-                | Difference::OtherChange { predicted: false }
-        )
-    });
+    let unpredicted = differences
+        .iter()
+        .any(|unapproved| unapproved.difference.predicted() == Some(false));
 
     let named = Unapproved::named(differences);
     let mut found = format!(

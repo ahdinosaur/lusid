@@ -17,6 +17,9 @@
 //! `lusid apply` with no flag that approves it shows two runs, one after
 //! the other ([`preview_then_apply`]): the preview, whose screen asks once
 //! whether to apply its change set, and on a yes the apply held to it.
+//! Where that apply stops short of its change set, a pane above the pages
+//! says why, and the screen offers a fresh preview, whose Tree page shows
+//! what differs from the change set that was approved.
 //!
 //! Input: crossterm events are read on a dedicated OS thread (blocking read)
 //! and forwarded into a tokio mpsc channel so the main select loop stays
@@ -57,9 +60,9 @@ use std::pin::Pin;
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use lusid_apply_stdio::{
-    AckAction, Answer, AppUpdate, AppView, AppViewError, AtomAnswer, ChangeSet, EpochSummary,
-    FiredHandler, LeafState, OperationView, Phase, ResourcesNode, RunEnding, RunError,
-    RunErrorKind, RunKind, StreamError, StreamReader,
+    AckAction, Answer, AppUpdate, AppView, AppViewError, AtomAnswer, ChangeSet, ChangeSetDiff,
+    Differs, EpochSummary, FiredHandler, LeafState, OperationView, Phase, ResourcesNode, RunEnding,
+    RunError, RunErrorKind, RunKind, StreamError, StreamReader, Unapproved,
 };
 use lusid_cmd::CommandError;
 use lusid_plan::{PlanMeta, PlanNodeId, PlanPath, SelectionName};
@@ -186,8 +189,9 @@ pub enum TuiError {
 /// What the terminal UI holds across the runs one command shows: the state
 /// [`tui`] draws, and the reader of the terminal's keys.
 ///
-/// `lusid apply` with no flag that approves it shows two runs on one
-/// screen ([`preview_then_apply`]). Every other command shows one.
+/// `lusid apply` with no flag that approves it shows its runs on one
+/// screen, a preview and then an apply, and both again after an apply that
+/// stopped ([`preview_then_apply`]). Every other command shows one run.
 pub struct Screen {
     app: TuiApp,
 
@@ -229,19 +233,27 @@ pub(crate) const SHOWN_CHANGE_SET: &str = "the preview shown before this apply";
 
 /// `lusid apply` on a terminal, with no flag that approves it: a preview,
 /// shown whole, then one answer, and on a yes the apply, held to the change
-/// set the screen showed.
+/// set the screen showed. Where that apply stops short of its change set,
+/// the two are run again, for as long as the operator says so.
 ///
 /// `run` runs one worker in the mode it is handed and shows the run on the
 /// screen it is handed, until the operator leaves that screen. It is
-/// called once for the preview. It is called a second time only on a yes,
-/// with an apply whose approval is the change set of the preview's screen,
-/// watched: a change the preview could not know is asked about there.
+/// called for a preview first, and for an apply only on a yes to that
+/// preview: an apply whose approval is the change set of the preview's
+/// screen, watched, so that a change the preview could not know is asked
+/// about there.
 ///
 /// - A preview that finds nothing to change asks nothing, and ends the
-///   command with nothing applied and no error.
+///   command with no apply of it and no error.
 /// - A no, or a screen the operator leaves before a yes, ends it as
 ///   [`AppError::NotApproved`].
 /// - A preview that failed ends it with that failure.
+/// - An apply that stopped short of its change set says why
+///   ([`Stop`]) and offers a fresh preview. On a yes the flow starts over,
+///   and the screen of that preview shows what differs from the change
+///   set the apply was held to. A yes there approves the new change set,
+///   whole. On a no the command ends as that apply ended.
+/// - Any other apply ends the command as it ended.
 pub(crate) async fn preview_then_apply<Run>(
     selection: Vec<SelectionName>,
     mut run: Run,
@@ -249,26 +261,47 @@ pub(crate) async fn preview_then_apply<Run>(
 where
     Run: AsyncFnMut(Mode, &mut Screen) -> Result<(), AppError>,
 {
-    let mut screen = Screen::new();
-    screen.app.asks_to_apply = true;
-    run(Mode::Preview { selection }, &mut screen).await?;
+    let mut keys = None;
+    // The change set of the apply that stopped, once one has.
+    let mut approved: Option<ChangeSet> = None;
+    loop {
+        let mut screen = Screen {
+            app: TuiApp::new(String::new()),
+            keys,
+        };
+        screen.app.asks_to_apply = true;
+        screen.app.approved = approved;
+        let preview = Mode::Preview {
+            selection: selection.clone(),
+        };
+        run(preview, &mut screen).await?;
 
-    let Screen { app, keys } = screen;
-    let change_set = match app.previewed() {
-        Previewed::Approved(change_set) => change_set,
-        Previewed::NothingToChange => return Ok(()),
-        Previewed::NotApproved => return Err(AppError::NotApproved),
-    };
-    let approval = Approval::ChangeSet {
-        change_set,
-        watched: true,
-        name: SHOWN_CHANGE_SET.to_owned(),
-    };
-    let mut screen = Screen {
-        app: TuiApp::new(String::new()),
-        keys,
-    };
-    run(Mode::Apply { approval }, &mut screen).await
+        let Screen { app, keys: read } = screen;
+        let change_set = match app.previewed() {
+            Previewed::Approved(change_set) => change_set,
+            Previewed::NothingToChange => return Ok(()),
+            Previewed::NotApproved => return Err(AppError::NotApproved),
+        };
+        let approval = Approval::ChangeSet {
+            change_set: change_set.clone(),
+            watched: true,
+            name: SHOWN_CHANGE_SET.to_owned(),
+        };
+        let mut screen = Screen {
+            app: TuiApp::new(String::new()),
+            keys: read,
+        };
+        screen.app.offers_preview = true;
+        let ended = run(Mode::Apply { approval }, &mut screen).await;
+        match ended {
+            // The worker's own exit over the stop its final event told of.
+            // Any other failure is not the run's, and ends the command.
+            Err(AppError::Tui(TuiError::Worker(_))) if screen.app.previews_again() => {}
+            ended => return ended,
+        }
+        keys = screen.keys;
+        approved = Some(change_set);
+    }
 }
 
 /// Drive the TUI. Reads `stdout` line-by-line as the worker's stream and
@@ -290,7 +323,8 @@ where
 /// its log lines show, and Ctrl-C raises its signal.
 ///
 /// The screen of the preview `lusid apply` shows first is left on the
-/// operator's answer too ([`TuiApp::asked`]).
+/// operator's answer too ([`TuiApp::asked`]), and so is the screen of its
+/// apply that stopped ([`TuiApp::offered`]).
 ///
 /// `subcommand` is the human label shown in the header strip (e.g.
 /// `"apply web"`, `"preview web --dev"`), so the operator can confirm at a
@@ -479,6 +513,31 @@ struct TreePageState {
     /// Transient message shown in the footer until the next keypress.
     /// Used today by `n`/`N` when the jump-to-change search finds nothing.
     toast: Option<String>,
+    /// What the preview differs in from the change set that was approved,
+    /// once its own change set is in. `None` on every screen but that of a
+    /// preview made after an apply stopped.
+    differing: Option<Differing>,
+}
+
+/// What the Tree page draws of a preview made after an apply stopped: the
+/// rows that differ from the change set that apply was held to.
+#[derive(Debug, Clone)]
+struct Differing {
+    /// What the preview's change set differs in from the approved one.
+    differs: ChangeSetDiff,
+
+    /// For each row that differs, by arena index, what was approved for
+    /// it, in words: an atom the two change sets answer differently for or
+    /// that the approved one has no answer for, and a plan item whose
+    /// handlers fire otherwise than approved.
+    approved: HashMap<usize, String>,
+
+    /// Those rows, and every branch above one.
+    rows: HashSet<usize>,
+
+    /// `d` toggles it: the page shows every row, and not those of `rows`
+    /// alone.
+    whole: bool,
 }
 
 impl TreePageState {
@@ -503,6 +562,21 @@ impl TreePageState {
 
     fn is_expanded(&self, arena_index: usize) -> bool {
         !self.collapsed.contains(&arena_index)
+    }
+
+    /// Whether the page leaves the row at `arena_index` out: it shows what
+    /// differs from the approved change set alone, and the row does not.
+    fn hides(&self, arena_index: usize) -> bool {
+        let differing = self.differing.as_ref();
+        differing
+            .is_some_and(|differing| !differing.whole && !differing.rows.contains(&arena_index))
+    }
+
+    /// What was approved for the row at `arena_index`, where the preview
+    /// differs from it.
+    fn approved(&self, arena_index: usize) -> Option<&str> {
+        let differing = self.differing.as_ref()?;
+        differing.approved.get(&arena_index).map(String::as_str)
     }
 
     fn ensure_visible_row(&mut self, selected_row: usize, height: usize) {
@@ -617,7 +691,19 @@ struct TuiApp {
     /// set ([`TuiApp::asked`]).
     asks_to_apply: bool,
 
-    /// The operator's answer to that ask: a yes, or a no.
+    /// The change set of the apply that stopped before this preview was
+    /// made, by the same flow. Once the preview's own change set is in,
+    /// the screen shows what it differs in from this one ([`Differing`]).
+    /// `None` for the flow's first preview, and on every other screen.
+    approved: Option<ChangeSet>,
+
+    /// This screen is of the apply `lusid apply` starts on a yes to its
+    /// preview. Where such an apply stops short of its change set, the
+    /// screen offers a fresh preview ([`TuiApp::offered`]).
+    offers_preview: bool,
+
+    /// The operator's answer to what the screen asks, the ask to apply or
+    /// the offer of a fresh preview: a yes, or a no.
     answer: Option<bool>,
 
     /// The worker's stream has ended: no more events will arrive. A view
@@ -710,6 +796,8 @@ impl TuiApp {
             child_exited: false,
             child_failed: false,
             asks_to_apply: false,
+            approved: None,
+            offers_preview: false,
             answer: None,
             stream_ended: false,
             stderr_buffer: String::new(),
@@ -747,6 +835,21 @@ impl TuiApp {
         let asks = exited && self.answer.is_none();
         let change_set = self.previewed_change_set();
         change_set.filter(|change_set| asks && !nothing_to_change(change_set))
+    }
+
+    /// Whether this screen offers a fresh preview, while it does: it is of
+    /// the apply `lusid apply` started, which stopped short of its change
+    /// set ([`Stop`]), its worker has ended and the operator has not
+    /// answered.
+    fn offered(&self) -> bool {
+        let stopped = Stop::of(self.app_view.ending.as_ref()).is_some();
+        self.offers_preview && stopped && self.child_exited && self.answer.is_none()
+    }
+
+    /// Whether the operator said yes to the offer of a fresh preview. A
+    /// yes is given only to the offer, so the run did stop.
+    fn previews_again(&self) -> bool {
+        self.offers_preview && self.answer == Some(true)
     }
 
     /// Whether the preview `lusid apply` shows first found nothing to
@@ -893,9 +996,26 @@ impl TuiApp {
             _ => {}
         }
 
+        let previewed = matches!(update, AppUpdate::ChangeSet(_));
         let current = std::mem::take(&mut self.app_view);
         self.app_view = current.update(update)?;
+        if previewed {
+            self.read_against_approved();
+        }
         Ok(())
+    }
+
+    /// The preview's change set is in. Where the preview was made after an
+    /// apply stopped, work out what it differs in from the change set that
+    /// apply was held to, once, for the pane above the pages and for the
+    /// Tree page, which opens on those rows alone.
+    fn read_against_approved(&mut self) {
+        let (Some(approved), Some(change_set)) = (&self.approved, &self.app_view.change_set) else {
+            return;
+        };
+        let differs = ChangeSetDiff::between(approved, change_set);
+        self.tree.differing = Some(differing_rows(&self.app_view, approved, differs));
+        self.clamp_tree_selection_to_visible();
     }
 
     /// The resource epoch the run is in, where `update` names an atom or an
@@ -1009,10 +1129,11 @@ impl TuiApp {
             return Ok(false);
         }
 
-        // The ask of the preview `lusid apply` shows first: a yes or a no
-        // is kept, and either leaves this screen. The keys are those of
-        // the per-epoch confirm below, and are taken as its are.
-        if self.asked().is_some() && !self.edits_filter() {
+        // The ask of the preview `lusid apply` shows first, and the offer
+        // of a fresh preview after its apply stopped: a yes or a no is
+        // kept, and either leaves this screen. The keys are those of the
+        // per-epoch confirm below, and are taken as its are.
+        if (self.asked().is_some() || self.offered()) && !self.edits_filter() {
             match code {
                 KeyCode::Char('y') | KeyCode::Enter => {
                     self.answer = Some(true);
@@ -1161,6 +1282,13 @@ impl TuiApp {
             }
 
             KeyCode::Char('s') => self.side_by_side = !self.side_by_side,
+
+            KeyCode::Char('d') => {
+                if let Some(differing) = &mut self.tree.differing {
+                    differing.whole = !differing.whole;
+                    self.clamp_tree_selection_to_visible();
+                }
+            }
 
             KeyCode::Char('g') => {
                 if was_awaiting_g {
@@ -1612,26 +1740,40 @@ fn is_disabling_nav_key(code: KeyCode) -> bool {
 // --------------------------------------------------------------------------
 
 fn draw_ui(frame: &mut ratatui::Frame, app: &mut TuiApp, outcome: Option<&Result<(), TuiError>>) {
-    // What a preview found, above every page once its change set is in.
-    let found = app.app_view.change_set.as_ref().map(|change_set| {
-        let text = change_set_text(change_set, &app.app_view);
-        let inner_width = frame.area().width.saturating_sub(2);
-        let height = approx_wrapped_line_count(&text, inner_width) + 2;
-        (
-            text,
-            height.min(usize::from(frame.area().height / 3)) as u16,
-        )
+    // The pane above every page: why an apply held to a change set
+    // stopped, or what a preview found, once its change set is in. The
+    // first may take half of the screen, since it is what the run ended
+    // on, and the second a third.
+    let view = &app.app_view;
+    let inner_width = frame.area().width.saturating_sub(2);
+    let pane = match Stop::of(view.ending.as_ref()) {
+        Some(stop) => {
+            let most = usize::from(frame.area().height / 2);
+            let total = view.resource_epochs_total();
+            let text = stop.text(total, inner_width, most.saturating_sub(2));
+            Some((stop.title(), text, most))
+        }
+        None => view.change_set.as_ref().map(|change_set| {
+            let differing = app.tree.differing.as_ref();
+            let since = differing.map(|differing| (&differing.differs, differing.whole));
+            let text = change_set_text(change_set, view, since);
+            ("change set", text, usize::from(frame.area().height / 3))
+        }),
+    };
+    let pane = pane.map(|(title, text, most)| {
+        let height = wrapped_rows(&text, inner_width) + 2;
+        (title, text, height.min(most) as u16)
     });
-    let found_height = found.as_ref().map_or(0, |(_, height)| *height);
+    let pane_height = pane.as_ref().map_or(0, |(_, _, height)| *height);
     let layout = Layout::default()
         .direction(Direction::Vertical)
         .constraints(
             [
-                Constraint::Length(1),            // header strip
-                Constraint::Length(1),            // tab strip
-                Constraint::Length(found_height), // a preview's change set
-                Constraint::Min(3),               // body
-                Constraint::Length(1),            // footer hints / filter prompt
+                Constraint::Length(1),           // header strip
+                Constraint::Length(1),           // tab strip
+                Constraint::Length(pane_height), // a stop, or a preview's change set
+                Constraint::Min(3),              // body
+                Constraint::Length(1),           // footer hints / filter prompt
             ]
             .as_ref(),
         )
@@ -1639,9 +1781,9 @@ fn draw_ui(frame: &mut ratatui::Frame, app: &mut TuiApp, outcome: Option<&Result
 
     draw_header(frame, layout[0], app, outcome);
     draw_tab_strip(frame, layout[1], app);
-    if let Some((text, _)) = found {
+    if let Some((title, text, _)) = pane {
         let widget = Paragraph::new(text)
-            .block(Block::default().borders(Borders::ALL).title("change set"))
+            .block(Block::default().borders(Borders::ALL).title(title))
             .wrap(Wrap { trim: false });
         frame.render_widget(widget, layout[2]);
     }
@@ -1661,7 +1803,15 @@ fn draw_ui(frame: &mut ratatui::Frame, app: &mut TuiApp, outcome: Option<&Result
 /// of its change set, then the counts and that nothing was changed, then
 /// what the selection covers where the preview was given one. The plain
 /// log's `[change set]` and `[selection]` lines say the same.
-fn change_set_text(change_set: &ChangeSet, view: &AppView) -> Text<'static> {
+///
+/// `since` is what a preview made after an apply stopped differs in from
+/// the change set that was approved, and whether the Tree page shows the
+/// whole preview: the pane then says so too ([`since_approved`]).
+fn change_set_text(
+    change_set: &ChangeSet,
+    view: &AppView,
+    since: Option<(&ChangeSetDiff, bool)>,
+) -> Text<'static> {
     let mut lines = vec![
         Line::from(change_set.digest().to_string()),
         Line::from(format!(
@@ -1672,7 +1822,252 @@ fn change_set_text(change_set: &ChangeSet, view: &AppView) -> Text<'static> {
     if let Some(covers) = plain::covers(change_set, view) {
         lines.push(field_line("selection", &covers));
     }
+    if let Some((differs, whole)) = since {
+        let since = since_approved(differs, whole);
+        lines.extend(
+            since
+                .into_iter()
+                .map(|(name, value)| field_line(name, &value)),
+        );
+    }
     Text::from(lines)
+}
+
+/// What a preview made after an apply stopped differs in from the change
+/// set that apply was held to, `differs`, as the lines of the change set's
+/// pane, each a name and its value.
+///
+/// - How many atoms and how many items' handlers differ, and what `d`
+///   shows: the Tree page marks each of those rows with what was approved
+///   for it, and shows them alone unless `whole`.
+/// - The atoms the approved change set alone answers for, and the items
+///   whose handlers fire in it alone. The fresh preview's tree may not
+///   hold them, so they are named here: the first eight, then a count.
+fn since_approved(differs: &ChangeSetDiff, whole: bool) -> Vec<(&'static str, String)> {
+    let found = if differs.is_empty() {
+        "no answer and no handler differs".to_string()
+    } else {
+        format!(
+            "{} atom(s) and the handlers of {} item(s) differ",
+            differs.atoms.len(),
+            differs.handlers.len()
+        )
+    };
+    let shows = if whole {
+        "what differs alone"
+    } else {
+        "the whole preview"
+    };
+    let mut lines = vec![(
+        "since the approved one",
+        format!("{found} · d shows {shows}"),
+    )];
+
+    let only_approved = |differs: Differs| differs == Differs::OnlyFirst;
+    let atoms = differs.atoms.iter();
+    let atoms = atoms.filter(|atom| only_approved(atom.differs));
+    if let Some(named) = named(atoms.map(|atom| atom.atom.to_string())) {
+        lines.push(("approved, and not covered now", named));
+    }
+    let handlers = differs.handlers.iter();
+    let handlers = handlers.filter(|handler| only_approved(handler.differs));
+    if let Some(named) = named(handlers.map(|handler| handler.item.to_string())) {
+        lines.push(("approved to fire, and would not now", named));
+    }
+    lines
+}
+
+/// `names` as one line: the first eight, then a count of the rest. `None`
+/// for no name.
+fn named(names: impl Iterator<Item = String>) -> Option<String> {
+    const MAX_NAMED: usize = 8;
+    let mut names: Vec<String> = names.collect();
+    let more = names.len().saturating_sub(MAX_NAMED);
+    names.truncate(MAX_NAMED);
+    if more > 0 {
+        names.push(format!("and {more} more"));
+    }
+    (!names.is_empty()).then(|| names.join(", "))
+}
+
+/// The rows of the Tree page that differ from `approved`, the change set
+/// of the apply that stopped, by `differs`, which is the diff of
+/// `approved` and the change set `view` holds.
+///
+/// An atom or an item that the approved change set alone holds has no row
+/// here: the pane above the pages names it ([`since_approved`]).
+fn differing_rows(view: &AppView, approved: &ChangeSet, differs: ChangeSetDiff) -> Differing {
+    let mut was = HashMap::new();
+    let mut rows = HashSet::new();
+    let resources = view.resources.as_ref();
+    let nodes = resources.map_or(&[][..], |resources| &resources.nodes);
+    let atoms: HashMap<&AtomKey, Differs> = differs
+        .atoms
+        .iter()
+        .map(|atom| (&atom.atom, atom.differs))
+        .collect();
+    let handlers: HashMap<&PlanPath, Differs> = differs
+        .handlers
+        .iter()
+        .map(|handler| (&handler.item, handler.differs))
+        .collect();
+    let parent_of = resources.map(build_parent_of_resources).unwrap_or_default();
+
+    for (index, slot) in nodes.iter().enumerate() {
+        let approved = match slot {
+            Some(ResourcesNode::Leaf { key, .. }) => match atoms.get(key) {
+                Some(Differs::Changed) => Found::of(Some(approved), key)
+                    .map(|found| format!("approved: {}", found.words())),
+                Some(Differs::OnlySecond) => Some("not in the approved change set".to_string()),
+                Some(Differs::OnlyFirst) | None => None,
+            },
+            Some(ResourcesNode::Branch { meta, .. }) => {
+                match meta.item_path().and_then(|item| handlers.get(item)) {
+                    Some(Differs::Changed) => Some("other than approved".to_string()),
+                    Some(Differs::OnlySecond) => Some("not approved".to_string()),
+                    Some(Differs::OnlyFirst) | None => None,
+                }
+            }
+            None => None,
+        };
+        let Some(approved) = approved else {
+            continue;
+        };
+        was.insert(index, approved);
+        let mut row = Some(index);
+        while let Some(index) = row {
+            // A branch that is in is in with every branch above it.
+            if !rows.insert(index) {
+                break;
+            }
+            row = parent_of.get(&index).copied();
+        }
+    }
+    Differing {
+        differs,
+        approved: was,
+        rows,
+        whole: false,
+    }
+}
+
+/// Why an apply held to a change set stopped short of it, as its final
+/// event says: the three endings a fresh preview mends.
+#[derive(Debug, Clone, Copy)]
+enum Stop<'a> {
+    /// The worker refused the change set before any probe, for the reason
+    /// its message gives: the plan is no longer the one that was
+    /// previewed, or the change set does not read.
+    Refused { reason: &'a str },
+
+    /// The epoch is not as approved, in each of `differences`.
+    NotAsApproved {
+        resource_epoch: usize,
+        differences: &'a [Unapproved],
+    },
+
+    /// The epoch holds a change the preview could not know, and nobody
+    /// could be asked.
+    NeedsApproval {
+        resource_epoch: usize,
+        differences: &'a [Unapproved],
+    },
+}
+
+impl<'a> Stop<'a> {
+    /// The stop `ending` tells of. `None` for a run that goes on, and for
+    /// one that ended any other way.
+    fn of(ending: Option<&'a RunEnding>) -> Option<Self> {
+        match ending? {
+            RunEnding::Failed { error } => match &error.kind {
+                RunErrorKind::ChangeSet => Some(Stop::Refused {
+                    reason: &error.message,
+                }),
+                RunErrorKind::NotAsApproved {
+                    resource_epoch,
+                    differences,
+                } => Some(Stop::NotAsApproved {
+                    resource_epoch: *resource_epoch,
+                    differences,
+                }),
+                _ => None,
+            },
+            RunEnding::NeedsApproval {
+                resource_epoch,
+                differences,
+            } => Some(Stop::NeedsApproval {
+                resource_epoch: *resource_epoch,
+                differences,
+            }),
+            RunEnding::Succeeded { .. } | RunEnding::Aborted { .. } => None,
+        }
+    }
+
+    /// The title of the pane that says why.
+    fn title(&self) -> &'static str {
+        match self {
+            Stop::Refused { .. } => "change set refused",
+            Stop::NotAsApproved { .. } => "not as approved",
+            Stop::NeedsApproval { .. } => "needs approval",
+        }
+    }
+
+    /// Why the run stopped, as the pane above the pages holds it. `total`
+    /// is how many resource epochs the plan has. The pane is `width`
+    /// columns wide inside, and at most `most` rows tall.
+    ///
+    /// A refusal is the worker's reason, whole. The other two name the
+    /// epoch, then each difference, with its mark where it has one. Where
+    /// they do not all fit the pane, it names as many as fit and counts
+    /// the rest, so that it never drops one unsaid.
+    ///
+    /// A difference on an answer that was no prediction says what that
+    /// means: the run made no change before it probed the atom, so the
+    /// machine or the plan has changed since the preview. The pane says no
+    /// more of a cause. What else the worker's message says of one, as
+    /// that an item gained an `on_change`, is on the header's line, and
+    /// whole in the worker's log, on the Stderr page.
+    fn text(&self, total: Option<usize>, width: u16, most: usize) -> Text<'static> {
+        let (resource_epoch, what, differences) = match self {
+            Stop::Refused { reason } => return Text::from((*reason).to_owned()),
+            Stop::NotAsApproved {
+                resource_epoch,
+                differences,
+            } => (resource_epoch, "is not as approved", differences),
+            Stop::NeedsApproval {
+                resource_epoch,
+                differences,
+            } => (resource_epoch, "needs approval", differences),
+        };
+        let total = total.map_or_else(|| "?".to_string(), |total| total.to_string());
+        let mut lines = vec![Line::from(format!(
+            "epoch {} of {total} {what}, and no operation of it was run:",
+            resource_epoch + 1
+        ))];
+        let mut rows = wrapped_rows(&Text::from(lines.clone()), width);
+        let mut unnamed = differences.len();
+        for unapproved in differences.iter() {
+            let mut named = vec![bullet_line(&unapproved.to_string())];
+            if unapproved.difference.predicted() == Some(false) {
+                named.push(status_line(
+                    "      no prediction: the machine or the plan has changed since the preview",
+                ));
+            }
+            // A row is kept for the count of the rest, under every
+            // difference but the last.
+            let count = usize::from(unnamed > 1);
+            rows += wrapped_rows(&Text::from(named.clone()), width);
+            if rows + count > most {
+                break;
+            }
+            lines.extend(named);
+            unnamed -= 1;
+        }
+        if unnamed > 0 {
+            lines.push(Line::from(format!("  and {unnamed} more")));
+        }
+        Text::from(lines)
+    }
 }
 
 /// Whether an apply of `change_set` has nothing to do: no atom would
@@ -2006,24 +2401,10 @@ fn draw_footer(frame: &mut ratatui::Frame, area: Rect, app: &TuiApp) {
     } else if app.asked().is_some() {
         // The change set's pane, above the page, holds what the yes
         // approves: the digest and the counts.
-        Line::from(vec![
-            Span::styled(
-                "Apply this change set? · ",
-                Style::default().fg(Color::Yellow),
-            ),
-            Span::styled(
-                "↵/y apply",
-                Style::default()
-                    .fg(Color::Green)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled("  ", Style::default()),
-            Span::styled(
-                "Esc abort",
-                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled("  ? help", Style::default().fg(Color::DarkGray)),
-        ])
+        ask_line("Apply this change set?", "apply", "abort")
+    } else if app.offered() {
+        // The pane above the page says why the run stopped.
+        ask_line("Preview again?", "preview", "leave")
     } else if let Some((epoch, summary)) = app.pending_epoch.as_ref() {
         let total = app
             .app_view
@@ -2031,26 +2412,12 @@ fn draw_footer(frame: &mut ratatui::Frame, area: Rect, app: &TuiApp) {
             .map(|n| n.to_string())
             .unwrap_or_else(|| "?".into());
         let head = format!(
-            "Epoch {}/{total} · {} atoms, {} handlers · ",
+            "Epoch {}/{total} · {} atoms, {} handlers",
             epoch + 1,
             summary.atoms_changed,
             summary.handlers_pending,
         );
-        Line::from(vec![
-            Span::styled(head, Style::default().fg(Color::Yellow)),
-            Span::styled(
-                "↵/y apply",
-                Style::default()
-                    .fg(Color::Green)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled("  ", Style::default()),
-            Span::styled(
-                "Esc abort",
-                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled("  ? help", Style::default().fg(Color::DarkGray)),
-        ])
+        ask_line(&head, "apply", "abort")
     } else if let Some(toast) = match app.page {
         UiPage::Tree => app.tree.toast.as_ref(),
         UiPage::Epochs => app.epochs.toast.as_ref(),
@@ -2066,6 +2433,26 @@ fn draw_footer(frame: &mut ratatui::Frame, area: Rect, app: &TuiApp) {
     };
     let widget = Paragraph::new(line).alignment(Alignment::Left);
     frame.render_widget(widget, area);
+}
+
+/// The footer while the screen asks: `question`, then what Enter or `y`
+/// does, `yes`, and what Esc does, `no`.
+fn ask_line(question: &str, yes: &str, no: &str) -> Line<'static> {
+    Line::from(vec![
+        Span::styled(format!("{question} · "), Style::default().fg(Color::Yellow)),
+        Span::styled(
+            format!("↵/y {yes}"),
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("  ", Style::default()),
+        Span::styled(
+            format!("Esc {no}"),
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("  ? help", Style::default().fg(Color::DarkGray)),
+    ])
 }
 
 fn footer_hint(app: &TuiApp) -> String {
@@ -2101,6 +2488,7 @@ fn draw_help_overlay(frame: &mut Frame, body: Rect, _app: &TuiApp) {
                 "u            show/hide unchanged",
                 "s            side-by-side diff (≥140 cols)",
                 "f            follow latest activity",
+                "d            what differs / whole (after a stop)",
             ],
         ),
         (
@@ -2114,8 +2502,8 @@ fn draw_help_overlay(frame: &mut Frame, body: Rect, _app: &TuiApp) {
         (
             "Confirm",
             &[
-                "Enter / y    apply what the footer asks",
-                "Esc          abort",
+                "Enter / y    yes to what the footer asks",
+                "Esc          no to it",
             ],
         ),
         ("Quit", &["q / Ctrl-C   quit lusid"]),
@@ -2306,7 +2694,7 @@ fn walk_for_rows(
     out: &mut Vec<TreeRow>,
     visited: &mut HashSet<usize>,
 ) {
-    if !visited.insert(arena_index) {
+    if !visited.insert(arena_index) || ctx.state.hides(arena_index) {
         return;
     }
     let Some(slot) = ctx
@@ -2316,6 +2704,13 @@ fn walk_for_rows(
         .and_then(Option::as_ref)
     else {
         return;
+    };
+    // What was approved for a row that differs from it stands after what
+    // the preview found.
+    let approved = ctx.state.approved(arena_index);
+    let beside_approved = |found: String| match approved {
+        Some(approved) => format!("{found} ({approved})"),
+        None => found,
     };
     match slot {
         ResourcesNode::Branch { meta, children } => {
@@ -2333,7 +2728,8 @@ fn walk_for_rows(
                 .as_ref()
                 .and_then(|_| ctx.latest_epoch_by_branch.get(&arena_index).copied());
             let found = fired_of(ctx.change_set, meta)
-                .map(|fired| format!("would fire: {}", plain::operations_of(fired)));
+                .map(|fired| format!("would fire: {}", plain::operations_of(fired)))
+                .map(beside_approved);
             out.push(TreeRow {
                 arena_index,
                 depth,
@@ -2373,7 +2769,7 @@ fn walk_for_rows(
                 label,
                 dim,
                 epoch: None,
-                found: found.map(Found::words),
+                found: found.map(Found::words).map(beside_approved),
             });
         }
     }
@@ -2527,6 +2923,17 @@ fn approx_wrapped_line_count(text: &Text<'_>, width: u16) -> usize {
         })
         .sum::<usize>()
         .max(1)
+}
+
+/// How many rows `text` takes in a pane that is `width` columns wide
+/// inside and wraps at the words, by ratatui's own wrapping, which is the
+/// one that draws the pane. So a pane sized by it holds its whole text.
+/// [`approx_wrapped_line_count`] may come out a row short: a long word that
+/// moves to the next row, as a key or a path does, leaves the row before
+/// it part empty.
+fn wrapped_rows(text: &Text<'_>, width: u16) -> usize {
+    let pane = Paragraph::new(text.clone()).wrap(Wrap { trim: false });
+    pane.line_count(width).max(1)
 }
 
 /// Translate detail-pane width + the operator's `s` toggle into renderer
@@ -7795,5 +8202,548 @@ mod tests {
         assert_eq!(preview.app.answer, Some(false));
         assert!(!press(&mut epoch, KeyCode::Char('y')));
         assert_eq!(epoch.app.pending_ack, Some(AckAction::Apply));
+    }
+
+    // ------------------------------------------------------------------
+    // After a stop: why, a fresh preview, and what differs
+    // ------------------------------------------------------------------
+
+    /// `screen` as one line of words, with the panes' borders gone, so
+    /// that a sentence a pane wrapped reads whole.
+    fn flat(screen: &str) -> String {
+        let words: Vec<&str> = screen.split(['│', ' ', '\n']).collect();
+        let words: Vec<&str> = words.into_iter().filter(|word| !word.is_empty()).collect();
+        words.join(" ")
+    }
+
+    fn unapproved(path: &str, difference: Difference) -> Unapproved {
+        Unapproved {
+            atom: key(path),
+            difference,
+        }
+    }
+
+    /// The final event of an apply held to a change set that failed with
+    /// `kind`. The message is the test's own, and not the worker's.
+    fn stopped_as(kind: RunErrorKind, message: &str) -> AppUpdate {
+        AppUpdate::RunEnded(RunEnding::Failed {
+            error: RunError {
+                kind,
+                message: message.to_owned(),
+            },
+        })
+    }
+
+    /// The final event of an apply that found its second epoch not as
+    /// approved, in `differences`.
+    fn not_as_approved(differences: Vec<Unapproved>) -> AppUpdate {
+        let kind = RunErrorKind::NotAsApproved {
+            resource_epoch: 1,
+            differences,
+        };
+        stopped_as(kind, "the second epoch is not as approved")
+    }
+
+    /// The run's stream ends, and its worker exits with a failure.
+    fn worker_fails(screen: &mut Screen) {
+        worker_ends(screen);
+        screen.app.child_failed = true;
+    }
+
+    /// What a run returns whose worker exited 3, as it does over a change
+    /// set it refused and over a run that is not as approved.
+    fn exited_3() -> Result<(), AppError> {
+        let failure = WorkerFailure::Exited { code: 3 };
+        Err(AppError::Tui(TuiError::Worker(failure)))
+    }
+
+    const ASKS_TO_APPLY: &str = "Apply this change set? · ↵/y apply  Esc abort";
+    const OFFERS_A_PREVIEW: &str = "Preview again? · ↵/y preview  Esc leave";
+
+    /// The apply finds that `/b` would change, where the preview predicted
+    /// that it would not, and stops. Its screen then says which epoch is
+    /// not as approved, and each difference with its mark, and offers a
+    /// fresh preview. A no to the offer ends the command as the run ended.
+    #[tokio::test]
+    async fn after_a_run_that_ended_as_not_as_approved_the_screen_shows_each_difference_with_its_mark_and_offers_a_preview()
+     {
+        let b = AtomAnswer::new(&atom_of("/b"), true, None);
+        let change_set = web_change_set(Some(write_of("/a")), b);
+        let mut started = Vec::new();
+        let mut stopped = None;
+
+        let run = async |mode: Mode, screen: &mut Screen| {
+            let applies = matches!(mode, Mode::Apply { .. });
+            started.push(mode);
+            if !applies {
+                read(screen, "preview web", &web_preview(&change_set));
+                worker_ends(screen);
+                assert!(press(screen, KeyCode::Char('y')), "a yes leaves the screen");
+                return Ok(());
+            }
+            let mut events = web_apply_begins();
+            events.extend(probed("/b", Some(write_of("/b"))));
+            events.push(not_as_approved(vec![
+                unapproved("/b", Difference::Change { predicted: true }),
+                unapproved(
+                    "/b",
+                    Difference::Handlers {
+                        item: "web".parse().expect("a path"),
+                    },
+                ),
+            ]));
+            read(screen, "apply web", &stream_of(events));
+            // The offer waits for the worker's end.
+            assert!(!screen.app.offered(), "the worker still runs");
+            worker_fails(screen);
+            stopped = Some(draw_screen(&mut screen.app));
+            assert!(press(screen, KeyCode::Esc), "a no leaves the screen");
+            exited_3()
+        };
+        let ended = preview_then_apply(web_selection(), run)
+            .await
+            .expect_err("the run stopped");
+
+        assert_eq!(ended.exit_code(), 3, "{ended}");
+        assert!(
+            matches!(&started[..], [Mode::Preview { .. }, Mode::Apply { .. }]),
+            "no preview follows a no: {started:?}"
+        );
+        let stopped = stopped.expect("the apply was started");
+        assert!(stopped.contains("not as approved"), "the pane:\n{stopped}");
+        assert!(stopped.contains(OFFERS_A_PREVIEW), "the offer:\n{stopped}");
+        let said = flat(&stopped);
+        for line in [
+            "epoch 2 of 2 is not as approved, and no operation of it was run:",
+            "file:/b would change, where no change was approved \
+             (a prediction, made ahead of an earlier change)",
+            "file:/b would fire the `on_change` of web, which was not approved as it would fire",
+        ] {
+            assert!(said.contains(line), "{line}:\n{stopped}");
+        }
+    }
+
+    /// The plan was edited after the preview, so the worker refuses the
+    /// change set before any probe. The screen then holds the worker's
+    /// reason, whole, and offers a fresh preview. A yes to the offer
+    /// starts one, of the same selection.
+    #[tokio::test]
+    async fn after_a_change_set_that_was_refused_the_screen_shows_the_worker_s_reason_and_offers_a_preview()
+     {
+        const REASON: &str = "the change set at the preview shown before this apply cannot be \
+                              applied: it is of another plan: the plan holds the atom \
+                              file:/srv/www/sites/example.org/htdocs/static/assets/vendor/fonts/a-long-name.woff2, \
+                              and the change set has no answer for it. Preview again, and apply \
+                              that change set.";
+        let b = AtomAnswer::new(&atom_of("/b"), true, None);
+        let change_set = web_change_set(Some(write_of("/a")), b);
+        let mut started = Vec::new();
+        let mut stopped = None;
+
+        let run = async |mode: Mode, screen: &mut Screen| {
+            let applies = matches!(mode, Mode::Apply { .. });
+            started.push(mode);
+            if applies {
+                let mut events =
+                    run_begins(RunKind::Apply, web_selection(), web_tree(), WEB_EPOCHS);
+                events.push(stopped_as(RunErrorKind::ChangeSet, REASON));
+                read(screen, "apply web", &stream_of(events));
+                worker_fails(screen);
+                stopped = Some(draw_screen(&mut screen.app));
+                assert!(press(screen, KeyCode::Enter), "a yes leaves the screen");
+                return exited_3();
+            }
+            read(screen, "preview web", &web_preview(&change_set));
+            worker_ends(screen);
+            // The first preview gets a yes, and the one after the stop is
+            // left with none.
+            let key = match started.len() {
+                1 => KeyCode::Char('y'),
+                _ => KeyCode::Char('q'),
+            };
+            assert!(press(screen, key), "{key:?} leaves the screen");
+            Ok(())
+        };
+        let ended = preview_then_apply(web_selection(), run)
+            .await
+            .expect_err("the second preview got no yes");
+
+        assert!(matches!(ended, AppError::NotApproved), "{ended}");
+        let [first, _, again] = &started[..] else {
+            panic!("a preview, an apply, then a preview: {started:?}");
+        };
+        for preview in [first, again] {
+            assert!(
+                matches!(preview, Mode::Preview { selection } if *selection == web_selection()),
+                "{preview:?}"
+            );
+        }
+        let stopped = stopped.expect("the apply was started");
+        assert!(
+            stopped.contains("change set refused"),
+            "the pane:\n{stopped}"
+        );
+        assert!(flat(&stopped).contains(REASON), "the reason:\n{stopped}");
+        assert!(stopped.contains(OFFERS_A_PREVIEW), "the offer:\n{stopped}");
+    }
+
+    /// A difference on an answer that was no prediction is said to mean
+    /// that the machine or the plan has changed since the preview: the
+    /// run made no change before it probed that atom. A difference on a
+    /// prediction is marked as one, and nothing is said of its cause, nor
+    /// of a difference that has no mark.
+    ///
+    /// An apply that was handed its change set as a file stops the same
+    /// way, and its screen offers nothing: it has no preview to make.
+    #[test]
+    fn a_difference_on_an_answer_that_was_no_prediction_is_said_to_mean_the_machine_or_the_plan_has_changed()
+     {
+        let mut events = web_apply_begins();
+        events.push(not_as_approved(vec![
+            unapproved("/a", Difference::NoChange { predicted: false }),
+            unapproved("/b", Difference::OtherChange { predicted: true }),
+            unapproved("/b", Difference::WasUnknown {}),
+        ]));
+        let mut app = app_after_run("apply web --change-set preview.jsonl", events);
+        app.child_failed = true;
+
+        let screen = draw_screen(&mut app);
+        let said = flat(&screen);
+
+        const CHANGED: &str = "the machine or the plan has changed since the preview";
+        let no_prediction = format!(
+            "file:/a would not change, where a change was approved no prediction: {CHANGED}"
+        );
+        assert!(said.contains(&no_prediction), "{screen}");
+        // The next difference follows the prediction's own mark.
+        let prediction = "file:/b would change another way than was approved \
+                          (a prediction, made ahead of an earlier change) • file:/b would change, \
+                          which the preview could not know";
+        assert!(said.contains(prediction), "{screen}");
+        assert_eq!(said.matches(CHANGED).count(), 1, "said of one:\n{screen}");
+        assert_eq!(said.matches("no prediction").count(), 1, "{screen}");
+
+        assert!(!app.offered(), "no preview to offer");
+        assert!(!screen.contains("Preview again?"), "{screen}");
+        let yes = app.handle_event(key_event(KeyCode::Char('y')));
+        assert!(!yes.unwrap(), "a yes answers nothing");
+        assert!(!app.previews_again());
+    }
+
+    /// A run that needs approval, where nobody could be asked, is a stop
+    /// too: the screen says what needs it, and offers a fresh preview.
+    /// A run that failed any other way, or that was aborted, offers none.
+    #[test]
+    fn a_run_that_needs_approval_offers_a_preview_and_a_run_that_failed_another_way_does_not() {
+        let after = |ending: RunEnding| {
+            let mut events = web_apply_begins();
+            events.push(AppUpdate::RunEnded(ending));
+            let mut app = app_after_run("apply web", events);
+            app.offers_preview = true;
+            app.child_failed = true;
+            app
+        };
+
+        let mut needs = after(RunEnding::NeedsApproval {
+            resource_epoch: 1,
+            differences: vec![unapproved("/b", Difference::WasUnknown {})],
+        });
+        assert!(needs.offered());
+        let screen = draw_screen(&mut needs);
+        assert!(screen.contains(OFFERS_A_PREVIEW), "the offer:\n{screen}");
+        let said = flat(&screen);
+        for line in [
+            "epoch 2 of 2 needs approval, and no operation of it was run:",
+            "file:/b would change, which the preview could not know",
+        ] {
+            assert!(said.contains(line), "{line}:\n{screen}");
+        }
+
+        let failed = RunEnding::Failed {
+            error: RunError {
+                kind: RunErrorKind::Operation {
+                    atoms: vec![key("/a")],
+                },
+                message: "the write failed".into(),
+            },
+        };
+        for ending in [failed, RunEnding::Aborted { resource_epoch: 1 }] {
+            let mut other = after(ending.clone());
+            assert!(!other.offered(), "{ending:?}");
+            let screen = draw_screen(&mut other);
+            assert!(!screen.contains("Preview again?"), "{ending:?}:\n{screen}");
+        }
+    }
+
+    /// The plan of the tests of a preview made after a stop: the item
+    /// `web`, with a handler, and its three files, `/a` in the first epoch
+    /// and `/b` and `/c` in the second.
+    fn stopped_tree() -> PlanTree<Atom> {
+        PlanTree::Branch {
+            meta: PlanMeta::default(),
+            children: vec![item_branch(
+                "web",
+                vec![command_op("reload")],
+                vec![
+                    resource_leaf("/a"),
+                    resource_leaf("/b"),
+                    resource_leaf("/c"),
+                ],
+            )],
+        }
+    }
+
+    const STOPPED_EPOCHS: [(&str, usize); 3] = [("/a", 0), ("/b", 1), ("/c", 1)];
+
+    /// A change set of [`stopped_tree`] under [`web_selection`]: `/c`
+    /// stands, `a` and `b` are what was found for `/a` and `/b`, and the
+    /// handlers of `web` fire for `fires`.
+    fn stopped_change_set(a: AtomAnswer, b: AtomAnswer, fires: &str) -> ChangeSet {
+        let c = AtomAnswer::new(&atom_of("/c"), true, None);
+        let handler = FiredHandler {
+            item: "web".parse().expect("a path"),
+            atoms: vec![key(fires)],
+            operations: vec![command_op("reload")],
+        };
+        ChangeSet::of_selection(web_selection(), vec![a, b, c], vec![handler])
+    }
+
+    /// The lines of the stream of a preview of [`stopped_tree`] that ends
+    /// with `change_set`.
+    fn stopped_preview(change_set: &ChangeSet) -> Vec<String> {
+        let mut events = preview_begins(web_selection(), stopped_tree(), STOPPED_EPOCHS);
+        events.extend(preview_ends(change_set.clone()));
+        stream_of(events)
+    }
+
+    /// The first preview predicts that `/a` would be written and that `/b`
+    /// would not change. The apply writes `/a`, finds that `/b` would
+    /// change, and stops. On a yes to its offer the flow previews again,
+    /// and that preview's screen shows what differs from the change set
+    /// that was approved: `/a` and `/b`, each with what was approved for
+    /// it, and the handlers of `web`, which fire for another atom. `/c`,
+    /// which stands in both, is one key away. A yes there starts an apply
+    /// held to the new change set.
+    #[tokio::test]
+    async fn the_fresh_preview_is_shown_as_what_differs_from_the_approved_change_set_and_a_yes_applies_the_new_one()
+     {
+        let approved = stopped_change_set(
+            AtomAnswer::new(&atom_of("/a"), false, Some(write_of("/a"))),
+            AtomAnswer::new(&atom_of("/b"), true, None),
+            "/a",
+        );
+        let fresh = stopped_change_set(
+            AtomAnswer::new(&atom_of("/a"), false, None),
+            AtomAnswer::new(&atom_of("/b"), false, Some(write_of("/b"))),
+            "/b",
+        );
+        let digests = [approved.digest().to_string(), fresh.digest().to_string()];
+        assert_ne!(digests[0], digests[1]);
+        let mut started = Vec::new();
+        let mut screens = Vec::new();
+
+        let run = async |mode: Mode, screen: &mut Screen| {
+            started.push(mode);
+            match started.len() {
+                1 => {
+                    read(screen, "preview web", &stopped_preview(&approved));
+                    worker_ends(screen);
+                    screens.push(draw_screen(&mut screen.app));
+                    assert!(press(screen, KeyCode::Char('y')));
+                    Ok(())
+                }
+                2 => {
+                    let begins = run_begins(
+                        RunKind::Apply,
+                        web_selection(),
+                        stopped_tree(),
+                        STOPPED_EPOCHS,
+                    );
+                    let mut events = begins;
+                    events.push(not_as_approved(vec![unapproved(
+                        "/b",
+                        Difference::Change { predicted: true },
+                    )]));
+                    read(screen, "apply web", &stream_of(events));
+                    worker_fails(screen);
+                    assert!(press(screen, KeyCode::Char('y')), "a yes to the offer");
+                    exited_3()
+                }
+                3 => {
+                    read(screen, "preview web", &stopped_preview(&fresh));
+                    worker_ends(screen);
+                    screens.push(draw_screen(&mut screen.app));
+                    // The whole preview is one key away, and so is what
+                    // differs again.
+                    assert!(!press(screen, KeyCode::Char('d')));
+                    screens.push(draw_screen(&mut screen.app));
+                    assert!(!press(screen, KeyCode::Char('d')));
+                    screens.push(draw_screen(&mut screen.app));
+                    assert!(press(screen, KeyCode::Enter), "a yes to the new one");
+                    Ok(())
+                }
+                _ => {
+                    let mut events = run_begins(
+                        RunKind::Apply,
+                        web_selection(),
+                        stopped_tree(),
+                        STOPPED_EPOCHS,
+                    );
+                    events.push(AppUpdate::RunEnded(RunEnding::Succeeded {
+                        had_changes: true,
+                    }));
+                    read(screen, "apply web", &stream_of(events));
+                    worker_ends(screen);
+                    assert!(!screen.app.offered(), "a run that succeeded offers nothing");
+                    Ok(())
+                }
+            }
+        };
+        preview_then_apply(web_selection(), run)
+            .await
+            .expect("the second apply succeeded");
+
+        // Each apply is held to the change set of the preview before it.
+        let [_, first, again, second] = &started[..] else {
+            panic!("a preview and an apply, twice: {started:?}");
+        };
+        assert!(is_held_to(first, &digests[0]), "{first:?}");
+        assert!(matches!(again, Mode::Preview { .. }), "{again:?}");
+        assert!(is_held_to(second, &digests[1]), "{second:?}");
+
+        // The first preview is read against nothing.
+        let [first, differs, whole, differs_again] = &screens[..] else {
+            panic!("four screens: {}", screens.len());
+        };
+        assert!(first.contains(&digests[0]), "the digest:\n{first}");
+        assert!(
+            !first.contains("approved"),
+            "nothing was approved:\n{first}"
+        );
+        assert!(row_of(first, "FilePresent(/c)").contains("would not change"));
+
+        // The fresh one opens on what differs from the approved one.
+        assert!(differs.contains(&digests[1]), "the digest:\n{differs}");
+        assert!(
+            flat(differs).contains(
+                "since the approved one: 2 atom(s) and the handlers of 1 item(s) differ · \
+                 d shows the whole preview"
+            ),
+            "what differs:\n{differs}"
+        );
+        assert!(
+            row_of(differs, "FilePresent(/a)")
+                .contains("would not change (approved: would change: added)"),
+            "{differs}"
+        );
+        assert!(
+            row_of(differs, "FilePresent(/b)")
+                .contains("would change: added (approved: would not change)"),
+            "{differs}"
+        );
+        assert!(
+            row_of(differs, "▼ web").contains("would fire: Command(reload) (other than approved)"),
+            "{differs}"
+        );
+        // `/c` stands in both, so the tree has no row for it. The detail
+        // of the plan still lists it.
+        assert!(
+            !differs.contains("would not change  FilePresent(/c)"),
+            "{differs}"
+        );
+        assert!(differs.contains(ASKS_TO_APPLY), "the ask:\n{differs}");
+
+        // `d` shows the whole preview, with the same marks.
+        assert!(
+            flat(whole).contains("d shows what differs alone"),
+            "the key:\n{whole}"
+        );
+        let stands = row_of(whole, "FilePresent(/c)");
+        assert!(
+            stands.contains("would not change  FilePresent(/c)"),
+            "{stands}"
+        );
+        assert!(!stands.contains("approved"), "{stands}");
+        assert!(
+            row_of(whole, "FilePresent(/b)").contains("(approved: would not change)"),
+            "{whole}"
+        );
+        assert_eq!(differs_again, differs, "`d` again shows what differs");
+    }
+
+    /// Where the differences do not all fit the pane, it names as many as
+    /// fit and counts the rest. The screen is 70 rows, so the pane may
+    /// take 35: its two borders, the line that names the epoch, 31
+    /// differences of one row each, and the count.
+    #[test]
+    fn a_stop_s_pane_names_as_many_differences_as_fit_and_counts_the_rest() {
+        let differences = (0..40).map(|n| unapproved(&format!("/f{n}"), Difference::WasUnknown {}));
+        let mut events = web_apply_begins();
+        events.push(not_as_approved(differences.collect()));
+        let mut app = app_after_run("apply web", events);
+
+        let screen = draw_screen(&mut app);
+
+        let named = screen.matches("which the preview could not know").count();
+        assert_eq!(named, 31, "{screen}");
+        assert!(screen.contains("file:/f30 would change"), "{screen}");
+        assert!(!screen.contains("file:/f31 would change"), "{screen}");
+        assert!(screen.contains("and 9 more"), "the rest:\n{screen}");
+
+        // All of a few fit, and nothing is counted.
+        let mut events = web_apply_begins();
+        events.push(not_as_approved(vec![
+            unapproved("/a", Difference::WasUnknown {}),
+            unapproved("/b", Difference::WasUnknown {}),
+        ]));
+        let screen = draw_screen(&mut app_after_run("apply web", events));
+        assert_eq!(screen.matches("could not know").count(), 2, "{screen}");
+        assert!(!screen.contains(" more"), "{screen}");
+    }
+
+    /// What only the approved change set holds may not be in the fresh
+    /// preview's tree, so the pane above the pages names it: an atom it
+    /// no longer covers, and an item whose handlers would no longer fire.
+    /// Two change sets that say the same differ in nothing, and the pane
+    /// says so.
+    #[test]
+    fn the_pane_names_what_only_the_approved_change_set_holds() {
+        let a = || AtomAnswer::new(&atom_of("/a"), false, Some(write_of("/a")));
+        let b = || AtomAnswer::new(&atom_of("/b"), true, None);
+        let approved = stopped_change_set(a(), b(), "/a");
+        let fresh = ChangeSet::of_selection(web_selection(), vec![a()], Vec::new());
+
+        let differs = ChangeSetDiff::between(&approved, &fresh);
+        assert_eq!(
+            since_approved(&differs, false),
+            vec![
+                (
+                    "since the approved one",
+                    "2 atom(s) and the handlers of 1 item(s) differ · d shows the whole preview"
+                        .to_string()
+                ),
+                (
+                    "approved, and not covered now",
+                    "file:/b, file:/c".to_string()
+                ),
+                ("approved to fire, and would not now", "web".to_string()),
+            ]
+        );
+
+        let same = ChangeSetDiff::between(&approved, &approved);
+        assert_eq!(
+            since_approved(&same, true),
+            vec![(
+                "since the approved one",
+                "no answer and no handler differs · d shows what differs alone".to_string()
+            )]
+        );
+
+        let many = (0..11).map(|n| n.to_string());
+        assert_eq!(
+            named(many).as_deref(),
+            Some("0, 1, 2, 3, 4, 5, 6, 7, and 3 more")
+        );
+        assert_eq!(named(std::iter::empty()), None);
     }
 }

@@ -1,6 +1,8 @@
 //! A change set: what a plan, or the part of one a selection covers, would
 //! change on a machine, as a preview found it.
 
+use std::cmp::Ordering;
+
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -320,6 +322,160 @@ impl AtomAnswer {
     /// Whether the preview could not know if the atom would change.
     pub fn is_unknown(&self) -> bool {
         matches!(self.answer, Answer::Unknown { .. })
+    }
+}
+
+/// What differs between two change sets, the first and the second: each
+/// atom the two answer differently for or that only one of them covers,
+/// and the same for the handlers. Two change sets that say the same differ
+/// in nothing.
+///
+/// It is what a front end shows of a preview made after an apply stopped:
+/// the fresh change set, read against the one that was approved.
+///
+/// - Two answers are the same where their `answer` is
+///   [written alike](written_alike): no change, unknown, or the same
+///   change to the last field, as an apply held to a change set compares
+///   them.
+/// - Two entries of handlers are the same where they are written alike:
+///   the same operations, for the changes of the same atoms.
+/// - What stands beside an answer is not compared: its marks,
+///   `follows_a_change` and `pulled_in`, and the atom's paths. Nor are the
+///   names of the two selections. Those say how an answer was come by,
+///   and not what an apply would do. So two change sets of different
+///   digests may differ in nothing here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangeSetDiff {
+    /// The atoms that differ, in the order of their keys.
+    pub atoms: Vec<AtomDiff>,
+
+    /// The items whose handlers differ, in the order of their paths.
+    pub handlers: Vec<HandlerDiff>,
+}
+
+/// An atom two change sets differ in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AtomDiff {
+    /// The atom's key.
+    pub atom: AtomKey,
+
+    /// How the two differ in it.
+    pub differs: Differs,
+}
+
+/// A plan item whose handlers two change sets differ in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HandlerDiff {
+    /// The path of the item whose `on_change` it is.
+    pub item: PlanPath,
+
+    /// How the two differ in it.
+    pub differs: Differs,
+}
+
+/// How two change sets differ in one atom, or in one item's handlers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Differs {
+    /// Both hold it, and say otherwise of it: another answer for the
+    /// atom, or handlers that fire for other atoms or with other
+    /// operations.
+    Changed,
+
+    /// Only the first holds it: the second has no answer for the atom, or
+    /// the item's handlers would not fire in it.
+    OnlyFirst,
+
+    /// Only the second holds it.
+    OnlySecond,
+}
+
+impl ChangeSetDiff {
+    /// What differs between `first` and `second`.
+    pub fn between(first: &ChangeSet, second: &ChangeSet) -> Self {
+        let atoms = differing(
+            first.answers(),
+            second.answers(),
+            |answer| &answer.atom,
+            |one, other| written_alike(&one.answer, &other.answer),
+        );
+        let handlers = differing(
+            first.handlers(),
+            second.handlers(),
+            |fired| &fired.item,
+            written_alike,
+        );
+        Self {
+            atoms: atoms
+                .into_iter()
+                .map(|(atom, differs)| AtomDiff { atom, differs })
+                .collect(),
+            handlers: handlers
+                .into_iter()
+                .map(|(item, differs)| HandlerDiff { item, differs })
+                .collect(),
+        }
+    }
+
+    /// Whether the two change sets differ in nothing.
+    pub fn is_empty(&self) -> bool {
+        self.atoms.is_empty() && self.handlers.is_empty()
+    }
+}
+
+/// The names of the entries that `first` and `second` differ in, in the
+/// order of the names. Each list holds a name once, in that order, as a
+/// change set's lists do.
+fn differing<T, Name: Ord + Clone>(
+    first: &[T],
+    second: &[T],
+    name: impl Fn(&T) -> &Name,
+    alike: impl Fn(&T, &T) -> bool,
+) -> Vec<(Name, Differs)> {
+    let in_order = |list: &[T]| list.windows(2).all(|pair| name(&pair[0]) < name(&pair[1]));
+    debug_assert!(
+        in_order(first) && in_order(second),
+        "a change set holds each name once, in the order of the names",
+    );
+    let (mut first, mut second) = (first.iter().peekable(), second.iter().peekable());
+    let mut differing = Vec::new();
+    loop {
+        let order = match (first.peek(), second.peek()) {
+            (None, None) => return differing,
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (Some(one), Some(other)) => name(one).cmp(name(other)),
+        };
+        match order {
+            Ordering::Less => {
+                let only = first.next().expect("the first list holds an entry");
+                differing.push((name(only).clone(), Differs::OnlyFirst));
+            }
+            Ordering::Greater => {
+                let only = second.next().expect("the second list holds an entry");
+                differing.push((name(only).clone(), Differs::OnlySecond));
+            }
+            Ordering::Equal => {
+                let one = first.next().expect("the first list holds an entry");
+                let other = second.next().expect("the second list holds an entry");
+                if !alike(one, other) {
+                    differing.push((name(one).clone(), Differs::Changed));
+                }
+            }
+        }
+    }
+}
+
+/// Whether two values are written the same on the wire. A value that
+/// cannot be written is like no other.
+///
+/// It is what makes two changes the same change: a change set's digest is
+/// computed over what is written, so a change that is written as the
+/// approved one is one the person who approved it could have read, to the
+/// last field.
+pub fn written_alike<T: Serialize + ?Sized>(one: &T, other: &T) -> bool {
+    match (serde_json::to_value(one), serde_json::to_value(other)) {
+        (Ok(one), Ok(other)) => one == other,
+        _ => false,
     }
 }
 
@@ -744,6 +900,150 @@ mod tests {
             error.to_string(),
             "the change set holds the handlers of the item b twice"
         );
+    }
+
+    fn atom_diff(path: &str, differs: Differs) -> AtomDiff {
+        AtomDiff {
+            atom: atom(path, "item").key,
+            differs,
+        }
+    }
+
+    fn handler_diff(item: &str, differs: Differs) -> HandlerDiff {
+        HandlerDiff {
+            item: item.parse().expect("the test's path is one"),
+            differs,
+        }
+    }
+
+    /// The diff of two change sets holds each atom the two answer
+    /// differently for and each atom only one of them covers, in the
+    /// order of the keys, and the same for the handlers, in the order of
+    /// their items. What the two say the same of is not in it.
+    #[test]
+    fn the_diff_of_two_change_sets_holds_what_the_two_say_differently_and_what_only_one_holds() {
+        let first = ChangeSet::new(
+            vec![
+                changes("/etc/applied", "applied", b"new"),
+                changes("/etc/other", "other", b"new"),
+                stands("/etc/now", "now"),
+                AtomAnswer::unknown(&atom("/etc/unknown", "unknown"), true),
+                changes("/etc/same", "same", b"new"),
+                stands("/etc/stands", "stands"),
+                stands("/etc/first", "first"),
+            ],
+            vec![
+                reload("other", &["file:/etc/other", "file:/etc/applied"]),
+                reload("same", &["file:/etc/same"]),
+                reload("first", &["file:/etc/first"]),
+            ],
+        );
+        let second = ChangeSet::new(
+            vec![
+                stands("/etc/applied", "applied"),
+                changes("/etc/other", "other", b"newer"),
+                changes("/etc/now", "now", b"new"),
+                changes("/etc/unknown", "unknown", b"new"),
+                changes("/etc/same", "same", b"new"),
+                stands("/etc/stands", "stands"),
+                stands("/etc/second", "second"),
+            ],
+            vec![
+                reload("other", &["file:/etc/other"]),
+                reload("same", &["file:/etc/same"]),
+                reload("second", &["file:/etc/second"]),
+            ],
+        );
+
+        let diff = ChangeSetDiff::between(&first, &second);
+
+        assert_eq!(
+            diff.atoms,
+            vec![
+                // A change the first holds, and the second does not.
+                atom_diff("/etc/applied", Differs::Changed),
+                atom_diff("/etc/first", Differs::OnlyFirst),
+                // No change in the first, and a change in the second.
+                atom_diff("/etc/now", Differs::Changed),
+                // A change in both, and another one in the second.
+                atom_diff("/etc/other", Differs::Changed),
+                atom_diff("/etc/second", Differs::OnlySecond),
+                // Unknown in the first, and a change in the second.
+                atom_diff("/etc/unknown", Differs::Changed),
+            ]
+        );
+        assert_eq!(
+            diff.handlers,
+            vec![
+                handler_diff("first", Differs::OnlyFirst),
+                // It fires in both, for other atoms in the second.
+                handler_diff("other", Differs::Changed),
+                handler_diff("second", Differs::OnlySecond),
+            ]
+        );
+        assert!(!diff.is_empty());
+
+        // Read the other way, what only one holds changes sides.
+        let back = ChangeSetDiff::between(&second, &first);
+        assert_eq!(back.atoms[1], atom_diff("/etc/first", Differs::OnlySecond));
+        assert_eq!(back.atoms[4], atom_diff("/etc/second", Differs::OnlyFirst));
+        assert_eq!(back.handlers[1], handler_diff("other", Differs::Changed));
+    }
+
+    /// A handler with other operations for the same atoms differs too.
+    #[test]
+    fn a_handler_with_other_operations_differs() {
+        let fires = |command: &str| {
+            let mut handler = reload("b", &["file:/etc/b"]);
+            handler.operations = vec![Operation::Command(CommandOperation {
+                command: command.into(),
+                executor: CommandExecutor::Shell,
+                sudo: false,
+            })];
+            ChangeSet::new(vec![changes("/etc/b", "b", b"new")], vec![handler])
+        };
+
+        let diff = ChangeSetDiff::between(&fires("reload"), &fires("restart"));
+
+        assert_eq!(diff.atoms, vec![]);
+        assert_eq!(diff.handlers, vec![handler_diff("b", Differs::Changed)]);
+    }
+
+    /// Two equal change sets differ in nothing. Nor do two that differ in
+    /// an answer's marks alone, which say how the answer was come by and
+    /// not what an apply would do.
+    #[test]
+    fn two_equal_change_sets_differ_in_nothing() {
+        let found = || {
+            ChangeSet::new(
+                vec![
+                    stands("/etc/a", "a"),
+                    changes("/etc/b", "b", b"new"),
+                    AtomAnswer::unknown(&atom("/etc/c", "c"), true),
+                ],
+                vec![reload("b", &["file:/etc/b"])],
+            )
+        };
+        let diff = ChangeSetDiff::between(&found(), &found());
+        assert_eq!(diff.atoms, vec![]);
+        assert_eq!(diff.handlers, vec![]);
+        assert!(diff.is_empty());
+
+        let empty = ChangeSet::new(vec![], vec![]);
+        assert!(ChangeSetDiff::between(&empty, &empty).is_empty());
+
+        // The second was previewed after the change it followed was made,
+        // so its answer for `/etc/b` is no longer a prediction.
+        let marked = |follows_a_change: bool| {
+            let answer = AtomAnswer {
+                follows_a_change,
+                ..changes("/etc/b", "b", b"new")
+            };
+            ChangeSet::new(vec![answer], vec![])
+        };
+        let (first, second) = (marked(true), marked(false));
+        assert_ne!(first.digest(), second.digest());
+        assert!(ChangeSetDiff::between(&first, &second).is_empty());
     }
 
     /// A secret's content is a hash and a length in a change, and the

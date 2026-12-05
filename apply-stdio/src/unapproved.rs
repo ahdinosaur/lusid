@@ -66,14 +66,15 @@ pub enum Difference {
 }
 
 impl Difference {
-    /// Whether the approved answer was a prediction. `false` where there
-    /// is no mark.
-    fn predicted(&self) -> bool {
+    /// The difference's mark: whether the approved answer was a
+    /// prediction. `None` where there is none, for an atom the preview
+    /// could not probe and for handlers.
+    pub fn predicted(&self) -> Option<bool> {
         match self {
             Difference::Change { predicted }
             | Difference::NoChange { predicted }
-            | Difference::OtherChange { predicted } => *predicted,
-            Difference::WasUnknown {} | Difference::Handlers { .. } => false,
+            | Difference::OtherChange { predicted } => Some(*predicted),
+            Difference::WasUnknown {} | Difference::Handlers { .. } => None,
         }
     }
 }
@@ -121,7 +122,7 @@ impl fmt::Display for Unapproved {
                 "{atom} would fire the `on_change` of {item}, which was not approved as it would fire"
             )?,
         }
-        if self.difference.predicted() {
+        if self.difference.predicted() == Some(true) {
             write!(f, " (a prediction, made ahead of an earlier change)")?;
         }
         Ok(())
