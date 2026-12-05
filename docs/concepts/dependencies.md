@@ -4,7 +4,7 @@ lusid runs operations in dependency order, not in source order. Two resources th
 
 ## `requires` / `required_by`
 
-Every plan item declares an `id`, and can carry `requires` and `required_by` lists referencing other ids:
+Every plan item declares an `id`, and can carry `requires` and `required_by` lists that name the `id` of other items of its plan file. An entry of `requires` may also name an atom by its key, [anywhere in the tree](#requiring-a-key):
 
 ```yaml
 setup: (params, system) =>
@@ -68,6 +68,39 @@ When a `requires:` references the id of a nested plan (a `module: "./other.lusid
   requires: ["web"]    # waits for every resource in web-stack.lusid
 ```
 
+## Requiring a key
+
+An `id` reaches the items of one plan file. To wait on a thing that another plan file declares, name the thing: an entry of `requires` that holds a `:` is read as an atom's [key](../reference/resources.md#keys), and the item waits on that atom wherever in the tree it is declared.
+
+```yaml
+# packages.lusid
+- module: "@resource/apt"
+  id: "install-nginx"
+  params: { package: "nginx" }
+
+# site.lusid, which neither calls packages.lusid nor is called by it
+- module: "@resource/file"
+  id: "site"
+  params: { path: "/etc/nginx/conf.d/site.conf", source: "./site.conf", state: "sourced" }
+  requires: ["apt:nginx"]      # waits on the package, whichever plan file installs it
+```
+
+- A key names one atom, where an `id` names every atom of its item. A file with a `mode` is two atoms, and its mode comes after its content: `file.mode:/etc/motd` waits on both, and `file:/etc/motd` on the content alone.
+- A key waits on that one atom. An item's `on_change` hooks run after the item's last atom, so they may run after an item that requires an earlier atom of it by key.
+- Where [two items declare the thing](#one-thing-declared-twice), the key names the one atom they are.
+- `required_by` takes an `id` alone.
+- The [plan syntax](../reference/plan-syntax.md#what-requires-may-name) page says how an entry is read.
+
+## An entry that names nothing
+
+An entry of `requires` that names an `id` no item of the same plan file has, or a key no atom of the plan has, ends the run as a dependency error, before any resource is probed. The message names the `id` or the key:
+
+```text
+An entry of 'requires' names nothing: Key(apt:ngnix)
+```
+
+A key is held against the atoms of the plan as it was evaluated. An item that a condition drops declares no atom, so a key that names its thing names nothing in that run.
+
 ## What a selection covers
 
 An apply or a preview may be told to cover a part of the plan, with [`--select`](../reference/cli.md#selecting-a-part-of-a-plan). A selection is a list of names, each an atom's [key](../reference/resources.md#keys) or a [path](../reference/plan-syntax.md#paths). The run covers each atom a name selects, and every atom a covered atom requires, however far back. It covers nothing else.
@@ -92,7 +125,7 @@ An apply or a preview may be told to cover a part of the plan, with [`--select`]
 
 What a covered atom requires is every edge the epochs are computed from:
 
-- An item's `requires`, and another item's `required_by` that names it.
+- An item's `requires`, by `id` or [by key](#requiring-a-key), and another item's `required_by` that names it.
 - A `requires` on a nested plan, which is every atom under that plan call.
 - The order inside an item: a file's `mode` requires its content. So the key `file.mode:/etc/motd` covers the file's content too, and the key `file:/etc/motd` leaves the mode out. The item's path selects both.
 - For an atom that [two items declare](#one-thing-declared-twice), what either item requires, whichever path selected the atom.
@@ -156,7 +189,7 @@ A `requires: [resource-id]` waits for both the resource's own operations *and* i
 
 ## Causality IDs must be unique
 
-An `id` must be unique among the items of one plan file, in one call of it. Two items of one file with the same `id` are an error before anything is applied: a dependency error, or a [key conflict](./plans.md#two-items-one-thing) that names the `id` twice where the two also want different things for one thing. The same `id` may appear in another plan file, and in two calls of one nested plan, since each call's own `id` tells its items apart. `requires` and `required_by` name an `id` of the same plan file, in the same call. What an `id` may hold is on the [plan syntax](../reference/plan-syntax.md#what-an-id-may-hold) page.
+An `id` must be unique among the items of one plan file, in one call of it. Two items of one file with the same `id` are an error before anything is applied: a dependency error, or a [key conflict](./plans.md#two-items-one-thing) that names the `id` twice where the two also want different things for one thing. The same `id` may appear in another plan file, and in two calls of one nested plan, since each call's own `id` tells its items apart. `requires` and `required_by` name an `id` of the same plan file, in the same call. To reach past the file, an entry of `requires` names [a key](#requiring-a-key). What an `id` may hold is on the [plan syntax](../reference/plan-syntax.md#what-an-id-may-hold) page.
 
 If you find yourself wanting the same id twice in one file, you probably want a single shared `@resource/*` upstream both depend on.
 

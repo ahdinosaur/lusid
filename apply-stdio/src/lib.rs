@@ -105,7 +105,7 @@ pub use reader::{StreamError, StreamReader};
 /// before would misread or refuse: an event added, or an event or a field
 /// renamed, removed or given another meaning. A [`StreamReader`] refuses an
 /// event it does not know, and skips a field it does not know.
-pub const STREAM_VERSION: u32 = 10;
+pub const STREAM_VERSION: u32 = 11;
 
 /// One line of the stream: an event, and its place in the run's stream.
 ///
@@ -376,7 +376,8 @@ pub enum RunErrorKind {
     },
 
     /// The plan's `requires` and `required_by` do not make an order: a
-    /// cycle, a duplicate id, or a reference to an id that is not there.
+    /// cycle, a duplicate id, or an entry that names an id no item beside
+    /// it has, or a key no atom has.
     /// A cycle may come of items that agree on a key being one atom. The
     /// message then names each such key and its items, and nothing was
     /// probed.

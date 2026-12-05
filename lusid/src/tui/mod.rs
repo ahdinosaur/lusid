@@ -2952,7 +2952,8 @@ fn build_plan_item_index(
 /// `← requires: <id> (epoch K)` annotation for an atom row. Walks up the
 /// ancestor chain until it finds a branch with at least one cross-epoch
 /// requires (resolves to a known branch whose latest atom epoch is strictly
-/// earlier than this atom's epoch). Same-epoch and later edges add noise
+/// earlier than this atom's epoch, or, for an entry that is a key, to that
+/// key's atom in an earlier epoch). Same-epoch and later edges add noise
 /// without explaining where the row landed, so the walk continues past
 /// ancestors whose entire requires set is non-crossing.
 ///
@@ -2977,8 +2978,14 @@ fn requires_annotation_for_atom(
             let parts: Vec<String> = requires
                 .iter()
                 .filter_map(|r| {
-                    let branch_idx = plan_item_index.get(r)?;
-                    let dep_epoch = latest_epoch_by_branch.get(branch_idx).copied()?;
+                    let dep_epoch = match r {
+                        // A key names its atom, wherever in the tree it stands.
+                        PlanNodeId::Key(key) => view.epoch_of_atom(view.index_of_atom(key)?)?,
+                        item => {
+                            let branch_idx = plan_item_index.get(item)?;
+                            latest_epoch_by_branch.get(branch_idx).copied()?
+                        }
+                    };
                     if dep_epoch >= atom_epoch {
                         return None;
                     }
@@ -3109,6 +3116,7 @@ fn plan_node_short_label(id: &PlanNodeId) -> String {
         PlanNodeId::PlanItem { path, .. } => path.item().to_string(),
         PlanNodeId::SubItem { item_id, .. } => item_id.clone(),
         PlanNodeId::Plan(plan_id) => plan_id.to_string(),
+        PlanNodeId::Key(key) => key.to_string(),
     }
 }
 
@@ -3825,6 +3833,53 @@ mod tests {
         // header strip; the upstream `install` plan-item ran in 0-based
         // epoch 0, displayed as `epoch 1`.
         assert!(ann.contains("epoch 1"), "annotation: {ann}");
+    }
+
+    /// An entry of `requires` that is a key names an atom, which may stand
+    /// under any branch. The annotation names the key and that atom's
+    /// epoch.
+    #[test]
+    fn epochs_atom_row_shows_requires_annotation_for_an_entry_that_is_a_key() {
+        let upstream = PlanTree::Branch {
+            meta: PlanMeta {
+                id: Some(pi_id("install")),
+                ..PlanMeta::default()
+            },
+            children: vec![resource_leaf("/install")],
+        };
+        let downstream = PlanTree::Branch {
+            meta: PlanMeta {
+                id: Some(pi_id("reload")),
+                requires: vec![PlanNodeId::Key(key("/install"))],
+                ..PlanMeta::default()
+            },
+            children: vec![resource_leaf("/reload")],
+        };
+        let root = PlanTree::Branch {
+            meta: PlanMeta::default(),
+            children: vec![upstream, downstream],
+        };
+        // Arena: 0=root, 1=install branch, 2=/install leaf, 3=reload branch, 4=/reload leaf.
+        let atom_epoch = epochs_of([("/install", 0), ("/reload", 1)]);
+        let view = AppView::default()
+            .update(AppUpdate::ResourcesStart {})
+            .unwrap()
+            .update(AppUpdate::ResourcesNode { tree: root })
+            .unwrap()
+            .update(AppUpdate::PipelineInfo {
+                resource_epochs_total: 2,
+                atom_epoch,
+            })
+            .unwrap();
+        let rows = build_epochs_rows(&view, &EpochsPageState::default());
+        let reload_row = rows
+            .iter()
+            .find(|r| matches!(r.cursor, EpochsCursor::Atom { arena_index: 4 }))
+            .expect("reload atom row");
+        assert_eq!(
+            reload_row.annotation.as_deref(),
+            Some("← requires: file:/install (epoch 1)")
+        );
     }
 
     /// Header rows must use 1-based epoch numbers (`Epoch K/N`) to match the

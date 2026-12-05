@@ -83,13 +83,13 @@ setup: (params, system) =>
 
 /// The key of the file or the directory `name` under the target of
 /// `project`.
-fn key(project: &ScratchProject, resource_type: &str, name: &str) -> String {
+pub(crate) fn key(project: &ScratchProject, resource_type: &str, name: &str) -> String {
     format!("{resource_type}:{}/{name}", project.target().display())
 }
 
 /// The key of each atom that `run` started a probe of, in the stream's
 /// order.
-fn probed(run: &Run) -> Vec<String> {
+pub(crate) fn probed(run: &Run) -> Vec<String> {
     events(run)
         .into_iter()
         .filter_map(|event| match event {

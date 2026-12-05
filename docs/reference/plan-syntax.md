@@ -39,7 +39,7 @@ Each item in `setup`'s output list is an object:
   id: "install-nginx"          # required; identifier other items can `requires:` against
   params:                      # optional; required if the module expects them
     package: "nginx"
-  requires:                    # optional; ids of items this depends on
+  requires:                    # optional; what this depends on: an item's id, or an atom's key
     - "configure-firewall"
   required_by:                 # optional; inverse of requires
     - "start-nginx"
@@ -65,7 +65,36 @@ Any other field is an error that names it and points at its value, so `require:`
 
 An `id` is one or more of the letters `a` to `z` and `A` to `Z`, digits, `-` and `_`, and it starts with a letter or a digit: `nginx-conf`, `state_dir`, `named-Alice`.
 
-Any other `id` is an error at the `id`'s place: an empty one, one that starts with `-` or `_`, and one that holds a space, a `.`, a `/`, a `:` or any other character. An entry of `requires` or `required_by` names an `id`, so it is held to the same rule, at its own place.
+Any other `id` is an error at the `id`'s place: an empty one, one that starts with `-` or `_`, and one that holds a space, a `.`, a `/`, a `:` or any other character. An entry of `required_by` names an `id`, so it is held to the same rule, at its own place. So is an entry of `requires` that names one.
+
+### What `requires` may name
+
+An entry of `requires` is an `id` or a [key](./resources.md#keys), and its text says which:
+
+| The entry | Is read as | And names |
+| --- | --- | --- |
+| holds a `:`, as `apt:nginx` or `file.mode:/etc/motd` | a key | the atom of that key, wherever in the tree it is declared |
+| holds no `:`, as `install-nginx` | an `id` | the item of that `id` in the same plan file, in the same call of it |
+
+```yaml
+# web.lusid, which the root plan calls
+- module: "@resource/apt"
+  id: "install-nginx"
+  params: { package: "nginx" }
+
+# The root plan. No item here installs nginx, so the entry names the package by its key.
+- module: "@resource/file"
+  id: "site"
+  params: { path: "/etc/nginx/conf.d/site.conf", source: "./site.conf", state: "sourced" }
+  requires: ["apt:nginx"]
+```
+
+- A written key always holds a `:`, and no `id` can, so an entry reads one way and needs no mark.
+- An entry with a `:` that is no key, as `Apt:nginx`, is an error at the entry's place that says why. So is an entry with no `:` that is no `id`, as `web/install-nginx`: a [path](#paths) names nothing in `requires`.
+- A key names one atom. An item that makes several atoms has a key for each, as a file with a `mode` has `file:/etc/motd` for its content and `file.mode:/etc/motd` for its mode.
+- A `command` atom's key holds its item's path, as `command:web/migrate`.
+- A key that no atom of the plan has, and an `id` that no item beside this one has, end the run as a [dependency error](../concepts/dependencies.md#an-entry-that-names-nothing) that names the entry.
+- `required_by` takes an `id` alone.
 
 ### Paths
 

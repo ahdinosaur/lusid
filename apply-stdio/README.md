@@ -32,7 +32,7 @@ The examples below show the `event` alone.
 The first line of every stream is the version:
 
 ```json
-{"seq":0,"event":{"StreamVersion":{"version":10}}}
+{"seq":0,"event":{"StreamVersion":{"version":11}}}
 ```
 
 `version` is [`STREAM_VERSION`](src/lib.rs), a whole number. It goes up by
@@ -107,6 +107,12 @@ Outline:
    - The leaf's `meta` holds what the atom keeps of its other places:
      their `requires` and `required_by`, and under `answers_to` the ids
      that named them, each of which names this atom too.
+
+   An entry of `requires` that names an atom by its key is
+   `{"Key":"apt:curl"}`, where one that names an item is a `PlanItem`.
+   The atom of that key holds the same `{"Key":"apt:curl"}` under its
+   leaf's `answers_to`. An atom that no `requires` names by its key
+   holds none.
 
    The key and the paths are the same on every run of one plan, and adding
    or dropping an item changes no other atom's.
@@ -221,7 +227,7 @@ Outline:
    | --- | --- |
    | `Plan` | The plan did not load, evaluate or validate. `file` and `span` beside `kind` say where, see below. |
    | `KeyConflict` | Two or more items declare one thing and want different things for it. `key` and `places` beside `kind` say which, see below. |
-   | `Dependencies` | `requires` and `required_by` make no order: a cycle, a duplicate id, or an id that is not there. A cycle may come of items that agree on a key being one atom, and the message then names each such key and its items. |
+   | `Dependencies` | `requires` and `required_by` make no order: a cycle, a duplicate id, or an entry that names an id no item beside it has, or a key no atom has. The message names the id or the key. A cycle may come of items that agree on a key being one atom, and the message then names each such key and its items. |
    | `Secrets` | The secrets could not be loaded or decrypted. |
    | `HostPath` | A host-path source is missing or of the wrong type. |
    | `ResourcePrepare` | A resource could not be prepared for expansion. |

@@ -13,4 +13,5 @@ mod local_apply;
 mod machines_list;
 mod mcp;
 mod preview;
+mod requires_key;
 mod selection;

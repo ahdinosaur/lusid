@@ -49,7 +49,7 @@ pub use crate::tree::*;
 use crate::{
     eval::{EvalError, evaluate},
     load::{LoadError, load},
-    model::Plan,
+    model::{Plan, Requirement},
     operation::is_operation_module,
     resource::{is_resource_module, resource_module},
 };
@@ -247,9 +247,11 @@ impl PlanItemToResourceError {
 ///
 /// `calls` holds the ids of the plan calls that reach the current plan
 /// (empty at the top level). This item's path is `calls` and then its own
-/// id, and a `requires` or `required_by` entry names the sibling at `calls`
-/// and then that id. When this item is itself a nested-plan invocation, its
-/// path is the `calls` of the plan it invokes.
+/// id, and a `requires` or `required_by` entry that is an `id` names the
+/// sibling at `calls` and then that id. A `requires` entry that is a key
+/// names the atom of that key, wherever in the tree it is declared. When
+/// this item is itself a nested-plan invocation, its path is the `calls` of
+/// the plan it invokes.
 async fn plan_item_to_resource(
     plan_item: Spanned<crate::model::PlanItem>,
     current_plan_id: &PlanId,
@@ -287,8 +289,8 @@ async fn plan_item_to_resource(
         parse_on_change(on_change)?
     };
 
-    let item_at = |id: Spanned<ItemId>| PlanNodeId::PlanItem {
-        path: PlanPath::new(calls, id.into_inner()),
+    let item_at = |id: ItemId| PlanNodeId::PlanItem {
+        path: PlanPath::new(calls, id),
         plan_id: current_plan_id.clone(),
     };
     let path = PlanPath::new(calls, item_id.into_inner());
@@ -296,8 +298,17 @@ async fn plan_item_to_resource(
         path: path.clone(),
         plan_id: current_plan_id.clone(),
     });
-    let requires = requires.into_iter().map(item_at).collect();
-    let required_by = required_by.into_iter().map(item_at).collect();
+    let requires = requires
+        .into_iter()
+        .map(|entry| match entry.into_inner() {
+            Requirement::Sibling(id) => item_at(id),
+            Requirement::Key(key) => PlanNodeId::Key(key),
+        })
+        .collect();
+    let required_by = required_by
+        .into_iter()
+        .map(|id| item_at(id.into_inner()))
+        .collect();
 
     if let Some(resource_module_id) = is_resource_module(&module) {
         let params = resource_module(resource_module_id, params_value, module.span())?;

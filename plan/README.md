@@ -20,18 +20,22 @@ The returned [`PlanTree<ResourceParams>`] preserves `id` / `requires` / `require
 
 ## Identifier scopes
 
-Three kinds of [`PlanNodeId`]:
+Four kinds of [`PlanNodeId`]:
 
 - **`Plan`** - the root of a plan.
 - **`PlanItem { path, plan_id }`** - a plan item, by its path and its plan file. The path ([`PlanPath`](src/path.rs)) is the ids of the plan calls above the item, from the root, then the `id:` the item declares. Written as one string it is those ids joined by `/`, as `web/nginx/conf`.
 - **`SubItem { scope, item_id }`** - an id a resource gives one of its own parts (e.g. ordering `chmod` after the initial write). The caller of `map_plan_subitems` hands it the scope ([`SubItemScope`](src/id.rs)): the item's path for the item's atoms, and the atom's key for one atom's operations. So inner ids never collide, and none is random: two runs of one plan give the same tree.
+- **`Key(key)`** - the atom of this key, wherever in the tree it is declared. It is no node's own `id`: an entry of `requires` names an atom by it.
 
 An `id` is an [`ItemId`](src/path.rs): the letters `a` to `z` and `A` to `Z`, digits, `-` and `_`, the first a letter or a digit. An `id` the rule refuses is a plan error at the `id`'s place, and so is such an entry of `requires` or `required_by`.
+
+An entry of `requires` is a [`Requirement`](src/model.rs): one that holds a `:` is read as a key, and names that key's atom, and any other is read as an `id`, and names the item beside this one that has it. An entry that is neither is a plan error at the entry's place. An entry of `required_by` is an `id` alone.
 
 `merge_atoms` (`src/merge.rs`) gives each atom of a tree of atoms its names, as an [`Atom`](src/atom.rs): its key, the path of each item that declares it, and its resource. It is the tree the worker sends and runs.
 
 - **A key names one atom.** The atoms of one key become one, which stands where the first stood and lists every item's path. The others are dropped, and their items' branches stay. Where no two atoms have one key the tree keeps its shape.
 - **The atom keeps each place's order.** Its meta takes the `requires` and `required_by` that held at each dropped place, and under `answers_to` the ids that named that place: the dropped atom's own, and that of each branch above it. So it waits on what any of its items requires, and what requires any of them waits on it.
+- **An atom answers to its key where a `requires` names it so.** Its meta holds `PlanNodeId::Key` under `answers_to`, so the item that holds the entry waits on it. A key that no atom has gets no answer, and the epochs refuse the entry that names it, as they refuse an `id` no item beside it has.
 - **Two errors.** Atoms of one key that differ are a `KeyConflict`, by `check_keys`. An order that has a cycle only once the atoms are one is a `MergeCycle`, which names each merged atom on the cycle. A cycle the plan has as declared is left for the epochs to refuse.
 
 ## Resource modules

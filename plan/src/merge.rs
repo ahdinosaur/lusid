@@ -10,10 +10,11 @@ use thiserror::Error;
 
 use lusid_causality::{EpochError, compute_epochs};
 use lusid_resource::{AtomKey, Resource};
-use lusid_tree::Tree;
+use lusid_tree::{FlatTree, FlatTreeNode, Tree};
 
 use crate::{
     Atom, KeyConflict, PlanMeta, PlanNodeId, PlanPath, PlanTree, atoms_by_key, check_keys,
+    item_leaves,
 };
 
 /// Name each atom of a tree of atoms, and make one atom of the atoms of
@@ -33,6 +34,12 @@ use crate::{
 ///   content, and the id of each branch above it, its item's among them.
 ///   So whatever requires one of its items waits on it.
 ///
+/// An atom that a `requires` names by its key answers to that key,
+/// [`PlanNodeId::Key`], so the item that holds the entry waits on the atom
+/// wherever in the tree it is declared. A key that no atom has gets no
+/// answer here: the epochs refuse the entry that names it, as they refuse
+/// an `id` that no item beside it has.
+///
 /// # Errors
 ///
 /// - [`MergeError::KeyConflict`] where the atoms of one key differ, as
@@ -49,6 +56,9 @@ use crate::{
 pub fn merge_atoms(tree: &PlanTree<Resource>) -> Result<PlanTree<Atom>, MergeError> {
     check_keys(tree)?;
 
+    // The cycle check below orders the declared tree, so the declared
+    // tree needs these answers too.
+    let tree = &answering_to_required_keys(tree);
     let nodes = nodes_by_index(tree);
     // From a node up to the root, the node first.
     let up = |index: usize| std::iter::successors(Some(index), |&at| nodes[at].1);
@@ -114,6 +124,30 @@ pub fn merge_atoms(tree: &PlanTree<Resource>) -> Result<PlanTree<Atom>, MergeErr
         return Err(MergeCycle { atoms }.into());
     }
     Ok(merged)
+}
+
+/// `tree` with each atom that a `requires` names by its key answering to
+/// that key. Every atom of such a key answers to it, so the one atom they
+/// become does.
+fn answering_to_required_keys(tree: &PlanTree<Resource>) -> PlanTree<Resource> {
+    let required: BTreeSet<&AtomKey> = nodes_by_index(tree)
+        .into_iter()
+        .flat_map(|(meta, _)| &meta.requires)
+        .filter_map(|id| match id {
+            PlanNodeId::Key(key) => Some(key),
+            _ => None,
+        })
+        .collect();
+    let mut answering = FlatTree::from(tree.clone());
+    for leaf in item_leaves(tree) {
+        let key = leaf.node.key(leaf.path);
+        if required.contains(&key)
+            && let Ok(FlatTreeNode::Leaf { meta, .. }) = answering.get_mut(leaf.index)
+        {
+            meta.answers_to.push(PlanNodeId::Key(key));
+        }
+    }
+    answering.into()
 }
 
 /// The atom of a key, with what the dropped atoms of that key bring to its
@@ -268,10 +302,9 @@ mod tests {
         command::{CommandResource, CommandStatus},
         file::FileResource,
     };
-    use lusid_tree::{FlatTree, FlatTreeNode};
 
     use super::*;
-    use crate::{PlanId, SubItemScope, item_leaves};
+    use crate::{PlanId, SubItemScope};
 
     fn item_id(path: &str) -> PlanNodeId {
         PlanNodeId::PlanItem {
@@ -595,6 +628,127 @@ mod tests {
         let tree = root(vec![
             item("one", &["again"], vec![file("/m")]),
             item("again", &["one"], vec![file("/m")]),
+        ]);
+
+        let merged = merge_atoms(&tree).expect("the merge made no cycle");
+
+        assert_eq!(names(&merged), [name(2, "file:/m", &["one", "again"])]);
+        let causality = merged.map(Some).map_meta(PlanMeta::to_causality);
+        assert!(matches!(
+            compute_epochs(causality),
+            Err(EpochError::CycleDetected { .. })
+        ));
+    }
+
+    fn key_id(key: &str) -> PlanNodeId {
+        PlanNodeId::Key(key.parse().expect("the test's key is one"))
+    }
+
+    /// The item at `path`, whose `requires` names the atom of each of
+    /// `keys`, expanded into `atoms`.
+    fn item_requiring_keys(
+        path: &str,
+        keys: &[&str],
+        atoms: Vec<PlanTree<Resource>>,
+    ) -> PlanTree<Resource> {
+        let meta = PlanMeta {
+            id: Some(item_id(path)),
+            requires: keys.iter().copied().map(key_id).collect(),
+            ..PlanMeta::default()
+        };
+        PlanTree::branch(meta, atoms)
+    }
+
+    /// What the atom of `key` answers to in `tree`.
+    fn answers_to(tree: &PlanTree<Atom>, key: &str) -> Vec<PlanNodeId> {
+        FlatTree::from(tree.clone())
+            .nodes_indexed()
+            .find_map(|(_, node)| match node {
+                FlatTreeNode::Leaf { node, meta } if node.key.to_string() == key => {
+                    Some(meta.answers_to.clone())
+                }
+                _ => None,
+            })
+            .expect("the tree holds an atom of the key")
+    }
+
+    /// `late` names `/m` by its key. Two items of a nested plan declare
+    /// `/m`, and neither is beside `late`. Nothing names `/other` by its
+    /// key, so it answers to nothing.
+    #[test]
+    fn an_item_waits_on_the_atom_its_requires_names_by_key_wherever_that_atom_is_declared() {
+        let tree = root(vec![
+            item_requiring_keys("late", &["file:/m"], vec![file("/late")]),
+            item(
+                "web",
+                &[],
+                vec![
+                    item("web/one", &[], vec![file("/m")]),
+                    item("web/again", &[], vec![file("/m")]),
+                ],
+            ),
+            item("other", &[], vec![file("/other")]),
+        ]);
+
+        let merged = merge_atoms(&tree).expect("the order holds");
+
+        assert_eq!(
+            epochs(&merged),
+            [vec!["file:/m", "file:/other"], vec!["file:/late"]]
+        );
+        assert_eq!(
+            answers_to(&merged, "file:/m"),
+            [key_id("file:/m"), item_id("web/again")]
+        );
+        assert_eq!(answers_to(&merged, "file:/other"), []);
+    }
+
+    #[test]
+    fn a_key_that_no_atom_has_is_left_for_the_epochs_to_refuse_by_name() {
+        let tree = root(vec![
+            item_requiring_keys("late", &["file:/nowhere"], vec![file("/late")]),
+            item("one", &[], vec![file("/m")]),
+        ]);
+
+        let merged = merge_atoms(&tree).expect("the merge refuses no entry of `requires`");
+
+        let causality = merged.map(Some).map_meta(PlanMeta::to_causality);
+        let error = compute_epochs(causality).expect_err("no atom has the key");
+        assert!(
+            matches!(&error, EpochError::UnknownRequiresRef(id) if *id == key_id("file:/nowhere")),
+            "{error}"
+        );
+        assert_eq!(
+            error.to_string(),
+            "An entry of 'requires' names nothing: Key(file:/nowhere)"
+        );
+    }
+
+    /// `one` waits on `/other` by its key, and `other` requires `one`.
+    #[test]
+    fn a_cycle_through_a_key_is_the_error_a_cycle_is() {
+        let tree = root(vec![
+            item_requiring_keys("one", &["file:/other"], vec![file("/m")]),
+            item("other", &["one"], vec![file("/other")]),
+        ]);
+
+        let merged = merge_atoms(&tree).expect("the merge made no cycle");
+
+        let causality = merged.map(Some).map_meta(PlanMeta::to_causality);
+        assert!(matches!(
+            compute_epochs(causality),
+            Err(EpochError::CycleDetected { .. })
+        ));
+    }
+
+    /// `again` names `/m` by its key and declares `/m` itself, so its atom
+    /// waits on itself as the plan is written. The merged atom is on that
+    /// cycle and did not make it.
+    #[test]
+    fn a_cycle_through_a_key_that_two_items_agree_on_is_the_plan_s_own_and_not_the_merge_s() {
+        let tree = root(vec![
+            item("one", &[], vec![file("/m")]),
+            item_requiring_keys("again", &["file:/m"], vec![file("/m")]),
         ]);
 
         let merged = merge_atoms(&tree).expect("the merge made no cycle");

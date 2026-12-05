@@ -12,10 +12,10 @@ pub enum EpochError<NodeId> {
     #[error("Duplicate id: {0}")]
     DuplicateId(NodeId),
 
-    #[error("Unknown id referenced in 'requires': {0}")]
+    #[error("An entry of 'requires' names nothing: {0}")]
     UnknownRequiresRef(NodeId),
 
-    #[error("Unknown id referenced in 'required_by': {0}")]
+    #[error("An entry of 'required_by' names nothing: {0}")]
     UnknownRequiredByRef(NodeId),
 
     /// `remaining` counts the leaves that got no epoch: those on a cycle, and

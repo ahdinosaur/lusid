@@ -696,6 +696,8 @@ impl Server {
             and its `meta`, the `id`, `requires`, `required_by` and `handlers` the plan gives it, \
             and for an atom that several items declare its `answers_to`, \
             the ids of the other places it was declared at. \
+            A `requires` entry that names an atom by its key is `{\"Key\": \"apt:curl\"}`, \
+            and that atom holds the same under its `answers_to`. \
             An atom has the `atom` itself and the `epoch` it runs in, and both are null \
             for a branch. \
             The `atom` holds its `key`, which says what the atom is on the machine, \

@@ -97,6 +97,9 @@ impl From<PlanId> for SourceId {
 /// - `SubItem` - an id a resource gives one of its own parts (e.g. the
 ///   `"file"` id used by `file` to order mode/user/group atoms), kept apart
 ///   from the same id elsewhere by its `scope`.
+/// - `Key` - the atom of this key, wherever in the tree it is declared. It
+///   is no node's own `id`: an entry of `requires` names an atom by it, and
+///   [`merge_atoms`](crate::merge_atoms) has that atom answer to it.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum PlanNodeId {
     Plan(PlanId),
@@ -108,6 +111,7 @@ pub enum PlanNodeId {
         scope: SubItemScope,
         item_id: String,
     },
+    Key(AtomKey),
 }
 
 /// What the ids a resource gives its own parts are scoped by. A scope is
@@ -131,6 +135,7 @@ impl Display for PlanNodeId {
             PlanNodeId::SubItem { scope, item_id } => {
                 write!(f, "SubItem(scope = {scope}, item = {item_id})")
             }
+            PlanNodeId::Key(key) => write!(f, "Key({key})"),
         }
     }
 }
@@ -183,5 +188,11 @@ mod tests {
             operation.to_string(),
             "SubItem(scope = operations of file.mode:/etc/motd, item = write)"
         );
+    }
+
+    #[test]
+    fn display_gives_a_key_as_it_is_written() {
+        let key = AtomKey::new("file", "/etc/motd").with_aspect("mode");
+        assert_eq!(PlanNodeId::Key(key).to_string(), "Key(file.mode:/etc/motd)");
     }
 }

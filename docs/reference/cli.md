@@ -346,7 +346,7 @@ It sets the protocol's `readOnlyHint`, which is a hint to the client and no guar
 
 - The nodes are in the tree's order, from the root down: each branch, then what it holds. A node comes after its parent, so a list that was cut still holds whole paths from the root.
 - `depth` is how many branches hold the node, `0` for the root. A node's parent is the nearest node before it whose depth is one less.
-- `meta` is what the plan gives the node: its `id`, its `requires` and `required_by`, and its `handlers`, the operations of its `on_change`. An atom that several items declare also has `answers_to`, the ids of the other places it was declared at, each of which names it too. A key with nothing to hold is left out.
+- `meta` is what the plan gives the node: its `id`, its `requires` and `required_by`, and its `handlers`, the operations of its `on_change`. An entry of `requires` that names an atom by its [key](./plan-syntax.md#what-requires-may-name) is `{ "Key": "apt:curl" }`. An atom has `answers_to` where something names it beside its own `id`: the ids of the other places it was declared at, for an atom that several items declare, and its own key as `{ "Key": "apt:curl" }`, for an atom that a `requires` names by key. A key with nothing to hold is left out.
 - `atom` is the atom as the stream holds it, and `epoch` is the resource epoch it runs in, counted from `0`. Both are `null` for a branch.
 - An atom's `key` says what it is on the machine, as a [key](./resources.md#keys) is written. Its `paths` holds the [path](./plan-syntax.md#paths) of each plan item that declares it. A key names one atom: where [two items declare one thing](../concepts/plans.md#two-items-one-thing), the tree holds its atom once, under the first of them, with both paths, and the other item's branch holds what is left of that item, which may be nothing. Its `resource` is what the plan asks of the thing.
 - The `key` and the `paths` name an atom. A second call over an unchanged plan returns the same ones, and adding or dropping an item changes no other atom's. The key is how the [event stream](#--json) names the atom. No node is named by its place in the tree, which moves when an item is added or dropped.
@@ -472,7 +472,7 @@ Stdout is then the stream of the `lusid-apply` worker: one JSON object per line,
 Three lines of one run's fifteen:
 
 ```json
-{"seq":0,"event":{"StreamVersion":{"version":10}}}
+{"seq":0,"event":{"StreamVersion":{"version":11}}}
 {"seq":2,"event":{"ResourcesStart":{}}}
 {"seq":14,"event":{"RunEnded":{"Succeeded":{"had_changes":true}}}}
 ```

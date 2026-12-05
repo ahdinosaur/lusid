@@ -1,10 +1,14 @@
 #![allow(dead_code)]
 
+use std::str::FromStr;
+
 use displaydoc::Display;
-use lusid_params::{ParamTypes, ParamTypesFromRimuError, innermost_span};
 use rimu::{Function, Span, Spanned, Value, ValueObject};
 use rimu_interop::FromRimu;
 use thiserror::Error;
+
+use lusid_params::{ParamTypes, ParamTypesFromRimuError, innermost_span};
+use lusid_resource::{AtomKey, AtomKeyError};
 
 use crate::path::{ItemId, ItemIdError};
 
@@ -73,6 +77,42 @@ fn unknown_field(object: &ValueObject, known: &[&str]) -> Option<(String, Span)>
         .map(|(key, value)| (key.clone(), value.span()))
 }
 
+/// One entry of an item's `requires`: what the item waits on.
+///
+/// An entry is written as an `id` or as a key is. A written key holds a
+/// `:` and no `id` can, so an entry needs no mark to say which it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Requirement {
+    /// The item of this `id` in the same plan file, in the same call of
+    /// it.
+    Sibling(ItemId),
+
+    /// The atom of this key, wherever in the tree it is declared.
+    Key(AtomKey),
+}
+
+/// Why a string is no entry of `requires`.
+#[derive(Debug, Clone, PartialEq, Eq, Error, Display)]
+pub enum RequirementError {
+    /// an entry with a ":" in it is read as a key: {0}
+    Key(#[from] AtomKeyError),
+
+    /// an entry with no ":" in it is read as an id: {0}
+    Id(#[from] ItemIdError),
+}
+
+impl FromStr for Requirement {
+    type Err = RequirementError;
+
+    fn from_str(entry: &str) -> Result<Self, Self::Err> {
+        if entry.contains(':') {
+            Ok(Requirement::Key(entry.parse()?))
+        } else {
+            Ok(Requirement::Sibling(ItemId::new(entry)?))
+        }
+    }
+}
+
 /// An item from setup's returned list.
 /// Example:
 ///   { module: "@resource/pkg", id: "install-nvim", params: { package: "nvim" } }
@@ -81,7 +121,7 @@ pub struct PlanItem {
     pub id: Spanned<ItemId>,
     pub module: Spanned<String>,
     pub params: Option<Spanned<Value>>,
-    pub requires: Vec<Spanned<ItemId>>,
+    pub requires: Vec<Spanned<Requirement>>,
     pub required_by: Vec<Spanned<ItemId>>,
     /// Inline `@operation/<id>` items to run when this plan item's resource has
     /// any change to apply. Must be empty unless `module` is `@resource/<id>`;
@@ -127,7 +167,10 @@ pub enum IntoPlanItemError {
     /// "requires" list item must be a string
     RequiresItemNotAString { item_span: Span },
     /// Invalid "requires" list item: {error}
-    RequiresItemRefused { error: ItemIdError, item_span: Span },
+    RequiresItemRefused {
+        error: RequirementError,
+        item_span: Span,
+    },
     /// Property "required_by" must be a list
     RequiredByNotAList { span: Span },
     /// "required_by" list item must be a string
@@ -237,8 +280,8 @@ impl FromRimu for PlanItem {
                         for item in items {
                             let (item_value, item_span) = item.clone().take();
                             match item_value {
-                                Value::String(s) => match ItemId::new(s) {
-                                    Ok(id) => out.push(Spanned::new(id, item_span)),
+                                Value::String(s) => match s.parse::<Requirement>() {
+                                    Ok(entry) => out.push(Spanned::new(entry, item_span)),
                                     Err(error) => {
                                         return Err(IntoPlanItemError::RequiresItemRefused {
                                             error,
@@ -573,28 +616,83 @@ mod tests {
 
     #[test]
     fn a_requires_or_required_by_entry_that_is_no_id_is_an_error_at_the_entry_s_place() {
+        let no_space = ItemIdError::Character { found: ' ' };
         for field in ["requires", "required_by"] {
             let code =
                 format!("module: \"@resource/apt\"\nid: \"web\"\n{field}: [\"a\", \"b c\"]\n");
             let error = PlanItem::from_rimu(item_value(&code).into_inner())
                 .expect_err("an id holds no space");
-            let (refused, span) = match &error {
+            let span = match &error {
                 IntoPlanItemError::RequiresItemRefused { error, item_span }
                     if field == "requires" =>
                 {
-                    (error, item_span)
+                    assert_eq!(error, &RequirementError::Id(no_space.clone()));
+                    item_span
                 }
                 IntoPlanItemError::RequiredByItemRefused { error, item_span }
                     if field == "required_by" =>
                 {
-                    (error, item_span)
+                    assert_eq!(error, &no_space);
+                    item_span
                 }
                 other => panic!("{field}: expected its own refusal, got {other:?}"),
             };
-            assert_eq!(refused, &ItemIdError::Character { found: ' ' });
             assert_eq!(&code[span.range()], "\"b c\"");
             assert_eq!(error.span(), Some(span.clone()));
         }
+    }
+
+    #[test]
+    fn a_requires_entry_with_a_colon_reads_as_a_key_and_one_with_none_as_an_id() {
+        let code = "module: \"@resource/apt\"\nid: \"web\"\nrequires: [\"firewall\", \"apt:curl\", \"file.mode:/etc/a:b\"]\n";
+        let item = PlanItem::from_rimu(item_value(code).into_inner())
+            .expect("each entry is an id or a key");
+
+        let entries: Vec<Requirement> =
+            item.requires.into_iter().map(Spanned::into_inner).collect();
+        let key = |key: &str| Requirement::Key(key.parse().expect("the test's key is one"));
+        assert_eq!(
+            entries,
+            [
+                Requirement::Sibling(ItemId::new("firewall").expect("an id")),
+                key("apt:curl"),
+                // A key's name is everything after its first `:`.
+                key("file.mode:/etc/a:b"),
+            ]
+        );
+    }
+
+    /// `Apt:curl` holds a `:`, so it is read as a key, and is none.
+    /// `web/conf` holds none, so it is read as an `id`, and is none: an
+    /// entry that reads as a path names nothing.
+    #[test]
+    fn a_requires_entry_that_is_neither_a_key_nor_an_id_is_an_error_at_the_entry_s_place() {
+        for (entry, says) in [
+            ("Apt:curl", "read as a key: invalid key \"Apt:curl\""),
+            ("web/conf", "read as an id: an id holds only"),
+        ] {
+            let code = format!("module: \"@resource/apt\"\nid: \"web\"\nrequires: [\"{entry}\"]\n");
+            let error = PlanItem::from_rimu(item_value(&code).into_inner())
+                .expect_err("the entry is no key and no id");
+            let IntoPlanItemError::RequiresItemRefused { item_span, .. } = &error else {
+                panic!("{entry}: expected RequiresItemRefused, got {error:?}");
+            };
+            assert_eq!(&code[item_span.range()], format!("\"{entry}\""));
+            assert_eq!(error.span(), Some(item_span.clone()));
+            assert!(error.to_string().contains(says), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_required_by_entry_names_an_id_alone_so_a_key_there_is_refused() {
+        let code = "module: \"@resource/apt\"\nid: \"web\"\nrequired_by: [\"apt:curl\"]\n";
+        let error = PlanItem::from_rimu(item_value(code).into_inner())
+            .expect_err("`required_by` takes no key");
+        let IntoPlanItemError::RequiredByItemRefused { error, item_span } = &error else {
+            panic!("expected RequiredByItemRefused, got {error:?}");
+        };
+        assert_eq!(error, &ItemIdError::Character { found: ':' });
+        assert_eq!(&code[item_span.range()], "\"apt:curl\"");
     }
 
     #[test]

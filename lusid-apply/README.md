@@ -96,7 +96,7 @@ JSON `AppUpdate`s on stdout; tracing on stderr - nothing else. See [`apply-stdio
 Every line of stdout is one JSON object: an event, in an envelope that numbers it.
 
 ```json
-{"seq":0,"event":{"StreamVersion":{"version":10}}}
+{"seq":0,"event":{"StreamVersion":{"version":11}}}
 {"seq":2,"event":{"ResourcesStart":{}}}
 ```
 

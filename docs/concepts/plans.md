@@ -100,7 +100,7 @@ Every item in the `setup` list declares a `module` and an `id`, and can carry th
   id: "install-nginx"           # required; others can `requires: ["install-nginx"]`
   params:
     package: "nginx"
-  requires:                     # depend on other items by id
+  requires:                     # depend on other items by id, or on an atom by its key
     - "configure-firewall"
   required_by:                  # invert: declare what depends on this
     - "start-nginx"
@@ -109,7 +109,7 @@ Every item in the `setup` list declares a `module` and an `id`, and can carry th
       params: { name: "nginx", action: "reload" }
 ```
 
-An item with no `id` is a plan error that names the plan file and the item's place. `requires` / `required_by` shape the [dependency graph](./dependencies.md). `on_change` declares [hooks](./dependencies.md#on_change-hooks).
+An item with no `id` is a plan error that names the plan file and the item's place. `requires` / `required_by` shape the [dependency graph](./dependencies.md). An entry of `requires` may also name an atom of another plan file, [by its key](./dependencies.md#requiring-a-key). `on_change` declares [hooks](./dependencies.md#on_change-hooks).
 
 ## Two items, one thing
 
