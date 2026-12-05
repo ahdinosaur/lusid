@@ -501,6 +501,92 @@ fn watched_is_refused_without_a_change_set() {
     assert_eq!(scratch.target_holds(), [] as [&str; 0]);
 }
 
+/// `--change-set-name` says what a change set is called, and names no
+/// change set of its own.
+#[test]
+fn change_set_name_is_refused_without_a_change_set() {
+    let scratch = Scratch::new();
+    let plan = chain_plan(&scratch.target());
+
+    for args in [
+        &["--change-set-name", "preview.jsonl"][..],
+        &["--change-set-name", "preview.jsonl", "--yes"],
+        &["--change-set-name", "preview.jsonl", "--preview"],
+    ] {
+        let (code, stdout) = run_refused(scratch.dir.path(), &plan, args);
+        assert_eq!(code, Some(2), "{args:?}");
+        assert_eq!(stdout, "", "{args:?}");
+    }
+    assert_eq!(scratch.target_holds(), [] as [&str; 0]);
+}
+
+/// The file the worker reads may be a copy that is gone once the run has
+/// ended, so a refusal names the change set as the worker was told to,
+/// and by its file where it was told nothing.
+#[test]
+fn a_change_set_that_is_refused_is_named_by_its_change_set_name_and_else_by_its_file() {
+    let scratch = Scratch::new();
+    let target = scratch.target();
+    let approved = scratch.keep(change_set(&scratch.preview(&chain_plan(&target))));
+    // The plan now manages another thing than the one that was previewed.
+    let other = chain_plan(&target.join("other"));
+    let message = |run: &Run| {
+        assert_eq!(run.code, Some(3), "{run}");
+        let error = failure(run);
+        assert_eq!(error["kind"], "ChangeSet", "{run}");
+        error["message"].as_str().expect("a message").to_owned()
+    };
+
+    let named = scratch.run(
+        &other,
+        &[
+            "--change-set",
+            &approved,
+            "--change-set-name",
+            "my preview.jsonl",
+        ],
+    );
+    let unnamed = scratch.apply_held_to(&other, &approved);
+
+    let refused = "cannot be applied: it is of another plan: ";
+    let named_message = message(&named);
+    assert!(
+        named_message.starts_with(&format!("the change set at my preview.jsonl {refused}")),
+        "{named}"
+    );
+    assert!(!named_message.contains(&approved), "{named}");
+    assert!(
+        message(&unnamed).starts_with(&format!("the change set at {approved} {refused}")),
+        "{unnamed}"
+    );
+
+    // Where the worker's own file cannot be read, the message holds that
+    // file beside the name: the file that was handed over may read well.
+    let missing = scratch
+        .dir
+        .path()
+        .join("no-such-file")
+        .display()
+        .to_string();
+    let unread = scratch.run(
+        &other,
+        &[
+            "--change-set",
+            &missing,
+            "--change-set-name",
+            "my preview.jsonl",
+        ],
+    );
+    assert!(
+        message(&unread).starts_with(&format!(
+            "the change set at my preview.jsonl cannot be applied: \
+             the file the worker was given, {missing}, cannot be read: "
+        )),
+        "{unread}"
+    );
+    assert_eq!(scratch.target_holds(), [] as [&str; 0]);
+}
+
 #[test]
 fn a_change_set_whose_digest_is_not_its_content_s_is_refused_before_any_probe() {
     let scratch = Scratch::new();

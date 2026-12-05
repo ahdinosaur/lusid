@@ -200,6 +200,11 @@ impl Config {
     /// The machine `machine_id` names, where it is the host we're running
     /// on, by its hostname. For a caller that names the machine it means
     /// to run on this host, where `local apply` infers it.
+    ///
+    /// Note(cc): `reach::way_in` raises the same refusal by a rule of its
+    /// own, which takes an entry with a `remote` over SSH. This one stays
+    /// for a caller that names the way outright, the MCP tools' `via`.
+    /// Once no caller does, `way_in` is the one rule.
     pub fn this_machine(&self, machine_id: &str) -> Result<MachineConfig, ConfigError> {
         let config = self.get_machine(machine_id)?;
         let this_hostname = Hostname::get().map_err(ConfigError::GetHostname)?;

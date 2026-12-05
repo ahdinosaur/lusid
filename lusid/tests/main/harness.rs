@@ -43,6 +43,10 @@ const RUN_BUDGET: Duration = Duration::from_secs(300);
 /// error and in the tree's ids: its place in the project.
 pub const PLAN_NAME: &str = "plan.lusid";
 
+/// The id of a scratch project's machine in its `lusid.toml`: the machine
+/// the test runs on, with no `remote`.
+pub const MACHINE: &str = "scratch";
+
 /// A lusid project in a temp dir, removed when dropped. Its `lusid.toml`
 /// holds one machine, the machine the test runs on, so a `local` command
 /// finds it.
@@ -102,7 +106,7 @@ impl ScratchProject {
         let hostname = Hostname::get().expect("read this machine's hostname");
         // `os` is required by the schema and read by no `local` command.
         let config = format!(
-            r#"[machines.scratch]
+            r#"[machines.{MACHINE}]
 hostname = "{hostname}"
 arch = "{arch}"
 os = {{ type = "linux", linux = "debian", debian = 13 }}
@@ -155,6 +159,26 @@ plan = "./plan.lusid"
             config.replace(&line, &format!("plan = \"{plan}\"\n")),
         )
         .expect("write lusid.toml");
+    }
+
+    /// Add the machine `id` to `lusid.toml`, beside [`MACHINE`]: one of the
+    /// test machine's architecture with the plan of [`MACHINE`], whose
+    /// `hostname` is `hostname` and whose other keys are the lines of
+    /// `keys`, as `remote = { host = "..." }`.
+    pub fn add_machine(&self, id: &str, hostname: &str, keys: &str) {
+        let config = fs::read_to_string(self.config_file()).expect("read lusid.toml");
+        let entry = format!(
+            r#"
+[machines.{id}]
+hostname = "{hostname}"
+arch = "{arch}"
+os = {{ type = "linux", linux = "debian", debian = 13 }}
+plan = "./{PLAN_NAME}"
+{keys}
+"#,
+            arch = Arch::get(),
+        );
+        fs::write(self.config_file(), config + &entry).expect("write lusid.toml");
     }
 
     /// The project's directory: the one that holds `lusid.toml`.

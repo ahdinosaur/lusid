@@ -67,7 +67,8 @@ A preview applies nothing, so a probe must write nothing a plan manages. One pro
   - A fresh preview gives a change set that fits what is there now.
 - **A change set of a selection.** It approves the part of the plan its names cover. The worker works that part out again, from the names and the plan as it is now, and the run covers it and no other atom. Where it is not exactly the atoms the change set answers for, or a name names nothing now, the change set is of another plan.
 - **What is refused.** A file that cannot be read, one that is no change set, one whose digest is not that of what it holds, and a change set of another plan: one that does not answer for exactly the atoms it covers, the plan's or its selection's, each declared by the same items, or that holds handlers the plan does not declare so. Each ends the run as failed with the kind `ChangeSet`, once the tree of atoms is built and before any probe, and the worker exits 3.
-- **Beside other flags.** `--change-set` is refused beside `--yes`, which would approve what the change set does not hold, beside `--select`, since it holds a selection of its own, and beside `--preview` and `--parse-only`. `--watched` is refused without `--change-set`.
+- **What a refusal calls it.** The file at `--change-set`, or with `--change-set-name <name>` that name. `lusid` stages a copy of the change set for the worker and clears it once the worker has ended, so it gives the file the person handed over as the name, and the message names a file that is still there. Where the worker's own file cannot be read, the message holds that file's path beside the name.
+- **Beside other flags.** `--change-set` is refused beside `--yes`, which would approve what the change set does not hold, beside `--select`, since it holds a selection of its own, and beside `--preview` and `--parse-only`. `--watched` and `--change-set-name` are each refused without `--change-set`.
 
 A plan that was edited after its preview and still holds the same atoms is told from a machine that changed only where an item gained an `on_change`, which fires handlers the change set does not hold. An atom whose wanted state changed would change another way than was approved, as it would on a machine that changed.
 
@@ -139,7 +140,7 @@ lusid-apply --root <path> --plan <path.lusid> [--params '{"k":"v"}'] [--log info
 lusid-apply --root <path> --plan <path.lusid> [--params '{"k":"v"}'] [--log info]
              --preview [--select <name>]...
 lusid-apply --root <path> --plan <path.lusid> [--params '{"k":"v"}'] [--log info]
-             --change-set <file> [--watched]
+             --change-set <file> [--change-set-name <name>] [--watched]
 ```
 
 An apply asks before each epoch that has something to do, and `--yes` answers each ask itself. `--parse-only` stops once the plan is a tree of atoms in epochs, and probes nothing. `--preview` probes every atom and changes nothing, and is refused beside either of the other two. `--change-set` applies exactly the change set a preview gave, and is refused beside each of the other three. It asks nothing, but for a change the preview could not know where `--watched` says someone is there to answer. `--select` has an apply or a preview cover a part of the plan, and is refused beside `--parse-only` and `--change-set`.

@@ -47,6 +47,54 @@ With `--json`, stdout is one JSON array and nothing else, an object per machine,
 
 The array is printed on one line. A config that does not load exits `1`, with the error on stderr and nothing on stdout. So does a plan path that is not valid UTF-8, which JSON cannot hold, though the table prints it.
 
+## `preview <machine>` and `apply <machine>`
+
+The verb, then the machine: its id in `lusid.toml`, the `<id>` of its `[machines.<id>]`.
+
+```sh
+lusid --config ./lusid.toml preview my-server
+lusid --config ./lusid.toml apply my-server
+```
+
+`preview` shows what the machine's plan would change there and changes nothing a plan manages: see [`preview`](#preview). `apply` applies the plan: see [Approving an apply](#approving-an-apply).
+
+How the machine is reached is read from its entry, so the command is the same for a machine wherever it is:
+
+| The entry | The run |
+| --- | --- |
+| Has a [`remote`](./lusid-toml.md#remote) | Reaches the machine over SSH, as [`remote apply`](#remote-apply---machine-id) does. |
+| Has no `remote` | Runs on this machine, as [`local apply`](#local-apply) does. The entry's `hostname` must be this machine's. |
+
+- An entry with no `remote` whose `hostname` is not this machine's is refused, since nothing says how to reach it. Nothing is reached, lusid exits `1`, and the error names both hostnames:
+
+  ```
+  machine "my-server" is not this machine: its hostname is my-server, and this machine's is laptop
+  ```
+
+- An entry with a `remote` is reached over SSH from every machine, the one it declares included: its `hostname` is not read. So one entry is reached one way, wherever the command is run.
+- An id that `lusid.toml` does not hold is refused by its name, before a `--change-set` file is read or any machine is reached, and lusid exits `1`.
+
+| Flag | On | What |
+| --- | --- | --- |
+| [`--dev`](#--dev) | both | Rehearse in the machine's dev VM, in place of the machine. |
+| [`--select <name>`](#selecting-a-part-of-a-plan) | both | Cover a part of the plan. May be given more than once. |
+| [`--json`](#--json) | both | Write the worker's event stream on stdout, and nothing else there. |
+| `--yes` / `-y` | `apply` | Approve every epoch, unseen. See [Approving an apply](#approving-an-apply). |
+| [`--change-set <file>`](#--change-set-file) | `apply` | Apply exactly the change set a `preview --json` of the same machine wrote. |
+
+What either writes is under [Output](#output), and what it exits with under [Exit codes](#exit-codes).
+
+### `--dev`
+
+```sh
+lusid --config ./lusid.toml preview my-server --dev
+lusid --config ./lusid.toml apply my-server --dev
+```
+
+With `--dev` the run goes to the machine's dev VM, in place of the machine, as [`dev apply`](#dev-apply---machine-id) does: a QEMU VM on this machine that matches the entry. The VM is made where there is none, booted where it is not running, and left running. The machine itself is not reached, whatever its entry holds, so `--dev` rehearses a plan for a machine with a `remote` and for one with none.
+
+A change set is of the machine its preview probed. Hand `apply --dev` the stream of a `preview --dev`, and `apply` that of a `preview`.
+
 ## `local apply`
 
 Apply a plan to the local host. lusid looks up the entry whose `hostname` matches `$(hostname)`.
@@ -99,9 +147,10 @@ lusid --config ./lusid.toml remote ssh --machine my-server
 
 ## `preview`
 
-Show what a plan would change on a machine, and change nothing a plan manages. Each way in has one, beside its `apply`:
+Show what a plan would change on a machine, and change nothing a plan manages. [`preview <machine>`](#preview-machine-and-apply-machine) reaches the machine as its entry says. Each way in has one too, beside its `apply`:
 
 ```sh
+lusid --config ./lusid.toml preview my-server
 lusid --config ./lusid.toml local preview
 lusid --config ./lusid.toml dev preview --machine my-server
 lusid --config ./lusid.toml remote preview --machine my-server
@@ -155,7 +204,7 @@ A preview that succeeded exits `0` whether or not it found a change: the change 
 
 ## Selecting a part of a plan
 
-`--select <name>`, after an `apply` or a `preview` of any way in, has the run cover a part of the plan: the atoms the name selects, and every atom those require. It may be given more than once.
+`--select <name>`, after `apply <machine>` or `preview <machine>`, or after an `apply` or a `preview` of any way in, has the run cover a part of the plan: the atoms the name selects, and every atom those require. It may be given more than once.
 
 ```sh
 lusid --config ./lusid.toml local preview --select web/nginx
@@ -218,7 +267,7 @@ lusid --config ./lusid.toml local apply --change-set preview.jsonl
 
 ## Approving an apply
 
-No operation of an apply runs that no approval covers. `local apply`, `dev apply` and `remote apply` each take an approval in one of three ways:
+No operation of an apply runs that no approval covers. `apply <machine>`, `local apply`, `dev apply` and `remote apply` each take an approval in one of three ways:
 
 | Approval | What it approves | What it needs |
 | --- | --- | --- |
@@ -242,7 +291,11 @@ The file holds what the [`preview`](#preview) beside the apply wrote on stdout u
 - lusid hands the worker the change set as a file of its own, where it stages its other files, and starts the worker as `lusid-apply --change-set`. `local apply` writes the file into lusid's cache directory, and removes it once the worker has ended. `dev apply` puts it in the home of the VM's user, where it stays. `remote apply` puts it under `/var/lib/lusid`, and clears it once the worker has ended. A run whose worker could not be started leaves the file where it was put.
 - The run asks nothing about what the change set holds. Its stream holds no `EpochReady` for an epoch that is as approved, and its plain log no `[epoch N ready]` line. The one thing it may ask about is a change the preview could not know: see [A change the preview could not know](#a-change-the-preview-could-not-know).
 - Each epoch is probed again. Where it is as the change set holds it, its operations run. Where it is not, the run stops before that epoch's first operation, and the epochs before it stay applied.
-- The worker refuses a change set of another plan before any probe: one that does not answer for exactly the plan's atoms, or for exactly the atoms [its selection](#selecting-a-part-of-a-plan) covers, or that holds handlers the plan does not declare. The run ends as failed with the kind `change-set`, and lusid exits `3`.
+- The worker refuses a change set of another plan before any probe: one that does not answer for exactly the plan's atoms, or for exactly the atoms [its selection](#selecting-a-part-of-a-plan) covers, or that holds handlers the plan does not declare. The run ends as failed with the kind `change-set`, and lusid exits `3`. The message names the change set by the file the apply was handed, as the command line gave it, and never by the copy lusid staged for the worker, which may be gone by then:
+
+  ```
+  run failed (change-set): the change set at preview.jsonl cannot be applied: it is of another plan: <what differs>. Preview again, and apply that change set.
+  ```
 - [`lusid-apply`](../../lusid-apply/README.md#an-approved-change-set) says in full what a run is held to: what counts as the same change, and what becomes of an atom the preview marked unknown.
 - The file holds what a preview's stream holds: the bytes of each file the plan would write, and the bytes it would replace. The content of a secret is in neither, only its length and its hash.
 
@@ -520,9 +573,11 @@ lusid's own log lines go to stderr in every mode, for every command, at the leve
 
 ### `--json`
 
-Each `apply`, each `parse` and each `preview`, of `local`, `dev` and `remote`, takes `--json` after the subcommand. [`machines list`](#machines-list) has a `--json` of its own, which prints a JSON array, and no other command takes one.
+`preview <machine>` and `apply <machine>` take `--json`, and so does each `apply`, each `parse` and each `preview` of `local`, `dev` and `remote`, after the subcommand. [`machines list`](#machines-list) has a `--json` of its own, which prints a JSON array, and no other command takes one.
 
 ```sh
+lusid --config ./lusid.toml preview my-server --json
+lusid --config ./lusid.toml apply my-server --yes --json
 lusid --config ./lusid.toml local apply --yes --json
 lusid --config ./lusid.toml remote parse --machine my-server --json
 lusid --config ./lusid.toml remote preview --machine my-server --json
@@ -554,7 +609,7 @@ For a program that reads it:
 
 ## Exit codes
 
-`local apply`, `dev apply` and `remote apply`, and the `parse` and the `preview` command beside each, exit as their `lusid-apply` worker does:
+`preview <machine>` and `apply <machine>` exit as their `lusid-apply` worker does, and so do `local apply`, `dev apply` and `remote apply`, and the `parse` and the `preview` command beside each:
 
 | Code | When |
 | --- | --- |
@@ -567,9 +622,17 @@ For a program that reads it:
 | `128 + n` | Signal `n` ended a local worker, e.g. `143` for `SIGTERM`. A worker ended by `SIGINT` gives `130` too. |
 | any other | The worker's own code, passed on as it is, e.g. `101` when the worker panicked. |
 
+A front end that drives a preview and then an apply reads three of these to pick its next step:
+
+| Code | What it says | The next step |
+| --- | --- | --- |
+| `2` | Among its causes, one is the front end's own: a name of `--select` selects nothing. The final event then has the kind `Selection`, and nothing was probed. | Correct the name. Any other `2` is the environment's or the command line's, as the table above has it, and no name mends it. |
+| `3` | The change set was refused, or the run is not as approved. | Preview again, and apply that change set. |
+| `4` | The run needs approval for a change the preview could not know. | Preview again, show that change, and apply that change set. |
+
 A dev or a remote worker runs over SSH, where lusid reads the exit status the server reports and nothing else. A server reports a command that a signal ended in a message with no exit status, so such a worker exits `1`, unless something between the server and the worker, such as a shell, turned the signal into a status of its own. A status above `255`, which no process exits with, exits `1` too.
 
-Every other failure exits `1`: a config that does not load, no machine for this host, a `--change-set` file that cannot be read, a worker that cannot be started or that ends with no exit status, an SSH connection that fails or is lost, a `secrets` command that fails, an [`mcp`](#mcp) session that ends in any way but its stdin closing. So does a worker's stream that lusid refuses, in the TUI, the plain log and under `--json`: one that opens with a version lusid does not know or with none, one with a line that is no event, and one that ends with no final event though its worker exited `0`. A command line lusid cannot read exits `2`.
+Every other failure exits `1`: a config that does not load, a machine `lusid.toml` does not hold, a machine with no `remote` that is not this one, no machine for this host, a `--change-set` file that cannot be read, a worker that cannot be started or that ends with no exit status, an SSH connection that fails or is lost, a `secrets` command that fails, an [`mcp`](#mcp) session that ends in any way but its stdin closing. So does a worker's stream that lusid refuses, in the TUI, the plain log and under `--json`: one that opens with a version lusid does not know or with none, one with a line that is no event, and one that ends with no final event though its worker exited `0`. A command line lusid cannot read exits `2`.
 
 After a dev or a remote worker fails, lusid still closes its SSH session, and a remote apply still clears the secrets and the change set it staged on the target. After a local worker fails, lusid still removes the change set it wrote into its cache.
 

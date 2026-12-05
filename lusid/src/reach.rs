@@ -2,7 +2,8 @@
 //!
 //! A [`Way`] is one way in. `local`, `dev` and `remote` are three, each a
 //! type in the crate root, and [`run_worker`] runs a worker by any of them:
-//! it is the one place a worker is started.
+//! it is the one place a worker is started. [`way_in`] says which of the
+//! three a run of a machine takes, from the machine's entry in `lusid.toml`.
 //!
 //! The dev and the remote way hold a [`Session`], which every step they
 //! take on their machine goes through: an SSH session, or in a test a
@@ -20,12 +21,62 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 
 use lusid_apply_stdio::ChangeSet;
 use lusid_cmd::Command;
+use lusid_machine::Machine;
 use lusid_plan::{PlanId, SelectionName};
 use lusid_ssh::{Ssh, SshVolume};
+use lusid_system::Hostname;
 
+use crate::config::ConfigError;
 use crate::tui::TuiError;
 use crate::worker::{WorkerEnd, WorkerFailure};
 use crate::{AppError, Renderer, render};
+
+/// Which way in a run takes: where its worker runs, and how `lusid` gets
+/// there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WayIn {
+    /// On this machine, as a child of `lusid`.
+    Local,
+
+    /// In the machine's dev VM on this machine, over SSH.
+    Dev,
+
+    /// On the machine itself, over SSH.
+    Remote,
+}
+
+/// The way in a run of `machine` takes, the entry `machine_id` names in
+/// `lusid.toml`. `dev` is the flag that rehearses in the machine's dev VM,
+/// and `this_hostname` is the hostname of the machine `lusid` runs on.
+///
+/// - With `dev`, the dev VM, whatever the entry holds: the machine itself
+///   is not reached.
+/// - An entry with a `remote` is reached over SSH, from any machine. Its
+///   `hostname` is not read, so the entry is reached one way wherever it
+///   is named, the machine it declares included.
+/// - An entry with none is this machine, and is refused where its
+///   `hostname` is not this machine's: nothing says how to reach it.
+pub(crate) fn way_in(
+    machine_id: &str,
+    machine: &Machine,
+    dev: bool,
+    this_hostname: &Hostname,
+) -> Result<WayIn, ConfigError> {
+    if dev {
+        return Ok(WayIn::Dev);
+    }
+    if machine.remote.is_some() {
+        return Ok(WayIn::Remote);
+    }
+    if machine.hostname != *this_hostname {
+        return Err(ConfigError::NotThisMachine {
+            machine_id: machine_id.to_owned(),
+            hostname: machine.hostname.clone(),
+            this_hostname: this_hostname.clone(),
+        });
+    }
+    Ok(WayIn::Local)
+}
 
 /// What approves the operations of an apply.
 ///
@@ -53,9 +104,15 @@ pub(crate) enum Approval {
     /// started as `--watched` then, and asks about a change the preview
     /// could not know. A run that nobody watches ends there as one that
     /// needs approval.
+    ///
+    /// `file` is the file the change set was read from, as whoever handed
+    /// it over named it. The worker reads a copy a way in staged, and is
+    /// told this name for the change set, so that its refusal of one
+    /// names a file that is still there.
     ChangeSet {
         change_set: ChangeSet,
         watched: bool,
+        file: PathBuf,
     },
 }
 
@@ -173,6 +230,8 @@ impl Job<'_> {
     ///
     /// An apply held to a change set that the way staged nowhere is
     /// refused: its worker would be started with no approval, and ask.
+    /// The worker is told the file the change set was handed over as, as
+    /// `--change-set-name`.
     ///
     /// Each name of the run's selection is handed on as `--select <name>`.
     pub fn command(
@@ -212,11 +271,13 @@ impl Job<'_> {
                 approval: Approval::Yes { .. },
             } => args.push("--yes".to_owned()),
             Mode::Apply {
-                approval: Approval::ChangeSet { watched, .. },
+                approval: Approval::ChangeSet { watched, file, .. },
             } => {
                 let staged = change_set.ok_or(AppError::ChangeSetNotStaged)?;
                 args.push("--change-set".to_owned());
                 args.push(staged.to_owned());
+                args.push("--change-set-name".to_owned());
+                args.push(file.to_string_lossy().into_owned());
                 if *watched {
                     args.push("--watched".to_owned());
                 }
@@ -559,5 +620,87 @@ pub(crate) mod stand_in {
         async fn close(&mut self) {
             self.steps.push("close".to_owned());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const THIS_HOSTNAME: &str = "laptop";
+
+    /// An entry of `lusid.toml` whose hostname is `hostname`, with a
+    /// `remote` or with none.
+    fn entry(hostname: &str, remote: bool) -> Machine {
+        let remote = if remote {
+            r#"remote = { host = "web-a.lan" }"#
+        } else {
+            ""
+        };
+        let toml = format!(
+            r#"
+hostname = "{hostname}"
+arch = "x86-64"
+os = {{ type = "linux", linux = "debian", debian = 13 }}
+{remote}
+"#
+        );
+        toml::from_str(&toml).expect("the test's entry is one")
+    }
+
+    /// The way in a run of `machine` takes on the machine `THIS_HOSTNAME`.
+    fn way(machine: &Machine, dev: bool) -> Result<WayIn, ConfigError> {
+        way_in(
+            "web",
+            machine,
+            dev,
+            &Hostname::from(THIS_HOSTNAME.to_owned()),
+        )
+    }
+
+    #[test]
+    fn the_way_in_is_read_from_the_entry_and_the_dev_flag_picks_the_dev_vm_for_either() {
+        let elsewhere_with_remote = entry("web-a", true);
+        let here_with_none = entry(THIS_HOSTNAME, false);
+
+        // An entry with a `remote` is reached over SSH, and one with none
+        // is this machine.
+        assert_eq!(way(&elsewhere_with_remote, false).unwrap(), WayIn::Remote);
+        assert_eq!(way(&here_with_none, false).unwrap(), WayIn::Local);
+        // The flag picks the dev VM for either, and for an entry with no
+        // `remote` that is another machine: its VM is on this one.
+        assert_eq!(way(&elsewhere_with_remote, true).unwrap(), WayIn::Dev);
+        assert_eq!(way(&here_with_none, true).unwrap(), WayIn::Dev);
+        assert_eq!(way(&entry("web-a", false), true).unwrap(), WayIn::Dev);
+    }
+
+    #[test]
+    fn an_entry_with_no_remote_and_another_hostname_is_refused_with_both_hostnames() {
+        let refusal = way(&entry("web-a", false), false).unwrap_err();
+
+        let ConfigError::NotThisMachine {
+            machine_id,
+            hostname,
+            this_hostname,
+        } = &refusal
+        else {
+            panic!("refused as another machine: {refusal:?}");
+        };
+        assert_eq!(machine_id, "web");
+        assert_eq!(hostname.to_string(), "web-a");
+        assert_eq!(this_hostname.to_string(), THIS_HOSTNAME);
+        assert_eq!(
+            refusal.to_string(),
+            "machine \"web\" is not this machine: its hostname is web-a, and this machine's is laptop"
+        );
+    }
+
+    /// One entry is reached one way from every machine: its `remote` says
+    /// how, and where the command is run does not.
+    #[test]
+    fn an_entry_with_a_remote_is_reached_over_ssh_when_it_is_named_on_the_machine_it_declares() {
+        let here_with_remote = entry(THIS_HOSTNAME, true);
+
+        assert_eq!(way(&here_with_remote, false).unwrap(), WayIn::Remote);
     }
 }

@@ -127,6 +127,15 @@ struct Cli {
     #[arg(long = "watched")]
     watched: bool,
 
+    /// What whoever handed the change set over calls it: the file a person
+    /// gave `lusid`, which the file at `--change-set` is a copy of. Takes
+    /// `--change-set`. A change set that is refused is named by it, since
+    /// the copy may be gone once the run has ended. Without it the change
+    /// set is named by the file at `--change-set`.
+    // `main` refuses it without `--change-set`, as it does `--watched`.
+    #[arg(long = "change-set-name", value_name = "NAME")]
+    change_set_name: Option<String>,
+
     /// Cover only the atoms this name selects and every atom they require.
     /// May be given more than once.
     ///
@@ -158,6 +167,11 @@ async fn main() {
         error!("--watched is given without --change-set, which it takes");
         std::process::exit(2);
     }
+    // So does `--change-set-name`, which names that change set.
+    if cli.change_set_name.is_some() && cli.change_set.is_none() {
+        error!("--change-set-name is given without --change-set, which it takes");
+        std::process::exit(2);
+    }
     // So is a `--plan` that lies outside the project at `--root`.
     let (root_path, plan_id) = match plan_in_project(&cli.root_path, &cli.plan_path) {
         Ok(found) => found,
@@ -184,6 +198,7 @@ async fn main() {
             let approval = match (cli.change_set, cli.yes) {
                 (Some(path), _) => Approval::ChangeSet {
                     path,
+                    name: cli.change_set_name,
                     watched: cli.watched,
                 },
                 (None, true) => Approval::Yes { selection },

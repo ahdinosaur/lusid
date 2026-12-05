@@ -205,15 +205,30 @@ pub enum Approval {
     /// It takes no selection: the run covers what the change set does,
     /// the whole plan or the part the selection of its preview covers in
     /// the plan as it is now.
-    ChangeSet { path: PathBuf, watched: bool },
+    ///
+    /// `name` is what whoever handed the change set over calls it, where
+    /// the file at `path` is a copy made for this run: a refusal names
+    /// the change set by it ([`ApplyError::ChangeSet`]). With none, the
+    /// change set is named by `path`.
+    ChangeSet {
+        path: PathBuf,
+        name: Option<String>,
+        watched: bool,
+    },
 }
 
 /// Why the change set an apply was given was refused, before any probe.
 #[derive(Error, Debug)]
 pub enum ChangeSetRefusal {
-    /// The file cannot be read. Check the path given as `--change-set`.
-    #[error("it cannot be read: {0}")]
-    Unread(#[source] std::io::Error),
+    /// The file the worker was given cannot be read. Check the path given
+    /// as `--change-set`. The message holds that path, since the change
+    /// set may be named as another file, the one it was copied from.
+    #[error("the file the worker was given, {}, cannot be read: {source}", path.display())]
+    Unread {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
 
     /// It is no change set, or its digest is not that of what it holds.
     #[error("it does not read as a change set: {0}")]
@@ -315,10 +330,14 @@ pub enum ApplyError {
     AbortedByUser { resource_epoch: usize, total: usize },
 
     /// The change set the run was to apply was refused. Raised once the
-    /// tree of atoms is built, before any probe.
-    #[error("the change set at {} cannot be applied: {reason}. Preview again, and apply that change set.", path.display())]
+    /// tree of atoms is built, before any probe. `name` is what the change
+    /// set is called by whoever handed it over, or else the file the
+    /// worker read it from ([`Approval::ChangeSet`]).
+    #[error(
+        "the change set at {name} cannot be applied: {reason}. Preview again, and apply that change set."
+    )]
     ChangeSet {
-        path: PathBuf,
+        name: String,
         #[source]
         reason: ChangeSetRefusal,
     },
@@ -938,10 +957,18 @@ async fn run(options: ApplyOptions) -> Result<bool, ApplyError> {
             approval: Approval::Yes { selection },
         } => (Writes::Asked, true, covered(&atoms, &requires, &selection)?),
         Mode::Apply {
-            approval: Approval::ChangeSet { path, watched },
+            approval:
+                Approval::ChangeSet {
+                    path,
+                    name,
+                    watched,
+                },
         } => match read_approved(&path, &atoms, &requires).await {
             Ok((approved, cover)) => (Writes::Approved { approved, watched }, false, cover),
-            Err(reason) => return Err(ApplyError::ChangeSet { path, reason }),
+            Err(reason) => {
+                let name = name.unwrap_or_else(|| path.display().to_string());
+                return Err(ApplyError::ChangeSet { name, reason });
+            }
         },
         Mode::Preview { selection } => {
             (Writes::Off, false, covered(&atoms, &requires, &selection)?)
@@ -1050,7 +1077,10 @@ async fn read_approved(
 ) -> Result<(Approved, Option<Selected>), ChangeSetRefusal> {
     let written = tokio::fs::read(path)
         .await
-        .map_err(ChangeSetRefusal::Unread)?;
+        .map_err(|source| ChangeSetRefusal::Unread {
+            path: path.to_owned(),
+            source,
+        })?;
     let change_set: ChangeSet =
         serde_json::from_slice(&written).map_err(ChangeSetRefusal::Unparsed)?;
     info!(digest = change_set.digest(), "applying a change set");
@@ -1667,8 +1697,11 @@ mod tests {
             ),
             (
                 ApplyError::ChangeSet {
-                    path: PathBuf::from("/tmp/change-set.json"),
-                    reason: ChangeSetRefusal::Unread(io_error()),
+                    name: "/tmp/change-set.json".to_owned(),
+                    reason: ChangeSetRefusal::Unread {
+                        path: PathBuf::from("/tmp/change-set.json"),
+                        source: io_error(),
+                    },
                 },
                 RunErrorKind::ChangeSet,
             ),

@@ -14,7 +14,9 @@
 //! worker's events itself, through [`Renderer::Events`].
 //!
 //! Every path reaches its machine through one interface, [`reach::Way`],
-//! and starts its worker in one function, [`reach::run_worker`].
+//! and starts its worker in one function, [`reach::run_worker`]. `preview`
+//! and `apply` name a machine, and [`reach::way_in`] says which way in
+//! its entry in `lusid.toml` gives.
 
 mod change_set;
 mod config;
@@ -53,7 +55,7 @@ use lusid_ssh::{
     HostKeyVerification, Ssh, SshConnectOptions, SshConnectRetry, SshError, SshKeypair,
     SshKeypairError, SshVolume, load_private_key,
 };
-use lusid_system::Arch;
+use lusid_system::{Arch, Hostname};
 use lusid_vm::{Vm, VmError, VmOptions};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
@@ -64,8 +66,8 @@ use crate::config::{Config, ConfigError, ListedMachine, ListedRemote, MachineCon
 use crate::embedded::EmbeddedError;
 use crate::mcp::McpError;
 use crate::reach::{
-    Approval, CHANGE_SET_FILE, Job, Mode, Session, Way, Worker, run_worker, staged_secrets,
-    start_here,
+    Approval, CHANGE_SET_FILE, Job, Mode, Session, Way, WayIn, Worker, run_worker, staged_secrets,
+    start_here, way_in,
 };
 use crate::tui::{TuiError, collect, is_tty_stdout, pass_through, plain, tui};
 
@@ -160,6 +162,38 @@ pub struct SelectArgs {
     pub select: Vec<SelectionName>,
 }
 
+/// The machine a `preview` or an `apply` is of, and whether the run
+/// rehearses in its dev VM.
+#[derive(Args, Debug, Clone)]
+pub struct MachineArgs {
+    /// The machine, by its id in `lusid.toml`: its `[machines.<id>]`.
+    ///
+    /// How it is reached is read from its entry. An entry with a `remote`
+    /// is reached over SSH, from any machine. An entry with none is this
+    /// machine, and is refused where its `hostname` is not this machine's.
+    #[arg(value_name = "MACHINE")]
+    pub machine_id: String,
+
+    /// Rehearse in the machine's dev VM, in place of the machine.
+    ///
+    /// The VM is a QEMU VM on this machine that matches the entry. It is
+    /// made where there is none, booted where it is not running, and left
+    /// running. The machine itself is not reached.
+    #[arg(long = "dev")]
+    pub dev: bool,
+}
+
+impl MachineArgs {
+    /// The way in a run of the machine these name takes, by its entry in
+    /// `config` ([`way_in`]). Reaches no machine: it reads `config` and
+    /// this machine's hostname.
+    fn way_in(&self, config: &Config) -> Result<WayIn, ConfigError> {
+        let entry = config.get_machine(&self.machine_id)?;
+        let this_hostname = Hostname::get().map_err(ConfigError::GetHostname)?;
+        way_in(&self.machine_id, &entry.machine, self.dev, &this_hostname)
+    }
+}
+
 impl ApprovalArgs {
     /// What approves the apply these flags were given to, where the
     /// terminal UI is there to ask in or not, and `selection` is the
@@ -172,7 +206,7 @@ impl ApprovalArgs {
     ) -> Result<Approval, AppError> {
         let change_set = match self.change_set {
             Some(path) => match change_set::read(&path).await {
-                Ok(change_set) => Some(change_set),
+                Ok(change_set) => Some((change_set, path)),
                 Err(reason) => return Err(AppError::ChangeSetFile { path, reason }),
             },
             None => None,
@@ -183,6 +217,41 @@ impl ApprovalArgs {
 
 #[derive(Subcommand, Debug)]
 pub enum Cmd {
+    /// Show what a machine's whole plan would change on it, without
+    /// applying it.
+    ///
+    /// The machine is reached as its entry in `lusid.toml` says. With
+    /// --dev the run goes to its dev VM, in place of the machine. Reaching
+    /// either stages lusid's own files there.
+    /// Every atom is probed, nothing is asked and no operation is run, so
+    /// nothing a plan manages is changed. A probe is a read, except the
+    /// probe of a `@resource/command` item, which runs the plan's own
+    /// `is_installed`. The plain log is printed on stderr, on a terminal
+    /// too. Its last lines are the change set, which is its digest, each
+    /// atom that would change and each handler that would fire, and then
+    /// how the run ended.
+    Preview {
+        #[command(flatten)]
+        machine: MachineArgs,
+        #[command(flatten)]
+        select: SelectArgs,
+        #[command(flatten)]
+        output: OutputArgs,
+    },
+    /// Apply a machine's plan to it.
+    ///
+    /// The machine is reached as its entry in `lusid.toml` says. With
+    /// --dev the run goes to its dev VM, in place of the machine.
+    Apply {
+        #[command(flatten)]
+        machine: MachineArgs,
+        #[command(flatten)]
+        approval: ApprovalArgs,
+        #[command(flatten)]
+        select: SelectArgs,
+        #[command(flatten)]
+        output: OutputArgs,
+    },
     #[doc = " Manage machine definitions"]
     Machines {
         #[command(subcommand)]
@@ -598,6 +667,48 @@ pub async fn run(cli: Cli, config: Config) -> Result<(), AppError> {
         }
     };
     match cli.command {
+        Cmd::Preview {
+            machine,
+            select,
+            output,
+        } => {
+            let way = machine.way_in(&config)?;
+            let mode = Mode::Preview {
+                selection: select.select,
+            };
+            cmd_run(
+                way,
+                config,
+                machine.machine_id,
+                secrets_dir,
+                identity_path,
+                mode,
+                pick_for_preview(output),
+            )
+            .await
+        }
+        Cmd::Apply {
+            machine,
+            approval,
+            select,
+            output,
+        } => {
+            // The machine first, so that a name `lusid.toml` does not hold
+            // is refused as that, whatever else the command line holds.
+            let way = machine.way_in(&config)?;
+            let renderer = pick(output);
+            let approval = approval.settle(renderer.is_tui(), select.select).await?;
+            cmd_run(
+                way,
+                config,
+                machine.machine_id,
+                secrets_dir,
+                identity_path,
+                Mode::Apply { approval },
+                renderer,
+            )
+            .await
+        }
         Cmd::Machines { command } => match command {
             MachinesCmd::List { json } => cmd_machines_list(config, json).await,
         },
@@ -814,6 +925,9 @@ fn resolve_identity_path_with_home(
 /// answer. The plain log, `--json` and a pipe have no prompt, so a run
 /// under one of them is watched by nobody.
 ///
+/// A change set comes with the file it was read from, as the command
+/// line named it, which is what the worker calls it in a refusal.
+///
 /// `selection` is the part of the plan an apply with no change set
 /// covers. A change set holds the selection of its own preview, so the
 /// command line refuses `--select` beside one.
@@ -822,13 +936,13 @@ fn resolve_identity_path_with_home(
 /// can display is refused: the plain log, `--json` and a pipe have no
 /// prompt. A parse and a preview never prompt, so neither calls this.
 fn approval(
-    change_set: Option<ChangeSet>,
+    change_set: Option<(ChangeSet, PathBuf)>,
     yes: bool,
     use_tui: bool,
     selection: Vec<SelectionName>,
 ) -> Result<Approval, AppError> {
     match (change_set, yes) {
-        (Some(change_set), _) => {
+        (Some((change_set, file)), _) => {
             debug_assert!(
                 selection.is_empty(),
                 "the command line refuses `--select` beside a change set"
@@ -836,6 +950,7 @@ fn approval(
             Ok(Approval::ChangeSet {
                 change_set,
                 watched: use_tui,
+                file,
             })
         }
         (None, true) => Ok(Approval::Yes { selection }),
@@ -905,9 +1020,55 @@ async fn cmd_secrets(
     Ok(())
 }
 
-/// `local apply`, `local parse` and `local preview`: run the worker on
-/// this machine, over the plan of `machine`, which the caller has found to
-/// be this machine.
+/// `preview <machine>` and `apply <machine>`: run the worker for the
+/// machine `machine_id` names by `way`, the way in that [`way_in`] read
+/// from the machine's entry and the `--dev` flag.
+async fn cmd_run<Out>(
+    way: WayIn,
+    config: Config,
+    machine_id: String,
+    secrets_dir: PathBuf,
+    identity_path: Option<PathBuf>,
+    mode: Mode,
+    renderer: Renderer<'_, Out>,
+) -> Result<(), AppError>
+where
+    Out: AsyncWrite + Unpin,
+{
+    match way {
+        WayIn::Local => {
+            let entry = config.get_machine(&machine_id)?;
+            cmd_local_apply(config, entry, secrets_dir, identity_path, mode, renderer).await
+        }
+        WayIn::Dev => {
+            cmd_dev_apply(
+                config,
+                machine_id,
+                secrets_dir,
+                identity_path,
+                mode,
+                renderer,
+            )
+            .await
+        }
+        WayIn::Remote => {
+            cmd_remote_apply(
+                config,
+                machine_id,
+                secrets_dir,
+                identity_path,
+                mode,
+                renderer,
+            )
+            .await
+        }
+    }
+}
+
+/// `local apply`, `local parse` and `local preview`, and a `preview` or an
+/// `apply` of a machine that is this one: run the worker on this machine,
+/// over the plan of `machine`, which the caller has found to be this
+/// machine.
 async fn cmd_local_apply<Out>(
     config: Config,
     machine: MachineConfig,
@@ -2655,13 +2816,17 @@ mod tests {
     #[test]
     fn a_job_held_to_a_change_set_starts_its_worker_as_watched_only_where_it_is() {
         let change_set = ChangeSet::new(Vec::new(), Vec::new());
+        // The worker reads the copy a way staged, and is told the file
+        // that was handed over, which is what it names in a refusal.
+        let named = " --change-set /staged/change-set.json --change-set-name 'my preview.jsonl'";
         for (watched, flags) in [
-            (false, " --change-set /staged/change-set.json"),
-            (true, " --change-set /staged/change-set.json --watched"),
+            (false, named.to_owned()),
+            (true, format!("{named} --watched")),
         ] {
             let approval = Approval::ChangeSet {
                 change_set: change_set.clone(),
                 watched,
+                file: PathBuf::from("my preview.jsonl"),
             };
             let job = Job {
                 mode: Mode::Apply { approval },
@@ -2722,6 +2887,7 @@ mod tests {
                 approval: Approval::ChangeSet {
                     change_set: change_set.clone(),
                     watched: false,
+                    file: PathBuf::from("preview.jsonl"),
                 },
             },
             ..job()
@@ -2737,8 +2903,9 @@ mod tests {
         assert!(json.contains(change_set.digest()), "{json}");
 
         // The local way writes the job's file into lusid's cache, and
-        // hands `Job::command` where. The worker is told nothing else: no
-        // `--yes` stands beside the change set.
+        // hands `Job::command` where. The worker is told that, and the
+        // file that was handed over, and nothing else: no `--yes` stands
+        // beside the change set.
         let job = held_to(&change_set);
         assert_eq!(
             job.change_set_file().unwrap(),
@@ -2755,7 +2922,7 @@ mod tests {
         assert_eq!(
             local.shell_line(),
             "lusid-apply --root /project --plan /project/plans/web.lusid --log info \
-             --change-set /cache/7.change-set.json"
+             --change-set /cache/7.change-set.json --change-set-name preview.jsonl"
         );
 
         // The dev way puts the same file in the VM, for its user alone,
@@ -2774,7 +2941,7 @@ mod tests {
                 format!("put {json:?} at /home/debian/change-set.json, mode 600"),
                 "start /home/debian/lusid-apply --root /home/debian/project \
                  --plan /home/debian/project/plans/web.lusid --log info \
-                 --change-set /home/debian/change-set.json"
+                 --change-set /home/debian/change-set.json --change-set-name preview.jsonl"
                     .to_owned(),
                 "the worker ended".to_owned(),
                 "close".to_owned(),
@@ -2808,7 +2975,7 @@ mod tests {
                 format!("put {json:?} at /var/lib/lusid/change-set.json, mode 600"),
                 "start /var/lib/lusid/lusid-apply --root /var/lib/lusid/project \
                  --plan /var/lib/lusid/project/plans/web.lusid --log info \
-                 --change-set /var/lib/lusid/change-set.json"
+                 --change-set /var/lib/lusid/change-set.json --change-set-name preview.jsonl"
                     .to_owned(),
                 "the worker ended".to_owned(),
                 "run rm -f /var/lib/lusid/change-set.json".to_owned(),
@@ -2947,7 +3114,10 @@ mod tests {
 
     #[test]
     fn an_apply_is_approved_by_its_change_set_or_by_yes_or_else_by_a_terminal_s_prompt() {
-        let change_set = || Some(ChangeSet::new(Vec::new(), Vec::new()));
+        let change_set = || {
+            let handed_over = PathBuf::from("preview.jsonl");
+            Some((ChangeSet::new(Vec::new(), Vec::new()), handed_over))
+        };
         // (a change set, --yes, a terminal UI), then what approves.
         let cases = [
             // The terminal UI is there: its prompt has a place to render,
