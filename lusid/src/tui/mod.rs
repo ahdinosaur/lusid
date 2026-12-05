@@ -677,6 +677,10 @@ struct TuiApp {
     /// running op is always on screen.
     last_activity_op: Option<(usize, usize)>,
 
+    /// The resource epoch of the atom or the operation an event last named,
+    /// zero-based. A failed run is labeled with it ([`epoch_label`]).
+    last_named_epoch: Option<usize>,
+
     /// Set on the first probe of the run, which arms `follow` once. Never
     /// cleared, so a later probe does not arm it again after the operator
     /// turned follow off.
@@ -721,6 +725,7 @@ impl TuiApp {
             pending_epoch: None,
             last_activity_atom: None,
             last_activity_op: None,
+            last_named_epoch: None,
             auto_follow_armed: false,
             op_terminals: HashMap::new(),
         }
@@ -796,6 +801,9 @@ impl TuiApp {
     /// refuses an event ends the TUI, so nothing kept of one it refuses is
     /// drawn.
     fn apply_update(&mut self, update: AppUpdate) -> Result<(), TuiError> {
+        if let Some(epoch) = self.epoch_named(&update) {
+            self.last_named_epoch = Some(epoch);
+        }
         match &update {
             AppUpdate::OperationApplyStart { index } => {
                 // A repeated `Start` for the same `(e, o)` resets the op
@@ -888,6 +896,48 @@ impl TuiApp {
         let current = std::mem::take(&mut self.app_view);
         self.app_view = current.update(update)?;
         Ok(())
+    }
+
+    /// The resource epoch the run is in, where `update` names an atom or an
+    /// operation of it. `None` for any other event.
+    ///
+    /// Two events that name atoms give `None`. Each may name an atom of an
+    /// earlier epoch, and comes after an event that named the epoch the run
+    /// is in:
+    /// - `ResourceApplyFailed` names each atom that fired a failed
+    ///   `on_change` handler, after the failed operation.
+    /// - The final event of an operation that failed names the same atoms.
+    ///   Of a probe that failed, it names the atom whose start came before.
+    fn epoch_named(&self, update: &AppUpdate) -> Option<usize> {
+        let view = &self.app_view;
+        match update {
+            AppUpdate::ResourceStatesNodeStart { atom }
+            | AppUpdate::ResourceStatesNodeComplete { atom, .. }
+            | AppUpdate::ResourceChangesNode { atom, .. }
+            | AppUpdate::OperationsNode { atom, .. } => {
+                view.epoch_of_atom(view.index_of_atom(atom)?)
+            }
+            AppUpdate::OperationsApplyEpochAdded { resource_epoch, .. } => Some(*resource_epoch),
+            AppUpdate::OperationApplyStart { index }
+            | AppUpdate::OperationApplyStdout { index, .. }
+            | AppUpdate::OperationApplyStderr { index, .. }
+            | AppUpdate::OperationApplyComplete { index, .. } => {
+                Some(view.operation_epoch_meta(index.0)?.resource_epoch)
+            }
+            // Every other event, by name, so that the compiler asks where a
+            // new event goes.
+            AppUpdate::StreamVersion { .. }
+            | AppUpdate::RunStarted(_)
+            | AppUpdate::ResourceParams { .. }
+            | AppUpdate::PipelineInfo { .. }
+            | AppUpdate::ResourcesStart {}
+            | AppUpdate::ResourcesNode { .. }
+            | AppUpdate::ResourcesComplete {}
+            | AppUpdate::EpochReady { .. }
+            | AppUpdate::ChangeSet(_)
+            | AppUpdate::ResourceApplyFailed { .. }
+            | AppUpdate::RunEnded(_) => None,
+        }
     }
 
     /// Follow-mode goes to the atom `atom` names, by its leaf's arena index.
@@ -1753,7 +1803,11 @@ fn draw_header(
         Span::raw(" · "),
         Span::raw(app.subcommand.clone()),
         Span::raw(" · "),
-        Span::raw(epoch_label(&app.app_view, app.pending_epoch.as_ref())),
+        Span::raw(epoch_label(
+            &app.app_view,
+            app.pending_epoch.as_ref(),
+            app.last_named_epoch,
+        )),
         Span::raw(" · "),
         Span::styled(status, status_style),
     ];
@@ -1790,13 +1844,21 @@ fn draw_header(
 /// epoch the most recently emitted op epoch belongs to (both phases report
 /// the same K). After the final event, `K = N` for a run that succeeded, and
 /// the epoch it stopped at for one that was aborted or needs approval. A
-/// failed run stays where it was.
-fn epoch_label(view: &AppView, pending_epoch: Option<&(usize, EpochSummary)>) -> String {
+/// failed run is labeled with `last_named_epoch`, the epoch it failed in
+/// ([`TuiApp::epoch_named`]), and one that failed before the stream named
+/// an epoch stays where it was.
+fn epoch_label(
+    view: &AppView,
+    pending_epoch: Option<&(usize, EpochSummary)>,
+    last_named_epoch: Option<usize>,
+) -> String {
     let Some(total) = view.resource_epochs_total() else {
         return "epoch ?/?".to_string();
     };
     let current = if let Some(RunEnding::Succeeded { .. }) = view.ending {
         total
+    } else if let (Some(RunEnding::Failed { .. }), Some(epoch)) = (&view.ending, last_named_epoch) {
+        epoch + 1
     } else if let Some(
         RunEnding::Aborted { resource_epoch } | RunEnding::NeedsApproval { resource_epoch, .. },
     ) = &view.ending
@@ -2104,9 +2166,8 @@ fn draw_help_overlay(frame: &mut Frame, body: Rect, _app: &TuiApp) {
 // --------------------------------------------------------------------------
 
 fn draw_tree_page(frame: &mut ratatui::Frame, area: Rect, app: &mut TuiApp) {
-    let resources = app.app_view.resources.as_ref();
-    if resources.is_none() {
-        draw_placeholder(frame, area, "Waiting for resources tree...");
+    if app.app_view.resources.is_none() {
+        draw_waiting(frame, area, app, "Waiting for resources tree...");
         return;
     }
 
@@ -2529,18 +2590,27 @@ fn detail_for_branch(
     lines.push(field_line("id", &id_text));
 
     let mut leaf_nodes: Vec<RenderedNode> = Vec::new();
-    walk_branch_leaves(
-        resources,
-        arena_index,
-        &mut HashSet::new(),
-        &mut |key, state| {
-            let display = state.resource().render().to_plain_string();
-            leaf_nodes.push(RenderedNode::plain(format!(
-                "{}  {display}",
-                key.resource_type(),
-            )));
-        },
-    );
+    let mut leaf_node = |key: &AtomKey, state: &LeafState| {
+        let display = state.resource().render().to_plain_string();
+        leaf_nodes.push(RenderedNode::plain(format!(
+            "{}  {display}",
+            key.resource_type(),
+        )));
+    };
+    let mut under = HashSet::new();
+    walk_branch_leaves(resources, arena_index, &mut under, &mut leaf_node);
+    // An atom that several items declare stands under the first of them
+    // alone, and is listed under each.
+    if let Some(item) = meta.item_path() {
+        for (index, slot) in resources.nodes.iter().enumerate() {
+            if let Some(ResourcesNode::Leaf { key, paths, state }) = slot
+                && !under.contains(&index)
+                && paths.iter().any(|path| path.ids().starts_with(item.ids()))
+            {
+                leaf_node(key, state);
+            }
+        }
+    }
     if !leaf_nodes.is_empty() {
         lines.push(blank_line());
         let tree = RenderedNode::tree(RenderedNode::plain("Resources"), leaf_nodes);
@@ -2551,7 +2621,7 @@ fn detail_for_branch(
         lines.push(blank_line());
         lines.push(section_header("Requires"));
         for r in &meta.requires {
-            lines.push(bullet_line(&r.render().to_plain_string()));
+            lines.push(bullet_line(&requirement_label(r)));
         }
     }
     if !meta.required_by.is_empty() {
@@ -2773,7 +2843,7 @@ fn extend_lines(lines: &mut Vec<Line<'static>>, node: &RenderedNode, palette: &R
 
 fn draw_epochs_page(frame: &mut ratatui::Frame, area: Rect, app: &mut TuiApp) {
     if app.app_view.resource_epochs_total().is_none() {
-        draw_placeholder(frame, area, "Waiting for pipeline info...");
+        draw_waiting(frame, area, app, "Waiting for pipeline info...");
         return;
     }
 
@@ -3664,6 +3734,42 @@ fn draw_stderr_page(frame: &mut ratatui::Frame, area: Rect, app: &mut TuiApp) {
     frame.render_widget(widget, area);
 }
 
+/// The body of a page whose content has not come: `waiting` while the run
+/// goes on, and once the run has failed, the error it failed on, since the
+/// content never will come.
+fn draw_waiting(frame: &mut ratatui::Frame, area: Rect, app: &TuiApp, waiting: &str) {
+    let Some((title, text)) = run_failure(app) else {
+        draw_placeholder(frame, area, waiting);
+        return;
+    };
+    let widget = Paragraph::new(Text::from(text))
+        .block(Block::default().borders(Borders::ALL).title(title))
+        .style(Style::default().fg(Color::Red))
+        .wrap(Wrap { trim: false });
+    frame.render_widget(widget, area);
+}
+
+/// How the run failed, as a title and the whole error: a final event's
+/// error with its place before it, or that the stream ended with no final
+/// event. `None` while the run goes on, and for a run that did not fail.
+fn run_failure(app: &TuiApp) -> Option<(String, String)> {
+    match &app.app_view.ending {
+        Some(RunEnding::Failed { error }) => Some((
+            format!("failed ({})", kind_word(&error.kind)),
+            placed(&error.kind, &error.message),
+        )),
+        Some(
+            RunEnding::Succeeded { .. }
+            | RunEnding::Aborted { .. }
+            | RunEnding::NeedsApproval { .. },
+        ) => None,
+        None if app.stream_ended => {
+            Some(("failed".to_string(), StreamError::NoFinalEvent.to_string()))
+        }
+        None => None,
+    }
+}
+
 fn draw_placeholder(frame: &mut ratatui::Frame, area: Rect, text: &str) {
     let widget = Paragraph::new(Text::from(text))
         .block(Block::default().borders(Borders::ALL))
@@ -3685,6 +3791,15 @@ fn plan_node_short_label(id: &PlanNodeId) -> String {
         PlanNodeId::SubItem { item_id, .. } => item_id.clone(),
         PlanNodeId::Plan(plan_id) => plan_id.to_string(),
         PlanNodeId::Key(key) => key.to_string(),
+    }
+}
+
+/// An entry of `requires`, as the details pane lists it.
+/// A key reads as the key, as the plan spells it.
+fn requirement_label(id: &PlanNodeId) -> String {
+    match id {
+        PlanNodeId::Key(key) => key.to_string(),
+        other => other.render().to_plain_string(),
     }
 }
 
@@ -3863,6 +3978,19 @@ mod tests {
     }
 
     fn view_with_two_branches() -> AppView {
+        AppView::default()
+            .update(AppUpdate::ResourcesStart {})
+            .unwrap()
+            .update(AppUpdate::ResourcesNode {
+                tree: two_branches(),
+            })
+            .unwrap()
+    }
+
+    /// The tree of the items `alpha`, with the files `/a/1` and `/a/2`,
+    /// and `beta`, with the file `/b/1`. Its arena: 0=root, 1=alpha,
+    /// 2=/a/1, 3=/a/2, 4=beta, 5=/b/1.
+    fn two_branches() -> PlanTree<Atom> {
         let alpha = PlanTree::Branch {
             meta: PlanMeta {
                 id: Some(pi_id("alpha")),
@@ -3877,15 +4005,10 @@ mod tests {
             },
             children: vec![resource_leaf("/b/1")],
         };
-        let root = PlanTree::Branch {
+        PlanTree::Branch {
             meta: PlanMeta::default(),
             children: vec![alpha, beta],
-        };
-        AppView::default()
-            .update(AppUpdate::ResourcesStart {})
-            .unwrap()
-            .update(AppUpdate::ResourcesNode { tree: root })
-            .unwrap()
+        }
     }
 
     #[test]
@@ -6588,7 +6711,7 @@ mod tests {
                 had_changes: false,
             }))
             .unwrap();
-        assert_eq!(epoch_label(&succeeded, None), "epoch 3/3");
+        assert_eq!(epoch_label(&succeeded, None, None), "epoch 3/3");
 
         let aborted = view
             .clone()
@@ -6596,7 +6719,7 @@ mod tests {
                 resource_epoch: 1,
             }))
             .unwrap();
-        assert_eq!(epoch_label(&aborted, None), "epoch 2/3");
+        assert_eq!(epoch_label(&aborted, None, None), "epoch 2/3");
 
         let needs_approval = view
             .update(AppUpdate::RunEnded(RunEnding::NeedsApproval {
@@ -6604,7 +6727,304 @@ mod tests {
                 differences: Vec::new(),
             }))
             .unwrap();
-        assert_eq!(epoch_label(&needs_approval, None), "epoch 2/3");
+        assert_eq!(epoch_label(&needs_approval, None, None), "epoch 2/3");
+    }
+
+    // ------------------------------------------------------------------
+    // A run's screen
+    // ------------------------------------------------------------------
+
+    /// A plan error ends the run before the tree comes. The body shows the
+    /// error whole, with its plan file, line and column, where it would
+    /// wait for the tree, on both pages that draw one.
+    #[test]
+    fn after_a_plan_error_the_screen_shows_the_error_with_its_place_and_waits_for_no_tree() {
+        let error = RunError {
+            kind: RunErrorKind::Plan {
+                file: "plans/web.lusid".into(),
+                span: Some(SourceSpan {
+                    start: SourcePosition { line: 3, column: 7 },
+                    end: SourcePosition {
+                        line: 3,
+                        column: 14,
+                    },
+                }),
+            },
+            message: "unknown field 'pakages'\nexpected one of: packages".into(),
+        };
+        let mut app = app_after_run(
+            "apply web",
+            vec![AppUpdate::RunEnded(RunEnding::Failed { error })],
+        );
+
+        for page in [UiPage::Tree, UiPage::Epochs] {
+            app.page = page;
+            let screen = draw_screen(&mut app);
+            // The header holds the first line too, so the body is read
+            // below the header and the tab strip.
+            let body = screen.lines().skip(2).collect::<Vec<_>>().join("\n");
+            assert!(
+                body.contains("plans/web.lusid:3:7: unknown field 'pakages'"),
+                "{page:?}: the error and its place:\n{screen}"
+            );
+            assert!(
+                body.contains("expected one of: packages"),
+                "{page:?}: the error whole:\n{screen}"
+            );
+            assert!(
+                !screen.contains("Waiting for"),
+                "{page:?}: nothing is waited for:\n{screen}"
+            );
+        }
+    }
+
+    /// A stream that ends with no final event and no tree is a failed run,
+    /// and the body says so where it would wait for the tree.
+    #[test]
+    fn a_stream_that_ends_with_no_tree_and_no_final_event_waits_for_no_tree() {
+        let mut app = TuiApp::new("apply web".into());
+        app.read_line(&version_line(STREAM_VERSION)).unwrap();
+        assert!(app.end_stream().is_err(), "the stream has no final event");
+
+        let screen = draw_screen(&mut app);
+        let body = screen.lines().skip(2).collect::<Vec<_>>().join("\n");
+        assert!(
+            body.contains("the worker's stream ended with no final event"),
+            "{screen}"
+        );
+        assert!(!screen.contains("Waiting for"), "{screen}");
+    }
+
+    /// A probe that fails in the epoch after one that ran an operation is
+    /// labeled with the probe's epoch. A run that failed before its first
+    /// probe is labeled with none.
+    #[test]
+    fn a_run_whose_probe_fails_in_the_epoch_after_an_operation_is_labeled_with_the_probe_s_epoch() {
+        let planned = || {
+            vec![
+                AppUpdate::ResourcesStart {},
+                AppUpdate::ResourcesNode {
+                    tree: two_branches(),
+                },
+                AppUpdate::ResourcesComplete {},
+                AppUpdate::PipelineInfo {
+                    resource_epochs_total: 2,
+                    atom_epoch: epochs_of([("/a/1", 0), ("/a/2", 0), ("/b/1", 1)]),
+                },
+            ]
+        };
+
+        let mut events = planned();
+        events.extend([
+            AppUpdate::ResourceStatesNodeStart { atom: key("/a/1") },
+            AppUpdate::OperationsApplyEpochAdded {
+                epoch_index: 0,
+                resource_epoch: 0,
+                phase: Phase::Change,
+                operations: vec![command_op("touch /a/1")],
+            },
+            AppUpdate::OperationApplyStart { index: (0, 0) },
+            AppUpdate::OperationApplyComplete {
+                index: (0, 0),
+                error: None,
+            },
+            AppUpdate::ResourceStatesNodeStart { atom: key("/b/1") },
+            AppUpdate::RunEnded(RunEnding::Failed {
+                error: RunError {
+                    kind: RunErrorKind::Probe { atom: key("/b/1") },
+                    message: "no such program".into(),
+                },
+            }),
+        ]);
+        let mut app = app_after_run("apply web", events);
+        let screen = draw_screen(&mut app);
+        let header = screen.lines().next().unwrap_or_default();
+        assert!(header.contains("epoch 2/2"), "{header}");
+
+        let mut events = planned();
+        events.push(AppUpdate::RunEnded(RunEnding::Failed {
+            error: RunError {
+                kind: RunErrorKind::Secrets,
+                message: "no key".into(),
+            },
+        }));
+        let mut app = app_after_run("apply web", events);
+        let screen = draw_screen(&mut app);
+        let header = screen.lines().next().unwrap_or_default();
+        assert!(header.contains("epoch 0/2"), "{header}");
+    }
+
+    /// A handler that fails in the on-change phase of epoch 2, fired by a
+    /// change to an atom of epoch 1, is labeled with epoch 2, where it ran,
+    /// though the last event before the final one names the atom.
+    #[test]
+    fn a_run_whose_handler_fails_is_labeled_with_the_epoch_it_ran_in() {
+        let events = vec![
+            AppUpdate::ResourcesStart {},
+            AppUpdate::ResourcesNode {
+                tree: two_branches(),
+            },
+            AppUpdate::ResourcesComplete {},
+            AppUpdate::PipelineInfo {
+                resource_epochs_total: 2,
+                atom_epoch: epochs_of([("/a/1", 0), ("/a/2", 0), ("/b/1", 1)]),
+            },
+            AppUpdate::ResourceStatesNodeStart { atom: key("/a/1") },
+            AppUpdate::ResourceStatesNodeComplete {
+                atom: key("/a/1"),
+                state: ResourceState::File(FileState::Absent),
+            },
+            AppUpdate::ResourceChangesNode {
+                atom: key("/a/1"),
+                change: Some(write_of("/a/1")),
+            },
+            AppUpdate::OperationsNode {
+                atom: key("/a/1"),
+                operations: PlanTree::Leaf {
+                    meta: PlanMeta::default(),
+                    node: command_op("write /a/1"),
+                },
+            },
+            AppUpdate::OperationsApplyEpochAdded {
+                epoch_index: 0,
+                resource_epoch: 0,
+                phase: Phase::Change,
+                operations: vec![command_op("write /a/1")],
+            },
+            AppUpdate::OperationApplyStart { index: (0, 0) },
+            AppUpdate::OperationApplyComplete {
+                index: (0, 0),
+                error: None,
+            },
+            AppUpdate::ResourceStatesNodeStart { atom: key("/b/1") },
+            AppUpdate::ResourceStatesNodeComplete {
+                atom: key("/b/1"),
+                state: ResourceState::File(FileState::Absent),
+            },
+            AppUpdate::ResourceChangesNode {
+                atom: key("/b/1"),
+                change: None,
+            },
+            AppUpdate::OperationsApplyEpochAdded {
+                epoch_index: 1,
+                resource_epoch: 1,
+                phase: Phase::OnChange,
+                operations: vec![command_op("reload")],
+            },
+            AppUpdate::OperationApplyStart { index: (1, 0) },
+            AppUpdate::OperationApplyComplete {
+                index: (1, 0),
+                error: Some("exit 1".into()),
+            },
+            AppUpdate::ResourceApplyFailed {
+                atom: key("/a/1"),
+                error: "exit 1".into(),
+            },
+            AppUpdate::RunEnded(RunEnding::Failed {
+                error: RunError {
+                    kind: RunErrorKind::Operation {
+                        atoms: vec![key("/a/1")],
+                    },
+                    message: "exit 1".into(),
+                },
+            }),
+        ];
+        let mut app = app_after_run("apply web", events);
+        let screen = draw_screen(&mut app);
+        let header = screen.lines().next().unwrap_or_default();
+        assert!(header.contains("epoch 2/2"), "{header}");
+    }
+
+    /// An entry of `requires` that is a key reads as the key, in the
+    /// details pane of the item that holds it.
+    #[test]
+    fn the_details_pane_shows_a_key_entry_of_requires_as_the_key() {
+        let curl = PlanTree::Branch {
+            meta: PlanMeta {
+                id: Some(pi_id("curl")),
+                requires: vec![PlanNodeId::Key(AtomKey::new("apt", "curl"))],
+                ..PlanMeta::default()
+            },
+            children: vec![resource_leaf("/usr/local/bin/fetch")],
+        };
+        let tree = PlanTree::Branch {
+            meta: PlanMeta::default(),
+            children: vec![curl],
+        };
+        let mut app = app_after_run(
+            "apply web",
+            vec![
+                AppUpdate::ResourcesStart {},
+                AppUpdate::ResourcesNode { tree },
+                AppUpdate::RunEnded(RunEnding::Succeeded { had_changes: false }),
+            ],
+        );
+        app.follow = false;
+        app.tree.selected = Some(1);
+
+        let screen = draw_screen(&mut app);
+        assert!(screen.contains("Requires"), "{screen}");
+        assert!(screen.contains("apt:curl"), "{screen}");
+        assert!(!screen.contains("Key("), "{screen}");
+    }
+
+    /// An atom that two items share stands once in the tree, under the
+    /// first, and the details pane lists it under each item.
+    #[test]
+    fn the_details_pane_shows_an_atom_two_items_share_under_each_and_the_tree_holds_it_once() {
+        let motd = Resource::File(FileResource::Present {
+            path: FilePath::new("/etc/motd"),
+            sudo: false,
+        });
+        let one: PlanPath = "one".parse().unwrap();
+        let again: PlanPath = "again".parse().unwrap();
+        let shared = PlanTree::Leaf {
+            meta: PlanMeta::default(),
+            node: Atom {
+                key: motd.key(&one),
+                paths: vec![one, again],
+                resource: motd,
+            },
+        };
+        let tree = PlanTree::Branch {
+            meta: PlanMeta::default(),
+            children: vec![
+                item_branch("one", Vec::new(), vec![shared]),
+                item_branch("again", Vec::new(), vec![resource_leaf("/etc/issue")]),
+            ],
+        };
+        // Its arena: 0=root, 1=one, 2=/etc/motd, 3=again, 4=/etc/issue.
+        let mut app = app_after_run(
+            "apply web",
+            vec![
+                AppUpdate::ResourcesStart {},
+                AppUpdate::ResourcesNode { tree },
+                AppUpdate::RunEnded(RunEnding::Succeeded { had_changes: false }),
+            ],
+        );
+        app.follow = false;
+
+        let rows = build_visible_rows(&app.app_view, &app.tree);
+        let motd_rows = rows
+            .iter()
+            .filter(|row| row.label == "FilePresent(/etc/motd)")
+            .count();
+        assert_eq!(motd_rows, 1, "the tree holds the atom once: {rows:?}");
+
+        for (item, index) in [("one", 1), ("again", 3)] {
+            app.tree.selected = Some(index);
+            let screen = draw_screen(&mut app);
+            assert!(
+                screen.contains("file  FilePresent(/etc/motd)"),
+                "{item}: the shared atom is listed:\n{screen}"
+            );
+        }
+        app.tree.selected = Some(3);
+        let screen = draw_screen(&mut app);
+        assert!(
+            screen.contains("file  FilePresent(/etc/issue)"),
+            "again: its own atom is listed too:\n{screen}"
+        );
     }
 
     // ------------------------------------------------------------------
@@ -6631,7 +7051,13 @@ mod tests {
     /// A terminal UI that has read the whole stream of a preview that held
     /// `events`, and whose worker has exited.
     fn app_after_preview(events: Vec<AppUpdate>) -> TuiApp {
-        let mut app = TuiApp::new("preview web".into());
+        app_after_run("preview web", events)
+    }
+
+    /// A terminal UI of `subcommand` that has read the whole stream of a
+    /// run that held `events`, and whose worker has exited.
+    fn app_after_run(subcommand: &str, events: Vec<AppUpdate>) -> TuiApp {
+        let mut app = TuiApp::new(subcommand.into());
         for line in stream_of(events) {
             app.read_line(&line).expect("the line is folded");
         }

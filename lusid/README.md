@@ -25,6 +25,15 @@ lusid CLI ──spawn──> lusid-apply ──stdout: AppUpdate JSON──> TUI
 
 `lusid-apply` ships the structured domain types ([`ResourceParams`](../resource), [`Resource`](../resource), [`Operation`](../operation), …) on the wire; the TUI folds them into [`AppView`](../apply-stdio) and lowers them to ratatui text through [`lusid-render`](../render).
 
+### A run's screen
+
+What the TUI draws of any run, a preview's or an apply's:
+
+- A run that failed before its tree came, as on a plan error, has the error in the body, with its plan file, line and column before it as the header has them, and each line of the message where the header has the first (`placed` in [`src/tui/mod.rs`](./src/tui/mod.rs)). So does the Epochs page of a run that failed before its epochs came. A stream that ended with no final event says so there.
+- The header's `epoch K/N` of a failed run is the epoch it failed in: that of the atom or the operation the stream last named at work before the final event, in a probe, a change or an operation. The atoms a failed operation was run for are named after it, and may be of an earlier epoch, as the atom that fired a handler is, so they do not move the label. A run that failed before it named one keeps the label it had.
+- The detail of a plan item lists each atom it declares. An atom that several items declare stands once in the tree, under the first of them, and is listed in the detail of each.
+- An entry of `requires` that is a key reads as the key, as `apt:curl`.
+
 ### A preview's screen
 
 The TUI draws a preview on the pages it draws an apply on. What it adds, it reads from the change set the fold keeps (`AppView::change_set`), so it is there once the preview's last event before the final one is folded:

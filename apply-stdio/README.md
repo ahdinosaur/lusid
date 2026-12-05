@@ -426,8 +426,8 @@ per-leaf events trigger transitions and invalid (state, event) pairs return
 reachable from `Changed { ops: Some }`. See [`LeafState`](src/lib.rs).
 
 An atom that several items declare is one leaf of the tree, so the view
-holds it once, where it stands, and the TUI and the plain log each show it
-once.
+holds it once, where it stands, and the TUI's tree and the plain log each
+show it once. The TUI's detail of each item that declares it lists it.
 
 A leaf keeps its atom's key and its paths beside its state. The view looks
 each event's atom up by its key, and refuses, with an `AppViewError`:
