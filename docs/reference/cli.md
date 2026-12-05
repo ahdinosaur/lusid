@@ -208,7 +208,15 @@ A preview reaches its machine as an `apply` of it does, and starts the worker th
 - Reaching the machine writes lusid's own files, as for an apply. With `--dev` it boots the machine's VM where it is not running. Over SSH it stages the worker, the plan directory and the plan's secrets under `/var/lib/lusid`, and clears the secrets afterwards. The table under [Tools](#tools) has each way in full.
 - A probe reads the machine, with one exception a preview cannot rule out: the probe of a `@resource/command` atom runs the command its plan gives as `is_installed`. The probe of an atom with `sudo: true` runs under `sudo -n`.
 
-For a person, a preview prints the [plain log](#output) on stderr, on a terminal too: it draws no TUI. The log ends with the change set and the final line, the digest cut short here:
+For a person on a terminal, a preview draws the terminal UI. Once the change set is in, the screen holds the whole preview:
+
+- **The header** says that a preview ended and what it found, as `preview ended: 2 of 5 atom(s) would change, 1 unknown`. It never reads `complete`, which is what an apply that made a change ends on.
+- **The pane above the pages** holds the digest, then the counts and that nothing was changed, as `2 of 5 atom(s) would change, 1 unknown, 1 handler(s) would fire, and nothing was changed`. For a preview of a selection it also says what the selection covers, in the words of the plain log's `[selection]` line.
+- **Each atom's row in the tree** starts with its answer: `would change: added`, `removed` or `modified`, `would not change`, or `unknown`. A change that is a prediction is marked `follows a change`, and an atom that was pulled in `pulled in`, as in the plain log. An atom the selection does not cover reads `left out`. The atom's detail shows the change with its diff.
+- **The row of each plan item whose handlers would fire** says so, with its operations, as `would fire: Command(echo reloaded)`. The item's detail names the atoms whose change fires them.
+- The selection starts at the top of the tree. `n` and `N` step through the changes, and `q` or Ctrl-C ends the UI.
+
+With no terminal, or under `--no-tui`, a preview prints the [plain log](#output) on stderr. The log ends with the change set and the final line, the digest cut short here:
 
 ```
 [change set] sha256:eba06f56...: 2 of 2 atom(s) would change, 1 handler(s) would fire
@@ -273,7 +281,7 @@ A name is a key or a path, written as [`plan_tree`](#tools) and the [event strea
 
 The run covers each selected atom, and every atom a covered atom requires, however far back. What depends on a selected atom is left out, unless a name selects it too. [What a selection covers](../concepts/dependencies.md#what-a-selection-covers) says which edges that follows.
 
-- An atom that is left out is neither probed nor changed. The tree a run sends holds the whole plan, and no event after it names an atom that was left out. The plain log has no line for one.
+- An atom that is left out is neither probed nor changed. The tree a run sends holds the whole plan, and no event after it names an atom that was left out. The plain log has no line for one. The terminal UI of a preview shows it as `left out`, once the change set is in.
 - An item's `on_change` handlers fire as they do in a run of the whole plan, for the atoms that are covered: when a covered atom of the item changes. The change of an atom that two items declare fires the handlers of each, whichever path selected it.
 - The epochs keep their numbers. An epoch whose atoms are all left out has nothing to probe and nothing to apply.
 - An apply of a selection is approved as any apply is, see [Approving an apply](#approving-an-apply).
@@ -602,8 +610,8 @@ What an `apply` or a `preview` writes, and where:
 
 | Mode | When | Stdout | Stderr |
 | --- | --- | --- | --- |
-| TUI | Stdout is a terminal, with neither `--no-tui` nor `--json`. Never a `preview`. | The terminal UI. | lusid's log. |
-| Plain log | Stdout is not a terminal, or `--no-tui`, or a `preview` without `--json`. | Nothing. | A digest, one line per event. The worker's stderr. lusid's log. |
+| TUI | Stdout is a terminal, with neither `--no-tui` nor `--json`. | The terminal UI. | lusid's log. |
+| Plain log | Stdout is not a terminal, or `--no-tui`. | Nothing. | A digest, one line per event. The worker's stderr. lusid's log. |
 | JSON | `--json`, whatever stdout is. | The worker's event stream, and nothing else. | The worker's stderr. lusid's log. |
 
 A line of the plain log that is about an atom names it by its [key](./resources.md#keys), then by what the plan asks of it:
@@ -706,4 +714,4 @@ Every other failure exits `1`: a config that does not load, a machine `lusid.tom
 
 After a dev or a remote worker fails, lusid still closes its SSH session, and an apply over SSH still clears the secrets and the change set it staged on the target. After a local worker fails, lusid still removes the change set it wrote into its cache.
 
-One case exits `0` over a run that did not succeed: quitting the TUI with `q` before the worker has ended, or before lusid has read its stream to the end.
+One case exits `0` over a run that did not succeed: quitting the TUI, with `q` or Ctrl-C, before the worker has ended, or before lusid has read its stream to the end.

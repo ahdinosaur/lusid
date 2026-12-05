@@ -82,7 +82,10 @@ lusid --config ./lusid.toml preview my-server --dev   # its dev VM
 lusid --config ./lusid.toml preview my-server         # over SSH
 ```
 
-A preview probes everything the plan manages and prints a digest that names the set of changes an apply would make, then each of those changes. It asks nothing and runs no operation.
+A preview probes everything the plan manages and shows a digest that names the set of changes an apply would make, then each of those changes. It asks nothing and runs no operation.
+
+- On a terminal it draws the terminal UI, which opens on the whole preview: every atom of the plan with what would become of it, the handlers that would fire, the counts and the digest. `n` steps to the next change, and `q` or Ctrl-C leaves.
+- With no terminal, or under `--no-tui`, it prints the same as a plain log on stderr.
 
 - It reaches the machine as the apply does, so a preview under `--dev` boots the VM, and a preview over SSH connects and stages lusid's own files on the target.
 - A probe reads the machine, with one exception: the probe of a `@resource/command` item runs the command its plan gives as `is_installed`. Write one that only reads.

@@ -256,6 +256,15 @@ impl ChangeSet {
         &self.answers
     }
 
+    /// The answer for the atom `atom` names. `None` for an atom the change
+    /// set does not cover: with a selection, one that is left out.
+    pub fn answer(&self, atom: &AtomKey) -> Option<&AtomAnswer> {
+        // The answers are in the order of their keys.
+        let answers = &self.answers;
+        let at = answers.binary_search_by(|answer| answer.atom.cmp(atom));
+        at.ok().map(|at| &answers[at])
+    }
+
     /// The handlers that would fire, in the order of their items' paths.
     pub fn handlers(&self) -> &[FiredHandler] {
         &self.handlers
@@ -537,6 +546,44 @@ mod tests {
         assert_eq!(read.digest(), change_set.digest());
         assert_eq!(read.selection(), change_set.selection());
         assert!(read.answers()[0].pulled_in && !read.answers()[1].pulled_in);
+    }
+
+    /// A change set gives the answer of an atom it covers by the atom's
+    /// key, in whatever order the answers were given, and none for an atom
+    /// it does not cover.
+    #[test]
+    fn a_change_set_gives_the_answer_of_each_atom_it_covers_and_none_for_another() {
+        let key = |path: &str| atom(path, "item").key;
+        let change_set = ChangeSet::of_selection(
+            names(&["b"]),
+            vec![
+                changes("/etc/c", "c", b"new"),
+                pulled_in("/etc/a", "a"),
+                stands("/etc/b", "b"),
+            ],
+            vec![],
+        );
+
+        for (path, is_change, pulled_in) in [
+            ("/etc/a", false, true),
+            ("/etc/b", false, false),
+            ("/etc/c", true, false),
+        ] {
+            let answer = change_set.answer(&key(path)).expect("the atom is covered");
+            assert_eq!(answer.atom, key(path));
+            assert_eq!(
+                (answer.is_change(), answer.pulled_in),
+                (is_change, pulled_in)
+            );
+        }
+        for left_out in ["/etc", "/etc/aa", "/etc/d"] {
+            assert!(change_set.answer(&key(left_out)).is_none(), "{left_out}");
+        }
+        assert!(
+            ChangeSet::new(vec![], vec![])
+                .answer(&key("/etc/a"))
+                .is_none()
+        );
     }
 
     /// The third answer holds the atom's key, its paths and its resource

@@ -8,6 +8,12 @@
 //!   detail pane on the right (same layout breakpoint as Tree).
 //! - **Stderr** (`e`): apply stderr scrollback.
 //!
+//! A preview is drawn on the same pages. Once its change set is in, a pane
+//! above the page holds the digest and the counts, each atom's row says
+//! what the preview found for it, and the row of each plan item whose
+//! handlers would fire says so. The header says that a preview ended and
+//! what it found.
+//!
 //! Input: crossterm events are read on a dedicated OS thread (blocking read)
 //! and forwarded into a tokio mpsc channel so the main select loop stays
 //! responsive. Terminal raw-mode is acquired via `ratatui::init` and
@@ -47,8 +53,9 @@ use std::pin::Pin;
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use lusid_apply_stdio::{
-    AckAction, AppUpdate, AppView, AppViewError, EpochSummary, LeafState, OperationView, Phase,
-    ResourcesNode, RunEnding, RunError, RunErrorKind, StreamError, StreamReader,
+    AckAction, Answer, AppUpdate, AppView, AppViewError, AtomAnswer, ChangeSet, EpochSummary,
+    FiredHandler, LeafState, OperationView, Phase, ResourcesNode, RunEnding, RunError,
+    RunErrorKind, RunKind, StreamError, StreamReader,
 };
 use lusid_cmd::CommandError;
 use lusid_plan::{PlanMeta, PlanNodeId, PlanPath};
@@ -693,6 +700,18 @@ impl TuiApp {
                 }
                 self.pending_epoch = None;
             }
+            // The whole preview is in, and no atom is left to follow.
+            // Where follow still holds the selection, it goes back to the
+            // top, so that the screen opens on the plan and not on the atom
+            // that was probed last. An operator who took the selection
+            // keeps it.
+            AppUpdate::ChangeSet(_) if self.follow => {
+                self.follow = false;
+                self.tree.selected = None;
+                self.tree.list_offset = 0;
+                self.epochs.selected = None;
+                self.epochs.list_offset = 0;
+            }
             _ => {}
         }
 
@@ -760,6 +779,12 @@ impl TuiApp {
         else {
             return Ok(false);
         };
+        // Ctrl-C ends the UI wherever it stands, the filter's prompt and
+        // the help included. The terminal is in raw mode, so the key
+        // raises no signal and is read here.
+        if code == KeyCode::Char('c') && modifiers == KeyModifiers::CONTROL {
+            return Ok(true);
+        }
         if modifiers != KeyModifiers::NONE && modifiers != KeyModifiers::SHIFT {
             return Ok(false);
         }
@@ -1348,14 +1373,26 @@ fn is_disabling_nav_key(code: KeyCode) -> bool {
 // --------------------------------------------------------------------------
 
 fn draw_ui(frame: &mut ratatui::Frame, app: &mut TuiApp, outcome: Option<&Result<(), TuiError>>) {
+    // What a preview found, above every page once its change set is in.
+    let found = app.app_view.change_set.as_ref().map(|change_set| {
+        let text = change_set_text(change_set, &app.app_view);
+        let inner_width = frame.area().width.saturating_sub(2);
+        let height = approx_wrapped_line_count(&text, inner_width) + 2;
+        (
+            text,
+            height.min(usize::from(frame.area().height / 3)) as u16,
+        )
+    });
+    let found_height = found.as_ref().map_or(0, |(_, height)| *height);
     let layout = Layout::default()
         .direction(Direction::Vertical)
         .constraints(
             [
-                Constraint::Length(1), // header strip
-                Constraint::Length(1), // tab strip
-                Constraint::Min(3),    // body
-                Constraint::Length(1), // footer hints / filter prompt
+                Constraint::Length(1),            // header strip
+                Constraint::Length(1),            // tab strip
+                Constraint::Length(found_height), // a preview's change set
+                Constraint::Min(3),               // body
+                Constraint::Length(1),            // footer hints / filter prompt
             ]
             .as_ref(),
         )
@@ -1363,16 +1400,100 @@ fn draw_ui(frame: &mut ratatui::Frame, app: &mut TuiApp, outcome: Option<&Result
 
     draw_header(frame, layout[0], app, outcome);
     draw_tab_strip(frame, layout[1], app);
-    let body = layout[2];
+    if let Some((text, _)) = found {
+        let widget = Paragraph::new(text)
+            .block(Block::default().borders(Borders::ALL).title("change set"))
+            .wrap(Wrap { trim: false });
+        frame.render_widget(widget, layout[2]);
+    }
+    let body = layout[3];
     match app.page {
         UiPage::Tree => draw_tree_page(frame, body, app),
         UiPage::Epochs => draw_epochs_page(frame, body, app),
         UiPage::Stderr => draw_stderr_page(frame, body, app),
     }
-    draw_footer(frame, layout[3], app);
+    draw_footer(frame, layout[4], app);
     if app.show_help {
         draw_help_overlay(frame, body, app);
     }
+}
+
+/// What a preview found, as the pane above the pages holds it: the digest
+/// of its change set, then the counts and that nothing was changed, then
+/// what the selection covers where the preview was given one. The plain
+/// log's `[change set]` and `[selection]` lines say the same.
+fn change_set_text(change_set: &ChangeSet, view: &AppView) -> Text<'static> {
+    let mut lines = vec![
+        Line::from(change_set.digest().to_string()),
+        Line::from(format!(
+            "{}, and nothing was changed",
+            plain::counts(change_set)
+        )),
+    ];
+    if let Some(covers) = plain::covers(change_set, view) {
+        lines.push(field_line("selection", &covers));
+    }
+    Text::from(lines)
+}
+
+/// What a preview found for one atom, as its change set says.
+#[derive(Debug, Clone, Copy)]
+enum Found<'a> {
+    /// The change set holds an answer for the atom.
+    Answered(&'a AtomAnswer),
+
+    /// The change set is of a selection that does not cover the atom, so
+    /// the atom was not probed.
+    LeftOut,
+}
+
+impl<'a> Found<'a> {
+    /// What `change_set` says of the atom `key` names. `None` with no
+    /// change set: in every run but a preview, and in a preview until its
+    /// change set comes. `None` too for an atom that a change set of the
+    /// whole plan has no answer for: no selection left it out.
+    fn of(change_set: Option<&'a ChangeSet>, key: &AtomKey) -> Option<Self> {
+        let change_set = change_set?;
+        match change_set.answer(key) {
+            Some(answer) => Some(Found::Answered(answer)),
+            None if change_set.selection().is_empty() => None,
+            None => Some(Found::LeftOut),
+        }
+    }
+
+    /// The finding in words, for the atom's row and its detail. A change
+    /// is marked as its `[would change]` line of the plain log marks it:
+    /// with its kind, and with `follows a change` where it is a
+    /// prediction.
+    fn words(self) -> String {
+        let Found::Answered(answer) = self else {
+            return "left out".to_string();
+        };
+        let mut words = match &answer.answer {
+            Answer::NoChange {} => "would not change".to_string(),
+            Answer::Change { kind, .. } => {
+                let follows = if answer.follows_a_change {
+                    ", follows a change"
+                } else {
+                    ""
+                };
+                format!("would change: {}{follows}", plain::kind_of_change(*kind))
+            }
+            Answer::Unknown {} => "unknown".to_string(),
+        };
+        if answer.pulled_in {
+            words.push_str(", pulled in");
+        }
+        words
+    }
+}
+
+/// The handlers of the plan item `meta` is of, as `change_set` says they
+/// would fire. `None` where they would not, and with no change set.
+fn fired_of<'a>(change_set: Option<&'a ChangeSet>, meta: &PlanMeta) -> Option<&'a FiredHandler> {
+    let item = meta.item_path()?;
+    let handlers = change_set?.handlers();
+    handlers.iter().find(|fired| &fired.item == item)
 }
 
 /// One-line tab strip showing the three pages with their selector key. The
@@ -1525,7 +1646,36 @@ fn status_summary(app: &TuiApp, outcome: Option<&Result<(), TuiError>>) -> (Stri
         return (format!("process error: {err}"), failed);
     }
     if view.ending.is_some() {
-        if !view.had_changes && view.is_parse() {
+        if let Some(change_set) = &view.change_set {
+            // A preview that found a change holds a changed leaf, as an
+            // apply that made one does, and it made none: the header says
+            // what it found.
+            let changes = change_set.count_changes();
+            let unknown = match change_set.count_unknown() {
+                0 => String::new(),
+                n => format!(", {n} unknown"),
+            };
+            let color = if changes == 0 && unknown.is_empty() {
+                Color::Green
+            } else {
+                Color::Yellow
+            };
+            (
+                format!(
+                    "preview ended: {changes} of {} atom(s) would change{unknown}",
+                    change_set.answers().len()
+                ),
+                Style::default().fg(color),
+            )
+        } else if is_preview(view) {
+            // A preview that succeeds sends its change set, so a stream
+            // that ends so with none says nothing of what was found. The
+            // header names the fault, and never reads as a success.
+            (
+                "preview ended, and its stream lacks the change set".to_string(),
+                failed,
+            )
+        } else if !view.had_changes && view.is_parse() {
             // A parse probes nothing, so it cannot say that nothing
             // would change.
             ("plan read".to_string(), Style::default().fg(Color::Green))
@@ -1548,6 +1698,8 @@ fn status_summary(app: &TuiApp, outcome: Option<&Result<(), TuiError>>) -> (Stri
         )
     } else if !view.operations_epochs.is_empty() {
         ("applying".to_string(), Style::default().fg(Color::Blue))
+    } else if view.resources.is_some() && is_preview(view) {
+        ("previewing".to_string(), Style::default().fg(Color::Blue))
     } else if view.resources.is_some() {
         ("planning".to_string(), Style::default().fg(Color::Yellow))
     } else if view.resource_params.is_some() {
@@ -1561,6 +1713,13 @@ fn status_summary(app: &TuiApp, outcome: Option<&Result<(), TuiError>>) -> (Stri
             Style::default().fg(Color::DarkGray),
         )
     }
+}
+
+/// Whether the run said that it is a preview, which probes every atom and
+/// changes nothing.
+fn is_preview(view: &AppView) -> bool {
+    let started = view.started.as_ref();
+    started.is_some_and(|start| start.kind == RunKind::Preview)
 }
 
 fn draw_footer(frame: &mut ratatui::Frame, area: Rect, app: &TuiApp) {
@@ -1659,7 +1818,7 @@ fn draw_help_overlay(frame: &mut Frame, body: Rect, _app: &TuiApp) {
             "Confirm",
             &["Enter / y    apply this epoch", "Esc          abort"],
         ),
-        ("Quit", &["q            quit lusid"]),
+        ("Quit", &["q / Ctrl-C   quit lusid"]),
     ];
 
     let mut lines: Vec<Line<'static>> = Vec::new();
@@ -1774,6 +1933,11 @@ struct TreeRow {
     /// because the spec reserves the tag for plan-item rows. Rendered as
     /// `(epoch K)` (1-based) at terminal widths >= 80 cols.
     epoch: Option<usize>,
+    /// What a preview's change set says of the row. For an atom, its
+    /// answer or that it is left out, drawn before the label. For a plan
+    /// item, the handlers that would fire, drawn after it. `None` with no
+    /// change set, and for an item that fires none.
+    found: Option<String>,
 }
 
 /// Atoms tree root is at arena index 0 by convention (see
@@ -1817,6 +1981,7 @@ fn build_visible_rows(view: &AppView, state: &TreePageState) -> Vec<TreeRow> {
     let latest_epoch_by_branch = build_latest_epoch_by_branch(resources, view, &parent_of);
     let ctx = RowWalkCtx {
         resources,
+        change_set: view.change_set.as_ref(),
         state,
         filter,
         latest_epoch_by_branch: &latest_epoch_by_branch,
@@ -1829,6 +1994,7 @@ fn build_visible_rows(view: &AppView, state: &TreePageState) -> Vec<TreeRow> {
 /// a borrowed bundle so each recursive call only mutates `out` / `visited`.
 struct RowWalkCtx<'a> {
     resources: &'a lusid_apply_stdio::ResourcesTree,
+    change_set: Option<&'a ChangeSet>,
     state: &'a TreePageState,
     filter: Option<&'a str>,
     latest_epoch_by_branch: &'a HashMap<usize, usize>,
@@ -1855,7 +2021,7 @@ fn walk_for_rows(
     match slot {
         ResourcesNode::Branch { meta, children } => {
             let label = plan_meta_short_label(meta);
-            let badge = rollup_for_branch(ctx.resources, arena_index);
+            let badge = rollup_for_branch(ctx.resources, ctx.change_set, arena_index);
             let dim = match ctx.filter {
                 Some(f) => !label.to_lowercase().contains(&f.to_lowercase()),
                 None => false,
@@ -1867,6 +2033,8 @@ fn walk_for_rows(
                 .id
                 .as_ref()
                 .and_then(|_| ctx.latest_epoch_by_branch.get(&arena_index).copied());
+            let found = fired_of(ctx.change_set, meta)
+                .map(|fired| format!("would fire: {}", plain::operations_of(fired)));
             out.push(TreeRow {
                 arena_index,
                 depth,
@@ -1875,6 +2043,7 @@ fn walk_for_rows(
                 label,
                 dim,
                 epoch,
+                found,
             });
             if ctx.state.is_expanded(arena_index) {
                 for &child in children {
@@ -1883,9 +2052,12 @@ fn walk_for_rows(
             }
         }
         ResourcesNode::Leaf {
-            state: leaf_state, ..
+            key,
+            state: leaf_state,
+            ..
         } => {
-            let badge = badge_for_leaf(leaf_state);
+            let found = Found::of(ctx.change_set, key);
+            let badge = badge_for_leaf(leaf_state, found);
             if !ctx.state.show_unchanged && badge == Badge::Ok {
                 return;
             }
@@ -1902,6 +2074,7 @@ fn walk_for_rows(
                 label,
                 dim,
                 epoch: None,
+                found: found.map(Found::words),
             });
         }
     }
@@ -1935,6 +2108,14 @@ fn draw_tree_list(frame: &mut ratatui::Frame, area: Rect, app: &mut TuiApp, show
                     Style::default().fg(Color::DarkGray),
                 ));
             }
+            // An atom's answer stands before its label, which may be
+            // longer than the row: the answer is what a preview is read
+            // for.
+            if !row.is_branch
+                && let Some(found) = &row.found
+            {
+                spans.push(Span::styled(format!("{found}  "), badge_style));
+            }
             let label_style = if row.dim {
                 Style::default().add_modifier(Modifier::DIM)
             } else {
@@ -1944,6 +2125,14 @@ fn draw_tree_list(frame: &mut ratatui::Frame, area: Rect, app: &mut TuiApp, show
             if show_epoch_tag && let Some(epoch) = row.epoch {
                 spans.push(Span::styled(
                     format!("  (epoch {})", epoch + 1),
+                    Style::default().fg(Color::DarkGray),
+                ));
+            }
+            if row.is_branch
+                && let Some(found) = &row.found
+            {
+                spans.push(Span::styled(
+                    format!("  {found}"),
                     Style::default().fg(Color::DarkGray),
                 ));
             }
@@ -2069,20 +2258,27 @@ fn detail_for_node(
     let Some(slot) = resources.nodes.get(arena_index).and_then(Option::as_ref) else {
         return Text::from("(missing slot)");
     };
+    let change_set = view.change_set.as_ref();
     match slot {
         ResourcesNode::Branch { meta, .. } => {
-            detail_for_branch(resources, arena_index, meta, palette)
+            let fired = fired_of(change_set, meta);
+            detail_for_branch(resources, arena_index, meta, fired, palette)
         }
         ResourcesNode::Leaf { key, paths, state } => {
-            detail_for_leaf(key, paths, state, palette, diff_opts)
+            let found = Found::of(change_set, key);
+            detail_for_leaf(key, paths, state, found, palette, diff_opts)
         }
     }
 }
 
+/// The detail of one plan item: its id, the atoms under it, what it
+/// requires and its `on_change` handlers. `fired` is what a preview's
+/// change set says of those handlers, where they would fire.
 fn detail_for_branch(
     resources: &lusid_apply_stdio::ResourcesTree,
     arena_index: usize,
     meta: &PlanMeta,
+    fired: Option<&FiredHandler>,
     palette: &RenderPalette,
 ) -> Text<'static> {
     let mut lines: Vec<Line<'static>> = Vec::new();
@@ -2133,6 +2329,14 @@ fn detail_for_branch(
         for h in &meta.handlers {
             extend_lines(&mut lines, &h.render(), palette);
         }
+        if let Some(fired) = fired {
+            let atoms: Vec<String> = fired.atoms.iter().map(AtomKey::to_string).collect();
+            lines.push(blank_line());
+            lines.push(status_line(&format!(
+                "Would fire, on a change of {}",
+                atoms.join(", ")
+            )));
+        }
     }
     Text::from(lines)
 }
@@ -2140,11 +2344,13 @@ fn detail_for_branch(
 /// The detail of one atom: its two names, the key and the path of each
 /// plan item that declares it, then what the plan asks of it and how far
 /// the run has taken it. The names are the ones the stream and the plain
-/// log give the atom, and hold from run to run.
+/// log give the atom, and hold from run to run. `found` is what a preview's
+/// change set says of the atom, once it is in.
 fn detail_for_leaf(
     key: &AtomKey,
     paths: &[PlanPath],
     state: &LeafState,
+    found: Option<Found<'_>>,
     palette: &RenderPalette,
     diff_opts: DiffOptions,
 ) -> Text<'static> {
@@ -2153,6 +2359,9 @@ fn detail_for_leaf(
     lines.push(field_line("key", &key.to_string()));
     let paths: Vec<String> = paths.iter().map(PlanPath::to_string).collect();
     lines.push(field_line("paths", &paths.join(", ")));
+    if let Some(found) = found {
+        lines.push(field_line("preview", &found.words()));
+    }
     lines.push(blank_line());
     lines.push(section_header("Resource"));
     extend_lines(&mut lines, &state.resource().render(), palette);
@@ -2160,7 +2369,10 @@ fn detail_for_leaf(
     match state {
         LeafState::Planned { .. } => {
             lines.push(blank_line());
-            lines.push(status_line("Planned (not started)"));
+            lines.push(status_line(match found {
+                Some(Found::LeftOut) => "Left out (the selection does not cover it)",
+                _ => "Planned (not started)",
+            }));
         }
         LeafState::Probing { .. } => {
             lines.push(blank_line());
@@ -2429,6 +2641,7 @@ fn build_epochs_rows(
     }
 
     let resources = view.resources.as_ref();
+    let change_set = view.change_set.as_ref();
     let parent_of = resources.map(build_parent_of_resources).unwrap_or_default();
     let plan_item_index = resources.map(build_plan_item_index).unwrap_or_default();
     let latest_epoch_by_branch = resources
@@ -2450,7 +2663,7 @@ fn build_epochs_rows(
         rows.push(EpochsRow {
             cursor: EpochsCursor::EpochHeader { epoch },
             depth: 0,
-            badge: Some(rollup_for_atoms(resources, &atoms)),
+            badge: Some(rollup_for_atoms(resources, change_set, &atoms)),
             label: format_epoch_header(view, epoch, &atoms, &on_change_op_epochs),
             annotation: None,
         });
@@ -2480,7 +2693,8 @@ fn build_epochs_rows(
         // Atoms. The view holds an epoch for an atom of its tree alone, so
         // every index here is a leaf's.
         for arena_index in &atoms {
-            let Some((badge, label)) = atom_badge_and_label(resources, *arena_index) else {
+            let Some((badge, label)) = atom_badge_and_label(resources, change_set, *arena_index)
+            else {
                 debug_assert!(false, "the view holds an epoch for no node but a leaf");
                 continue;
             };
@@ -2771,7 +2985,8 @@ fn detail_for_epochs_cursor(
             };
             match resources.nodes.get(arena_index).and_then(Option::as_ref) {
                 Some(ResourcesNode::Leaf { key, paths, state }) => {
-                    detail_for_leaf(key, paths, state, palette, diff_opts)
+                    let found = Found::of(view.change_set.as_ref(), key);
+                    detail_for_leaf(key, paths, state, found, palette, diff_opts)
                 }
                 _ => Text::from("(no atom)"),
             }
@@ -2985,11 +3200,12 @@ fn leaf_at(view: &AppView, arena_index: usize) -> Option<&LeafState> {
 /// its key and its paths, in its detail.
 fn atom_badge_and_label(
     resources: Option<&lusid_apply_stdio::ResourcesTree>,
+    change_set: Option<&ChangeSet>,
     arena_index: usize,
 ) -> Option<(Badge, String)> {
     match resources?.nodes.get(arena_index)?.as_ref()? {
-        ResourcesNode::Leaf { state, .. } => Some((
-            badge_for_leaf(state),
+        ResourcesNode::Leaf { key, state, .. } => Some((
+            badge_for_leaf(state, Found::of(change_set, key)),
             state.resource().render().to_plain_string(),
         )),
         ResourcesNode::Branch { .. } => None,
@@ -2998,6 +3214,7 @@ fn atom_badge_and_label(
 
 fn rollup_for_atoms(
     resources: Option<&lusid_apply_stdio::ResourcesTree>,
+    change_set: Option<&ChangeSet>,
     atoms: &[usize],
 ) -> Badge {
     let Some(resources) = resources else {
@@ -3006,10 +3223,10 @@ fn rollup_for_atoms(
     let mut acc = Badge::Ok;
     let mut saw_any = false;
     for &idx in atoms {
-        if let Some(ResourcesNode::Leaf { state, .. }) =
+        if let Some(ResourcesNode::Leaf { key, state, .. }) =
             resources.nodes.get(idx).and_then(Option::as_ref)
         {
-            let b = badge_for_leaf(state);
+            let b = badge_for_leaf(state, Found::of(change_set, key));
             acc = if saw_any { rollup(acc, b) } else { b };
             saw_any = true;
         }
@@ -3249,14 +3466,19 @@ fn is_branch(view: &AppView, arena_index: usize) -> bool {
     )
 }
 
-fn badge_for_leaf(state: &LeafState) -> Badge {
+/// The badge of an atom, from how far the run has taken it and from what
+/// a preview's change set says of it, once that is in.
+fn badge_for_leaf(state: &LeafState, found: Option<Found<'_>>) -> Badge {
+    // An atom the selection leaves out was never probed. Its state is the
+    // one it began in, and it waits for nothing.
+    if let Some(Found::LeftOut) = found {
+        return Badge::LeftOut;
+    }
     match state {
-        // A probe the run's end cut short gave no state, and neither did
-        // one that cannot be made yet: the atom is where one not yet
-        // started is.
-        LeafState::Planned { .. } | LeafState::ProbeCut { .. } | LeafState::Unknown { .. } => {
-            Badge::Planned
-        }
+        // A probe the run's end cut short gave no state: the atom is where
+        // one not yet started is.
+        LeafState::Planned { .. } | LeafState::ProbeCut { .. } => Badge::Planned,
+        LeafState::Unknown { .. } => Badge::Unknown,
         LeafState::Probing { .. } | LeafState::Probed { .. } => Badge::Running,
         LeafState::NoChange { .. } => Badge::Ok,
         LeafState::Changed { .. } => Badge::Changed,
@@ -3281,10 +3503,15 @@ fn is_change_target_epochs(row: &EpochsRow) -> bool {
 /// Roll up the badges of every descendant atom under the branch at
 /// `arena_index`. Empty branches (no descendant atoms) report `Ok`; the
 /// rollup precedence in [`palette::rollup`] then composes children.
-fn rollup_for_branch(resources: &lusid_apply_stdio::ResourcesTree, arena_index: usize) -> Badge {
+fn rollup_for_branch(
+    resources: &lusid_apply_stdio::ResourcesTree,
+    change_set: Option<&ChangeSet>,
+    arena_index: usize,
+) -> Badge {
     let mut acc = Badge::Ok;
     let mut saw_any = false;
-    walk_atoms(resources, arena_index, &mut HashSet::new(), &mut |b| {
+    let mut visited = HashSet::new();
+    walk_atoms(resources, change_set, arena_index, &mut visited, &mut |b| {
         acc = if saw_any { rollup(acc, b) } else { b };
         saw_any = true;
     });
@@ -3293,6 +3520,7 @@ fn rollup_for_branch(resources: &lusid_apply_stdio::ResourcesTree, arena_index: 
 
 fn walk_atoms<F: FnMut(Badge)>(
     resources: &lusid_apply_stdio::ResourcesTree,
+    change_set: Option<&ChangeSet>,
     arena_index: usize,
     visited: &mut HashSet<usize>,
     visit: &mut F,
@@ -3306,10 +3534,12 @@ fn walk_atoms<F: FnMut(Badge)>(
     match slot {
         ResourcesNode::Branch { children, .. } => {
             for &child in children {
-                walk_atoms(resources, child, visited, visit);
+                walk_atoms(resources, change_set, child, visited, visit);
             }
         }
-        ResourcesNode::Leaf { state, .. } => visit(badge_for_leaf(state)),
+        ResourcesNode::Leaf { key, state, .. } => {
+            visit(badge_for_leaf(state, Found::of(change_set, key)))
+        }
     }
 }
 
@@ -3348,8 +3578,9 @@ mod tests {
     use std::path::PathBuf;
 
     use lusid_apply_stdio::{
-        AppUpdate, ConflictPlace, Difference, RunError, RunKind, RunName, RunStart, STREAM_VERSION,
-        SourcePosition, SourceSpan, Unapproved,
+        AppUpdate, AtomAnswer, ChangeSet, ConflictPlace, Difference, FiredHandler, RunError,
+        RunKind, RunName, RunStart, STREAM_VERSION, Sequenced, SourcePosition, SourceSpan,
+        Unapproved,
     };
     use lusid_operation::operations::file::FilePath;
     use lusid_plan::{Atom, PlanId, PlanMeta, PlanNodeId, PlanTree, SubItemScope};
@@ -3442,8 +3673,8 @@ mod tests {
         let view = view_with_two_branches();
         let resources = view.resources.as_ref().unwrap();
         // Arena: 0=root, 1=alpha, 2=/a/1, 3=/a/2, 4=beta, 5=/b/1
-        assert_eq!(rollup_for_branch(resources, 1), Badge::Planned);
-        assert_eq!(rollup_for_branch(resources, 0), Badge::Planned);
+        assert_eq!(rollup_for_branch(resources, None, 1), Badge::Planned);
+        assert_eq!(rollup_for_branch(resources, None, 0), Badge::Planned);
     }
 
     #[test]
@@ -3452,11 +3683,11 @@ mod tests {
             .update(AppUpdate::ResourceStatesNodeStart { atom: key("/a/1") })
             .unwrap();
         let resources = view.resources.as_ref().unwrap();
-        assert_eq!(rollup_for_branch(resources, 1), Badge::Running);
+        assert_eq!(rollup_for_branch(resources, None, 1), Badge::Running);
         // Sibling branch beta untouched.
-        assert_eq!(rollup_for_branch(resources, 4), Badge::Planned);
+        assert_eq!(rollup_for_branch(resources, None, 4), Badge::Planned);
         // Root inherits Running from alpha.
-        assert_eq!(rollup_for_branch(resources, 0), Badge::Running);
+        assert_eq!(rollup_for_branch(resources, None, 0), Badge::Running);
     }
 
     #[test]
@@ -3491,7 +3722,7 @@ mod tests {
             })
             .unwrap();
         let resources = view.resources.as_ref().unwrap();
-        assert_eq!(rollup_for_branch(resources, 1), Badge::Changed);
+        assert_eq!(rollup_for_branch(resources, None, 1), Badge::Changed);
     }
 
     /// `Failed` on one atom dominates `Ok` on its sibling: rollup precedence
@@ -3551,7 +3782,7 @@ mod tests {
             })
             .unwrap();
         let resources = view.resources.as_ref().unwrap();
-        assert_eq!(rollup_for_branch(resources, 1), Badge::Failed);
+        assert_eq!(rollup_for_branch(resources, None, 1), Badge::Failed);
     }
 
     /// A run that ended on the probe of atom 2, with atom 3 of the same
@@ -3579,10 +3810,16 @@ mod tests {
         let view = view_ended_on_a_failed_probe();
         let resources = view.resources.as_ref().unwrap();
         // Arena: 0=root, 1=alpha, 2=/a/1, 3=/a/2, 4=beta, 5=/b/1
-        assert_eq!(badge_for_leaf(leaf_at(&view, 2).unwrap()), Badge::Failed);
-        assert_eq!(badge_for_leaf(leaf_at(&view, 3).unwrap()), Badge::Planned);
-        assert_eq!(rollup_for_branch(resources, 1), Badge::Failed);
-        assert_eq!(rollup_for_branch(resources, 4), Badge::Planned);
+        assert_eq!(
+            badge_for_leaf(leaf_at(&view, 2).unwrap(), None),
+            Badge::Failed
+        );
+        assert_eq!(
+            badge_for_leaf(leaf_at(&view, 3).unwrap(), None),
+            Badge::Planned
+        );
+        assert_eq!(rollup_for_branch(resources, None, 1), Badge::Failed);
+        assert_eq!(rollup_for_branch(resources, None, 4), Badge::Planned);
     }
 
     #[test]
@@ -4692,7 +4929,7 @@ mod tests {
         else {
             panic!("expected branch at index 1");
         };
-        let text = detail_for_branch(resources, 1, meta, &palette);
+        let text = detail_for_branch(resources, 1, meta, None, &palette);
         let plain = text_to_plain(&text);
 
         assert!(
@@ -4741,7 +4978,7 @@ mod tests {
         else {
             panic!("expected branch at index 1");
         };
-        let text = detail_for_branch(resources, 1, meta, &palette);
+        let text = detail_for_branch(resources, 1, meta, None, &palette);
         let plain = text_to_plain(&text);
         assert!(
             !plain.contains("Resources"),
@@ -6130,5 +6367,409 @@ mod tests {
             }))
             .unwrap();
         assert_eq!(epoch_label(&needs_approval, None), "epoch 2/3");
+    }
+
+    // ------------------------------------------------------------------
+    // A preview
+    // ------------------------------------------------------------------
+
+    /// The lines of a worker's stream that holds `events` after its
+    /// version, each in its envelope.
+    fn stream_of(events: Vec<AppUpdate>) -> Vec<String> {
+        let version = AppUpdate::StreamVersion {
+            version: STREAM_VERSION,
+        };
+        std::iter::once(version)
+            .chain(events)
+            .enumerate()
+            .map(|(seq, event)| {
+                let at = "2026-12-06T02:36:43Z".parse().unwrap();
+                serde_json::to_string(&Sequenced::at(seq as u64, at, event))
+                    .expect("a line of the stream is JSON")
+            })
+            .collect()
+    }
+
+    /// A terminal UI that has read the whole stream of a preview that held
+    /// `events`, and whose worker has exited.
+    fn app_after_preview(events: Vec<AppUpdate>) -> TuiApp {
+        let mut app = TuiApp::new("preview web".into());
+        for line in stream_of(events) {
+            app.read_line(&line).expect("the line is folded");
+        }
+        app.end_stream().expect("the stream holds its final event");
+        app.child_exited = true;
+        app
+    }
+
+    /// The whole screen, drawn 99 columns wide, so that the tree stands
+    /// above the detail and a row of the tree is a line of its own, and
+    /// tall enough for the detail to hold an atom's change.
+    fn draw_screen(app: &mut TuiApp) -> String {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(99, 70)).unwrap();
+        terminal
+            .draw(|frame| draw_ui(frame, app, Some(&Ok(()))))
+            .unwrap();
+        screen_text(&terminal)
+    }
+
+    /// The first line of `screen` that holds `label`: the row of the tree
+    /// with that label, which stands above the detail.
+    fn row_of<'a>(screen: &'a str, label: &str) -> &'a str {
+        screen
+            .lines()
+            .find(|line| line.contains(label))
+            .unwrap_or_else(|| panic!("no row holds {label}:\n{screen}"))
+    }
+
+    /// The atom [`resource_leaf`] makes for `path`.
+    fn atom_of(path: &str) -> Atom {
+        let PlanTree::Leaf { node, .. } = resource_leaf(path) else {
+            unreachable!("`resource_leaf` makes a leaf");
+        };
+        node
+    }
+
+    /// A branch of the plan item `item`, which declares `handlers`.
+    fn item_branch(
+        item: &str,
+        handlers: Vec<lusid_operation::Operation>,
+        children: Vec<PlanTree<Atom>>,
+    ) -> PlanTree<Atom> {
+        PlanTree::Branch {
+            meta: PlanMeta {
+                id: Some(pi_id(item)),
+                handlers,
+                ..PlanMeta::default()
+            },
+            children,
+        }
+    }
+
+    /// A write of `hello` to the file at `path`, which is not there yet.
+    fn write_of(path: &str) -> lusid_resource::ResourceChange {
+        use lusid_operation::operations::file::FileSource;
+        use lusid_resource::file::{Content, FileChange};
+        lusid_resource::ResourceChange::File(FileChange::Write {
+            path: FilePath::new(path),
+            source: FileSource::Contents(Vec::new()),
+            before: None,
+            after: Content::Bytes(b"hello\n".to_vec()),
+            sudo: false,
+        })
+    }
+
+    /// What a preview sends as it begins: what the run is, the tree and
+    /// the epochs.
+    fn preview_begins<const N: usize>(
+        selection: Vec<lusid_plan::SelectionName>,
+        tree: PlanTree<Atom>,
+        epochs: [(&str, usize); N],
+    ) -> Vec<AppUpdate> {
+        let run = RunName::new("2026-12-06T02:36:43Z".parse().unwrap(), RunKind::Preview);
+        vec![
+            AppUpdate::RunStarted(RunStart::new(run, "plan.lusid".to_owned(), selection)),
+            AppUpdate::ResourcesStart {},
+            AppUpdate::ResourcesNode { tree },
+            AppUpdate::ResourcesComplete {},
+            AppUpdate::PipelineInfo {
+                resource_epochs_total: 2,
+                atom_epoch: epochs_of(epochs),
+            },
+        ]
+    }
+
+    /// What a preview sends for an atom whose probe answers: the probe,
+    /// then `change`, with its operations where it is one.
+    fn probed(path: &str, change: Option<lusid_resource::ResourceChange>) -> Vec<AppUpdate> {
+        let mut events = vec![
+            AppUpdate::ResourceStatesNodeStart { atom: key(path) },
+            AppUpdate::ResourceStatesNodeComplete {
+                atom: key(path),
+                state: ResourceState::File(FileState::Absent),
+            },
+            AppUpdate::ResourceChangesNode {
+                atom: key(path),
+                change: change.clone(),
+            },
+        ];
+        if change.is_some() {
+            events.push(AppUpdate::OperationsNode {
+                atom: key(path),
+                operations: PlanTree::Leaf {
+                    meta: PlanMeta::default(),
+                    node: command_op("write"),
+                },
+            });
+        }
+        events
+    }
+
+    /// What a preview sends last: its change set, then the final event of
+    /// a run that changed nothing.
+    fn preview_ends(change_set: ChangeSet) -> Vec<AppUpdate> {
+        vec![
+            AppUpdate::ChangeSet(change_set),
+            AppUpdate::RunEnded(RunEnding::Succeeded { had_changes: false }),
+        ]
+    }
+
+    /// The terminal UI opens on the whole preview. The plan is the item
+    /// `web`, with a handler and three files: `/a` would be written, `/b`
+    /// stands, and `/c`, in the second epoch, cannot be probed until `/a`
+    /// is there. Once the change set is in, the screen shows each answer
+    /// on its atom's row, the handler that would fire on its item's, the
+    /// counts and the digest, and says that nothing was changed.
+    #[test]
+    fn the_terminal_ui_opens_on_the_whole_preview() {
+        let tree = PlanTree::Branch {
+            meta: PlanMeta::default(),
+            children: vec![item_branch(
+                "web",
+                vec![command_op("reload")],
+                vec![
+                    resource_leaf("/a"),
+                    resource_leaf("/b"),
+                    resource_leaf("/c"),
+                ],
+            )],
+        };
+        let change_set = ChangeSet::new(
+            vec![
+                AtomAnswer::new(&atom_of("/a"), false, Some(write_of("/a"))),
+                AtomAnswer::new(&atom_of("/b"), false, None),
+                AtomAnswer::unknown(&atom_of("/c"), true),
+            ],
+            vec![FiredHandler {
+                item: "web".parse().expect("a path"),
+                atoms: vec![key("/a")],
+                operations: vec![command_op("reload")],
+            }],
+        );
+        let digest = change_set.digest().to_string();
+        let mut events = preview_begins(Vec::new(), tree, [("/a", 0), ("/b", 0), ("/c", 1)]);
+        events.extend(probed("/a", Some(write_of("/a"))));
+        events.extend(probed("/b", None));
+        // The probe of `/c` starts and has no answer: the change set says
+        // that it is unknown.
+        events.push(AppUpdate::ResourceStatesNodeStart { atom: key("/c") });
+        events.extend(preview_ends(change_set));
+
+        let mut app = app_after_preview(events);
+        let screen = draw_screen(&mut app);
+
+        // The header says that a preview ended and what it found. The view
+        // holds a change, and the header of an apply that made one reads
+        // `complete`.
+        assert!(app.app_view.had_changes, "the preview found a change");
+        assert!(
+            screen.contains("preview ended: 1 of 3 atom(s) would change, 1 unknown"),
+            "the header:\n{screen}"
+        );
+        assert!(!screen.contains("complete"), "no `complete`:\n{screen}");
+
+        assert!(screen.contains(&digest), "the digest:\n{screen}");
+        assert!(
+            screen.contains("1 of 3 atom(s) would change, 1 unknown, 1 handler(s) would fire"),
+            "the counts:\n{screen}"
+        );
+        assert!(
+            screen.contains("nothing was changed"),
+            "that nothing was changed:\n{screen}"
+        );
+
+        for (atom, answer) in [
+            ("FilePresent(/a)", "would change: added"),
+            ("FilePresent(/b)", "would not change"),
+            ("FilePresent(/c)", "unknown"),
+        ] {
+            let row = row_of(&screen, atom);
+            assert!(row.contains(answer), "the answer of {atom}: {row}");
+        }
+        let item = row_of(&screen, "▼ web");
+        assert!(
+            item.contains("would fire: Command(reload)"),
+            "the handler that would fire: {item}"
+        );
+
+        // The screen opens at the top of the tree, with nothing left to
+        // follow.
+        assert!(!app.follow, "follow ended with the preview");
+        assert_eq!(app.tree.selected, Some(ROOT_ARENA_INDEX));
+
+        // The change is one `n` away from its item, with its diff.
+        app.handle_event(key_event(KeyCode::Char('n'))).unwrap();
+        app.handle_event(key_event(KeyCode::Char('n'))).unwrap();
+        let screen = draw_screen(&mut app);
+        assert!(
+            screen.contains("preview: would change: added"),
+            "the atom's answer in its detail:\n{screen}"
+        );
+        assert!(screen.contains("hello"), "the diff:\n{screen}");
+    }
+
+    /// While a preview probes, the header says that it previews, where an
+    /// apply's says that it plans. A preview that succeeds sends its change
+    /// set, so one whose stream ends as succeeded with none is at fault:
+    /// the header says so, in the style of a failed run, and never reads
+    /// as an apply's does.
+    #[test]
+    fn status_shows_a_preview_in_flight_as_previewing_and_one_that_ended_with_no_change_set_as_that()
+     {
+        let tree = PlanTree::Branch {
+            meta: PlanMeta::default(),
+            children: vec![resource_leaf("/a")],
+        };
+        let mut events = preview_begins(Vec::new(), tree, [("/a", 0)]);
+        events.extend(probed("/a", Some(write_of("/a"))));
+        let mut app = TuiApp::new("preview web".into());
+        for line in stream_of(events) {
+            app.read_line(&line).expect("the line is folded");
+        }
+        assert_eq!(status_summary(&app, None).0, "previewing");
+
+        app.apply_update(AppUpdate::RunEnded(RunEnding::Succeeded {
+            had_changes: false,
+        }))
+        .unwrap();
+        app.child_exited = true;
+        assert!(app.app_view.had_changes, "the preview found a change");
+        let (status, style) = status_summary(&app, Some(&Ok(())));
+        assert_eq!(status, "preview ended, and its stream lacks the change set");
+        assert_eq!(style.fg, Some(Color::Red));
+    }
+
+    /// A change set of the whole plan answers every atom. An atom that such
+    /// a change set has no answer for was left out by no selection, so the
+    /// screen does not say that it was.
+    #[test]
+    fn an_atom_a_change_set_of_the_whole_plan_does_not_answer_is_not_called_left_out() {
+        let answers = vec![AtomAnswer::new(&atom_of("/a"), false, None)];
+        let whole = ChangeSet::new(answers.clone(), Vec::new());
+        assert!(Found::of(Some(&whole), &key("/b")).is_none());
+        assert!(matches!(
+            Found::of(Some(&whole), &key("/a")),
+            Some(Found::Answered(_))
+        ));
+
+        let selection = vec!["alpha".parse().expect("a path")];
+        let part = ChangeSet::of_selection(selection, answers, Vec::new());
+        assert!(matches!(
+            Found::of(Some(&part), &key("/b")),
+            Some(Found::LeftOut)
+        ));
+    }
+
+    /// The preview of a selection covers a part of the plan: the atoms its
+    /// names name and those pulled in for them. An atom it leaves out is
+    /// never probed. Once the change set is in, its row says that it is
+    /// left out, and so does its detail: it is not shown as one that waits
+    /// for its probe.
+    #[test]
+    fn an_atom_the_selection_leaves_out_is_shown_as_left_out() {
+        let tree = PlanTree::Branch {
+            meta: PlanMeta::default(),
+            children: vec![
+                item_branch(
+                    "alpha",
+                    Vec::new(),
+                    vec![resource_leaf("/a/1"), resource_leaf("/a/2")],
+                ),
+                item_branch("beta", Vec::new(), vec![resource_leaf("/b/1")]),
+                item_branch("gamma", Vec::new(), vec![resource_leaf("/c/1")]),
+            ],
+        };
+        // `beta` is selected, and its file requires `/a/1`.
+        let selection = vec!["beta".parse().expect("a path")];
+        let change_set = ChangeSet::of_selection(
+            selection.clone(),
+            vec![
+                AtomAnswer {
+                    pulled_in: true,
+                    ..AtomAnswer::new(&atom_of("/a/1"), false, None)
+                },
+                AtomAnswer::new(&atom_of("/b/1"), false, Some(write_of("/b/1"))),
+            ],
+            Vec::new(),
+        );
+        let epochs = [("/a/1", 0), ("/a/2", 0), ("/b/1", 1), ("/c/1", 0)];
+        let mut events = preview_begins(selection, tree, epochs);
+        events.extend(probed("/a/1", None));
+        events.extend(probed("/b/1", Some(write_of("/b/1"))));
+        events.extend(preview_ends(change_set));
+
+        let mut app = app_after_preview(events);
+        let screen = draw_screen(&mut app);
+
+        assert!(
+            screen.contains("selection: beta: 1 atom(s) selected and 1 pulled in, of the plan's 4"),
+            "what the selection covers:\n{screen}"
+        );
+        let waiting = Badge::Planned.glyph();
+        for left_out in ["FilePresent(/a/2)", "FilePresent(/c/1)"] {
+            let row = row_of(&screen, left_out);
+            assert!(row.contains("left out"), "{left_out} is left out: {row}");
+            assert!(!row.contains(waiting), "{left_out} does not wait: {row}");
+        }
+        // An item none of whose atoms is covered does not wait either.
+        let item = row_of(&screen, "▼ gamma");
+        assert!(!item.contains(waiting), "gamma does not wait: {item}");
+        // An atom that is covered says how.
+        let pulled_in = row_of(&screen, "FilePresent(/a/1)");
+        assert!(
+            pulled_in.contains("would not change, pulled in"),
+            "{pulled_in}"
+        );
+        let selected = row_of(&screen, "FilePresent(/b/1)");
+        assert!(selected.contains("would change: added"), "{selected}");
+
+        app.tree.selected = app.app_view.index_of_atom(&key("/a/2"));
+        let screen = draw_screen(&mut app);
+        assert!(
+            screen.contains("preview: left out"),
+            "the atom's detail:\n{screen}"
+        );
+        assert!(
+            screen.contains("Left out (the selection does not cover it)"),
+            "the atom's detail:\n{screen}"
+        );
+        assert!(!screen.contains("Planned (not started)"), "{screen}");
+    }
+
+    /// Ctrl-C ends the terminal UI, as `q` does. The terminal is in raw
+    /// mode, so the key raises no signal and is read as any other. It ends
+    /// the UI where `q` is a letter too, in the filter's prompt. Any other
+    /// key pressed with Ctrl is still dropped.
+    #[test]
+    fn ctrl_c_ends_the_terminal_ui_as_q_does() {
+        let ctrl = |key: char| Event::Key(KeyEvent::new(KeyCode::Char(key), KeyModifiers::CONTROL));
+        let on = |page: UiPage| {
+            let mut app = TuiApp::new("test".into());
+            app.page = page;
+            app
+        };
+
+        for page in [UiPage::Tree, UiPage::Epochs, UiPage::Stderr] {
+            let q = on(page).handle_event(key_event(KeyCode::Char('q')));
+            assert!(q.unwrap(), "q ends the UI on {page:?}");
+            let ctrl_c = on(page).handle_event(ctrl('c'));
+            assert!(ctrl_c.unwrap(), "Ctrl-C ends the UI on {page:?}");
+            let ctrl_q = on(page).handle_event(ctrl('q'));
+            assert!(!ctrl_q.unwrap(), "Ctrl-Q is dropped on {page:?}");
+            let c = on(page).handle_event(key_event(KeyCode::Char('c')));
+            assert!(!c.unwrap(), "c alone ends nothing on {page:?}");
+        }
+
+        let mut help = on(UiPage::Tree);
+        help.show_help = true;
+        assert!(help.handle_event(ctrl('c')).unwrap(), "under the help");
+
+        let mut filter = on(UiPage::Tree);
+        filter.tree.filter_editing = true;
+        let q = filter.handle_event(key_event(KeyCode::Char('q')));
+        assert!(!q.unwrap(), "q is a letter of the filter");
+        assert_eq!(filter.tree.filter, "q");
+        assert!(filter.handle_event(ctrl('c')).unwrap(), "in the filter");
     }
 }

@@ -11,8 +11,8 @@ use std::future::Future;
 use std::pin::Pin;
 
 use lusid_apply_stdio::{
-    Answer, AppUpdate, AppView, ChangeKind, ChangeSet, LeafState, Phase, RunEnding, RunErrorKind,
-    StreamError, StreamReader, Unapproved,
+    Answer, AppUpdate, AppView, ChangeKind, ChangeSet, FiredHandler, LeafState, Phase, RunEnding,
+    RunErrorKind, StreamError, StreamReader, Unapproved,
 };
 use lusid_plan::SelectionName;
 use lusid_render::Render;
@@ -254,21 +254,14 @@ pub(crate) fn digest(update: &AppUpdate, app: &AppView) -> Option<String> {
 /// which is covered because a selected atom requires it, and such an atom
 /// that would not change has a `[pulled in]` line, at its key's place.
 fn change_set_lines(change_set: &ChangeSet, app: &AppView) -> String {
-    let answers = change_set.answers();
-    let handlers = change_set.handlers();
-    let unknown = match change_set.count_unknown() {
-        0 => String::new(),
-        n => format!(" {n} unknown,"),
-    };
     let mut lines = vec![format!(
-        "[change set] {}: {} of {} atom(s) would change,{unknown} {} handler(s) would fire",
+        "[change set] {}: {}",
         change_set.digest(),
-        change_set.count_changes(),
-        answers.len(),
-        handlers.len(),
+        counts(change_set)
     )];
-    lines.extend(selection_line(change_set, app));
-    for answer in answers {
+    let covers = covers(change_set, app);
+    lines.extend(covers.map(|covers| format!("[selection] {covers}")));
+    for answer in change_set.answers() {
         let (kind, change) = match &answer.answer {
             Answer::NoChange {} => {
                 if answer.pulled_in {
@@ -289,11 +282,7 @@ fn change_set_lines(change_set: &ChangeSet, app: &AppView) -> String {
                 continue;
             }
         };
-        let kind = match kind {
-            ChangeKind::Added => "added",
-            ChangeKind::Removed => "removed",
-            ChangeKind::Modified => "modified",
-        };
+        let kind = kind_of_change(*kind);
         let follows = if answer.follows_a_change {
             ", follows a change"
         } else {
@@ -306,12 +295,7 @@ fn change_set_lines(change_set: &ChangeSet, app: &AppView) -> String {
             change.render().to_plain_string()
         ));
     }
-    for handler in handlers {
-        let operations: Vec<String> = handler
-            .operations
-            .iter()
-            .map(|operation| operation.render().to_plain_string())
-            .collect();
+    for handler in change_set.handlers() {
         let atoms: Vec<String> = handler
             .atoms
             .iter()
@@ -320,16 +304,35 @@ fn change_set_lines(change_set: &ChangeSet, app: &AppView) -> String {
         lines.push(format!(
             "[would fire] {}: {}, on a change of {}",
             handler.item,
-            operations.join(", "),
+            operations_of(handler),
             atoms.join(", ")
         ));
     }
     lines.join("\n")
 }
 
-/// The `[selection]` line of the change set of a selection, and `None` for
-/// a change set of the whole plan.
-fn selection_line(change_set: &ChangeSet, app: &AppView) -> Option<String> {
+/// What a change set found, as its `[change set]` line counts it after the
+/// digest, and as the terminal UI does: how many of the atoms it covers
+/// would change, how many are unknown where one is, and how many plan
+/// items would run their handlers.
+pub(super) fn counts(change_set: &ChangeSet) -> String {
+    let unknown = match change_set.count_unknown() {
+        0 => String::new(),
+        n => format!(" {n} unknown,"),
+    };
+    format!(
+        "{} of {} atom(s) would change,{unknown} {} handler(s) would fire",
+        change_set.count_changes(),
+        change_set.answers().len(),
+        change_set.handlers().len(),
+    )
+}
+
+/// What the change set of a selection covers, as its `[selection]` line
+/// says it, and as the terminal UI does: the selection's names, how many
+/// atoms they name, how many were pulled in, and how many atoms the plan
+/// has. `None` for a change set of the whole plan.
+pub(super) fn covers(change_set: &ChangeSet, app: &AppView) -> Option<String> {
     let selection = change_set.selection();
     if selection.is_empty() {
         return None;
@@ -342,10 +345,31 @@ fn selection_line(change_set: &ChangeSet, app: &AppView) -> Option<String> {
         None => String::new(),
     };
     Some(format!(
-        "[selection] {}: {} atom(s) selected and {pulled_in} pulled in{of_the_plan}",
+        "{}: {} atom(s) selected and {pulled_in} pulled in{of_the_plan}",
         names.join(", "),
         answers.len() - pulled_in,
     ))
+}
+
+/// The kind of a change in a word, as a `[would change]` line and the
+/// terminal UI give it.
+pub(super) fn kind_of_change(kind: ChangeKind) -> &'static str {
+    match kind {
+        ChangeKind::Added => "added",
+        ChangeKind::Removed => "removed",
+        ChangeKind::Modified => "modified",
+    }
+}
+
+/// The operations of a handler that would fire, as the plan declares
+/// them, as a `[would fire]` line and the terminal UI give them.
+pub(super) fn operations_of(handler: &FiredHandler) -> String {
+    let operations: Vec<String> = handler
+        .operations
+        .iter()
+        .map(|operation| operation.render().to_plain_string())
+        .collect();
+    operations.join(", ")
 }
 
 /// The `[failed]` line for the atom whose probe ended the run, as

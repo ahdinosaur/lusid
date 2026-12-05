@@ -7,7 +7,7 @@ User-facing CLI. Reads `lusid.toml`, spawns the [`lusid-apply`](../lusid-apply) 
 - `machines list` - table of machines from `lusid.toml`, or a JSON array under `--json`.
 - `check [<machine>]` - say whether each machine's plan is sound, or one machine's, with no machine reached. The plan is read in this process, as far as a parse goes, with the `hostname`, `arch`, `os` and `user` its entry declares as its `system`. A line for each machine on stdout, or one JSON object under `--json`, and exit `1` where a plan has a mistake.
 - `preview <machine>` and `apply <machine>` - the verb, then the machine's id. How the machine is reached is read from its entry: over SSH where the entry has a `remote`, and on this machine where it has none. `--dev` rehearses in the machine's dev VM in place of it, a QEMU VM [`lusid-vm`](../vm) brings up. Each takes `--select <name>` and `--json`, and `apply` takes `--yes` and `--change-set <file>` too.
-- `preview <machine>` shows what the plan would change on the machine, with a digest, and changes nothing a plan manages. A plain log on stderr, or the worker's stream under `--json`.
+- `preview <machine>` shows what the plan would change on the machine, with a digest, and changes nothing a plan manages. The TUI on a terminal, a plain log on stderr with none or under `--no-tui`, or the worker's stream under `--json`.
 - `apply <machine> --change-set <file>` applies exactly the change set in the stream a `preview --json` wrote, with no `--yes`, and no prompt but for a change the preview could not know, which the TUI asks about.
 - `--select <name>`, on `apply` and `preview`, covers a part of the plan: the atoms a key or a path selects, and every atom those require.
 - `ssh <machine>` - a shell on the machine over SSH, for an entry with a `remote = { host = "..." }` block, or in its dev VM under `--dev`. An entry with no `remote` is this machine, and is refused.
@@ -23,6 +23,18 @@ lusid CLI ──spawn──> lusid-apply ──stdout: AppUpdate JSON──> TUI
 `check` is the one command that starts no worker: it calls [`lusid_apply::check`](../lusid-apply/README.md#check) in this process ([`src/check.rs`](./src/check.rs)), which reads a plan and writes no stream.
 
 `lusid-apply` ships the structured domain types ([`ResourceParams`](../resource), [`Resource`](../resource), [`Operation`](../operation), …) on the wire; the TUI folds them into [`AppView`](../apply-stdio) and lowers them to ratatui text through [`lusid-render`](../render).
+
+### A preview's screen
+
+The TUI draws a preview on the pages it draws an apply on. What it adds, it reads from the change set the fold keeps (`AppView::change_set`), so it is there once the preview's last event before the final one is folded:
+
+- A pane above the pages: the digest, the counts, that nothing was changed, and what a selection covers. The counts and the selection are the plain log's words (`counts` and `covers` in [`src/tui/plain.rs`](./src/tui/plain.rs)).
+- An atom's answer before its label on its row of the tree, and in its detail. An atom the change set has no answer for is one its selection leaves out, and is shown as `left out`, with a badge of its own.
+- `would fire`, with the operations, on the row of each plan item whose handlers would fire.
+- The header reads `preview ended`, with how many atoms would change and how many are unknown.
+- When the change set comes, follow-mode ends and the selection goes back to the top of the tree.
+
+[The CLI reference](../docs/reference/cli.md#preview) says what a person sees.
 
 ## Reaching a machine
 

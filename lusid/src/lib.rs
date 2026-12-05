@@ -107,8 +107,8 @@ pub struct Cli {
 
     /// Skip the ratatui TUI even when stdout is a terminal. Emits a line-
     /// buffered digest to stderr instead. Always implied when stdout is not
-    /// a terminal (CI, pipes, redirects), and for a `preview`, which draws
-    /// no TUI. A command under `--json` does neither.
+    /// a terminal (CI, pipes, redirects). A command under `--json` does
+    /// neither.
     #[arg(long = "no-tui", env = "LUSID_NO_TUI", global = true)]
     pub no_tui: bool,
 }
@@ -566,10 +566,11 @@ enum Renderer<'events, Out> {
 }
 
 impl Renderer<'static, tokio::io::Stdout> {
-    /// `--json` asks for the stream itself, whatever stdout is. Without it
-    /// the TUI is drawn only when the operator did not opt out and stdout
-    /// is a real terminal, so that a pipe never gets ratatui's escape
-    /// sequences.
+    /// The renderer of a `preview`'s run or an `apply`'s, which pick
+    /// alike. `--json` asks for the stream itself, whatever stdout is.
+    /// Without it the TUI is drawn only when the operator did not opt out
+    /// and stdout is a real terminal, so that a pipe never gets ratatui's
+    /// escape sequences.
     fn pick(json: bool, no_tui: bool, stdout_is_tty: bool) -> Self {
         if json {
             Renderer::Json(tokio::io::stdout())
@@ -597,15 +598,6 @@ pub async fn run(cli: Cli, config: Config) -> Result<(), AppError> {
     };
     let no_tui = cli.no_tui;
     let pick = |output: OutputArgs| Renderer::pick(output.json, no_tui, is_tty_stdout());
-    // The terminal UI has no flow over a preview, so a preview's changes
-    // are a plain log on a terminal too.
-    let pick_for_preview = |output: OutputArgs| {
-        if output.json {
-            Renderer::Json(tokio::io::stdout())
-        } else {
-            Renderer::Plain
-        }
-    };
     match cli.command {
         Cmd::Check { machine_id, json } => cmd_check(config, machine_id, secrets_dir, json).await,
         Cmd::Preview {
@@ -624,7 +616,7 @@ pub async fn run(cli: Cli, config: Config) -> Result<(), AppError> {
                 secrets_dir,
                 identity_path,
                 mode,
-                pick_for_preview(output),
+                pick(output),
             )
             .await
         }
@@ -2017,6 +2009,17 @@ mod tests {
     /// only a placeholder.
     const PLAIN: Renderer<tokio::io::Sink> = Renderer::Plain;
 
+    /// A renderer's name, for a table of cases.
+    fn name_of<Out>(renderer: &Renderer<'_, Out>) -> &'static str {
+        match renderer {
+            Renderer::Tui => "tui",
+            Renderer::Plain => "plain",
+            Renderer::Json(_) => "json",
+            // No flag picks it: a caller inside `lusid` asks for it.
+            Renderer::Events(_) => "events",
+        }
+    }
+
     #[test]
     fn json_flag_picks_the_pass_through_whatever_stdout_is() {
         // (--json, --no-tui, stdout is a terminal), then the renderer.
@@ -2031,17 +2034,40 @@ mod tests {
             ((false, true, false), "plain"),
         ];
         for ((json, no_tui, stdout_is_tty), expected) in cases {
-            let picked = match Renderer::pick(json, no_tui, stdout_is_tty) {
-                Renderer::Tui => "tui",
-                Renderer::Plain => "plain",
-                Renderer::Json(_) => "json",
-                // No flag picks it: a caller inside `lusid` asks for it.
-                Renderer::Events(_) => "events",
-            };
+            let picked = name_of(&Renderer::pick(json, no_tui, stdout_is_tty));
             assert_eq!(
                 picked, expected,
                 "--json {json}, --no-tui {no_tui}, a terminal {stdout_is_tty}"
             );
+        }
+    }
+
+    /// A preview on a terminal is given the terminal UI, and the plain log
+    /// where stdout is no terminal or the command line holds `--no-tui`.
+    /// Under `--json` it is given neither. Each case is a command line as
+    /// `lusid` reads it. `--no-tui` is taken from the line and not from
+    /// what is read, since `LUSID_NO_TUI` in the shell that runs the test
+    /// sets it too.
+    #[test]
+    fn a_preview_on_a_terminal_is_given_the_terminal_ui_and_the_plain_log_otherwise() {
+        // The command line, whether stdout is a terminal, then the renderer.
+        let cases: [(&[&str], bool, &str); 6] = [
+            (&["lusid", "preview", "web"], true, "tui"),
+            (&["lusid", "preview", "web", "--dev"], true, "tui"),
+            (&["lusid", "preview", "web"], false, "plain"),
+            (&["lusid", "--no-tui", "preview", "web"], true, "plain"),
+            (&["lusid", "preview", "web", "--json"], true, "json"),
+            (&["lusid", "preview", "web", "--json"], false, "json"),
+        ];
+        for (line, stdout_is_tty, expected) in cases {
+            let cli = Cli::try_parse_from(line).expect("the command line reads");
+            let Cmd::Preview { output, .. } = cli.command else {
+                panic!("{line:?} is a preview");
+            };
+            let no_tui = line.contains(&"--no-tui");
+            assert!(cli.no_tui || !no_tui, "{line:?} holds --no-tui");
+            let picked = name_of(&Renderer::pick(output.json, no_tui, stdout_is_tty));
+            assert_eq!(picked, expected, "{line:?}, a terminal {stdout_is_tty}");
         }
     }
 
