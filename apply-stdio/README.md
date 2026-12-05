@@ -418,8 +418,8 @@ line as `NotAnEvent`.
 
 ## AppView
 
-A per-leaf state machine over the atoms tree, plus the operations apply
-pane. Each resource atom advances through `Planned -> Probing -> Probed ->
+A per-leaf state machine over the atoms tree, plus the operations each op
+epoch applies. Each resource atom advances through `Planned -> Probing -> Probed ->
 NoChange | Changed { ops: None } -> Changed { ops: Some } -> Failed`;
 per-leaf events trigger transitions and invalid (state, event) pairs return
 `AppViewError::InvalidLeafTransition`. `Failed` is terminal and only
@@ -458,6 +458,8 @@ operations) of the leaf states, built on demand by
 [`AppView::resources_view`](src/lib.rs) and friends. Each projection is a
 `ProjectedTree<T>` over the structured payload `T`; the TUI lowers nodes to
 ratatui text by calling `lusid_render::Render::render`.
+
+The view holds nothing of a screen. The epoch the TUI asks to confirm, the atom and the operation its follow-mode goes to, and whether follow-mode has armed are the TUI's own, read from each event beside the fold.
 
 `AppView::change_set` holds a preview's change set once `ChangeSet` is
 folded, and nothing in any other run. The view refuses a change set that

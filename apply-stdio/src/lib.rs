@@ -956,10 +956,12 @@ pub enum PipelineProgress {
     Done,
 }
 
-/// TUI state. Per-leaf lifecycle lives in `resources`; the four per-stage
-/// projections (resources / resource_states / resource_changes / operations_tree)
-/// are produced from it on demand. `operations_epochs` is the live apply
-/// pane, untouched by the projection.
+/// A run's view, folded from its events, which every reader of a run
+/// shares. It holds nothing of a screen. Per-leaf lifecycle lives in
+/// `resources`; the four per-stage projections (resources /
+/// resource_states / resource_changes / operations_tree) are produced from
+/// it on demand. `operations_epochs` holds each op epoch's operations as
+/// they are applied, untouched by the projection.
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct AppView {
     pub resource_params: Option<ProjectedTree<ResourceParams>>,
@@ -994,26 +996,6 @@ pub struct AppView {
     /// end, so `None` is a run still going or one that ended with no final
     /// event, which the consumer tells apart.
     pub ending: Option<RunEnding>,
-    /// Set to `Some((resource_epoch, summary))` on each
-    /// [`AppUpdate::EpochReady`] and cleared the next time the producer makes
-    /// progress for that epoch (the next `OperationsApplyEpochAdded`, or
-    /// `RunEnded`). Consumers consult this to show the confirm prompt.
-    pub pending_epoch: Option<(usize, EpochSummary)>,
-    /// Most recent atom (leaf arena index) touched by a probe/result event.
-    /// Updated by transitions to `Probing`, `Probed`, and `Changed` so
-    /// follow-mode can track which atom the producer is working on.
-    /// `NoChange` transitions are skipped - those produce no operator-facing
-    /// activity worth following to.
-    pub last_activity_atom: Option<usize>,
-    /// Most recent op (epoch_index, op_index) touched by an `OperationApply*`
-    /// event. Follow-mode pins selection here on the Epochs page so the
-    /// running op is always on screen.
-    pub last_activity_op: Option<(usize, usize)>,
-    /// Latch flipped to `true` on the first transition that enters `Probing`.
-    /// The TUI checks pre/post around `update` to detect the one-shot edge and
-    /// arms follow-mode exactly once. Stays `true` for the rest of the apply
-    /// (we never re-arm, even if the operator turns follow back off).
-    pub auto_follow_armed: bool,
     /// Monotonic counter stamped on each successful `OperationsNode` event
     /// so the operations projection can splice in arrival order.
     ops_seq_counter: u64,
@@ -1180,36 +1162,16 @@ impl AppView {
                     self.operation_epoch_meta.len(),
                     "operations_epochs and operation_epoch_meta must stay parallel",
                 );
-                // The acknowledged epoch is now running; drop the prompt
-                // state so the UI footer goes back to status-only.
-                if let Some((pending_epoch, _)) = &self.pending_epoch
-                    && *pending_epoch == resource_epoch
-                {
-                    self.pending_epoch = None;
-                }
             }
 
-            EpochReady {
-                resource_epoch,
-                summary,
-            } => {
-                // The producer emits at most one EpochReady per resource
-                // epoch, and only after the prior epoch has acked. If a
-                // second one lands while one is already pending, the
-                // protocol is desynced - flag it loudly in debug builds.
-                debug_assert!(
-                    self.pending_epoch.is_none(),
-                    "EpochReady for epoch {resource_epoch} arrived while {pending:?} was pending",
-                    pending = self.pending_epoch.as_ref().map(|(e, _)| e),
-                );
-                self.pending_epoch = Some((resource_epoch, summary));
-            }
+            // A reader that answers the ask keeps it, and the view holds
+            // none.
+            EpochReady { .. } => {}
 
             OperationApplyStart { index: (e, o) } => {
                 let op = self.op_mut(e, o)?;
                 op.is_complete = false;
                 op.error = None;
-                self.last_activity_op = Some((e, o));
             }
             OperationApplyStdout {
                 index: (e, o),
@@ -1218,16 +1180,14 @@ impl AppView {
                 // Bytes are not retained on the view: they flow straight
                 // through to consumers (the TUI's vt100 parser, the plain
                 // renderer's per-event digest). Touch the slot to validate
-                // the (e, o) index and update follow-mode tracking.
+                // the (e, o) index.
                 self.op_mut(e, o)?;
-                self.last_activity_op = Some((e, o));
             }
             OperationApplyStderr {
                 index: (e, o),
                 stderr: _,
             } => {
                 self.op_mut(e, o)?;
-                self.last_activity_op = Some((e, o));
             }
             OperationApplyComplete {
                 index: (e, o),
@@ -1236,7 +1196,6 @@ impl AppView {
                 let op = self.op_mut(e, o)?;
                 op.is_complete = true;
                 op.error = error;
-                self.last_activity_op = Some((e, o));
             }
 
             ResourceApplyFailed { atom, error } => {
@@ -1301,7 +1260,6 @@ impl AppView {
                 }
                 self.cut_unanswered_probes();
                 self.ending = Some(ending);
-                self.pending_epoch = None;
             }
         }
         Ok(self)
@@ -1327,9 +1285,7 @@ impl AppView {
 
     /// Apply a per-leaf transition to the atom that `event` names by its
     /// key, `atom`. The closure receives the current state and returns
-    /// either the next state or the rejection's state name. After a
-    /// successful transition, updates `last_activity_atom` for follow-mode
-    /// and arms `auto_follow_armed` on the first Probing entry.
+    /// either the next state or the rejection's state name.
     fn transition_leaf<F>(
         &mut self,
         event: &'static str,
@@ -1353,26 +1309,6 @@ impl AppView {
             atom: atom.clone(),
             state: name,
         })?;
-        // Follow-mode tracking: refresh `last_activity_atom` for operator-
-        // facing transitions. `NoChange` is intentionally skipped - the leaf
-        // resolved without anything happening, so there's no activity to
-        // follow.
-        match &next {
-            LeafState::Probing { .. } => {
-                self.last_activity_atom = Some(index);
-                self.auto_follow_armed = true;
-            }
-            LeafState::Probed { .. }
-            | LeafState::Changed { .. }
-            | LeafState::Failed { .. }
-            | LeafState::ProbeFailed { .. } => {
-                self.last_activity_atom = Some(index);
-            }
-            LeafState::Planned { .. }
-            | LeafState::NoChange { .. }
-            | LeafState::ProbeCut { .. }
-            | LeafState::Unknown { .. } => {}
-        }
         *state = next;
         Ok(())
     }
@@ -2459,7 +2395,6 @@ mod tests {
             other => panic!("expected ProbeFailed, got {other:?}"),
         }
         assert_eq!(probing_leaves(&v), 0);
-        assert_eq!(v.last_activity_atom, Some(1), "follow-mode goes to it");
         assert_eq!(v.changed_count(), 0, "a failed probe computed no change");
     }
 
@@ -3129,89 +3064,6 @@ mod tests {
     }
 
     #[test]
-    fn epoch_ready_sets_pending_until_first_op_for_that_epoch() {
-        let summary = EpochSummary {
-            atoms_total: 2,
-            atoms_changed: 1,
-            handlers_pending: 0,
-            change_labels: vec![change_label("/etc/foo")],
-            truncated_count: 0,
-        };
-        let v = AppView::default()
-            .update(AppUpdate::EpochReady {
-                resource_epoch: 0,
-                summary: summary.clone(),
-            })
-            .unwrap();
-        let pending = v.pending_epoch.as_ref().expect("pending set");
-        assert_eq!(pending.0, 0);
-        assert_eq!(pending.1.atoms_changed, 1);
-
-        // First op for the same resource_epoch clears the prompt state.
-        let v = v
-            .update(AppUpdate::OperationsApplyEpochAdded {
-                epoch_index: 0,
-                resource_epoch: 0,
-                phase: Phase::Change,
-                operations: vec![command_op("op")],
-            })
-            .unwrap();
-        assert!(v.pending_epoch.is_none(), "running clears the prompt");
-    }
-
-    /// An op event for a *different* resource_epoch (rare: empty epoch
-    /// pre-ack landed between EpochReady and the matching epoch) must not
-    /// clear the prompt. Otherwise the user would see "ready" disappear
-    /// without acking the right epoch.
-    #[test]
-    fn epoch_ready_pending_survives_op_for_other_epoch() {
-        let summary = EpochSummary {
-            atoms_total: 1,
-            atoms_changed: 1,
-            handlers_pending: 0,
-            change_labels: vec![],
-            truncated_count: 0,
-        };
-        let v = AppView::default()
-            .update(AppUpdate::EpochReady {
-                resource_epoch: 2,
-                summary,
-            })
-            .unwrap()
-            .update(AppUpdate::OperationsApplyEpochAdded {
-                epoch_index: 0,
-                resource_epoch: 1,
-                phase: Phase::Change,
-                operations: vec![command_op("op")],
-            })
-            .unwrap();
-        assert!(v.pending_epoch.is_some());
-        assert_eq!(v.pending_epoch.as_ref().unwrap().0, 2);
-    }
-
-    #[test]
-    fn run_ended_clears_pending() {
-        let summary = EpochSummary {
-            atoms_total: 1,
-            atoms_changed: 1,
-            handlers_pending: 0,
-            change_labels: vec![],
-            truncated_count: 0,
-        };
-        let v = AppView::default()
-            .update(AppUpdate::EpochReady {
-                resource_epoch: 0,
-                summary,
-            })
-            .unwrap()
-            .update(AppUpdate::RunEnded(RunEnding::Aborted {
-                resource_epoch: 0,
-            }))
-            .unwrap();
-        assert!(v.pending_epoch.is_none());
-    }
-
-    #[test]
     fn ack_action_round_trips_through_envelope() {
         let apply_line = serde_json::to_string(&AckAction::Apply).unwrap();
         assert_eq!(apply_line, r#"{"action":"apply"}"#);
@@ -3260,106 +3112,6 @@ mod tests {
 
         // Original view's parallel-vec invariant is untouched.
         assert_eq!(v.operations_epochs.len(), v.operation_epoch_meta.len());
-    }
-
-    /// `last_activity_atom` advances on probe/result transitions but stays put
-    /// when a leaf resolves to `NoChange` (operators don't follow to a
-    /// "nothing happened" terminal).
-    #[test]
-    fn last_activity_atom_tracks_probing_probed_changed_skips_no_change() {
-        let v = app_view_with_two_leaves();
-        assert!(v.last_activity_atom.is_none());
-
-        // ResourceStatesNodeStart drives Planned -> Probing for leaf 1.
-        let v = v
-            .update(AppUpdate::ResourceStatesNodeStart { atom: key("/a") })
-            .unwrap();
-        assert_eq!(v.last_activity_atom, Some(1));
-
-        let v = v
-            .update(AppUpdate::ResourceStatesNodeComplete {
-                atom: key("/a"),
-                state: file_state(),
-            })
-            .unwrap();
-        assert_eq!(v.last_activity_atom, Some(1));
-
-        let v = v
-            .update(AppUpdate::ResourceChangesNode {
-                atom: key("/a"),
-                change: Some(apt_change()),
-            })
-            .unwrap();
-        assert_eq!(v.last_activity_atom, Some(1));
-
-        // Move on to leaf 2; resolve it to NoChange. last_activity_atom
-        // shifts on Probing (2) and Probed (still 2), but does NOT shift on
-        // the terminal NoChange.
-        let v = v
-            .update(AppUpdate::ResourceStatesNodeStart { atom: key("/b") })
-            .unwrap();
-        assert_eq!(v.last_activity_atom, Some(2));
-        let v = v
-            .update(AppUpdate::ResourceStatesNodeComplete {
-                atom: key("/b"),
-                state: file_state(),
-            })
-            .unwrap();
-        assert_eq!(v.last_activity_atom, Some(2));
-        let v = v
-            .update(AppUpdate::ResourceChangesNode {
-                atom: key("/b"),
-                change: None,
-            })
-            .unwrap();
-        // NoChange must not advance the pointer past its prior position;
-        // since we're at 2 already this just asserts it didn't get cleared
-        // or reset.
-        assert_eq!(v.last_activity_atom, Some(2));
-    }
-
-    /// `last_activity_op` updates on every op lifecycle event so follow-mode
-    /// can pin selection to the running op on the Epochs page.
-    #[test]
-    fn last_activity_op_tracks_every_op_lifecycle_event() {
-        let v = app_view_with_two_leaves()
-            .update(AppUpdate::OperationsApplyEpochAdded {
-                epoch_index: 0,
-                resource_epoch: 0,
-                phase: Phase::Change,
-                operations: vec![command_op("op-a"), command_op("op-b")],
-            })
-            .unwrap();
-        assert!(v.last_activity_op.is_none());
-
-        let v = v
-            .update(AppUpdate::OperationApplyStart { index: (0, 0) })
-            .unwrap();
-        assert_eq!(v.last_activity_op, Some((0, 0)));
-
-        let v = v
-            .update(AppUpdate::OperationApplyStdout {
-                index: (0, 0),
-                stdout: b"line".to_vec(),
-            })
-            .unwrap();
-        assert_eq!(v.last_activity_op, Some((0, 0)));
-
-        let v = v
-            .update(AppUpdate::OperationApplyStderr {
-                index: (0, 1),
-                stderr: b"warn".to_vec(),
-            })
-            .unwrap();
-        assert_eq!(v.last_activity_op, Some((0, 1)));
-
-        let v = v
-            .update(AppUpdate::OperationApplyComplete {
-                index: (0, 0),
-                error: None,
-            })
-            .unwrap();
-        assert_eq!(v.last_activity_op, Some((0, 0)));
     }
 
     /// `changed_count` counts only `Changed` leaves; other states (Planned,
@@ -3580,54 +3332,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn failed_leaf_updates_last_activity_atom() {
-        let v = advance_to_changed_with_ops(app_view_with_two_leaves(), "/a");
-        // Wipe the activity recorded by earlier transitions so this
-        // assertion is unambiguous about which event refreshed it.
-        let v = AppView {
-            last_activity_atom: None,
-            ..v
-        };
-        let v = v
-            .update(AppUpdate::ResourceApplyFailed {
-                atom: key("/a"),
-                error: "boom".into(),
-            })
-            .unwrap();
-        assert_eq!(v.last_activity_atom, Some(1));
-    }
-
-    /// `auto_follow_armed` flips on the first Probing transition and stays
-    /// `true` forever after. The TUI uses a pre/post check around `update`
-    /// to detect the one-shot edge.
-    #[test]
-    fn auto_follow_armed_flips_on_first_probing_only() {
-        let v = app_view_with_two_leaves();
-        assert!(!v.auto_follow_armed, "starts disarmed");
-
-        let v = v
-            .update(AppUpdate::ResourceStatesNodeStart { atom: key("/a") })
-            .unwrap();
-        assert!(v.auto_follow_armed, "armed on first Probing");
-
-        // A second Probing keeps the flag on; the flag never falls back.
-        let v = v
-            .update(AppUpdate::ResourceStatesNodeComplete {
-                atom: key("/a"),
-                state: file_state(),
-            })
-            .unwrap()
-            .update(AppUpdate::ResourceChangesNode {
-                atom: key("/a"),
-                change: None,
-            })
-            .unwrap()
-            .update(AppUpdate::ResourceStatesNodeStart { atom: key("/b") })
-            .unwrap();
-        assert!(v.auto_follow_armed, "stays armed after second Probing");
-    }
-
     /// The base64 adapter must round-trip arbitrary bytes verbatim - ANSI
     /// escape sequences in particular, since the whole point of swapping
     /// the wire from `String` to `Vec<u8>` was to preserve them.
@@ -3646,11 +3350,10 @@ mod tests {
         }
     }
 
-    /// Folding `OperationApplyStdout`/`Stderr` validates the slot index and
-    /// updates `last_activity_op`, but does not retain the bytes on the
-    /// view (consumers stream them).
+    /// Folding `OperationApplyStdout`/`Stderr` validates the slot index,
+    /// but does not retain the bytes on the view (consumers stream them).
     #[test]
-    fn stdout_event_validates_slot_and_advances_activity() {
+    fn stdout_event_validates_its_slot() {
         let v = app_view_with_two_leaves()
             .update(AppUpdate::OperationsApplyEpochAdded {
                 epoch_index: 0,
@@ -3664,7 +3367,6 @@ mod tests {
                 stdout: b"hello".to_vec(),
             })
             .unwrap();
-        assert_eq!(v.last_activity_op, Some((0, 0)));
         // An event targeting a slot that doesn't exist is rejected.
         let err = v
             .update(AppUpdate::OperationApplyStderr {

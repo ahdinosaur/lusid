@@ -47,8 +47,8 @@ use std::pin::Pin;
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use lusid_apply_stdio::{
-    AckAction, AppUpdate, AppView, AppViewError, LeafState, OperationView, Phase, ResourcesNode,
-    RunEnding, RunErrorKind, StreamError, StreamReader,
+    AckAction, AppUpdate, AppView, AppViewError, EpochSummary, LeafState, OperationView, Phase,
+    ResourcesNode, RunEnding, RunError, RunErrorKind, StreamError, StreamReader,
 };
 use lusid_cmd::CommandError;
 use lusid_plan::{PlanMeta, PlanNodeId, PlanPath};
@@ -533,6 +533,28 @@ struct TuiApp {
     /// Any navigation key disables it so the operator stays in control.
     follow: bool,
 
+    /// The epoch the worker asks to apply, with what it would do. Set on
+    /// each `EpochReady`, and cleared when that epoch makes progress (its
+    /// next `OperationsApplyEpochAdded`), when the run ends, or when the
+    /// operator answers. The confirm prompt shows while it is set.
+    pending_epoch: Option<(usize, EpochSummary)>,
+
+    /// The leaf arena index of the atom the worker last moved to `Probing`,
+    /// `Probed`, `Changed` (its change, then its operations), `Failed` or
+    /// `ProbeFailed`, which follow-mode selects. An atom that resolves to `NoChange` has nothing to follow
+    /// to, and leaves it where it was.
+    last_activity_atom: Option<usize>,
+
+    /// The (epoch_index, op_index) of the operation an `OperationApply*`
+    /// event last named. Follow-mode selects it on the Epochs page, so the
+    /// running op is always on screen.
+    last_activity_op: Option<(usize, usize)>,
+
+    /// Set on the first probe of the run, which arms `follow` once. Never
+    /// cleared, so a later probe does not arm it again after the operator
+    /// turned follow off.
+    auto_follow_armed: bool,
+
     /// One terminal emulator per operation, keyed on (epoch_index, op_index).
     /// Both stdout and stderr feed into the same parser so writes interleave
     /// in wire-arrival order (close to true write order). Created lazily on
@@ -566,6 +588,10 @@ impl TuiApp {
             pending_ack: None,
             show_help: false,
             follow: false,
+            pending_epoch: None,
+            last_activity_atom: None,
+            last_activity_op: None,
+            auto_follow_armed: false,
             op_terminals: HashMap::new(),
         }
     }
@@ -586,38 +612,101 @@ impl TuiApp {
         self.reader.end()
     }
 
+    /// Read one event: keep what the screen needs of it beside the fold,
+    /// then fold it into `app_view`.
+    ///
+    /// What is kept is read before the fold takes the event. A fold that
+    /// refuses an event ends the TUI, so nothing kept of one it refuses is
+    /// drawn.
     fn apply_update(&mut self, update: AppUpdate) -> Result<(), TuiError> {
-        // Mirror the wire fold into the per-op terminal map before handing
-        // the update over to AppView. The terminal map lives on the TUI
-        // (not on AppView) because `vt100::Parser` is neither Clone nor
-        // Serialize; this is the seam where we keep them in sync.
         match &update {
             AppUpdate::OperationApplyStart { index } => {
                 // A repeated `Start` for the same `(e, o)` resets the op
                 // pane: drop any prior parser so the next byte lands on a
                 // blank screen.
                 self.op_terminals.remove(index);
+                self.last_activity_op = Some(*index);
             }
             AppUpdate::OperationApplyStdout { index, stdout } => {
                 self.feed_op_terminal(*index, stdout, OutputStream::Stdout);
+                self.last_activity_op = Some(*index);
             }
             AppUpdate::OperationApplyStderr { index, stderr } => {
                 self.feed_op_terminal(*index, stderr, OutputStream::Stderr);
+                self.last_activity_op = Some(*index);
+            }
+            AppUpdate::OperationApplyComplete { index, .. } => {
+                self.last_activity_op = Some(*index);
+            }
+            AppUpdate::ResourceStatesNodeStart { atom } => {
+                self.atom_at_work(atom);
+                // Follow arms once, on the first probe: arming it again
+                // would turn it back on after the operator turned it off.
+                if !self.auto_follow_armed {
+                    self.auto_follow_armed = true;
+                    self.follow = true;
+                }
+            }
+            AppUpdate::ResourceStatesNodeComplete { atom, .. }
+            | AppUpdate::ResourceChangesNode {
+                atom,
+                change: Some(_),
+            }
+            | AppUpdate::OperationsNode { atom, .. }
+            | AppUpdate::ResourceApplyFailed { atom, .. } => {
+                self.atom_at_work(atom);
+            }
+            AppUpdate::EpochReady {
+                resource_epoch,
+                summary,
+            } => {
+                // The worker asks at most once per resource epoch, and only
+                // after the prior epoch was answered. A second ask while one
+                // is pending means the stream is out of step.
+                debug_assert!(
+                    self.pending_epoch.is_none(),
+                    "EpochReady for epoch {resource_epoch} arrived while {pending:?} was pending",
+                    pending = self.pending_epoch.as_ref().map(|(e, _)| e),
+                );
+                self.pending_epoch = Some((*resource_epoch, summary.clone()));
+            }
+            AppUpdate::OperationsApplyEpochAdded { resource_epoch, .. } => {
+                // The epoch asked about is running, so the footer goes back
+                // to the status. An op epoch of another resource epoch
+                // leaves the ask up.
+                if let Some((pending, _)) = &self.pending_epoch
+                    && pending == resource_epoch
+                {
+                    self.pending_epoch = None;
+                }
+            }
+            AppUpdate::RunEnded(ending) => {
+                if let RunEnding::Failed {
+                    error:
+                        RunError {
+                            kind: RunErrorKind::Probe { atom },
+                            ..
+                        },
+                } = ending
+                {
+                    self.atom_at_work(atom);
+                }
+                self.pending_epoch = None;
             }
             _ => {}
         }
 
-        // Detect the one-shot transition from disarmed to armed inside the
-        // wire update. The arm fires at most once per apply (the first
-        // Probing transition); subsequent re-arms would flap follow back on
-        // after the operator has explicitly disabled it.
-        let pre_armed = self.app_view.auto_follow_armed;
         let current = std::mem::take(&mut self.app_view);
         self.app_view = current.update(update)?;
-        if !pre_armed && self.app_view.auto_follow_armed {
-            self.follow = true;
-        }
         Ok(())
+    }
+
+    /// Follow-mode goes to the atom `atom` names, by its leaf's arena index.
+    /// A key the tree does not hold is one the fold refuses next.
+    fn atom_at_work(&mut self, atom: &AtomKey) {
+        if let Some(index) = self.app_view.index_of_atom(atom) {
+            self.last_activity_atom = Some(index);
+        }
     }
 
     /// Append one chunk of operation output into the per-op terminal
@@ -683,16 +772,16 @@ impl TuiApp {
         // the operator must never lose the ack channel while help is open.
         // Follow-mode is preserved across the ack so the cursor can track
         // the apply phase's ops as they stream in.
-        if self.app_view.pending_epoch.is_some() {
+        if self.pending_epoch.is_some() {
             match code {
                 KeyCode::Char('y') | KeyCode::Enter => {
                     self.pending_ack = Some(AckAction::Apply);
-                    self.app_view.pending_epoch = None;
+                    self.pending_epoch = None;
                     return Ok(false);
                 }
                 KeyCode::Esc => {
                     self.pending_ack = Some(AckAction::Abort);
-                    self.app_view.pending_epoch = None;
+                    self.pending_epoch = None;
                     return Ok(false);
                 }
                 _ => {}
@@ -1101,8 +1190,12 @@ impl TuiApp {
         }
     }
 
+    fn epochs_rows(&self) -> Vec<EpochsRow> {
+        build_epochs_rows(&self.app_view, self.pending_epoch.as_ref(), &self.epochs)
+    }
+
     fn epochs_move(&mut self, delta: i32) {
-        let rows = build_epochs_rows(&self.app_view, &self.epochs);
+        let rows = self.epochs_rows();
         if rows.is_empty() {
             self.epochs.selected = None;
             self.epochs.list_offset = 0;
@@ -1118,7 +1211,7 @@ impl TuiApp {
     }
 
     fn epochs_jump_first(&mut self) {
-        let rows = build_epochs_rows(&self.app_view, &self.epochs);
+        let rows = self.epochs_rows();
         if let Some(first) = rows
             .iter()
             .find(|r| !matches!(r.cursor, EpochsCursor::PendingPreview { .. }))
@@ -1128,7 +1221,7 @@ impl TuiApp {
     }
 
     fn epochs_jump_last(&mut self) {
-        let rows = build_epochs_rows(&self.app_view, &self.epochs);
+        let rows = self.epochs_rows();
         if let Some(last) = rows
             .iter()
             .rfind(|r| !matches!(r.cursor, EpochsCursor::PendingPreview { .. }))
@@ -1145,7 +1238,7 @@ impl TuiApp {
     /// Op rows whose badge resolves to Changed/Failed are included too.
     /// Surfaces a one-shot footer toast when no such row exists.
     fn epochs_jump_to_change(&mut self, forward: bool) {
-        let rows = build_epochs_rows(&self.app_view, &self.epochs);
+        let rows = self.epochs_rows();
         if rows.is_empty() {
             self.epochs.toast = Some("no more changes".into());
             return;
@@ -1179,7 +1272,7 @@ impl TuiApp {
     /// the same epoch (every row carries one), falling back to the first row.
     /// Mirrors [`TuiApp::clamp_tree_selection_to_visible`].
     fn clamp_epochs_selection_to_visible(&mut self) {
-        let rows = build_epochs_rows(&self.app_view, &self.epochs);
+        let rows = self.epochs_rows();
         if rows.is_empty() {
             self.epochs.selected = None;
             return;
@@ -1330,7 +1423,7 @@ fn draw_header(
         Span::raw(" · "),
         Span::raw(app.subcommand.clone()),
         Span::raw(" · "),
-        Span::raw(epoch_label(&app.app_view)),
+        Span::raw(epoch_label(&app.app_view, app.pending_epoch.as_ref())),
         Span::raw(" · "),
         Span::styled(status, status_style),
     ];
@@ -1362,13 +1455,13 @@ fn draw_header(
 
 /// 1-based "epoch K/N" indicator. `?/?` until `PipelineInfo` arrives so the
 /// strip doesn't bake a `0/?` placeholder into the operator's first frame.
-/// While an `EpochReady` is pending, `K` is the epoch the operator is being
+/// While `pending_epoch` is set, `K` is the epoch the operator is being
 /// asked to confirm (the one about to run); during apply, `K` is the resource
 /// epoch the most recently emitted op epoch belongs to (both phases report
 /// the same K). After the final event, `K = N` for a run that succeeded, and
 /// the epoch it stopped at for one that was aborted or needs approval. A
 /// failed run stays where it was.
-fn epoch_label(view: &AppView) -> String {
+fn epoch_label(view: &AppView, pending_epoch: Option<&(usize, EpochSummary)>) -> String {
     let Some(total) = view.resource_epochs_total() else {
         return "epoch ?/?".to_string();
     };
@@ -1379,7 +1472,7 @@ fn epoch_label(view: &AppView) -> String {
     ) = &view.ending
     {
         resource_epoch + 1
-    } else if let Some((pending_epoch, _)) = view.pending_epoch.as_ref() {
+    } else if let Some((pending_epoch, _)) = pending_epoch {
         pending_epoch + 1
     } else if let Some(last) = view.operation_epoch_meta.last() {
         last.resource_epoch + 1
@@ -1448,7 +1541,7 @@ fn status_summary(app: &TuiApp, outcome: Option<&Result<(), TuiError>>) -> (Stri
         }
     } else if app.stream_ended {
         (format!("failed: {}", StreamError::NoFinalEvent), failed)
-    } else if view.pending_epoch.is_some() {
+    } else if app.pending_epoch.is_some() {
         (
             "awaiting confirm".to_string(),
             Style::default().fg(Color::Yellow),
@@ -1480,7 +1573,7 @@ fn draw_footer(frame: &mut ratatui::Frame, area: Rect, app: &TuiApp) {
                 Style::default().fg(Color::DarkGray),
             ),
         ])
-    } else if let Some((epoch, summary)) = app.app_view.pending_epoch.as_ref() {
+    } else if let Some((epoch, summary)) = app.pending_epoch.as_ref() {
         let total = app
             .app_view
             .resource_epochs_total()
@@ -1630,7 +1723,7 @@ fn draw_tree_page(frame: &mut ratatui::Frame, area: Rect, app: &mut TuiApp) {
     // detail pane pins to the bottom inside `draw_detail_pane`, which knows
     // the pane height and can clamp the scroll to actual content.
     if app.follow
-        && let Some(candidate) = app.app_view.last_activity_atom
+        && let Some(candidate) = app.last_activity_atom
     {
         let rows = build_visible_rows(&app.app_view, &app.tree);
         if rows.iter().any(|r| r.arena_index == candidate) {
@@ -2234,7 +2327,7 @@ fn draw_epochs_page(frame: &mut ratatui::Frame, area: Rect, app: &mut TuiApp) {
         return;
     }
 
-    let rows = build_epochs_rows(&app.app_view, &app.epochs);
+    let rows = app.epochs_rows();
 
     // Lazy-default the selection to the first visible row (an epoch header).
     if app.epochs.selected.is_none() {
@@ -2247,15 +2340,13 @@ fn draw_epochs_page(frame: &mut ratatui::Frame, area: Rect, app: &mut TuiApp) {
     // can clamp the scroll to actual content.
     if app.follow {
         let candidate = app
-            .app_view
             .last_activity_op
             .map(|(epoch_index, op_index)| EpochsCursor::Op {
                 epoch_index,
                 op_index,
             });
         let candidate = candidate.or_else(|| {
-            app.app_view
-                .last_activity_atom
+            app.last_activity_atom
                 .map(|arena_index| EpochsCursor::Atom { arena_index })
         });
         if let Some(cursor) = candidate
@@ -2299,8 +2390,13 @@ struct EpochsRow {
 /// order; within each section: epoch header → atoms → change-phase header →
 /// change-phase ops → on-change-phase header → on-change-phase ops. Collapsed
 /// sections render only their header. Atoms are sorted by arena index so
-/// navigation is deterministic.
-fn build_epochs_rows(view: &AppView, state: &EpochsPageState) -> Vec<EpochsRow> {
+/// navigation is deterministic. The section of `pending_epoch`, the epoch
+/// the operator is asked to confirm, shows what it would do under its header.
+fn build_epochs_rows(
+    view: &AppView,
+    pending_epoch: Option<&(usize, EpochSummary)>,
+    state: &EpochsPageState,
+) -> Vec<EpochsRow> {
     let mut rows = Vec::new();
     let Some(total) = view.resource_epochs_total() else {
         return rows;
@@ -2366,7 +2462,7 @@ fn build_epochs_rows(view: &AppView, state: &EpochsPageState) -> Vec<EpochsRow> 
         // Pending preview - surfaces EpochSummary counts under the awaiting
         // epoch so the handler-count forecast doesn't vanish along with the
         // suppressed on-change-phase header.
-        if let Some((pending_epoch, summary)) = view.pending_epoch.as_ref()
+        if let Some((pending_epoch, summary)) = pending_epoch
             && *pending_epoch == epoch
         {
             rows.push(EpochsRow {
@@ -3594,7 +3690,7 @@ mod tests {
     fn epochs_rows_render_a_section_per_resource_epoch() {
         let view = epochs_view();
         let state = EpochsPageState::default();
-        let rows = build_epochs_rows(&view, &state);
+        let rows = build_epochs_rows(&view, None, &state);
 
         let headers: Vec<usize> = rows
             .iter()
@@ -3623,7 +3719,7 @@ mod tests {
     fn epochs_rows_suppress_phase_headers_until_ops_arrive() {
         let view = epochs_view();
         let state = EpochsPageState::default();
-        let rows = build_epochs_rows(&view, &state);
+        let rows = build_epochs_rows(&view, None, &state);
         assert!(
             rows.iter()
                 .all(|r| !matches!(r.cursor, EpochsCursor::PhaseHeader { .. })),
@@ -3644,7 +3740,7 @@ mod tests {
                 operations: vec![command_op("op-a")],
             })
             .unwrap();
-        let rows = build_epochs_rows(&view, &EpochsPageState::default());
+        let rows = build_epochs_rows(&view, None, &EpochsPageState::default());
         let header = rows
             .iter()
             .find(|r| {
@@ -3689,7 +3785,7 @@ mod tests {
                 operations: vec![command_op("reload")],
             })
             .unwrap();
-        let rows = build_epochs_rows(&view, &EpochsPageState::default());
+        let rows = build_epochs_rows(&view, None, &EpochsPageState::default());
         let header = rows
             .iter()
             .find(|r| {
@@ -3722,7 +3818,7 @@ mod tests {
         let view = epochs_view();
         let mut state = EpochsPageState::default();
         state.collapsed.insert(0);
-        let rows = build_epochs_rows(&view, &state);
+        let rows = build_epochs_rows(&view, None, &state);
         // Epoch 0's body should be gone; epoch 1's body should remain.
         let epoch_0_atoms = rows
             .iter()
@@ -3745,7 +3841,7 @@ mod tests {
             })
             .unwrap();
         let state = EpochsPageState::default();
-        let rows = build_epochs_rows(&view, &state);
+        let rows = build_epochs_rows(&view, None, &state);
         // Change-phase op events should appear directly after the
         // change-phase header. (The on-change-phase header is suppressed since
         // no on-change-phase ops have arrived.)
@@ -3784,7 +3880,7 @@ mod tests {
             })
             .unwrap();
         let state = EpochsPageState::default();
-        let rows = build_epochs_rows(&view, &state);
+        let rows = build_epochs_rows(&view, None, &state);
         // The handler op should sit under epoch 1's on-change-phase section,
         // after epoch 1's "Change Event Operations" header. Epoch 0 has no
         // on-change-phase ops so its header is suppressed entirely.
@@ -3840,7 +3936,7 @@ mod tests {
             })
             .unwrap();
         let state = EpochsPageState::default();
-        let rows = build_epochs_rows(&view, &state);
+        let rows = build_epochs_rows(&view, None, &state);
         let reload_row = rows
             .iter()
             .find(|r| matches!(r.cursor, EpochsCursor::Atom { arena_index: 4 }))
@@ -3889,7 +3985,7 @@ mod tests {
                 atom_epoch,
             })
             .unwrap();
-        let rows = build_epochs_rows(&view, &EpochsPageState::default());
+        let rows = build_epochs_rows(&view, None, &EpochsPageState::default());
         let reload_row = rows
             .iter()
             .find(|r| matches!(r.cursor, EpochsCursor::Atom { arena_index: 4 }))
@@ -3906,7 +4002,7 @@ mod tests {
     fn epochs_header_label_uses_one_based_numbering() {
         let view = epochs_view();
         let state = EpochsPageState::default();
-        let rows = build_epochs_rows(&view, &state);
+        let rows = build_epochs_rows(&view, None, &state);
         let labels: Vec<&str> = rows
             .iter()
             .filter(|r| matches!(r.cursor, EpochsCursor::EpochHeader { .. }))
@@ -3954,7 +4050,7 @@ mod tests {
             })
             .unwrap();
         let state = EpochsPageState::default();
-        let rows = build_epochs_rows(&view, &state);
+        let rows = build_epochs_rows(&view, None, &state);
 
         // Epoch 1's header is present even though no atoms land in it.
         let epoch_1_header = rows
@@ -4016,7 +4112,7 @@ mod tests {
             })
             .unwrap();
         let state = EpochsPageState::default();
-        let rows = build_epochs_rows(&view, &state);
+        let rows = build_epochs_rows(&view, None, &state);
         let b_row = rows
             .iter()
             .find(|r| matches!(r.cursor, EpochsCursor::Atom { arena_index: 4 }))
@@ -4035,7 +4131,7 @@ mod tests {
     fn epochs_rows_empty_until_pipeline_info_arrives() {
         let view = view_with_two_branches();
         let state = EpochsPageState::default();
-        assert!(build_epochs_rows(&view, &state).is_empty());
+        assert!(build_epochs_rows(&view, None, &state).is_empty());
     }
 
     fn empty_summary(
@@ -4056,13 +4152,9 @@ mod tests {
     /// Other epochs remain preview-free.
     #[test]
     fn epochs_rows_show_pending_preview_under_awaiting_epoch() {
-        let view = epochs_view()
-            .update(AppUpdate::EpochReady {
-                resource_epoch: 1,
-                summary: empty_summary(3, 2),
-            })
-            .unwrap();
-        let rows = build_epochs_rows(&view, &EpochsPageState::default());
+        let view = epochs_view();
+        let pending = (1, empty_summary(3, 2));
+        let rows = build_epochs_rows(&view, Some(&pending), &EpochsPageState::default());
 
         let preview_pos = rows
             .iter()
@@ -4097,14 +4189,13 @@ mod tests {
     /// cursor so it never lands as the selected row.
     #[test]
     fn epochs_move_skips_pending_preview_cursor() {
-        let view = epochs_view()
-            .update(AppUpdate::EpochReady {
-                resource_epoch: 0,
-                summary: empty_summary(1, 0),
-            })
-            .unwrap();
         let mut app = TuiApp::new("test".into());
-        app.app_view = view;
+        app.app_view = epochs_view();
+        app.apply_update(AppUpdate::EpochReady {
+            resource_epoch: 0,
+            summary: empty_summary(1, 0),
+        })
+        .unwrap();
         // Park selection on epoch 0's header; the next visible row is the
         // PendingPreview, which `epochs_move` must hop over.
         app.epochs.selected = Some(EpochsCursor::EpochHeader { epoch: 0 });
@@ -4129,14 +4220,13 @@ mod tests {
     /// `PendingPreview` cursor.
     #[test]
     fn epochs_jump_skips_pending_preview() {
-        let view = epochs_view()
-            .update(AppUpdate::EpochReady {
-                resource_epoch: 0,
-                summary: empty_summary(1, 0),
-            })
-            .unwrap();
         let mut app = TuiApp::new("test".into());
-        app.app_view = view;
+        app.app_view = epochs_view();
+        app.apply_update(AppUpdate::EpochReady {
+            resource_epoch: 0,
+            summary: empty_summary(1, 0),
+        })
+        .unwrap();
         // First row is the epoch 0 header, then PendingPreview - the jump
         // would otherwise land on it.
         app.epochs_jump_first();
@@ -4173,7 +4263,7 @@ mod tests {
             })
             .unwrap();
         let state = EpochsPageState::default();
-        let rows = build_epochs_rows(&view, &state);
+        let rows = build_epochs_rows(&view, None, &state);
         let op_rows: Vec<&EpochsRow> = rows
             .iter()
             .filter(|r| matches!(r.cursor, EpochsCursor::Op { .. }))
@@ -4740,7 +4830,7 @@ mod tests {
             truncated_count: 0,
         };
         let mut app = TuiApp::new("test".into());
-        app.app_view.pending_epoch = Some((0, summary));
+        app.pending_epoch = Some((0, summary));
         app.show_help = true;
 
         app.handle_event(key_event(KeyCode::Esc)).unwrap();
@@ -4749,7 +4839,7 @@ mod tests {
 
         // Re-stage a pending confirm and try the Apply path.
         app.pending_ack = None;
-        app.app_view.pending_epoch = Some((
+        app.pending_epoch = Some((
             0,
             lusid_apply_stdio::EpochSummary {
                 atoms_total: 1,
@@ -4780,30 +4870,20 @@ mod tests {
         assert!(!app.follow);
     }
 
-    /// The wire's first `Probing` transition auto-arms follow exactly once.
-    /// `apply_update`'s pre/post check on `auto_follow_armed` is the gate.
+    /// The run's first probe arms follow, and no later probe arms it again,
+    /// so a later probe never turns it back on after the operator turned it
+    /// off.
     #[test]
-    fn follow_auto_arms_on_first_probing_transition() {
+    fn follow_arms_on_the_first_probe_and_never_again() {
         let mut app = TuiApp::new("test".into());
         app.app_view = view_with_two_branches();
-        assert!(!app.follow);
+        assert!(!app.follow, "starts off");
+        assert!(!app.auto_follow_armed, "starts disarmed");
 
         app.apply_update(AppUpdate::ResourceStatesNodeStart { atom: key("/a/1") })
             .unwrap();
-        assert!(app.follow, "follow arms on first Probing transition");
-    }
-
-    /// After the operator turns follow off, subsequent Probing transitions
-    /// must not re-arm it. The pre-check in `apply_update` skips the flip if
-    /// `auto_follow_armed` was already true.
-    #[test]
-    fn follow_does_not_re_arm_after_disabled() {
-        let mut app = TuiApp::new("test".into());
-        app.app_view = view_with_two_branches();
-
-        app.apply_update(AppUpdate::ResourceStatesNodeStart { atom: key("/a/1") })
-            .unwrap();
-        assert!(app.follow);
+        assert!(app.follow, "follow arms on the first probe");
+        assert!(app.auto_follow_armed);
 
         // Operator turns it off via a nav key.
         app.handle_event_tree(KeyCode::Char('j'));
@@ -4826,6 +4906,253 @@ mod tests {
             !app.follow,
             "follow must not re-arm after operator disabled it",
         );
+        assert!(app.auto_follow_armed, "stays armed after the second probe");
+    }
+
+    /// A probe, and the changes the worker reports, move follow-mode to
+    /// their atom, and the tree page selects it. An atom that resolves to
+    /// no change has nothing to follow to, and leaves follow where it was.
+    #[test]
+    fn the_selection_follows_the_atom_that_is_probed() {
+        fn selected_on_tree_page(app: &mut TuiApp) -> Option<usize> {
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 20)).unwrap();
+            terminal.draw(|f| draw_tree_page(f, f.area(), app)).unwrap();
+            app.tree.selected
+        }
+        let absent = || ResourceState::File(FileState::Absent);
+        let mut app = TuiApp::new("test".into());
+        app.app_view = view_with_two_branches();
+        assert_eq!(app.last_activity_atom, None);
+
+        // `/a/1` is leaf 2, `/a/2` leaf 3 and `/b/1` leaf 5.
+        app.apply_update(AppUpdate::ResourceStatesNodeStart { atom: key("/a/1") })
+            .unwrap();
+        assert_eq!(app.last_activity_atom, Some(2), "probing");
+        assert_eq!(selected_on_tree_page(&mut app), Some(2));
+        app.apply_update(AppUpdate::ResourceStatesNodeComplete {
+            atom: key("/a/1"),
+            state: absent(),
+        })
+        .unwrap();
+
+        app.apply_update(AppUpdate::ResourceStatesNodeStart { atom: key("/b/1") })
+            .unwrap();
+        assert_eq!(selected_on_tree_page(&mut app), Some(5));
+
+        // A result for `/a/1` goes back to it.
+        app.apply_update(AppUpdate::ResourceChangesNode {
+            atom: key("/a/1"),
+            change: Some(lusid_resource::ResourceChange::Apt(
+                lusid_resource::apt::AptChange::Install {
+                    package: "nginx".into(),
+                },
+            )),
+        })
+        .unwrap();
+        assert_eq!(app.last_activity_atom, Some(2), "changed");
+        assert_eq!(selected_on_tree_page(&mut app), Some(2));
+
+        app.apply_update(AppUpdate::ResourceStatesNodeComplete {
+            atom: key("/b/1"),
+            state: absent(),
+        })
+        .unwrap();
+        assert_eq!(app.last_activity_atom, Some(5), "probed");
+
+        app.apply_update(AppUpdate::ResourceStatesNodeStart { atom: key("/a/2") })
+            .unwrap();
+        app.apply_update(AppUpdate::ResourceStatesNodeComplete {
+            atom: key("/a/2"),
+            state: absent(),
+        })
+        .unwrap();
+        assert_eq!(app.last_activity_atom, Some(3));
+        // `/b/1` resolves to no change, and follow stays on `/a/2`.
+        app.apply_update(AppUpdate::ResourceChangesNode {
+            atom: key("/b/1"),
+            change: None,
+        })
+        .unwrap();
+        assert_eq!(app.last_activity_atom, Some(3), "no change is no activity");
+        assert_eq!(selected_on_tree_page(&mut app), Some(3));
+    }
+
+    /// An atom's operations, an atom whose apply failed, and the atom whose
+    /// probe the run failed on are where follow-mode goes.
+    #[test]
+    fn follow_mode_goes_to_an_atom_s_operations_and_to_an_atom_that_failed() {
+        let mut app = TuiApp::new("test".into());
+        app.app_view = view_with_one_change();
+        app.apply_update(AppUpdate::OperationsNode {
+            atom: key("/a/2"),
+            operations: PlanTree::Leaf {
+                meta: PlanMeta::default(),
+                node: command_op("op"),
+            },
+        })
+        .unwrap();
+        assert_eq!(app.last_activity_atom, Some(3), "its operations");
+        app.last_activity_atom = None;
+        app.apply_update(AppUpdate::ResourceApplyFailed {
+            atom: key("/a/2"),
+            error: "boom".into(),
+        })
+        .unwrap();
+        assert_eq!(app.last_activity_atom, Some(3), "apply failed");
+
+        app.apply_update(AppUpdate::ResourceStatesNodeStart { atom: key("/b/1") })
+            .unwrap();
+        app.last_activity_atom = None;
+        app.apply_update(AppUpdate::RunEnded(RunEnding::Failed {
+            error: RunError {
+                kind: RunErrorKind::Probe { atom: key("/b/1") },
+                message: "no such program".into(),
+            },
+        }))
+        .unwrap();
+        assert_eq!(app.last_activity_atom, Some(5), "probe failed");
+    }
+
+    /// Every event of an operation's run moves follow-mode to it, and the
+    /// Epochs page selects it.
+    #[test]
+    fn the_selection_follows_the_operation_that_runs() {
+        fn selected_on_epochs_page(app: &mut TuiApp) -> Option<EpochsCursor> {
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 20)).unwrap();
+            terminal
+                .draw(|f| draw_epochs_page(f, f.area(), app))
+                .unwrap();
+            app.epochs.selected
+        }
+        let op = |op_index| {
+            Some(EpochsCursor::Op {
+                epoch_index: 0,
+                op_index,
+            })
+        };
+        let mut app = TuiApp::new("test".into());
+        app.app_view = epochs_view();
+        app.follow = true;
+        app.apply_update(AppUpdate::OperationsApplyEpochAdded {
+            epoch_index: 0,
+            resource_epoch: 0,
+            phase: Phase::Change,
+            operations: vec![command_op("op-a"), command_op("op-b")],
+        })
+        .unwrap();
+        assert_eq!(app.last_activity_op, None);
+
+        app.apply_update(AppUpdate::OperationApplyStart { index: (0, 0) })
+            .unwrap();
+        assert_eq!(selected_on_epochs_page(&mut app), op(0), "start");
+        app.apply_update(AppUpdate::OperationApplyStderr {
+            index: (0, 1),
+            stderr: b"warn".to_vec(),
+        })
+        .unwrap();
+        assert_eq!(selected_on_epochs_page(&mut app), op(1), "stderr");
+        app.apply_update(AppUpdate::OperationApplyStdout {
+            index: (0, 0),
+            stdout: b"line".to_vec(),
+        })
+        .unwrap();
+        assert_eq!(selected_on_epochs_page(&mut app), op(0), "stdout");
+        app.apply_update(AppUpdate::OperationApplyComplete {
+            index: (0, 1),
+            error: None,
+        })
+        .unwrap();
+        assert_eq!(selected_on_epochs_page(&mut app), op(1), "complete");
+    }
+
+    fn render_footer(width: u16, app: &TuiApp) -> String {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 1)).unwrap();
+        terminal
+            .draw(|frame| draw_footer(frame, frame.area(), app))
+            .unwrap();
+        row_text(terminal.backend().buffer(), 0)
+    }
+
+    fn summary_of(atoms_changed: usize) -> lusid_apply_stdio::EpochSummary {
+        lusid_apply_stdio::EpochSummary {
+            atoms_total: 2,
+            atoms_changed,
+            handlers_pending: 0,
+            change_labels: vec![],
+            truncated_count: 0,
+        }
+    }
+
+    /// The confirm prompt shows on `EpochReady`, with what the epoch would
+    /// do, and clears once that epoch makes progress.
+    #[test]
+    fn the_confirm_prompt_shows_on_epoch_ready_and_clears_on_the_epochs_progress() {
+        let mut app = TuiApp::new("test".into());
+        app.app_view = epochs_view();
+        assert!(!render_footer(120, &app).contains("apply"));
+
+        app.apply_update(AppUpdate::EpochReady {
+            resource_epoch: 0,
+            summary: summary_of(1),
+        })
+        .unwrap();
+        let footer = render_footer(120, &app);
+        assert!(footer.contains("Epoch 1/2 · 1 atoms"), "{footer:?}");
+        assert!(footer.contains("y apply"), "{footer:?}");
+
+        app.apply_update(AppUpdate::OperationsApplyEpochAdded {
+            epoch_index: 0,
+            resource_epoch: 0,
+            phase: Phase::Change,
+            operations: vec![command_op("op")],
+        })
+        .unwrap();
+        assert!(app.pending_epoch.is_none(), "running clears the prompt");
+        assert!(!render_footer(120, &app).contains("apply"));
+    }
+
+    /// An op epoch of another resource epoch than the one asked about
+    /// leaves the prompt up, so it never goes before the epoch it asks
+    /// about is answered.
+    #[test]
+    fn the_confirm_prompt_stays_up_through_another_epochs_progress() {
+        let mut app = TuiApp::new("test".into());
+        app.app_view = epochs_view();
+        app.apply_update(AppUpdate::EpochReady {
+            resource_epoch: 1,
+            summary: summary_of(1),
+        })
+        .unwrap();
+        app.apply_update(AppUpdate::OperationsApplyEpochAdded {
+            epoch_index: 0,
+            resource_epoch: 0,
+            phase: Phase::Change,
+            operations: vec![command_op("op")],
+        })
+        .unwrap();
+        assert_eq!(app.pending_epoch.as_ref().map(|(epoch, _)| *epoch), Some(1));
+        assert!(render_footer(120, &app).contains("Epoch 2/2"));
+    }
+
+    /// The final event clears the prompt, however the run ended.
+    #[test]
+    fn the_confirm_prompt_clears_on_the_final_event() {
+        let mut app = TuiApp::new("test".into());
+        app.app_view = epochs_view();
+        app.apply_update(AppUpdate::EpochReady {
+            resource_epoch: 0,
+            summary: summary_of(1),
+        })
+        .unwrap();
+        app.apply_update(AppUpdate::RunEnded(RunEnding::Aborted {
+            resource_epoch: 0,
+        }))
+        .unwrap();
+        assert!(app.pending_epoch.is_none());
+        assert!(!render_footer(120, &app).contains("apply"));
     }
 
     /// With follow on, drawing the tree page snaps selection to the latest
@@ -4835,8 +5162,8 @@ mod tests {
         let mut app = TuiApp::new("test".into());
         app.app_view = view_with_two_branches();
         app.follow = true;
-        // Simulate the wire arriving with last_activity_atom set to leaf 3.
-        app.app_view.last_activity_atom = Some(3);
+        // As though the TUI had read an event of leaf 3.
+        app.last_activity_atom = Some(3);
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 20)).unwrap();
         terminal
@@ -4849,18 +5176,17 @@ mod tests {
     /// phase) and falls back to the latest atom otherwise.
     #[test]
     fn follow_selects_latest_op_then_atom_on_epochs_page() {
-        let view = epochs_view()
-            .update(AppUpdate::OperationsApplyEpochAdded {
-                epoch_index: 0,
-                resource_epoch: 0,
-                phase: Phase::Change,
-                operations: vec![command_op("op-a"), command_op("op-b")],
-            })
-            .unwrap()
-            .update(AppUpdate::OperationApplyStart { index: (0, 1) })
-            .unwrap();
         let mut app = TuiApp::new("test".into());
-        app.app_view = view;
+        app.app_view = epochs_view();
+        app.apply_update(AppUpdate::OperationsApplyEpochAdded {
+            epoch_index: 0,
+            resource_epoch: 0,
+            phase: Phase::Change,
+            operations: vec![command_op("op-a"), command_op("op-b")],
+        })
+        .unwrap();
+        app.apply_update(AppUpdate::OperationApplyStart { index: (0, 1) })
+            .unwrap();
         app.follow = true;
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 20)).unwrap();
@@ -4882,7 +5208,7 @@ mod tests {
     fn follow_falls_back_to_atom_on_epochs_page_without_ops() {
         let mut app = TuiApp::new("test".into());
         app.app_view = epochs_view();
-        app.app_view.last_activity_atom = Some(3);
+        app.last_activity_atom = Some(3);
         app.follow = true;
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 20)).unwrap();
@@ -5287,7 +5613,7 @@ mod tests {
         ] {
             let mut app = TuiApp::new("test".into());
             app.follow = true;
-            app.app_view.pending_epoch = Some((
+            app.pending_epoch = Some((
                 0,
                 lusid_apply_stdio::EpochSummary {
                     atoms_total: 1,
@@ -5311,7 +5637,7 @@ mod tests {
     fn pending_epoch_lets_n_walk_changes() {
         let mut app = TuiApp::new("test".into());
         app.app_view = view_with_one_change();
-        app.app_view.pending_epoch = Some((
+        app.pending_epoch = Some((
             0,
             lusid_apply_stdio::EpochSummary {
                 atoms_total: 1,
@@ -5327,7 +5653,7 @@ mod tests {
 
         assert_eq!(app.pending_ack, None, "n must not trigger ack");
         assert!(
-            app.app_view.pending_epoch.is_some(),
+            app.pending_epoch.is_some(),
             "prompt stays up so the operator can still answer",
         );
         assert_eq!(
@@ -5533,27 +5859,26 @@ mod tests {
     /// reads "epoch 1 · applying", which contradicts what the prompt says.
     #[test]
     fn header_reflects_pending_epoch_at_boundary() {
-        let view = epochs_view()
-            .update(AppUpdate::OperationsApplyEpochAdded {
-                epoch_index: 0,
-                resource_epoch: 0,
-                phase: Phase::Change,
-                operations: vec![command_op("op-a")],
-            })
-            .unwrap()
-            .update(AppUpdate::EpochReady {
-                resource_epoch: 1,
-                summary: lusid_apply_stdio::EpochSummary {
-                    atoms_total: 1,
-                    atoms_changed: 1,
-                    handlers_pending: 0,
-                    change_labels: vec![],
-                    truncated_count: 0,
-                },
-            })
-            .unwrap();
         let mut app = TuiApp::new("test".into());
-        app.app_view = view;
+        app.app_view = epochs_view();
+        app.apply_update(AppUpdate::OperationsApplyEpochAdded {
+            epoch_index: 0,
+            resource_epoch: 0,
+            phase: Phase::Change,
+            operations: vec![command_op("op-a")],
+        })
+        .unwrap();
+        app.apply_update(AppUpdate::EpochReady {
+            resource_epoch: 1,
+            summary: lusid_apply_stdio::EpochSummary {
+                atoms_total: 1,
+                atoms_changed: 1,
+                handlers_pending: 0,
+                change_labels: vec![],
+                truncated_count: 0,
+            },
+        })
+        .unwrap();
         let buffer = render_header(120, &app);
         let text = row_text(&buffer, 0);
         assert!(
@@ -5788,7 +6113,7 @@ mod tests {
                 had_changes: false,
             }))
             .unwrap();
-        assert_eq!(epoch_label(&succeeded), "epoch 3/3");
+        assert_eq!(epoch_label(&succeeded, None), "epoch 3/3");
 
         let aborted = view
             .clone()
@@ -5796,7 +6121,7 @@ mod tests {
                 resource_epoch: 1,
             }))
             .unwrap();
-        assert_eq!(epoch_label(&aborted), "epoch 2/3");
+        assert_eq!(epoch_label(&aborted, None), "epoch 2/3");
 
         let needs_approval = view
             .update(AppUpdate::RunEnded(RunEnding::NeedsApproval {
@@ -5804,6 +6129,6 @@ mod tests {
                 differences: Vec::new(),
             }))
             .unwrap();
-        assert_eq!(epoch_label(&needs_approval), "epoch 2/3");
+        assert_eq!(epoch_label(&needs_approval, None), "epoch 2/3");
     }
 }
