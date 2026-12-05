@@ -55,13 +55,18 @@ A preview applies nothing, so a probe must write nothing a plan manages. One pro
 - **Where it stops.** Before the first operation of a layer that is not as approved: an atom would change where no change was approved, would not where one was, or would change another way, or a handler is due that the change set does not hold with the same operations for the same atoms. Layers applied before it stay applied.
 - **What is the same change.** Two changes are the same where they are written the same on the wire, which is what the digest is computed over. So a file whose bytes differ from those the preview read is another change.
 - **An unknown.** An atom the preview could not probe is as approved where the apply finds no change for it. Where it finds one, that change was not approved, and the run stops there.
-- **A prediction.** The preview probed an atom of a later layer ahead of the changes before it. Where one of those changes did other to the atom than the preview predicted, the run stops as it does for a machine that something else moved: the worker cannot tell the two apart. The message says which answers were predictions.
-- **How it ends where it stops.** As failed, with the kind `Moved`, the layer and the atoms' keys, and the worker exits 3. The message says how each atom differs, for the first eight differences, and counts the rest. A fresh preview gives a change set that fits what is there now.
+- **A prediction.** The preview probed an atom of a later layer ahead of the changes before it. Where one of those changes did other to the atom than the preview predicted, the run stops as it does for a machine or a plan that changed: the worker cannot tell the two apart. The ending marks each answer that was a prediction.
+- **How it ends where it stops.** As failed, with the kind `NotAsApproved`, which names no cause, and the worker exits 3. The final event holds the layer and each difference: the atom's key, how it differs, and whether its approved answer was a prediction ([`apply-stdio`](../apply-stdio/README.md)). The message names the first eight differences, counts the rest, and says what can have caused them, and no cause the worker does not know:
+  - Every difference comes of an atom the preview could not probe, its own change or the handlers it fires: the change set does not approve a change the preview could not know.
+  - A difference is on an answer that was no prediction: the run made no change before it probed that atom, so the machine or the plan has changed since the preview.
+  - An item's handlers are not held, no atom that fires them differs itself, and no atom was found not to change where a change was approved: the item gained an `on_change`, so the plan was edited.
+  - None of these: an earlier change of the run did other than the preview predicted, or the machine or the plan has changed, and the worker cannot tell which.
+  - A fresh preview gives a change set that fits what is there now.
 - **A change set of a selection.** It approves the part of the plan its names cover. The worker works that part out again, from the names and the plan as it is now, and the run covers it and no other atom. Where it is not exactly the atoms the change set answers for, or a name names nothing now, the change set is of another plan.
 - **What is refused.** A file that cannot be read, one that is no change set, one whose digest is not that of what it holds, and a change set of another plan: one that does not answer for exactly the atoms it covers, the plan's or its selection's, each declared by the same items, or that holds handlers the plan does not declare so. Each ends the run as failed with the kind `ChangeSet`, once the tree of atoms is built and before any probe, and the worker exits 3.
 - **Beside other flags.** `--change-set` is refused beside `--yes`, which would approve what the change set does not hold, beside `--select`, since it holds a selection of its own, and beside `--preview` and `--parse-only`.
 
-A plan that was edited after its preview and still holds the same atoms is not told from a machine that moved: an atom whose wanted state changed would change another way than was approved, and an item that gained an `on_change` would fire handlers the change set does not hold.
+A plan that was edited after its preview and still holds the same atoms is told from a machine that changed only where an item gained an `on_change`, which fires handlers the change set does not hold. An atom whose wanted state changed would change another way than was approved, as it would on a machine that changed.
 
 ## A plan file's name
 
@@ -108,7 +113,7 @@ JSON `AppUpdate`s on stdout; tracing on stderr - nothing else. See [`apply-stdio
 Every line of stdout is one JSON object: an event, in an envelope that numbers it.
 
 ```json
-{"seq":0,"event":{"StreamVersion":{"version":12}}}
+{"seq":0,"event":{"StreamVersion":{"version":13}}}
 {"seq":2,"event":{"ResourcesStart":{}}}
 ```
 

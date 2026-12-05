@@ -25,8 +25,8 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use lusid_apply_stdio::{
-    AckAction, AppUpdate, ChangeSet, ConflictPlace, RunEnding, RunError, RunErrorKind,
-    STREAM_VERSION, Sequenced, SourcePosition, SourceSpan,
+    AckAction, AppUpdate, ChangeSet, ConflictPlace, Difference, RunEnding, RunError, RunErrorKind,
+    STREAM_VERSION, Sequenced, SourcePosition, SourceSpan, Unapproved,
 };
 use lusid_causality::{EpochError, compute_epochs, compute_requirements};
 use lusid_ctx::{Context, ContextError};
@@ -52,7 +52,7 @@ use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
 
 use crate::approval::Approved;
-pub use crate::approval::{Difference, OtherPlan, Unapproved};
+pub use crate::approval::OtherPlan;
 use crate::run::{Effect, Ending, Input, Probe, Run, Writes};
 
 mod approval;
@@ -315,13 +315,13 @@ pub enum ApplyError {
 
     /// What the run found at `resource_epoch` is not what its change set
     /// approved, so it stopped before that epoch's first operation.
-    /// `atoms` are the atoms that are not as approved. Earlier epochs stay
-    /// applied.
-    #[error("{}", format_moved(*resource_epoch, *total, atoms))]
-    Moved {
+    /// `differences` are the atoms that are not as approved. Earlier epochs
+    /// stay applied.
+    #[error("{}", format_not_as_approved(*resource_epoch, *total, differences))]
+    NotAsApproved {
         resource_epoch: usize,
         total: usize,
-        atoms: Vec<Unapproved>,
+        differences: Vec<Unapproved>,
     },
 }
 
@@ -359,56 +359,143 @@ fn prior_epochs_summary(resource_epoch: usize) -> String {
     }
 }
 
-/// How many atoms the message of [`ApplyError::Moved`] names. Past it the
-/// message counts the rest, so that an epoch of any size makes a message
-/// a person can read. The final event names every atom by its key.
-const MAX_MOVED_NAMED: usize = 8;
+/// How many differences the message of [`ApplyError::NotAsApproved`]
+/// names. Past it the message counts the rest, so that an epoch of any
+/// size makes a message a person can read. The final event holds every
+/// difference.
+const MAX_DIFFERENCES_NAMED: usize = 8;
 
-/// Build the operator-facing message for [`ApplyError::Moved`]. It says
-/// that the machine has moved, but where every difference comes of an
-/// atom the preview could not probe: that atom's own change, and the
-/// handlers of an item that such an atom's change fires, which the
-/// preview could not know would fire so. Then nothing moved, and the
-/// change was never approved.
-fn format_moved(resource_epoch: usize, total: usize, atoms: &[Unapproved]) -> String {
+/// Build the operator-facing message for [`ApplyError::NotAsApproved`].
+/// It says what was found, then names the differences, then what can have
+/// caused them, and claims no cause the worker does not know.
+///
+/// - Every difference comes of an atom the preview could not probe, its own
+///   change or the handlers that change fires: the message opens by saying
+///   the change set does not approve a change the preview could not know,
+///   and names no other cause.
+/// - A difference is on an answer that was no prediction: the run made no
+///   change before it probed that atom, so the machine or the plan has
+///   changed since the preview.
+/// - An item's handlers are not held, and no atom that fires them has a
+///   difference of its own: see [`gained_on_change`].
+/// - None of the three above: an earlier change of the run did other than
+///   the preview predicted, or the machine or the plan has changed, and
+///   the worker cannot tell which.
+fn format_not_as_approved(
+    resource_epoch: usize,
+    total: usize,
+    differences: &[Unapproved],
+) -> String {
     let one_based = resource_epoch + 1;
-    let unknown: Vec<&AtomKey> = atoms
-        .iter()
-        .filter(|atom| atom.difference == Difference::WasUnknown)
-        .map(|atom| &atom.atom)
-        .collect();
-    let fired_by_an_unknown = |item: &PlanPath| {
-        atoms.iter().any(|atom| {
-            unknown.contains(&&atom.atom)
-                && matches!(&atom.difference, Difference::Handlers { item: fired } if fired == item)
-        })
-    };
-    let could_not_know = atoms.iter().all(|atom| match &atom.difference {
-        Difference::WasUnknown => true,
-        Difference::Handlers { item } => fired_by_an_unknown(item),
-        Difference::Change { .. }
-        | Difference::NoChange { .. }
-        | Difference::OtherChange { .. } => false,
+    let gained = gained_on_change(differences);
+    let unprobed = differences.iter().all(|unapproved| {
+        matches!(
+            unapproved.difference,
+            Difference::WasUnknown {} | Difference::Handlers { .. }
+        )
     });
-    let headline = if could_not_know {
-        "the change set does not approve a change the preview could not know"
-    } else {
-        "the machine has moved since the preview"
-    };
-    let mut named: Vec<String> = atoms
+    let unpredicted = differences.iter().any(|unapproved| {
+        matches!(
+            unapproved.difference,
+            Difference::Change { predicted: false }
+                | Difference::NoChange { predicted: false }
+                | Difference::OtherChange { predicted: false }
+        )
+    });
+
+    let mut named: Vec<String> = differences
         .iter()
-        .take(MAX_MOVED_NAMED)
+        .take(MAX_DIFFERENCES_NAMED)
         .map(Unapproved::to_string)
         .collect();
-    if atoms.len() > MAX_MOVED_NAMED {
-        named.push(format!("and {} more", atoms.len() - MAX_MOVED_NAMED));
+    if differences.len() > MAX_DIFFERENCES_NAMED {
+        named.push(format!(
+            "and {} more",
+            differences.len() - MAX_DIFFERENCES_NAMED
+        ));
     }
+    let named = named.join("; ");
+    let found = if unprobed && gained.is_empty() {
+        format!(
+            "the change set does not approve a change the preview could not know: \
+             at resource epoch {one_based} of {total}, {named}."
+        )
+    } else {
+        let mut found = format!(
+            "resource epoch {one_based} of {total} is not as its change set approved: {named}."
+        );
+        if unpredicted {
+            found.push_str(
+                " Where an answer was no prediction, the run made no change before it probed \
+                 that atom, so the machine or the plan has changed since the preview.",
+            );
+        }
+        if !gained.is_empty() {
+            let items: Vec<String> = gained.iter().map(ToString::to_string).collect();
+            found.push_str(&format!(
+                " Every atom that fires the `on_change` of {} changed as approved, so the plan \
+                 was edited since the preview: it gained that `on_change`.",
+                items.join(", ")
+            ));
+        }
+        if !unpredicted && gained.is_empty() {
+            found.push_str(
+                " An earlier change of this run did other than the preview predicted, or the \
+                 machine or the plan has changed since the preview; lusid cannot tell which.",
+            );
+        }
+        found
+    };
     format!(
-        "{headline}: at resource epoch {one_based} of {total}, {}. No operation of that epoch \
-         was run; {}. Preview again, and apply that change set.",
-        named.join("; "),
+        "{found} No operation of that epoch was run; {}. Preview again, and apply that change set.",
         prior_epochs_summary(resource_epoch),
     )
+}
+
+/// The items whose handlers a run stopped at can only have been given an
+/// `on_change` after the preview, each once, in the order the differences
+/// give them in. A preview holds the handlers of every item of which an
+/// atom would change, and the change set held to the plan has no other
+/// `on_change` for an item than the plan declares (`Approved::of`). So
+/// where the handlers are not held, and each atom that fires them changed
+/// as approved, the item had no `on_change` at the preview.
+///
+/// It is of the item, never of one atom: an atom of the item whose own
+/// change is not as approved also fires the handlers, so the change set
+/// cannot hold them for any atom of the item. And an atom approved to
+/// change that was found not to fires nothing, so it leaves its item's
+/// handlers firing for fewer atoms than the change set holds them for,
+/// though it is not among the atoms that fire them. A difference holds no
+/// item of the atom's own, so where any atom was found not to change, no
+/// item is said to have gained an `on_change`.
+fn gained_on_change(differences: &[Unapproved]) -> Vec<&PlanPath> {
+    let found_no_change = differences
+        .iter()
+        .any(|unapproved| matches!(unapproved.difference, Difference::NoChange { .. }));
+    if found_no_change {
+        return Vec::new();
+    }
+    let has_own = |atom: &AtomKey| {
+        differences.iter().any(|unapproved| {
+            &unapproved.atom == atom
+                && !matches!(unapproved.difference, Difference::Handlers { .. })
+        })
+    };
+    let mut items: Vec<&PlanPath> = Vec::new();
+    for unapproved in differences {
+        if let Difference::Handlers { item } = &unapproved.difference
+            && !items.contains(&item)
+        {
+            items.push(item);
+        }
+    }
+    items.retain(|item| {
+        !differences.iter().any(|unapproved| {
+            matches!(&unapproved.difference, Difference::Handlers { item: fired } if fired == *item)
+                && has_own(&unapproved.atom)
+        })
+    });
+    items
 }
 
 /// Run the full apply pipeline, streaming [`AppUpdate`]s to stdout as it
@@ -509,13 +596,13 @@ fn run_ending(
             atoms: atoms.clone(),
         },
         ApplyError::ChangeSet { .. } => RunErrorKind::ChangeSet,
-        ApplyError::Moved {
+        ApplyError::NotAsApproved {
             resource_epoch,
-            atoms,
+            differences,
             ..
-        } => RunErrorKind::Moved {
+        } => RunErrorKind::NotAsApproved {
             resource_epoch: *resource_epoch,
-            atoms: moved_keys(atoms),
+            differences: differences.clone(),
         },
     };
     RunEnding::Failed {
@@ -524,21 +611,6 @@ fn run_ending(
             message: error.to_string(),
         },
     }
-}
-
-/// The key of each atom that is not as approved, each once, in the order
-/// the core gives them in: the epoch's atoms whose own change is not as
-/// approved, then the atoms that fire a handler the change set does not
-/// hold so. An atom may be given twice, for its own change and for a
-/// handler it fires.
-fn moved_keys(atoms: &[Unapproved]) -> Vec<AtomKey> {
-    let mut keys: Vec<AtomKey> = Vec::new();
-    for unapproved in atoms {
-        if !keys.contains(&unapproved.atom) {
-            keys.push(unapproved.atom.clone());
-        }
-    }
-    keys
 }
 
 /// The kind of a plan error, which holds where the error is: the plan file,
@@ -898,18 +970,18 @@ async fn run(options: ApplyOptions) -> Result<bool, ApplyError> {
             OperationFailure::Output(error) => error,
         }),
         Ending::Unordered(error) => Err(ApplyError::Epoch(error)),
-        Ending::Moved {
+        Ending::NotAsApproved {
             resource_epoch,
-            atoms,
+            differences,
         } => {
             info!(
                 epoch = resource_epoch,
                 "stopped: the epoch is not as the change set approved"
             );
-            Err(ApplyError::Moved {
+            Err(ApplyError::NotAsApproved {
                 resource_epoch,
                 total: epochs_count,
-                atoms,
+                differences,
             })
         }
     }
@@ -1444,6 +1516,11 @@ mod tests {
         let io_error = || std::io::Error::other("pipe closed");
         let root = Path::new("/project");
         let plan_id = PlanId::Path(PathBuf::from("plan.lusid"));
+        let not_as_approved = vec![
+            unapproved("/b", Difference::Change { predicted: false }),
+            unapproved("/a", Difference::WasUnknown {}),
+            unapproved("/b", handlers("web/conf")),
+        ];
         let cases: Vec<(ApplyError, RunErrorKind)> = vec![
             (
                 PlanError::InvalidUtf8(String::from_utf8(vec![0xff]).unwrap_err()).into(),
@@ -1558,25 +1635,17 @@ mod tests {
                 RunErrorKind::ChangeSet,
             ),
             (
-                // An atom that is there twice, for its own change and for
-                // a handler it fires, is named once.
-                ApplyError::Moved {
+                // Each difference is held as the core gave it, in its
+                // order: an atom that is there for its own change and for
+                // a handler it fires is there twice.
+                ApplyError::NotAsApproved {
                     resource_epoch: 1,
                     total: 3,
-                    atoms: vec![
-                        unapproved("/b", Difference::Change { predicted: false }),
-                        unapproved("/a", Difference::WasUnknown),
-                        unapproved(
-                            "/b",
-                            Difference::Handlers {
-                                item: "web/conf".parse().unwrap(),
-                            },
-                        ),
-                    ],
+                    differences: not_as_approved.clone(),
                 },
-                RunErrorKind::Moved {
+                RunErrorKind::NotAsApproved {
                     resource_epoch: 1,
-                    atoms: vec![AtomKey::new("file", "/b"), AtomKey::new("file", "/a")],
+                    differences: not_as_approved,
                 },
             ),
             (
@@ -1632,31 +1701,156 @@ mod tests {
         }
     }
 
-    /// The message says the machine has moved, names each atom with how it
-    /// differs, and says what was applied before the run stopped.
+    fn handlers(item: &str) -> Difference {
+        Difference::Handlers {
+            item: item.parse().expect("the test's path is one"),
+        }
+    }
+
+    /// The message says what was found and names each atom with how it
+    /// differs and its mark. Every answer was a prediction, so it says the
+    /// run's own earlier change may be the cause, beside a machine or a
+    /// plan that changed, and claims neither. It never says the machine
+    /// moved.
     #[test]
-    fn format_moved_says_the_machine_has_moved_and_names_each_atom() {
-        let atoms = [
-            unapproved("/a", Difference::Change { predicted: false }),
-            unapproved("/b", Difference::NoChange { predicted: true }),
+    fn format_not_as_approved_of_predictions_alone_says_an_earlier_change_may_have_missed() {
+        let differences = [
+            unapproved("/a", Difference::OtherChange { predicted: true }),
+            unapproved("/b", Difference::Change { predicted: true }),
         ];
         assert_eq!(
-            format_moved(1, 3, &atoms),
-            "the machine has moved since the preview: at resource epoch 2 of 3, \
-             file:/a would change, where no change was approved; \
-             file:/b would not change, where a change was approved \
+            format_not_as_approved(1, 3, &differences),
+            "resource epoch 2 of 3 is not as its change set approved: \
+             file:/a would change another way than was approved \
+             (a prediction, made ahead of an earlier change); \
+             file:/b would change, where no change was approved \
              (a prediction, made ahead of an earlier change). \
+             An earlier change of this run did other than the preview predicted, \
+             or the machine or the plan has changed since the preview; \
+             lusid cannot tell which. \
              No operation of that epoch was run; \
              epoch 1 has already been applied to the target. \
              Preview again, and apply that change set.",
         );
     }
 
-    /// Where every atom is one the preview could not probe, nothing has
-    /// moved, and the message does not say so.
+    /// An answer that was no prediction was probed before the run changed
+    /// anything, so the machine or the plan has changed since the preview,
+    /// and the message says so beside any prediction.
     #[test]
-    fn format_moved_of_unknown_atoms_alone_does_not_say_the_machine_has_moved() {
-        let message = format_moved(0, 1, &[unapproved("/a", Difference::WasUnknown)]);
+    fn format_not_as_approved_of_an_answer_that_was_no_prediction_says_the_machine_or_the_plan_changed()
+     {
+        let differences = [
+            unapproved("/a", Difference::NoChange { predicted: false }),
+            unapproved("/b", Difference::NoChange { predicted: true }),
+        ];
+        let message = format_not_as_approved(0, 2, &differences);
+        assert_eq!(
+            message,
+            "resource epoch 1 of 2 is not as its change set approved: \
+             file:/a would not change, where a change was approved; \
+             file:/b would not change, where a change was approved \
+             (a prediction, made ahead of an earlier change). \
+             Where an answer was no prediction, the run made no change before it probed \
+             that atom, so the machine or the plan has changed since the preview. \
+             No operation of that epoch was run; no earlier epochs ran. \
+             Preview again, and apply that change set.",
+        );
+        assert!(!message.contains("did other than"), "{message}");
+    }
+
+    /// Handlers that no atom with a difference of its own fires come of an
+    /// item that gained an `on_change`, so the plan was edited. Where an
+    /// atom of the item changed and was not approved to, it fires the
+    /// handlers too, and they count with its difference.
+    #[test]
+    fn format_not_as_approved_says_the_plan_was_edited_only_of_an_item_none_of_whose_atoms_differs()
+    {
+        let edited = format_not_as_approved(
+            0,
+            1,
+            &[
+                unapproved("/a", handlers("web/conf")),
+                unapproved("/b", handlers("web/conf")),
+            ],
+        );
+        assert!(
+            edited.starts_with("resource epoch 1 of 1 is not as its change set approved: "),
+            "{edited}"
+        );
+        assert!(
+            edited.contains(
+                "Every atom that fires the `on_change` of web/conf changed as approved, \
+                 so the plan was edited since the preview: it gained that `on_change`."
+            ),
+            "{edited}"
+        );
+        assert!(!edited.contains("did other than"), "{edited}");
+
+        // `/a` changed as approved, and `/b`, of the same item, changed
+        // where no change was approved: the change set cannot hold the
+        // handlers for either.
+        let one_atom_changed = format_not_as_approved(
+            0,
+            1,
+            &[
+                unapproved("/b", Difference::Change { predicted: true }),
+                unapproved("/a", handlers("web/conf")),
+                unapproved("/b", handlers("web/conf")),
+            ],
+        );
+        assert!(!one_atom_changed.contains("edited"), "{one_atom_changed}");
+        assert!(
+            one_atom_changed.contains("did other than the preview predicted"),
+            "{one_atom_changed}"
+        );
+
+        // `/a` was approved to change and was found not to, so the
+        // handlers fire for `/b` alone, which changed as approved.
+        let one_atom_did_not = format_not_as_approved(
+            0,
+            1,
+            &[
+                unapproved("/a", Difference::NoChange { predicted: false }),
+                unapproved("/b", handlers("web/conf")),
+            ],
+        );
+        assert!(!one_atom_did_not.contains("edited"), "{one_atom_did_not}");
+        assert!(
+            one_atom_did_not.contains("the machine or the plan has changed"),
+            "{one_atom_did_not}"
+        );
+    }
+
+    /// An edited plan and an answer that was no prediction: the message
+    /// says both.
+    #[test]
+    fn format_not_as_approved_says_both_causes_where_both_hold() {
+        let message = format_not_as_approved(
+            0,
+            1,
+            &[
+                unapproved("/a", Difference::Change { predicted: false }),
+                unapproved("/b", handlers("db")),
+            ],
+        );
+        assert!(
+            message.contains("so the machine or the plan has changed since the preview"),
+            "{message}"
+        );
+        assert!(
+            message.contains("the `on_change` of db changed as approved"),
+            "{message}"
+        );
+        assert!(!message.contains("did other than"), "{message}");
+    }
+
+    /// Where every atom is one the preview could not probe, the message
+    /// opens as it always has, and names no other cause.
+    #[test]
+    fn format_not_as_approved_of_unknown_atoms_alone_opens_with_the_change_the_preview_could_not_know()
+     {
+        let message = format_not_as_approved(0, 1, &[unapproved("/a", Difference::WasUnknown {})]);
         assert_eq!(
             message,
             "the change set does not approve a change the preview could not know: \
@@ -1669,33 +1863,42 @@ mod tests {
 
     /// An unknown atom that changes fires its item's handlers, which the
     /// preview could not know either: the change set holds them for the
-    /// item's other atoms alone, or not at all. Nothing moved there. A
-    /// handler that no unknown atom fires is a machine that moved.
+    /// item's other atoms alone, or not at all. They count with the
+    /// unknown. A handler that no unknown atom fires is an edited plan.
     #[test]
-    fn format_moved_of_an_unknown_and_the_handlers_it_fires_does_not_say_the_machine_has_moved() {
-        let handlers = |item: &str| Difference::Handlers {
-            item: item.parse().expect("the test's path is one"),
-        };
+    fn format_not_as_approved_counts_the_handlers_an_unknown_fires_with_the_unknown() {
         let by_the_unknown = [
-            unapproved("/b", Difference::WasUnknown),
+            unapproved("/b", Difference::WasUnknown {}),
             unapproved("/a", handlers("web")),
             unapproved("/b", handlers("web")),
         ];
-        let message = format_moved(1, 2, &by_the_unknown);
-        assert!(message.contains("the preview could not know"), "{message}");
-        assert!(!message.contains("has moved"), "{message}");
+        let message = format_not_as_approved(1, 2, &by_the_unknown);
+        assert!(
+            message.starts_with(
+                "the change set does not approve a change the preview could not know: "
+            ),
+            "{message}"
+        );
+        assert!(!message.contains("edited"), "{message}");
 
         let by_another = [
-            unapproved("/b", Difference::WasUnknown),
+            unapproved("/b", Difference::WasUnknown {}),
             unapproved("/a", handlers("db")),
         ];
-        let message = format_moved(1, 2, &by_another);
-        assert!(message.starts_with("the machine has moved"), "{message}");
+        let message = format_not_as_approved(1, 2, &by_another);
+        assert!(
+            message.starts_with("resource epoch 2 of 2 is not as"),
+            "{message}"
+        );
+        assert!(
+            message.contains("the `on_change` of db changed as approved"),
+            "{message}"
+        );
     }
 
     #[test]
-    fn format_moved_counts_the_atoms_past_those_it_names() {
-        let atoms: Vec<Unapproved> = (0..MAX_MOVED_NAMED + 3)
+    fn format_not_as_approved_counts_the_differences_past_those_it_names() {
+        let differences: Vec<Unapproved> = (0..MAX_DIFFERENCES_NAMED + 3)
             .map(|n| {
                 unapproved(
                     &format!("/{n}"),
@@ -1703,7 +1906,7 @@ mod tests {
                 )
             })
             .collect();
-        let message = format_moved(0, 1, &atoms);
+        let message = format_not_as_approved(0, 1, &differences);
         assert!(
             message.contains("file:/7 would change another way than was approved; and 3 more. ")
         );

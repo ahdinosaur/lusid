@@ -15,9 +15,9 @@
 //!   writes no stream.
 //! - `3` where the change set of `--change-set` was not applied in full:
 //!   it was refused before any probe, or the run stopped at an epoch that
-//!   is not as it approved: the machine has moved since the preview, or
-//!   the preview could not know or predict what the epoch holds. A fresh
-//!   preview gives a change set that fits.
+//!   is not as it approved: the machine or the plan has changed since the
+//!   preview, or the preview could not know or predict what the epoch
+//!   holds. A fresh preview gives a change set that fits.
 //! - `130` on user abort at a per-epoch confirm prompt (mirrors the SIGINT
 //!   convention so shells / CI can distinguish "operator said no" from
 //!   "something broke").
@@ -201,7 +201,7 @@ fn exit_code(error: &ApplyError) -> i32 {
         | ApplyError::HostPathValidation(_)
         | ApplyError::ResourcePrepare(_) => 1,
 
-        ApplyError::ChangeSet { .. } | ApplyError::Moved { .. } => 3,
+        ApplyError::ChangeSet { .. } | ApplyError::NotAsApproved { .. } => 3,
 
         ApplyError::AbortedByUser { .. } => 130,
     }

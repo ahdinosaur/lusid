@@ -15,12 +15,11 @@
 //! length and hash.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
 
 use serde::Serialize;
 use thiserror::Error;
 
-use lusid_apply_stdio::{Answer, AtomAnswer, ChangeSet, FiredHandler};
+use lusid_apply_stdio::{Answer, AtomAnswer, ChangeSet, Difference, FiredHandler};
 use lusid_operation::Operation;
 use lusid_plan::{Atom, NothingNamed, PlanPath, PlanTree, Selected, item_leaves};
 use lusid_resource::{AtomKey, ResourceChange};
@@ -82,96 +81,6 @@ pub enum OtherPlan {
         "the change set holds `on_change` operations for the item {item}, and the plan declares others for it, or none"
     )]
     OtherHandlers { item: PlanPath },
-}
-
-/// An atom that an apply found other than its change set approved.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Unapproved {
-    /// The atom's key.
-    pub atom: AtomKey,
-
-    /// How what was found for it differs from what was approved.
-    pub difference: Difference,
-}
-
-/// How what an apply found for an atom differs from what was approved.
-///
-/// `predicted` is whether the approved answer was a prediction: the
-/// preview probed the atom ahead of a change that the apply made first.
-/// Then the machine may be as the run left it, and that change did other
-/// to the atom than the preview predicted.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Difference {
-    /// The atom would change, and no change was approved.
-    Change {
-        /// See [`Difference`].
-        predicted: bool,
-    },
-
-    /// The atom is as the plan wants it, and a change was approved.
-    NoChange {
-        /// See [`Difference`].
-        predicted: bool,
-    },
-
-    /// The atom would change another way than was approved.
-    OtherChange {
-        /// See [`Difference`].
-        predicted: bool,
-    },
-
-    /// The atom would change, and the preview could not probe it, so its
-    /// answer was unknown.
-    WasUnknown,
-
-    /// The atom's change fires the handlers of `item`, which the change
-    /// set does not hold as they would fire: for the changes of these
-    /// atoms. The atom's own change may be as approved, and may be of an
-    /// earlier epoch than the one the handlers are due in.
-    Handlers {
-        /// The path of the item whose `on_change` would fire.
-        item: PlanPath,
-    },
-}
-
-impl Difference {
-    /// Whether the approved answer was a prediction.
-    fn predicted(&self) -> bool {
-        match self {
-            Difference::Change { predicted }
-            | Difference::NoChange { predicted }
-            | Difference::OtherChange { predicted } => *predicted,
-            Difference::WasUnknown | Difference::Handlers { .. } => false,
-        }
-    }
-}
-
-impl fmt::Display for Unapproved {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let atom = &self.atom;
-        match &self.difference {
-            Difference::Change { .. } => {
-                write!(f, "{atom} would change, where no change was approved")?
-            }
-            Difference::NoChange { .. } => {
-                write!(f, "{atom} would not change, where a change was approved")?
-            }
-            Difference::OtherChange { .. } => {
-                write!(f, "{atom} would change another way than was approved")?
-            }
-            Difference::WasUnknown => {
-                write!(f, "{atom} would change, which the preview could not know")?
-            }
-            Difference::Handlers { item } => write!(
-                f,
-                "{atom} would fire the `on_change` of {item}, which was not approved as it would fire"
-            )?,
-        }
-        if self.difference.predicted() {
-            write!(f, " (a prediction, made ahead of an earlier change)")?;
-        }
-        Ok(())
-    }
 }
 
 impl Approved {
@@ -256,7 +165,7 @@ impl Approved {
             (Answer::NoChange {} | Answer::Unknown {}, None) => None,
             (Answer::Change { change, .. }, Some(found)) if written_alike(change, found) => None,
             (Answer::NoChange {}, Some(_)) => Some(Difference::Change { predicted }),
-            (Answer::Unknown {}, Some(_)) => Some(Difference::WasUnknown),
+            (Answer::Unknown {}, Some(_)) => Some(Difference::WasUnknown {}),
             (Answer::Change { .. }, None) => Some(Difference::NoChange { predicted }),
             (Answer::Change { .. }, Some(_)) => Some(Difference::OtherChange { predicted }),
         }

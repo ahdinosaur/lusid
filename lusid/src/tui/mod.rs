@@ -85,7 +85,7 @@ pub(crate) fn kind_word(kind: &RunErrorKind) -> &'static str {
         RunErrorKind::Probe { .. } => "probe",
         RunErrorKind::Operation { .. } => "operation",
         RunErrorKind::ChangeSet => "change-set",
-        RunErrorKind::Moved { .. } => "moved",
+        RunErrorKind::NotAsApproved { .. } => "not-as-approved",
         RunErrorKind::Selection { .. } => "selection",
         RunErrorKind::Environment => "environment",
     }

@@ -125,7 +125,8 @@ fn an_apply_of_its_approved_change_set_applies_exactly_it_and_reads_no_answer() 
 }
 
 #[test]
-fn an_apply_stops_and_says_the_machine_has_moved_where_the_target_changed_after_the_preview() {
+fn an_apply_stops_as_not_as_approved_and_holds_each_difference_where_the_target_changed_after_the_preview()
+ {
     let scratch = Scratch::new();
     let target = scratch.target();
     let plan = chain_plan(&target);
@@ -138,16 +139,23 @@ fn an_apply_stops_and_says_the_machine_has_moved_where_the_target_changed_after_
 
     assert_eq!(run.code, Some(3), "{run}");
     let error = failure(&run);
-    assert_eq!(error["kind"], "Moved", "{run}");
+    assert_eq!(error["kind"], "NotAsApproved", "{run}");
     assert_eq!(error["resource_epoch"], 1, "{run}");
+    // The preview answered for the file ahead of the first epoch's change,
+    // so its answer was a prediction.
     let second = format!("file:{}/second", target.display());
-    assert_eq!(error["atoms"], json!([second]), "{run}");
+    assert_eq!(
+        error["differences"],
+        json!([{ "atom": second, "difference": { "NoChange": { "predicted": true } } }]),
+        "{run}"
+    );
     let message = error["message"].as_str().expect("a message");
     assert!(
-        message.starts_with("the machine has moved since the preview: "),
+        message.starts_with("resource epoch 2 of 2 is not as its change set approved: "),
         "{run}"
     );
     assert!(message.contains(&second), "{run}");
+    assert!(!message.contains("moved"), "{run}");
     // The first epoch was as approved, and was applied. No operation of
     // the second was run: neither a change's nor the handler's.
     let epochs = run.events_named("OperationsApplyEpochAdded");
@@ -155,6 +163,112 @@ fn an_apply_stops_and_says_the_machine_has_moved_where_the_target_changed_after_
     assert_eq!(epochs[0]["resource_epoch"], 0, "{run}");
     assert_eq!(run.events_named("OperationApplyStart").len(), 1, "{run}");
     assert_eq!(scratch.target_holds(), ["first", "second"], "{run}");
+}
+
+/// The plan gained an `on_change` after its preview, on an item whose atom
+/// changes as approved. The change set holds no handler for it, and the
+/// message says the plan was edited.
+#[test]
+fn an_apply_of_a_plan_that_gained_an_on_change_says_the_plan_was_edited() {
+    let scratch = Scratch::new();
+    let target = scratch.target();
+    let plan = chain_plan(&target);
+    let without_handler = plan[..plan.find("    on_change:").expect("a handler")].to_string();
+    let approved = scratch.keep(change_set(&scratch.preview(&without_handler)));
+
+    let run = scratch.apply_held_to(&plan, &approved);
+
+    assert_eq!(run.code, Some(3), "{run}");
+    let error = failure(&run);
+    assert_eq!(error["kind"], "NotAsApproved", "{run}");
+    let second = format!("file:{}/second", target.display());
+    assert_eq!(
+        error["differences"],
+        json!([{ "atom": second, "difference": { "Handlers": { "item": "second" } } }]),
+        "{run}"
+    );
+    let message = error["message"].as_str().expect("a message");
+    assert!(
+        message.contains("so the plan was edited since the preview"),
+        "{run}"
+    );
+    assert!(!message.contains("did other than"), "{run}");
+    assert_eq!(scratch.target_holds(), ["first"], "{run}");
+}
+
+/// A plan in which a command writes the file that a later item manages,
+/// as a package ships the config a later item writes, with no package: the
+/// command `package` writes `conf` under `target`, and the file `conf`,
+/// which requires it, is to hold the bytes of the project's `conf`. A
+/// preview finds no file, and predicts that it is added.
+fn package_then_config_plan(target: &Path) -> String {
+    let target = target.display();
+    format!(
+        r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/command"
+    id: "package"
+    params:
+      status: "install"
+      is_installed: "test -f {target}/conf"
+      install: "echo package > {target}/conf"
+  - module: "@resource/file"
+    id: "conf"
+    params:
+      state: "sourced"
+      source: "./conf"
+      path: "{target}/conf"
+    requires: ["package"]
+"#
+    )
+}
+
+/// Nothing but the run touched the machine. The run's own command wrote
+/// the file, so the apply finds it would be modified where the preview
+/// predicted it added. The final event holds that difference and its
+/// mark, and the message claims no machine that moved.
+#[test]
+fn an_apply_stops_at_a_prediction_that_missed_and_says_its_own_earlier_change_may_be_why() {
+    let scratch = Scratch::new();
+    let project = scratch.dir.path().join("project");
+    fs::create_dir(&project).expect("create the project");
+    fs::write(project.join("conf"), "mine\n").expect("write the plan's source");
+    let target = scratch.target();
+    let plan = package_then_config_plan(&target);
+
+    let preview = scratch.preview(&plan);
+    let approved = change_set(&preview);
+    let conf = format!("file:{}/conf", target.display());
+    let predicted = answer(approved, &conf);
+    assert_eq!(predicted["follows_a_change"], true, "{preview}");
+    assert_eq!(predicted["answer"]["Change"]["kind"], "Added", "{preview}");
+
+    let run = scratch.apply_held_to(&plan, &scratch.keep(approved));
+
+    assert_eq!(run.code, Some(3), "{run}");
+    let error = failure(&run);
+    assert_eq!(error["kind"], "NotAsApproved", "{run}");
+    assert_eq!(error["resource_epoch"], 1, "{run}");
+    assert_eq!(
+        error["differences"],
+        json!([{ "atom": conf, "difference": { "OtherChange": { "predicted": true } } }]),
+        "{run}"
+    );
+    let message = error["message"].as_str().expect("a message");
+    assert!(
+        message.contains(
+            "An earlier change of this run did other than the preview predicted, \
+             or the machine or the plan has changed since the preview; lusid cannot tell which."
+        ),
+        "{run}"
+    );
+    assert!(!message.contains("moved"), "{run}");
+    // The command ran, and the file holds what it wrote: no operation of
+    // the file's epoch was run.
+    let written = fs::read_to_string(target.join("conf")).expect("read the file");
+    assert_eq!(written, "package\n", "{run}");
 }
 
 /// The plan of the `lusid` binary's fixture `program_then_command_plan`,
@@ -215,14 +329,22 @@ fn an_unknown_that_turns_out_to_be_a_change_stops_the_run_before_its_epoch_s_fir
 
     assert_eq!(run.code, Some(3), "{run}");
     let error = failure(&run);
-    assert_eq!(error["kind"], "Moved", "{run}");
-    assert_eq!(error["atoms"], json!(["command:check"]), "{run}");
+    assert_eq!(error["kind"], "NotAsApproved", "{run}");
+    assert_eq!(
+        error["differences"],
+        json!([{ "atom": "command:check", "difference": { "WasUnknown": {} } }]),
+        "{run}"
+    );
     // The command is in the plan's last epoch. Nothing moved the machine,
     // and the message does not say so.
     let last_epoch = error["resource_epoch"].as_u64().expect("an epoch");
     let message = error["message"].as_str().expect("a message");
-    assert!(message.contains("the preview could not know"), "{run}");
-    assert!(!message.contains("has moved"), "{run}");
+    assert!(
+        message
+            .starts_with("the change set does not approve a change the preview could not know: "),
+        "{run}"
+    );
+    assert!(!message.contains("moved"), "{run}");
     // Every epoch before the command's was applied, and no operation of
     // the command's was run.
     assert!(target.join("tool").is_file(), "{run}");
@@ -238,9 +360,11 @@ fn an_unknown_that_turns_out_to_be_a_change_stops_the_run_before_its_epoch_s_fir
 /// The command of the fixture, with a handler on its item. The preview
 /// could not know that the command would change, so it could not know
 /// that the handler would fire either: the change set does not hold it.
-/// Nothing moved the machine, and the message does not say so.
+/// Nothing moved the machine and nobody edited the plan, and the message
+/// says neither.
 #[test]
-fn an_unknown_that_changes_and_fires_a_handler_is_not_said_to_be_a_machine_that_moved() {
+fn an_unknown_that_changes_and_fires_a_handler_is_not_said_to_be_a_machine_or_a_plan_that_changed()
+{
     let scratch = Scratch::where_a_program_runs();
     let project = scratch.dir.path().join("project");
     fs::create_dir(&project).expect("create the project");
@@ -264,11 +388,24 @@ fn an_unknown_that_changes_and_fires_a_handler_is_not_said_to_be_a_machine_that_
 
     assert_eq!(run.code, Some(3), "{run}");
     let error = failure(&run);
-    assert_eq!(error["kind"], "Moved", "{run}");
-    assert_eq!(error["atoms"], json!(["command:check"]), "{run}");
+    assert_eq!(error["kind"], "NotAsApproved", "{run}");
+    assert_eq!(
+        error["differences"],
+        json!([
+            { "atom": "command:check", "difference": { "WasUnknown": {} } },
+            { "atom": "command:check", "difference": { "Handlers": { "item": "check" } } },
+        ]),
+        "{run}"
+    );
     let message = error["message"].as_str().expect("a message");
     assert!(message.contains("the `on_change` of check"), "{run}");
-    assert!(!message.contains("has moved"), "{run}");
+    assert!(
+        message
+            .starts_with("the change set does not approve a change the preview could not know: "),
+        "{run}"
+    );
+    assert!(!message.contains("moved"), "{run}");
+    assert!(!message.contains("edited"), "{run}");
     assert!(!target.join("installed").exists(), "{run}");
     assert!(!target.join("fired").exists(), "{run}");
 }

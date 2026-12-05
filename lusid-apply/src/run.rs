@@ -33,13 +33,13 @@
 //! - **A failure.** The first probe or operation that fails ends the run.
 //!
 //! A run held to a change set stops before the first operation of an epoch
-//! that is not as approved ([`Ending::Moved`]): an atom would change where
-//! no change was approved, would not where one was, or would change another
-//! way, or a handler is due that the change set does not hold so. An atom
-//! the preview could not probe is as approved where it turns out not to
-//! change, and not where it does. The core cannot tell a machine that
-//! something else moved from a prediction that missed, so both stop the
-//! run, and the ending says which answers were predictions.
+//! that is not as approved ([`Ending::NotAsApproved`]): an atom would change
+//! where no change was approved, would not where one was, or would change
+//! another way, or a handler is due that the change set does not hold so.
+//! An atom the preview could not probe is as approved where it turns out not
+//! to change, and not where it does. The core cannot tell a machine or a
+//! plan that changed from a prediction that missed, so both stop the run,
+//! and the ending says which answers were predictions.
 //!
 //! A preview is the same run with the writes off ([`Writes::Off`]). Every
 //! epoch is probed and diffed as above, and none asks and none runs an
@@ -74,7 +74,8 @@ use std::fmt::Display;
 use std::mem::Discriminant;
 
 use lusid_apply_stdio::{
-    AppUpdate, AtomAnswer, ChangeLabel, ChangeSet, EpochSummary, FiredHandler, Phase,
+    AppUpdate, AtomAnswer, ChangeLabel, ChangeSet, Difference, EpochSummary, FiredHandler, Phase,
+    Unapproved,
 };
 use lusid_causality::{EpochError, compute_epochs};
 use lusid_operation::Operation;
@@ -85,7 +86,7 @@ use lusid_plan::{
 use lusid_resource::{AtomKey, Resource, ResourceChangeTrait, ResourceState, ResourceStateError};
 use lusid_tree::Tree;
 
-use crate::approval::{Approved, Difference, Unapproved};
+use crate::approval::Approved;
 
 /// Whether a run makes the changes it finds, and what approves them.
 #[derive(Debug)]
@@ -217,12 +218,13 @@ pub(crate) enum Ending<F> {
     Unordered(EpochError<PlanNodeId>),
 
     /// What the run found in this epoch is not what its change set
-    /// approved, so it stopped before the epoch's first operation. `atoms`
-    /// are the atoms that are not as approved, in the epoch's order, and
-    /// after them those that fire a handler the change set does not hold.
-    Moved {
+    /// approved, so it stopped before the epoch's first operation.
+    /// `differences` are the atoms that are not as approved, in the epoch's
+    /// order, and after them those that fire a handler the change set does
+    /// not hold.
+    NotAsApproved {
         resource_epoch: usize,
-        atoms: Vec<Unapproved>,
+        differences: Vec<Unapproved>,
     },
 }
 
@@ -714,9 +716,9 @@ impl Run {
                     }
                 }
                 if !unapproved.is_empty() {
-                    effects.push(Effect::End(Ending::Moved {
+                    effects.push(Effect::End(Ending::NotAsApproved {
                         resource_epoch,
-                        atoms: unapproved,
+                        differences: unapproved,
                     }));
                     return;
                 }
@@ -1280,14 +1282,15 @@ mod tests {
                     )
                 }
                 Effect::End(Ending::Unordered(error)) => format!("-> end: unordered: {error}"),
-                Effect::End(Ending::Moved {
+                Effect::End(Ending::NotAsApproved {
                     resource_epoch,
-                    atoms,
+                    differences,
                 }) => {
-                    let atoms: Vec<String> = atoms.iter().map(Unapproved::to_string).collect();
+                    let differences: Vec<String> =
+                        differences.iter().map(Unapproved::to_string).collect();
                     format!(
-                        "-> end: moved at epoch {resource_epoch}: {}",
-                        atoms.join("; ")
+                        "-> end: not as approved at epoch {resource_epoch}: {}",
+                        differences.join("; ")
                     )
                 }
             })
@@ -2130,7 +2133,9 @@ mod tests {
             step(&mut run, probed(4, absent()))
                 .last()
                 .map(String::as_str),
-            Some("-> end: moved at epoch 0: file:/b would change, where no change was approved"),
+            Some(
+                "-> end: not as approved at epoch 0: file:/b would change, where no change was approved"
+            ),
         );
 
         let (mut run, _) = two_epochs_held_to(&a_and_c_would_change());
@@ -2142,7 +2147,7 @@ mod tests {
                 "ResourceChangesNode file:/a: no change",
                 "ResourceStatesNodeComplete file:/b: Present",
                 "ResourceChangesNode file:/b: no change",
-                "-> end: moved at epoch 0: file:/a would not change, where a change was approved",
+                "-> end: not as approved at epoch 0: file:/a would not change, where a change was approved",
             ],
         );
         // The run has ended, and asks for nothing more.
@@ -2151,7 +2156,7 @@ mod tests {
 
     /// The change of `/c` was predicted, with the change to `/a` not yet
     /// made. Found other in the apply, it stops the run as a machine that
-    /// moved does, since the core cannot tell the two apart, and the
+    /// changed does, since the core cannot tell the two apart, and the
     /// ending says that the answer was a prediction. Epoch 0 was applied
     /// first.
     #[test]
@@ -2166,7 +2171,7 @@ mod tests {
             [
                 "ResourceStatesNodeComplete file:/c: Present",
                 "ResourceChangesNode file:/c: no change",
-                "-> end: moved at epoch 1: file:/c would not change, where a change was approved \
+                "-> end: not as approved at epoch 1: file:/c would not change, where a change was approved \
                  (a prediction, made ahead of an earlier change)",
             ],
         );
@@ -2230,7 +2235,9 @@ mod tests {
         let other = step(&mut held(), probed(2, not_sourced(Some("someone else's"))));
         assert_eq!(
             other.last().map(String::as_str),
-            Some("-> end: moved at epoch 0: file:/a would change another way than was approved"),
+            Some(
+                "-> end: not as approved at epoch 0: file:/a would change another way than was approved"
+            ),
         );
     }
 
@@ -2271,7 +2278,7 @@ mod tests {
                 "ResourceStatesNodeComplete file:/c: Absent",
                 "ResourceChangesNode file:/c: a change",
                 "OperationsNode file:/c",
-                "-> end: moved at epoch 1: file:/c would change, which the preview could not know",
+                "-> end: not as approved at epoch 1: file:/c would change, which the preview could not know",
             ],
         );
     }
@@ -2384,7 +2391,10 @@ mod tests {
                     None
                 };
                 match (apply.last(), stopped_at) {
-                    (Some(Effect::End(Ending::Moved { resource_epoch, .. })), Some(epoch)) => {
+                    (
+                        Some(Effect::End(Ending::NotAsApproved { resource_epoch, .. })),
+                        Some(epoch),
+                    ) => {
                         assert_eq!(*resource_epoch, epoch, "{said}");
                         let later: Vec<AtomKey> = match epoch {
                             0 => vec![key(2), key(4), key(6)],
@@ -2431,8 +2441,46 @@ mod tests {
                 .last()
                 .map(String::as_str),
             Some(
-                "-> end: moved at epoch 0: file:/a would fire the `on_change` of conf, \
+                "-> end: not as approved at epoch 0: file:/a would fire the `on_change` of conf, \
                  which was not approved as it would fire"
+            ),
+        );
+    }
+
+    /// An atom approved to change that is found as the plan wants it fires
+    /// nothing, so the handlers of its item fire for fewer atoms than the
+    /// change set holds them for. The atom that still fires them changed
+    /// as approved, and no one edited the plan.
+    #[test]
+    fn an_atom_found_not_to_change_leaves_its_item_s_handlers_not_held_for_the_others() {
+        let conf = || {
+            atoms(plain_branch(vec![item(
+                "conf",
+                vec![handler_op()],
+                &["/a", "/b"],
+            )]))
+        };
+        let epochs = || vec![vec![(2, file("/a")), (3, file("/b"))]];
+        let preview = Run::start(conf(), epochs(), requires(&[]), None, Writes::Off);
+        let change_set = change_set_of(&stepped_to_its_end(preview, |atom| probed(atom, absent())));
+
+        let approved = Approved::of(&change_set, &conf(), None).expect("its atoms");
+        let (mut run, _) = Run::start::<Failure>(
+            conf(),
+            epochs(),
+            requires(&[]),
+            None,
+            Writes::Approved(approved),
+        );
+        step(&mut run, probed(2, present()));
+        assert_eq!(
+            step(&mut run, probed(3, absent()))
+                .last()
+                .map(String::as_str),
+            Some(
+                "-> end: not as approved at epoch 0: \
+                 file:/a would not change, where a change was approved; \
+                 file:/b would fire the `on_change` of conf, which was not approved as it would fire"
             ),
         );
     }

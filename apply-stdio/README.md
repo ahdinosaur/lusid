@@ -32,7 +32,7 @@ The examples below show the `event` alone.
 The first line of every stream is the version:
 
 ```json
-{"seq":0,"event":{"StreamVersion":{"version":12}}}
+{"seq":0,"event":{"StreamVersion":{"version":13}}}
 ```
 
 `version` is [`STREAM_VERSION`](src/lib.rs), a whole number. It goes up by
@@ -176,7 +176,7 @@ Outline:
       `EpochReady` and reads no answer: the change set approved its epochs
       before it began. An epoch found as the change set holds it goes
       straight on to (e). One that is not ends the run as failed, with the
-      kind `Moved`, before any of its ops.
+      kind `NotAsApproved`, before any of its ops.
 
    e. **Change phase**:
       `OperationsApplyEpochAdded { epoch_index, resource_epoch, phase: Change, operations }`
@@ -219,7 +219,7 @@ Outline:
      plan that does not load ends the stream with this event, straight
      after the version.
      `lusid-apply` exits 2 for the kinds `Environment` and `Selection`, 3
-     for the kinds `ChangeSet` and `Moved`, and 1 for every other.
+     for the kinds `ChangeSet` and `NotAsApproved`, and 1 for every other.
 
    The error's `kind` is one of:
 
@@ -234,7 +234,7 @@ Outline:
    | `Probe` | An atom's state could not be probed. `atom` beside `kind` holds the key of that atom, as in `{"kind":"Probe","atom":"command:web/migrate","message":"..."}`. It was sent `ResourceStatesNodeStart`, and no event after. |
    | `Operation` | An operation failed. `atoms` beside `kind` holds the keys of the atoms it ran for, in the tree's order, the ones sent `ResourceApplyFailed`. |
    | `ChangeSet` | The change set the run was to apply cannot be applied: its file cannot be read, it does not read as a change set whose digest is its content's, or it is of another plan. Nothing was probed. The message says which. |
-   | `Moved` | What the run found at an epoch is not what its change set approved, so it stopped before that epoch's first op. The machine has moved since the preview, or one of the two things below. `resource_epoch` beside `kind` holds the epoch, zero-based, and `atoms` the keys of the atoms that are not as approved, each once, as in `{"kind":"Moved","resource_epoch":1,"atoms":["file:/etc/motd"],"message":"..."}`. First, in the epoch's order, the atoms of the epoch whose own change is not as approved. An atom is among them too where an earlier change of the run did other to it than the preview predicted, and where the preview could not probe it and it turned out to change. After them, the atoms whose changes fire an item's `on_change` that the change set does not hold for those atoms, item by item in the tree's order and by key within an item: such an atom's own change may be as approved, and may be of an earlier epoch, already applied. The message says which each is, of as many as it names. Epochs before it stay applied. |
+   | `NotAsApproved` | What the run found at an epoch is not what its change set approved, so it stopped before that epoch's first op. The kind names no cause, since the worker cannot always tell one: see below. `resource_epoch` beside `kind` holds the epoch, zero-based, and `differences` each atom that is not as approved, with how it differs, as in `{"kind":"NotAsApproved","resource_epoch":1,"differences":[{"atom":"file:/etc/motd","difference":{"NoChange":{"predicted":true}}}],"message":"..."}`. Epochs before it stay applied. |
    | `Selection` | A name of the run's selection names no atom of the plan. `names` beside `kind` holds each such name as it is written, a key or a path, the keys before the paths, as in `{"kind":"Selection","names":["web/ngnix"],"message":"..."}`. Nothing was probed. |
    | `Environment` | The worker's own environment is wrong: its directories, the system, its parameters, or its pipes. |
 
@@ -275,6 +275,36 @@ Outline:
    - The `message` names the key and each place too.
    - Nothing was probed: the conflict is found once the atoms are known, and
      the tree of atoms is not sent.
+
+   A run that is not as approved holds each difference:
+
+   - `differences` holds one entry for each difference, each with the
+     atom's key under `atom` and how it differs under `difference`. First,
+     in the epoch's order, the atoms of the epoch whose own change is not
+     as approved. After them, the atoms whose changes fire an item's
+     `on_change` that the change set does not hold for those atoms, item by
+     item in the tree's order and by key within an item. An atom is there
+     twice where it differs itself and fires such a handler.
+   - `{"Change":{"predicted":...}}`: the atom would change, and no change
+     was approved. `{"NoChange":{"predicted":...}}`: it would not, and a
+     change was. `{"OtherChange":{"predicted":...}}`: it would change
+     another way than was approved.
+   - `predicted` is whether the approved answer was a prediction, made
+     ahead of an earlier change of the run, as the change set's
+     `follows_a_change` marks it. Where it is `true`, that change may have
+     done other to the atom than the preview predicted. Where it is
+     `false`, the run made no change before it probed the atom, so the
+     machine or the plan has changed since the preview.
+   - `{"WasUnknown":{}}`: the atom would change, and the preview could not
+     probe it, so nothing approved the change. It has no mark.
+   - `{"Handlers":{"item":"web/conf"}}`: the atom's change fires the
+     `on_change` of that item, which the change set does not hold as it
+     would fire. The atom's own change may be as approved, and may be of an
+     earlier epoch, already applied. It has no mark.
+   - The message names the first eight differences, counts the rest, and
+     says what can have caused them, and no cause the worker does not know:
+     [`lusid-apply`](../lusid-apply/README.md#an-approved-change-set) has
+     the rules.
 
    A stream that ends with no final event is a run whose worker could not
    write one: it panicked, was killed, or could not read its own command

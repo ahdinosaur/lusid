@@ -5,7 +5,7 @@
 
 use std::{fs, path::Path};
 
-use lusid_apply_stdio::{AppUpdate, RunEnding, RunErrorKind};
+use lusid_apply_stdio::{AppUpdate, Difference, RunEnding, RunErrorKind, Unapproved};
 
 use crate::harness::{ScratchProject, directory_plan, ending, events, final_line};
 
@@ -130,7 +130,7 @@ fn an_apply_handed_a_preview_s_change_set_applies_exactly_it_with_no_yes_and_no_
 }
 
 #[test]
-fn an_apply_stops_says_the_machine_has_moved_and_exits_3_where_the_target_changed_after_the_preview()
+fn an_apply_stops_names_the_kind_not_as_approved_and_exits_3_where_the_target_changed_after_the_preview()
  {
     let project = chain_project();
     let target = project.target();
@@ -146,15 +146,24 @@ fn an_apply_stops_says_the_machine_has_moved_and_exits_3_where_the_target_change
     assert_eq!(run.code, Some(3), "{run}");
     let line = final_line(&run);
     assert!(
-        line.starts_with("run failed (moved): the machine has moved since the preview"),
+        line.starts_with(
+            "run failed (not-as-approved): resource epoch 2 of 2 is not as its change set approved: "
+        ),
         "{run}"
     );
+    let second = format!("file:{}/second", target.display());
     assert!(
-        line.contains(&format!("file:{}/second", target.display())),
+        line.contains(&format!(
+            "{second} would not change, where a change was approved (a prediction"
+        )),
         "{run}"
     );
+    // The answer was a prediction, so lusid cannot tell the machine that
+    // changed from an earlier change of its own, and says so.
+    assert!(line.contains("lusid cannot tell which"), "{run}");
+    assert!(!line.contains("moved"), "{run}");
     // The first epoch was as approved, and stays applied. Of the epoch
-    // that moved the target holds nothing: `second` is the file made
+    // that stopped the target holds nothing: `second` is the file made
     // above, and neither `third` nor the handler's `fired` is there.
     assert_eq!(holds(&target), ["first", "second"], "{run}");
     // A run that stopped clears what lusid staged for its worker too.
@@ -165,24 +174,35 @@ fn an_apply_stops_says_the_machine_has_moved_and_exits_3_where_the_target_change
     );
 
     // A program reads the same from the stream. The directory is there
-    // now, so this run stops an epoch earlier.
+    // now, so this run stops an epoch earlier, at an answer that was no
+    // prediction.
     let run = project.lusid(&["local", "apply", "--change-set", &change_set, "--json"]);
     assert_eq!(run.code, Some(3), "{run}");
     let RunEnding::Failed { error } = ending(&run) else {
         panic!("the run failed: {run}");
     };
-    let RunErrorKind::Moved {
+    let RunErrorKind::NotAsApproved {
         resource_epoch,
-        atoms,
+        differences,
     } = &error.kind
     else {
-        panic!("the run stopped as moved: {run}");
+        panic!("the run stopped as not as approved: {run}");
     };
     assert_eq!(*resource_epoch, 0, "{run}");
-    let atoms: Vec<String> = atoms.iter().map(ToString::to_string).collect();
     assert_eq!(
-        atoms,
-        [format!("directory:{}/first", target.display())],
+        differences,
+        &[Unapproved {
+            atom: format!("directory:{}/first", target.display())
+                .parse()
+                .expect("a key"),
+            difference: Difference::NoChange { predicted: false },
+        }],
+        "{run}"
+    );
+    assert!(
+        error
+            .message
+            .contains("the machine or the plan has changed since the preview"),
         "{run}"
     );
     assert_eq!(holds(&target), ["first", "second"], "{run}");

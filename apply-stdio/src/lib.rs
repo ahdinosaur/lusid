@@ -93,9 +93,11 @@ use thiserror::Error;
 
 mod change_set;
 mod reader;
+mod unapproved;
 
 pub use change_set::{Answer, AtomAnswer, ChangeSet, ChangeSetError, FiredHandler};
 pub use reader::{StreamError, StreamReader};
+pub use unapproved::{Difference, Unapproved};
 
 /// The version of the stream this crate writes and reads. Every stream
 /// opens with it, as [`AppUpdate::StreamVersion`], and a [`StreamReader`]
@@ -105,7 +107,7 @@ pub use reader::{StreamError, StreamReader};
 /// before would misread or refuse: an event added, or an event or a field
 /// renamed, removed or given another meaning. A [`StreamReader`] refuses an
 /// event it does not know, and skips a field it does not know.
-pub const STREAM_VERSION: u32 = 12;
+pub const STREAM_VERSION: u32 = 13;
 
 /// One line of the stream: an event, and its place in the run's stream.
 ///
@@ -412,24 +414,23 @@ pub enum RunErrorKind {
 
     /// What the run found at `resource_epoch`, zero-based, is not what its
     /// change set approved, so the run stopped before that epoch's first
-    /// operation. The machine has moved since the preview, or one of the
-    /// two things below. `atoms` are the
-    /// keys of the atoms that are not as approved, each once. First, in
-    /// the epoch's order, those of the epoch whose own change is not as
-    /// approved: one that would change where no change was approved, one
-    /// that would not where a change was, and one that would change
-    /// another way. An atom of a later epoch than a change is among them
-    /// where that change did other to it than the preview predicted. So is
-    /// an atom the preview could not probe, which turned out to change.
-    /// After them, the atoms whose changes fire an item's `on_change` that
-    /// the change set does not hold for those atoms, item by item in the
-    /// tree's order and by key within an item: such an atom's own change
-    /// may be as approved, and may be of an earlier epoch, already
-    /// applied. The message says which each is, of as many
-    /// as it names. Epochs applied before it stay applied.
-    Moved {
+    /// operation. The kind names no cause: the machine or the plan may have
+    /// changed since the preview, an earlier change of the run may have done
+    /// other than the preview predicted, or the preview could not know a
+    /// change, and the worker cannot always tell which. `differences` holds
+    /// each atom that is not as approved, with how it differs and whether
+    /// its approved answer was a prediction. First, in the epoch's order,
+    /// those of the epoch whose own change is not as approved. After them,
+    /// the atoms whose changes fire an item's `on_change` that the change
+    /// set does not hold for those atoms, item by item in the tree's order
+    /// and by key within an item: such an atom's own change may be as
+    /// approved, and may be of an earlier epoch, already applied. An atom
+    /// may be there twice, for its own change and for a handler it fires.
+    /// The message names the first eight and says what can have caused
+    /// them. Epochs applied before it stay applied.
+    NotAsApproved {
         resource_epoch: usize,
-        atoms: Vec<AtomKey>,
+        differences: Vec<Unapproved>,
     },
 
     /// The run was given a selection, and `names` are the names of it
@@ -2608,14 +2609,29 @@ mod tests {
             (
                 RunEnding::Failed {
                     error: RunError {
-                        kind: RunErrorKind::Moved {
+                        kind: RunErrorKind::NotAsApproved {
                             resource_epoch: 1,
-                            atoms: vec![key("/a"), AtomKey::new("apt", "curl")],
+                            differences: vec![
+                                Unapproved {
+                                    atom: key("/a"),
+                                    difference: Difference::NoChange { predicted: true },
+                                },
+                                Unapproved {
+                                    atom: AtomKey::new("apt", "curl"),
+                                    difference: Difference::WasUnknown {},
+                                },
+                                Unapproved {
+                                    atom: AtomKey::new("apt", "curl"),
+                                    difference: Difference::Handlers {
+                                        item: "web/conf".parse().unwrap(),
+                                    },
+                                },
+                            ],
                         },
                         message: "bad".into(),
                     },
                 },
-                r#"{"RunEnded":{"Failed":{"error":{"kind":"Moved","resource_epoch":1,"atoms":["file:/a","apt:curl"],"message":"bad"}}}}"#,
+                r#"{"RunEnded":{"Failed":{"error":{"kind":"NotAsApproved","resource_epoch":1,"differences":[{"atom":"file:/a","difference":{"NoChange":{"predicted":true}}},{"atom":"apt:curl","difference":{"WasUnknown":{}}},{"atom":"apt:curl","difference":{"Handlers":{"item":"web/conf"}}}],"message":"bad"}}}}"#,
             ),
         ];
         for (ending, line) in cases {

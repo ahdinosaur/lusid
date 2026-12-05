@@ -133,8 +133,8 @@ pub struct ApprovalArgs {
     /// machine. The change set in it is the approval, so the apply needs
     /// no terminal and no --yes. Each epoch is probed again, and the run
     /// stops before the first operation of an epoch that is not as the
-    /// change set holds it, as when the machine has moved since the
-    /// preview. Refused beside --yes, which would approve what the change
+    /// change set holds it, as when the machine or the plan has changed
+    /// since the preview. Refused beside --yes, which would approve what the change
     /// set does not hold, and beside --select: the apply covers what the
     /// change set does, the selection of its preview included.
     #[arg(long = "change-set", value_name = "FILE", conflicts_with_all = ["yes", "select"])]
@@ -2741,15 +2741,17 @@ mod tests {
 
         // The remote way puts it on the target, and clears it once the
         // worker has ended: here a worker that exits 3, as one does whose
-        // run stopped because the machine had moved. `lusid` exits 3 too.
-        let moved = format!(
+        // run stopped at an epoch that is not as approved. `lusid` exits 3
+        // too.
+        let not_as_approved = format!(
             "{}\n\
              {{\"seq\":1,\"event\":{{\"RunEnded\":{{\"Failed\":{{\"error\":{{\
-             \"kind\":\"Moved\",\"resource_epoch\":0,\"atoms\":[\"file:/a\"],\
-             \"message\":\"the machine has moved since the preview\"}}}}}}}}}}\n",
+             \"kind\":\"NotAsApproved\",\"resource_epoch\":0,\"differences\":[\
+             {{\"atom\":\"file:/a\",\"difference\":{{\"NoChange\":{{\"predicted\":false}}}}}}],\
+             \"message\":\"resource epoch 1 of 1 is not as its change set approved\"}}}}}}}}}}\n",
             version_line(STREAM_VERSION)
         );
-        let session = StandIn::new(&moved, WorkerEnd::Channel(Some(3)));
+        let session = StandIn::new(&not_as_approved, WorkerEnd::Channel(Some(3)));
         let steps = session.steps();
         let remote = remote_as("root");
         let way = remote_way(session, held_to(&change_set), &remote, Vec::new());
