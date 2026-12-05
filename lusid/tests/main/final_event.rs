@@ -6,7 +6,8 @@
 //! renderer's line starts with `run `, the worker's with its timestamp.
 
 use crate::harness::{
-    FAILING_PROBE_PLAN, NO_SUCH_PROGRAM, PLAN_NAME, Run, ScratchProject, directory_plan, final_line,
+    FAILING_PROBE_PLAN, MACHINE, NO_SUCH_PROGRAM, PLAN_NAME, Run, ScratchProject, directory_plan,
+    final_line,
 };
 
 /// A plan whose one command exits non-zero, and needs no root: the probe
@@ -37,7 +38,7 @@ fn failed_command_fails_the_run_and_the_final_line_names_the_atom() {
     let project = ScratchProject::new();
     project.write_plan(FAILING_COMMAND_PLAN);
 
-    let run = project.lusid(&["--no-tui", "local", "apply", "-y"]);
+    let run = project.lusid(&["--no-tui", "apply", MACHINE, "-y"]);
 
     assert_eq!(run.code, Some(1), "{run}");
     // The step is reported failed: the operation, then its atom.
@@ -87,7 +88,7 @@ fn failed_probe_fails_the_run_reports_its_atom_failed_and_the_final_line_names_i
     let project = ScratchProject::new();
     project.write_plan(FAILING_PROBE_PLAN);
 
-    let run = project.lusid(&["--no-tui", "local", "apply", "-y"]);
+    let run = project.lusid(&["--no-tui", "apply", MACHINE, "-y"]);
 
     assert_eq!(run.code, Some(1), "{run}");
     // The atom is reported failed, as one whose operation failed is: one
@@ -133,8 +134,8 @@ fn plan_mistake_prints_a_final_line_with_the_file_and_the_place() {
     project.write_plan(&directory_plan(&project.target()).replace("present", "presnt"));
 
     for args in [
-        &["--no-tui", "local", "apply", "-y"][..],
-        &["--no-tui", "local", "parse"][..],
+        &["--no-tui", "apply", MACHINE, "-y"][..],
+        &["--no-tui", "preview", MACHINE][..],
     ] {
         let run = project.lusid(args);
 
@@ -154,26 +155,4 @@ fn plan_mistake_prints_a_final_line_with_the_file_and_the_place() {
             "{args:?}: {run}"
         );
     }
-}
-
-/// A parse probes no machine, so its last line says that the plan was
-/// read, and not `no changes`, which is the line of an apply that found
-/// nothing to do.
-#[test]
-fn a_clean_parse_prints_that_the_plan_was_read_and_not_no_changes_and_an_apply_its_changes() {
-    let project = ScratchProject::new();
-    project.write_plan(&directory_plan(&project.target()));
-
-    let parse = project.lusid(&["--no-tui", "local", "parse"]);
-    assert_eq!(parse.code, Some(0), "{parse}");
-    assert_eq!(
-        final_line(&parse),
-        "run succeeded: the plan was read, and no machine was probed",
-        "{parse}"
-    );
-    assert!(!parse.stderr.contains("no changes"), "{parse}");
-
-    let apply = project.lusid(&["--no-tui", "local", "apply", "-y"]);
-    assert_eq!(apply.code, Some(0), "{apply}");
-    assert_eq!(final_line(&apply), "run succeeded: 1 change(s)", "{apply}");
 }

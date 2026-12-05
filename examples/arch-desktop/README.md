@@ -6,7 +6,7 @@ XFCE session.
 
 The point of this example:
 
-- Applying a plan to a **graphical VM** (XFCE is visible in the QEMU window opened by `dev apply`).
+- Applying a plan to a **graphical VM** (XFCE is visible in the QEMU window opened by `lusid apply desktop --dev`).
 - Installing a **group of packages** in one go with `@resource/pacman`.
 - Creating a **login account with password** via `@resource/user` + a `chpasswd` shell-out.
 - Sequencing a **package install** before a **service enable** with `requires`.
@@ -56,7 +56,7 @@ own hostname, and picking a real `username` / `password` in the `params`
 block - the defaults are demo-grade). Then run:
 
 ```sh
-lusid local apply --config ./lusid.toml
+lusid apply desktop --config ./lusid.toml
 ```
 
 You'll need `sudo` on the target - `pacman -S`, `useradd`, `chpasswd`, and

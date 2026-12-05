@@ -80,6 +80,6 @@ setup: (params, system) =>
 
 ## Caveat
 
-In a run, `system` reflects the machine running apply, not the target machine. For `local apply` these are the same; for `dev apply` it's the dev VM's view *during apply*; for `remote apply` it's the remote target's view.
+In a run, `system` reflects the machine running apply, not the target machine. For an apply on this machine these are the same; for `lusid apply <machine> --dev` it's the dev VM's view *during apply*; for an apply over SSH it's the remote target's view.
 
 The fields on `lusid.toml`'s `[machines.<id>]` are the *declared* machine spec - what you want it to be. `system` is what apply observes at runtime. Usually they match, but a plan that mismatches its declared OS will see the actual one in `system`.

@@ -1,44 +1,44 @@
 # Apply modes
 
-lusid has three ways to apply a plan, depending on where the target machine is. Each way has a `preview` beside its `apply`, which reaches the machine the same way, shows what the plan would change there, and changes nothing a plan manages: see [Preview first](#preview-first).
+lusid has three ways to apply a plan: on this machine, in a machine's dev VM, and over SSH. The command is `lusid apply <machine>` for each, where `<machine>` is its id in `lusid.toml`. Its entry says whether it is this machine or one reached over SSH, and `--dev` takes its dev VM instead. `lusid preview <machine>` reaches the machine the same way, shows what the plan would change there, and changes nothing a plan manages: see [Preview first](#preview-first).
 
 ## Local
 
-Apply to the host you're sitting at.
+Apply to the host you're sitting at: an entry with no `remote`.
 
 ```sh
-lusid --config ./lusid.toml local apply
+lusid --config ./lusid.toml apply my-laptop
 ```
 
-lusid picks the entry in `lusid.toml` whose `hostname` matches `$(hostname)`. If no entry matches, it errors out.
+You name the machine by its id. An entry with no `remote` is the machine lusid runs on, so its `hostname` must be this machine's, as `hostname` prints it. Where it is not, lusid refuses the entry and reaches nothing. `lusid ssh` opens no shell on this machine, so it refuses such an entry too, unless `--dev` is given.
 
 Use this for the machine in front of you - laptop dotfiles, dev workstation, the box you're SSH'd into for a one-off change.
 
 ## Dev VM
 
-Boot a local QEMU VM matching the machine spec, copy the plan in, apply over SSH.
+With `--dev`, boot a local QEMU VM matching the machine spec, copy the plan in, apply over SSH. This works for an entry of either kind, and the machine itself is not reached.
 
 ```sh
-lusid --config ./lusid.toml dev apply --machine my-server
+lusid --config ./lusid.toml apply my-server --dev
 ```
 
-The first run downloads a cloud image for the machine's `arch` + `os` combination (around 400 MB for Debian, 700 MB for Arch); subsequent runs reuse it. The VM persists between runs - re-applying with the same `--machine` reuses the same VM.
+The first run downloads a cloud image for the machine's `arch` + `os` combination (around 400 MB for Debian, 700 MB for Arch); subsequent runs reuse it. The VM persists between runs - re-applying to the same machine reuses the same VM.
 
 Open an interactive shell on the VM:
 
 ```sh
-lusid --config ./lusid.toml dev ssh --machine my-server
+lusid --config ./lusid.toml ssh my-server --dev
 ```
 
-This is the iteration loop: change your plan, `dev apply`, see what happens, repeat - without touching real hardware.
+This is the iteration loop: change your plan, `lusid apply my-server --dev`, see what happens, repeat - without touching real hardware.
 
 ### Resources / prerequisites
 
-You need QEMU and mkisofs installed locally - see [installation](../installation.md#for-dev-apply-local-qemu-vms).
+You need QEMU and mkisofs installed locally - see [installation](../installation.md#for-dev-vms-local-qemu).
 
 ## Remote
 
-Apply over SSH to a real machine.
+Apply over SSH to a real machine: an entry with a `remote`.
 
 ```toml
 # lusid.toml
@@ -51,9 +51,11 @@ remote = { host = "my-server.example.com" }
 ```
 
 ```sh
-lusid --config ./lusid.toml remote apply --machine my-server
-lusid --config ./lusid.toml remote ssh --machine my-server   # interactive shell
+lusid --config ./lusid.toml apply my-server
+lusid --config ./lusid.toml ssh my-server     # interactive shell
 ```
+
+An entry with a `remote` is reached over SSH from every machine, the one it declares included: its `hostname` is not read.
 
 `remote` accepts:
 
@@ -72,17 +74,17 @@ Trust-on-first-use against `~/.ssh/known_hosts`. The first connection pins whate
 
 ## Preview first
 
-Each way in has a `preview`, which takes what its `apply` takes, except the two flags that approve one, `--yes` and `--change-set`:
+`lusid preview` takes what `lusid apply` takes, except the two flags that approve one, `--yes` and `--change-set`:
 
 ```sh
-lusid --config ./lusid.toml local preview
-lusid --config ./lusid.toml dev preview --machine my-server
-lusid --config ./lusid.toml remote preview --machine my-server
+lusid --config ./lusid.toml preview my-laptop         # this machine
+lusid --config ./lusid.toml preview my-server --dev   # its dev VM
+lusid --config ./lusid.toml preview my-server         # over SSH
 ```
 
 A preview probes everything the plan manages and prints a digest that names the set of changes an apply would make, then each of those changes. It asks nothing and runs no operation.
 
-- It reaches the machine as the apply does, so `dev preview` boots the VM, and `remote preview` connects over SSH and stages lusid's own files on the target.
+- It reaches the machine as the apply does, so a preview under `--dev` boots the VM, and a preview over SSH connects and stages lusid's own files on the target.
 - A probe reads the machine, with one exception: the probe of a `@resource/command` item runs the command its plan gives as `is_installed`. Write one that only reads.
 - A change marked `follows a change` is a prediction. The thing was probed before an earlier change of the same plan was made, and an apply probes it again after that change.
 - Add `--json` for a program: the change set is then an event of the stream on stdout.
@@ -91,11 +93,11 @@ The [CLI reference](../reference/cli.md#preview) has the output, the JSON and th
 
 ### Apply what was previewed
 
-Keep the stream a preview writes under `--json`, and hand it to the apply beside it:
+Keep the stream a preview writes under `--json`, and hand it to the apply of the same machine:
 
 ```sh
-lusid --config ./lusid.toml remote preview --machine my-server --json > preview.jsonl
-lusid --config ./lusid.toml remote apply --machine my-server --change-set preview.jsonl
+lusid --config ./lusid.toml preview my-server --json > preview.jsonl
+lusid --config ./lusid.toml apply my-server --change-set preview.jsonl
 ```
 
 The change set in that file is the approval, so this apply needs neither a terminal nor `--yes`. It applies exactly what the preview found, and nothing else.
@@ -114,12 +116,12 @@ An apply is approved in one of three ways, and the [CLI reference](../reference/
 
 ## Which one when
 
-| Use case | Mode |
+| Use case | Command |
 | --- | --- |
-| Editing your own laptop's config | `local apply` |
-| Iterating on a plan before deploying it | `dev apply` |
-| Seeing what an apply would change, before it | `local preview` / `dev preview` / `remote preview` |
-| Configuring a real server (cloud, homelab, SBC) | `remote apply` |
-| Quick shell on the target | `remote ssh` / `dev ssh` |
-| One-off CI run that applies to a fresh ephemeral box | `remote apply` |
+| Editing your own laptop's config | `apply <machine>`, an entry with no `remote` |
+| Iterating on a plan before deploying it | `apply <machine> --dev` |
+| Seeing what an apply would change, before it | `preview <machine>`, with `--dev` for the dev VM |
+| Configuring a real server (cloud, homelab, SBC) | `apply <machine>`, an entry with a `remote` |
+| Quick shell on the target | `ssh <machine>`, with `--dev` for the dev VM |
+| One-off CI run that applies to a fresh ephemeral box | `apply <machine>`, an entry with a `remote` |
 | Applying exactly what was reviewed, with no terminal | `preview --json`, then `apply --change-set` |

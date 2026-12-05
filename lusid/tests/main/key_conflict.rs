@@ -8,7 +8,7 @@ use std::fs;
 use lusid_apply_stdio::{AppUpdate, RunEnding, RunErrorKind};
 
 use crate::atom_names::{stream_names, tool_names};
-use crate::harness::{PLAN_NAME, Run, ScratchProject, ending, events, final_line};
+use crate::harness::{MACHINE, PLAN_NAME, Run, ScratchProject, ending, events, final_line};
 use crate::mcp::plan_tree;
 
 /// The file every plan here manages, inside `project`'s target directory.
@@ -62,14 +62,14 @@ fn assert_target_is_as_it_was(project: &ScratchProject, run: &Run) {
     assert_eq!(held, "as it was\n", "{run}");
 }
 
-/// Run `lusid` over `project` to apply, and to parse, and hold that each
+/// Run `lusid` over `project` to apply, and to preview, and hold that each
 /// run exits 1 with a final event that is a key conflict over the managed
 /// file, naming `places`, each a path and the name of the plan file it is
 /// declared in, that nothing was probed, and that the target is as it was.
 fn assert_key_conflict(project: &ScratchProject, places: &[(&str, &str)]) {
     for args in [
-        &["local", "apply", "-y", "--json"][..],
-        &["local", "parse", "--json"][..],
+        &["apply", MACHINE, "-y", "--json"][..],
+        &["preview", MACHINE, "--json"][..],
     ] {
         let run = project.lusid(args);
 
@@ -178,12 +178,12 @@ fn two_items_that_agree_on_one_file_still_apply_cleanly() {
         ],
     ));
 
-    let first = project.lusid(&["--no-tui", "local", "apply", "-y"]);
+    let first = project.lusid(&["--no-tui", "apply", MACHINE, "-y"]);
     assert_eq!(first.code, Some(0), "{first}");
     let held = fs::read_to_string(&path).expect("read the managed file");
     assert_eq!(held, "one\n", "{first}");
 
-    let second = project.lusid(&["--no-tui", "local", "apply", "-y"]);
+    let second = project.lusid(&["--no-tui", "apply", MACHINE, "-y"]);
     assert_eq!(second.code, Some(0), "{second}");
     assert_eq!(final_line(&second), "run succeeded: no changes", "{second}");
 }
@@ -210,7 +210,7 @@ fn two_items_that_agree_on_one_file_are_one_atom_with_two_paths_and_an_apply_wri
     let project = project_with_two_items_that_agree("");
     let path = motd(&project);
 
-    let run = project.lusid(&["local", "apply", "-y", "--json"]);
+    let run = project.lusid(&["apply", MACHINE, "-y", "--json"]);
 
     assert_eq!(run.code, Some(0), "{run}");
     let both = vec!["one".to_owned(), "again".to_owned()];
@@ -239,9 +239,7 @@ fn two_items_that_agree_on_one_file_are_one_atom_with_two_paths_and_an_apply_wri
 fn the_plan_tree_tool_returns_an_atom_that_two_items_agree_on_once_with_both_paths() {
     let project = project_with_two_items_that_agree("");
 
-    let (tree, run) = project.mcp(&["mcp"], async |client| {
-        plan_tree(client, "scratch", "local").await
-    });
+    let (tree, run) = project.mcp(&["mcp"], async |client| plan_tree(client, "scratch").await);
 
     assert_eq!(run.code, Some(0), "{run}");
     let both = vec!["one".to_owned(), "again".to_owned()];
@@ -259,7 +257,7 @@ fn the_plan_tree_tool_returns_an_atom_that_two_items_agree_on_once_with_both_pat
 fn two_items_that_agree_on_one_file_where_one_requires_the_other_end_the_run_before_any_probe() {
     let project = project_with_two_items_that_agree("    requires: [\"one\"]\n");
 
-    let run = project.lusid(&["local", "apply", "-y", "--json"]);
+    let run = project.lusid(&["apply", MACHINE, "-y", "--json"]);
 
     assert_eq!(run.code, Some(1), "{run}");
     let RunEnding::Failed { error } = ending(&run) else {
@@ -297,8 +295,8 @@ fn the_plain_log_s_run_failed_line_names_both_paths_of_a_key_conflict() {
     ));
 
     for args in [
-        &["--no-tui", "local", "apply", "-y"][..],
-        &["--no-tui", "local", "parse"][..],
+        &["--no-tui", "apply", MACHINE, "-y"][..],
+        &["--no-tui", "preview", MACHINE][..],
     ] {
         let run = project.lusid(args);
 

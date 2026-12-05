@@ -17,14 +17,14 @@ mkdir my-machine && cd my-machine
 Create `lusid.toml`:
 
 ```toml
-[machines.dev]
+[machines.workstation]
 hostname = "dev"       # must match the output of `hostname` on the target
 arch = "x86-64"
 os = { type = "linux", linux = "debian", debian = 13 }
 plan = "./dev.lusid"
 ```
 
-Set `hostname` to whatever `hostname` prints on the box you'll apply to. `lusid local apply` matches the host's `hostname` against the `hostname` field - so one `lusid.toml` can describe many machines.
+Set `hostname` to whatever `hostname` prints on the box you'll apply to. This entry has no `remote`, so it is the machine lusid runs on: you name it by its id (`workstation` here), and lusid refuses it where its `hostname` is not this machine's. One `lusid.toml` can describe many machines.
 
 ## 3. Write the plan
 
@@ -50,19 +50,19 @@ lusid --config ./lusid.toml check
 ```
 
 ```
-[sound] dev: dev.lusid: 3 atom(s) in 1 epoch(s)
+[sound] workstation: dev.lusid: 3 atom(s) in 1 epoch(s)
 ```
 
 `check` reads the plan where you are and reaches no machine, so it works before the box exists. A mistake in the plan exits `1` with the plan file, the line and the column:
 
 ```
-[mistake] dev (plan): dev.lusid:5:5: ...
+[mistake] workstation (plan): dev.lusid:5:5: ...
 ```
 
 ## 5. Apply
 
 ```sh
-lusid --config ./lusid.toml local apply
+lusid --config ./lusid.toml apply workstation
 ```
 
 You'll see a live TUI showing each phase: planning, observing current state, computing changes, and running the apt install. On a fresh machine this installs the packages; on a machine that already has them it prints "no changes" and exits.
@@ -70,7 +70,7 @@ You'll see a live TUI showing each phase: planning, observing current state, com
 ## 6. Re-apply
 
 ```sh
-lusid --config ./lusid.toml local apply
+lusid --config ./lusid.toml apply workstation
 ```
 
 Same plan, second time: nothing happens. Re-applying is always safe - lusid only runs operations needed to close the gap between current state and what you declared.

@@ -5,7 +5,7 @@ A minimal dotfiles-style setup demonstrating `state: "linked"` for
 
 ## What it does
 
-Run `lusid local apply` and the plan creates two symlinks under `$HOME`:
+Run `lusid apply localhost` and the plan creates two symlinks under `$HOME`:
 
 - `~/.zshrc` → `examples/dotfiles/files/zshrc`
 - `~/.config/helix/` → `examples/dotfiles/files/helix/`
@@ -19,13 +19,15 @@ targets - no re-apply needed.
 
 | State | What it does | Use when |
 | --- | --- | --- |
-| `state: "sourced"` | Copies bytes (file) or the tree (directory) into `path`. Accepts `mode`/`user`/`group`. | The bytes need to live on the target independently - system configs, deployable artifacts, `dev apply` / `remote apply`. |
+| `state: "sourced"` | Copies bytes (file) or the tree (directory) into `path`. Accepts `mode`/`user`/`group`. | The bytes need to live on the target independently - system configs, deployable artifacts, runs in a dev VM or over SSH. |
 | `state: "linked"` | Symlinks `path` to `source`. No `mode`/`user`/`group`. | Editing config files in place - changes take effect without re-applying. The dotfiles ergonomic this example uses. |
 
 ## Running
 
+First set `hostname` in `lusid.toml` to your machine's own. The entry has no `remote`, so lusid refuses it where its `hostname` is not this machine's.
+
 ```sh
-lusid --config examples/dotfiles/lusid.toml local apply
+lusid --config examples/dotfiles/lusid.toml apply localhost
 ```
 
 The plan reads `system.user.home` (the `$HOME` of whoever runs apply), so the symlinks always land under the invoking user's home - no config edits needed.

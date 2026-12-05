@@ -40,8 +40,9 @@ pub enum DirectoryOperation {
 
     /// Recursively copy `source` into `path`. Emitted by
     /// `@resource/directory state: "sourced"`; `source` is a host-path that must
-    /// be reachable from the apply binary (already true on local apply, and
-    /// pre-staged onto the same host for dev/remote apply).
+    /// be reachable from the apply binary (already true in an apply on this
+    /// machine, and pre-staged onto the same host for one in a dev VM or
+    /// over SSH).
     CopyTree {
         source: FilePath,
         path: FilePath,

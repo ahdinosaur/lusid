@@ -1,17 +1,18 @@
-//! `lusid local apply` and `lusid local parse` exit as their worker does.
+//! `lusid apply <machine>` and `lusid preview <machine>`, of a machine
+//! that is this one, exit as their worker does.
 
-use crate::harness::{ScratchProject, directory_plan};
+use crate::harness::{MACHINE, ScratchProject, directory_plan};
 
 #[test]
 fn clean_plan_exits_zero_and_a_second_apply_reports_no_changes() {
     let project = ScratchProject::new();
     project.write_plan(&directory_plan(&project.target()));
 
-    let parse = project.lusid(&["--no-tui", "local", "parse"]);
-    assert_eq!(parse.code, Some(0), "{parse}");
-    assert!(!project.target().exists(), "a parse made the target");
+    let preview = project.lusid(&["--no-tui", "preview", MACHINE]);
+    assert_eq!(preview.code, Some(0), "{preview}");
+    assert!(!project.target().exists(), "a preview made the target");
 
-    let first = project.lusid(&["--no-tui", "local", "apply", "-y"]);
+    let first = project.lusid(&["--no-tui", "apply", MACHINE, "-y"]);
     assert_eq!(first.code, Some(0), "{first}");
     assert!(project.target().is_dir(), "{first}");
     assert!(
@@ -19,7 +20,7 @@ fn clean_plan_exits_zero_and_a_second_apply_reports_no_changes() {
         "{first}"
     );
 
-    let second = project.lusid(&["--no-tui", "local", "apply", "-y"]);
+    let second = project.lusid(&["--no-tui", "apply", MACHINE, "-y"]);
     assert_eq!(second.code, Some(0), "{second}");
     assert!(
         second.stderr.contains("run succeeded: no changes"),
@@ -34,8 +35,8 @@ fn plan_mistake_exits_1() {
     project.write_plan(&directory_plan(&project.target()).replace("present", "presnt"));
 
     for args in [
-        &["--no-tui", "local", "apply", "-y"][..],
-        &["--no-tui", "local", "parse"][..],
+        &["--no-tui", "apply", MACHINE, "-y"][..],
+        &["--no-tui", "preview", MACHINE][..],
     ] {
         let run = project.lusid(args);
         // 1 is the worker's code for a plan that is wrong.
@@ -54,7 +55,7 @@ fn clean_apply_needs_no_user_uid_or_runtime_dir() {
     // As a system unit starts it: no login session set any of these.
     let run = project.lusid_without(
         &["USER", "UID", "XDG_RUNTIME_DIR"],
-        &["--no-tui", "local", "apply", "-y"],
+        &["--no-tui", "apply", MACHINE, "-y"],
     );
     assert_eq!(run.code, Some(0), "{run}");
     assert!(project.target().is_dir(), "{run}");

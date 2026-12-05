@@ -128,8 +128,8 @@ pub enum FileParams {
     /// Byte-copy from `source` (a host-path) into `path` (a target-path),
     /// atomically. Edits to `source` only propagate on the next apply. Use
     /// this for files whose contents are an artifact of the plan and whose
-    /// bytes must live on the target - including dev/remote apply, where the
-    /// operator's filesystem isn't reachable.
+    /// bytes must live on the target - including an apply in a dev VM or
+    /// over SSH, where the operator's filesystem isn't reachable.
     Sourced {
         source: FilePath,
         /// Span of the `source` value in the plan source. Carried so
@@ -143,11 +143,11 @@ pub enum FileParams {
         user: Option<FileUser>,
         group: Option<FileGroup>,
         /// When set, the write and any follow-up `chmod`/`chown` run via
-        /// `sudo -n`. Lets a `local apply` (which runs as the calling user)
-        /// land target paths under `/etc/`, `/var/`, etc. without an
-        /// external stage-and-install workaround. State probe stays as the
-        /// calling user, so `path` must still be readable to them (the
-        /// common case: world-readable root-owned 0644 configs).
+        /// `sudo -n`. Lets an apply on this machine (which runs as the
+        /// calling user) land target paths under `/etc/`, `/var/`, etc.
+        /// without an external stage-and-install workaround. State probe
+        /// stays as the calling user, so `path` must still be readable to
+        /// them (the common case: world-readable root-owned 0644 configs).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         sudo: bool,
     },

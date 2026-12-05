@@ -1,6 +1,7 @@
-//! `lusid preview <machine>` and `lusid apply <machine>`: the verb, then the
-//! machine. How the machine is reached is read from its entry in
-//! `lusid.toml`, and `--dev` rehearses in its dev VM in place of it.
+//! `lusid preview <machine>`, `lusid apply <machine>` and `lusid ssh
+//! <machine>`: the verb, then the machine. How the machine is reached is
+//! read from its entry in `lusid.toml`, and `--dev` takes its dev VM in
+//! place of it.
 
 use lusid_apply_stdio::{RunEnding, STREAM_VERSION};
 use lusid_system::Hostname;
@@ -287,4 +288,95 @@ fn a_change_set_the_worker_refuses_is_named_by_the_file_that_was_handed_over() {
     );
     assert!(!error.message.contains("change-set.json"), "{run}");
     assert!(!target.exists(), "{run}");
+}
+
+/// `local`, `dev` and `remote` are no command: each exits 2 as an
+/// unrecognized subcommand, before any project is read, and no worker
+/// starts.
+#[test]
+fn a_command_that_leads_with_how_a_machine_is_reached_is_no_command() {
+    let project = ScratchProject::new();
+    project.write_plan(&directory_plan(&project.target()));
+
+    let cases = [
+        (&["local", "apply"][..], "local"),
+        (&["dev", "apply", "--machine", "x"][..], "dev"),
+        (&["remote", "apply", "--machine", "x"][..], "remote"),
+    ];
+    for (args, word) in cases {
+        let run = project.lusid(args);
+
+        // 2 is the code clap exits with on a command line it cannot read.
+        assert_eq!(run.code, Some(2), "{args:?}: {run}");
+        assert!(
+            run.stderr
+                .contains(&format!("unrecognized subcommand '{word}'")),
+            "{args:?}: {run}"
+        );
+        assert!(!started_a_worker(&run), "{args:?}: {run}");
+        assert!(!project.target().exists(), "{args:?}: {run}");
+    }
+}
+
+/// `lusid ssh <machine>` reaches the machine as its entry says, through
+/// the same function as `preview` and `apply`, and `--dev` takes its dev
+/// VM in place of it. Each run stops before a connection: no SSH key in
+/// the scratch home, and no directory a VM is kept under.
+#[test]
+fn ssh_of_a_machine_takes_the_way_its_entry_gives_and_opens_no_shell_on_this_one() {
+    let project = ScratchProject::new();
+    project.write_plan(&directory_plan(&project.target()));
+    project.add_machine("elsewhere", ANOTHER_HOSTNAME, "");
+    project.add_machine(
+        "over-ssh",
+        ANOTHER_HOSTNAME,
+        r#"remote = { host = "127.0.0.1", port = 1 }"#,
+    );
+    let this_hostname = Hostname::get().expect("read this machine's hostname");
+
+    let cases = [
+        // An entry with no `remote` and this machine's hostname is this
+        // machine, which has no shell to open over SSH.
+        (
+            &["ssh", MACHINE][..],
+            format!(
+                "machine \"{MACHINE}\" is this machine: its entry has no `remote`, so \
+                 `lusid ssh` opens no shell on it - use --dev for a shell in its dev VM"
+            ),
+        ),
+        // One with another hostname is refused as `preview` refuses it.
+        (
+            &["ssh", "elsewhere"][..],
+            format!(
+                "machine \"elsewhere\" is not this machine: its hostname is \
+                 {ANOTHER_HOSTNAME}, and this machine's is {this_hostname}"
+            ),
+        ),
+        // One with a `remote` is reached over SSH, as far as the key.
+        (
+            &["ssh", "over-ssh"][..],
+            "failed to load operator SSH private key from".to_owned(),
+        ),
+    ];
+    for (args, says) in cases {
+        let run = project.lusid(args);
+
+        assert_eq!(run.code, Some(1), "{args:?}: {run}");
+        assert!(run.stderr.contains(&says), "{args:?}: {run}");
+    }
+
+    for args in [
+        &["ssh", MACHINE, "--dev"][..],
+        &["ssh", "over-ssh", "--dev"][..],
+    ] {
+        // Neither variable says where lusid's data directory is.
+        let run = project.lusid_without(&["HOME", "XDG_DATA_HOME"], args);
+
+        assert_eq!(run.code, Some(1), "{args:?}: {run}");
+        assert!(
+            run.stderr
+                .contains("failed to set up lusid's directories and HTTP client for the dev VM"),
+            "{args:?}: {run}"
+        );
+    }
 }

@@ -18,9 +18,10 @@
 //! worker's events itself, through [`Renderer::Events`].
 //!
 //! Every path reaches its machine through one interface, [`reach::Way`],
-//! and starts its worker in one function, [`reach::run_worker`]. `preview`
-//! and `apply` name a machine, and [`reach::way_in`] says which way in
-//! its entry in `lusid.toml` gives.
+//! and starts its worker in one function, [`reach::run_worker`].
+//! `preview`, `apply` and `ssh` name a machine, as do the MCP tools that
+//! reach one, and [`way_in_to`] says which way in its entry in
+//! `lusid.toml` gives.
 
 mod change_set;
 mod check;
@@ -97,9 +98,10 @@ pub struct Cli {
     pub secrets_dir: Option<PathBuf>,
 
     /// Path to an SSH private key for decrypting project secrets. Defaults
-    /// to `~/.ssh/id_ed25519` when that file exists. Required by `local
-    /// apply`, `secrets cat`, `secrets edit`, and `secrets rekey`; ignored
-    /// by `secrets ls` and `secrets check`.
+    /// to `~/.ssh/id_ed25519` when that file exists. Required by `preview`
+    /// and `apply` where the machine has secrets, and by `secrets cat`,
+    /// `secrets edit`, and `secrets rekey`; ignored by `check`, `secrets
+    /// ls` and `secrets check`.
     #[arg(long = "identity", env = "LUSID_IDENTITY", global = true)]
     pub identity: Option<PathBuf>,
 
@@ -167,9 +169,9 @@ pub struct SelectArgs {
     pub select: Vec<SelectionName>,
 }
 
-/// The machine a `preview` or an `apply` is of, and whether the run
-/// rehearses in its dev VM.
-#[derive(Args, Debug, Clone)]
+/// The machine a `preview`, an `apply` or an `ssh` is of, and whether it
+/// is reached in its dev VM.
+#[derive(Args, Debug, Clone, PartialEq, Eq)]
 pub struct MachineArgs {
     /// The machine, by its id in `lusid.toml`: its `[machines.<id>]`.
     ///
@@ -189,14 +191,20 @@ pub struct MachineArgs {
 }
 
 impl MachineArgs {
-    /// The way in a run of the machine these name takes, by its entry in
-    /// `config` ([`way_in`]). Reaches no machine: it reads `config` and
-    /// this machine's hostname.
+    /// The way in to the machine these name ([`way_in_to`]).
     fn way_in(&self, config: &Config) -> Result<WayIn, ConfigError> {
-        let entry = config.get_machine(&self.machine_id)?;
-        let this_hostname = Hostname::get().map_err(ConfigError::GetHostname)?;
-        way_in(&self.machine_id, &entry.machine, self.dev, &this_hostname)
+        way_in_to(config, &self.machine_id, self.dev)
     }
+}
+
+/// The way in to the machine `machine_id` names, or to its dev VM where
+/// `dev` is set, by its entry in `config` ([`way_in`]). Reaches no
+/// machine: it reads `config` and this machine's hostname. Every command
+/// and every MCP tool that names a machine picks its way there by this.
+fn way_in_to(config: &Config, machine_id: &str, dev: bool) -> Result<WayIn, ConfigError> {
+    let entry = config.get_machine(machine_id)?;
+    let this_hostname = Hostname::get().map_err(ConfigError::GetHostname)?;
+    way_in(machine_id, &entry.machine, dev, &this_hostname)
 }
 
 impl ApprovalArgs {
@@ -280,25 +288,20 @@ pub enum Cmd {
         #[command(flatten)]
         output: OutputArgs,
     },
+    /// Open a shell on a machine.
+    ///
+    /// The machine is reached over SSH as its entry in `lusid.toml` says,
+    /// so it needs a `remote`. With --dev the shell is in its dev VM, in
+    /// place of the machine. A machine whose entry has no `remote` is this
+    /// one, which this opens no shell on.
+    Ssh {
+        #[command(flatten)]
+        machine: MachineArgs,
+    },
     #[doc = " Manage machine definitions"]
     Machines {
         #[command(subcommand)]
         command: MachinesCmd,
-    },
-    #[doc = " Manage local machine"]
-    Local {
-        #[command(subcommand)]
-        command: LocalCmd,
-    },
-    #[doc = " Manage remote machines"]
-    Remote {
-        #[command(subcommand)]
-        command: RemoteCmd,
-    },
-    #[doc = " Develop using virtual machines"]
-    Dev {
-        #[command(subcommand)]
-        command: DevCmd,
     },
     #[doc = " Manage age-encrypted project secrets"]
     Secrets {
@@ -318,136 +321,6 @@ pub enum MachinesCmd {
         /// there.
         #[arg(long = "json")]
         json: bool,
-    },
-}
-
-#[derive(Subcommand, Debug)]
-pub enum LocalCmd {
-    #[doc = " Apply the plan to this machine"]
-    Apply {
-        #[command(flatten)]
-        approval: ApprovalArgs,
-        #[command(flatten)]
-        select: SelectArgs,
-        #[command(flatten)]
-        output: OutputArgs,
-    },
-    #[doc = " Parse + validate the plan without probing or mutating state"]
-    Parse {
-        #[command(flatten)]
-        output: OutputArgs,
-    },
-    /// Show what the whole plan would change on this machine, without
-    /// applying it.
-    ///
-    /// Every atom is probed, nothing is asked and no operation is run, so
-    /// nothing a plan manages is changed. A probe is a read, except the
-    /// probe of a `@resource/command` item, which runs the plan's own
-    /// `is_installed`. The plain log is printed on stderr, on a terminal
-    /// too. Its last lines are the change set, which is its digest, each
-    /// atom that would change and each handler that would fire, and then
-    /// how the run ended.
-    Preview {
-        #[command(flatten)]
-        select: SelectArgs,
-        #[command(flatten)]
-        output: OutputArgs,
-    },
-}
-
-#[derive(Subcommand, Debug)]
-pub enum RemoteCmd {
-    #[doc = " Apply the plan to the target over SSH"]
-    Apply {
-        #[doc = " Machine identifier"]
-        #[arg(long = "machine")]
-        machine_id: String,
-        #[command(flatten)]
-        approval: ApprovalArgs,
-        #[command(flatten)]
-        select: SelectArgs,
-        #[command(flatten)]
-        output: OutputArgs,
-    },
-    #[doc = " Parse + validate the plan on the target without probing or mutating state"]
-    Parse {
-        #[doc = " Machine identifier"]
-        #[arg(long = "machine")]
-        machine_id: String,
-        #[command(flatten)]
-        output: OutputArgs,
-    },
-    /// Show what the whole plan would change on the target, without
-    /// applying it.
-    ///
-    /// lusid's own files are staged on the target, as for an apply. Every
-    /// atom is probed there, nothing is asked and no operation is run, so
-    /// nothing a plan manages is changed. A probe is a read, except the
-    /// probe of a `@resource/command` item, which runs the plan's own
-    /// `is_installed`. The plain log is printed on stderr, on a terminal
-    /// too. Its last lines are the change set, which is its digest, each
-    /// atom that would change and each handler that would fire, and then
-    /// how the run ended.
-    Preview {
-        #[doc = " Machine identifier"]
-        #[arg(long = "machine")]
-        machine_id: String,
-        #[command(flatten)]
-        select: SelectArgs,
-        #[command(flatten)]
-        output: OutputArgs,
-    },
-    Ssh {
-        #[arg(long = "machine")]
-        machine_id: String,
-    },
-}
-
-#[derive(Subcommand, Debug)]
-pub enum DevCmd {
-    #[doc = " Apply the plan in the dev VM"]
-    Apply {
-        #[doc = " Machine identifier"]
-        #[arg(long = "machine")]
-        machine_id: String,
-        #[command(flatten)]
-        approval: ApprovalArgs,
-        #[command(flatten)]
-        select: SelectArgs,
-        #[command(flatten)]
-        output: OutputArgs,
-    },
-    #[doc = " Parse + validate the plan in the dev VM without probing or mutating state"]
-    Parse {
-        #[doc = " Machine identifier"]
-        #[arg(long = "machine")]
-        machine_id: String,
-        #[command(flatten)]
-        output: OutputArgs,
-    },
-    /// Show what the whole plan would change in the dev VM, without
-    /// applying it.
-    ///
-    /// The VM is booted and lusid's own files are staged in it, as for an
-    /// apply. Every atom is probed there, nothing is asked and no
-    /// operation is run, so nothing a plan manages is changed. A probe is
-    /// a read, except the probe of a `@resource/command` item, which runs
-    /// the plan's own `is_installed`. The plain log is printed on stderr,
-    /// on a terminal too. Its last lines are the change set, which is its
-    /// digest, each atom that would change and each handler that would
-    /// fire, and then how the run ended.
-    Preview {
-        #[doc = " Machine identifier"]
-        #[arg(long = "machine")]
-        machine_id: String,
-        #[command(flatten)]
-        select: SelectArgs,
-        #[command(flatten)]
-        output: OutputArgs,
-    },
-    Ssh {
-        #[arg(long = "machine")]
-        machine_id: String,
     },
 }
 
@@ -483,8 +356,8 @@ pub enum AppError {
     #[error(transparent)]
     Embedded(#[from] EmbeddedError),
 
-    /// `dev apply` or `dev ssh` could not find lusid's own directories on
-    /// this machine, where a VM is kept, or could not make its HTTP client.
+    /// A run or a shell in a dev VM could not find lusid's own directories
+    /// on this machine, where a VM is kept, or could not make its HTTP client.
     #[error("failed to set up lusid's directories and HTTP client for the dev VM: {0}")]
     DevContext(#[source] ContextError),
 
@@ -495,11 +368,25 @@ pub enum AppError {
     #[error("failed to read output from remote SSH command: {0}")]
     ReadSshOutput(#[source] tokio::io::Error),
 
+    /// A run or a shell over SSH was asked of a machine whose entry has no
+    /// `remote`.
+    ///
+    /// Note(cc): no command or tool reaches this, since each picks its way
+    /// in through `way_in_to`, which takes SSH only for an entry with a
+    /// `remote`. It stays as `run_remote`'s and `ssh_remote`'s own guard.
     #[error(
         "machine {machine_id:?} is not configured for remote management - \
          add a [machines.{machine_id}] `remote = {{ host = \"...\" }}` block"
     )]
     NoRemoteConfig { machine_id: String },
+
+    /// `ssh` named a machine whose entry has no `remote`, which is this
+    /// one, so there is no machine to open a shell on.
+    #[error(
+        "machine {machine_id:?} is this machine: its entry has no `remote`, so `lusid ssh` \
+         opens no shell on it - use --dev for a shell in its dev VM"
+    )]
+    SshToThisMachine { machine_id: String },
 
     #[error("HOME env var is unset and no `ssh_key` configured for remote machine")]
     HomeUnset,
@@ -606,8 +493,8 @@ pub enum AppError {
     #[error("the change set was not staged for the worker, so no worker was started")]
     ChangeSetNotStaged,
 
-    /// A local apply could not write its change set where its worker
-    /// reads it, in lusid's cache.
+    /// An apply on this machine could not write its change set where its
+    /// worker reads it, in lusid's cache.
     #[error("failed to stage the change set for the worker at {}: {source}", path.display())]
     StageChangeSet {
         path: PathBuf,
@@ -763,152 +650,12 @@ pub async fn run(cli: Cli, config: Config) -> Result<(), AppError> {
             )
             .await
         }
+        Cmd::Ssh { machine } => {
+            let way = machine.way_in(&config)?;
+            cmd_ssh(way, config, machine.machine_id).await
+        }
         Cmd::Machines { command } => match command {
             MachinesCmd::List { json } => cmd_machines_list(config, json).await,
-        },
-        Cmd::Local { command } => match command {
-            LocalCmd::Apply {
-                approval,
-                select,
-                output,
-            } => {
-                let renderer = pick(output);
-                let approval = approval.settle(renderer.is_tui(), select.select).await?;
-                let machine = config.local_machine()?;
-                cmd_local_apply(
-                    config,
-                    machine,
-                    secrets_dir,
-                    identity_path,
-                    Mode::Apply { approval },
-                    renderer,
-                )
-                .await
-            }
-            LocalCmd::Parse { output } => {
-                let machine = config.local_machine()?;
-                cmd_local_apply(
-                    config,
-                    machine,
-                    secrets_dir,
-                    identity_path,
-                    Mode::Parse,
-                    pick(output),
-                )
-                .await
-            }
-            LocalCmd::Preview { select, output } => {
-                let machine = config.local_machine()?;
-                cmd_local_apply(
-                    config,
-                    machine,
-                    secrets_dir,
-                    identity_path,
-                    Mode::Preview {
-                        selection: select.select,
-                    },
-                    pick_for_preview(output),
-                )
-                .await
-            }
-        },
-        Cmd::Remote { command } => match command {
-            RemoteCmd::Apply {
-                machine_id,
-                approval,
-                select,
-                output,
-            } => {
-                let renderer = pick(output);
-                let approval = approval.settle(renderer.is_tui(), select.select).await?;
-                cmd_remote_apply(
-                    config,
-                    machine_id,
-                    secrets_dir,
-                    identity_path,
-                    Mode::Apply { approval },
-                    renderer,
-                )
-                .await
-            }
-            RemoteCmd::Parse { machine_id, output } => {
-                cmd_remote_apply(
-                    config,
-                    machine_id,
-                    secrets_dir,
-                    identity_path,
-                    Mode::Parse,
-                    pick(output),
-                )
-                .await
-            }
-            RemoteCmd::Preview {
-                machine_id,
-                select,
-                output,
-            } => {
-                cmd_remote_apply(
-                    config,
-                    machine_id,
-                    secrets_dir,
-                    identity_path,
-                    Mode::Preview {
-                        selection: select.select,
-                    },
-                    pick_for_preview(output),
-                )
-                .await
-            }
-            RemoteCmd::Ssh { machine_id } => cmd_remote_ssh(config, machine_id).await,
-        },
-        Cmd::Dev { command } => match command {
-            DevCmd::Apply {
-                machine_id,
-                approval,
-                select,
-                output,
-            } => {
-                let renderer = pick(output);
-                let approval = approval.settle(renderer.is_tui(), select.select).await?;
-                cmd_dev_apply(
-                    config,
-                    machine_id,
-                    secrets_dir,
-                    identity_path,
-                    Mode::Apply { approval },
-                    renderer,
-                )
-                .await
-            }
-            DevCmd::Parse { machine_id, output } => {
-                cmd_dev_apply(
-                    config,
-                    machine_id,
-                    secrets_dir,
-                    identity_path,
-                    Mode::Parse,
-                    pick(output),
-                )
-                .await
-            }
-            DevCmd::Preview {
-                machine_id,
-                select,
-                output,
-            } => {
-                cmd_dev_apply(
-                    config,
-                    machine_id,
-                    secrets_dir,
-                    identity_path,
-                    Mode::Preview {
-                        selection: select.select,
-                    },
-                    pick_for_preview(output),
-                )
-                .await
-            }
-            DevCmd::Ssh { machine_id } => cmd_dev_ssh(config, machine_id).await,
         },
         Cmd::Secrets { command } => cmd_secrets(command, secrets_dir, identity_path).await,
         Cmd::Mcp => mcp::serve(config, secrets_dir, identity_path)
@@ -1129,10 +876,10 @@ async fn cmd_secrets(
     Ok(())
 }
 
-/// `preview <machine>` and `apply <machine>`: run the worker for the
-/// machine `machine_id` names by `way`, the way in that [`way_in`] read
-/// from the machine's entry and the `--dev` flag.
-async fn cmd_run<Out>(
+/// `preview <machine>` and `apply <machine>`, and the run of an MCP tool:
+/// run the worker for the machine `machine_id` names by `way`, the way in
+/// that [`way_in_to`] read from the machine's entry and the dev VM's flag.
+pub(crate) async fn cmd_run<Out>(
     way: WayIn,
     config: Config,
     machine_id: String,
@@ -1146,11 +893,18 @@ where
 {
     match way {
         WayIn::Local => {
-            let entry = config.get_machine(&machine_id)?;
-            cmd_local_apply(config, entry, secrets_dir, identity_path, mode, renderer).await
+            run_local(
+                config,
+                machine_id,
+                secrets_dir,
+                identity_path,
+                mode,
+                renderer,
+            )
+            .await
         }
         WayIn::Dev => {
-            cmd_dev_apply(
+            run_dev(
                 config,
                 machine_id,
                 secrets_dir,
@@ -1161,7 +915,7 @@ where
             .await
         }
         WayIn::Remote => {
-            cmd_remote_apply(
+            run_remote(
                 config,
                 machine_id,
                 secrets_dir,
@@ -1174,13 +928,12 @@ where
     }
 }
 
-/// `local apply`, `local parse` and `local preview`, and a `preview` or an
-/// `apply` of a machine that is this one: run the worker on this machine,
-/// over the plan of `machine`, which the caller has found to be this
-/// machine.
-async fn cmd_local_apply<Out>(
+/// The run of a machine that is this one: run the worker on this machine,
+/// over the plan of the machine `machine_id` names, which the caller has
+/// found to be this machine.
+async fn run_local<Out>(
     config: Config,
-    machine: MachineConfig,
+    machine_id: String,
     secrets_dir: PathBuf,
     identity_path: Option<PathBuf>,
     mode: Mode,
@@ -1189,7 +942,7 @@ async fn cmd_local_apply<Out>(
 where
     Out: AsyncWrite + Unpin,
 {
-    let MachineConfig { plan, params, .. } = machine;
+    let MachineConfig { plan, params, .. } = config.get_machine(&machine_id)?;
     let job = Job {
         root: config.root(),
         plan,
@@ -1197,7 +950,7 @@ where
         params: params.as_ref(),
         mode,
     };
-    let label = job.label("local");
+    let label = job.label(&machine_id, false);
     let way = LocalWay {
         job,
         secrets_dir: &secrets_dir,
@@ -1314,7 +1067,7 @@ where
     }
 }
 
-/// Working directory on the target for `remote apply`. Persistent across
+/// Working directory on the target of a run over SSH. Persistent across
 /// applies. Holds the uploaded `lusid-apply` binary, the plan's directory
 /// at its place in the project under `project`, and (transiently) the
 /// per-apply re-encrypted secrets ciphertexts.
@@ -1332,7 +1085,7 @@ type Forwarding<'a, Secrets> = Pin<Box<dyn Future<Output = Result<Secrets, AppEr
 /// Plans that reference `@resource/secret` will fail at apply time with a
 /// clear missing-secret error.
 ///
-/// An unknown machine is warn-logged - a typo'd `--machine` would otherwise
+/// An unknown machine is warn-logged - a typo'd machine id would otherwise
 /// silently produce a run with no secrets and an opaque plan failure later.
 fn secrets_to_forward(
     reencrypted: Result<Vec<ReencryptedSecret>, ReencryptForTargetError>,
@@ -1344,7 +1097,7 @@ fn secrets_to_forward(
             tracing::warn!(
                 machine_id,
                 "machine not in [machines] in lusid-secrets.toml; \
-                 proceeding without secrets (check --machine for typos)"
+                 proceeding without secrets (check the machine id for typos)"
             );
             Ok(Vec::new())
         }
@@ -1352,11 +1105,11 @@ fn secrets_to_forward(
     }
 }
 
-/// `remote apply`, `remote parse` and `remote preview`: connect to the
-/// target over SSH, then run the worker there by the [`RemoteWay`]. The
-/// secrets are re-encrypted for the target's existing
-/// `/etc/ssh/ssh_host_ed25519_key`, when `--identity` is supplied.
-async fn cmd_remote_apply<Out>(
+/// The run of a machine reached over SSH: connect to the target, then run
+/// the worker there by the [`RemoteWay`]. The secrets are re-encrypted for
+/// the target's existing `/etc/ssh/ssh_host_ed25519_key`, when
+/// `--identity` is supplied.
+async fn run_remote<Out>(
     config: Config,
     machine_id: String,
     secrets_dir: PathBuf,
@@ -1390,7 +1143,7 @@ where
         params: params.as_ref(),
         mode,
     };
-    let label = job.label("remote");
+    let label = job.label(&machine_id, false);
     let way = RemoteWay {
         session,
         job,
@@ -1600,8 +1353,19 @@ impl<S: Session> Way for RemoteWay<'_, S> {
     }
 }
 
-/// `remote ssh`: open an interactive shell on the target over SSH.
-async fn cmd_remote_ssh(config: Config, machine_id: String) -> Result<(), AppError> {
+/// `ssh <machine>`: open an interactive shell on the machine `machine_id`
+/// names, or in its dev VM, by `way`, the way in that [`way_in_to`] read.
+/// A machine that is this one is refused: no shell is opened on it.
+async fn cmd_ssh(way: WayIn, config: Config, machine_id: String) -> Result<(), AppError> {
+    match way {
+        WayIn::Local => Err(AppError::SshToThisMachine { machine_id }),
+        WayIn::Dev => ssh_dev(config, machine_id).await,
+        WayIn::Remote => ssh_remote(config, machine_id).await,
+    }
+}
+
+/// Open an interactive shell on the target over SSH.
+async fn ssh_remote(config: Config, machine_id: String) -> Result<(), AppError> {
     let MachineConfig { machine, .. } = config.get_machine(&machine_id)?;
     let remote = machine
         .remote
@@ -1620,7 +1384,7 @@ async fn cmd_remote_ssh(config: Config, machine_id: String) -> Result<(), AppErr
     Ok(())
 }
 
-// -- remote-apply helpers --------------------------------------------------
+// -- helpers of the way over SSH --------------------------------------------
 
 /// Connect to the remote SSH endpoint using the operator's private key.
 async fn connect_remote(remote: &Remote) -> Result<Ssh, AppError> {
@@ -1843,7 +1607,7 @@ async fn clear_remote_secrets_dir<S: Session>(
     Ok(())
 }
 
-/// How long `dev apply` and `dev ssh` wait for a dev VM's SSH server. A new
+/// How long a run or a shell in a dev VM waits for its SSH server. A new
 /// VM's first boot runs cloud-init before SSH listens, which took under a
 /// minute for a Debian 13 cloud image under KVM.
 const DEV_VM_SSH_TIMEOUT: Duration = Duration::from_secs(180);
@@ -1856,11 +1620,11 @@ struct VmSecrets {
     secrets: Vec<ReencryptedSecret>,
 }
 
-/// The secrets `dev apply` forwards, and `None` where it forwards none.
+/// The secrets a dev run forwards, and `None` where it forwards none.
 ///
-/// The dev VM SHADOWS the production target named by `--machine`: it
-/// should see exactly the [files]-scoped subset that `lusid remote apply
-/// --machine <id>` would ship, just under the VM's ephemeral keypair. Same
+/// The dev VM SHADOWS the production target `<machine>` names: it should
+/// see exactly the [files]-scoped subset that `lusid apply <machine>`
+/// would ship over SSH, just under the VM's ephemeral keypair. Same
 /// scoping as remote, different cryptographic recipient (the VM's own
 /// pubkey). The operator identity never leaves the host.
 ///
@@ -1891,11 +1655,11 @@ async fn vm_secrets(
     }))
 }
 
-/// `dev apply`, `dev parse` and `dev preview`: boot a local QEMU VM
-/// matching the machine spec, connect to it over SSH, then run the worker
-/// there by the [`DevWay`]. The VM's SSH keypair lives inside its instance
-/// dir (see `lusid_vm`).
-async fn cmd_dev_apply<Out>(
+/// The run of a machine's dev VM: boot a local QEMU VM matching the
+/// machine spec, connect to it over SSH, then run the worker there by the
+/// [`DevWay`]. The VM's SSH keypair lives inside its instance dir (see
+/// `lusid_vm`).
+async fn run_dev<Out>(
     config: Config,
     machine_id: String,
     secrets_dir: PathBuf,
@@ -1946,7 +1710,7 @@ where
         params: params.as_ref(),
         mode,
     };
-    let label = job.label("dev");
+    let label = job.label(&machine_id, true);
     let way = DevWay {
         session,
         job,
@@ -2061,10 +1825,10 @@ impl<S: Session> Way for DevWay<'_, S> {
     }
 }
 
-// `dev ssh`: boot the VM (idempotent - reuses the instance if it already
-// exists) and attach the local TTY to a remote interactive shell via
-// `Ssh::terminal`. No TUI, no apply - just a shell inside the guest.
-async fn cmd_dev_ssh(config: Config, machine_id: String) -> Result<(), AppError> {
+/// Boot the machine's dev VM (idempotent - reuses the instance if it
+/// already exists) and attach the local TTY to a remote interactive shell
+/// via `Ssh::terminal`. No TUI, no apply - just a shell inside the guest.
+async fn ssh_dev(config: Config, machine_id: String) -> Result<(), AppError> {
     let MachineConfig {
         plan: _,
         machine,
@@ -2310,7 +2074,7 @@ mod tests {
         ];
         for (script, expected) in cases {
             let way = Shell(format!("printf %s '{stream}'; {script}"));
-            let run = run_worker(way, "local apply", PLAIN);
+            let run = run_worker(way, "apply web", PLAIN);
             let exit_code = tokio::time::timeout(STAND_IN_BUDGET, run)
                 .await
                 .expect("the stand-in worker ended")
@@ -2400,10 +2164,10 @@ mod tests {
     }
 
     /// Run a worker through [`run_worker`] with no connection: by the dev
-    /// way where `label` opens with `dev`, and else by the remote way as
+    /// way where `label` ends with `--dev`, and else by the remote way as
     /// root, each over `session` and with no secrets to forward. A label
-    /// that ends in `parse` runs a parse, and one that ends in `preview` a
-    /// preview.
+    /// that opens with `parse` runs a parse, and one that opens with
+    /// `preview` a preview.
     async fn run_over<Out>(
         label: &str,
         session: StandIn,
@@ -2413,7 +2177,7 @@ mod tests {
         Out: AsyncWrite + Unpin,
     {
         let remote = remote_as("root");
-        let mode = match label.rsplit(' ').next() {
+        let mode = match label.split(' ').next() {
             Some("parse") => Mode::Parse,
             Some("preview") => Mode::Preview {
                 selection: Vec::new(),
@@ -2422,7 +2186,7 @@ mod tests {
         };
         let job = Job { mode, ..job() };
         let run = async {
-            if label.starts_with("dev") {
+            if label.ends_with("--dev") {
                 run_worker(dev_way(session, job, None), label, renderer).await
             } else {
                 let way = remote_way(session, job, &remote, Vec::new());
@@ -2459,7 +2223,7 @@ mod tests {
                 Some((WorkerFailure::Exited { code: i32::MAX }, 1)),
             ),
         ];
-        for label in ["dev apply", "remote apply"] {
+        for label in ["apply web --dev", "apply web"] {
             for (exit, expected) in cases {
                 let result = run_over(label, clean_session(exit), PLAIN).await;
                 let failed = result.err().map(|error| {
@@ -2488,7 +2252,12 @@ mod tests {
              {{\"seq\":3,\"at\":\"2026-12-06T02:36:43Z\",\"event\":{{\"RunEnded\":{{\"Succeeded\":{{\"had_changes\":false}}}}}}}}",
             version_line(STREAM_VERSION)
         );
-        for subcommand in ["dev apply", "dev parse", "remote apply", "remote parse"] {
+        for subcommand in [
+            "apply web --dev",
+            "parse web --dev",
+            "apply web",
+            "parse web",
+        ] {
             for (exit, expected) in [(Some(0), None), (Some(1), Some(1))] {
                 let mut written = Vec::new();
                 let session = StandIn::new(&lines, WorkerEnd::Channel(exit));
@@ -2529,7 +2298,7 @@ mod tests {
             let mut written = Vec::new();
             let mut events = Vec::new();
             let result = run_over(
-                "remote apply",
+                "apply web",
                 StandIn::new(stream, WorkerEnd::Channel(exit)),
                 match renderer {
                     "plain" => Renderer::Plain,
@@ -2673,7 +2442,7 @@ mod tests {
         };
 
         let way = remote_way(session, job, &remote, sealed_secret());
-        run_within_budget(way, "remote apply").await.unwrap();
+        run_within_budget(way, "apply web").await.unwrap();
 
         assert_eq!(
             steps.taken(),
@@ -2705,7 +2474,7 @@ mod tests {
         };
 
         let way = remote_way(session, job, &remote, Vec::new());
-        run_within_budget(way, "remote parse").await.unwrap();
+        run_within_budget(way, "parse web").await.unwrap();
 
         assert_eq!(
             steps.taken(),
@@ -2732,7 +2501,7 @@ mod tests {
         };
 
         let way = dev_way(session, job(), Some(secrets));
-        run_within_budget(way, "dev apply").await.unwrap();
+        run_within_budget(way, "apply web --dev").await.unwrap();
 
         assert_eq!(
             steps.taken(),
@@ -2783,12 +2552,12 @@ mod tests {
         );
         let starts = [
             (
-                "dev preview",
+                "preview web --dev",
                 "start /home/debian/lusid-apply --root /home/debian/project \
                  --plan /home/debian/project/plans/web.lusid --log info --preview",
             ),
             (
-                "remote preview",
+                "preview web",
                 "start /var/lib/lusid/lusid-apply --root /var/lib/lusid/project \
                  --plan /var/lib/lusid/project/plans/web.lusid --log info --preview",
             ),
@@ -2847,8 +2616,8 @@ mod tests {
         // place in a project directory of their machine, and hand the
         // worker that directory: the plan file has the same name there.
         let staged = [
-            ("dev parse", "/home/debian/project"),
-            ("remote parse", "/var/lib/lusid/project"),
+            ("parse web --dev", "/home/debian/project"),
+            ("parse web", "/var/lib/lusid/project"),
         ];
         for (label, project) in staged {
             let session = clean_session(Some(0));
@@ -2885,20 +2654,20 @@ mod tests {
             (
                 apply(Approval::Asked { selection: whole() }),
                 "",
-                "local apply",
+                "apply web",
             ),
             (
                 apply(Approval::Yes { selection: whole() }),
                 " --yes",
-                "local apply",
+                "apply web",
             ),
-            (Mode::Parse, " --parse-only", "local parse"),
+            (Mode::Parse, " --parse-only", "parse web"),
             (
                 Mode::Preview {
                     selection: Vec::new(),
                 },
                 " --preview",
-                "local preview",
+                "preview web",
             ),
         ];
         for (mode, flag, label) in cases {
@@ -2914,7 +2683,13 @@ mod tests {
                 "{:?}",
                 job.mode
             );
-            assert_eq!(job.label("local"), label, "{:?}", job.mode);
+            assert_eq!(job.label("web", false), label, "{:?}", job.mode);
+            assert_eq!(
+                job.label("web", true),
+                format!("{label} --dev"),
+                "{:?}",
+                job.mode
+            );
             // A run held to no change set has no file for a way to stage.
             assert_eq!(job.change_set_file().unwrap(), None, "{:?}", job.mode);
         }
@@ -3038,9 +2813,12 @@ mod tests {
         // and the VM keeps it, as it keeps all that is staged there.
         let session = clean_session(Some(0));
         let steps = session.steps();
-        run_within_budget(dev_way(session, held_to(&change_set), None), "dev apply")
-            .await
-            .unwrap();
+        run_within_budget(
+            dev_way(session, held_to(&change_set), None),
+            "apply web --dev",
+        )
+        .await
+        .unwrap();
         assert_eq!(
             steps.taken(),
             [
@@ -3073,7 +2851,7 @@ mod tests {
         let steps = session.steps();
         let remote = remote_as("root");
         let way = remote_way(session, held_to(&change_set), &remote, Vec::new());
-        let stopped = run_within_budget(way, "remote apply").await.unwrap_err();
+        let stopped = run_within_budget(way, "apply web").await.unwrap_err();
         assert_eq!(stopped.exit_code(), 3, "{stopped}");
         assert_eq!(
             steps.taken(),
@@ -3118,7 +2896,7 @@ mod tests {
             ..job()
         };
 
-        run_within_budget(dev_way(session, job, None), "dev apply")
+        run_within_budget(dev_way(session, job, None), "apply web --dev")
             .await
             .unwrap();
 
@@ -3154,7 +2932,7 @@ mod tests {
             let session = StandIn::new(&stream, WorkerEnd::Channel(exit));
             let steps = session.steps();
             let way = remote_way(session, job(), &remote, sealed_secret());
-            let result = run_within_budget(way, "remote apply").await;
+            let result = run_within_budget(way, "apply web").await;
             assert_eq!(result.is_ok(), succeeds, "remote, {case}: {result:?}");
             let steps = steps.taken();
             assert_eq!(
@@ -3165,7 +2943,7 @@ mod tests {
 
             let session = StandIn::new(&stream, WorkerEnd::Channel(exit));
             let steps = session.steps();
-            let result = run_within_budget(dev_way(session, job(), None), "dev apply").await;
+            let result = run_within_budget(dev_way(session, job(), None), "apply web --dev").await;
             assert_eq!(result.is_ok(), succeeds, "dev, {case}: {result:?}");
             let steps = steps.taken();
             assert_eq!(
@@ -3187,7 +2965,7 @@ mod tests {
             let steps = session.steps();
             let way = remote_way(session, job(), &remote, Vec::new());
 
-            let error = run_within_budget(way, "remote apply").await.unwrap_err();
+            let error = run_within_budget(way, "apply web").await.unwrap_err();
 
             let (exit, stderr) = match (refused, &error) {
                 ("mkdir -p /var/lib/lusid ", AppError::BootstrapRemoteDir { exit, stderr })
@@ -3210,7 +2988,7 @@ mod tests {
         let session = clean_session(Some(0)).refusing("cloud-init");
         let steps = session.steps();
 
-        run_within_budget(dev_way(session, job(), None), "dev apply")
+        run_within_budget(dev_way(session, job(), None), "apply web --dev")
             .await
             .unwrap();
 
@@ -3273,5 +3051,32 @@ mod tests {
 
         assert!(matches!(yes, Approval::Yes { selection: held } if held == selection));
         assert!(matches!(asked, Approval::Asked { selection: held } if held == selection));
+    }
+
+    #[test]
+    fn ssh_reads_the_machine_with_the_dev_vm_s_flag_and_without() {
+        let cases = [
+            (&["lusid", "ssh", "web"][..], false),
+            (&["lusid", "ssh", "web", "--dev"][..], true),
+            (&["lusid", "ssh", "--dev", "web"][..], true),
+        ];
+        for (args, dev) in cases {
+            let cli = Cli::try_parse_from(args).unwrap_or_else(|error| panic!("{args:?}: {error}"));
+            let Cmd::Ssh { machine } = cli.command else {
+                panic!("{args:?} is no ssh: {:?}", cli.command);
+            };
+            let expected = MachineArgs {
+                machine_id: "web".to_owned(),
+                dev,
+            };
+            assert_eq!(machine, expected, "{args:?}");
+        }
+
+        // The machine is named, or there is no shell to open.
+        let error = Cli::try_parse_from(["lusid", "ssh", "--dev"]).expect_err("no machine");
+        assert_eq!(
+            error.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
     }
 }

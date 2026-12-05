@@ -7,7 +7,7 @@ use std::{collections::BTreeMap, fs};
 use lusid_apply_stdio::{AppUpdate, RunEnding, RunErrorKind};
 
 use crate::approved_apply::holds;
-use crate::harness::{Run, ScratchProject, ending, events};
+use crate::harness::{MACHINE, Run, ScratchProject, ending, events};
 use crate::selection::{key, probed};
 
 const NOTHING: [&str; 0] = [];
@@ -98,7 +98,7 @@ fn an_item_that_requires_a_key_another_plan_file_declares_is_applied_in_a_later_
     let project = project_whose_page_requires_the_directory_s_key();
     let target = project.target();
 
-    let run = project.lusid(&["local", "apply", "--yes", "--json"]);
+    let run = project.lusid(&["apply", MACHINE, "--yes", "--json"]);
 
     assert_eq!(run.code, Some(0), "{run}");
     let epochs = epochs(&run);
@@ -118,7 +118,7 @@ fn an_item_that_requires_a_key_another_plan_file_declares_is_applied_in_a_later_
 fn an_entry_that_names_a_sibling_s_id_orders_as_before() {
     let project = project_whose_page_requires("apart");
 
-    let run = project.lusid(&["local", "apply", "--yes", "--json"]);
+    let run = project.lusid(&["apply", MACHINE, "--yes", "--json"]);
 
     assert_eq!(run.code, Some(0), "{run}");
     assert_eq!(
@@ -140,7 +140,7 @@ fn an_entry_that_names_a_sibling_s_id_orders_as_before() {
 fn an_id_of_another_plan_file_is_still_no_sibling_s() {
     let project = project_whose_page_requires("root");
 
-    let run = project.lusid(&["local", "apply", "--yes", "--json"]);
+    let run = project.lusid(&["apply", MACHINE, "--yes", "--json"]);
 
     assert_eq!(run.code, Some(1), "{run}");
     let RunEnding::Failed { error } = ending(&run) else {
@@ -157,7 +157,7 @@ fn a_key_no_atom_has_ends_the_run_with_an_error_that_names_the_key() {
     let project = project_whose_page_requires("directory:{target}/nowhere");
     let nowhere = key(&project, "directory", "nowhere");
 
-    let run = project.lusid(&["local", "apply", "--yes", "--json"]);
+    let run = project.lusid(&["apply", MACHINE, "--yes", "--json"]);
 
     // The kind and the code of an entry that names an `id` no sibling has.
     assert_eq!(run.code, Some(1), "{run}");
@@ -175,7 +175,7 @@ fn a_selection_of_an_item_that_requires_a_key_pulls_that_key_s_atom_in() {
     let project = project_whose_page_requires_the_directory_s_key();
     let target = project.target();
 
-    let run = project.lusid(&["local", "apply", "--yes", "--select", "page", "--json"]);
+    let run = project.lusid(&["apply", MACHINE, "--yes", "--select", "page", "--json"]);
 
     assert_eq!(run.code, Some(0), "{run}");
     // `page`, and the directory its `requires` names by key. `index`

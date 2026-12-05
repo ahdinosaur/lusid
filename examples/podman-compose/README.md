@@ -25,13 +25,14 @@ The point of this example is to show:
 
 ## Try it
 
-From this directory:
+From this directory, with `hostname` in `lusid.toml` set to your machine's own
+(the entry has no `remote`, so lusid refuses it where the two differ):
 
 ```sh
 # Apply: lusid hashes the compose files, decides an `Up` is needed,
 # brings the project up via podman-compose, and then installs a small
 # marker network (lusid-compose-marker-lusid_demo) carrying the hash.
-lusid local apply --config ./lusid.toml
+lusid apply demo --config ./lusid.toml
 
 # Verify:
 podman ps --filter label=com.docker.compose.project=lusid_demo
@@ -44,7 +45,7 @@ To watch drift detection in action:
 # Edit compose.yaml - bump the nginx image tag, change a service name,
 # or just append a blank line. Save.
 
-lusid local apply --config ./lusid.toml
+lusid apply demo --config ./lusid.toml
 # The hash now differs from what is in the marker network. Lusid
 # emits a Recreate change: down, then up, with the new hash
 # installed on the marker.
@@ -56,7 +57,7 @@ To tear down:
 # Change `state: "present"` to `state: "absent"` in app.lusid (and drop
 # the `files:` line, which `absent` doesn't need). Re-apply.
 
-lusid local apply --config ./lusid.toml
+lusid apply demo --config ./lusid.toml
 # Containers and networks bearing the project label are removed.
 # Named volumes (here: `redis-data`) are **preserved** by default;
 # wipe them with `podman volume rm lusid_demo_redis-data` if you mean it.

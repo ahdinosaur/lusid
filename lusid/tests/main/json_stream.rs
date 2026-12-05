@@ -12,8 +12,8 @@ use lusid_resource::AtomKey;
 use serde_json::Value;
 
 use crate::harness::{
-    FAILING_PROBE_PLAN, NO_SUCH_PROGRAM, PLAN_NAME, Run, ScratchProject, directory_plan, ending,
-    events, lines, opening, version_opening,
+    FAILING_PROBE_PLAN, MACHINE, NO_SUCH_PROGRAM, PLAN_NAME, Run, ScratchProject, directory_plan,
+    ending, events, lines, opening, version_opening,
 };
 
 /// A plan whose one command exits non-zero, and needs no root: the probe
@@ -48,8 +48,8 @@ setup: (params, system) =>
 #[test]
 fn json_stdout_is_one_json_object_per_line_and_the_log_lines_are_on_stderr() {
     for args in [
-        &["--log", "debug", "local", "apply", "-y", "--json"][..],
-        &["--log", "debug", "local", "parse", "--json"][..],
+        &["--log", "debug", "apply", MACHINE, "-y", "--json"][..],
+        &["--log", "debug", "preview", MACHINE, "--json"][..],
     ] {
         // A project of its own each, so that `lusid` extracts its worker
         // both times, and logs that it did.
@@ -78,7 +78,7 @@ fn json_stdout_is_one_json_object_per_line_and_the_log_lines_are_on_stderr() {
 #[test]
 fn json_stream_opens_with_the_version_and_numbers_its_events_by_one_to_the_final_event() {
     // Each way a stream runs: an apply that changes something, one that
-    // changes nothing, a parse, a command whose output is written from two
+    // changes nothing, a preview, a command whose output is written from two
     // futures at once, a command that fails, a probe that fails beside one
     // that is never answered, and a plan that does not load, whose stream
     // is the version and the final event alone.
@@ -88,15 +88,15 @@ fn json_stream_opens_with_the_version_and_numbers_its_events_by_one_to_the_final
     let noisy: Plan = |_| NOISY_COMMAND_PLAN.to_string();
     let failing: Plan = |_| FAILING_COMMAND_PLAN.to_string();
     let failing_probe: Plan = |_| FAILING_PROBE_PLAN.to_string();
-    let apply = &["local", "apply", "-y", "--json"][..];
-    let parse = &["local", "parse", "--json"][..];
+    let apply = &["apply", MACHINE, "-y", "--json"][..];
+    let preview = &["preview", MACHINE, "--json"][..];
     let cases: [(&str, Plan, &[&[&str]], usize); 6] = [
         ("a directory, applied twice", directory, &[apply, apply], 0),
-        ("a directory, parsed", directory, &[parse], 0),
+        ("a directory, previewed", directory, &[preview], 0),
         ("a noisy command", noisy, &[apply], 80),
         ("a failing command", failing, &[apply], 0),
         ("a failing probe", failing_probe, &[apply], 0),
-        ("a plan mistake", mistake, &[apply, parse], 0),
+        ("a plan mistake", mistake, &[apply, preview], 0),
     ];
     for (name, plan, runs, output_events) in cases {
         let project = ScratchProject::new();
@@ -149,7 +149,7 @@ fn json_stream_of_a_failed_command_reports_the_step_failed_and_ends_naming_the_a
     let project = ScratchProject::new();
     project.write_plan(FAILING_COMMAND_PLAN);
 
-    let run = project.lusid(&["local", "apply", "-y", "--json"]);
+    let run = project.lusid(&["apply", MACHINE, "-y", "--json"]);
 
     assert_eq!(run.code, Some(1), "{run}");
     let events = events(&run);
@@ -197,7 +197,7 @@ fn json_stream_of_a_failed_probe_ends_naming_its_atom_and_folds_to_that_atom_fai
     let project = ScratchProject::new();
     project.write_plan(FAILING_PROBE_PLAN);
 
-    let run = project.lusid(&["local", "apply", "-y", "--json"]);
+    let run = project.lusid(&["apply", MACHINE, "-y", "--json"]);
 
     assert_eq!(run.code, Some(1), "{run}");
     let RunEnding::Failed { error } = ending(&run) else {
@@ -259,8 +259,8 @@ fn json_stream_of_a_plan_mistake_ends_with_the_error_and_its_place() {
     project.write_plan(&directory_plan(&project.target()).replace("present", "presnt"));
 
     for args in [
-        &["local", "apply", "-y", "--json"][..],
-        &["local", "parse", "--json"][..],
+        &["apply", MACHINE, "-y", "--json"][..],
+        &["preview", MACHINE, "--json"][..],
     ] {
         let run = project.lusid(args);
 
@@ -326,13 +326,13 @@ setup: (params, system) =>
       install: "true"
 "#;
 
-/// Run `lusid` over `project` to apply, and to parse, and hold that each run
+/// Run `lusid` over `project` to apply, and to preview, and hold that each run
 /// exits non-zero with a final event that is a plan error naming an item
 /// with no `id` at line 5, column 5 of the project's plan file.
 fn assert_item_with_no_id_is_placed(project: &ScratchProject) {
     for args in [
-        &["local", "apply", "-y", "--json"][..],
-        &["local", "parse", "--json"][..],
+        &["apply", MACHINE, "-y", "--json"][..],
+        &["preview", MACHINE, "--json"][..],
     ] {
         let run = project.lusid(args);
 
@@ -397,7 +397,7 @@ setup: (params, system) =>
 }
 
 #[test]
-fn json_stream_of_two_parses_of_one_plan_sends_equal_resources_node_events() {
+fn json_stream_of_two_previews_of_one_plan_sends_equal_resources_node_events() {
     let project = ScratchProject::new();
     project.write_plan(&file_with_a_mode_and_a_nested_call_plan(&project.target()));
     project.write_nested_plan("nested.lusid", NESTED_PLAN);
@@ -411,8 +411,8 @@ fn json_stream_of_two_parses_of_one_plan_sends_equal_resources_node_events() {
             .filter_map(|line| line["event"].get("ResourcesNode").cloned())
             .collect()
     };
-    let first = project.lusid(&["local", "parse", "--json"]);
-    let second = project.lusid(&["local", "parse", "--json"]);
+    let first = project.lusid(&["preview", MACHINE, "--json"]);
+    let second = project.lusid(&["preview", MACHINE, "--json"]);
 
     assert_eq!(first.code, Some(0), "{first}");
     assert_eq!(second.code, Some(0), "{second}");
@@ -433,7 +433,7 @@ fn json_stream_of_a_clean_apply_ends_succeeded_and_a_second_says_nothing_changed
     let project = ScratchProject::new();
     project.write_plan(&directory_plan(&project.target()));
 
-    let first = project.lusid(&["local", "apply", "-y", "--json"]);
+    let first = project.lusid(&["apply", MACHINE, "-y", "--json"]);
     assert_eq!(first.code, Some(0), "{first}");
     assert!(project.target().is_dir(), "{first}");
     assert_eq!(
@@ -442,7 +442,7 @@ fn json_stream_of_a_clean_apply_ends_succeeded_and_a_second_says_nothing_changed
         "{first}"
     );
 
-    let second = project.lusid(&["local", "apply", "-y", "--json"]);
+    let second = project.lusid(&["apply", MACHINE, "-y", "--json"]);
     assert_eq!(second.code, Some(0), "{second}");
     assert_eq!(
         ending(&second),
@@ -461,8 +461,8 @@ fn unreadable_config_exits_non_zero_with_the_error_on_stderr_and_nothing_on_stdo
     ];
     for (config, message) in cases {
         for args in [
-            &["local", "apply", "-y", "--json"][..],
-            &["--no-tui", "local", "apply", "-y"][..],
+            &["apply", MACHINE, "-y", "--json"][..],
+            &["--no-tui", "apply", MACHINE, "-y"][..],
             &["machines", "list"][..],
             &["machines", "list", "--json"][..],
         ] {
@@ -492,21 +492,22 @@ fn unreadable_config_exits_non_zero_with_the_error_on_stderr_and_nothing_on_stdo
 fn json_run_that_fails_before_its_worker_starts_writes_nothing_on_stdout() {
     let project = ScratchProject::new();
     project.write_plan(&directory_plan(&project.target()));
+    project.add_machine("elsewhere", "lusid-test-another-machine", "");
 
     // Each fails in `lusid` itself: an apply that could not show its
-    // confirm, a machine with no `remote` block to connect to, and a
+    // confirm, a machine with no `remote` that is not this one, and a
     // machine `lusid.toml` does not hold.
     let cases = [
         (
-            &["local", "apply", "--json"][..],
+            &["apply", MACHINE, "--json"][..],
             "interactive confirmation requires a TTY",
         ),
         (
-            &["remote", "apply", "--machine", "scratch", "-y", "--json"][..],
-            "is not configured for remote management",
+            &["apply", "elsewhere", "-y", "--json"][..],
+            "machine \"elsewhere\" is not this machine",
         ),
         (
-            &["dev", "parse", "--machine", "nowhere", "--json"][..],
+            &["preview", "nowhere", "--dev", "--json"][..],
             "machine id not found: nowhere",
         ),
     ];

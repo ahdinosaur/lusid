@@ -1,7 +1,7 @@
 log = "info"
 
-# A single local-apply target: bring up a two-service compose project
-# (nginx + redis) on the machine running `lusid local apply`.
+# A single target with no `remote`: bring up a two-service compose project
+# (nginx + redis) on the machine running `lusid apply demo`.
 [machines.demo]
 hostname = "demo"
 arch = "x86-64"

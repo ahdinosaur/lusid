@@ -25,7 +25,7 @@
 //! (groups cannot reference groups).
 //!
 //! The operator / machine split is load-bearing for per-target re-encryption
-//! done by `lusid remote apply`: the target machine's SSH host key (looked up
+//! done by a run over SSH: the target machine's SSH host key (looked up
 //! in `[machines]` by `machine_id`) is the sole recipient before ciphertext
 //! is shipped to the guest.
 

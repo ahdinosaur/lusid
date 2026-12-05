@@ -7,7 +7,7 @@ use std::fs;
 use rmcp::model::CallToolResult;
 use serde_json::Value;
 
-use crate::harness::{Run, ScratchProject};
+use crate::harness::{MACHINE, Run, ScratchProject};
 use crate::mcp::{plan_tree, value};
 
 /// A nested plan of one command, an atom that nothing on the machine
@@ -149,8 +149,8 @@ fn the_plan_tree_tool_gives_every_atom_a_key_and_a_path_and_a_second_call_gives_
     write_project(&project, false);
 
     let ((first, second), run) = project.mcp(&["mcp"], async |client| {
-        let first = plan_tree(client, "scratch", "local").await;
-        (first, plan_tree(client, "scratch", "local").await)
+        let first = plan_tree(client, "scratch").await;
+        (first, plan_tree(client, "scratch").await)
     });
 
     assert_eq!(run.code, Some(0), "{run}");
@@ -166,9 +166,9 @@ fn dropping_an_item_by_a_condition_leaves_every_other_atom_its_key_and_its_path(
     // The tool reads `lusid.toml` at each call, so one session sees both.
     let ((with, without), run) = project.mcp(&["mcp"], async |client| {
         write_project(&project, true);
-        let with = plan_tree(client, "scratch", "local").await;
+        let with = plan_tree(client, "scratch").await;
         write_project(&project, false);
-        (with, plan_tree(client, "scratch", "local").await)
+        (with, plan_tree(client, "scratch").await)
     });
 
     assert_eq!(run.code, Some(0), "{run}");
@@ -183,18 +183,16 @@ fn dropping_an_item_by_a_condition_leaves_every_other_atom_its_key_and_its_path(
 }
 
 #[test]
-fn the_tree_a_parse_sends_gives_every_atom_the_key_and_the_path_the_plan_tree_tool_gives_it() {
+fn the_tree_a_preview_sends_gives_every_atom_the_key_and_the_path_the_plan_tree_tool_gives_it() {
     let project = ScratchProject::new();
     write_project(&project, true);
 
-    let parse = project.lusid(&["local", "parse", "--json"]);
-    let (tree, run) = project.mcp(&["mcp"], async |client| {
-        plan_tree(client, "scratch", "local").await
-    });
+    let preview = project.lusid(&["preview", MACHINE, "--json"]);
+    let (tree, run) = project.mcp(&["mcp"], async |client| plan_tree(client, "scratch").await);
 
-    assert_eq!(parse.code, Some(0), "{parse}");
+    assert_eq!(preview.code, Some(0), "{preview}");
     assert_eq!(run.code, Some(0), "{run}");
-    let sent = stream_names(&parse);
-    assert_eq!(sent.len(), 4, "the plan's four atoms: {parse}");
-    assert_eq!(sent, tool_names(&tree), "{parse}\n{run}");
+    let sent = stream_names(&preview);
+    assert_eq!(sent.len(), 4, "the plan's four atoms: {preview}");
+    assert_eq!(sent, tool_names(&tree), "{preview}\n{run}");
 }

@@ -411,7 +411,7 @@ setup: (params, system) =>
 "#,
     );
 
-    let run = project.lusid(&["local", "parse", "--json"]);
+    let run = project.lusid(&["preview", MACHINE, "--json"]);
 
     assert_eq!(run.code, Some(0), "{run}");
     // The worker's own home, which the harness sets beside the project.

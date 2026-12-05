@@ -156,7 +156,7 @@ pub enum FileOperation {
         source: FileSource,
         /// When set, the write happens via a user-cache stage file followed by
         /// `sudo -n install`, so target paths under `/etc/`, `/var/`, etc.
-        /// land correctly under `lusid local apply` (which runs as the
+        /// land correctly in an apply on this machine (which runs as the
         /// calling user). When false, [`fs::write_file_atomic`] /
         /// [`fs::copy_file_atomic`] write directly as the current user.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]

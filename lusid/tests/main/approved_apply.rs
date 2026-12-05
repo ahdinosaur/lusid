@@ -1,5 +1,5 @@
-//! `lusid local apply --change-set <file>` applies exactly the change set a
-//! preview gave. The change set is the approval, so the apply needs no
+//! `lusid apply <machine> --change-set <file>` applies exactly the change
+//! set a preview gave. The change set is the approval, so the apply needs no
 //! terminal and no `--yes`. An apply with no change set is approved as it
 //! was: by the terminal UI's prompt, or by `--yes`.
 
@@ -7,7 +7,7 @@ use std::{fs, os::unix::fs::PermissionsExt, path::Path};
 
 use lusid_apply_stdio::{AppUpdate, Difference, RunEnding, RunErrorKind, Unapproved};
 
-use crate::harness::{ScratchProject, directory_plan, ending, events, final_line};
+use crate::harness::{MACHINE, ScratchProject, directory_plan, ending, events, final_line};
 use crate::preview::program_then_command;
 
 /// A plan of two epochs under `target`, which the test has made: the
@@ -59,7 +59,7 @@ fn chain_project() -> ScratchProject {
 /// under `--json` in a file, as a shell's `>` does. Returns the file's
 /// path, which is what an apply is handed.
 fn previewed(project: &ScratchProject) -> String {
-    let preview = project.lusid(&["local", "preview", "--json"]);
+    let preview = project.lusid(&["preview", MACHINE, "--json"]);
     assert_eq!(preview.code, Some(0), "{preview}");
     let kept = project.keep("preview.jsonl", &preview.stdout);
     kept.display().to_string()
@@ -101,7 +101,7 @@ fn an_apply_handed_a_preview_s_change_set_applies_exactly_it_with_no_yes_and_no_
 
     // No `--yes`, and no terminal: the harness reads stdout through a
     // pipe and closes stdin, so an answer the run waited on would end it.
-    let run = project.lusid(&["local", "apply", "--change-set", &change_set]);
+    let run = project.lusid(&["apply", MACHINE, "--change-set", &change_set]);
 
     assert_eq!(run.code, Some(0), "{run}");
     assert_eq!(final_line(&run), "run succeeded: 3 change(s)", "{run}");
@@ -115,7 +115,7 @@ fn an_apply_handed_a_preview_s_change_set_applies_exactly_it_with_no_yes_and_no_
     assert!(target.join("first").is_dir(), "{run}");
     // The target is what the plan wants: a fresh preview finds nothing
     // left to change.
-    let again = project.lusid(&["local", "preview"]);
+    let again = project.lusid(&["preview", MACHINE]);
     assert_eq!(again.code, Some(0), "{again}");
     assert_eq!(
         final_line(&again),
@@ -140,7 +140,7 @@ fn an_apply_stops_names_the_kind_not_as_approved_and_exits_3_where_the_target_ch
     // would not change where its change was approved.
     fs::write(target.join("second"), "").expect("change the scratch target");
 
-    let run = project.lusid(&["local", "apply", "--change-set", &change_set]);
+    let run = project.lusid(&["apply", MACHINE, "--change-set", &change_set]);
 
     // 3 is the code `docs/reference/cli.md` gives a change set that was
     // not applied in full.
@@ -177,7 +177,7 @@ fn an_apply_stops_names_the_kind_not_as_approved_and_exits_3_where_the_target_ch
     // A program reads the same from the stream. The directory is there
     // now, so this run stops an epoch earlier, at an answer that was no
     // prediction.
-    let run = project.lusid(&["local", "apply", "--change-set", &change_set, "--json"]);
+    let run = project.lusid(&["apply", MACHINE, "--change-set", &change_set, "--json"]);
     assert_eq!(run.code, Some(3), "{run}");
     let RunEnding::Failed { error } = ending(&run) else {
         panic!("the run failed: {run}");
@@ -221,7 +221,7 @@ fn an_apply_nobody_watches_ends_as_needing_approval_where_an_unknown_turns_out_t
     let change_set = previewed(&project);
     assert!(!target.exists(), "a preview made the target");
 
-    let run = project.lusid(&["local", "apply", "--change-set", &change_set]);
+    let run = project.lusid(&["apply", MACHINE, "--change-set", &change_set]);
 
     // 4 is the code `docs/reference/cli.md` gives a run that needs
     // approval.
@@ -244,7 +244,7 @@ fn an_apply_nobody_watches_ends_as_needing_approval_where_an_unknown_turns_out_t
     // A fresh preview probes the command, with the program there, and an
     // apply of its change set carries on from there.
     let change_set = previewed(&project);
-    let run = project.lusid(&["local", "apply", "--change-set", &change_set]);
+    let run = project.lusid(&["apply", MACHINE, "--change-set", &change_set]);
     assert_eq!(run.code, Some(0), "{run}");
     assert_eq!(final_line(&run), "run succeeded: 1 change(s)", "{run}");
     assert_eq!(holds(&target), ["installed", "tool"], "{run}");
@@ -260,7 +260,7 @@ fn under_json_the_final_event_of_a_run_that_needs_approval_says_so_and_no_operat
     let project = program_then_command("{tool}");
     let change_set = previewed(&project);
 
-    let run = project.lusid(&["local", "apply", "--change-set", &change_set, "--json"]);
+    let run = project.lusid(&["apply", MACHINE, "--change-set", &change_set, "--json"]);
 
     assert_eq!(run.code, Some(4), "{run}");
     assert_eq!(
@@ -297,7 +297,7 @@ fn under_json_an_apply_of_a_change_set_needs_no_yes_and_its_stream_asks_nothing(
     let project = chain_project();
     let change_set = previewed(&project);
 
-    let run = project.lusid(&["local", "apply", "--change-set", &change_set, "--json"]);
+    let run = project.lusid(&["apply", MACHINE, "--change-set", &change_set, "--json"]);
 
     assert_eq!(run.code, Some(0), "{run}");
     assert_eq!(
@@ -324,8 +324,8 @@ fn yes_beside_a_change_set_is_refused_as_a_command_line_lusid_cannot_read_and_no
     let change_set = previewed(&project);
 
     for args in [
-        &["local", "apply", "--yes", "--change-set", &change_set][..],
-        &["local", "apply", "--change-set", &change_set, "-y"][..],
+        &["apply", MACHINE, "--yes", "--change-set", &change_set][..],
+        &["apply", MACHINE, "--change-set", &change_set, "-y"][..],
     ] {
         let run = project.lusid(args);
 
@@ -344,7 +344,7 @@ fn an_apply_with_no_change_set_and_no_yes_is_refused_where_there_is_no_terminal_
     project.write_plan(&directory_plan(&project.target()));
 
     // The harness's stdout is a pipe, so no terminal UI can ask.
-    let refused = project.lusid(&["local", "apply"]);
+    let refused = project.lusid(&["apply", MACHINE]);
 
     assert_eq!(refused.code, Some(1), "{refused}");
     // The refusal names both ways to approve with no terminal.
@@ -357,7 +357,7 @@ fn an_apply_with_no_change_set_and_no_yes_is_refused_where_there_is_no_terminal_
     );
     assert!(!project.target().exists(), "{refused}");
 
-    let applied = project.lusid(&["local", "apply", "--yes"]);
+    let applied = project.lusid(&["apply", MACHINE, "--yes"]);
 
     assert_eq!(applied.code, Some(0), "{applied}");
     assert_eq!(
@@ -376,7 +376,7 @@ fn a_change_set_of_another_plan_is_refused_by_the_worker_before_any_probe_and_lu
     // The plan now manages another thing than the one that was previewed.
     project.write_plan(&directory_plan(&target.join("other")));
 
-    let run = project.lusid(&["local", "apply", "--change-set", &change_set]);
+    let run = project.lusid(&["apply", MACHINE, "--change-set", &change_set]);
 
     assert_eq!(run.code, Some(3), "{run}");
     assert!(
@@ -390,13 +390,15 @@ fn a_change_set_of_another_plan_is_refused_by_the_worker_before_any_probe_and_lu
 #[test]
 fn a_file_lusid_can_take_no_change_set_from_is_refused_before_any_worker_starts() {
     let project = chain_project();
-    // A stream that is whole and holds no change set: a parse's.
-    let parse = project.lusid(&["local", "parse", "--json"]);
-    assert_eq!(parse.code, Some(0), "{parse}");
-    let parsed = project.keep("parse.jsonl", &parse.stdout);
+    // A stream that is whole and holds no change set: that of a preview
+    // whose selection names nothing, which ends before any probe. 2 is the
+    // worker's code for it.
+    let unselected = project.lusid(&["preview", MACHINE, "--select", "no-such-item", "--json"]);
+    assert_eq!(unselected.code, Some(2), "{unselected}");
+    let unselected = project.keep("unselected.jsonl", &unselected.stdout);
     // The change set alone, as the worker's own `--change-set` reads it:
     // no stream.
-    let preview = project.lusid(&["local", "preview", "--json"]);
+    let preview = project.lusid(&["preview", MACHINE, "--json"]);
     let change_set = events(&preview)
         .into_iter()
         .find_map(|event| match event {
@@ -412,14 +414,14 @@ fn a_file_lusid_can_take_no_change_set_from_is_refused_before_any_worker_starts(
     // the code of a change set that was not applied, which a fresh preview
     // mends. No preview mends a path that names nothing: 1.
     let cases = [
-        (parsed.as_path(), 3, "holds no change set"),
+        (unselected.as_path(), 3, "holds no change set"),
         (bare.as_path(), 3, "does not open with a version"),
         (missing.as_path(), 1, "cannot be read"),
     ];
     for (file, code, reason) in cases {
         let file = file.display().to_string();
 
-        let run = project.lusid(&["local", "apply", "--change-set", &file]);
+        let run = project.lusid(&["apply", MACHINE, "--change-set", &file]);
 
         assert_eq!(run.code, Some(code), "{file}: {run}");
         assert!(run.stderr.contains(&file), "{file}: {run}");

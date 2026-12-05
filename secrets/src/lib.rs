@@ -17,11 +17,11 @@
 //!   per-operation stdout/stderr.
 //! - [`reencrypt_for_declared_machine`] - host-side re-encryption: scopes
 //!   the bundle by `[files]` for the named machine and re-encrypts each
-//!   file to that machine's own `[machines]` entry. The `remote apply`
-//!   path.
+//!   file to that machine's own `[machines]` entry. The path of a run
+//!   over SSH.
 //! - [`reencrypt_for_target`] - same scoping, but the caller supplies the
-//!   recipient pubkey. The `dev apply` path uses this with an ephemeral
-//!   VM keypair that shadows the declared machine.
+//!   recipient pubkey. A run in a dev VM uses this with an ephemeral VM
+//!   keypair that shadows the declared machine.
 //! - [`cli`] - the `lusid secrets ...` subcommands.
 //!
 //! Lower-level primitives (identity parsing, `lusid-secrets.toml` loading,

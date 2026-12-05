@@ -26,7 +26,7 @@ Download `lusid` from [latest releases](https://github.com/ahdinosaur/lusid/rele
 
 The `lusid-apply` worker, which will execute the plan (on your local, virtual, or remote machine) is **embedded** into the `lusid` program at build-time.
 
-For `dev apply` / `dev ssh` you also need QEMU and image-building tools - see the [examples prerequisites](./examples/README.md#prerequisites).
+For `--dev` (a run or a shell in a local VM) you also need QEMU and image-building tools - see the [examples prerequisites](./examples/README.md#prerequisites).
 
 ### Create a plan
 
@@ -82,46 +82,37 @@ What a plan reads as `system` in a check is what the machine's entry declares: i
 
 ### Apply a plan
 
-There are three ways to run a plan, depending on where the target machine is:
-
-**Local** - apply to the host you're sitting at. lusid picks the machine config whose `hostname` matches `$(hostname)`.
+Name the machine by its id in `lusid.toml`. How it is reached is read from its entry, never from the command:
 
 ```sh
-lusid --config ./lusid.toml local apply
+lusid --config ./lusid.toml apply my-server
 ```
 
-**Dev VM** - boot a local QEMU VM matching the machine's spec (OS, arch) and apply inside it. Great for iterating on a plan without touching your real machine:
+**This machine** - an entry with no `remote` is the machine lusid runs on. lusid refuses it where its `hostname` is not this machine's hostname.
+
+**Dev VM** - with `--dev`, boot a local QEMU VM matching the machine's spec (OS, arch) and apply inside it. Great for iterating on a plan without touching your real machine:
 
 ```sh
-lusid --config ./lusid.toml dev apply --machine my-server
-lusid --config ./lusid.toml dev ssh   --machine my-server   # shell inside the VM
+lusid --config ./lusid.toml apply my-server --dev
+lusid --config ./lusid.toml ssh   my-server --dev   # shell inside the VM
 ```
 
-**Remote** - apply to a real machine you reach over SSH. Add a `remote = { host = "..." }` block to the machine entry, then:
+**Over SSH** - an entry with a `remote` is a real machine reached over SSH, from any machine, its own included. Add a `remote = { host = "..." }` block to the machine entry, then:
 
 ```sh
-lusid --config ./lusid.toml remote apply --machine my-server
-lusid --config ./lusid.toml remote ssh   --machine my-server   # shell on the target
+lusid --config ./lusid.toml apply my-server
+lusid --config ./lusid.toml ssh   my-server   # shell on the target
 ```
 
 `remote` accepts `host` (required), `port` (default `22`), `user` (default `"root"`), and `ssh_key` (default `~/.ssh/id_ed25519`). When `user` is not `root`, lusid wraps the remote `lusid-apply` invocation in `sudo -n …`, so the SSH user must have passwordless sudo configured.
 
 > ⓘ Host-key verification is trust-on-first-use against `~/.ssh/known_hosts`: the first connection pins whatever key the server presents (matching OpenSSH's `StrictHostKeyChecking=accept-new`), and subsequent connections refuse mismatches. **The first apply assumes the network path between you and the target is clean** - if there's any doubt (apply across the public internet, captive Wi-Fi, fresh cloud VM), verify the target's `/etc/ssh/ssh_host_ed25519_key.pub` out-of-band and seed `~/.ssh/known_hosts` yourself before the first run.
 
-Each form has a sibling `parse` subcommand that validates the plan and shows the resolved resource tree without probing target state or running any operation:
+**Preview first.** `preview` names a machine and reaches it as `apply` does. It probes everything the plan manages and prints a digest that names the set of changes an apply would make, then each of those changes. It asks nothing and runs no operation, so it needs no `-y`, and it changes nothing the plan manages. One probe is no free read: a `@resource/command` item's runs the command its plan gives as `is_installed`.
 
 ```sh
-lusid --config ./lusid.toml local parse
-lusid --config ./lusid.toml dev    parse --machine my-server
-lusid --config ./lusid.toml remote parse --machine my-server
-```
-
-Each form has a sibling `preview` subcommand too. It probes everything the plan manages and prints a digest that names the set of changes an apply would make, then each of those changes. It asks nothing and runs no operation, so it needs no `-y`, and it changes nothing the plan manages. One probe is no free read: a `@resource/command` item's runs the command its plan gives as `is_installed`.
-
-```sh
-lusid --config ./lusid.toml local preview
-lusid --config ./lusid.toml dev    preview --machine my-server
-lusid --config ./lusid.toml remote preview --machine my-server
+lusid --config ./lusid.toml preview my-server
+lusid --config ./lusid.toml preview my-server --dev
 ```
 
 A preview prints a plain log on stderr, on a terminal too, and exits `0` whether or not it found a change. See the [CLI reference](docs/reference/cli.md#preview).
@@ -129,26 +120,26 @@ A preview prints a plain log on stderr, on a terminal too, and exits `0` whether
 **A part of a plan.** Pass `--select <name>` to an `apply` or a `preview` to cover a part of the plan: the atoms the name selects, and everything those require. A name is an atom's key, as `apt:curl`, or a path, as `web/nginx` for an item or `web` for everything under a plan call. `--select` may be repeated.
 
 ```sh
-lusid --config ./lusid.toml local preview --select web/nginx
-lusid --config ./lusid.toml local apply --select web/nginx
+lusid --config ./lusid.toml preview my-server --select web/nginx
+lusid --config ./lusid.toml apply my-server --select web/nginx
 ```
 
 What depends on a selected atom is left out, and an atom that is left out is neither probed nor changed. A preview marks each atom it pulled in because a selected atom requires it. A name that selects nothing fails the run before anything is probed, and exits `2`. See the [CLI reference](docs/reference/cli.md#selecting-a-part-of-a-plan).
 
 **Per-epoch confirm.** Apply pauses between resource epochs and shows a footer prompt summarizing what's about to run; press `↵` to apply, `Esc` to abort. A yes approves that epoch's changes, as the prompt showed them. Pass `-y` / `--yes` to skip every prompt and run straight through: it approves each epoch unseen, whatever the epoch turns out to hold. The confirm prompt is always interactive: lusid refuses to start an apply that would block on a prompt it cannot show, so any non-interactive invocation (CI, pipes, redirects, `--no-tui`, `--json`) must pass `-y`, or hand the apply a change set.
 
-**Approved change set.** Pass `--change-set <file>` to apply exactly what a preview found. The file is what the `preview` beside the apply wrote on stdout under `--json`, and the change set in it is the approval, given whole, so the apply needs no terminal and no `-y`.
+**Approved change set.** Pass `--change-set <file>` to apply exactly what a preview found. The file is what a `preview` of the same machine wrote on stdout under `--json`, and the change set in it is the approval, given whole, so the apply needs no terminal and no `-y`.
 
 ```sh
-lusid --config ./lusid.toml local preview --json > preview.jsonl
-lusid --config ./lusid.toml local apply --change-set preview.jsonl
+lusid --config ./lusid.toml preview my-server --json > preview.jsonl
+lusid --config ./lusid.toml apply my-server --change-set preview.jsonl
 ```
 
 The apply probes each epoch again, and applies it only where it is as the change set holds it. Where it is not, as when the machine or the plan has changed since the preview, the run stops before that epoch's first operation, says how on its `run failed (not-as-approved)` line and exits `3`. A fresh preview and an apply of its change set carry on from there. One thing is no failure: a change the preview could not know, of an atom it could not probe until an earlier item was applied. In the TUI the apply asks about it in the confirm prompt. With no TUI nobody can answer, so the run ends before that epoch on a `run needs approval at epoch N` line and exits `4`. `-y` beside a change set is refused, since it would approve what the change set does not hold. So is `--select`: the change set of a preview that was given a selection holds it, and the apply covers the same part. See the [CLI reference](docs/reference/cli.md#approving-an-apply).
 
 **Plain-log mode.** Pass `--no-tui` to skip the ratatui TUI and emit a line-buffered digest to stderr instead. lusid switches to plain-log automatically whenever stdout is not a terminal, unless `--json` is passed. A `preview` draws no TUI, so it is a plain log on a terminal too. This only affects rendering; the confirm requirement above is independent. The digest says how the run ended in a line of its own that starts with `run `: `run succeeded: ...`, `run failed (<kind>): ...` with the error, `run aborted at epoch N`, or `run needs approval at epoch N: ...` with each change that needs it. A plan error says where it is before its message, as `run failed (plan): <file>:<line>:<column>: ...`, or its file alone where the error points nowhere in it. The file is named by its place in the project, relative to `lusid.toml`, as `plans/web.lusid`, whichever machine the worker ran on. A line about an atom names it by its key, then by what the plan asks of it, as `[probe] file:/etc/motd FilePresent(/etc/motd)`. A failed operation or probe names its atoms so on the `run failed` line, and each has a `[failed]` line of its own before. A worker that ends without saying how, as when it is killed, gives `run failed: the worker's stream ended with no final event`.
 
-**JSON stream.** Pass `--json` to an `apply`, a `parse` or a `preview` and stdout is the worker's event stream, one JSON object per line, and nothing else: no TUI and no digest. Logs stay on stderr. The first line is the version of the stream, every line carries a sequence number, and the last line is the final event, which says how the run ended. An apply needs `-y` or `--change-set` with it. A preview's stream holds its change set, as the event before the final one. See the [CLI reference](docs/reference/cli.md#output).
+**JSON stream.** Pass `--json` to an `apply` or a `preview` and stdout is the worker's event stream, one JSON object per line, and nothing else: no TUI and no digest. Logs stay on stderr. The first line is the version of the stream, every line carries a sequence number, and the last line is the final event, which says how the run ended. An apply needs `-y` or `--change-set` with it. A preview's stream holds its change set, as the event before the final one. See the [CLI reference](docs/reference/cli.md#output).
 
 **MCP server.** `lusid mcp` serves the project to an agent over the Model Context Protocol, on stdin and stdout. Its tool `machines_list` returns the project's machines, `plan_tree` returns the tree of atoms a machine's plan makes, from a run that only parses, and `plan_preview` returns the change set of a machine's whole plan with its digest, from a preview, which probes every atom and runs no operation. Every tool changes nothing a plan manages and says so, and a result that was cut to fit its bound says that too. See the [CLI reference](docs/reference/cli.md#mcp).
 
@@ -263,7 +254,7 @@ cargo build -p lusid --release   # picks up ./embed/ by default
 
 The example recipes (e.g. `just nginx-cluster-apply-a`) chain both steps.
 
-You get one binary at `./target/release/lusid`. The worker is extracted to `~/.cache/lusid/lusid-apply/<version>/<arch>/` on first `local apply`, and streamed over SFTP for `dev apply` / `remote apply`.
+You get one binary at `./target/release/lusid`. The worker is extracted to `~/.cache/lusid/lusid-apply/<version>/<arch>/` on the first run on this machine, and streamed over SFTP for a run in a dev VM or over SSH.
 
 Run the tests with `just test`. It builds the worker for your machine alone, so it needs no cross-compile toolchain.
 

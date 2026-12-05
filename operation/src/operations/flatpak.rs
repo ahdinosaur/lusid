@@ -18,7 +18,7 @@ use crate::spawn::{CommandFuture, spawn_checked};
 /// `$XDG_DATA_HOME/flatpak` (which falls back to `~/.local/share/flatpak`).
 ///
 /// Note(cc): `--user` installs over SSH inherit the operator's `$HOME` /
-/// `$XDG_DATA_HOME` from the apply environment. If a future remote-apply scrubs
+/// `$XDG_DATA_HOME` from the apply environment. If a future apply over SSH scrubs
 /// env vars, `--user` installs will silently land in the wrong directory or
 /// fail outright.
 ///

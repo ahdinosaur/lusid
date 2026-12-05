@@ -47,19 +47,19 @@ nginx-cluster-list:
 
 # Boot the web-a VM (if not already running) and apply the plan to it.
 nginx-cluster-apply-a: build-lusid-apply
-  cargo run -p lusid --release -- --config ./examples/nginx-cluster/lusid.toml dev apply --machine web-a
+  cargo run -p lusid --release -- --config ./examples/nginx-cluster/lusid.toml apply web-a --dev
 
 # Boot the web-b VM (if not already running) and apply the plan to it.
 nginx-cluster-apply-b: build-lusid-apply
-  cargo run -p lusid --release -- --config ./examples/nginx-cluster/lusid.toml dev apply --machine web-b
+  cargo run -p lusid --release -- --config ./examples/nginx-cluster/lusid.toml apply web-b --dev
 
 # Open an SSH session to the web-a dev VM (e.g. to `curl localhost`).
 nginx-cluster-ssh-a:
-  cargo run -p lusid --release -- --config ./examples/nginx-cluster/lusid.toml dev ssh --machine web-a
+  cargo run -p lusid --release -- --config ./examples/nginx-cluster/lusid.toml ssh web-a --dev
 
 # Open an SSH session to the web-b dev VM.
 nginx-cluster-ssh-b:
-  cargo run -p lusid --release -- --config ./examples/nginx-cluster/lusid.toml dev ssh --machine web-b
+  cargo run -p lusid --release -- --config ./examples/nginx-cluster/lusid.toml ssh web-b --dev
 
 # -----------------------------------------------------------------------------
 # Example: examples/arch-desktop
@@ -72,8 +72,8 @@ arch-desktop-list:
 
 # Boot the desktop VM, apply the plan, and watch LightDM appear in the QEMU window.
 arch-desktop-apply: build-lusid-apply
-  cargo run -p lusid --release -- --config ./examples/arch-desktop/lusid.toml dev apply --machine desktop
+  cargo run -p lusid --release -- --config ./examples/arch-desktop/lusid.toml apply desktop --dev
 
 # Open an SSH session to the desktop dev VM.
 arch-desktop-ssh:
-  cargo run -p lusid --release -- --config ./examples/arch-desktop/lusid.toml dev ssh --machine desktop
+  cargo run -p lusid --release -- --config ./examples/arch-desktop/lusid.toml ssh desktop --dev

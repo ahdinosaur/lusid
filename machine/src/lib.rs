@@ -42,12 +42,15 @@ pub struct MachineVmOptions {
     pub graphics: Option<bool>,
 }
 
-/// SSH connection details for `lusid remote apply` / `lusid remote ssh`.
+/// SSH connection details. A machine with them is reached over SSH by
+/// `lusid apply`, `lusid preview` and `lusid ssh`, where `--dev` is not
+/// given.
 ///
 /// `host` is the SSH-reachable address (DNS or IP) - distinct from
-/// [`Machine::hostname`], which is the target's *self-name* (matched against
-/// `$(hostname)` for `local apply` and seeded into VM cloud-init). The two
-/// fields play different roles even though they often hold the same string.
+/// [`Machine::hostname`], which is the target's *self-name* (a machine with
+/// no `Remote` is refused where it is not this machine's hostname, and it
+/// is seeded into VM cloud-init). The two fields play different roles even
+/// though they often hold the same string.
 ///
 /// Privilege model is inferred from `user`: when it equals `"root"`, the
 /// remote `lusid-apply` runs directly; otherwise it's wrapped in `sudo -n`.
@@ -57,7 +60,7 @@ pub struct MachineVmOptions {
 ///
 /// TODO(cc): the target age identity is hardcoded to
 /// `/etc/ssh/ssh_host_ed25519_key` both at the CLI invocation (in
-/// `cmd_remote_apply`) and implicitly in the operator's `[machines]`
+/// `run_remote`) and implicitly in the operator's `[machines]`
 /// recipient setup. Targets with only `ssh-rsa` host keys silently won't
 /// decrypt. If we ever care about that, add a `host_key: Option<PathBuf>`
 /// field here - making it optional from day one avoids a breaking config

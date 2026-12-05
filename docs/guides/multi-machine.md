@@ -24,11 +24,11 @@ params = { greeting = "Hello from web-b!" }
 
 The shared plan reads `params.greeting`; each machine gets a different value through `lusid.toml`. See [`examples/nginx-cluster/web-server.lusid`](../../examples/nginx-cluster/web-server.lusid) for the complete plan.
 
-Apply to each:
+Apply to each, here in its dev VM:
 
 ```sh
-lusid --config ./lusid.toml dev apply --machine web-a
-lusid --config ./lusid.toml dev apply --machine web-b
+lusid --config ./lusid.toml apply web-a --dev
+lusid --config ./lusid.toml apply web-b --dev
 ```
 
 You can run these in two terminals in parallel - they're independent VMs.

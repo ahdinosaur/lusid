@@ -46,7 +46,7 @@ use lusid_resource::{AtomKey, ChangeKind};
 use crate::config::{Config, ConfigError};
 use crate::reach::Mode;
 use crate::tui::{kind_word, placed};
-use crate::{AppError, Renderer};
+use crate::{AppError, Renderer, cmd_run, way_in_to};
 
 /// Why `lusid mcp` ended, where it was not its client closing stdin.
 #[derive(Error, Debug)]
@@ -123,31 +123,22 @@ struct Server {
     one_run: Mutex<()>,
 }
 
-/// How a tool reaches a machine, by the word of the `lusid` command that
-/// reaches it that way.
-#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
-#[schemars(crate = "rmcp::schemars")]
-#[serde(rename_all = "lowercase")]
-enum Via {
-    /// Run on this machine, which must be the machine named.
-    Local,
-
-    /// Run in the machine's dev VM.
-    Dev,
-
-    /// Run on the machine itself, over SSH.
-    Remote,
-}
-
-/// What a tool that reaches a machine takes.
+/// What a tool that reaches a machine takes: the machine, and whether to
+/// use its dev VM, as `lusid preview <machine>` and its `--dev` take them.
+/// How the machine is reached is read from its entry in `lusid.toml`, as
+/// for those commands. An argument this does not name is refused, so a
+/// misspelt one is not taken for the machine itself.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
+#[serde(deny_unknown_fields)]
 struct MachineArgs {
     /// The machine's id in `lusid.toml`, as `machines_list` gives it.
     machine: String,
 
-    /// The way to reach the machine.
-    via: Via,
+    /// Run in the machine's dev VM, in place of the machine. False where
+    /// it is not given.
+    #[serde(default)]
+    dev: bool,
 }
 
 /// One node of a plan's tree, as the plan tree tool lists it. Nothing
@@ -280,10 +271,11 @@ impl Server {
         self.at_start.reload().await
     }
 
-    /// Run the worker for the machine `machine_id` names, reached `via`,
-    /// as far as `extent` says. Returns the events the worker wrote, which
-    /// hold the final event of a run that failed too, and how the run
-    /// ended.
+    /// Run the worker for the machine `machine_id` names, or for its dev
+    /// VM where `dev` is set, as far as `extent` says. The way in is the
+    /// one its entry gives ([`way_in_to`]). Returns the events the worker
+    /// wrote, which hold the final event of a run that failed too, and how
+    /// the run ended.
     ///
     /// Neither extent asks for an approval or runs an operation, and no
     /// run here is told `--yes`. The reader of the run's events says no to
@@ -293,7 +285,7 @@ impl Server {
         &self,
         config: Config,
         machine_id: String,
-        via: Via,
+        dev: bool,
         extent: Extent,
     ) -> (Vec<AppUpdate>, Result<(), AppError>) {
         let _one_run = self.one_run.lock().await;
@@ -309,23 +301,10 @@ impl Server {
                 selection: Vec::new(),
             },
         };
-        let result = match via {
-            Via::Local => match config.this_machine(&machine_id) {
-                Ok(machine) => {
-                    crate::cmd_local_apply(
-                        config,
-                        machine,
-                        secrets_dir,
-                        identity_path,
-                        mode,
-                        renderer,
-                    )
-                    .await
-                }
-                Err(error) => Err(error.into()),
-            },
-            Via::Dev => {
-                crate::cmd_dev_apply(
+        let result = match way_in_to(&config, &machine_id, dev) {
+            Ok(way) => {
+                cmd_run(
+                    way,
                     config,
                     machine_id,
                     secrets_dir,
@@ -335,17 +314,7 @@ impl Server {
                 )
                 .await
             }
-            Via::Remote => {
-                crate::cmd_remote_apply(
-                    config,
-                    machine_id,
-                    secrets_dir,
-                    identity_path,
-                    mode,
-                    renderer,
-                )
-                .await
-            }
+            Err(error) => Err(error.into()),
         };
         // What every tool reads its run's ending from, as it was read.
         let worker = worker_end(result.as_ref().err());
@@ -678,8 +647,8 @@ impl Server {
         name = "machines_list",
         description = "List the machines of this lusid project, as `lusid.toml` declares them now. \
             Returns `machines`, the array `lusid machines list --json` prints: for each machine \
-            its `id`, `plan` file, `hostname`, `arch`, `os`, and `remote`, which is how a remote \
-            command reaches it, or null. Reads `lusid.toml` and nothing else. \
+            its `id`, `plan` file, `hostname`, `arch`, `os`, and `remote`, which is how lusid reaches it \
+            over SSH, or null for a machine reached on this one. Reads `lusid.toml` and nothing else. \
             Changes nothing a plan manages. \
             A list over 24 KiB is cut at a whole machine: `cut` is then `returned` and `total`, \
             how many of how many machines the list holds, and is null for a whole list.",
@@ -706,8 +675,11 @@ impl Server {
         name = "plan_tree",
         description = "Show the tree a machine's plan makes: every node of the tree of atoms \
             the plan would manage on that machine, the root first. \
-            Takes `machine`, the machine's id in `lusid.toml`, and `via`, the way to reach it: \
-            `local`, `dev` or `remote`. \
+            Takes `machine`, the machine's id in `lusid.toml`, and `dev`, \
+            true to run in the machine's dev VM in place of the machine, false where it is not given. \
+            How the machine is reached is read from its entry, as `lusid preview <machine>` reads it: \
+            over SSH where the entry has a `remote`, and else on this machine, \
+            which must then be the machine named. \
             Returns `nodes`, in the tree's own order, from the root down, each branch before \
             what it holds: for each node its `depth`, how many branches hold it, 0 for the root, \
             and its `meta`, the `id`, `requires`, `required_by` and `handlers` the plan gives it, \
@@ -729,36 +701,35 @@ impl Server {
             The run only parses: it probes nothing and runs no operation. \
             Changes nothing a plan manages. \
             What reaching the machine does, by the way. \
-            `local` runs lusid's worker on this machine, \
-            and writes the worker into lusid's cache directory here. \
-            The machine named must be this one. \
-            `dev` boots the machine's VM where it is not running, as `lusid dev parse` does, \
+            On this machine, the run writes lusid's worker into lusid's cache directory here. \
+            In the dev VM, it boots the machine's VM where it is not running, \
+            as `lusid preview <machine> --dev` does, \
             and copies into it the worker, the plan directory, \
             and the plan's secrets where it has any, which stay there. \
             The secrets go with the VM's own key, which reads them. \
             A VM that does not exist yet is made first, from a cloud image lusid downloads, \
             and the VM is left running. \
-            `remote` connects to the machine over SSH and stages lusid's own files \
+            Over SSH, it connects to the machine and stages lusid's own files \
             under /var/lib/lusid there, with sudo for a user other than root: \
             the worker, the plan directory, and the plan's secrets where it has any. \
             The secrets are cleared afterwards, and the worker and the plan directory stay. \
             A host key seen for the first time is added to ~/.ssh/known_hosts here. \
             A plan error is a tool error that holds the plan file, the line and the column \
             where the error has a place in the file, and the message. \
-            On `dev` and `remote` the file is the copy on the machine. \
+            In the dev VM and over SSH the file is the copy on the machine. \
             A list over 24 KiB is cut at a whole node: `cut` is then `returned` and `total`, \
             how many of how many nodes the list holds, and is null for a whole list.",
         annotations(read_only_hint = false)
     )]
     async fn plan_tree(
         &self,
-        Parameters(MachineArgs { machine, via }): Parameters<MachineArgs>,
+        Parameters(MachineArgs { machine, dev }): Parameters<MachineArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         let config = match self.project().await {
             Ok(config) => config,
             Err(error) => return Ok(tool_error("plan_tree", error)),
         };
-        let (events, result) = self.run(config, machine, via, Extent::Parse).await;
+        let (events, result) = self.run(config, machine, dev, Extent::Parse).await;
         if let Err(ending) = succeeded(&events, result) {
             return Ok(tool_error("plan_tree", ending));
         }
@@ -783,8 +754,11 @@ impl Server {
         name = "plan_preview",
         description = "Preview what applying a machine's plan would change: \
             the change set of the whole plan, with nothing applied. \
-            Takes `machine`, the machine's id in `lusid.toml`, and `via`, the way to reach it: \
-            `local`, `dev` or `remote`. \
+            Takes `machine`, the machine's id in `lusid.toml`, and `dev`, \
+            true to run in the machine's dev VM in place of the machine, false where it is not given. \
+            How the machine is reached is read from its entry, as `lusid preview <machine>` reads it: \
+            over SSH where the entry has a `remote`, and else on this machine, \
+            which must then be the machine named. \
             Returns `entries`, the change set as one list. \
             An entry whose `entry` is `atom` is what the preview found for one atom: \
             its `key` and its `paths`, which name the atom as `plan_tree` does, \
@@ -804,8 +778,8 @@ impl Server {
             then each handler, in the order of the items' paths, \
             then each atom that would not change. \
             `digest` names the change set, as `sha256:` and 64 hex digits: \
-            the digest `lusid local preview`, `lusid dev preview` or `lusid remote preview` \
-            gives for the same plan and the same machine. \
+            the digest `lusid preview <machine>` gives for the same plan and the same machine, \
+            with `--dev` where `dev` is true. \
             `counts` holds how many `atoms` the plan has, how many `would_change`, \
             how many are `unknown`, and how many `handlers` would fire. \
             The digest and the counts are of the whole change set, whatever was cut \
@@ -816,16 +790,15 @@ impl Server {
             The run asks for no approval, and this tool can give none. \
             Changes nothing a plan manages. \
             What reaching the machine does, by the way. \
-            `local` runs lusid's worker on this machine, \
-            and writes the worker into lusid's cache directory here. \
-            The machine named must be this one. \
-            `dev` boots the machine's VM where it is not running, as `lusid dev preview` does, \
+            On this machine, the run writes lusid's worker into lusid's cache directory here. \
+            In the dev VM, it boots the machine's VM where it is not running, \
+            as `lusid preview <machine> --dev` does, \
             and copies into it the worker, the plan directory, \
             and the plan's secrets where it has any, which stay there. \
             The secrets go with the VM's own key, which reads them. \
             A VM that does not exist yet is made first, from a cloud image lusid downloads, \
             and the VM is left running. \
-            `remote` connects to the machine over SSH and stages lusid's own files \
+            Over SSH, it connects to the machine and stages lusid's own files \
             under /var/lib/lusid there, with sudo for a user other than root: \
             the worker, the plan directory, and the plan's secrets where it has any. \
             The secrets are cleared afterwards, and the worker and the plan directory stay. \
@@ -843,13 +816,13 @@ impl Server {
     )]
     async fn plan_preview(
         &self,
-        Parameters(MachineArgs { machine, via }): Parameters<MachineArgs>,
+        Parameters(MachineArgs { machine, dev }): Parameters<MachineArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         let config = match self.project().await {
             Ok(config) => config,
             Err(error) => return Ok(tool_error("plan_preview", error)),
         };
-        let (events, result) = self.run(config, machine, via, Extent::Preview).await;
+        let (events, result) = self.run(config, machine, dev, Extent::Preview).await;
         if let Err(ending) = succeeded(&events, result) {
             return Ok(tool_error("plan_preview", ending));
         }

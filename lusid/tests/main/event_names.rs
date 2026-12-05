@@ -12,7 +12,7 @@ use serde_json::Value;
 use lusid_apply_stdio::{STREAM_VERSION, StreamReader};
 
 use crate::atom_names::{Name, stream_names, tool_names, write_project};
-use crate::harness::{FAILING_PROBE_PLAN, Run, ScratchProject, opening, version_opening};
+use crate::harness::{FAILING_PROBE_PLAN, MACHINE, Run, ScratchProject, opening, version_opening};
 use crate::mcp::{plan_preview, plan_tree, value};
 
 /// A plan whose one command exits non-zero, and needs no root: the probe
@@ -144,7 +144,7 @@ fn empty_target(project: &ScratchProject) {
 fn apply(project: &ScratchProject, extra: bool) -> (Vec<Name>, Vec<Named>) {
     write_project(project, extra);
     empty_target(project);
-    let run = project.lusid(&["local", "apply", "-y", "--json"]);
+    let run = project.lusid(&["apply", MACHINE, "-y", "--json"]);
     assert_eq!(run.code, Some(0), "{run}");
     (stream_names(&run), named(&run))
 }
@@ -163,7 +163,7 @@ fn every_event_of_an_apply_names_an_atom_by_a_key_the_tree_holds_and_none_holds_
 
     let mut events = BTreeSet::new();
     for (project, code) in [(&changing, 0), (&failing, 1), (&failing_probe, 1)] {
-        let run = project.lusid(&["local", "apply", "-y", "--json"]);
+        let run = project.lusid(&["apply", MACHINE, "-y", "--json"]);
         assert_eq!(run.code, Some(code), "{run}");
 
         let tree = tree_keys(&run);
@@ -241,7 +241,7 @@ fn the_stream_opens_with_its_version_and_a_reader_refuses_the_version_before_by_
     let project = ScratchProject::new();
     write_project(&project, false);
 
-    let run = project.lusid(&["local", "parse", "--json"]);
+    let run = project.lusid(&["preview", MACHINE, "--json"]);
 
     assert_eq!(run.code, Some(0), "{run}");
     assert_eq!(opening(&run), version_opening(STREAM_VERSION), "{run}");
@@ -273,8 +273,8 @@ fn neither_tool_of_the_mcp_server_names_an_atom_by_an_index() {
 
     let ((tree, preview), run) = project.mcp(&["mcp"], async |client| {
         (
-            plan_tree(client, "scratch", "local").await,
-            plan_preview(client, "scratch", "local").await,
+            plan_tree(client, "scratch").await,
+            plan_preview(client, "scratch").await,
         )
     });
 

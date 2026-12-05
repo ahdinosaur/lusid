@@ -11,7 +11,8 @@ use rmcp::{
 use serde_json::{Value, json};
 
 use crate::harness::{
-    FAILING_PROBE_PLAN, McpClient, NO_SUCH_PROGRAM, PLAN_NAME, Run, ScratchProject, directory_plan,
+    FAILING_PROBE_PLAN, MACHINE, McpClient, NO_SUCH_PROGRAM, PLAN_NAME, Run, ScratchProject,
+    directory_plan,
 };
 use crate::preview::{change_set, is_a_digest, program_then_command};
 
@@ -35,16 +36,9 @@ async fn machines_list(client: &McpClient) -> CallToolResult {
         .expect("call the machines tool")
 }
 
-/// Call `tool`, one that reaches a machine, for `machine`, reached `via`.
-/// Panics on a protocol error, and returns a tool error as the result it
-/// is.
-async fn call_for_machine(
-    client: &McpClient,
-    tool: &'static str,
-    machine: &str,
-    via: &str,
-) -> CallToolResult {
-    let arguments = json!({ "machine": machine, "via": via });
+/// Call `tool` with `arguments`, which must be a JSON object. Panics on a
+/// protocol error, and returns a tool error as the result it is.
+async fn call_with(client: &McpClient, tool: &'static str, arguments: Value) -> CallToolResult {
     let arguments = arguments.as_object().expect("an object").clone();
     client
         .call_tool(CallToolRequestParams::new(tool).with_arguments(arguments))
@@ -52,14 +46,20 @@ async fn call_for_machine(
         .unwrap_or_else(|error| panic!("call {tool}: {error}"))
 }
 
-/// Call the plan tree tool for `machine`, reached `via`.
-pub(crate) async fn plan_tree(client: &McpClient, machine: &str, via: &str) -> CallToolResult {
-    call_for_machine(client, "plan_tree", machine, via).await
+/// Call `tool`, one that reaches a machine, for `machine` itself, with no
+/// `dev`, as [`call_with`] does.
+async fn call_for_machine(client: &McpClient, tool: &'static str, machine: &str) -> CallToolResult {
+    call_with(client, tool, json!({ "machine": machine })).await
 }
 
-/// Call the preview tool for `machine`, reached `via`.
-pub(crate) async fn plan_preview(client: &McpClient, machine: &str, via: &str) -> CallToolResult {
-    call_for_machine(client, "plan_preview", machine, via).await
+/// Call the plan tree tool for `machine`.
+pub(crate) async fn plan_tree(client: &McpClient, machine: &str) -> CallToolResult {
+    call_for_machine(client, "plan_tree", machine).await
+}
+
+/// Call the preview tool for `machine`.
+pub(crate) async fn plan_preview(client: &McpClient, machine: &str) -> CallToolResult {
+    call_for_machine(client, "plan_preview", machine).await
 }
 
 /// A plan that holds a file at the scratch target with `contents`, which
@@ -247,11 +247,15 @@ fn a_client_lists_the_tools_and_each_says_it_changes_nothing_a_plan_manages() {
 fn a_client_that_opens_with_initialize_is_served_too() {
     let project = ScratchProject::new();
 
-    let ((tools, result), run) =
-        project.mcp_with(&["mcp"], ClientLifecycleMode::Initialize, async |client| {
+    let ((tools, result), run) = project.mcp_with(
+        &[],
+        &["mcp"],
+        ClientLifecycleMode::Initialize,
+        async |client| {
             let tools = client.list_all_tools().await.expect("list the tools");
             (tools, machines_list(client).await)
-        });
+        },
+    );
 
     assert_eq!(run.code, Some(0), "{run}");
     assert_eq!(tools.len(), 3, "{run}");
@@ -366,7 +370,7 @@ fn every_line_on_stdout_is_a_protocol_message_under_log_debug() {
         client.list_all_tools().await.expect("list the tools");
         machines_list(client).await;
         // A call that runs a worker, which logs at debug too.
-        plan_tree(client, "scratch", "local").await;
+        plan_tree(client, "scratch").await;
         fs::write(project.config_file(), "machines = 7\n").expect("write lusid.toml");
         machines_list(client).await;
     });
@@ -401,9 +405,7 @@ fn the_plan_tree_tool_returns_the_tree_of_a_scratch_plan_and_leaves_the_target_a
     project.write_plan(&directory_plan(&project.target()));
     assert!(!project.target().exists(), "nothing is at the target yet");
 
-    let (result, run) = project.mcp(&["mcp"], async |client| {
-        plan_tree(client, "scratch", "local").await
-    });
+    let (result, run) = project.mcp(&["mcp"], async |client| plan_tree(client, "scratch").await);
 
     assert_eq!(run.code, Some(0), "{run}");
     let value = value(&result);
@@ -455,9 +457,7 @@ fn a_plan_mistake_is_a_tool_error_with_the_message_the_file_and_the_place() {
     // The mistake: no directory has the state "presnt".
     project.write_plan(&directory_plan(&project.target()).replace("present", "presnt"));
 
-    let (result, run) = project.mcp(&["mcp"], async |client| {
-        plan_tree(client, "scratch", "local").await
-    });
+    let (result, run) = project.mcp(&["mcp"], async |client| plan_tree(client, "scratch").await);
 
     // The server goes on: the failure is the tool's, not the session's.
     assert_eq!(run.code, Some(0), "{run}");
@@ -487,9 +487,7 @@ fn a_plan_tree_over_the_bound_is_cut_and_says_so() {
     let items = 400;
     project.write_plan(&directories_plan(&project, items));
 
-    let (result, run) = project.mcp(&["mcp"], async |client| {
-        plan_tree(client, "scratch", "local").await
-    });
+    let (result, run) = project.mcp(&["mcp"], async |client| plan_tree(client, "scratch").await);
 
     assert_eq!(run.code, Some(0), "{run}");
     let value = value(&result);
@@ -535,67 +533,161 @@ fn each_tool_that_reaches_a_machine_says_what_that_does_each_way() {
     });
 
     assert_eq!(run.code, Some(0), "{run}");
-    // Each tool, the command its run is, and what it says of the run
-    // whatever the way.
+    // Each tool, and what it says of the run whatever the way.
     let reaching = [
         (
             "plan_tree",
-            "lusid dev parse",
             "The run only parses: it probes nothing and runs no operation.",
         ),
         (
             "plan_preview",
-            "lusid dev preview",
             "The run is a preview: it probes every atom of every epoch and runs no operation. \
              A probe reads the machine, and the probe of a `@resource/command` atom runs \
              the command the plan gives it as `is_installed`.",
         ),
     ];
-    for (name, dev_command, of_the_run) in reaching {
+    for (name, of_the_run) in reaching {
         let tool = tools
             .iter()
             .find(|tool| tool.name == name)
             .unwrap_or_else(|| panic!("the server lists {name}: {run}"));
         let description = tool.description.as_deref().unwrap_or_default();
-        // The ways it offers are the three its schema takes, and no other.
-        let schema = serde_json::to_string(&tool.input_schema).expect("encode the schema");
-        for way in ["local", "dev", "remote"] {
-            assert!(schema.contains(&format!("\"{way}\"")), "{way}: {schema}");
-        }
         let says = [
-            CHANGES_NOTHING.to_owned(),
-            of_the_run.to_owned(),
-            // `local`.
-            "`local` runs lusid's worker on this machine, \
-             and writes the worker into lusid's cache directory here."
-                .to_owned(),
-            // `dev`.
-            format!(
-                "`dev` boots the machine's VM where it is not running, as `{dev_command}` does, \
-                 and copies into it the worker, the plan directory, \
-                 and the plan's secrets where it has any, which stay there. \
-                 The secrets go with the VM's own key, which reads them. \
-                 A VM that does not exist yet is made first, from a cloud image lusid downloads, \
-                 and the VM is left running."
-            ),
-            // `remote`.
-            "`remote` connects to the machine over SSH and stages lusid's own files \
+            CHANGES_NOTHING,
+            of_the_run,
+            // How the way is picked.
+            "How the machine is reached is read from its entry, as `lusid preview <machine>` \
+             reads it: over SSH where the entry has a `remote`, and else on this machine, \
+             which must then be the machine named.",
+            // This machine.
+            "On this machine, the run writes lusid's worker into lusid's cache directory here.",
+            // The dev VM.
+            "In the dev VM, it boots the machine's VM where it is not running, \
+             as `lusid preview <machine> --dev` does, \
+             and copies into it the worker, the plan directory, \
+             and the plan's secrets where it has any, which stay there. \
+             The secrets go with the VM's own key, which reads them. \
+             A VM that does not exist yet is made first, from a cloud image lusid downloads, \
+             and the VM is left running.",
+            // Over SSH.
+            "Over SSH, it connects to the machine and stages lusid's own files \
              under /var/lib/lusid there, with sudo for a user other than root: \
              the worker, the plan directory, and the plan's secrets where it has any. \
-             The secrets are cleared afterwards, and the worker and the plan directory stay."
-                .to_owned(),
+             The secrets are cleared afterwards, and the worker and the plan directory stay.",
         ];
         for sentence in says {
             assert!(
-                description.contains(&sentence),
+                description.contains(sentence),
                 "{name} says {sentence:?}: {description:?}"
             );
         }
     }
 }
 
+/// Each tool that reaches a machine takes the machine and `dev`, the name
+/// of the verbs' flag for the dev VM, and nothing else: `via` is a tool
+/// error before any run, as any argument the tool does not take is.
 #[test]
-fn the_plan_tree_tool_refuses_a_machine_it_cannot_reach_the_way_it_was_told() {
+fn each_tool_that_reaches_a_machine_takes_the_machine_and_dev_and_refuses_via() {
+    let project = ScratchProject::new();
+    project.write_plan(&directory_plan(&project.target()));
+
+    let ((tools, calls), run) = project.mcp(&["mcp"], async |client| {
+        let tools = client.list_all_tools().await.expect("list the tools");
+        let mut calls = Vec::new();
+        for tool in ["plan_tree", "plan_preview"] {
+            let dev_false = call_with(client, tool, json!({ "machine": "scratch", "dev": false }));
+            // A machine `lusid.toml` does not hold, in its dev VM: the
+            // argument is taken, and the machine is looked up first.
+            let dev_true = call_with(client, tool, json!({ "machine": "nowhere", "dev": true }));
+            let via = call_with(
+                client,
+                tool,
+                json!({ "machine": "scratch", "via": "local" }),
+            );
+            calls.push((tool, dev_false.await, dev_true.await, via.await));
+        }
+        (tools, calls)
+    });
+
+    assert_eq!(run.code, Some(0), "{run}");
+    for name in ["plan_tree", "plan_preview"] {
+        let tool = tools
+            .iter()
+            .find(|tool| tool.name == name)
+            .unwrap_or_else(|| panic!("the server lists {name}: {run}"));
+        let schema = serde_json::to_value(&tool.input_schema).expect("encode the schema");
+        let properties: Vec<&String> = schema["properties"]
+            .as_object()
+            .unwrap_or_else(|| panic!("{name}: {schema}"))
+            .keys()
+            .collect();
+        assert_eq!(properties, ["dev", "machine"], "{name}: {schema}");
+        assert_eq!(
+            schema["properties"]["dev"]["type"], "boolean",
+            "{name}: {schema}"
+        );
+        assert_eq!(schema["required"], json!(["machine"]), "{name}: {schema}");
+        assert_eq!(schema["additionalProperties"], false, "{name}: {schema}");
+    }
+    for (tool, dev_false, dev_true, via) in calls {
+        assert_ne!(dev_false.is_error, Some(true), "{tool}: {dev_false:?}");
+
+        assert_eq!(dev_true.is_error, Some(true), "{tool}: {dev_true:?}");
+        assert!(
+            text(&dev_true).ends_with("machine id not found: nowhere"),
+            "{tool}: {dev_true:?}"
+        );
+
+        assert_eq!(via.is_error, Some(true), "{tool}: {via:?}");
+        assert_eq!(
+            text(&via),
+            "failed to deserialize parameters: unknown field `via`, expected `machine` or `dev`",
+            "{tool}"
+        );
+    }
+    assert!(!project.target().exists(), "{run}");
+}
+
+/// `dev: true` takes the machine's dev VM in place of the machine, as the
+/// verbs' `--dev` does: with no directory a VM is kept under, the run stops
+/// where lusid looks for it, before any VM, and nothing runs here. The
+/// same machine with no `dev` starts its worker here, which fails with no
+/// home to run in.
+#[test]
+fn dev_takes_the_way_of_the_dev_vm_in_place_of_the_machine() {
+    let project = ScratchProject::new();
+    project.write_plan(&directory_plan(&project.target()));
+
+    // Neither variable says where lusid's data directory is.
+    let (calls, run) = project.mcp_without(&["HOME", "XDG_DATA_HOME"], &["mcp"], async |client| {
+        let mut calls = Vec::new();
+        for tool in ["plan_tree", "plan_preview"] {
+            let dev = call_with(client, tool, json!({ "machine": MACHINE, "dev": true })).await;
+            let here = call_with(client, tool, json!({ "machine": MACHINE })).await;
+            calls.push((tool, dev, here));
+        }
+        calls
+    });
+
+    assert_eq!(run.code, Some(0), "{run}");
+    for (tool, dev, here) in calls {
+        assert_eq!(dev.is_error, Some(true), "{tool}: {dev:?}");
+        assert!(
+            text(&dev)
+                .contains("failed to set up lusid's directories and HTTP client for the dev VM"),
+            "{tool}: {dev:?}"
+        );
+        assert!(
+            text(&here).ends_with("(lusid-apply exited with code 2)"),
+            "{tool}: {here:?}"
+        );
+    }
+    assert!(!project.target().exists(), "{run}");
+}
+
+#[test]
+fn the_plan_tree_tool_refuses_a_machine_it_cannot_reach() {
     let project = ScratchProject::new();
     project.write_plan(&directory_plan(&project.target()));
     // A machine that is not this one, with no `remote`.
@@ -611,11 +703,10 @@ plan = "./plan.lusid"
     );
     fs::write(project.config_file(), config).expect("write lusid.toml");
 
-    let ((unknown, not_here, no_remote), run) = project.mcp(&["mcp"], async |client| {
+    let ((unknown, not_here), run) = project.mcp(&["mcp"], async |client| {
         (
-            plan_tree(client, "nowhere", "local").await,
-            plan_tree(client, "elsewhere", "local").await,
-            plan_tree(client, "elsewhere", "remote").await,
+            plan_tree(client, "nowhere").await,
+            plan_tree(client, "elsewhere").await,
         )
     });
 
@@ -638,12 +729,6 @@ plan = "./plan.lusid"
         )) && not_here.contains("lusid-test-no-such-host"),
         "{not_here:?}"
     );
-    assert!(
-        refusal(&no_remote).starts_with(&format!(
-            "{no_run}machine \"elsewhere\" is not configured for remote management"
-        )),
-        "{run}"
-    );
 }
 
 #[test]
@@ -654,7 +739,7 @@ fn calls_made_at_once_each_get_the_tree() {
     // Each run writes the worker to one path in lusid's cache and then
     // starts it, so runs that overlapped would start a file half written.
     let (results, run) = project.mcp(&["mcp"], async |client| {
-        let call = || plan_tree(client, "scratch", "local");
+        let call = || plan_tree(client, "scratch");
         tokio::join!(call(), call(), call(), call(), call(), call())
     });
 
@@ -674,7 +759,7 @@ fn the_preview_tool_returns_the_change_set_of_a_plan_of_two_epochs_and_leaves_th
     assert!(!project.target().exists(), "nothing is at the target yet");
 
     let (result, run) = project.mcp(&["mcp"], async |client| {
-        plan_preview(client, "scratch", "local").await
+        plan_preview(client, "scratch").await
     });
 
     assert_eq!(run.code, Some(0), "{run}");
@@ -747,14 +832,14 @@ fn the_digest_the_preview_tool_returns_is_the_one_lusid_s_own_preview_gives() {
     // and the target as they stand.
     let both = || {
         let (result, run) = project.mcp(&["mcp"], async |client| {
-            plan_preview(client, "scratch", "local").await
+            plan_preview(client, "scratch").await
         });
         assert_eq!(run.code, Some(0), "{run}");
         let of_tool = value(&result)["digest"]
             .as_str()
             .unwrap_or_else(|| panic!("the digest is a string: {run}"))
             .to_owned();
-        let own = project.lusid(&["local", "preview", "--json"]);
+        let own = project.lusid(&["preview", MACHINE, "--json"]);
         assert_eq!(own.code, Some(0), "{own}");
         (of_tool, change_set(&own).digest().to_owned())
     };
@@ -777,7 +862,7 @@ fn an_atom_the_change_set_marks_unknown_comes_back_from_the_preview_tool_as_unkn
     let project = program_then_command("{tool}");
 
     let (result, run) = project.mcp(&["mcp"], async |client| {
-        plan_preview(client, "scratch", "local").await
+        plan_preview(client, "scratch").await
     });
 
     assert_eq!(run.code, Some(0), "{run}");
@@ -826,7 +911,7 @@ fn the_preview_tool_lists_an_atom_that_would_not_change_after_those_that_would()
     fs::create_dir(project.target()).expect("make the target");
 
     let (result, run) = project.mcp(&["mcp"], async |client| {
-        plan_preview(client, "scratch", "local").await
+        plan_preview(client, "scratch").await
     });
 
     assert_eq!(run.code, Some(0), "{run}");
@@ -874,8 +959,8 @@ fn the_preview_tool_shows_a_file_s_write_as_a_diff_and_names_its_atom_as_the_pla
 
     let ((preview, tree), run) = project.mcp(&["mcp"], async |client| {
         (
-            plan_preview(client, "scratch", "local").await,
-            plan_tree(client, "scratch", "local").await,
+            plan_preview(client, "scratch").await,
+            plan_tree(client, "scratch").await,
         )
     });
 
@@ -920,7 +1005,7 @@ fn the_run_the_preview_tool_started_asked_nothing_and_ended_as_succeeded() {
     project.write_plan(&directory_plan(&project.target()));
 
     let (result, run) = project.mcp(&["--log", "info", "mcp"], async |client| {
-        plan_preview(client, "scratch", "local").await
+        plan_preview(client, "scratch").await
     });
 
     assert_eq!(run.code, Some(0), "{run}");
@@ -945,12 +1030,12 @@ fn the_run_the_preview_tool_started_asked_nothing_and_ended_as_succeeded() {
 fn the_preview_tool_says_nothing_would_change_on_a_plan_already_applied() {
     let project = ScratchProject::new();
     project.write_plan(&directory_plan(&project.target()));
-    let applied = project.lusid(&["--no-tui", "local", "apply", "-y"]);
+    let applied = project.lusid(&["--no-tui", "apply", MACHINE, "-y"]);
     assert_eq!(applied.code, Some(0), "{applied}");
     assert!(project.target().is_dir(), "{applied}");
 
     let (result, run) = project.mcp(&["mcp"], async |client| {
-        plan_preview(client, "scratch", "local").await
+        plan_preview(client, "scratch").await
     });
 
     assert_eq!(run.code, Some(0), "{run}");
@@ -995,8 +1080,8 @@ fn a_failed_probe_is_a_preview_tool_error_that_names_the_atom() {
 
     let ((preview, tree), run) = project.mcp(&["mcp"], async |client| {
         (
-            plan_preview(client, "scratch", "local").await,
-            plan_tree(client, "scratch", "local").await,
+            plan_preview(client, "scratch").await,
+            plan_tree(client, "scratch").await,
         )
     });
 
@@ -1038,7 +1123,7 @@ fn a_long_change_is_shortened_and_says_so() {
     project.write_plan(&file_plan(&project, &contents));
 
     let (result, run) = project.mcp(&["mcp"], async |client| {
-        plan_preview(client, "scratch", "local").await
+        plan_preview(client, "scratch").await
     });
 
     assert_eq!(run.code, Some(0), "{run}");
@@ -1065,13 +1150,13 @@ fn a_preview_cut_to_its_bound_says_so_and_still_carries_the_digest_of_the_whole_
     let items = 400;
     project.write_plan(&directories_plan(&project, items));
     // The change set whole, as lusid's own preview gives it.
-    let own = project.lusid(&["local", "preview", "--json"]);
+    let own = project.lusid(&["preview", MACHINE, "--json"]);
     assert_eq!(own.code, Some(0), "{own}");
     let whole = change_set(&own);
     assert_eq!(whole.answers().len(), items, "{own}");
 
     let (result, run) = project.mcp(&["mcp"], async |client| {
-        plan_preview(client, "scratch", "local").await
+        plan_preview(client, "scratch").await
     });
 
     assert_eq!(run.code, Some(0), "{run}");

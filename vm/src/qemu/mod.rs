@@ -165,8 +165,8 @@ mod tests {
     use super::*;
 
     /// QEMU is started before the worker, by a `lusid` whose stdout may be
-    /// a stream a program reads (`lusid dev apply --json`). So nothing QEMU
-    /// prints may land there.
+    /// a stream a program reads (`lusid apply <machine> --dev --json`). So
+    /// nothing QEMU prints may land there.
     #[tokio::test]
     async fn spawned_qemu_is_not_given_our_stdout() {
         // A shell stands in for QEMU, and exits 0 only when its stdout is

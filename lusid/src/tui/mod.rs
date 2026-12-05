@@ -184,8 +184,8 @@ pub enum TuiError {
 /// before it returns.
 ///
 /// `subcommand` is the human label shown in the header strip (e.g.
-/// `"local apply"`, `"dev parse"`), so the operator can confirm at a glance
-/// which command they're watching.
+/// `"apply web"`, `"preview web --dev"`), so the operator can confirm at a
+/// glance which command they're watching.
 ///
 /// `stdin` is the apply child's stdin handle, held for the lifetime of the
 /// apply so per-epoch confirm acks can be written back.

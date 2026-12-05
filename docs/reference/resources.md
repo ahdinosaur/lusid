@@ -336,10 +336,10 @@ Create / source / link / remove a directory.
 | `"absent"` | `path` (target-path, required), `sudo` (optional bool, default `false`). |
 
 `sudo: true` runs the create/copy/symlink/remove and any follow-up chmod/chown
-under `sudo -n` so a `local apply` (which runs as the calling user) can land
-target paths under `/etc/`, `/var/`, etc. Requires passwordless sudo. The state
-probes run under `sudo -n` too, so a path under a parent you cannot read
-(e.g. `/root/`) is still observed.
+under `sudo -n` so an apply on this machine (which runs as the calling user)
+can land target paths under `/etc/`, `/var/`, etc. Requires passwordless sudo.
+The state probes run under `sudo -n` too, so a path under a parent you cannot
+read (e.g. `/root/`) is still observed.
 
 `keep_only` holds a `present` directory to the entries it names. Every other
 entry is removed: a file, a symlink (never what it points at) or a whole

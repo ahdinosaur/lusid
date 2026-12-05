@@ -8,7 +8,7 @@ use std::fs;
 use lusid_apply_stdio::{AppUpdate, RunEnding, RunErrorKind};
 
 use crate::approved_apply::holds;
-use crate::harness::{Run, ScratchProject, ending, events, final_line};
+use crate::harness::{MACHINE, Run, ScratchProject, ending, events, final_line};
 use crate::preview::{answer_for, change_set, would_change};
 
 const NOTHING: [&str; 0] = [];
@@ -104,7 +104,7 @@ fn applying_one_path_applies_it_and_what_it_requires_and_nothing_else() {
     let project = parts_project();
     let target = project.target();
 
-    let run = project.lusid(&["local", "apply", "--yes", "--select", "conf", "--json"]);
+    let run = project.lusid(&["apply", MACHINE, "--yes", "--select", "conf", "--json"]);
 
     assert_eq!(run.code, Some(0), "{run}");
     // `conf`, and `base`, which it requires. `dependent` requires `conf`
@@ -134,7 +134,7 @@ fn a_preview_of_a_selection_marks_what_was_pulled_in_and_an_apply_of_its_change_
     let base = key(&project, "directory", "base");
     let conf = key(&project, "file", "base/conf");
 
-    let preview = project.lusid(&["local", "preview", "--select", "conf", "--json"]);
+    let preview = project.lusid(&["preview", MACHINE, "--select", "conf", "--json"]);
 
     assert_eq!(preview.code, Some(0), "{preview}");
     assert_eq!(holds(&target), NOTHING, "a preview wrote into the target");
@@ -159,7 +159,7 @@ fn a_preview_of_a_selection_marks_what_was_pulled_in_and_an_apply_of_its_change_
     // what the preview did.
     let kept = project.keep("preview.jsonl", &preview.stdout);
     let kept = kept.display().to_string();
-    let apply = project.lusid(&["local", "apply", "--change-set", &kept, "--json"]);
+    let apply = project.lusid(&["apply", MACHINE, "--change-set", &kept, "--json"]);
 
     assert_eq!(apply.code, Some(0), "{apply}");
     assert_eq!(probed(&apply), [base, conf], "{apply}");
@@ -173,7 +173,7 @@ fn a_preview_of_a_selection_marks_what_was_pulled_in_and_an_apply_of_its_change_
 fn the_plain_log_of_a_preview_of_a_selection_names_the_selection_and_marks_what_was_pulled_in() {
     let project = parts_project();
 
-    let run = project.lusid(&["local", "preview", "--select", "conf"]);
+    let run = project.lusid(&["preview", MACHINE, "--select", "conf"]);
 
     assert_eq!(run.code, Some(0), "{run}");
     let selection: Vec<&str> = run
@@ -210,7 +210,7 @@ fn a_path_that_names_a_plan_call_selects_every_atom_under_it() {
     let project = parts_project();
     let target = project.target();
 
-    let run = project.lusid(&["local", "apply", "--yes", "--select", "web", "--json"]);
+    let run = project.lusid(&["apply", MACHINE, "--yes", "--select", "web", "--json"]);
 
     assert_eq!(run.code, Some(0), "{run}");
     assert_eq!(
@@ -231,7 +231,7 @@ fn a_key_selects_its_atom() {
     let target = project.target();
     let apart = key(&project, "file", "apart");
 
-    let run = project.lusid(&["local", "apply", "--yes", "--select", &apart, "--json"]);
+    let run = project.lusid(&["apply", MACHINE, "--yes", "--select", &apart, "--json"]);
 
     assert_eq!(run.code, Some(0), "{run}");
     assert_eq!(probed(&run), [apart], "{run}");
@@ -246,7 +246,7 @@ fn what_depends_on_a_selected_atom_is_left_out() {
     let project = parts_project();
     let target = project.target();
 
-    let run = project.lusid(&["local", "apply", "--yes", "--select", "base", "--json"]);
+    let run = project.lusid(&["apply", MACHINE, "--yes", "--select", "base", "--json"]);
 
     assert_eq!(run.code, Some(0), "{run}");
     assert_eq!(probed(&run), [key(&project, "directory", "base")], "{run}");
@@ -261,13 +261,8 @@ fn a_name_that_names_nothing_is_refused_by_name_and_the_target_is_as_it_was() {
 
     // One name of two names an atom. The run is refused all the same,
     // for an apply and for a preview.
-    for verb in [&["apply", "--yes"][..], &["preview"][..]] {
-        let args = [
-            &["local"][..],
-            verb,
-            &["--select", "conf", "--select", "wbe", "--json"],
-        ]
-        .concat();
+    for verb in [&["apply", MACHINE, "--yes"][..], &["preview", MACHINE][..]] {
+        let args = [verb, &["--select", "conf", "--select", "wbe", "--json"]].concat();
         let run = project.lusid(&args);
 
         // 2 is the code of a run that was told what lusid cannot do.
@@ -286,7 +281,7 @@ fn a_name_that_names_nothing_is_refused_by_name_and_the_target_is_as_it_was() {
     }
 
     // The plain log names it too.
-    let plain = project.lusid(&["local", "apply", "--yes", "--select", "wbe"]);
+    let plain = project.lusid(&["apply", MACHINE, "--yes", "--select", "wbe"]);
     assert_eq!(plain.code, Some(2), "{plain}");
     assert!(final_line(&plain).contains("wbe names no atom"), "{plain}");
     assert_eq!(holds(&target), NOTHING, "{plain}");
@@ -297,12 +292,12 @@ fn a_name_that_names_nothing_is_refused_by_name_and_the_target_is_as_it_was() {
 #[test]
 fn select_beside_a_change_set_is_refused_as_a_command_line_lusid_cannot_read() {
     let project = parts_project();
-    let preview = project.lusid(&["local", "preview", "--select", "conf", "--json"]);
+    let preview = project.lusid(&["preview", MACHINE, "--select", "conf", "--json"]);
     assert_eq!(preview.code, Some(0), "{preview}");
     let kept = project.keep("preview.jsonl", &preview.stdout);
     let kept = kept.display().to_string();
 
-    let run = project.lusid(&["local", "apply", "--change-set", &kept, "--select", "apart"]);
+    let run = project.lusid(&["apply", MACHINE, "--change-set", &kept, "--select", "apart"]);
 
     assert_eq!(run.code, Some(2), "{run}");
     assert!(run.stderr.contains("--select"), "{run}");
@@ -339,7 +334,7 @@ fn selecting_one_path_of_an_atom_that_two_items_declare_fires_a_handler_of_each_
         item("apart", "apart"),
     ));
 
-    let run = project.lusid(&["local", "apply", "--yes", "--select", "one", "--json"]);
+    let run = project.lusid(&["apply", MACHINE, "--yes", "--select", "one", "--json"]);
 
     assert_eq!(run.code, Some(0), "{run}");
     assert_eq!(probed(&run), [key(&project, "file", "shared")], "{run}");

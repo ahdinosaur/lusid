@@ -199,7 +199,7 @@ impl ResourceType for Systemd {
         //
         // Note(cc): user-bus access depends on the invoking process inheriting
         // `XDG_RUNTIME_DIR` (and, for some unit operations, `DBUS_SESSION_BUS_ADDRESS`)
-        // from an active login session. A future remote-apply over SSH without a tty
+        // from an active login session. A future apply over SSH without a tty
         // session may need `loginctl enable-linger` on the target account, or an
         // explicit `XDG_RUNTIME_DIR=/run/user/<uid>` in the apply environment.
         let mut cmd = Command::new("systemctl");

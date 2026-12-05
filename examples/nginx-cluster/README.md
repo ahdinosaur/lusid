@@ -60,8 +60,9 @@ The intended flow is:
 
 1. SSH into the target machine.
 2. Copy `web-server.lusid` and a matching `lusid.toml` onto it.
-3. Run `lusid local apply --config ./lusid.toml`. (`local apply` picks the
-   entry whose `hostname` matches the host's own `$(hostname)`.)
+3. Run `lusid apply web-a --config ./lusid.toml`. (You name the entry by its
+   id. It has no `remote`, so its `hostname` must be the host's own
+   `$(hostname)`.)
 
 You'll need `sudo` on the target, since nginx installation and the
 `publish-index` command use it. The idempotent `is_installed` check means

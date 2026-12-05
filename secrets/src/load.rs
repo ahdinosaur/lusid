@@ -31,9 +31,9 @@ impl Secrets {
     ///   subset of `*.age` files declared for that alias.
     /// - `(Some(_), true)` - guest mode: skips `lusid-secrets.toml` and
     ///   decrypts every `*.age` under `secrets_dir` with the single supplied
-    ///   identity. Intended for `dev apply` / `remote apply` targets where
-    ///   the host has already filtered ciphertexts to exactly the set this
-    ///   guest should see.
+    ///   identity. Intended for the targets of runs in a dev VM or over SSH,
+    ///   where the host has already filtered ciphertexts to exactly the set
+    ///   this guest should see.
     pub async fn load(
         secrets_dir: &Path,
         identity_path: Option<&Path>,

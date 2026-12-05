@@ -28,9 +28,6 @@ pub enum ConfigError {
     #[error("lusid config not found at: {path}")]
     ConfigNotFound { path: PathBuf },
 
-    #[error("local machine not found: {hostname}")]
-    LocalMachineNotFound { hostname: Hostname },
-
     #[error("machine id not found: {machine_id}")]
     MachineIdNotFound { machine_id: String },
 
@@ -138,7 +135,7 @@ pub struct ListedMachine {
     pub remote: Option<ListedRemote>,
 }
 
-/// Where `remote apply` reaches a machine, with the defaults it falls back
+/// Where lusid reaches a machine over SSH, with the defaults it falls back
 /// to filled in.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ListedRemote {
@@ -183,39 +180,6 @@ impl Config {
             .ok_or_else(|| ConfigError::MachineIdNotFound {
                 machine_id: machine_id.to_string(),
             })
-    }
-
-    /// Look up the machine whose hostname matches the host we're running on.
-    /// Used by `local apply` - the user doesn't specify which machine to
-    /// apply, we infer it. Errors if no configured machine matches.
-    pub fn local_machine(&self) -> Result<MachineConfig, ConfigError> {
-        let hostname = Hostname::get().map_err(ConfigError::GetHostname)?;
-        self.machines
-            .values()
-            .find(|cfg| cfg.machine.hostname == hostname)
-            .ok_or(ConfigError::LocalMachineNotFound { hostname })
-            .cloned()
-    }
-
-    /// The machine `machine_id` names, where it is the host we're running
-    /// on, by its hostname. For a caller that names the machine it means
-    /// to run on this host, where `local apply` infers it.
-    ///
-    /// Note(cc): `reach::way_in` raises the same refusal by a rule of its
-    /// own, which takes an entry with a `remote` over SSH. This one stays
-    /// for a caller that names the way outright, the MCP tools' `via`.
-    /// Once no caller does, `way_in` is the one rule.
-    pub fn this_machine(&self, machine_id: &str) -> Result<MachineConfig, ConfigError> {
-        let config = self.get_machine(machine_id)?;
-        let this_hostname = Hostname::get().map_err(ConfigError::GetHostname)?;
-        if config.machine.hostname != this_hostname {
-            return Err(ConfigError::NotThisMachine {
-                machine_id: machine_id.to_owned(),
-                hostname: config.machine.hostname,
-                this_hostname,
-            });
-        }
-        Ok(config)
     }
 
     /// Every machine of the config, in the order of their ids.
@@ -338,7 +302,7 @@ mod tests {
     #[test]
     fn a_bare_file_name_is_read_in_the_current_directory() {
         // The parent of a bare file name is the empty path, which is no
-        // project root: `dev apply` would pass `--root` an empty value.
+        // project root: a dev run would pass `--root` an empty value.
         let path = Config::file_path(Path::new("system.toml")).unwrap();
         let cwd = std::env::current_dir().unwrap();
         assert_eq!(path, cwd.join("system.toml"));

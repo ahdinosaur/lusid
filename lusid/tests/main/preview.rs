@@ -1,7 +1,7 @@
-//! `lusid local preview` shows what a whole plan would change on this
-//! machine and changes nothing a plan manages. A person reads the changes in the plain
-//! log, on stderr, and under `--json` a program reads the change set in
-//! the worker's stream.
+//! `lusid preview <machine>`, of a machine that is this one, shows what a
+//! whole plan would change on it and changes nothing a plan manages. A
+//! person reads the changes in the plain log, on stderr, and under
+//! `--json` a program reads the change set in the worker's stream.
 
 use std::path::Path;
 
@@ -10,7 +10,7 @@ use lusid_apply_stdio::{
 };
 
 use crate::harness::{
-    Run, ScratchProject, TOOL, directory_plan, ending, events, final_line,
+    MACHINE, Run, ScratchProject, TOOL, directory_plan, ending, events, final_line,
     program_then_command_plan,
 };
 
@@ -92,7 +92,7 @@ fn a_preview_of_two_epochs_prints_the_dependent_atom_s_change_among_the_changes_
     project.write_plan(&two_epoch_plan(&target));
 
     // No `--yes`, and the harness closes stdin: a preview asks nothing.
-    let run = project.lusid(&["local", "preview"]);
+    let run = project.lusid(&["preview", MACHINE]);
 
     // 0 is the code `docs/reference/cli.md` gives a preview that
     // succeeded, whether or not it found a change.
@@ -135,7 +135,7 @@ fn under_json_every_line_of_a_preview_s_stdout_is_an_event_and_its_change_set_ho
     let target = project.target();
     project.write_plan(&two_epoch_plan(&target));
 
-    let run = project.lusid(&["local", "preview", "--json"]);
+    let run = project.lusid(&["preview", MACHINE, "--json"]);
 
     assert_eq!(run.code, Some(0), "{run}");
     // `events`, under `change_set` and `ending`, panics over a line of
@@ -197,10 +197,10 @@ fn under_json_every_line_of_a_preview_s_stdout_is_an_event_and_its_change_set_ho
 fn a_preview_of_a_plan_already_applied_says_nothing_would_change_and_exits_0() {
     let project = ScratchProject::new();
     project.write_plan(&two_epoch_plan(&project.target()));
-    let apply = project.lusid(&["--no-tui", "local", "apply", "-y"]);
+    let apply = project.lusid(&["--no-tui", "apply", MACHINE, "-y"]);
     assert_eq!(apply.code, Some(0), "{apply}");
 
-    let run = project.lusid(&["local", "preview"]);
+    let run = project.lusid(&["preview", MACHINE]);
 
     assert_eq!(run.code, Some(0), "{run}");
     assert_eq!(
@@ -221,8 +221,8 @@ fn a_preview_of_a_plan_with_a_mistake_exits_non_zero_as_an_apply_of_it_does() {
     // The mistake: no directory has the state "presnt".
     project.write_plan(&directory_plan(&project.target()).replace("present", "presnt"));
 
-    let apply = project.lusid(&["--no-tui", "local", "apply", "-y"]);
-    let preview = project.lusid(&["local", "preview"]);
+    let apply = project.lusid(&["--no-tui", "apply", MACHINE, "-y"]);
+    let preview = project.lusid(&["preview", MACHINE]);
 
     // 1 is the worker's code for a plan that is wrong.
     assert_eq!(apply.code, Some(1), "{apply}");
@@ -239,7 +239,7 @@ fn a_preview_takes_no_yes() {
     let project = ScratchProject::new();
     project.write_plan(&directory_plan(&project.target()));
 
-    let run = project.lusid(&["local", "preview", "--yes"]);
+    let run = project.lusid(&["preview", MACHINE, "--yes"]);
 
     // 2 is the code of a command line lusid cannot read.
     assert_eq!(run.code, Some(2), "{run}");
@@ -276,7 +276,7 @@ fn a_preview_marks_a_command_unknown_whose_probe_runs_a_program_the_plan_is_stil
  {
     let project = program_then_command("{tool}");
 
-    let run = project.lusid(&["local", "preview", "--json"]);
+    let run = project.lusid(&["preview", MACHINE, "--json"]);
 
     assert_eq!(run.code, Some(0), "{run}");
     let change_set = change_set(&run);
@@ -304,7 +304,7 @@ fn a_preview_marks_a_command_unknown_whose_probe_runs_a_program_the_plan_is_stil
     );
 
     // A person reads the same in the plain log.
-    let run = project.lusid(&["local", "preview"]);
+    let run = project.lusid(&["preview", MACHINE]);
     assert_eq!(run.code, Some(0), "{run}");
     let unknown: Vec<&str> = run
         .stderr
@@ -348,7 +348,7 @@ fn a_preview_answers_for_an_atom_probed_in_one_epoch_with_an_atom_that_is_unknow
     ));
     project.write_plan(&plan);
 
-    let run = project.lusid(&["local", "preview", "--json"]);
+    let run = project.lusid(&["preview", MACHINE, "--json"]);
 
     assert_eq!(run.code, Some(0), "{run}");
     let change_set = change_set(&run);
@@ -381,7 +381,7 @@ fn a_preview_answers_for_an_atom_probed_in_one_epoch_with_an_atom_that_is_unknow
 fn a_preview_predicts_the_change_of_an_atom_that_rests_on_an_earlier_change_and_can_be_probed() {
     let project = program_then_command("sh {tool}");
 
-    let run = project.lusid(&["local", "preview", "--json"]);
+    let run = project.lusid(&["preview", MACHINE, "--json"]);
 
     assert_eq!(run.code, Some(0), "{run}");
     let change_set = change_set(&run);
@@ -437,7 +437,7 @@ setup: (params, system) =>
 "#
     ));
 
-    let run = project.lusid(&["local", "preview", "--json"]);
+    let run = project.lusid(&["preview", MACHINE, "--json"]);
 
     // 1 is the worker's code for a run that failed.
     assert_eq!(run.code, Some(1), "{run}");
@@ -467,13 +467,13 @@ fn once_the_program_is_written_the_command_s_probe_answers_and_a_program_that_ex
     let project = program_then_command("{tool}");
     let installed = project.target().join("installed");
 
-    let apply = project.lusid(&["--no-tui", "local", "apply", "-y"]);
+    let apply = project.lusid(&["--no-tui", "apply", MACHINE, "-y"]);
     assert_eq!(apply.code, Some(0), "{apply}");
     // The probe ran the program, which found nothing installed, and the
     // command was run.
     assert!(installed.exists(), "{apply}");
 
-    let run = project.lusid(&["local", "preview"]);
+    let run = project.lusid(&["preview", MACHINE]);
     assert_eq!(run.code, Some(0), "{run}");
     assert_eq!(
         final_line(&run),
@@ -484,7 +484,7 @@ fn once_the_program_is_written_the_command_s_probe_answers_and_a_program_that_ex
     // With the file gone the program exits non-zero again. Nothing the
     // command requires would change, and its probe says what it found.
     std::fs::remove_file(&installed).expect("remove what the command installed");
-    let run = project.lusid(&["local", "preview", "--json"]);
+    let run = project.lusid(&["preview", MACHINE, "--json"]);
     assert_eq!(run.code, Some(0), "{run}");
     let change_set = change_set(&run);
     let check = answer_for(&change_set, "command:check");

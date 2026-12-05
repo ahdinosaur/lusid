@@ -173,15 +173,17 @@ pub(crate) struct Job<'a> {
 }
 
 impl Job<'_> {
-    /// What a renderer calls the run: the way's word, then what the run
-    /// does, as `remote parse`.
-    pub fn label(&self, way: &str) -> String {
+    /// What a renderer calls the run: what the run does, then the machine
+    /// by its id, then `--dev` where `dev` says the run is in its dev VM,
+    /// as `apply web --dev`.
+    pub fn label(&self, machine_id: &str, dev: bool) -> String {
         let verb = match self.mode {
             Mode::Apply { .. } => "apply",
             Mode::Parse => "parse",
             Mode::Preview { .. } => "preview",
         };
-        format!("{way} {verb}")
+        let dev = if dev { " --dev" } else { "" };
+        format!("{verb} {machine_id}{dev}")
     }
 
     /// The change set this run's apply is held to, as the file the worker

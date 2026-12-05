@@ -4,10 +4,10 @@
 //! and then re-encrypt each in-scope ciphertext to a single recipient:
 //!
 //! - [`reencrypt_for_declared_machine`] - recipient is `machine_id`'s own
-//!   key from `[machines]`. The `lusid remote apply` flavour: target IS
-//!   the declared machine.
+//!   key from `[machines]`. The flavour of a run over SSH: target IS the
+//!   declared machine.
 //! - [`reencrypt_for_target`] - recipient is supplied by the caller. The
-//!   `lusid dev apply` flavour: target SHADOWS the declared machine
+//!   flavour of a run in a dev VM: target SHADOWS the declared machine
 //!   (ephemeral VM keypair). `machine_id` only drives `[files]` scoping;
 //!   the cryptographic recipient is whatever the caller passes in.
 
@@ -92,7 +92,7 @@ pub async fn reencrypt_for_target(
 
 /// Scope by `[files]` for `machine_id`, decrypt each with the operator
 /// identity, re-encrypt to `machine_id`'s own key from `[machines]`. The
-/// `lusid remote apply` flavour - target IS the declared machine, so we
+/// flavour of a run over SSH - target IS the declared machine, so we
 /// resolve the recipient internally instead of asking the caller to look
 /// it up.
 ///

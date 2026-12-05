@@ -87,7 +87,7 @@ mod run;
 /// entirely (plans that reference `@resource/secret` will fail at apply with a
 /// missing-secret error).
 ///
-/// `guest_mode` changes the secrets path for remote / dev-apply guests:
+/// `guest_mode` changes the secrets path for a guest over SSH or in a dev VM:
 /// skip the `lusid-secrets.toml` lookup and just decrypt every `*.age`
 /// under `secrets_dir` with the single identity we were given. The host
 /// has already re-encrypted ciphertexts per-target, so whatever landed in

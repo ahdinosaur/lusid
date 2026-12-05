@@ -76,9 +76,9 @@ struct Cli {
     secrets_dir: Option<PathBuf>,
 
     /// Decrypt every `*.age` under `--secrets-dir` with `--identity`,
-    /// ignoring `lusid-secrets.toml`. Used on remote / dev-apply targets
-    /// where the host has already filtered the ciphertext set to exactly
-    /// what this guest should decrypt. Requires `--identity`.
+    /// ignoring `lusid-secrets.toml`. Used on targets reached over SSH or
+    /// in a dev VM, where the host has already filtered the ciphertext set
+    /// to exactly what this guest should decrypt. Requires `--identity`.
     #[arg(long = "guest-mode")]
     guest_mode: bool,
 

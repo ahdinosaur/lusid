@@ -13,10 +13,11 @@
 //!
 //! Or, with `$LUSID_APPLY_NATIVE_BINARY` set (used by `just test`), embeds
 //! that one file as the worker for the arch `lusid` itself is built for, and
-//! no other arch. That is all a `local apply` needs, so the suite runs on a
-//! machine that cannot cross-compile. A missing file fails the build, and so
-//! does setting it together with `$LUSID_APPLY_BINARIES_DIR`. A relative
-//! path is read from this crate's directory, where cargo runs this script.
+//! no other arch. That is all an apply on this machine needs, so the suite
+//! runs on a machine that cannot cross-compile. A missing file fails the
+//! build, and so does setting it together with `$LUSID_APPLY_BINARIES_DIR`.
+//! A relative path is read from this crate's directory, where cargo runs
+//! this script.
 //!
 //! For each binary found, copies it into `OUT_DIR` and exports:
 //!

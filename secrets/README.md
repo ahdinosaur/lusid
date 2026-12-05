@@ -33,7 +33,7 @@ What `@resource/secret` defends against - and what it doesn't.
 - **Same-host non-root processes.** Default mode is `0o600`. A compromised low-privileged service account can't `cat` the secret.
 - **Reading the repo without an identity.** Everything in `secrets/` is ciphertext. Without an `[operators]` or `[machines]` identity, the repo yields nothing.
 - **Wire interception.** Bundles shipped to dev VMs / remote targets are re-encrypted to the destination's key alone; plaintext never crosses a wire.
-- **Operator iteration in dev.** `dev apply --machine X` scopes the bundle to exactly what `remote apply --machine X` would ship - no "dev sees more" privilege expansion.
+- **Operator iteration in dev.** `lusid apply X --dev` scopes the bundle to exactly what an apply of `X` over SSH would ship - no "dev sees more" privilege expansion.
 
 **Does NOT defend against:**
 
@@ -144,7 +144,7 @@ Prefer a `/run/...` path (tmpfs on every distro lusid targets) when the consumer
 `Secrets::load(secrets_dir, identity_path, guest_mode)` behaves one of three ways:
 
 - **Host mode** (`identity_path = Some`, `guest_mode = false`) - the normal `lusid-apply` path: reads `lusid-secrets.toml`, matches the identity against `[operators]` / `[machines]` (no match is fatal), and decrypts only the files the matched alias is a recipient for.
-- **Guest mode** (`identity_path = Some`, `guest_mode = true`) - used by `dev apply` / `remote apply` targets: skips `lusid-secrets.toml` and decrypts every `*.age` with the supplied identity. The host has already filtered the bundle via per-target re-encryption.
+- **Guest mode** (`identity_path = Some`, `guest_mode = true`) - used on the target of an apply in a dev VM or over SSH: skips `lusid-secrets.toml` and decrypts every `*.age` with the supplied identity. The host has already filtered the bundle via per-target re-encryption.
 - **No identity** (`identity_path = None`) - returns an empty bundle. Plans referencing `@resource/secret` fail later with a missing-secret error.
 
 ## Per-target re-encryption
@@ -153,15 +153,15 @@ Prefer a `/run/...` path (tmpfs on every distro lusid targets) when the consumer
 
 Two callers:
 
-- `remote apply` - target IS the declared machine; caller passes `machine_id`'s own key from `[machines]`.
-- `dev apply` - target SHADOWS the declared machine (ephemeral VM keypair). Caller passes `machine_id` for scoping and the VM's pubkey as the recipient.
+- An apply over SSH - target IS the declared machine; caller passes `machine_id`'s own key from `[machines]`.
+- An apply in a dev VM - target SHADOWS the declared machine (ephemeral VM keypair). Caller passes `machine_id` for scoping and the VM's pubkey as the recipient.
 
-Unknown machines yield `UnknownMachine`; machines with no `[files]` entries yield `Ok(vec![])`. Both warn-log; call sites degrade gracefully so partial configs still apply and typo'd `--machine` values surface.
+Unknown machines yield `UnknownMachine`; machines with no `[files]` entries yield `Ok(vec![])`. Both warn-log; call sites degrade gracefully so partial configs still apply and typo'd machine ids surface.
 
 Callers SFTP the bundle to the guest and run `lusid-apply --guest-mode --identity=<guest identity>` there.
 
 - **Operator identity never leaves the host.** The guest holds only ciphertext encrypted to its own key, plus the identity to decrypt it.
-- **Dev = production scope.** `dev apply --machine X` ships exactly what `remote apply --machine X` would ship.
+- **Dev = production scope.** `lusid apply X --dev` ships exactly what an apply of `X` over SSH would ship.
 - **Multi-operator caveat.** Decryption uses the operator's identity; in the implicit-operators schema every operator can decrypt every file, so this is fine. Revisit if scoped operator access ever lands.
 
 ## Redactor

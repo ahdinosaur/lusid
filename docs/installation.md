@@ -71,11 +71,11 @@ cargo build -p lusid --release   # builds the CLI; picks up ./embed/ by default
 
 You get one binary at `./target/release/lusid`.
 
-The `lusid-apply` worker is **embedded** in the CLI binary at build time. On first `local apply` it's extracted to `~/.cache/lusid/lusid-apply/<version>/<arch>/`. For `dev apply` / `remote apply` it's streamed to the target over SFTP. No path to configure at runtime.
+The `lusid-apply` worker is **embedded** in the CLI binary at build time. On the first run on this machine it's extracted to `~/.cache/lusid/lusid-apply/<version>/<arch>/`. For a run in a dev VM or over SSH it's streamed to the target over SFTP. No path to configure at runtime.
 
 The example recipes (e.g. `just nginx-cluster-apply-a`) chain both steps for you.
 
-## For `dev apply` (local QEMU VMs)
+## For dev VMs (local QEMU)
 
 If you want to apply plans inside a local VM, install QEMU and the image-building tools:
 
@@ -91,7 +91,7 @@ If you want to apply plans inside a local VM, install QEMU and the image-buildin
   sudo pacman -S qemu-full cdrtools
   ```
 
-You don't need these for `lusid local apply` on a real machine you already own.
+You don't need these to apply to a real machine you already own, without `--dev`.
 
 ## Verify
 

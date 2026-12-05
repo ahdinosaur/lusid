@@ -49,8 +49,8 @@ pub const PLAN_NAME: &str = "plan.lusid";
 pub const MACHINE: &str = "scratch";
 
 /// A lusid project in a temp dir, removed when dropped. Its `lusid.toml`
-/// holds one machine, the machine the test runs on, so a `local` command
-/// finds it.
+/// holds one machine, [`MACHINE`], the machine the test runs on, with no
+/// `remote`, so a run of it runs here.
 pub struct ScratchProject {
     dir: TempDir,
 }
@@ -105,7 +105,7 @@ impl ScratchProject {
             fs::create_dir(dir.path().join(name)).expect("create a scratch directory");
         }
         let hostname = Hostname::get().expect("read this machine's hostname");
-        // `os` is required by the schema and read by no `local` command.
+        // `os` is required by the schema, and no run on this machine reads it.
         let config = format!(
             r#"[machines.{MACHINE}]
 hostname = "{hostname}"
@@ -305,20 +305,36 @@ plan = "./{PLAN_NAME}"
     /// budget are [`lusid`](Self::lusid)'s, and so is the runtime: for a
     /// plain `#[test]`.
     pub fn mcp<T>(&self, args: &[&str], drive: impl AsyncFnOnce(&McpClient) -> T) -> (T, Run) {
+        self.mcp_without(&[], args, drive)
+    }
+
+    /// As [`mcp`](Self::mcp), with each variable in `unset` left out of the
+    /// server's environment.
+    pub fn mcp_without<T>(
+        &self,
+        unset: &[&str],
+        args: &[&str],
+        drive: impl AsyncFnOnce(&McpClient) -> T,
+    ) -> (T, Run) {
         let lifecycle = ClientLifecycleMode::Discover {
             preferred_versions: vec![ProtocolVersion::V_2026_07_28],
         };
-        self.mcp_with(args, lifecycle, drive)
+        self.mcp_with(unset, args, lifecycle, drive)
     }
 
-    /// As [`mcp`](Self::mcp), with a client that starts as `lifecycle` says.
+    /// As [`mcp_without`](Self::mcp_without), with a client that starts as
+    /// `lifecycle` says.
     pub fn mcp_with<T>(
         &self,
+        unset: &[&str],
         args: &[&str],
         lifecycle: ClientLifecycleMode,
         drive: impl AsyncFnOnce(&McpClient) -> T,
     ) -> (T, Run) {
         let mut command = self.command(args);
+        for name in unset {
+            command.env_remove(name);
+        }
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

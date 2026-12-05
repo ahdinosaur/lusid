@@ -40,15 +40,15 @@ use thiserror::Error;
 ///
 /// `forbid_cli_relative_host_paths` rejects a relative `host-path` string with
 /// an empty span source rather than synthesising a fallback path. Set this on
-/// guest-side `lusid-apply` runs (`remote apply` / `dev apply`): the operator's
+/// guest-side `lusid-apply` runs (over SSH or in a dev VM): the operator's
 /// root path is meaningless on the target, so silently resolving against it
 /// would produce a path that doesn't exist and surface as a confusing
 /// "host-path not found" later in the pipeline.
 ///
-/// TODO(cc): a future remote/dev apply could detect operator-side
-/// `host-path` strings on the host, upload the referenced bytes alongside
-/// the plan, and rewrite the params JSON to point at the guest copy
-/// before exec. That removes the restriction here. Until then we
+/// TODO(cc): a future run over SSH or in a dev VM could detect
+/// operator-side `host-path` strings on the host, upload the referenced
+/// bytes alongside the plan, and rewrite the params JSON to point at the
+/// guest copy before exec. That removes the restriction here. Until then we
 /// fail loudly at the boundary.
 #[derive(Debug, Clone)]
 pub struct ParamsContext {
@@ -576,7 +576,7 @@ fn coerce_type(
                 return Err(mismatch(param_type, &Spanned::new(Value::String(s), span)));
             }
             // CLI-supplied params have an empty span source; on guest applies
-            // (`remote apply` / `dev apply`) the operator's fallback root
+            // (over SSH or in a dev VM) the operator's fallback root
             // doesn't exist on the target, so silently synthesising a path
             // there would surface as a confusing "host-path not found" later.
             // Fail at the boundary instead.

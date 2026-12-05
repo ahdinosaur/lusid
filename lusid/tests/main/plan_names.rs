@@ -10,7 +10,7 @@ use serde_json::Value;
 use lusid_apply_stdio::{RunEnding, RunError, RunErrorKind, SourcePosition};
 
 use crate::atom_names::stream_names;
-use crate::harness::{PLAN_NAME, Run, ScratchProject, directory_plan, ending, final_line};
+use crate::harness::{MACHINE, PLAN_NAME, Run, ScratchProject, directory_plan, ending, final_line};
 
 /// A plan of one item `id`, a call of the plan file `module` names.
 fn calling(module: &str, id: &str) -> String {
@@ -50,10 +50,10 @@ fn mistaken_plan(project: &ScratchProject) -> String {
     directory_plan(&project.target()).replace("present", "presnt")
 }
 
-/// The error of a parse of `project` that fails on its plan, with the file
+/// The error of a preview of `project` that fails on its plan, with the file
 /// and the place its kind holds.
 fn plan_error(project: &ScratchProject) -> (RunError, String, SourcePosition) {
-    let run = project.lusid(&["local", "parse", "--json"]);
+    let run = project.lusid(&["preview", MACHINE, "--json"]);
     assert_eq!(run.code, Some(1), "{run}");
     let RunEnding::Failed { error } = ending(&run) else {
         panic!("the run ended failed: {run}");
@@ -119,7 +119,7 @@ fn a_plan_error_names_its_file_by_its_place_in_the_project_with_its_line_and_col
     assert!(error.message.contains("presnt"), "{}", error.message);
 
     // The plain log's line shows all three.
-    let run = project.lusid(&["--no-tui", "local", "parse"]);
+    let run = project.lusid(&["--no-tui", "preview", MACHINE]);
     assert_eq!(run.code, Some(1), "{run}");
     assert!(
         final_line(&run).starts_with("run failed (plan): plans/web.lusid:8:14: "),
@@ -142,7 +142,7 @@ fn an_error_in_a_nested_plan_called_through_a_dot_and_a_dot_dot_names_the_nested
     assert_eq!(file, "shared/tools.lusid");
     assert_eq!((start.line, start.column), (8, 14));
 
-    let run = project.lusid(&["--no-tui", "local", "parse"]);
+    let run = project.lusid(&["--no-tui", "preview", MACHINE]);
     assert!(
         final_line(&run).starts_with("run failed (plan): shared/tools.lusid:8:14: "),
         "{run}"
@@ -195,14 +195,14 @@ fn a_dot_dot_that_follows_a_symlink_is_a_plan_error_that_names_the_symlink() {
     // A `..` that follows a directory is taken out by the text.
     fs::create_dir(project.project_dir().join("plain")).expect("create a directory");
     project.write_plan(&calling("./plain/../tools.lusid", "tools"));
-    let run = project.lusid(&["local", "parse", "--json"]);
+    let run = project.lusid(&["preview", MACHINE, "--json"]);
     assert_eq!(run.code, Some(0), "{run}");
 
     // A machine's plan is held to the rule too: `lusid` refuses it before
     // any worker starts, and names the machine.
     project.write_plan(&directory_plan(&elsewhere.join("made")));
     project.plan_at("./linked/../plan.lusid");
-    let run = project.lusid(&["local", "parse", "--json"]);
+    let run = project.lusid(&["preview", MACHINE, "--json"]);
     assert_eq!(run.code, Some(1), "{run}");
     assert_eq!(run.stdout, "", "{run}");
     assert!(
@@ -216,7 +216,7 @@ fn a_dot_dot_that_follows_a_symlink_is_a_plan_error_that_names_the_symlink() {
 }
 
 #[test]
-fn no_id_in_the_tree_a_parse_sends_holds_an_absolute_path() {
+fn no_id_in_the_tree_a_preview_sends_holds_an_absolute_path() {
     let project = ScratchProject::new();
     project.plan_at("./plans/web.lusid");
     project.write_at(
@@ -225,7 +225,7 @@ fn no_id_in_the_tree_a_parse_sends_holds_an_absolute_path() {
     );
     project.write_at("shared/tools.lusid", &directory_plan(&project.target()));
 
-    let run = project.lusid(&["local", "parse", "--json"]);
+    let run = project.lusid(&["preview", MACHINE, "--json"]);
     assert_eq!(run.code, Some(0), "{run}");
     let events = stream(&run);
 
@@ -272,7 +272,7 @@ fn a_file_atom_sourced_from_a_dot_path_shows_its_source_with_no_dot_part() {
         &sourcing("x", "./files/x", &project.target().join("x")),
     );
 
-    let run = project.lusid(&["local", "parse", "--json"]);
+    let run = project.lusid(&["preview", MACHINE, "--json"]);
     assert_eq!(run.code, Some(0), "{run}");
 
     // The source is where the file is, spelled one way, wherever the
@@ -307,7 +307,7 @@ fn one_host_file_that_plan_files_in_two_directories_reach_is_one_source() {
     plan.push_str("  - module: \"./web/tools.lusid\"\n    id: \"web\"\n");
     project.write_plan(&plan);
 
-    let run = project.lusid(&["local", "parse", "--json"]);
+    let run = project.lusid(&["preview", MACHINE, "--json"]);
     assert_eq!(run.code, Some(0), "{run}");
     let key = format!("file:{}", motd.display());
     assert_eq!(
@@ -324,7 +324,7 @@ fn a_plan_outside_the_project_is_refused_by_name() {
     project.keep("outside.lusid", &directory_plan(&project.target()));
     project.plan_at("../outside.lusid");
 
-    let run = project.lusid(&["local", "parse", "--json"]);
+    let run = project.lusid(&["preview", MACHINE, "--json"]);
     assert_eq!(run.code, Some(1), "{run}");
     assert_eq!(run.stdout, "", "{run}");
     let refusal = format!(

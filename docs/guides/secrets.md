@@ -46,7 +46,7 @@ The alias (`mikey`) is whatever you want to call yourself.
 
 ### 3. Add a machine recipient (optional)
 
-For `remote apply`, list the target's SSH host key:
+For a machine reached over SSH (an entry with a `remote`), list the target's SSH host key:
 
 ```toml
 [machines]
@@ -55,7 +55,7 @@ web-a = "ssh-ed25519 AAAA..."   # /etc/ssh/ssh_host_ed25519_key.pub on the targe
 
 Get the pubkey from the target: `cat /etc/ssh/ssh_host_ed25519_key.pub`.
 
-On apply, lusid reads the matching **private** key at `/etc/ssh/ssh_host_ed25519_key` on the target to decrypt. That file is root-only, so `remote apply` with a non-root SSH user needs passwordless sudo - see [apply modes](./apply-modes.md#remote).
+On apply, lusid reads the matching **private** key at `/etc/ssh/ssh_host_ed25519_key` on the target to decrypt. That file is root-only, so an apply over SSH with a non-root SSH user needs passwordless sudo - see [apply modes](./apply-modes.md#remote).
 
 ### 4. Create a secret
 
@@ -119,7 +119,7 @@ When the recipient set changes (you add an operator, replace a machine's SSH key
 
 - Same-host non-root processes (mode `0o600` by default).
 - Reading the repo without an identity (it's all ciphertext).
-- Wire interception during `dev apply` / `remote apply`.
+- Wire interception during an apply in a dev VM or over SSH.
 
 It does **not** defend against:
 

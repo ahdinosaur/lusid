@@ -19,7 +19,7 @@
 - **What happens.** lusid reads `source` from your machine and writes the bytes to `path` on the target, atomically.
 - **Drift.** Edits to `source` only propagate on the next apply.
 - **Mode / owner.** Optional `mode` / `user` / `group` fields.
-- **Use when.** The bytes need to live on the target independently of your filesystem - system configs, deployable artifacts, anything you'd run via `dev apply` or `remote apply` where the operator's machine isn't reachable from the target.
+- **Use when.** The bytes need to live on the target independently of your filesystem - system configs, deployable artifacts, anything you'd apply in a dev VM or over SSH, where the operator's machine isn't reachable from the target.
 
 For directories, `sourced` recursively copies the tree.
 
@@ -75,7 +75,7 @@ A `present` directory can also be held to a list of entries with `keep_only`: ev
 | --- | --- |
 | Dotfile you edit daily | `linked` |
 | System config you commit to a repo | `sourced` |
-| Anything applied via `dev apply` or `remote apply` | `sourced` |
+| Anything applied in a dev VM or over SSH | `sourced` |
 | Config for a binary running with stricter perms than your editor | `sourced` |
 
 If you're not sure, `sourced` is the safer default - it works in every apply mode and the file on the target is a regular file with whatever mode you set.
