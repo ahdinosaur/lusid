@@ -14,6 +14,7 @@ use std::{ffi::OsString, path::Path, pin::Pin};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 
+use lusid_apply_stdio::ChangeSet;
 use lusid_cmd::Command;
 use lusid_ssh::{Ssh, SshVolume};
 
@@ -21,12 +22,27 @@ use crate::tui::TuiError;
 use crate::worker::{WorkerEnd, WorkerFailure};
 use crate::{AppError, Renderer, render};
 
+/// What approves the operations of an apply.
+#[derive(Debug, Clone)]
+pub(crate) enum Approval {
+    /// The worker asks before each epoch that has something to do, and
+    /// whoever reads its stream answers.
+    Asked,
+
+    /// The worker answers each ask itself, unseen: `--yes`.
+    Yes,
+
+    /// The change set a preview gave, which was approved whole. The worker
+    /// asks nothing: it applies each epoch it finds as the change set
+    /// holds it, and stops before the first operation of one that is not.
+    ChangeSet(ChangeSet),
+}
+
 /// What a run has its worker do with the plan.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(crate) enum Mode {
-    /// Apply the plan. The worker asks before each epoch that has
-    /// something to do, and with `yes` it answers each ask itself.
-    Apply { yes: bool },
+    /// Apply the plan, with no operation that `approval` does not cover.
+    Apply { approval: Approval },
 
     /// Read the plan as far as its tree of atoms in epochs, and probe
     /// nothing.
@@ -38,7 +54,7 @@ pub(crate) enum Mode {
 }
 
 /// What one run asks of its worker, the same whatever the way in.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct Job<'a> {
     /// The project's root on the operator's machine, the worker's `--root`.
     ///
@@ -74,15 +90,40 @@ impl Job<'_> {
         format!("{way} {verb}")
     }
 
+    /// The change set this run's apply is held to, as the file the worker
+    /// reads it from: its JSON. `None` for a run held to none. Every way
+    /// in stages these bytes on its machine before it starts the worker,
+    /// and hands [`command`](Self::command) where it put them.
+    pub fn change_set_file(&self) -> Result<Option<Vec<u8>>, AppError> {
+        match &self.mode {
+            Mode::Apply {
+                approval: Approval::ChangeSet(change_set),
+            } => serde_json::to_vec(change_set)
+                .map(Some)
+                .map_err(AppError::ChangeSetToJson),
+            Mode::Apply {
+                approval: Approval::Asked | Approval::Yes,
+            }
+            | Mode::Parse
+            | Mode::Preview => Ok(None),
+        }
+    }
+
     /// The command that starts the worker at `worker` over the plan file at
     /// `plan`, both as the worker's own machine names them. `secrets` is
     /// the arguments that say where the worker's secrets are, which each
-    /// way in gives its own.
+    /// way in gives its own. `change_set` is where the way staged the file
+    /// of [`change_set_file`](Self::change_set_file), as the worker's
+    /// machine names it.
+    ///
+    /// An apply held to a change set that the way staged nowhere is
+    /// refused: its worker would be started with no approval, and ask.
     pub fn command(
         &self,
         worker: impl Into<OsString>,
         plan: &str,
         secrets: Vec<String>,
+        change_set: Option<&str>,
     ) -> Result<WorkerCommand, AppError> {
         let mut args = vec![
             "--root".to_owned(),
@@ -93,9 +134,30 @@ impl Job<'_> {
             self.log.to_owned(),
         ];
         args.extend(secrets);
-        match self.mode {
-            Mode::Apply { yes: true } => args.push("--yes".to_owned()),
-            Mode::Apply { yes: false } => {}
+        debug_assert!(
+            change_set.is_none()
+                || matches!(
+                    self.mode,
+                    Mode::Apply {
+                        approval: Approval::ChangeSet(_)
+                    }
+                ),
+            "a change set was staged for a run that is held to none"
+        );
+        match &self.mode {
+            Mode::Apply {
+                approval: Approval::Asked,
+            } => {}
+            Mode::Apply {
+                approval: Approval::Yes,
+            } => args.push("--yes".to_owned()),
+            Mode::Apply {
+                approval: Approval::ChangeSet(_),
+            } => {
+                let staged = change_set.ok_or(AppError::ChangeSetNotStaged)?;
+                args.push("--change-set".to_owned());
+                args.push(staged.to_owned());
+            }
             Mode::Parse => args.push("--parse-only".to_owned()),
             Mode::Preview => args.push("--preview".to_owned()),
         }
@@ -106,6 +168,10 @@ impl Job<'_> {
         Ok(WorkerCommand::new(worker, args))
     }
 }
+
+/// The name a way in gives the file it stages an approved change set as,
+/// in the directory it stages lusid's own files in.
+pub(crate) const CHANGE_SET_FILE: &str = "change-set.json";
 
 /// The arguments that point a worker at secrets staged for its machine
 /// alone: `dir` holds them, re-encrypted for the key at `identity`, both as
@@ -195,7 +261,10 @@ pub(crate) trait Way {
 /// Every command and every MCP tool that runs a worker starts it here.
 ///
 /// TODO(cc): a `start` that fails gives nothing back, so its session stays
-/// open and what it had staged stays on the machine until the next run.
+/// open and what it had staged stays on the machine: a remote run's secrets
+/// until the next run clears them, and a change set until a later run
+/// stages one over it, or for good where the local way named the file for
+/// its process.
 pub(crate) async fn run_worker<W, Out>(
     mut way: W,
     label: &str,

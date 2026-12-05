@@ -1,6 +1,7 @@
 //! The tests that run the built `lusid` binary, as one program: each file
 //! here is a module of it, and [`harness`] is what they share.
 
+mod approved_apply;
 mod atom_names;
 mod dev_apply;
 mod event_names;

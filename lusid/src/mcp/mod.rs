@@ -40,7 +40,7 @@ use lusid_render::{DiffOptions, render_change};
 use lusid_resource::{AtomKey, ChangeKind, ResourceChange, ResourceChangeTrait};
 
 use crate::config::{Config, ConfigError};
-use crate::reach::Mode;
+use crate::reach::{Approval, Mode};
 use crate::tui::{TuiError, kind_word, placed};
 use crate::worker::WorkerFailure;
 use crate::{AppError, Renderer};
@@ -259,7 +259,9 @@ impl Server {
         let identity_path = self.identity_path.clone();
         let mode = match extent {
             Extent::Parse => Mode::Parse,
-            Extent::FirstAsk => Mode::Apply { yes: false },
+            Extent::FirstAsk => Mode::Apply {
+                approval: Approval::Asked,
+            },
         };
         let result = match via {
             Via::Local => match config.this_machine(&machine_id) {

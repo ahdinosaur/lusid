@@ -144,6 +144,21 @@ plan = "./plan.lusid"
         self.dir.path().join("target")
     }
 
+    /// Write `text` as the file `name` in the temp dir, outside the project
+    /// and outside what a plan manages, and return its path: where a test
+    /// keeps what a run printed, to hand it to a later run.
+    pub fn keep(&self, name: &str, text: &str) -> PathBuf {
+        let path = self.dir.path().join(name);
+        fs::write(&path, text).expect("write the kept file");
+        path
+    }
+
+    /// The directory a run of `lusid` here has as its cache, where a local
+    /// run stages lusid's own files.
+    pub fn cache(&self) -> PathBuf {
+        self.dir.path().join("cache")
+    }
+
     /// Run the `lusid` binary over this project with `args`, to its end.
     ///
     /// The environment is this one's `PATH` and `USER` alone, plus the four

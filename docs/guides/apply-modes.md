@@ -72,7 +72,7 @@ Trust-on-first-use against `~/.ssh/known_hosts`. The first connection pins whate
 
 ## Preview first
 
-Each way in has a `preview`, which takes what its `apply` takes, except `--yes`:
+Each way in has a `preview`, which takes what its `apply` takes, except the two flags that approve one, `--yes` and `--change-set`:
 
 ```sh
 lusid --config ./lusid.toml local preview
@@ -89,6 +89,28 @@ A preview probes everything the plan manages and prints a digest that names the 
 
 The [CLI reference](../reference/cli.md#preview) has the output, the JSON and the exit codes.
 
+### Apply what was previewed
+
+Keep the stream a preview writes under `--json`, and hand it to the apply beside it:
+
+```sh
+lusid --config ./lusid.toml remote preview --machine my-server --json > preview.jsonl
+lusid --config ./lusid.toml remote apply --machine my-server --change-set preview.jsonl
+```
+
+The change set in that file is the approval, so this apply asks nothing and needs neither a terminal nor `--yes`. It applies exactly what the preview found, and nothing else.
+
+- The apply probes each epoch again, and applies it only where the machine is as the preview found it.
+- Where it is not, the run stops before that epoch's first operation, says how the epoch differs from what was approved, and exits `3`. Earlier epochs stay applied. Preview again, and apply that change set.
+- A change marked `follows a change` was a prediction, and a prediction that missed stops the run the same way. So a plan whose later epochs rest on earlier ones may take more than one round of preview and apply.
+- `--yes` beside `--change-set` is refused: it would approve what the change set does not hold.
+
+An apply is approved in one of three ways, and the [CLI reference](../reference/cli.md#approving-an-apply) says what each approves:
+
+- **The prompt before each epoch**, on a terminal: a yes approves the changes that prompt showed.
+- **`--yes`**: every epoch is approved unseen, whatever it turns out to hold.
+- **`--change-set <file>`**: the whole change set a preview gave is approved, and nothing else.
+
 ## Which one when
 
 | Use case | Mode |
@@ -99,3 +121,4 @@ The [CLI reference](../reference/cli.md#preview) has the output, the JSON and th
 | Configuring a real server (cloud, homelab, SBC) | `remote apply` |
 | Quick shell on the target | `remote ssh` / `dev ssh` |
 | One-off CI run that applies to a fresh ephemeral box | `remote apply` |
+| Applying exactly what was reviewed, with no terminal | `preview --json`, then `apply --change-set` |

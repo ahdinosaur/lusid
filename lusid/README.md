@@ -9,6 +9,7 @@ User-facing CLI. Reads `lusid.toml`, spawns the [`lusid-apply`](../lusid-apply) 
 - `dev {apply,ssh} --machine <id>` - bring up a QEMU VM via [`lusid-vm`](../vm), then apply or shell into it.
 - `remote {apply,ssh} --machine <id>` - over SSH to a machine with a `remote = { host = "..." }` block.
 - `local preview`, `dev preview --machine <id>`, `remote preview --machine <id>` - show what the whole plan would change on the machine, with a digest, and change nothing a plan manages. A plain log on stderr, or the worker's stream under `--json`.
+- `apply --change-set <file>`, under `local`, `dev` and `remote` - apply exactly the change set in the stream a `preview --json` wrote, with no prompt and no `--yes`.
 - `mcp` - a Model Context Protocol server on stdin and stdout, for an agent to read the project through. Its tools change nothing a plan manages.
 
 ## Architecture
@@ -26,12 +27,13 @@ lusid CLI ──spawn──> lusid-apply ──stdout: AppUpdate JSON──> TUI
 
 | Way | The worker runs | Staged before it starts | Given back after it ends |
 |---|---|---|---|
-| `local` | as a child of `lusid` | the worker, in lusid's cache | nothing |
-| `dev` | in the machine's VM, over SSH | in the home of the VM's user: the worker, the plan's directory and, where the machine has secrets, the VM's own key and the secrets re-encrypted for it | the SSH session |
-| `remote` | on the machine, over SSH | under `/var/lib/lusid`: the secrets re-encrypted for the machine's host key, the plan's directory and the worker | those secrets and the SSH session |
+| `local` | as a child of `lusid` | in lusid's cache: the worker, and the change set of an apply held to one | that change set, removed |
+| `dev` | in the machine's VM, over SSH | in the home of the VM's user: the worker, the plan's directory, the change set of an apply held to one and, where the machine has secrets, the VM's own key and the secrets re-encrypted for it | the SSH session |
+| `remote` | on the machine, over SSH | under `/var/lib/lusid`: the secrets re-encrypted for the machine's host key, the plan's directory, the change set of an apply held to one and the worker | those secrets, that change set and the SSH session |
 
 - One function, `run_worker`, runs a worker by any way in. Every command and every MCP tool that runs a worker starts it there.
 - What the worker does with the plan is the run's `Mode`: an apply, a parse or a preview. It is one word of the worker's command line, the same by every way in.
+- What approves an apply is its `Approval`: the worker's ask before each epoch, `--yes`, or a change set. A change set reaches the worker as a file. `Job::change_set_file` gives its bytes, the same by every way in, each way stages them where it stages its other files, and `Job::command` names the file to the worker as `--change-set`. `src/change_set.rs` reads a change set out of the stream a `preview --json` wrote, which is what `apply --change-set` is handed.
 - What a way gives back, it gives back however the worker ended.
 - The dev and the remote way take every step on their machine through a `Session`: an SSH session, or in a test a stand-in that records each step and starts a worker of its own. So their steps run in a test with no connection.
 - A new way in is one more type that meets `Way`.

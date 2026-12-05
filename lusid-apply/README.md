@@ -35,7 +35,7 @@ A preview applies nothing, so a probe must write nothing a plan manages. One pro
 
 ## An approved change set
 
-`--change-set <file>` holds an apply to the change set a preview gave. The file holds the value of the preview's `ChangeSet` event, as JSON: `{"digest":...,"answers":[...],"handlers":[...]}`. The change set is the approval of the whole run, given before it begins.
+`--change-set <file>` holds an apply to the change set a preview gave. The file holds the value of the preview's `ChangeSet` event, as JSON: `{"digest":...,"answers":[...],"handlers":[...]}`. The change set is the approval of the whole run, given before it begins. `lusid` writes the file: its `apply --change-set` is handed a preview's whole stream, and stages the change set out of it on the worker's machine ([`lusid`](../lusid/README.md#reaching-a-machine)).
 
 - **What it asks.** Nothing. It sends no `EpochReady` and reads nothing from stdin.
 - **What it applies.** Each layer is probed and diffed as in any apply. Where what it finds is what the change set holds for it, its operations run: each atom's change, and each handler that is due.

@@ -57,6 +57,8 @@ lusid --config ./lusid.toml local apply
 
 Errors out if no machine matches the host's `hostname`.
 
+How an apply is approved, by any of the three ways in, is under [Approving an apply](#approving-an-apply).
+
 ## `dev apply --machine <id>`
 
 Boot a local QEMU VM matching the machine spec, copy the plan in, apply over SSH.
@@ -149,6 +151,47 @@ Under [`--json`](#--json) stdout is the worker's stream, and the change set is t
 - [`apply-stdio`](../../apply-stdio/README.md) says what the digest is computed over.
 
 A preview that succeeded exits `0` whether or not it found a change: the change set says which. A preview that fails exits as an apply that fails the same way does, see [Exit codes](#exit-codes).
+
+## Approving an apply
+
+No operation of an apply runs that no approval covers. `local apply`, `dev apply` and `remote apply` each take an approval in one of three ways:
+
+| Approval | What it approves | What it needs |
+| --- | --- | --- |
+| The per-epoch prompt | One epoch at a time: the changes the prompt showed, and the handlers they fire. A no ends the run before that epoch's first operation. | The TUI: a terminal, with neither `--no-tui` nor `--json`. |
+| `--yes` / `-y` | Every epoch, unseen: whatever each epoch is found to hold when the run reaches it. | Nothing. |
+| `--change-set <file>` | Exactly the change set a preview gave: each atom's change and each handler as the preview found them, and nothing else. | The file. No terminal and no `--yes`. |
+
+An apply with no terminal and neither flag is refused before any worker starts, and exits `1`: nothing can show its prompt. `--yes` beside `--change-set` is refused as a command line lusid cannot read, and exits `2`: it would approve what the change set does not hold.
+
+### `--change-set <file>`
+
+```sh
+lusid --config ./lusid.toml remote preview --machine my-server --json > preview.jsonl
+lusid --config ./lusid.toml remote apply --machine my-server --change-set preview.jsonl
+```
+
+The file holds what the [`preview`](#preview) beside the apply wrote on stdout under `--json`: the worker's stream, whole. lusid reads it as it reads every stream, and takes the change set from its `ChangeSet` event.
+
+- lusid refuses a file it can take no change set from, before any machine is reached, and exits `3`: a file that is no stream, as the bare change set that `lusid-apply --change-set` reads is none, a stream of a version this lusid does not read, one that was cut before its final event, one whose change set was edited, so that its digest is no longer its content's, one that holds no change set, as the stream of a preview that failed does, and one that holds two, as two previews written into one file do. A fresh preview, written to a file of its own, mends each.
+- A file that cannot be read is refused too, and exits `1`: no preview mends a path that names nothing.
+- lusid hands the worker the change set as a file of its own, where it stages its other files, and starts the worker as `lusid-apply --change-set`. `local apply` writes the file into lusid's cache directory, and removes it once the worker has ended. `dev apply` puts it in the home of the VM's user, where it stays. `remote apply` puts it under `/var/lib/lusid`, and clears it once the worker has ended. A run whose worker could not be started leaves the file where it was put.
+- The run asks nothing. Its stream holds no `EpochReady`, and its plain log no `[epoch N ready]` line.
+- Each epoch is probed again. Where it is as the change set holds it, its operations run. Where it is not, the run stops before that epoch's first operation, and the epochs before it stay applied.
+- The worker refuses a change set of another plan before any probe: one that does not answer for exactly the plan's atoms, or that holds handlers the plan does not declare. The run ends as failed with the kind `change-set`, and lusid exits `3`.
+- [`lusid-apply`](../../lusid-apply/README.md#an-approved-change-set) says in full what a run is held to: what counts as the same change, and what becomes of an atom the preview marked unknown.
+- The file holds what a preview's stream holds: the bytes of each file the plan would write, and the bytes it would replace. The content of a secret is in neither, only its length and its hash.
+
+A run that stopped ends as failed with the kind `moved`, and lusid exits `3`. The final line of the plain log says how each atom differs from what was approved, for the first eight differences:
+
+```
+run failed (moved): the machine has moved since the preview: at resource epoch 2 of 2, file:/srv/www/motd would not change, where a change was approved (a prediction, made ahead of an earlier change). No operation of that epoch was run; epoch 1 has already been applied to the target. Preview again, and apply that change set.
+```
+
+- Under [`--json`](#--json) the final event's error has the kind `Moved`, with the epoch under `resource_epoch`, counted from `0`, and the keys of the atoms that are not as approved under `atoms`.
+- `a prediction` marks an atom the preview answered for ahead of an earlier change of the same plan. Where that change did other to the atom than the preview predicted, the run stops as it does for a machine that something else moved: the worker cannot tell the two apart.
+- Where every difference comes of an atom the preview marked unknown, its own change or the handlers that change fires, nothing moved, and the message opens `the change set does not approve a change the preview could not know`.
+- A fresh preview gives a change set that fits what is there now, and an apply of it carries on from the epoch that stopped.
 
 ## `secrets <subcommand>`
 
@@ -378,7 +421,7 @@ For a program that reads it:
 - The last line is the final event, `RunEnded`, which says how the run ended: succeeded and whether anything changed, failed with the error, or aborted. A failed operation names its atoms, a failed probe its atom, each by its key, a key conflict its key and the items that declare it, and a plan error its file, and its place there where the error points at one. It carries the highest sequence number.
 - A stream that ends on any other line is a failed run: the worker panicked or was killed before it could say how it ended. The exit code is not `0`, even where the worker's own was.
 - An empty stream with an exit code that is not `0` is a run that failed in lusid itself, before the worker wrote a line: a config that does not load, a machine that is not in it, no worker embedded for the target, a connection that fails. The error is on stderr.
-- An apply needs `--yes`. Without it lusid exits `1` before it starts a worker, since it passes no answer on to a per-epoch confirm. A parse and a preview ask nothing, and take no `--yes`.
+- An apply needs `--yes` or `--change-set`. With neither lusid exits `1` before it starts a worker, since it passes no answer on to a per-epoch confirm. An apply of a change set asks nothing, so its stream holds no `EpochReady`: see [Approving an apply](#approving-an-apply). A parse and a preview ask nothing, and take no `--yes`.
 - A preview's stream holds the change set, the event `ChangeSet`, on the line before the final event: see [`preview`](#preview).
 - The exit code is the worker's, as [Exit codes](#exit-codes) gives it, except over a stream lusid refuses. lusid reads each line before it passes it on, and exits `1` over a stream that opens with a version it does not know or with none, over a line that is no event, and over a stream whose worker exited `0` with no final event. Over a version it does not know, the error on stderr names the version lusid read and the one it knows. A refused line is not passed on, and no line after it is. lusid embeds its worker, so the two are one version, and none of these happens in a run that works.
 - A stdout that lusid cannot write to exits `1`.
@@ -393,14 +436,15 @@ For a program that reads it:
 | `0` | The apply, the parse or the preview succeeded. An apply that changed nothing counts, and so does a preview that found changes: its change set says what it found, and its exit code does not. |
 | `1` | The plan, or what it targets, is wrong: a plan that does not load or validate, two items that want different things for one key, a dependency cycle, a missing secret, a bad host path, a resource that cannot be prepared, a probe or an operation that failed. |
 | `2` | The environment is wrong: lusid's own directories or its HTTP client cannot be set up, the system cannot be inspected, the params are not valid, an operation's output cannot be read, or the worker's own output cannot be written. |
+| `3` | The change set of an apply's `--change-set` was not applied in full. The worker refused it before any probe, or the run stopped before the first operation of an epoch that is not as the change set holds it, as when the machine has moved since the preview. Epochs applied before it stay applied. lusid exits `3` itself, before any worker starts, over a file it read and can take no change set from. A fresh preview gives a change set that fits: see [Approving an apply](#approving-an-apply). |
 | `130` | The run was aborted at a per-epoch confirm: the operator said no, or the worker got no answer it could read. Epochs applied before it stay applied. |
 | `128 + n` | Signal `n` ended a local worker, e.g. `143` for `SIGTERM`. A worker ended by `SIGINT` gives `130` too. |
 | any other | The worker's own code, passed on as it is, e.g. `101` when the worker panicked. |
 
 A dev or a remote worker runs over SSH, where lusid reads the exit status the server reports and nothing else. A server reports a command that a signal ended in a message with no exit status, so such a worker exits `1`, unless something between the server and the worker, such as a shell, turned the signal into a status of its own. A status above `255`, which no process exits with, exits `1` too.
 
-Every other failure exits `1`: a config that does not load, no machine for this host, a worker that cannot be started or that ends with no exit status, an SSH connection that fails or is lost, a `secrets` command that fails, an [`mcp`](#mcp) session that ends in any way but its stdin closing. So does a worker's stream that lusid refuses, in the TUI, the plain log and under `--json`: one that opens with a version lusid does not know or with none, one with a line that is no event, and one that ends with no final event though its worker exited `0`. A command line lusid cannot read exits `2`.
+Every other failure exits `1`: a config that does not load, no machine for this host, a `--change-set` file that cannot be read, a worker that cannot be started or that ends with no exit status, an SSH connection that fails or is lost, a `secrets` command that fails, an [`mcp`](#mcp) session that ends in any way but its stdin closing. So does a worker's stream that lusid refuses, in the TUI, the plain log and under `--json`: one that opens with a version lusid does not know or with none, one with a line that is no event, and one that ends with no final event though its worker exited `0`. A command line lusid cannot read exits `2`.
 
-After a dev or a remote worker fails, lusid still closes its SSH session, and a remote apply still clears the secrets it staged on the target.
+After a dev or a remote worker fails, lusid still closes its SSH session, and a remote apply still clears the secrets and the change set it staged on the target. After a local worker fails, lusid still removes the change set it wrote into its cache.
 
 One case exits `0` over a run that did not succeed: quitting the TUI with `q` before the worker has ended, or before lusid has read its stream to the end.

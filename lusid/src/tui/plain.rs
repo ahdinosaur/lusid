@@ -205,8 +205,9 @@ pub(crate) fn digest(update: &AppUpdate, app: &AppView) -> Option<String> {
             Some(format!("[failed] {}: {error}", atom_name(app, atom)))
         }
         // Plain mode auto-acks via --yes upstream (the CLI refuses non-TTY
-        // apply without --yes), so a producer-side `EpochReady` here is
-        // strictly informational; surface it as a one-liner.
+        // apply without --yes or a change set, and a run held to a change
+        // set sends no `EpochReady`), so a producer-side `EpochReady` here
+        // is strictly informational; surface it as a one-liner.
         AppUpdate::EpochReady {
             resource_epoch,
             summary,

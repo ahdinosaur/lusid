@@ -1,7 +1,7 @@
 //! Lines of a worker's stream written by hand, for the tests that feed a
 //! reader of it.
 
-use lusid_apply_stdio::STREAM_VERSION;
+use lusid_apply_stdio::{ChangeSet, STREAM_VERSION};
 
 /// The line that opens a stream of `version`.
 pub fn version_line(version: u32) -> String {
@@ -17,4 +17,16 @@ pub const SUCCEEDED_LINE: &str =
 /// a run that changed nothing: the version, then the final event.
 pub fn clean_stream() -> String {
     format!("{}\n{SUCCEEDED_LINE}\n", version_line(STREAM_VERSION))
+}
+
+/// A whole stream as a worker writes it for a preview that found
+/// `change_set`: the version, the change set, then the final event.
+pub fn preview_stream(change_set: &ChangeSet) -> String {
+    let change_set = serde_json::to_string(change_set).expect("a change set is JSON");
+    format!(
+        "{}\n\
+         {{\"seq\":1,\"event\":{{\"ChangeSet\":{change_set}}}}}\n\
+         {{\"seq\":2,\"event\":{{\"RunEnded\":{{\"Succeeded\":{{\"had_changes\":false}}}}}}}}\n",
+        version_line(STREAM_VERSION)
+    )
 }

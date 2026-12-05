@@ -16,6 +16,7 @@
 //! Every path reaches its machine through one interface, [`reach::Way`],
 //! and starts its worker in one function, [`reach::run_worker`].
 
+mod change_set;
 mod config;
 mod embedded;
 mod mcp;
@@ -38,7 +39,7 @@ use std::{
 
 use clap::{Args, Parser, Subcommand};
 use comfy_table::Table;
-use lusid_apply_stdio::AppUpdate;
+use lusid_apply_stdio::{AppUpdate, ChangeSet};
 use lusid_cmd::CommandError;
 use lusid_ctx::{Context, ContextError};
 use lusid_machine::Remote;
@@ -54,13 +55,17 @@ use lusid_ssh::{
 use lusid_system::Arch;
 use lusid_vm::{Vm, VmError, VmOptions};
 use thiserror::Error;
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
+use crate::change_set::ChangeSetFileError;
 pub use crate::config::DEFAULT_LOG;
 use crate::config::{Config, ConfigError, ListedMachine, ListedRemote, MachineConfig};
 use crate::embedded::EmbeddedError;
 use crate::mcp::McpError;
-use crate::reach::{Job, Mode, Session, Way, Worker, run_worker, staged_secrets, start_here};
+use crate::reach::{
+    Approval, CHANGE_SET_FILE, Job, Mode, Session, Way, Worker, run_worker, staged_secrets,
+    start_here,
+};
 use crate::tui::{TuiError, collect, is_tty_stdout, pass_through, plain, tui};
 
 /// Parsed CLI. The `lusid-apply` worker is baked into this binary at build
@@ -106,9 +111,49 @@ pub struct Cli {
 pub struct OutputArgs {
     /// Write the worker's event stream on stdout, one JSON object per line,
     /// and nothing else there. Draws no TUI and prints no digest. Logs go
-    /// to stderr. An apply needs --yes with it.
+    /// to stderr. An apply needs --yes or --change-set with it.
     #[arg(long = "json")]
     pub json: bool,
+}
+
+/// What approves an `apply`. With neither flag the terminal UI asks before
+/// each epoch, so an apply with no terminal needs one of the two.
+#[derive(Args, Debug, Clone)]
+pub struct ApprovalArgs {
+    /// Skip the per-epoch confirm prompt; auto-accept every epoch, unseen.
+    /// An apply with no terminal to prompt in (CI, pipes, --no-tui,
+    /// --json) needs this or --change-set.
+    #[arg(long = "yes", short = 'y')]
+    pub yes: bool,
+
+    /// Apply exactly the change set a preview gave, and ask nothing.
+    ///
+    /// FILE holds what `preview --json` wrote on stdout for the same
+    /// machine. The change set in it is the approval, so the apply needs
+    /// no terminal and no --yes. Each epoch is probed again, and the run
+    /// stops before the first operation of an epoch that is not as the
+    /// change set holds it, as when the machine has moved since the
+    /// preview. Refused beside --yes, which would approve what the change
+    /// set does not hold.
+    #[arg(long = "change-set", value_name = "FILE", conflicts_with = "yes")]
+    pub change_set: Option<PathBuf>,
+}
+
+impl ApprovalArgs {
+    /// What approves the apply these flags were given to, where the
+    /// terminal UI is there to ask in or not. A change set's file is read
+    /// here, so a file that holds none is refused before any machine is
+    /// reached.
+    async fn settle(self, use_tui: bool) -> Result<Approval, AppError> {
+        let change_set = match self.change_set {
+            Some(path) => match change_set::read(&path).await {
+                Ok(change_set) => Some(change_set),
+                Err(reason) => return Err(AppError::ChangeSetFile { path, reason }),
+            },
+            None => None,
+        };
+        approval(change_set, self.yes, use_tui)
+    }
 }
 
 #[derive(Subcommand, Debug)]
@@ -158,11 +203,8 @@ pub enum MachinesCmd {
 pub enum LocalCmd {
     #[doc = " Apply the plan to this machine"]
     Apply {
-        /// Skip the per-epoch confirm prompt; auto-accept every epoch.
-        /// Required in non-TTY environments (CI, pipes, --no-tui) since the
-        /// prompt has nowhere to display.
-        #[arg(long = "yes", short = 'y')]
-        yes: bool,
+        #[command(flatten)]
+        approval: ApprovalArgs,
         #[command(flatten)]
         output: OutputArgs,
     },
@@ -194,11 +236,8 @@ pub enum RemoteCmd {
         #[doc = " Machine identifier"]
         #[arg(long = "machine")]
         machine_id: String,
-        /// Skip the per-epoch confirm prompt; auto-accept every epoch.
-        /// Required in non-TTY environments (CI, pipes, --no-tui) since the
-        /// prompt has nowhere to display.
-        #[arg(long = "yes", short = 'y')]
-        yes: bool,
+        #[command(flatten)]
+        approval: ApprovalArgs,
         #[command(flatten)]
         output: OutputArgs,
     },
@@ -241,11 +280,8 @@ pub enum DevCmd {
         #[doc = " Machine identifier"]
         #[arg(long = "machine")]
         machine_id: String,
-        /// Skip the per-epoch confirm prompt; auto-accept every epoch.
-        /// Required in non-TTY environments (CI, pipes, --no-tui) since the
-        /// prompt has nowhere to display.
-        #[arg(long = "yes", short = 'y')]
-        yes: bool,
+        #[command(flatten)]
+        approval: ApprovalArgs,
         #[command(flatten)]
         output: OutputArgs,
     },
@@ -387,19 +423,68 @@ pub enum AppError {
     #[error("failed to write to stdout: {0}")]
     WriteStdout(#[source] std::io::Error),
 
+    /// An apply was given no approval and has no terminal UI to ask for
+    /// one in.
     #[error(
-        "interactive confirmation requires a TTY; pass --yes / -y to auto-accept \
-         every epoch, or run from a terminal without --no-tui or --json"
+        "interactive confirmation requires a TTY; pass --change-set <file> with what a \
+         preview wrote under --json, or --yes / -y to auto-accept every epoch, or run from \
+         a terminal without --no-tui or --json"
     )]
-    NeedsYesForNonTty,
+    NeedsApproval,
+
+    /// The file `--change-set` names holds no change set an apply can
+    /// take. No machine was reached. The reason says what to do.
+    #[error("no change set can be taken from {}: {reason}", path.display())]
+    ChangeSetFile {
+        path: PathBuf,
+        #[source]
+        reason: ChangeSetFileError,
+    },
+
+    /// A change set could not be written as the JSON its worker reads.
+    #[error("failed to write the change set as JSON: {0}")]
+    ChangeSetToJson(#[source] serde_json::Error),
+
+    /// A way in started a worker for an apply held to a change set and
+    /// staged the change set nowhere. The way is at fault, and no input:
+    /// its `start` hands `Job::command` where it put the file.
+    #[error("the change set was not staged for the worker, so no worker was started")]
+    ChangeSetNotStaged,
+
+    /// A local apply could not write its change set where its worker
+    /// reads it, in lusid's cache.
+    #[error("failed to stage the change set for the worker at {}: {source}", path.display())]
+    StageChangeSet {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
 }
+
+/// The code `lusid` exits with where an apply's change set was not applied
+/// in full: the worker's own code for a change set it refused and for a run
+/// that stopped at an epoch that is not as approved
+/// (`lusid-apply/src/main.rs`), and `lusid`'s for a file it read and could
+/// take no change set from. A fresh preview mends each.
+const EXIT_CHANGE_SET_NOT_APPLIED: i32 = 3;
 
 impl AppError {
     /// The code `lusid` exits with for this error: a worker's failure gives
-    /// `WorkerFailure::exit_code`, and every other error gives 1.
+    /// `WorkerFailure::exit_code`, a file that was read and holds no change
+    /// set an apply can take gives the worker's code for a change set it
+    /// refused, and every other error gives 1. A file that could not be
+    /// read is one of those: no fresh preview mends a path that names
+    /// nothing.
     pub fn exit_code(&self) -> i32 {
         match self {
             AppError::Tui(TuiError::Worker(failure)) => failure.exit_code(),
+            AppError::ChangeSetFile {
+                reason:
+                    ChangeSetFileError::Stream(_)
+                    | ChangeSetFileError::NoChangeSet
+                    | ChangeSetFileError::TwoChangeSets,
+                ..
+            } => EXIT_CHANGE_SET_NOT_APPLIED,
             _ => 1,
         }
     }
@@ -480,16 +565,16 @@ pub async fn run(cli: Cli, config: Config) -> Result<(), AppError> {
             MachinesCmd::List { json } => cmd_machines_list(config, json).await,
         },
         Cmd::Local { command } => match command {
-            LocalCmd::Apply { yes, output } => {
+            LocalCmd::Apply { approval, output } => {
                 let renderer = pick(output);
-                require_yes_when_non_tui(renderer.is_tui(), yes)?;
+                let approval = approval.settle(renderer.is_tui()).await?;
                 let machine = config.local_machine()?;
                 cmd_local_apply(
                     config,
                     machine,
                     secrets_dir,
                     identity_path,
-                    Mode::Apply { yes },
+                    Mode::Apply { approval },
                     renderer,
                 )
                 .await
@@ -522,17 +607,17 @@ pub async fn run(cli: Cli, config: Config) -> Result<(), AppError> {
         Cmd::Remote { command } => match command {
             RemoteCmd::Apply {
                 machine_id,
-                yes,
+                approval,
                 output,
             } => {
                 let renderer = pick(output);
-                require_yes_when_non_tui(renderer.is_tui(), yes)?;
+                let approval = approval.settle(renderer.is_tui()).await?;
                 cmd_remote_apply(
                     config,
                     machine_id,
                     secrets_dir,
                     identity_path,
-                    Mode::Apply { yes },
+                    Mode::Apply { approval },
                     renderer,
                 )
                 .await
@@ -564,17 +649,17 @@ pub async fn run(cli: Cli, config: Config) -> Result<(), AppError> {
         Cmd::Dev { command } => match command {
             DevCmd::Apply {
                 machine_id,
-                yes,
+                approval,
                 output,
             } => {
                 let renderer = pick(output);
-                require_yes_when_non_tui(renderer.is_tui(), yes)?;
+                let approval = approval.settle(renderer.is_tui()).await?;
                 cmd_dev_apply(
                     config,
                     machine_id,
                     secrets_dir,
                     identity_path,
-                    Mode::Apply { yes },
+                    Mode::Apply { approval },
                     renderer,
                 )
                 .await
@@ -661,16 +746,23 @@ fn resolve_identity_path_with_home(
     exists(&candidate).then_some(candidate)
 }
 
-/// Refuse to start an apply that would block on a per-epoch confirm we
-/// cannot display: plain-log mode, `--json` and CI pipes have no
-/// interactive prompt. The operator must either run in a real terminal or
-/// pass `--yes` to auto-accept. A parse and a preview never prompt, so
-/// neither calls this.
-fn require_yes_when_non_tui(use_tui: bool, yes: bool) -> Result<(), AppError> {
-    if !use_tui && !yes {
-        Err(AppError::NeedsYesForNonTty)
-    } else {
-        Ok(())
+/// What approves an apply: the change set it was handed, or `--yes`, or
+/// else the answers the terminal UI's prompt gets before each epoch.
+///
+/// A change set is the approval, whole, so an apply handed one needs no
+/// terminal, and `yes` adds nothing to it: the command line refuses the
+/// pair, and a caller that makes it approves no more than the change set
+/// holds.
+///
+/// With neither, an apply that would block on a per-epoch confirm nothing
+/// can display is refused: the plain log, `--json` and a pipe have no
+/// prompt. A parse and a preview never prompt, so neither calls this.
+fn approval(change_set: Option<ChangeSet>, yes: bool, use_tui: bool) -> Result<Approval, AppError> {
+    match (change_set, yes) {
+        (Some(change_set), _) => Ok(Approval::ChangeSet(change_set)),
+        (None, true) => Ok(Approval::Yes),
+        (None, false) if use_tui => Ok(Approval::Asked),
+        (None, false) => Err(AppError::NeedsApproval),
     }
 }
 
@@ -757,22 +849,41 @@ where
         params: params.as_ref(),
         mode,
     };
+    let label = job.label("local");
     let way = LocalWay {
         job,
         secrets_dir: &secrets_dir,
         identity_path: identity_path.as_deref(),
+        staged_change_set: None,
     };
-    run_worker(way, &job.label("local"), renderer).await
+    run_worker(way, &label, renderer).await
 }
 
 /// The `local` way in: the worker is a child of this process. It stages the
-/// worker alone, written out of this binary into lusid's cache, since the
-/// worker reads the plan and the project's secrets where they are. It takes
-/// nothing it has to give back.
+/// worker, written out of this binary into lusid's cache, and beside it the
+/// change set of an apply held to one. The worker reads the plan and the
+/// project's secrets where they are. It gives back the change set's file,
+/// which it removes.
 struct LocalWay<'a> {
     job: Job<'a>,
     secrets_dir: &'a Path,
     identity_path: Option<&'a Path>,
+
+    /// The file this run wrote its change set to, which it then removes.
+    staged_change_set: Option<PathBuf>,
+}
+
+/// Write `bytes` as the file at `path`, which only this user can read.
+async fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+        .await?;
+    file.write_all(bytes).await?;
+    file.flush().await
 }
 
 impl Way for LocalWay<'_> {
@@ -787,13 +898,42 @@ impl Way for LocalWay<'_> {
             secrets.push("--identity".to_owned());
             secrets.push(identity_path.to_string_lossy().into_owned());
         }
-        let command = self
-            .job
-            .command(worker, &self.job.plan.to_string_lossy(), secrets)?;
+        // Two runs at once share the cache, so the file is named for this
+        // process.
+        let change_set = match self.job.change_set_file()? {
+            Some(bytes) => {
+                let path =
+                    worker.with_file_name(format!("{}.{CHANGE_SET_FILE}", std::process::id()));
+                let staged = self.staged_change_set.insert(path);
+                if let Err(source) = write_private(staged, &bytes).await {
+                    let path = staged.clone();
+                    return Err(AppError::StageChangeSet { path, source });
+                }
+                Some(staged.to_string_lossy().into_owned())
+            }
+            None => None,
+        };
+        let command = self.job.command(
+            worker,
+            &self.job.plan.to_string_lossy(),
+            secrets,
+            change_set.as_deref(),
+        )?;
         start_here(&command).await
     }
 
-    async fn give_back(&mut self) {}
+    /// Best-effort, and never shadows the run's result.
+    async fn give_back(&mut self) {
+        if let Some(path) = self.staged_change_set.take()
+            && let Err(err) = tokio::fs::remove_file(&path).await
+        {
+            tracing::warn!(
+                ?err,
+                path = %path.display(),
+                "the change set staged for the worker could not be removed"
+            );
+        }
+    }
 }
 
 /// Hand a started worker's three streams to `renderer`, to the worker's
@@ -901,6 +1041,7 @@ where
         params: params.as_ref(),
         mode,
     };
+    let label = job.label("remote");
     let way = RemoteWay {
         session,
         job,
@@ -917,14 +1058,15 @@ where
             }
         }),
         secrets_staged: false,
+        staged_change_set: None,
     };
-    run_worker(way, &job.label("remote"), renderer).await
+    run_worker(way, &label, renderer).await
 }
 
 /// The `remote` way in: the worker runs on the target itself, over SSH. It
 /// stages under [`REMOTE_ROOT`] the secrets re-encrypted for the target,
-/// the plan's directory and the worker, and gives back those secrets and
-/// the session.
+/// the plan's directory, the change set of an apply held to one, and the
+/// worker. It gives back those secrets, that change set and the session.
 struct RemoteWay<'a, S> {
     session: S,
 
@@ -945,6 +1087,10 @@ struct RemoteWay<'a, S> {
 
     /// Whether this run put secrets on the target, which it then clears.
     secrets_staged: bool,
+
+    /// Where this run put a change set on the target, which it then
+    /// clears.
+    staged_change_set: Option<String>,
 }
 
 impl<S: Session> Way for RemoteWay<'_, S> {
@@ -1035,7 +1181,24 @@ impl<S: Session> Way for RemoteWay<'_, S> {
             }
         }
 
-        // 6. Build the apply command.
+        // 6. Upload the change set of an apply held to one, as the last step
+        //    that can fail before the worker's start: a run that fails
+        //    earlier gives nothing back. The SSH user owns the file, as it
+        //    owns the plan's directory: root reads both.
+        if let Some(bytes) = self.job.change_set_file()? {
+            let staged = self
+                .staged_change_set
+                .insert(format!("{REMOTE_ROOT}/{CHANGE_SET_FILE}"));
+            self.session
+                .put(SshVolume::FileBytes {
+                    local: Cow::Owned(bytes),
+                    permissions: Some(0o600),
+                    remote: staged.clone(),
+                })
+                .await?;
+        }
+
+        // 7. Build the apply command.
         let secrets = if forward_secrets {
             staged_secrets("/etc/ssh/ssh_host_ed25519_key", &guest_secrets_dir)
         } else {
@@ -1045,12 +1208,13 @@ impl<S: Session> Way for RemoteWay<'_, S> {
             &guest_apply_path,
             &format!("{guest_plan_dir}/{plan_filename}"),
             secrets,
+            self.staged_change_set.as_deref(),
         )?;
         if !remote.is_root() {
             command = command.under_sudo();
         }
 
-        // 7. Start the worker.
+        // 8. Start the worker.
         self.session.start(&command).await
     }
 
@@ -1065,6 +1229,23 @@ impl<S: Session> Way for RemoteWay<'_, S> {
             .await
         {
             tracing::debug!(?err, "post-apply secrets dir cleanup failed");
+        }
+        if let Some(staged) = self.staged_change_set.take() {
+            let clear = format!("rm -f {}", shell_words::quote(&staged));
+            match self.session.run(&clear).await {
+                Ok((Some(0), _, _)) => {}
+                Ok((exit, _, stderr)) => tracing::warn!(
+                    ?exit,
+                    stderr,
+                    staged,
+                    "the change set staged on the target could not be cleared"
+                ),
+                Err(err) => tracing::warn!(
+                    ?err,
+                    staged,
+                    "the change set staged on the target could not be cleared"
+                ),
+            }
         }
         self.session.close().await;
     }
@@ -1416,6 +1597,7 @@ where
         params: params.as_ref(),
         mode,
     };
+    let label = job.label("dev");
     let way = DevWay {
         session,
         job,
@@ -1429,15 +1611,15 @@ where
             &vm_keypair,
         )),
     };
-    run_worker(way, &job.label("dev"), renderer).await
+    run_worker(way, &label, renderer).await
 }
 
 /// The `dev` way in, from the point where the machine's VM is up: the
 /// worker runs in the VM, over SSH. It stages in the home of the VM's user
-/// the worker, the plan's directory and, where the project has secrets for
-/// the machine, the VM's own key and the secrets re-encrypted for it. It
-/// gives back the session alone: the VM is the operator's own, and keeps
-/// what was staged.
+/// the worker, the plan's directory, the change set of an apply held to
+/// one and, where the project has secrets for the machine, the VM's own
+/// key and the secrets re-encrypted for it. It gives back the session
+/// alone: the VM is the operator's own, and keeps what was staged.
 struct DevWay<'a, S> {
     session: S,
 
@@ -1475,6 +1657,17 @@ impl<S: Session> Way for DevWay<'_, S> {
             },
         ];
 
+        let mut change_set = None;
+        if let Some(bytes) = self.job.change_set_file()? {
+            let guest_change_set = format!("{dev_dir}/{CHANGE_SET_FILE}");
+            volumes.push(SshVolume::FileBytes {
+                local: Cow::Owned(bytes),
+                permissions: Some(0o600),
+                remote: guest_change_set.clone(),
+            });
+            change_set = Some(guest_change_set);
+        }
+
         // The worker in the guest is pointed at `<dev_dir>/identity`, the
         // VM's own key, via `--identity --guest-mode`.
         let mut secrets = Vec::new();
@@ -1504,6 +1697,7 @@ impl<S: Session> Way for DevWay<'_, S> {
             format!("{dev_dir}/lusid-apply"),
             &format!("{dev_dir}/plan/{plan_filename}"),
             secrets,
+            change_set.as_deref(),
         )?;
 
         for volume in volumes {
@@ -1790,7 +1984,9 @@ mod tests {
             plan: Path::new("/project/plans/web.lusid"),
             log: "info",
             params: None,
-            mode: Mode::Apply { yes: true },
+            mode: Mode::Apply {
+                approval: Approval::Yes,
+            },
         }
     }
 
@@ -1828,6 +2024,7 @@ mod tests {
             identity_given: !secrets.is_empty(),
             secrets: Box::pin(async move { Ok(secrets) }),
             secrets_staged: false,
+            staged_change_set: None,
         }
     }
 
@@ -2214,7 +2411,7 @@ mod tests {
         // where they are, and its own arguments for the secrets, left out
         // here.
         let local = job
-            .command("lusid-apply", "/project/plans/web.lusid", Vec::new())
+            .command("lusid-apply", "/project/plans/web.lusid", Vec::new(), None)
             .unwrap();
         assert_eq!(
             local.shell_line(),
@@ -2268,24 +2465,139 @@ mod tests {
     fn a_job_s_mode_is_the_worker_s_flag_and_the_run_s_verb() {
         // The mode, then the worker's arguments after its log level, then
         // what a renderer calls the run.
+        let apply = |approval| Mode::Apply { approval };
         let cases = [
-            (Mode::Apply { yes: false }, "", "local apply"),
-            (Mode::Apply { yes: true }, " --yes", "local apply"),
+            (apply(Approval::Asked), "", "local apply"),
+            (apply(Approval::Yes), " --yes", "local apply"),
             (Mode::Parse, " --parse-only", "local parse"),
             (Mode::Preview, " --preview", "local preview"),
         ];
         for (mode, flag, label) in cases {
             let job = Job { mode, ..job() };
             let command = job
-                .command("lusid-apply", "/plan.lusid", Vec::new())
+                .command("lusid-apply", "/plan.lusid", Vec::new(), None)
                 .unwrap();
             assert_eq!(
                 command.shell_line(),
                 format!("lusid-apply --root /project --plan /plan.lusid --log info{flag}"),
-                "{mode:?}"
+                "{:?}",
+                job.mode
             );
-            assert_eq!(job.label("local"), label, "{mode:?}");
+            assert_eq!(job.label("local"), label, "{:?}", job.mode);
+            // A run held to no change set has no file for a way to stage.
+            assert_eq!(job.change_set_file().unwrap(), None, "{:?}", job.mode);
         }
+    }
+
+    /// A job that applies held to `change_set`.
+    fn held_to(change_set: &ChangeSet) -> Job<'static> {
+        Job {
+            mode: Mode::Apply {
+                approval: Approval::ChangeSet(change_set.clone()),
+            },
+            ..job()
+        }
+    }
+
+    #[tokio::test]
+    async fn the_dev_and_the_remote_way_hand_the_worker_the_change_set_as_the_local_way_does() {
+        let change_set = ChangeSet::new(Vec::new(), Vec::new());
+        // What the worker reads: the change set as a preview's stream
+        // holds it, the digest in it.
+        let json = serde_json::to_string(&change_set).unwrap();
+        assert!(json.contains(change_set.digest()), "{json}");
+
+        // The local way writes the job's file into lusid's cache, and
+        // hands `Job::command` where. The worker is told nothing else: no
+        // `--yes` stands beside the change set.
+        let job = held_to(&change_set);
+        assert_eq!(
+            job.change_set_file().unwrap(),
+            Some(json.clone().into_bytes())
+        );
+        let local = job
+            .command(
+                "lusid-apply",
+                "/project/plans/web.lusid",
+                Vec::new(),
+                Some("/cache/7.change-set.json"),
+            )
+            .unwrap();
+        assert_eq!(
+            local.shell_line(),
+            "lusid-apply --root /project --plan /project/plans/web.lusid --log info \
+             --change-set /cache/7.change-set.json"
+        );
+
+        // The dev way puts the same file in the VM, for its user alone,
+        // and the VM keeps it, as it keeps all that is staged there.
+        let session = clean_session(Some(0));
+        let steps = session.steps();
+        run_within_budget(dev_way(session, held_to(&change_set), None), "dev apply")
+            .await
+            .unwrap();
+        assert_eq!(
+            steps.taken(),
+            [
+                "run cloud-init status --wait".to_owned(),
+                r#"put "worker" at /home/debian/lusid-apply, mode 755"#.to_owned(),
+                "put the directory /project/plans at /home/debian/plan".to_owned(),
+                format!("put {json:?} at /home/debian/change-set.json, mode 600"),
+                "start /home/debian/lusid-apply --root /project \
+                 --plan /home/debian/plan/web.lusid --log info \
+                 --change-set /home/debian/change-set.json"
+                    .to_owned(),
+                "the worker ended".to_owned(),
+                "close".to_owned(),
+            ]
+        );
+
+        // The remote way puts it on the target, and clears it once the
+        // worker has ended: here a worker that exits 3, as one does whose
+        // run stopped because the machine had moved. `lusid` exits 3 too.
+        let moved = format!(
+            "{}\n\
+             {{\"seq\":1,\"event\":{{\"RunEnded\":{{\"Failed\":{{\"error\":{{\
+             \"kind\":\"Moved\",\"resource_epoch\":0,\"atoms\":[\"file:/a\"],\
+             \"message\":\"the machine has moved since the preview\"}}}}}}}}}}\n",
+            version_line(STREAM_VERSION)
+        );
+        let session = StandIn::new(&moved, WorkerEnd::Channel(Some(3)));
+        let steps = session.steps();
+        let remote = remote_as("root");
+        let way = remote_way(session, held_to(&change_set), &remote, Vec::new());
+        let stopped = run_within_budget(way, "remote apply").await.unwrap_err();
+        assert_eq!(stopped.exit_code(), 3, "{stopped}");
+        assert_eq!(
+            steps.taken(),
+            [
+                "run rm -rf /var/lib/lusid/secrets && mkdir -p /var/lib/lusid/secrets".to_owned(),
+                "put the directory /project/plans at /var/lib/lusid/plan".to_owned(),
+                r#"put "worker" at /var/lib/lusid/lusid-apply, mode 755"#.to_owned(),
+                format!("put {json:?} at /var/lib/lusid/change-set.json, mode 600"),
+                "start /var/lib/lusid/lusid-apply --root /project \
+                 --plan /var/lib/lusid/plan/web.lusid --log info \
+                 --change-set /var/lib/lusid/change-set.json"
+                    .to_owned(),
+                "the worker ended".to_owned(),
+                "run rm -f /var/lib/lusid/change-set.json".to_owned(),
+                "close".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_apply_held_to_a_change_set_that_its_way_staged_nowhere_starts_no_worker() {
+        let job = held_to(&ChangeSet::new(Vec::new(), Vec::new()));
+
+        let refused = job
+            .command("lusid-apply", "/plan.lusid", Vec::new(), None)
+            .unwrap_err();
+
+        assert!(
+            matches!(refused, AppError::ChangeSetNotStaged),
+            "{refused:?}"
+        );
     }
 
     #[tokio::test]
@@ -2403,19 +2715,40 @@ mod tests {
     }
 
     #[test]
-    fn require_yes_when_non_tui_only_blocks_the_no_tty_no_yes_case() {
-        // TUI is selected: yes is irrelevant, the prompt has a place to
-        // render.
-        assert!(require_yes_when_non_tui(true, false).is_ok());
-        assert!(require_yes_when_non_tui(true, true).is_ok());
-        // Plain mode + --yes: prompts get auto-acked, no interaction needed.
-        assert!(require_yes_when_non_tui(false, true).is_ok());
-        // Plain mode without --yes is the one case we refuse: there's
-        // nowhere to display the prompt and stdin isn't a user. `--json`
-        // is refused the same way, being no TUI.
-        assert!(matches!(
-            require_yes_when_non_tui(false, false),
-            Err(AppError::NeedsYesForNonTty)
-        ));
+    fn an_apply_is_approved_by_its_change_set_or_by_yes_or_else_by_a_terminal_s_prompt() {
+        let change_set = || Some(ChangeSet::new(Vec::new(), Vec::new()));
+        // (a change set, --yes, a terminal UI), then what approves.
+        let cases = [
+            // The terminal UI is there: its prompt has a place to render,
+            // and `--yes` answers it unseen.
+            ((None, false, true), Some("asked")),
+            ((None, true, true), Some("yes")),
+            // No terminal UI, as in the plain log and under `--json`:
+            // `--yes` answers, and without it nothing can, so the apply
+            // is refused.
+            ((None, true, false), Some("yes")),
+            ((None, false, false), None),
+            // A change set approves with a terminal UI or without one.
+            ((change_set(), false, true), Some("change set")),
+            ((change_set(), false, false), Some("change set")),
+            // The command line refuses `--yes` beside one. A caller that
+            // gives both gets the change set's approval and no more.
+            ((change_set(), true, true), Some("change set")),
+            ((change_set(), true, false), Some("change set")),
+        ];
+        for ((change_set, yes, use_tui), expected) in cases {
+            let case = format!(
+                "a change set {}, --yes {yes}, a terminal UI {use_tui}",
+                change_set.is_some()
+            );
+            let approved = match approval(change_set, yes, use_tui) {
+                Ok(Approval::Asked) => Some("asked"),
+                Ok(Approval::Yes) => Some("yes"),
+                Ok(Approval::ChangeSet(_)) => Some("change set"),
+                Err(AppError::NeedsApproval) => None,
+                Err(other) => panic!("{case}: {other}"),
+            };
+            assert_eq!(approved, expected, "{case}");
+        }
     }
 }
