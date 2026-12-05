@@ -213,7 +213,7 @@ For a person on a terminal, a preview draws the terminal UI. Once the change set
 
 - **The header** says that a preview ended and what it found, as `preview ended: 2 of 5 atom(s) would change, 1 unknown`. It never reads `complete`, which is what an apply that made a change ends on.
 - **The pane above the pages** holds the digest, then the counts and that nothing was changed, as `2 of 5 atom(s) would change, 1 unknown, 1 handler(s) would fire, and nothing was changed`. For a preview of a selection it also says what the selection covers, in the words of the plain log's `[selection]` line.
-- **Each atom's row in the tree** starts with its answer: `would change: added`, `removed` or `modified`, `would not change`, or `unknown`. A change that is a prediction is marked `follows a change`, and an atom that was pulled in `pulled in`, as in the plain log. An atom the selection does not cover reads `left out`. The atom's detail shows the change with its diff.
+- **Each atom's row in the tree** starts with its answer: `would change: added`, `removed` or `modified`, `would not change`, or `unknown`. A change that is a prediction is marked `follows a change`, and an atom that was pulled in `pulled in`, as in the plain log. An atom the selection does not cover reads `left out`, from before the first probe on. The atom's detail shows the change with its diff.
 - **The row of each plan item whose handlers would fire** says so, with its operations, as `would fire: Command(echo reloaded)`. The item's detail names the atoms whose change fires them.
 - The selection starts at the top of the tree. `n` and `N` step through the changes, and `q` or Ctrl-C ends the UI.
 
@@ -282,7 +282,7 @@ A name is a key or a path, written as [`plan_tree`](#tools) and the [event strea
 
 The run covers each selected atom, and every atom a covered atom requires, however far back. What depends on a selected atom is left out, unless a name selects it too. [What a selection covers](../concepts/dependencies.md#what-a-selection-covers) says which edges that follows.
 
-- An atom that is left out is neither probed nor changed. The tree a run sends holds the whole plan, and no event after it names an atom that was left out. The plain log has no line for one. The terminal UI of a preview shows it as `left out`, once the change set is in.
+- An atom that is left out is neither probed nor changed. The tree a run sends holds the whole plan, and no event after it names an atom that was left out. The plain log has no line for one. The terminal UI shows it as `left out`, in a preview and in an apply, from before the first probe until the screen is left: it never reads as one that waits.
 - An item's `on_change` handlers fire as they do in a run of the whole plan, for the atoms that are covered: when a covered atom of the item changes. The change of an atom that two items declare fires the handlers of each, whichever path selected it.
 - The epochs keep their numbers. An epoch whose atoms are all left out has nothing to probe and nothing to apply.
 - An apply of a selection is approved as any apply is, see [Approving an apply](#approving-an-apply).
@@ -296,18 +296,27 @@ run failed (selection): web/ngnix names no atom: no item and no plan call at tha
 
 Under [`--json`](#--json) the final event's error has the kind `Selection`, with each such name under `names`.
 
-A preview of a selection gives the change set of that part. Its plain log has a `[selection]` line after the `[change set]` line, and marks each atom that was pulled in:
+A run of a selection says what it covers before its first probe, an apply as a preview does. Its plain log has a `[selection]` line there:
+
+```
+scheduled 2 resource epoch(s)
+[selection] motd: 1 atom(s) selected and 1 pulled in, of the plan's 6
+[probe] directory:/srv/www DirectoryPresent(/srv/www)
+```
+
+- The `[selection]` line holds the names, how many atoms they select, how many more were pulled in, and how many atoms the plan has.
+- The line is there in a run that fails later too. An apply that is handed the change set of a selection has it, with that change set's names.
+
+A preview of a selection gives the change set of that part, and marks each atom that was pulled in:
 
 ```
 [change set] sha256:5d1c0e7a...: 2 of 2 atom(s) would change, 0 handler(s) would fire
-[selection] motd: 1 atom(s) selected and 1 pulled in, of the plan's 6
 [would change] directory:/srv/www DirectoryPresent(/srv/www): added, pulled in: Directory::Create(path = /srv/www)
 [would change] file:/srv/www/motd FileSourced(/home/me/infra/motd -> /srv/www/motd): added, follows a change: File::Write(path = /srv/www/motd, source = Path(/home/me/infra/motd))
 run succeeded: 2 atom(s) would change
 ```
 
 - The `[change set]` line counts the atoms the preview covers.
-- The `[selection]` line holds the names, how many atoms they select, how many more were pulled in, and how many atoms the plan has.
 - `pulled in` marks an atom that no name selects, which is covered because a selected atom requires it. Such an atom that would not change has a `[pulled in]` line, where an atom of the whole plan that would not change has none.
 - Under `--json` the change set holds the names under `selection`, and `pulled_in` on each answer: see [`preview`](#preview).
 
@@ -735,6 +744,8 @@ run failed (operation): command:web/migrate Command::Install(...): <error>
 
 An operation is named by its epoch and its place in it, as `op 0.1`, and an epoch of operations by its number, as `[epoch] #0`.
 
+A run of [a part of the plan](#selecting-a-part-of-a-plan) has a `[selection]` line before its first probe, which names the selection and counts what it covers.
+
 The plain log ends with one line that starts with `run `, which says how the run ended.
 
 ### The record of a run
@@ -772,7 +783,7 @@ Stdout is then the stream of the `lusid-apply` worker: one JSON object per line,
 Four lines of one run's sixteen:
 
 ```json
-{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":16}}}
+{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":17}}}
 {"seq":1,"at":"2026-12-06T02:36:43.123Z","event":{"RunStarted":{"run":"20261206-023643-123-apply","kind":"Apply","plan":"plans/web.lusid","selection":[]}}}
 {"seq":3,"at":"2026-12-06T02:36:43.151Z","event":{"ResourcesStart":{}}}
 {"seq":15,"at":"2026-12-06T02:36:44.902Z","event":{"RunEnded":{"Succeeded":{"had_changes":true}}}}
@@ -785,6 +796,7 @@ For a program that reads it:
 - The first line is the version of the stream, the event `StreamVersion`. Check it before you read on: a reader written for one version may misread another.
 - The second line is the event `RunStarted`, which says what the run is: its name, under `run`, which [its record](#the-record-of-a-run) is kept under; its `kind`, `Apply`, `Preview` or `Parse`; its `plan` file; and its `selection`, the names `--select` gave, empty for the whole plan. A run whose record cannot be kept has no such line: the final event follows the version.
 - An event names an atom by its [key](./resources.md#keys): under `atom`, under `atoms` for a list, and as a key of `atom_epoch` in the event `PipelineInfo`. The tree of atoms, the event `ResourcesNode`, holds each atom's key with its paths. A key is the same on every run of one plan, and no event holds an atom's place in the tree.
+- A run of [a part of the plan](#selecting-a-part-of-a-plan) says which atoms it covers, in the event `RunCovers`, after `PipelineInfo` and before its first probe: under `covered`, each atom's key under `atom`, and `pulled_in`, which is `true` where no name selects the atom and a selected atom requires it. Every other atom of the tree is left out. A run of the whole plan has no such line.
 - The last line is the final event, `RunEnded`, which says how the run ended: succeeded and whether anything changed, failed with the error, aborted, or needing an approval nobody was there to give. A failed operation names its atoms, a failed probe its atom, each by its key, a key conflict its key and the items that declare it, a selection that selects nothing its names, and a plan error its file, and its place there where the error points at one. It carries the highest sequence number.
 - A stream that ends on any other line is a failed run: the worker panicked or was killed before it could say how it ended. The exit code is not `0`, even where the worker's own was.
 - An empty stream with an exit code that is not `0` is a run that failed in lusid itself, before the worker wrote a line: a config that does not load, a machine that is not in it, no worker embedded for the target, a connection that fails. The error is on stderr.

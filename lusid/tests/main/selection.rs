@@ -205,6 +205,107 @@ fn the_plain_log_of_a_preview_of_a_selection_names_the_selection_and_marks_what_
     );
 }
 
+/// The `[selection]` lines of the plain log of `run`, each without its
+/// tag, and how many lines of the log come before the first of them and
+/// before the first probe. Panics where the log lacks either line.
+fn selection_lines(run: &Run) -> (Vec<&str>, usize, usize) {
+    let lines = || run.stderr.lines();
+    let selection = lines().filter_map(|line| line.strip_prefix("[selection] "));
+    let place = |tag: &str| {
+        let line = lines().position(|line| line.starts_with(tag));
+        line.unwrap_or_else(|| panic!("the log has a {tag}line: {run}"))
+    };
+    (
+        selection.collect(),
+        place("[selection] "),
+        place("[probe] "),
+    )
+}
+
+/// What a person reads of an apply: its plain log names the selection
+/// before its first probe, with how many atoms it covers of the plan's,
+/// and has no line for an atom that is left out. An apply that is handed
+/// the change set of a selection says the same, with no `--select` of its
+/// own.
+#[test]
+fn the_plain_log_of_an_apply_of_a_selection_names_the_selection_before_its_first_probe() {
+    let selected = ["conf: 1 atom(s) selected and 1 pulled in, of the plan's 6"];
+    let left_out = |project: &ScratchProject| {
+        ["dependent", "apart", "web", "web/index"]
+            .map(|name| format!("{}/{name} ", project.target().display()))
+    };
+
+    let project = parts_project();
+    let run = project.lusid(&["apply", MACHINE, "--yes", "--select", "conf"]);
+
+    assert_eq!(run.code, Some(0), "{run}");
+    let (selection, at, first_probe) = selection_lines(&run);
+    assert_eq!(selection, selected, "{run}");
+    assert!(at < first_probe, "the selection, then the probes: {run}");
+    for name in left_out(&project) {
+        assert!(!run.stderr.contains(&name), "{name} is left out: {run}");
+    }
+    assert_eq!(final_line(&run), "run succeeded: 2 change(s)", "{run}");
+
+    let project = parts_project();
+    let preview = project.lusid(&["preview", MACHINE, "--select", "conf", "--json"]);
+    assert_eq!(preview.code, Some(0), "{preview}");
+    let kept = project.keep("preview.jsonl", &preview.stdout);
+    let kept = kept.display().to_string();
+    let held = project.lusid(&["apply", MACHINE, "--change-set", &kept]);
+
+    assert_eq!(held.code, Some(0), "{held}");
+    let (selection, at, first_probe) = selection_lines(&held);
+    assert_eq!(selection, selected, "{held}");
+    assert!(at < first_probe, "the selection, then the probes: {held}");
+    for name in left_out(&project) {
+        assert!(!held.stderr.contains(&name), "{name} is left out: {held}");
+    }
+    assert_eq!(final_line(&held), "run succeeded: 2 change(s)", "{held}");
+}
+
+/// The worker says what a run of a part covers on its stream, once, after
+/// the tree and before its first probe: each atom by its key, in the
+/// order of the keys, and the one that was pulled in marked. A run of the
+/// whole plan says nothing of it.
+#[test]
+fn a_run_of_a_selection_says_what_it_covers_on_its_stream_and_a_run_of_the_whole_plan_does_not() {
+    let project = parts_project();
+    let base = key(&project, "directory", "base");
+    let conf = key(&project, "file", "base/conf");
+
+    let run = project.lusid(&["apply", MACHINE, "--yes", "--select", "conf", "--json"]);
+
+    assert_eq!(run.code, Some(0), "{run}");
+    let sent = events(&run);
+    let covers: Vec<Vec<(String, bool)>> = sent
+        .iter()
+        .filter_map(|event| match event {
+            AppUpdate::RunCovers { covered } => Some(
+                covered
+                    .iter()
+                    .map(|covered| (covered.atom.to_string(), covered.pulled_in))
+                    .collect(),
+            ),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(covers, [[(base, true), (conf, false)]], "{run}");
+    let place = |is: fn(&AppUpdate) -> bool| {
+        let place = sent.iter().position(is);
+        place.unwrap_or_else(|| panic!("the stream holds the event: {run}"))
+    };
+    let tree = place(|event| matches!(event, AppUpdate::PipelineInfo { .. }));
+    let said = place(|event| matches!(event, AppUpdate::RunCovers { .. }));
+    let first_probe = place(|event| matches!(event, AppUpdate::ResourceStatesNodeStart { .. }));
+    assert!(tree < said && said < first_probe, "{run}");
+
+    let whole = project.lusid(&["apply", MACHINE, "--yes", "--json"]);
+    assert_eq!(whole.code, Some(0), "{whole}");
+    let says = |event: &AppUpdate| matches!(event, AppUpdate::RunCovers { .. });
+    assert!(!events(&whole).iter().any(says), "{whole}");
+}
+
 #[test]
 fn a_path_that_names_a_plan_call_selects_every_atom_under_it() {
     let project = parts_project();

@@ -151,8 +151,9 @@ fn apply(project: &ScratchProject, extra: bool) -> (Vec<Name>, Vec<Named>) {
 
 #[test]
 fn every_event_of_an_apply_names_an_atom_by_a_key_the_tree_holds_and_none_holds_an_index() {
-    // An apply that changes every atom, one whose command fails, and one
-    // whose probe fails: between them, every event that names an atom.
+    // An apply that changes every atom, one whose command fails, one
+    // whose probe fails, and one of a part of the plan, which says what
+    // it covers: between them, every event that names an atom.
     let changing = ScratchProject::new();
     write_project(&changing, true);
     empty_target(&changing);
@@ -162,8 +163,16 @@ fn every_event_of_an_apply_names_an_atom_by_a_key_the_tree_holds_and_none_holds_
     failing_probe.write_plan(FAILING_PROBE_PLAN);
 
     let mut events = BTreeSet::new();
-    for (project, code) in [(&changing, 0), (&failing, 1), (&failing_probe, 1)] {
-        let run = project.lusid(&["apply", MACHINE, "-y", "--json"]);
+    let whole: &[&str] = &[];
+    let runs = [
+        (&changing, whole, 0),
+        (&failing, whole, 1),
+        (&failing_probe, whole, 1),
+        (&changing, &["--select", "conf"][..], 0),
+    ];
+    for (project, selection, code) in runs {
+        let args = [&["apply", MACHINE, "-y", "--json"][..], selection].concat();
+        let run = project.lusid(&args);
         assert_eq!(run.code, Some(code), "{run}");
 
         let tree = tree_keys(&run);
@@ -189,6 +198,8 @@ fn every_event_of_an_apply_names_an_atom_by_a_key_the_tree_holds_and_none_holds_
             "ResourceChangesNode",
             "ResourceStatesNodeComplete",
             "ResourceStatesNodeStart",
+            // A run of a part of the plan names each atom it covers.
+            "RunCovers",
             // A failed run's error names the atom it failed on.
             "RunEnded",
         ],

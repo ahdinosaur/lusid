@@ -71,8 +71,11 @@
 //! and every atom those require ([`Selected`]). An atom that is left out is
 //! in no epoch, so it is never probed and never changed, and a handler
 //! fires as it would in a run of the whole plan, for the atoms that are
-//! covered. A preview's change set then holds the selection's names, and
-//! marks each atom that was pulled in.
+//! covered. Such a run opens by saying which atoms it covers
+//! ([`AppUpdate::RunCovers`]), so that a reader of its stream knows each
+//! other atom as left out, and names an atom it leaves out in no event. A
+//! preview's change set then holds the selection's names, and marks each
+//! atom that was pulled in.
 //!
 //! The core addresses an atom by its arena index in the tree, which is its
 //! own address for the atom, and the driver's in a probe and its answer.
@@ -85,7 +88,7 @@ use std::fmt::Display;
 use std::mem::Discriminant;
 
 use lusid_apply_stdio::{
-    AppUpdate, AtomAnswer, ChangeLabel, ChangeSet, Difference, EpochAsk, EpochSummary,
+    AppUpdate, AtomAnswer, ChangeLabel, ChangeSet, Covered, Difference, EpochAsk, EpochSummary,
     FiredHandler, Phase, Unapproved,
 };
 use lusid_causality::{EpochError, compute_epochs};
@@ -357,7 +360,8 @@ impl Run {
     /// `None` for the whole plan: an atom it leaves out is dropped from
     /// its epoch, which keeps its number. `writes` says whether it is an
     /// apply or a preview. Returns the run at its start and the effects
-    /// that open it.
+    /// that open it: what the run covers, where that is a part of the
+    /// plan, then the first epoch's probes.
     pub(crate) fn start<F>(
         tree: PlanTree<Atom>,
         mut epochs: Vec<Vec<(usize, Resource)>>,
@@ -407,6 +411,10 @@ impl Run {
             stage: Stage::Ended,
         };
         let mut effects = Vec::new();
+        if let Some(cover) = &run.cover {
+            let covered = run.covered(cover);
+            effects.push(Effect::Emit(AppUpdate::RunCovers { covered }));
+        }
         run.begin_epoch(0, &mut effects);
         run.debug_assert_end_is_said(false, &effects);
         (run, effects)
@@ -546,6 +554,23 @@ impl Run {
     /// event names the atom by.
     fn key_of(&self, atom: usize) -> AtomKey {
         self.atom_at(atom).key.clone()
+    }
+
+    /// The atoms of `cover`, as the event that opens the run names them:
+    /// each by its key, in the order of the keys, so that two runs of one
+    /// plan and one selection write the same line.
+    fn covered(&self, cover: &Selected) -> Vec<Covered> {
+        let named = cover.named().iter().map(|&atom| (atom, false));
+        let pulled_in = cover.pulled_in().iter().map(|&atom| (atom, true));
+        let mut covered: Vec<Covered> = named
+            .chain(pulled_in)
+            .map(|(atom, pulled_in)| Covered {
+                atom: self.key_of(atom),
+                pulled_in,
+            })
+            .collect();
+        covered.sort_by(|a, b| a.atom.cmp(&b.atom));
+        covered
     }
 
     /// `answer`, a preview's answer for the atom at `atom`, marked as
@@ -1447,6 +1472,13 @@ mod tests {
 
     fn sent(event: &AppUpdate) -> String {
         match event {
+            AppUpdate::RunCovers { covered } => {
+                let atoms = covered.iter().map(|entry| {
+                    let pulled_in = if entry.pulled_in { " (pulled in)" } else { "" };
+                    format!("{}{pulled_in}", entry.atom)
+                });
+                format!("RunCovers: {}", atoms.collect::<Vec<_>>().join(", "))
+            }
             AppUpdate::ResourceStatesNodeStart { atom } => {
                 format!("ResourceStatesNodeStart {atom}")
             }
@@ -3180,6 +3212,33 @@ mod tests {
             .map(|fired| fired.item.to_string())
             .collect();
         assert_eq!(fired, ["a", "c"]);
+    }
+
+    /// A selection of `c` covers `/c` and `/a`, which it requires. The run
+    /// says so before its first probe, each atom by its key and `/a` as
+    /// pulled in, and names `/b`, which it leaves out, in no event. An
+    /// apply that asks, one held to the change set of that selection and
+    /// a preview all say the same.
+    #[test]
+    fn a_run_of_a_selection_says_which_atoms_it_covers_before_its_first_probe() {
+        let cover = || part_of_two_epochs(&["c"]);
+        let preview = two_epochs_covering(cover(), Writes::Off);
+        let change_set = change_set_of(&stepped_to_its_end(preview, |atom| probed(atom, absent())));
+        let approved = Approved::of(&change_set, &handlers_tree(), Some(&cover()))
+            .expect("the change set is of this plan and this selection");
+
+        for writes in [Writes::Asked, held_to(approved), Writes::Off] {
+            let said = format!("{writes:?}");
+            let (_, opening) = two_epochs_covering(cover(), writes);
+            assert_eq!(
+                told(&opening),
+                [
+                    "RunCovers: file:/a (pulled in), file:/c",
+                    "-> probe, of epoch 0: 2 (ResourceStatesNodeStart file:/a)",
+                ],
+                "{said}"
+            );
+        }
     }
 
     #[test]

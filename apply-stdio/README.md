@@ -37,7 +37,7 @@ The examples below show the `event` alone.
 The first line of every stream is the version:
 
 ```json
-{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":16}}}
+{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":17}}}
 ```
 
 `version` is [`STREAM_VERSION`](src/lib.rs), a whole number. It goes up by
@@ -174,6 +174,26 @@ Outline:
 
    Under `--parse-only` the stream goes from here to the final event (5):
    `lusid-apply` probes no target state and runs no ops.
+
+   `RunCovers { covered }` - what a run of a part of the plan covers, sent
+   once, after `PipelineInfo` and before the first probe:
+
+   ```json
+   {"RunCovers":{"covered":[{"atom":"directory:/srv/www","pulled_in":true},{"atom":"file:/srv/www/motd","pulled_in":false}]}}
+   ```
+
+   - `covered` holds one entry for each atom the run covers, in the order
+     of the keys: its key under `atom`, and `pulled_in`, which is `true`
+     for an atom that no name of the selection names, covered because a
+     selected atom requires it.
+   - Every other atom of the tree is left out: the run neither probes nor
+     changes it, and no later event names it.
+   - An apply or a preview that was given a selection sends it, and so
+     does an apply held to a change set that holds one. `RunStarted` holds
+     the selection's names.
+   - A run of the whole plan sends none. Neither does a run that ends
+     before it has worked the part out, as one whose selection names
+     nothing does.
 4. Per resource epoch, in strict order:
 
    a. **Probe**: per-atom `ResourceStatesNodeStart { atom }` /
@@ -458,6 +478,7 @@ each event's atom up by its key, and refuses, with an `AppViewError`:
   error names the event and the key.
 - `KeyNamesTwoAtoms`: a tree in which one key names two leaves.
 - `NoResourcesTree`: an event that names an atom before the tree.
+- `CoveredTooLate`: a `RunCovers` that comes with an atom past `Planned`, see below.
 
 An arena index is the view's own address for a node of its tree, which the
 TUI keeps its selection by. It is on no line of the stream, and nothing
@@ -474,6 +495,14 @@ it is folded. Both of these are terminal and only reachable from `Probing`:
   is not failed.
 
 A preview's `ChangeSet` ends a probe too. An atom it answers `Unknown` for goes from `Probing` to `Unknown`, which is terminal: no state was read. A change set that answers `Unknown` for an atom in any other state is an invalid transition.
+
+`RunCovers` marks what a run of a part of the plan leaves out. Every atom it does not name goes from `Planned` to `LeftOut`, which is terminal: the run neither probes nor changes it, so it waits for nothing.
+
+- A reader reads that an atom is left out from its leaf, in a live run and in one folded from its record, in an apply and in a preview. No reader works it out from the selection's names or from a change set.
+- The view of a run of the whole plan holds no `LeftOut` leaf.
+- A `RunCovers` comes before the first probe. One that comes with an atom past `Planned`, one it covers or one it leaves out, is refused as `CoveredTooLate`, which names that atom and its state: after a probe has started, or after an earlier `RunCovers` left an atom out.
+- After it, an event that moves an atom that was left out is an invalid transition: the events of a probe, a change and an operation. So is a change set that answers for such an atom, or holds a handler that one fires.
+- The states, changes and operations projections hold no node for a leaf that is left out.
 
 The TUI navigates four per-stage projections (resources / states / changes /
 operations) of the leaf states, built on demand by

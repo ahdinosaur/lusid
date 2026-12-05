@@ -1021,9 +1021,10 @@ impl TuiApp {
     /// The resource epoch the run is in, where `update` names an atom or an
     /// operation of it. `None` for any other event.
     ///
-    /// Two events that name atoms give `None`. Each may name an atom of an
-    /// earlier epoch, and comes after an event that named the epoch the run
-    /// is in:
+    /// `RunCovers` names atoms of every epoch, before the run is in one,
+    /// and gives `None`. So do two events more that name atoms. Each may
+    /// name an atom of an earlier epoch, and comes after an event that
+    /// named the epoch the run is in:
     /// - `ResourceApplyFailed` names each atom that fired a failed
     ///   `on_change` handler, after the failed operation.
     /// - The final event of an operation that failed names the same atoms.
@@ -1053,6 +1054,7 @@ impl TuiApp {
             | AppUpdate::ResourcesStart {}
             | AppUpdate::ResourcesNode { .. }
             | AppUpdate::ResourcesComplete {}
+            | AppUpdate::RunCovers { .. }
             | AppUpdate::EpochReady { .. }
             | AppUpdate::ChangeSet(_)
             | AppUpdate::ResourceApplyFailed { .. }
@@ -1823,7 +1825,7 @@ fn change_set_text(
             plain::counts(change_set)
         )),
     ];
-    if let Some(covers) = plain::covers(change_set, view) {
+    if let Some(covers) = plain::change_set_covers(change_set, view) {
         lines.push(field_line("selection", &covers));
     }
     if let Some((differs, whole)) = since {
@@ -1920,8 +1922,9 @@ fn differing_rows(view: &AppView, approved: &ChangeSet, differs: ChangeSetDiff) 
     for (index, slot) in nodes.iter().enumerate() {
         let approved = match slot {
             Some(ResourcesNode::Leaf { key, .. }) => match atoms.get(key) {
-                Some(Differs::Changed) => Found::of(Some(approved), key)
-                    .map(|found| format!("approved: {}", found.words())),
+                Some(Differs::Changed) => approved
+                    .answer(key)
+                    .map(|answer| format!("approved: {}", Found::Answered(answer).words())),
                 Some(Differs::OnlySecond) => Some("not in the approved change set".to_string()),
                 Some(Differs::OnlyFirst) | None => None,
             },
@@ -2178,29 +2181,30 @@ enum Previewed {
     NotApproved,
 }
 
-/// What a preview found for one atom, as its change set says.
+/// What a run says of one atom beside how far it has taken it: what a
+/// preview found for it, or that the run leaves it out.
 #[derive(Debug, Clone, Copy)]
 enum Found<'a> {
-    /// The change set holds an answer for the atom.
+    /// A preview's change set holds an answer for the atom.
     Answered(&'a AtomAnswer),
 
-    /// The change set is of a selection that does not cover the atom, so
-    /// the atom was not probed.
+    /// The run covers a part of the plan that does not hold the atom, so
+    /// the atom is not probed. A preview and an apply both say so as they
+    /// open, and the fold marks the atom.
     LeftOut,
 }
 
 impl<'a> Found<'a> {
-    /// What `change_set` says of the atom `key` names. `None` with no
-    /// change set: in every run but a preview, and in a preview until its
-    /// change set comes. `None` too for an atom that a change set of the
-    /// whole plan has no answer for: no selection left it out.
-    fn of(change_set: Option<&'a ChangeSet>, key: &AtomKey) -> Option<Self> {
-        let change_set = change_set?;
-        match change_set.answer(key) {
-            Some(answer) => Some(Found::Answered(answer)),
-            None if change_set.selection().is_empty() => None,
-            None => Some(Found::LeftOut),
+    /// What the run says of the atom `key` names, whose leaf the fold
+    /// holds as `state`: that it is left out, where the fold marks it so,
+    /// and else what `change_set` answers for it. `None` for an atom the
+    /// run covers with no change set: in every run but a preview, and in
+    /// a preview until its change set comes.
+    fn of(state: &LeafState, change_set: Option<&'a ChangeSet>, key: &AtomKey) -> Option<Self> {
+        if let LeafState::LeftOut { .. } = state {
+            return Some(Found::LeftOut);
         }
+        change_set?.answer(key).map(Found::Answered)
     }
 
     /// The finding in words, for the atom's row and its detail. A change
@@ -2709,10 +2713,11 @@ struct TreeRow {
     /// because the spec reserves the tag for plan-item rows. Rendered as
     /// `(epoch K)` (1-based) at terminal widths >= 80 cols.
     epoch: Option<usize>,
-    /// What a preview's change set says of the row. For an atom, its
-    /// answer or that it is left out, drawn before the label. For a plan
-    /// item, the handlers that would fire, drawn after it. `None` with no
-    /// change set, and for an item that fires none.
+    /// What the run says of the row beside its badge. For an atom, what a
+    /// preview's change set answers for it, or that the run leaves it out,
+    /// drawn before the label. For a plan item, the handlers that would
+    /// fire, drawn after it. `None` with no change set, but for an atom
+    /// the run leaves out, and for an item whose handlers would not fire.
     found: Option<String>,
 }
 
@@ -2804,7 +2809,7 @@ fn walk_for_rows(
     match slot {
         ResourcesNode::Branch { meta, children } => {
             let label = plan_meta_short_label(meta);
-            let badge = rollup_for_branch(ctx.resources, ctx.change_set, arena_index);
+            let badge = rollup_for_branch(ctx.resources, arena_index);
             let dim = match ctx.filter {
                 Some(f) => !label.to_lowercase().contains(&f.to_lowercase()),
                 None => false,
@@ -2840,8 +2845,8 @@ fn walk_for_rows(
             state: leaf_state,
             ..
         } => {
-            let found = Found::of(ctx.change_set, key);
-            let badge = badge_for_leaf(leaf_state, found);
+            let found = Found::of(leaf_state, ctx.change_set, key);
+            let badge = badge_for_leaf(leaf_state);
             if !ctx.state.show_unchanged && badge == Badge::Ok {
                 return;
             }
@@ -3060,7 +3065,7 @@ fn detail_for_node(
             detail_for_branch(resources, arena_index, meta, fired, palette)
         }
         ResourcesNode::Leaf { key, paths, state } => {
-            let found = Found::of(change_set, key);
+            let found = Found::of(state, change_set, key);
             detail_for_leaf(key, paths, state, found, palette, diff_opts)
         }
     }
@@ -3149,7 +3154,8 @@ fn detail_for_branch(
 /// plan item that declares it, then what the plan asks of it and how far
 /// the run has taken it. The names are the ones the stream and the plain
 /// log give the atom, and hold from run to run. `found` is what a preview's
-/// change set says of the atom, once it is in.
+/// change set says of the atom, once it is in, or that the run leaves the
+/// atom out.
 fn detail_for_leaf(
     key: &AtomKey,
     paths: &[PlanPath],
@@ -3163,7 +3169,9 @@ fn detail_for_leaf(
     lines.push(field_line("key", &key.to_string()));
     let paths: Vec<String> = paths.iter().map(PlanPath::to_string).collect();
     lines.push(field_line("paths", &paths.join(", ")));
-    if let Some(found) = found {
+    // That the run leaves the atom out is no finding of a preview: an
+    // apply says it too, and the atom's status below does for both.
+    if let Some(found @ Found::Answered(_)) = found {
         lines.push(field_line("preview", &found.words()));
     }
     lines.push(blank_line());
@@ -3173,10 +3181,11 @@ fn detail_for_leaf(
     match state {
         LeafState::Planned { .. } => {
             lines.push(blank_line());
-            lines.push(status_line(match found {
-                Some(Found::LeftOut) => "Left out (the selection does not cover it)",
-                _ => "Planned (not started)",
-            }));
+            lines.push(status_line("Planned (not started)"));
+        }
+        LeafState::LeftOut { .. } => {
+            lines.push(blank_line());
+            lines.push(status_line("Left out (the selection does not cover it)"));
         }
         LeafState::Probing { .. } => {
             lines.push(blank_line());
@@ -3445,7 +3454,6 @@ fn build_epochs_rows(
     }
 
     let resources = view.resources.as_ref();
-    let change_set = view.change_set.as_ref();
     let parent_of = resources.map(build_parent_of_resources).unwrap_or_default();
     let plan_item_index = resources.map(build_plan_item_index).unwrap_or_default();
     let latest_epoch_by_branch = resources
@@ -3467,7 +3475,7 @@ fn build_epochs_rows(
         rows.push(EpochsRow {
             cursor: EpochsCursor::EpochHeader { epoch },
             depth: 0,
-            badge: Some(rollup_for_atoms(resources, change_set, &atoms)),
+            badge: Some(rollup_for_atoms(resources, &atoms)),
             label: format_epoch_header(view, epoch, &atoms, &on_change_op_epochs),
             annotation: None,
         });
@@ -3498,8 +3506,7 @@ fn build_epochs_rows(
         // Atoms. The view holds an epoch for an atom of its tree alone, so
         // every index here is a leaf's.
         for arena_index in &atoms {
-            let Some((badge, label)) = atom_badge_and_label(resources, change_set, *arena_index)
-            else {
+            let Some((badge, label)) = atom_badge_and_label(resources, *arena_index) else {
                 debug_assert!(false, "the view holds an epoch for no node but a leaf");
                 continue;
             };
@@ -3790,7 +3797,7 @@ fn detail_for_epochs_cursor(
             };
             match resources.nodes.get(arena_index).and_then(Option::as_ref) {
                 Some(ResourcesNode::Leaf { key, paths, state }) => {
-                    let found = Found::of(view.change_set.as_ref(), key);
+                    let found = Found::of(state, view.change_set.as_ref(), key);
                     detail_for_leaf(key, paths, state, found, palette, diff_opts)
                 }
                 _ => Text::from("(no atom)"),
@@ -4005,12 +4012,11 @@ fn leaf_at(view: &AppView, arena_index: usize) -> Option<&LeafState> {
 /// its key and its paths, in its detail.
 fn atom_badge_and_label(
     resources: Option<&lusid_apply_stdio::ResourcesTree>,
-    change_set: Option<&ChangeSet>,
     arena_index: usize,
 ) -> Option<(Badge, String)> {
     match resources?.nodes.get(arena_index)?.as_ref()? {
-        ResourcesNode::Leaf { key, state, .. } => Some((
-            badge_for_leaf(state, Found::of(change_set, key)),
+        ResourcesNode::Leaf { state, .. } => Some((
+            badge_for_leaf(state),
             state.resource().render().to_plain_string(),
         )),
         ResourcesNode::Branch { .. } => None,
@@ -4019,7 +4025,6 @@ fn atom_badge_and_label(
 
 fn rollup_for_atoms(
     resources: Option<&lusid_apply_stdio::ResourcesTree>,
-    change_set: Option<&ChangeSet>,
     atoms: &[usize],
 ) -> Badge {
     let Some(resources) = resources else {
@@ -4028,10 +4033,10 @@ fn rollup_for_atoms(
     let mut acc = Badge::Ok;
     let mut saw_any = false;
     for &idx in atoms {
-        if let Some(ResourcesNode::Leaf { key, state, .. }) =
+        if let Some(ResourcesNode::Leaf { state, .. }) =
             resources.nodes.get(idx).and_then(Option::as_ref)
         {
-            let b = badge_for_leaf(state, Found::of(change_set, key));
+            let b = badge_for_leaf(state);
             acc = if saw_any { rollup(acc, b) } else { b };
             saw_any = true;
         }
@@ -4316,18 +4321,15 @@ fn is_branch(view: &AppView, arena_index: usize) -> bool {
     )
 }
 
-/// The badge of an atom, from how far the run has taken it and from what
-/// a preview's change set says of it, once that is in.
-fn badge_for_leaf(state: &LeafState, found: Option<Found<'_>>) -> Badge {
-    // An atom the selection leaves out was never probed. Its state is the
-    // one it began in, and it waits for nothing.
-    if let Some(Found::LeftOut) = found {
-        return Badge::LeftOut;
-    }
+/// The badge of an atom, from how far the run has taken it.
+fn badge_for_leaf(state: &LeafState) -> Badge {
     match state {
         // A probe the run's end cut short gave no state: the atom is where
         // one not yet started is.
         LeafState::Planned { .. } | LeafState::ProbeCut { .. } => Badge::Planned,
+        // An atom the run leaves out is never probed, and waits for
+        // nothing.
+        LeafState::LeftOut { .. } => Badge::LeftOut,
         LeafState::Unknown { .. } => Badge::Unknown,
         LeafState::Probing { .. } | LeafState::Probed { .. } => Badge::Running,
         LeafState::NoChange { .. } => Badge::Ok,
@@ -4353,15 +4355,11 @@ fn is_change_target_epochs(row: &EpochsRow) -> bool {
 /// Roll up the badges of every descendant atom under the branch at
 /// `arena_index`. Empty branches (no descendant atoms) report `Ok`; the
 /// rollup precedence in [`palette::rollup`] then composes children.
-fn rollup_for_branch(
-    resources: &lusid_apply_stdio::ResourcesTree,
-    change_set: Option<&ChangeSet>,
-    arena_index: usize,
-) -> Badge {
+fn rollup_for_branch(resources: &lusid_apply_stdio::ResourcesTree, arena_index: usize) -> Badge {
     let mut acc = Badge::Ok;
     let mut saw_any = false;
     let mut visited = HashSet::new();
-    walk_atoms(resources, change_set, arena_index, &mut visited, &mut |b| {
+    walk_atoms(resources, arena_index, &mut visited, &mut |b| {
         acc = if saw_any { rollup(acc, b) } else { b };
         saw_any = true;
     });
@@ -4370,7 +4368,6 @@ fn rollup_for_branch(
 
 fn walk_atoms<F: FnMut(Badge)>(
     resources: &lusid_apply_stdio::ResourcesTree,
-    change_set: Option<&ChangeSet>,
     arena_index: usize,
     visited: &mut HashSet<usize>,
     visit: &mut F,
@@ -4384,12 +4381,10 @@ fn walk_atoms<F: FnMut(Badge)>(
     match slot {
         ResourcesNode::Branch { children, .. } => {
             for &child in children {
-                walk_atoms(resources, change_set, child, visited, visit);
+                walk_atoms(resources, child, visited, visit);
             }
         }
-        ResourcesNode::Leaf { key, state, .. } => {
-            visit(badge_for_leaf(state, Found::of(change_set, key)))
-        }
+        ResourcesNode::Leaf { state, .. } => visit(badge_for_leaf(state)),
     }
 }
 
@@ -4531,8 +4526,8 @@ mod tests {
         let view = view_with_two_branches();
         let resources = view.resources.as_ref().unwrap();
         // Arena: 0=root, 1=alpha, 2=/a/1, 3=/a/2, 4=beta, 5=/b/1
-        assert_eq!(rollup_for_branch(resources, None, 1), Badge::Planned);
-        assert_eq!(rollup_for_branch(resources, None, 0), Badge::Planned);
+        assert_eq!(rollup_for_branch(resources, 1), Badge::Planned);
+        assert_eq!(rollup_for_branch(resources, 0), Badge::Planned);
     }
 
     #[test]
@@ -4541,11 +4536,11 @@ mod tests {
             .update(AppUpdate::ResourceStatesNodeStart { atom: key("/a/1") })
             .unwrap();
         let resources = view.resources.as_ref().unwrap();
-        assert_eq!(rollup_for_branch(resources, None, 1), Badge::Running);
+        assert_eq!(rollup_for_branch(resources, 1), Badge::Running);
         // Sibling branch beta untouched.
-        assert_eq!(rollup_for_branch(resources, None, 4), Badge::Planned);
+        assert_eq!(rollup_for_branch(resources, 4), Badge::Planned);
         // Root inherits Running from alpha.
-        assert_eq!(rollup_for_branch(resources, None, 0), Badge::Running);
+        assert_eq!(rollup_for_branch(resources, 0), Badge::Running);
     }
 
     #[test]
@@ -4580,7 +4575,7 @@ mod tests {
             })
             .unwrap();
         let resources = view.resources.as_ref().unwrap();
-        assert_eq!(rollup_for_branch(resources, None, 1), Badge::Changed);
+        assert_eq!(rollup_for_branch(resources, 1), Badge::Changed);
     }
 
     /// `Failed` on one atom dominates `Ok` on its sibling: rollup precedence
@@ -4640,7 +4635,7 @@ mod tests {
             })
             .unwrap();
         let resources = view.resources.as_ref().unwrap();
-        assert_eq!(rollup_for_branch(resources, None, 1), Badge::Failed);
+        assert_eq!(rollup_for_branch(resources, 1), Badge::Failed);
     }
 
     /// A run that ended on the probe of atom 2, with atom 3 of the same
@@ -4668,16 +4663,10 @@ mod tests {
         let view = view_ended_on_a_failed_probe();
         let resources = view.resources.as_ref().unwrap();
         // Arena: 0=root, 1=alpha, 2=/a/1, 3=/a/2, 4=beta, 5=/b/1
-        assert_eq!(
-            badge_for_leaf(leaf_at(&view, 2).unwrap(), None),
-            Badge::Failed
-        );
-        assert_eq!(
-            badge_for_leaf(leaf_at(&view, 3).unwrap(), None),
-            Badge::Planned
-        );
-        assert_eq!(rollup_for_branch(resources, None, 1), Badge::Failed);
-        assert_eq!(rollup_for_branch(resources, None, 4), Badge::Planned);
+        assert_eq!(badge_for_leaf(leaf_at(&view, 2).unwrap()), Badge::Failed);
+        assert_eq!(badge_for_leaf(leaf_at(&view, 3).unwrap()), Badge::Planned);
+        assert_eq!(rollup_for_branch(resources, 1), Badge::Failed);
+        assert_eq!(rollup_for_branch(resources, 4), Badge::Planned);
     }
 
     #[test]
@@ -7918,35 +7907,37 @@ mod tests {
         assert_eq!(style.fg, Some(Color::Red));
     }
 
-    /// A change set of the whole plan answers every atom. An atom that such
-    /// a change set has no answer for was left out by no selection, so the
-    /// screen does not say that it was.
+    /// That an atom is left out is the fold's word, which the run says as
+    /// it opens, with a change set or with none. An atom that a change set
+    /// has no answer for is not called left out for that.
     #[test]
-    fn an_atom_a_change_set_of_the_whole_plan_does_not_answer_is_not_called_left_out() {
+    fn an_atom_is_called_left_out_where_the_fold_marks_it_and_nowhere_else() {
         let answers = vec![AtomAnswer::new(&atom_of("/a"), false, None)];
-        let whole = ChangeSet::new(answers.clone(), Vec::new());
-        assert!(Found::of(Some(&whole), &key("/b")).is_none());
-        assert!(matches!(
-            Found::of(Some(&whole), &key("/a")),
-            Some(Found::Answered(_))
-        ));
-
         let selection = vec!["alpha".parse().expect("a path")];
         let part = ChangeSet::of_selection(selection, answers, Vec::new());
+        let resource = atom_of("/b").resource;
+        let planned = LeafState::Planned {
+            resource: resource.clone(),
+        };
+        let left_out = LeafState::LeftOut { resource };
+
+        assert!(Found::of(&planned, Some(&part), &key("/b")).is_none());
         assert!(matches!(
-            Found::of(Some(&part), &key("/b")),
-            Some(Found::LeftOut)
+            Found::of(&planned, Some(&part), &key("/a")),
+            Some(Found::Answered(_))
         ));
+        for change_set in [Some(&part), None] {
+            assert!(matches!(
+                Found::of(&left_out, change_set, &key("/b")),
+                Some(Found::LeftOut)
+            ));
+        }
     }
 
-    /// The preview of a selection covers a part of the plan: the atoms its
-    /// names name and those pulled in for them. An atom it leaves out is
-    /// never probed. Once the change set is in, its row says that it is
-    /// left out, and so does its detail: it is not shown as one that waits
-    /// for its probe.
-    #[test]
-    fn an_atom_the_selection_leaves_out_is_shown_as_left_out() {
-        let tree = PlanTree::Branch {
+    /// The plan of the tests of a selection: the item `alpha` and its two
+    /// files, and `beta` and `gamma`, of one file each.
+    fn parts_tree() -> PlanTree<Atom> {
+        PlanTree::Branch {
             meta: PlanMeta::default(),
             children: vec![
                 item_branch(
@@ -7957,42 +7948,117 @@ mod tests {
                 item_branch("beta", Vec::new(), vec![resource_leaf("/b/1")]),
                 item_branch("gamma", Vec::new(), vec![resource_leaf("/c/1")]),
             ],
+        }
+    }
+
+    const PARTS_EPOCHS: [(&str, usize); 4] = [("/a/1", 0), ("/a/2", 0), ("/b/1", 1), ("/c/1", 0)];
+
+    /// The names of a selection of `beta` in [`parts_tree`].
+    fn beta() -> Vec<SelectionName> {
+        vec!["beta".parse().expect("a path")]
+    }
+
+    /// What a run of [`beta`] says it covers, before its first probe:
+    /// `/b/1`, and `/a/1`, which that file requires. It leaves out `/a/2`
+    /// and `/c/1`.
+    fn covers_beta() -> AppUpdate {
+        let covered = |path: &str, pulled_in: bool| lusid_apply_stdio::Covered {
+            atom: key(path),
+            pulled_in,
         };
-        // `beta` is selected, and its file requires `/a/1`.
-        let selection = vec!["beta".parse().expect("a path")];
-        let change_set = ChangeSet::of_selection(
-            selection.clone(),
-            vec![
-                AtomAnswer {
-                    pulled_in: true,
-                    ..AtomAnswer::new(&atom_of("/a/1"), false, None)
-                },
-                AtomAnswer::new(&atom_of("/b/1"), false, Some(write_of("/b/1"))),
-            ],
-            Vec::new(),
+        AppUpdate::RunCovers {
+            covered: vec![covered("/a/1", true), covered("/b/1", false)],
+        }
+    }
+
+    /// The change set of a preview of [`beta`]: `/a/1` stands, and `/b/1`
+    /// would be written.
+    fn beta_change_set() -> ChangeSet {
+        let a = AtomAnswer {
+            pulled_in: true,
+            ..AtomAnswer::new(&atom_of("/a/1"), false, None)
+        };
+        let b = AtomAnswer::new(&atom_of("/b/1"), false, Some(write_of("/b/1")));
+        ChangeSet::of_selection(beta(), vec![a, b], Vec::new())
+    }
+
+    /// `screen` shows each atom that a run of [`beta`] leaves out as left
+    /// out, and neither such an atom nor an item that holds no other as
+    /// one that waits. `said` is which screen it is.
+    fn assert_shows_what_beta_leaves_out(screen: &str, said: &str) {
+        let waiting = Badge::Planned.glyph();
+        for left_out in ["FilePresent(/a/2)", "FilePresent(/c/1)"] {
+            let row = row_of(screen, left_out);
+            assert!(
+                row.contains("left out"),
+                "{said}: {left_out} is left out: {row}"
+            );
+            assert!(
+                !row.contains(waiting),
+                "{said}: {left_out} does not wait: {row}"
+            );
+        }
+        let item = row_of(screen, "▼ gamma");
+        assert!(
+            !item.contains(waiting),
+            "{said}: gamma does not wait: {item}"
         );
-        let epochs = [("/a/1", 0), ("/a/2", 0), ("/b/1", 1), ("/c/1", 0)];
-        let mut events = preview_begins(selection, tree, epochs);
+    }
+
+    /// Go to `/a/2`, which a run of [`beta`] leaves out, and return the
+    /// screen: its detail says that the atom is left out, and why. `said`
+    /// is which screen it is.
+    fn detail_of_an_atom_beta_leaves_out(app: &mut TuiApp, said: &str) -> String {
+        app.follow = false;
+        app.tree.selected = app.app_view.index_of_atom(&key("/a/2"));
+        let screen = draw_screen(app);
+        assert!(
+            screen.contains("Left out (the selection does not cover it)"),
+            "{said}: the atom's detail:\n{screen}"
+        );
+        assert!(
+            !screen.contains("Planned (not started)"),
+            "{said}:\n{screen}"
+        );
+        screen
+    }
+
+    /// The preview of a selection covers a part of the plan: the atoms its
+    /// names name and those pulled in for them. An atom it leaves out is
+    /// never probed. Its row says that it is left out, and so does its
+    /// detail: it is not shown as one that waits for its probe. The run
+    /// says what it covers as it opens, so the screen shows this before
+    /// the change set is in, as it would for a preview that fails and
+    /// sends none.
+    #[test]
+    fn an_atom_the_selection_leaves_out_is_shown_as_left_out() {
+        let mut events = preview_begins(beta(), parts_tree(), PARTS_EPOCHS);
+        events.push(covers_beta());
         events.extend(probed("/a/1", None));
         events.extend(probed("/b/1", Some(write_of("/b/1"))));
-        events.extend(preview_ends(change_set));
+        events.extend(preview_ends(beta_change_set()));
+        let lines = stream_of(events);
+        let (probes, change_set_and_end) = lines.split_at(lines.len() - 2);
 
-        let mut app = app_after_preview(events);
+        let mut app = TuiApp::new("preview web".into());
+        for line in probes {
+            app.read_line(line).expect("the line is folded");
+        }
+        let screen = draw_screen(&mut app);
+        assert_shows_what_beta_leaves_out(&screen, "before the change set");
+
+        for line in change_set_and_end {
+            app.read_line(line).expect("the line is folded");
+        }
+        app.end_stream().expect("the stream holds its final event");
+        app.child_exited = true;
         let screen = draw_screen(&mut app);
 
         assert!(
             screen.contains("selection: beta: 1 atom(s) selected and 1 pulled in, of the plan's 4"),
             "what the selection covers:\n{screen}"
         );
-        let waiting = Badge::Planned.glyph();
-        for left_out in ["FilePresent(/a/2)", "FilePresent(/c/1)"] {
-            let row = row_of(&screen, left_out);
-            assert!(row.contains("left out"), "{left_out} is left out: {row}");
-            assert!(!row.contains(waiting), "{left_out} does not wait: {row}");
-        }
-        // An item none of whose atoms is covered does not wait either.
-        let item = row_of(&screen, "▼ gamma");
-        assert!(!item.contains(waiting), "gamma does not wait: {item}");
+        assert_shows_what_beta_leaves_out(&screen, "after the preview");
         // An atom that is covered says how.
         let pulled_in = row_of(&screen, "FilePresent(/a/1)");
         assert!(
@@ -8002,17 +8068,64 @@ mod tests {
         let selected = row_of(&screen, "FilePresent(/b/1)");
         assert!(selected.contains("would change: added"), "{selected}");
 
-        app.tree.selected = app.app_view.index_of_atom(&key("/a/2"));
+        detail_of_an_atom_beta_leaves_out(&mut app, "after the preview");
+    }
+
+    /// What an apply of [`beta`] sends after its opening: `/a/1` stands,
+    /// and `/b/1` is written. The last five lines are the write and the
+    /// final event.
+    fn beta_apply() -> Vec<String> {
+        let mut events = run_begins(RunKind::Apply, beta(), parts_tree(), PARTS_EPOCHS);
+        events.push(covers_beta());
+        events.extend(probed("/a/1", None));
+        events.extend(probed("/b/1", Some(write_of("/b/1"))));
+        events.extend([
+            AppUpdate::OperationsApplyEpochAdded {
+                epoch_index: 0,
+                resource_epoch: 1,
+                phase: Phase::Change,
+                operations: vec![command_op("write")],
+            },
+            AppUpdate::OperationApplyStart { index: (0, 0) },
+            AppUpdate::OperationApplyComplete {
+                index: (0, 0),
+                error: None,
+            },
+            AppUpdate::RunEnded(RunEnding::Succeeded { had_changes: true }),
+        ]);
+        stream_of(events)
+    }
+
+    /// An apply of a selection says which atoms it covers before its first
+    /// probe. Its screen shows each other atom as left out, never as one
+    /// that waits for its probe: in the middle of the run, and after its
+    /// final event. The atom's detail says so too, with no word of a
+    /// preview, since an apply's screen holds none.
+    #[test]
+    fn an_apply_of_a_selection_shows_an_atom_it_leaves_out_as_left_out_while_it_runs_and_after() {
+        let lines = beta_apply();
+        // The run is in its second epoch, with the write of `/b/1` out.
+        let (so_far, rest) = lines.split_at(lines.len() - 2);
+
+        let mut app = TuiApp::new("apply web".into());
+        for line in so_far {
+            app.read_line(line).expect("the line is folded");
+        }
         let screen = draw_screen(&mut app);
-        assert!(
-            screen.contains("preview: left out"),
-            "the atom's detail:\n{screen}"
-        );
-        assert!(
-            screen.contains("Left out (the selection does not cover it)"),
-            "the atom's detail:\n{screen}"
-        );
-        assert!(!screen.contains("Planned (not started)"), "{screen}");
+        assert!(screen.contains("applying"), "the header:\n{screen}");
+        assert_shows_what_beta_leaves_out(&screen, "in the middle of the run");
+        let detail = detail_of_an_atom_beta_leaves_out(&mut app, "in the middle of the run");
+        assert!(!detail.contains("preview"), "no preview:\n{detail}");
+
+        for line in rest {
+            app.read_line(line).expect("the line is folded");
+        }
+        app.end_stream().expect("the stream holds its final event");
+        app.child_exited = true;
+        let screen = draw_screen(&mut app);
+        assert!(screen.contains("complete"), "the header:\n{screen}");
+        assert_shows_what_beta_leaves_out(&screen, "after the final event");
+        detail_of_an_atom_beta_leaves_out(&mut app, "after the final event");
     }
 
     /// Ctrl-C ends the terminal UI, as `q` does. The terminal is in raw
@@ -8223,6 +8336,57 @@ mod tests {
         assert!(shown.contains("complete"), "the header:\n{shown}");
         assert!(!shown.contains("preview"), "no preview:\n{shown}");
         assert!(!shown.contains("Apply this"), "no ask:\n{shown}");
+    }
+
+    /// `lusid apply` on a terminal with a selection holds its apply to the
+    /// change set of the preview, which holds the selection. That apply
+    /// says what it covers as any run of a part does, so its screen shows
+    /// each atom the selection leaves out as left out, in the middle of
+    /// the run and after its final event, as the preview's screen did.
+    #[tokio::test]
+    async fn an_apply_held_to_a_selection_s_change_set_shows_an_atom_it_leaves_out_as_left_out() {
+        let change_set = beta_change_set();
+        let digest = change_set.digest().to_string();
+        let mut started = Vec::new();
+        let mut screens = Vec::new();
+
+        let run = async |mode: Mode, screen: &mut Screen| {
+            if let Mode::Preview { .. } = mode {
+                let mut events = preview_begins(beta(), parts_tree(), PARTS_EPOCHS);
+                events.push(covers_beta());
+                events.extend(probed("/a/1", None));
+                events.extend(probed("/b/1", Some(write_of("/b/1"))));
+                events.extend(preview_ends(change_set.clone()));
+                read(screen, "preview web", &stream_of(events));
+                worker_ends(screen);
+                screens.push(("the preview", draw_screen(&mut screen.app)));
+                assert!(press(screen, KeyCode::Char('y')), "a yes leaves the screen");
+            } else {
+                let lines = beta_apply();
+                let (so_far, rest) = lines.split_at(lines.len() - 2);
+                read(screen, "apply web", so_far);
+                screens.push(("the apply, in the middle", draw_screen(&mut screen.app)));
+                read(screen, "apply web", rest);
+                worker_ends(screen);
+                screens.push(("the apply, ended", draw_screen(&mut screen.app)));
+            }
+            started.push(mode);
+            Ok(())
+        };
+        preview_then_apply(beta(), run)
+            .await
+            .expect("the apply succeeded");
+
+        let [_, apply] = &started[..] else {
+            panic!("a preview, then an apply: {started:?}");
+        };
+        assert!(is_held_to(apply, &digest), "{apply:?}");
+        assert_eq!(screens.len(), 3);
+        for (said, screen) in &screens {
+            assert_shows_what_beta_leaves_out(screen, said);
+        }
+        let (_, ended) = &screens[2];
+        assert!(ended.contains("complete"), "the header:\n{ended}");
     }
 
     /// A no starts no apply, and neither does leaving the screen with no

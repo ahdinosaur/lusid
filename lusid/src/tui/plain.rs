@@ -11,8 +11,8 @@ use std::future::Future;
 use std::pin::Pin;
 
 use lusid_apply_stdio::{
-    Answer, AppUpdate, AppView, ChangeKind, ChangeSet, FiredHandler, LeafState, Phase, RunEnding,
-    RunErrorKind, StreamError, StreamReader, Unapproved,
+    Answer, AppUpdate, AppView, ChangeKind, ChangeSet, Covered, FiredHandler, LeafState, Phase,
+    RunEnding, RunErrorKind, StreamError, StreamReader, Unapproved,
 };
 use lusid_plan::SelectionName;
 use lusid_render::Render;
@@ -126,7 +126,8 @@ where
 /// intentionally suppresses
 /// (`ResourcesStart`/`ResourcesComplete` only bracket the single tree event,
 /// `StreamVersion` is the reader's to check, and `RunStarted` says what the
-/// run is, which the final event's line reads from the view).
+/// run is, which the `[selection]` line and the final event's line read
+/// from the view).
 ///
 /// An event names an atom by its key, and so does its line. `app` is the
 /// *pre-fold* view, used to put the atom's `resource` label after the key,
@@ -151,6 +152,7 @@ pub(crate) fn digest(update: &AppUpdate, app: &AppView) -> Option<String> {
         } => Some(format!(
             "scheduled {resource_epochs_total} resource epoch(s)"
         )),
+        AppUpdate::RunCovers { covered } => Some(format!("[selection] {}", covers(covered, app))),
         AppUpdate::ResourceStatesNodeStart { atom } => {
             Some(format!("[probe] {}", atom_name(app, atom)))
         }
@@ -247,20 +249,18 @@ pub(crate) fn digest(update: &AppUpdate, app: &AppView) -> Option<String> {
 /// item's path, its operations as the plan declares them, and the atoms
 /// whose change fires them, each named as every line names one.
 ///
-/// The change set of a selection counts the atoms it covers, and has a
-/// `[selection]` line after its first: the selection's names, how many
-/// atoms they name, how many were pulled in, and how many atoms the plan
-/// has. `pulled in` then marks the line of each atom that no name names,
-/// which is covered because a selected atom requires it, and such an atom
-/// that would not change has a `[pulled in]` line, at its key's place.
+/// The change set of a selection counts the atoms it covers. What that
+/// part is, the run's `[selection]` line said before its first probe
+/// ([`covers`]). `pulled in` here marks the line of each atom that no name
+/// names, which is covered because a selected atom requires it, and such
+/// an atom that would not change has a `[pulled in]` line, at its key's
+/// place.
 fn change_set_lines(change_set: &ChangeSet, app: &AppView) -> String {
     let mut lines = vec![format!(
         "[change set] {}: {}",
         change_set.digest(),
         counts(change_set)
     )];
-    let covers = covers(change_set, app);
-    lines.extend(covers.map(|covers| format!("[selection] {covers}")));
     for answer in change_set.answers() {
         let (kind, change) = match &answer.answer {
             Answer::NoChange {} => {
@@ -328,27 +328,56 @@ pub(super) fn counts(change_set: &ChangeSet) -> String {
     )
 }
 
-/// What the change set of a selection covers, as its `[selection]` line
-/// says it, and as the terminal UI does: the selection's names, how many
-/// atoms they name, how many were pulled in, and how many atoms the plan
-/// has. `None` for a change set of the whole plan.
-pub(super) fn covers(change_set: &ChangeSet, app: &AppView) -> Option<String> {
+/// What a run of a part of the plan covers, as its `[selection]` line
+/// says it. A run says which atoms it covers, `covered`, before its first
+/// probe, an apply as a preview does, and the names of its selection as it
+/// begins, which `app` holds. So the line stands in the log of a run that
+/// fails later, and no atom that is left out has a line after it.
+fn covers(covered: &[Covered], app: &AppView) -> String {
+    let names = match &app.started {
+        Some(start) => names_of(&start.selection),
+        // The worker says what a run is before it reads the plan, so a
+        // stream with no such line is not one it wrote, and the line says
+        // what it lacks.
+        None => "names not given".to_owned(),
+    };
+    let pulled_in = covered.iter().filter(|entry| entry.pulled_in).count();
+    part_covered(&names, covered.len(), pulled_in, app)
+}
+
+/// The names of a selection, as a `[selection]` line lists them.
+fn names_of(selection: &[SelectionName]) -> String {
+    let names: Vec<String> = selection.iter().map(SelectionName::to_string).collect();
+    names.join(", ")
+}
+
+/// What the change set of a selection covers, in the words of the plain
+/// log's `[selection]` line, for the terminal UI's pane of a change set.
+/// `None` for a change set of the whole plan.
+pub(super) fn change_set_covers(change_set: &ChangeSet, app: &AppView) -> Option<String> {
     let selection = change_set.selection();
     if selection.is_empty() {
         return None;
     }
-    let names: Vec<String> = selection.iter().map(SelectionName::to_string).collect();
     let answers = change_set.answers();
     let pulled_in = answers.iter().filter(|answer| answer.pulled_in).count();
+    let names = names_of(selection);
+    Some(part_covered(&names, answers.len(), pulled_in, app))
+}
+
+/// A part of the plan in words: `names`, the names of the selection, how
+/// many atoms they name, how many more were pulled in, and how many atoms
+/// the plan has. `covered` counts every atom of the part, `pulled_in`
+/// among them.
+fn part_covered(names: &str, covered: usize, pulled_in: usize, app: &AppView) -> String {
     let of_the_plan = match &app.resources {
         Some(tree) => format!(", of the plan's {}", tree.leaves().count()),
         None => String::new(),
     };
-    Some(format!(
-        "{}: {} atom(s) selected and {pulled_in} pulled in{of_the_plan}",
-        names.join(", "),
-        answers.len() - pulled_in,
-    ))
+    format!(
+        "{names}: {} atom(s) selected and {pulled_in} pulled in{of_the_plan}",
+        covered - pulled_in,
+    )
 }
 
 /// The kind of a change in a word, as a `[would change]` line and the
@@ -552,8 +581,8 @@ fn count_changed_leaves(app: &AppView) -> usize {
 mod tests {
     use super::*;
     use lusid_apply_stdio::{
-        AppUpdate, AtomAnswer, ChangeSet, Difference, FiredHandler, RunError, RunKind, RunName,
-        RunStart, SourcePosition, SourceSpan,
+        AppUpdate, AtomAnswer, ChangeSet, Covered, Difference, FiredHandler, RunError, RunKind,
+        RunName, RunStart, SourcePosition, SourceSpan,
     };
     use lusid_operation::Operation;
     use lusid_operation::operations::file::FilePath;
@@ -797,10 +826,61 @@ mod tests {
         );
     }
 
-    /// The change set of a selection says what was selected and marks
-    /// each atom that was pulled in, one that would not change included.
+    /// A run of a part of the plan says what it covers before its first
+    /// probe, and its line names the selection, as the run said it when it
+    /// began, and counts the atoms the names name, those pulled in and
+    /// those of the plan. An apply's line is a preview's.
     #[test]
-    fn digest_change_set_of_a_selection_gives_its_names_and_marks_what_was_pulled_in() {
+    fn digest_what_a_run_covers_names_the_selection_and_counts_what_it_covers() {
+        let tree = PlanTree::Branch {
+            meta: PlanMeta::default(),
+            children: ["/a", "/b", "/c", "/d"].map(resource_leaf).into(),
+        };
+        let covered = |path: &str, pulled_in: bool| Covered {
+            atom: key(path),
+            pulled_in,
+        };
+        let covers = AppUpdate::RunCovers {
+            covered: vec![
+                covered("/a", true),
+                covered("/b", true),
+                covered("/c", false),
+            ],
+        };
+        for kind in [RunKind::Apply, RunKind::Preview] {
+            let run = RunName::new("2026-12-06T02:36:43Z".parse().unwrap(), kind);
+            let selection = vec![
+                SelectionName::Key(key("/c")),
+                "web".parse().expect("a path"),
+            ];
+            let app = folded(vec![
+                AppUpdate::RunStarted(RunStart::new(run, "plan.lusid".to_owned(), selection)),
+                AppUpdate::ResourcesStart {},
+                AppUpdate::ResourcesNode { tree: tree.clone() },
+            ]);
+
+            assert_eq!(
+                digest(&covers, &app).as_deref(),
+                Some(
+                    "[selection] file:/c, web: 1 atom(s) selected and 2 pulled in, of the plan's 4"
+                ),
+                "{kind:?}"
+            );
+        }
+
+        // A stream that did not say what its run is gave no names, and
+        // the line says so.
+        assert_eq!(
+            digest(&covers, &AppView::default()).as_deref(),
+            Some("[selection] names not given: 1 atom(s) selected and 2 pulled in")
+        );
+    }
+
+    /// The change set of a selection marks each atom that was pulled in,
+    /// one that would not change included. What was selected is the word
+    /// of the run's `[selection]` line, before its first probe.
+    #[test]
+    fn digest_change_set_of_a_selection_marks_what_was_pulled_in() {
         let pulled_in = |answer: AtomAnswer| AtomAnswer {
             pulled_in: true,
             ..answer
@@ -836,7 +916,6 @@ mod tests {
                     "[change set] {digest_of_set}: 2 of 3 atom(s) would change, 0 handler(s) would fire"
                 )
                 .as_str(),
-                "[selection] file:/c, web: 1 atom(s) selected and 2 pulled in, of the plan's 4",
                 "[would change] file:/a FilePresent(/a): added, pulled in: Apt::Install(nginx)",
                 "[pulled in] file:/b FilePresent(/b): would not change",
                 "[would change] file:/c FilePresent(/c): added, follows a change: Apt::Install(nginx)",

@@ -33,6 +33,7 @@ What the TUI draws of any run, a preview's or an apply's:
 - The header's `epoch K/N` of a failed run is the epoch it failed in: that of the atom or the operation the stream last named at work before the final event, in a probe, a change or an operation. The atoms a failed operation was run for are named after it, and may be of an earlier epoch, as the atom that fired a handler is, so they do not move the label. A run that failed before it named one keeps the label it had.
 - The detail of a plan item lists each atom it declares. An atom that several items declare stands once in the tree, under the first of them, and is listed in the detail of each.
 - An entry of `requires` that is a key reads as the key, as `apt:curl`.
+- An atom that a run of a selection leaves out reads `left out` on its row, with a badge of its own, and its detail says why. The fold marks such an atom (`LeafState::LeftOut`) from the event that says what the run covers, which the worker sends before its first probe. So the TUI reads it from the atom's leaf and from no change set: it shows in an apply as in a preview, before a preview's change set is in, and in a preview that fails and sends none.
 - An apply held to a change set that stopped short of it has a pane above the pages that says why: `Stop` reads the three endings a fresh preview mends off the final event, a change set that was refused, an epoch that is not as approved and a run that needs approval. It holds the worker's reason for the first, and for the other two each difference as `Unapproved` writes it, with one line more under a difference on an answer that was no prediction. The pane is sized to hold its whole text (`wrapped_rows`), and where the differences do not all fit half of the screen it names as many as fit and counts the rest.
 - While the worker asks, the same pane holds what the ask is about, read off `EpochReady` alone (`ask_text`): each change by its atom's key, and each handler a yes approves by its item's path, with its operations and the atoms that fire it. The summary's `ask` says which ask it is. The ask about a change the preview could not know says first that the run is held to an approved change set, and that the rest of the epoch is as approved. The pane fits half of the screen as a stop's does (`fit_items`), and counts what it does not name, the changes the worker left out of the summary among them.
 
@@ -40,8 +41,8 @@ What the TUI draws of any run, a preview's or an apply's:
 
 The TUI draws a preview on the pages it draws an apply on. What it adds, it reads from the change set the fold keeps (`AppView::change_set`), so it is there once the preview's last event before the final one is folded:
 
-- A pane above the pages: the digest, the counts, that nothing was changed, and what a selection covers. The counts and the selection are the plain log's words (`counts` and `covers` in [`src/tui/plain.rs`](./src/tui/plain.rs)).
-- An atom's answer before its label on its row of the tree, and in its detail. An atom the change set has no answer for is one its selection leaves out, and is shown as `left out`, with a badge of its own.
+- A pane above the pages: the digest, the counts, that nothing was changed, and what a selection covers. The counts and the selection are the plain log's words (`counts` and `change_set_covers` in [`src/tui/plain.rs`](./src/tui/plain.rs)).
+- An atom's answer before its label on its row of the tree, and in its detail.
 - `would fire`, with the operations, on the row of each plan item whose handlers would fire.
 - The header reads `preview ended`, with how many atoms would change and how many are unknown.
 - When the change set comes, follow-mode ends and the selection goes back to the top of the tree.

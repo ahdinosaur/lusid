@@ -33,6 +33,9 @@
 //!    the path of each. No synthetic nodes for `on_change`
 //!    handlers (those fire in the `OnChange` phase and appear only in the
 //!    apply pane).
+//!    A run of a part of the plan then says which atoms it covers,
+//!    [`AppUpdate::RunCovers`], before its first probe. It sends no event
+//!    more for an atom it leaves out.
 //! 3. Per resource epoch (in causality order):
 //!    - state probe events for atoms in this epoch,
 //!    - change events,
@@ -117,7 +120,7 @@ pub use unapproved::{Difference, Unapproved};
 /// before would misread or refuse: an event added, or an event or a field
 /// renamed, removed or given another meaning. A [`StreamReader`] refuses an
 /// event it does not know, and skips a field it does not know.
-pub const STREAM_VERSION: u32 = 16;
+pub const STREAM_VERSION: u32 = 17;
 
 /// One line of the stream: an event, its place in the run's stream, and
 /// when it was written.
@@ -243,6 +246,21 @@ pub enum AppUpdate {
         tree: PlanTree<Atom>,
     },
     ResourcesComplete {},
+
+    /// The part of the plan the run covers: each atom its selection
+    /// names, and each atom pulled in because one of those requires it,
+    /// in the order of the keys. Every other atom of the tree is left out,
+    /// and no later event names one.
+    ///
+    /// A run that covers a part alone sends it once, after `PipelineInfo`
+    /// and before its first probe: an apply or a preview that was given a
+    /// selection, and an apply held to a change set that holds one. A run
+    /// of the whole plan sends none, and neither does a run that ends
+    /// before it has worked the part out.
+    /// [`AppUpdate::RunStarted`] holds the selection's names.
+    RunCovers {
+        covered: Vec<Covered>,
+    },
 
     /// Per-leaf state-probe lifecycle events. `Start` fires when the probe
     /// future is dispatched; `Complete` fires when it resolves. `atom` is
@@ -592,6 +610,17 @@ pub enum EpochAsk {
     Unknown,
 }
 
+/// One atom that a run of a part of the plan covers: an entry of
+/// [`AppUpdate::RunCovers`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Covered {
+    /// The atom's key.
+    pub atom: AtomKey,
+    /// Whether the run covers the atom only because a selected atom
+    /// requires it: no name of the selection names it.
+    pub pulled_in: bool,
+}
+
 /// Which phase of a resource epoch an [`AppUpdate::OperationsApplyEpochAdded`]
 /// belongs to. `Change` is the change ops produced by the epoch's atoms;
 /// `OnChange` is the `on_change` handlers fired after `Change` completes for
@@ -642,11 +671,17 @@ impl OperationView {
 ///
 /// ```text
 /// Planned -> Probing -> Probed -> NoChange   (terminal)
-///                  |         \-> Changed { ops: None } -> Changed { ops: Some } -> Failed   (terminal)
-///                  |-> Unknown       (terminal)
-///                  |-> ProbeFailed   (terminal)
-///                  \-> ProbeCut      (terminal)
+///       |          |         \-> Changed { ops: None } -> Changed { ops: Some } -> Failed   (terminal)
+///       |          |-> Unknown       (terminal)
+///       |          |-> ProbeFailed   (terminal)
+///       |          \-> ProbeCut      (terminal)
+///       \-> LeftOut   (terminal)
 /// ```
+///
+/// An atom that a run of a part of the plan leaves out has no event of
+/// its own. [`AppUpdate::RunCovers`] names the atoms the run covers, and
+/// moves every other atom from `Planned` to `LeftOut`. It comes before any
+/// probe, so it is refused where an atom is past `Planned`.
 ///
 /// An atom that cannot be probed yet has no event of its own either. A
 /// preview's [`AppUpdate::ChangeSet`] answers unknown for it, and that
@@ -716,6 +751,12 @@ pub enum LeafState {
     Unknown {
         resource: Resource,
     },
+    /// The run covers a part of the plan, and the atom is not of it: no
+    /// name of the selection names it, and no selected atom requires it.
+    /// The run neither probes nor changes it, so it waits for nothing.
+    LeftOut {
+        resource: Resource,
+    },
 }
 
 impl LeafState {
@@ -732,6 +773,7 @@ impl LeafState {
             LeafState::ProbeFailed { .. } => "ProbeFailed",
             LeafState::ProbeCut { .. } => "ProbeCut",
             LeafState::Unknown { .. } => "Unknown",
+            LeafState::LeftOut { .. } => "LeftOut",
         }
     }
 
@@ -745,7 +787,8 @@ impl LeafState {
             | LeafState::Failed { resource, .. }
             | LeafState::ProbeFailed { resource, .. }
             | LeafState::ProbeCut { resource }
-            | LeafState::Unknown { resource } => resource,
+            | LeafState::Unknown { resource }
+            | LeafState::LeftOut { resource } => resource,
         }
     }
 }
@@ -1059,6 +1102,15 @@ pub enum AppViewError {
         state: &'static str,
     },
 
+    /// What a run covers came after one of its probes had started, or
+    /// after an earlier [`AppUpdate::RunCovers`] had left an atom out.
+    /// `atom` is an atom that is past `Planned`, which the event may cover
+    /// or leave out.
+    #[error(
+        "event RunCovers came with the atom {atom} in state {state}, and a run says what it covers before its first probe"
+    )]
+    CoveredTooLate { atom: AtomKey, state: &'static str },
+
     /// A key names one atom, so an event that names an atom by its key
     /// would name two.
     #[error("the resources tree holds two atoms of the key {atom}")]
@@ -1101,6 +1153,14 @@ impl AppView {
                 self.resources = Some(build_resources_tree(tree)?);
             }
             ResourcesComplete {} => {}
+
+            RunCovers { covered } => {
+                let kept = covered
+                    .iter()
+                    .map(|entry| self.leaf_index("RunCovers", &entry.atom))
+                    .collect::<Result<HashSet<usize>, AppViewError>>()?;
+                self.leave_out_all_but(&kept)?;
+            }
 
             ResourceStatesNodeStart { atom } => {
                 self.transition_leaf("ResourceStatesNodeStart", &atom, |state| match state {
@@ -1246,6 +1306,15 @@ impl AppView {
                 let answered = change_set.answers().iter().map(|answer| &answer.atom);
                 for atom in answered.chain(fired_by) {
                     self.leaf_index("ChangeSet", atom)?;
+                    // A change set holds the part of the plan its run
+                    // covers, and nothing of an atom the run left out.
+                    if let Some(state @ LeafState::LeftOut { .. }) = self.state_of_atom(atom) {
+                        return Err(AppViewError::InvalidLeafTransition {
+                            event: "ChangeSet",
+                            atom: atom.clone(),
+                            state: state.name(),
+                        });
+                    }
                 }
                 // An unknown answer is how the probe of its atom ended.
                 for answer in change_set.answers().iter().filter(|a| a.is_unknown()) {
@@ -1335,6 +1404,35 @@ impl AppView {
             state: name,
         })?;
         *state = next;
+        Ok(())
+    }
+
+    /// Move every leaf that is not at one of `kept`, the arena indices of
+    /// the atoms the run covers, from `Planned` to `LeftOut`. The run says
+    /// what it covers before its first probe, so every leaf is `Planned`
+    /// by then, and one that is not is refused. With no tree there is no
+    /// leaf to mark: an event that names an atom before the tree is
+    /// refused where its atoms are looked up.
+    fn leave_out_all_but(&mut self, kept: &HashSet<usize>) -> Result<(), AppViewError> {
+        let Some(resources) = self.resources.as_mut() else {
+            return Ok(());
+        };
+        for (index, node) in resources.nodes.iter_mut().enumerate() {
+            let Some(ResourcesNode::Leaf { key, state, .. }) = node else {
+                continue;
+            };
+            let LeafState::Planned { resource } = state else {
+                return Err(AppViewError::CoveredTooLate {
+                    atom: key.clone(),
+                    state: state.name(),
+                });
+            };
+            if !kept.contains(&index) {
+                *state = LeafState::LeftOut {
+                    resource: resource.clone(),
+                };
+            }
+        }
         Ok(())
     }
 
@@ -1482,7 +1580,8 @@ impl AppView {
                 // alone, which returned `Done` above.
                 LeafState::Planned { .. }
                 | LeafState::ProbeFailed { .. }
-                | LeafState::ProbeCut { .. } => {}
+                | LeafState::ProbeCut { .. }
+                | LeafState::LeftOut { .. } => {}
             }
         }
         if has_ops {
@@ -1507,10 +1606,12 @@ impl AppView {
 
     /// Project per-leaf probe progress: `NotStarted` -> `Started` -> the
     /// probed state value. A probe that failed, was cut short or cannot be
-    /// made yet read no state, and is `NotStarted` again.
+    /// made yet read no state, and is `NotStarted` again. A leaf the run
+    /// leaves out is pruned: no probe of it is to come.
     pub fn resource_states_view(&self) -> Option<ProjectedTree<ResourceState>> {
         let tree = self.resources.as_ref()?;
         Some(project(tree, |state| match state {
+            LeafState::LeftOut { .. } => None,
             LeafState::Planned { .. }
             | LeafState::ProbeFailed { .. }
             | LeafState::ProbeCut { .. }
@@ -1523,8 +1624,9 @@ impl AppView {
         }))
     }
 
-    /// Project per-leaf computed changes. `NoChange` leaves are pruned;
-    /// pre-resolution leaves render `NotStarted`.
+    /// Project per-leaf computed changes. `NoChange` leaves are pruned, and
+    /// so are those the run leaves out; pre-resolution leaves render
+    /// `NotStarted`.
     pub fn resource_changes_view(&self) -> Option<ProjectedTree<ResourceChange>> {
         let tree = self.resources.as_ref()?;
         Some(project(tree, |state| match state {
@@ -1534,14 +1636,15 @@ impl AppView {
             | LeafState::ProbeFailed { .. }
             | LeafState::ProbeCut { .. }
             | LeafState::Unknown { .. } => Some(Lifecycle::NotStarted),
-            LeafState::NoChange { .. } => None,
+            LeafState::NoChange { .. } | LeafState::LeftOut { .. } => None,
             LeafState::Changed { change, .. } | LeafState::Failed { change, .. } => {
                 Some(Lifecycle::Complete(change.clone()))
             }
         }))
     }
 
-    /// Project per-leaf operations subtrees. `NoChange` leaves are pruned;
+    /// Project per-leaf operations subtrees. `NoChange` leaves are pruned,
+    /// and so are those the run leaves out;
     /// leaves with `Changed { ops: Some(_) }` have their op subtrees spliced
     /// in. Splicing happens in `ops_seq` (arrival) order so the appended
     /// arena region stays stable across renders even when ops events arrive
@@ -1550,10 +1653,10 @@ impl AppView {
         let resources = self.resources.as_ref()?;
 
         // Pass 1: build the base arena. Splice-target slots get a placeholder
-        // `NotStarted` leaf that pass 2 overwrites; `NoChange` slots are
-        // pruned outright.
+        // `NotStarted` leaf that pass 2 overwrites; `NoChange` and `LeftOut`
+        // slots are pruned outright.
         let mut tree: ProjectedTree<Operation> = project(resources, |state| match state {
-            LeafState::NoChange { .. } => None,
+            LeafState::NoChange { .. } | LeafState::LeftOut { .. } => None,
             _ => Some(Lifecycle::NotStarted),
         });
 
@@ -2605,6 +2708,144 @@ mod tests {
             serde_json::to_value(&rest).unwrap(),
             serde_json::to_value(AppView::default()).unwrap()
         );
+    }
+
+    /// What a run of the part `/a` of [`app_view_with_two_leaves`] says it
+    /// covers, as its line holds it.
+    const COVERS_A: &str = r#"{"RunCovers":{"covered":[{"atom":"file:/a","pulled_in":true}]}}"#;
+
+    /// The stream of a run that probes `/a` and finds no change, after
+    /// `opening`, the events between the tree and the first probe.
+    fn run_that_probes_a(opening: Vec<AppUpdate>) -> AppView {
+        let mut events = opening;
+        events.extend([
+            AppUpdate::ResourceStatesNodeStart { atom: key("/a") },
+            AppUpdate::ResourceStatesNodeComplete {
+                atom: key("/a"),
+                state: file_state(),
+            },
+            AppUpdate::ResourceChangesNode {
+                atom: key("/a"),
+                change: None,
+            },
+            AppUpdate::RunEnded(RunEnding::Succeeded { had_changes: false }),
+        ]);
+        let fold = |view: AppView, event| view.update(event).expect("the event is folded");
+        events.into_iter().fold(app_view_with_two_leaves(), fold)
+    }
+
+    /// A run of a part of the plan says which atoms it covers, each by its
+    /// key, and the fold marks every other atom as left out, in the middle
+    /// of the run and after its final event. Such an atom has no state, no
+    /// change and no operation to wait for. The fold over a run of the
+    /// whole plan, which sends no such event, marks none.
+    #[test]
+    fn the_fold_marks_each_atom_a_run_leaves_out_and_none_in_a_run_of_the_whole_plan() {
+        let covers = AppUpdate::RunCovers {
+            covered: vec![Covered {
+                atom: key("/a"),
+                pulled_in: true,
+            }],
+        };
+        assert_eq!(serde_json::to_string(&covers).unwrap(), COVERS_A);
+        let covers: AppUpdate = serde_json::from_str(COVERS_A).unwrap();
+
+        let before_any_probe = app_view_with_two_leaves().update(covers.clone()).unwrap();
+        assert!(matches!(
+            leaf_state(&before_any_probe, 1),
+            LeafState::Planned { .. }
+        ));
+        assert!(matches!(
+            leaf_state(&before_any_probe, 2),
+            LeafState::LeftOut { .. }
+        ));
+
+        let part = run_that_probes_a(vec![covers]);
+        assert!(matches!(leaf_state(&part, 1), LeafState::NoChange { .. }));
+        assert!(matches!(leaf_state(&part, 2), LeafState::LeftOut { .. }));
+        assert!(part.resource_states_view().unwrap().nodes[2].is_none());
+        assert!(part.resource_changes_view().unwrap().nodes[2].is_none());
+        assert!(part.operations_tree_view().unwrap().nodes[2].is_none());
+
+        let whole = run_that_probes_a(Vec::new());
+        let left_out = |view: &AppView| {
+            let leaves = view.resources.as_ref().unwrap().leaves();
+            leaves
+                .filter(|state| matches!(state, LeafState::LeftOut { .. }))
+                .count()
+        };
+        assert_eq!(left_out(&part), 1);
+        assert_eq!(left_out(&whole), 0);
+        assert!(matches!(leaf_state(&whole, 2), LeafState::Planned { .. }));
+    }
+
+    /// What a run covers comes before its first probe and names atoms of
+    /// the tree. After it, a probe of an atom that was left out is
+    /// refused, and so is a change set that answers for one.
+    #[test]
+    fn what_a_run_covers_is_refused_out_of_its_place_and_so_is_a_probe_or_an_answer_for_an_atom_left_out()
+     {
+        let covers = |path: &str| AppUpdate::RunCovers {
+            covered: vec![Covered {
+                atom: key(path),
+                pulled_in: false,
+            }],
+        };
+        let refused = |view: AppView, event: AppUpdate| view.update(event).unwrap_err().to_string();
+
+        assert_eq!(
+            refused(app_view_with_two_leaves(), covers("/z")),
+            "event RunCovers names the atom file:/z, but the resources tree holds no atom of that key"
+        );
+
+        // The probe of an atom has started, of one the event covers or of
+        // one it leaves out.
+        for probing in ["/a", "/b"] {
+            let late = app_view_with_two_leaves()
+                .update(AppUpdate::ResourceStatesNodeStart { atom: key(probing) })
+                .unwrap();
+            assert_eq!(
+                refused(late, covers("/a")),
+                format!(
+                    "event RunCovers came with the atom file:{probing} in state Probing, and a run says what it covers before its first probe"
+                )
+            );
+        }
+
+        let part = || app_view_with_two_leaves().update(covers("/a")).unwrap();
+        assert_eq!(
+            refused(
+                part(),
+                AppUpdate::ResourceStatesNodeStart { atom: key("/b") }
+            ),
+            "event ResourceStatesNodeStart names the atom file:/b, which is in state LeftOut; transition not allowed"
+        );
+        let PlanTree::Leaf { node: b, .. } = resource_leaf("/b") else {
+            unreachable!("`resource_leaf` makes a leaf");
+        };
+        let answers_for_b = ChangeSet::of_selection(
+            vec!["item".parse().expect("a path")],
+            vec![AtomAnswer::new(&b, false, None)],
+            Vec::new(),
+        );
+        let PlanTree::Leaf { node: a, .. } = resource_leaf("/a") else {
+            unreachable!("`resource_leaf` makes a leaf");
+        };
+        let fired_by_b = ChangeSet::of_selection(
+            vec!["item".parse().expect("a path")],
+            vec![AtomAnswer::new(&a, false, None)],
+            vec![FiredHandler {
+                item: "item".parse().expect("a path"),
+                atoms: vec![key("/b")],
+                operations: vec![command_op("reload")],
+            }],
+        );
+        for of_b in [answers_for_b, fired_by_b] {
+            assert_eq!(
+                refused(part(), AppUpdate::ChangeSet(of_b)),
+                "event ChangeSet names the atom file:/b, which is in state LeftOut; transition not allowed"
+            );
+        }
     }
 
     /// The wire shape of each ending, as a reader of the stream sees it.
