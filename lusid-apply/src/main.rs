@@ -16,9 +16,14 @@
 //! - `3` where the change set of `--change-set` was not applied in full:
 //!   it was refused before any probe, or the run stopped at an epoch that
 //!   is not as it approved: the machine or the plan has changed since the
-//!   preview, or the preview could not know or predict what the epoch
-//!   holds. A fresh preview gives a change set that fits.
-//! - `130` on user abort at a per-epoch confirm prompt (mirrors the SIGINT
+//!   preview, or an earlier change of the run did other than the preview
+//!   predicted. A fresh preview gives a change set that fits.
+//! - `4` where a run under `--change-set` needs approval: an atom the
+//!   preview could not probe turns out to change, and the run was not
+//!   started as `--watched`, so nobody was there to ask. Nothing failed.
+//!   A fresh preview can probe that atom, and its change set holds the
+//!   change.
+//! - `130` on user abort at a confirm prompt (mirrors the SIGINT
 //!   convention so shells / CI can distinguish "operator said no" from
 //!   "something broke").
 
@@ -99,12 +104,28 @@ struct Cli {
 
     /// Apply exactly the change set in this file, which a `--preview` of
     /// the same plan gave: the value of its `ChangeSet` event, as JSON.
-    /// The change set is the approval, so no confirm is asked and stdin is
-    /// not read. The run stops before the first operation of an epoch
-    /// that is not as the change set holds it. Refused beside `--yes`,
-    /// which would approve what the change set does not hold.
+    /// The change set is the approval, so no confirm is asked about an
+    /// epoch that is as it holds it. The run stops before the first
+    /// operation of an epoch that is not. Refused beside `--yes`, which
+    /// would approve what the change set does not hold.
     #[arg(long = "change-set", conflicts_with_all = ["parse_only", "preview", "yes"])]
     change_set: Option<PathBuf>,
+
+    /// Someone reads this run's stream as it is written, and answers on
+    /// stdin. Takes `--change-set`, and says what the run does where an
+    /// atom the preview could not probe turns out to change. With this
+    /// flag it emits `EpochReady` for that change and reads one line of
+    /// [`AckAction`] JSON from stdin: a yes approves the change, and a
+    /// no, or a stdin that has closed, aborts the run. Without it the run
+    /// reads nothing from stdin and ends there as one that needs
+    /// approval, with exit code 4.
+    // `main` refuses it without `--change-set`. A `requires` here would
+    // not: clap drops a requirement where a flag that conflicts with the
+    // required one is given, as each flag `--change-set` is refused
+    // beside does (clap_builder 4.6.0, `src/parser/validator.rs`,
+    // `is_missing_required_ok`).
+    #[arg(long = "watched")]
+    watched: bool,
 
     /// Cover only the atoms this name selects and every atom they require.
     /// May be given more than once.
@@ -129,9 +150,15 @@ async fn main() {
     install_tracing(&cli.log);
     debug!(cli = ?cli, "parsed cli");
 
-    // A `--plan` that lies outside the project at `--root` is a command
-    // line the worker cannot use, so it ends as one that does not read:
-    // with no stream.
+    // `--watched` says what a run held to a change set does, and nothing
+    // of any other run. Without `--change-set` it is a command line the
+    // worker cannot use, so it ends as one that does not read: with no
+    // stream.
+    if cli.watched && cli.change_set.is_none() {
+        error!("--watched is given without --change-set, which it takes");
+        std::process::exit(2);
+    }
+    // So is a `--plan` that lies outside the project at `--root`.
     let (root_path, plan_id) = match plan_in_project(&cli.root_path, &cli.plan_path) {
         Ok(found) => found,
         Err(err) => {
@@ -155,7 +182,10 @@ async fn main() {
         } else {
             let selection = cli.select;
             let approval = match (cli.change_set, cli.yes) {
-                (Some(path), _) => Approval::ChangeSet(path),
+                (Some(path), _) => Approval::ChangeSet {
+                    path,
+                    watched: cli.watched,
+                },
                 (None, true) => Approval::Yes { selection },
                 (None, false) => Approval::Asked { selection },
             };
@@ -175,7 +205,9 @@ async fn main() {
 /// environment is wrong (IO, context, system inspection, JSON parameters),
 /// or what the run was told to select names nothing in the plan;
 /// `3` means the run's change set was not applied in full (it was refused,
-/// or an epoch is not as it approved), which a fresh preview mends; `130` means the operator aborted the per-epoch confirm prompt
+/// or an epoch is not as it approved), which a fresh preview mends; `4`
+/// means the run needs an approval that nobody was there to give, with
+/// nothing wrong; `130` means the operator aborted a confirm prompt
 /// (mirrors the SIGINT convention). Kept as an exhaustive `match` so new
 /// error variants force a deliberate classification.
 fn exit_code(error: &ApplyError) -> i32 {
@@ -202,6 +234,8 @@ fn exit_code(error: &ApplyError) -> i32 {
         | ApplyError::ResourcePrepare(_) => 1,
 
         ApplyError::ChangeSet { .. } | ApplyError::NotAsApproved { .. } => 3,
+
+        ApplyError::NeedsApproval { .. } => 4,
 
         ApplyError::AbortedByUser { .. } => 130,
     }

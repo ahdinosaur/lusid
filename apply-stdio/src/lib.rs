@@ -107,7 +107,7 @@ pub use unapproved::{Difference, Unapproved};
 /// before would misread or refuse: an event added, or an event or a field
 /// renamed, removed or given another meaning. A [`StreamReader`] refuses an
 /// event it does not know, and skips a field it does not know.
-pub const STREAM_VERSION: u32 = 13;
+pub const STREAM_VERSION: u32 = 14;
 
 /// One line of the stream: an event, and its place in the run's stream.
 ///
@@ -299,9 +299,18 @@ pub enum AppUpdate {
     /// prompt fatigue). The producer then blocks reading one line of
     /// [`AckAction`] JSON from stdin before running any op in this epoch.
     /// With `--yes` the producer still writes the event, and answers it
-    /// itself, with no read. A run that applies a change set asks nothing,
-    /// and sends no such event: the change set approved its epochs before
-    /// it began.
+    /// itself, with no read.
+    ///
+    /// A run that applies a change set asks nothing about an epoch that
+    /// is as approved: the change set approved its epochs before it began.
+    /// It sends this event for one thing alone, and only where it was
+    /// started as watched: an epoch in which an atom that the preview
+    /// could not probe turns out to change. The summary then holds what
+    /// the ask is about, and no other change of the epoch: `atoms_changed`
+    /// and `change_labels` are those atoms, and `handlers_pending` the
+    /// handlers their changes fire, in this epoch or a later one.
+    /// `atoms_total` counts the epoch's atoms, as ever. A yes approves
+    /// both.
     EpochReady {
         resource_epoch: usize,
         summary: EpochSummary,
@@ -339,6 +348,21 @@ pub enum RunEnding {
     /// before any of that epoch's operations: the consumer said no, or the
     /// worker read no answer. Epochs applied before it stay applied.
     Aborted { resource_epoch: usize },
+
+    /// The run applies a change set, and stopped before the first
+    /// operation of `resource_epoch`, zero-based: an atom of that epoch
+    /// that the preview could not probe turns out to change, and nobody is
+    /// watching the run to approve that. It is no failure and no abort:
+    /// everything else the run found is as approved. `differences` holds
+    /// each such atom as `WasUnknown`, in the epoch's order, and after
+    /// them the handlers their changes fire, as `Handlers`, item by item
+    /// in the tree's order and by key within an item. Epochs applied
+    /// before it stay applied, and a fresh preview and an apply of its
+    /// change set carry on from there.
+    NeedsApproval {
+        resource_epoch: usize,
+        differences: Vec<Unapproved>,
+    },
 }
 
 /// The error a failed run ended on: what kind it is, and its message. On
@@ -415,9 +439,11 @@ pub enum RunErrorKind {
     /// What the run found at `resource_epoch`, zero-based, is not what its
     /// change set approved, so the run stopped before that epoch's first
     /// operation. The kind names no cause: the machine or the plan may have
-    /// changed since the preview, an earlier change of the run may have done
-    /// other than the preview predicted, or the preview could not know a
-    /// change, and the worker cannot always tell which. `differences` holds
+    /// changed since the preview, or an earlier change of the run may have
+    /// done other than the preview predicted, and the worker cannot always
+    /// tell which. A change the preview could not know is among the
+    /// differences only beside another: alone it is asked about, or ends
+    /// the run as [`RunEnding::NeedsApproval`]. `differences` holds
     /// each atom that is not as approved, with how it differs and whether
     /// its approved answer was a prediction. First, in the epoch's order,
     /// those of the epoch whose own change is not as approved. After them,
@@ -1228,7 +1254,9 @@ impl AppView {
                             other => Err(other.name()),
                         })?;
                     }
-                    RunEnding::Failed { .. } | RunEnding::Aborted { .. } => {}
+                    RunEnding::Failed { .. }
+                    | RunEnding::Aborted { .. }
+                    | RunEnding::NeedsApproval { .. } => {}
                 }
                 self.cut_unanswered_probes();
                 self.ending = Some(ending);
@@ -2267,6 +2295,26 @@ mod tests {
         assert_eq!(v.progress(), PipelineProgress::Done);
     }
 
+    /// A run that needs approval is folded as an ending of its own, with
+    /// its epoch and what needs the approval, and changes nothing else of
+    /// the view.
+    #[test]
+    fn a_needs_approval_ending_is_folded_with_its_epoch_and_what_needs_approval() {
+        let ending = RunEnding::NeedsApproval {
+            resource_epoch: 1,
+            differences: vec![Unapproved {
+                atom: AtomKey::new("command", "check"),
+                difference: Difference::WasUnknown {},
+            }],
+        };
+        let v = AppView::default()
+            .update(AppUpdate::RunEnded(ending.clone()))
+            .unwrap();
+        assert_eq!(v.ending, Some(ending));
+        assert!(!v.had_changes);
+        assert_eq!(v.progress(), PipelineProgress::Done);
+    }
+
     /// A failed ending keeps its error whole. Here the plan failed before
     /// any tree was sent, so the view holds the error and nothing else.
     #[test]
@@ -2519,6 +2567,24 @@ mod tests {
             (
                 RunEnding::Aborted { resource_epoch: 2 },
                 r#"{"RunEnded":{"Aborted":{"resource_epoch":2}}}"#,
+            ),
+            (
+                RunEnding::NeedsApproval {
+                    resource_epoch: 3,
+                    differences: vec![
+                        Unapproved {
+                            atom: AtomKey::new("command", "check"),
+                            difference: Difference::WasUnknown {},
+                        },
+                        Unapproved {
+                            atom: AtomKey::new("command", "check"),
+                            difference: Difference::Handlers {
+                                item: "check".parse().unwrap(),
+                            },
+                        },
+                    ],
+                },
+                r#"{"RunEnded":{"NeedsApproval":{"resource_epoch":3,"differences":[{"atom":"command:check","difference":{"WasUnknown":{}}},{"atom":"command:check","difference":{"Handlers":{"item":"check"}}}]}}}"#,
             ),
             (
                 RunEnding::Failed {

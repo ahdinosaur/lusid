@@ -187,15 +187,25 @@ pub enum Approval {
 
     /// The change set in this file, which a preview of the same plan gave:
     /// the value of its [`AppUpdate::ChangeSet`] event, as JSON. It
-    /// approves the whole run before it begins. The run asks nothing and
-    /// reads nothing from stdin. It applies each epoch that it finds as
-    /// the change set holds it, and stops before the first operation of
-    /// one that it does not.
+    /// approves the whole run before it begins. The run applies each
+    /// epoch that it finds as the change set holds it, and stops before
+    /// the first operation of one that it does not.
+    ///
+    /// `watched` is whether someone reads the stream as it is written and
+    /// can answer on stdin. It says what becomes of an epoch in which an
+    /// atom the preview could not probe turns out to change. A watched
+    /// run sends [`AppUpdate::EpochReady`] for those changes alone and
+    /// reads one line of [`AckAction`] JSON from stdin, as
+    /// [`Asked`](Self::Asked) does for an epoch. A run that nobody watches
+    /// asks nothing, reads nothing from stdin, and ends there
+    /// ([`ApplyError::NeedsApproval`]). The worker cannot find out for
+    /// itself: such a run needs no terminal, and a stdin that is closed
+    /// reads as a no.
     ///
     /// It takes no selection: the run covers what the change set does,
     /// the whole plan or the part the selection of its preview covers in
     /// the plan as it is now.
-    ChangeSet(PathBuf),
+    ChangeSet { path: PathBuf, watched: bool },
 }
 
 /// Why the change set an apply was given was refused, before any probe.
@@ -323,6 +333,19 @@ pub enum ApplyError {
         total: usize,
         differences: Vec<Unapproved>,
     },
+
+    /// At `resource_epoch` an atom the preview could not probe turns out
+    /// to change, and nobody is watching the run to approve that, so it
+    /// stopped before that epoch's first operation. `differences` are
+    /// those atoms and the handlers their changes fire. It is no failure:
+    /// the run is as approved as far as it went. Earlier epochs stay
+    /// applied.
+    #[error("{}", format_needs_approval(*resource_epoch, *total, differences))]
+    NeedsApproval {
+        resource_epoch: usize,
+        total: usize,
+        differences: Vec<Unapproved>,
+    },
 }
 
 impl From<MergeError> for ApplyError {
@@ -359,28 +382,41 @@ fn prior_epochs_summary(resource_epoch: usize) -> String {
     }
 }
 
-/// How many differences the message of [`ApplyError::NotAsApproved`]
-/// names. Past it the message counts the rest, so that an epoch of any
-/// size makes a message a person can read. The final event holds every
-/// difference.
-const MAX_DIFFERENCES_NAMED: usize = 8;
+/// Build the operator-facing message for [`ApplyError::NeedsApproval`].
+/// It names the differences as [`Unapproved::named`] does, and says that
+/// nothing is wrong: the run stopped for want of someone to ask.
+fn format_needs_approval(
+    resource_epoch: usize,
+    total: usize,
+    differences: &[Unapproved],
+) -> String {
+    let one_based = resource_epoch + 1;
+    format!(
+        "resource epoch {one_based} of {total} needs approval: {}. The change set approves no \
+         such change, and nobody is watching this run to ask. No operation of that epoch was \
+         run; {}. Preview again, and apply that change set.",
+        Unapproved::named(differences),
+        prior_epochs_summary(resource_epoch),
+    )
+}
 
 /// Build the operator-facing message for [`ApplyError::NotAsApproved`].
-/// It says what was found, then names the differences, then what can have
-/// caused them, and claims no cause the worker does not know.
+/// It says what was found, then names the differences as
+/// [`Unapproved::named`] does, then what can have caused them, and claims
+/// no cause the worker does not know.
 ///
-/// - Every difference comes of an atom the preview could not probe, its own
-///   change or the handlers that change fires: the message opens by saying
-///   the change set does not approve a change the preview could not know,
-///   and names no other cause.
 /// - A difference is on an answer that was no prediction: the run made no
 ///   change before it probed that atom, so the machine or the plan has
 ///   changed since the preview.
 /// - An item's handlers are not held, and no atom that fires them has a
 ///   difference of its own: see [`gained_on_change`].
-/// - None of the three above: an earlier change of the run did other than
+/// - Neither of the two above: an earlier change of the run did other than
 ///   the preview predicted, or the machine or the plan has changed, and
 ///   the worker cannot tell which.
+///
+/// A change the preview could not know is no cause of its own here. Alone
+/// in its epoch it ends no run this way: it is asked about, or ends the
+/// run as [`ApplyError::NeedsApproval`].
 fn format_not_as_approved(
     resource_epoch: usize,
     total: usize,
@@ -388,12 +424,6 @@ fn format_not_as_approved(
 ) -> String {
     let one_based = resource_epoch + 1;
     let gained = gained_on_change(differences);
-    let unprobed = differences.iter().all(|unapproved| {
-        matches!(
-            unapproved.difference,
-            Difference::WasUnknown {} | Difference::Handlers { .. }
-        )
-    });
     let unpredicted = differences.iter().any(|unapproved| {
         matches!(
             unapproved.difference,
@@ -403,49 +433,30 @@ fn format_not_as_approved(
         )
     });
 
-    let mut named: Vec<String> = differences
-        .iter()
-        .take(MAX_DIFFERENCES_NAMED)
-        .map(Unapproved::to_string)
-        .collect();
-    if differences.len() > MAX_DIFFERENCES_NAMED {
-        named.push(format!(
-            "and {} more",
-            differences.len() - MAX_DIFFERENCES_NAMED
+    let named = Unapproved::named(differences);
+    let mut found = format!(
+        "resource epoch {one_based} of {total} is not as its change set approved: {named}."
+    );
+    if unpredicted {
+        found.push_str(
+            " Where an answer was no prediction, the run made no change before it probed \
+             that atom, so the machine or the plan has changed since the preview.",
+        );
+    }
+    if !gained.is_empty() {
+        let items: Vec<String> = gained.iter().map(ToString::to_string).collect();
+        found.push_str(&format!(
+            " Every atom that fires the `on_change` of {} changed as approved, so the plan \
+             was edited since the preview: it gained that `on_change`.",
+            items.join(", ")
         ));
     }
-    let named = named.join("; ");
-    let found = if unprobed && gained.is_empty() {
-        format!(
-            "the change set does not approve a change the preview could not know: \
-             at resource epoch {one_based} of {total}, {named}."
-        )
-    } else {
-        let mut found = format!(
-            "resource epoch {one_based} of {total} is not as its change set approved: {named}."
+    if !unpredicted && gained.is_empty() {
+        found.push_str(
+            " An earlier change of this run did other than the preview predicted, or the \
+             machine or the plan has changed since the preview; lusid cannot tell which.",
         );
-        if unpredicted {
-            found.push_str(
-                " Where an answer was no prediction, the run made no change before it probed \
-                 that atom, so the machine or the plan has changed since the preview.",
-            );
-        }
-        if !gained.is_empty() {
-            let items: Vec<String> = gained.iter().map(ToString::to_string).collect();
-            found.push_str(&format!(
-                " Every atom that fires the `on_change` of {} changed as approved, so the plan \
-                 was edited since the preview: it gained that `on_change`.",
-                items.join(", ")
-            ));
-        }
-        if !unpredicted && gained.is_empty() {
-            found.push_str(
-                " An earlier change of this run did other than the preview predicted, or the \
-                 machine or the plan has changed since the preview; lusid cannot tell which.",
-            );
-        }
-        found
-    };
+    }
     format!(
         "{found} No operation of that epoch was run; {}. Preview again, and apply that change set.",
         prior_epochs_summary(resource_epoch),
@@ -501,7 +512,8 @@ fn gained_on_change(differences: &[Unapproved]) -> Vec<&PlanPath> {
 /// Run the full apply pipeline, streaming [`AppUpdate`]s to stdout as it
 /// goes. The stream opens with its version, [`AppUpdate::StreamVersion`],
 /// and ends with the final event, [`AppUpdate::RunEnded`], which says how
-/// the run ended. Returns `Ok(())` on success (including the
+/// the run ended: succeeded, failed, aborted, or stopped for an approval
+/// nobody was there to give. Returns `Ok(())` on success (including the
 /// "no changes" case after every epoch is processed, a preview and a
 /// [`Mode::ParseOnly`] run) or the first fatal error. On operation failure, an
 /// `OperationApplyComplete { error: Some(..) }` is emitted before the error
@@ -535,7 +547,8 @@ pub async fn apply(options: ApplyOptions) -> Result<(), ApplyError> {
 /// `match` so a new error variant is given its kind on purpose. The kinds
 /// follow the exit codes (`exit_code` in `main.rs`): `Environment` is every
 /// error that exits 2 but a selection that names nothing, which has a kind
-/// of its own, and an abort is no failure.
+/// of its own. An abort is no failure, and neither is a run that needs
+/// approval: each is an ending of its own.
 ///
 /// A plan error says where it is. `root` is the project's directory,
 /// `plan_id` is the plan the run was given, and `read_source` returns the
@@ -559,6 +572,16 @@ fn run_ending(
         ApplyError::AbortedByUser { resource_epoch, .. } => {
             return RunEnding::Aborted {
                 resource_epoch: *resource_epoch,
+            };
+        }
+        ApplyError::NeedsApproval {
+            resource_epoch,
+            differences,
+            ..
+        } => {
+            return RunEnding::NeedsApproval {
+                resource_epoch: *resource_epoch,
+                differences: differences.clone(),
             };
         }
 
@@ -895,8 +918,9 @@ async fn run(options: ApplyOptions) -> Result<bool, ApplyError> {
         })
         .collect();
 
-    // A preview asks nothing, and so does an apply held to a change set,
-    // so neither ever reads an answer. `cover` is the part of the plan
+    // A preview asks nothing, and an apply held to a change set asks only
+    // where it is watched, so neither reads an answer under `yes`, which
+    // is for an apply with no change set. `cover` is the part of the plan
     // the run covers: what its selection covers, or its change set's.
     let (writes, yes, cover) = match mode {
         Mode::ParseOnly => {
@@ -914,9 +938,9 @@ async fn run(options: ApplyOptions) -> Result<bool, ApplyError> {
             approval: Approval::Yes { selection },
         } => (Writes::Asked, true, covered(&atoms, &requires, &selection)?),
         Mode::Apply {
-            approval: Approval::ChangeSet(path),
+            approval: Approval::ChangeSet { path, watched },
         } => match read_approved(&path, &atoms, &requires).await {
-            Ok((approved, cover)) => (Writes::Approved(approved), false, cover),
+            Ok((approved, cover)) => (Writes::Approved { approved, watched }, false, cover),
             Err(reason) => return Err(ApplyError::ChangeSet { path, reason }),
         },
         Mode::Preview { selection } => {
@@ -979,6 +1003,20 @@ async fn run(options: ApplyOptions) -> Result<bool, ApplyError> {
                 "stopped: the epoch is not as the change set approved"
             );
             Err(ApplyError::NotAsApproved {
+                resource_epoch,
+                total: epochs_count,
+                differences,
+            })
+        }
+        Ending::NeedsApproval {
+            resource_epoch,
+            differences,
+        } => {
+            info!(
+                epoch = resource_epoch,
+                "stopped: the epoch needs an approval, and nobody is watching"
+            );
+            Err(ApplyError::NeedsApproval {
                 resource_epoch,
                 total: epochs_count,
                 differences,
@@ -1057,8 +1095,8 @@ enum OperationFailure {
 ///
 /// A preview's core asks for no approval and no operation, so its driver
 /// makes probes and writes events, and nothing else. The core of an apply
-/// held to a change set asks for no approval, so its driver reads no
-/// answer.
+/// held to a change set asks for an approval only where the run is
+/// watched, so the driver of one that is not reads no answer.
 async fn drive<R>(
     mut run: Run,
     opening: Vec<Effect<OperationFailure>>,
@@ -1503,8 +1541,8 @@ mod tests {
     }
 
     /// Each kind of error a run can end on maps to its kind in the final
-    /// event, with the error's own message. An abort and a clean end are no
-    /// failure.
+    /// event, with the error's own message. An abort, a run that needs
+    /// approval and a clean end are no failure.
     #[test]
     fn run_ending_gives_each_error_its_kind() {
         use lusid_operation::operations::file::FileApplyError;
@@ -1684,6 +1722,26 @@ mod tests {
             ),
             RunEnding::Aborted { resource_epoch: 1 },
         );
+        let needs_approval = vec![
+            unapproved("/a", Difference::WasUnknown {}),
+            unapproved("/a", handlers("web/conf")),
+        ];
+        assert_eq!(
+            run_ending(
+                &Err(ApplyError::NeedsApproval {
+                    resource_epoch: 1,
+                    total: 3,
+                    differences: needs_approval.clone(),
+                }),
+                root,
+                &plan_id,
+                no_source,
+            ),
+            RunEnding::NeedsApproval {
+                resource_epoch: 1,
+                differences: needs_approval,
+            },
+        );
         assert_eq!(
             run_ending(&Ok(true), root, &plan_id, no_source),
             RunEnding::Succeeded { had_changes: true },
@@ -1845,40 +1903,48 @@ mod tests {
         assert!(!message.contains("did other than"), "{message}");
     }
 
-    /// Where every atom is one the preview could not probe, the message
-    /// opens as it always has, and names no other cause.
+    /// A run that needs approval says what needs it, that nothing in the
+    /// change set approves it and that nobody was there to ask, and names
+    /// no cause: nothing is wrong.
     #[test]
-    fn format_not_as_approved_of_unknown_atoms_alone_opens_with_the_change_the_preview_could_not_know()
+    fn format_needs_approval_names_each_change_the_preview_could_not_know_and_the_handlers_it_fires()
      {
-        let message = format_not_as_approved(0, 1, &[unapproved("/a", Difference::WasUnknown {})]);
+        let differences = [
+            unapproved("/b", Difference::WasUnknown {}),
+            unapproved("/b", handlers("web")),
+        ];
         assert_eq!(
-            message,
-            "the change set does not approve a change the preview could not know: \
-             at resource epoch 1 of 1, \
-             file:/a would change, which the preview could not know. \
-             No operation of that epoch was run; no earlier epochs ran. \
+            format_needs_approval(1, 2, &differences),
+            "resource epoch 2 of 2 needs approval: \
+             file:/b would change, which the preview could not know; \
+             file:/b would fire the `on_change` of web, which was not approved as it would fire. \
+             The change set approves no such change, and nobody is watching this run to ask. \
+             No operation of that epoch was run; \
+             epoch 1 has already been applied to the target. \
              Preview again, and apply that change set.",
         );
     }
 
-    /// An unknown atom that changes fires its item's handlers, which the
-    /// preview could not know either: the change set holds them for the
-    /// item's other atoms alone, or not at all. They count with the
-    /// unknown. A handler that no unknown atom fires is an edited plan.
+    /// A change the preview could not know stops a run as not as approved
+    /// only beside another difference, and the message gives it no cause of
+    /// its own. A handler that an unknown atom fires is not an edited plan,
+    /// and one that no unknown atom fires is.
     #[test]
-    fn format_not_as_approved_counts_the_handlers_an_unknown_fires_with_the_unknown() {
-        let by_the_unknown = [
+    fn format_not_as_approved_of_an_unknown_beside_another_difference_names_both() {
+        let beside_a_prediction = [
             unapproved("/b", Difference::WasUnknown {}),
-            unapproved("/a", handlers("web")),
             unapproved("/b", handlers("web")),
+            unapproved("/c", Difference::Change { predicted: true }),
         ];
-        let message = format_not_as_approved(1, 2, &by_the_unknown);
+        let message = format_not_as_approved(1, 2, &beside_a_prediction);
         assert!(
             message.starts_with(
-                "the change set does not approve a change the preview could not know: "
+                "resource epoch 2 of 2 is not as its change set approved: \
+                 file:/b would change, which the preview could not know; "
             ),
             "{message}"
         );
+        assert!(message.contains("did other than"), "{message}");
         assert!(!message.contains("edited"), "{message}");
 
         let by_another = [
@@ -1898,7 +1964,7 @@ mod tests {
 
     #[test]
     fn format_not_as_approved_counts_the_differences_past_those_it_names() {
-        let differences: Vec<Unapproved> = (0..MAX_DIFFERENCES_NAMED + 3)
+        let differences: Vec<Unapproved> = (0..11)
             .map(|n| {
                 unapproved(
                     &format!("/{n}"),

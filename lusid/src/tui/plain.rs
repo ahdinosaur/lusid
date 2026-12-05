@@ -12,7 +12,7 @@ use std::pin::Pin;
 
 use lusid_apply_stdio::{
     Answer, AppUpdate, AppView, ChangeKind, ChangeSet, LeafState, Phase, RunEnding, RunErrorKind,
-    StreamError, StreamReader,
+    StreamError, StreamReader, Unapproved,
 };
 use lusid_plan::SelectionName;
 use lusid_render::Render;
@@ -207,8 +207,9 @@ pub(crate) fn digest(update: &AppUpdate, app: &AppView) -> Option<String> {
         }
         // Plain mode auto-acks via --yes upstream (the CLI refuses non-TTY
         // apply without --yes or a change set, and a run held to a change
-        // set sends no `EpochReady`), so a producer-side `EpochReady` here
-        // is strictly informational; surface it as a one-liner.
+        // set asks only where it is watched, which under this log it is
+        // not), so a producer-side `EpochReady` here is strictly
+        // informational; surface it as a one-liner.
         AppUpdate::EpochReady {
             resource_epoch,
             summary,
@@ -405,6 +406,14 @@ fn ending_line(ending: &RunEnding, app: &AppView) -> String {
         RunEnding::Aborted { resource_epoch } => {
             format!("run aborted at epoch {}", resource_epoch + 1)
         }
+        RunEnding::NeedsApproval {
+            resource_epoch,
+            differences,
+        } => format!(
+            "run needs approval at epoch {}: {}",
+            resource_epoch + 1,
+            Unapproved::named(differences)
+        ),
         RunEnding::Failed { error } => {
             let kind = kind_word(&error.kind);
             let message = &error.message;
@@ -513,7 +522,8 @@ fn count_changed_leaves(app: &AppView) -> usize {
 mod tests {
     use super::*;
     use lusid_apply_stdio::{
-        AppUpdate, AtomAnswer, ChangeSet, FiredHandler, RunError, SourcePosition, SourceSpan,
+        AppUpdate, AtomAnswer, ChangeSet, Difference, FiredHandler, RunError, SourcePosition,
+        SourceSpan,
     };
     use lusid_operation::Operation;
     use lusid_operation::operations::file::FilePath;
@@ -915,6 +925,39 @@ mod tests {
         )
         .unwrap();
         assert_eq!(line, "run succeeded: 1 change(s)");
+    }
+
+    /// A run that needs approval is no failure: its line says so, with
+    /// the epoch and each change that nobody was there to approve.
+    #[test]
+    fn digest_needs_approval_names_the_epoch_one_based_and_what_needs_approval() {
+        let differences = vec![
+            Unapproved {
+                atom: AtomKey::new("command", "check"),
+                difference: Difference::WasUnknown {},
+            },
+            Unapproved {
+                atom: AtomKey::new("command", "check"),
+                difference: Difference::Handlers {
+                    item: "check".parse().unwrap(),
+                },
+            },
+        ];
+        let line = digest(
+            &ended(RunEnding::NeedsApproval {
+                resource_epoch: 3,
+                differences,
+            }),
+            &AppView::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            line,
+            "run needs approval at epoch 4: \
+             command:check would change, which the preview could not know; \
+             command:check would fire the `on_change` of check, \
+             which was not approved as it would fire"
+        );
     }
 
     #[test]

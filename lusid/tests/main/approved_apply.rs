@@ -3,11 +3,12 @@
 //! terminal and no `--yes`. An apply with no change set is approved as it
 //! was: by the terminal UI's prompt, or by `--yes`.
 
-use std::{fs, path::Path};
+use std::{fs, os::unix::fs::PermissionsExt, path::Path};
 
 use lusid_apply_stdio::{AppUpdate, Difference, RunEnding, RunErrorKind, Unapproved};
 
 use crate::harness::{ScratchProject, directory_plan, ending, events, final_line};
+use crate::preview::program_then_command;
 
 /// A plan of two epochs under `target`, which the test has made: the
 /// directory `first`, then the files `second` and `third`, which both
@@ -206,6 +207,89 @@ fn an_apply_stops_names_the_kind_not_as_approved_and_exits_3_where_the_target_ch
         "{run}"
     );
     assert_eq!(holds(&target), ["first", "second"], "{run}");
+}
+
+/// The plan writes a program and then probes a command through it, so the
+/// preview answers unknown for the command. The apply finds that the
+/// command would change, which nothing approved. The harness reads the
+/// run through pipes, so nobody watches it, and the run ends as one that
+/// needs approval: no failure and no abort.
+#[test]
+fn an_apply_nobody_watches_ends_as_needing_approval_where_an_unknown_turns_out_to_be_a_change() {
+    let project = program_then_command("{tool}");
+    let target = project.target();
+    let change_set = previewed(&project);
+    assert!(!target.exists(), "a preview made the target");
+
+    let run = project.lusid(&["local", "apply", "--change-set", &change_set]);
+
+    // 4 is the code `docs/reference/cli.md` gives a run that needs
+    // approval.
+    assert_eq!(run.code, Some(4), "{run}");
+    assert_eq!(
+        final_line(&run),
+        "run needs approval at epoch 4: \
+         command:check would change, which the preview could not know",
+        "{run}"
+    );
+    // No epoch asked to be applied.
+    assert!(!run.stderr.contains("ready]"), "{run}");
+    // Every epoch before the command's is applied: the directory, the
+    // program in it, and the program's mode. No operation of the
+    // command's epoch has run: its `install` would make `installed`.
+    assert_eq!(holds(&target), ["tool"], "{run}");
+    let mode = fs::metadata(target.join("tool")).expect("the program is there");
+    assert_eq!(mode.permissions().mode() & 0o777, 0o755, "{run}");
+
+    // A fresh preview probes the command, with the program there, and an
+    // apply of its change set carries on from there.
+    let change_set = previewed(&project);
+    let run = project.lusid(&["local", "apply", "--change-set", &change_set]);
+    assert_eq!(run.code, Some(0), "{run}");
+    assert_eq!(final_line(&run), "run succeeded: 1 change(s)", "{run}");
+    assert_eq!(holds(&target), ["installed", "tool"], "{run}");
+}
+
+/// A program reads the same from the stream: the final event says the
+/// run needs approval, of what and at which epoch, the stream asks
+/// nothing, and it holds the operations of each epoch before that one and
+/// of no other.
+#[test]
+fn under_json_the_final_event_of_a_run_that_needs_approval_says_so_and_no_operation_of_that_epoch_ran()
+ {
+    let project = program_then_command("{tool}");
+    let change_set = previewed(&project);
+
+    let run = project.lusid(&["local", "apply", "--change-set", &change_set, "--json"]);
+
+    assert_eq!(run.code, Some(4), "{run}");
+    assert_eq!(
+        ending(&run),
+        RunEnding::NeedsApproval {
+            resource_epoch: 3,
+            differences: vec![Unapproved {
+                atom: "command:check".parse().expect("a key"),
+                difference: Difference::WasUnknown {},
+            }],
+        },
+        "{run}"
+    );
+    let events = events(&run);
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, AppUpdate::EpochReady { .. })),
+        "{run}"
+    );
+    let applied: Vec<usize> = events
+        .iter()
+        .filter_map(|event| match event {
+            AppUpdate::OperationsApplyEpochAdded { resource_epoch, .. } => Some(*resource_epoch),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(applied, [0, 1, 2], "{run}");
+    assert_eq!(holds(&project.target()), ["tool"], "{run}");
 }
 
 #[test]

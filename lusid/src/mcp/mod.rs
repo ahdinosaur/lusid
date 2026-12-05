@@ -37,6 +37,7 @@ use tokio::sync::Mutex;
 
 use lusid_apply_stdio::{
     Answer, AppUpdate, AtomAnswer, ChangeSet, FiredHandler, RunEnding, RunError, RunErrorKind,
+    Unapproved,
 };
 use lusid_plan::{Atom, PlanFlatTree, PlanFlatTreeNode, PlanMeta, PlanPath, PlanTree};
 use lusid_render::{DiffOptions, Render, render_change};
@@ -367,6 +368,7 @@ fn ending_word(ending: &RunEnding) -> &'static str {
         RunEnding::Succeeded { .. } => "succeeded",
         RunEnding::Failed { .. } => "failed",
         RunEnding::Aborted { .. } => "aborted",
+        RunEnding::NeedsApproval { .. } => "needs-approval",
     }
 }
 
@@ -399,6 +401,20 @@ enum NotSucceeded {
     #[error("the run was aborted at epoch {resource_epoch} ({})", worker_end(.worker.as_deref()))]
     Aborted {
         resource_epoch: usize,
+        #[source]
+        worker: Option<Box<AppError>>,
+    },
+
+    /// The final event says the run stopped at an epoch that holds a
+    /// change the preview could not know, with nobody watching to approve
+    /// it. `differences` names each such change.
+    #[error(
+        "the run needs approval at epoch {resource_epoch}: {differences} ({})",
+        worker_end(.worker.as_deref())
+    )]
+    NeedsApproval {
+        resource_epoch: usize,
+        differences: String,
         #[source]
         worker: Option<Box<AppError>>,
     },
@@ -452,6 +468,17 @@ fn succeeded(events: &[AppUpdate], result: Result<(), AppError>) -> Result<(), N
         }),
         (Some(RunEnding::Aborted { resource_epoch }), result) => Err(NotSucceeded::Aborted {
             resource_epoch: *resource_epoch,
+            worker: result.err().map(Box::new),
+        }),
+        (
+            Some(RunEnding::NeedsApproval {
+                resource_epoch,
+                differences,
+            }),
+            result,
+        ) => Err(NotSucceeded::NeedsApproval {
+            resource_epoch: *resource_epoch,
+            differences: Unapproved::named(differences),
             worker: result.err().map(Box::new),
         }),
         (None, Err(error)) => Err(NotSucceeded::NoFinalEvent(Box::new(error))),
@@ -853,7 +880,7 @@ impl ServerHandler for Server {}
 
 #[cfg(test)]
 mod tests {
-    use lusid_apply_stdio::{SourcePosition, SourceSpan};
+    use lusid_apply_stdio::{Difference, SourcePosition, SourceSpan};
     use lusid_operation::Operation;
     use lusid_operation::operations::file::FilePath;
     use lusid_operation::operations::systemd::SystemdOperation;
@@ -898,6 +925,13 @@ mod tests {
             },
         });
         let aborted = ended(RunEnding::Aborted { resource_epoch: 2 });
+        let needs_approval = ended(RunEnding::NeedsApproval {
+            resource_epoch: 2,
+            differences: vec![Unapproved {
+                atom: AtomKey::new("command", "web/migrate"),
+                difference: Difference::WasUnknown {},
+            }],
+        });
         let failed_probe = ended(RunEnding::Failed {
             error: RunError {
                 kind: RunErrorKind::Probe {
@@ -934,6 +968,11 @@ mod tests {
             (
                 succeeded(&aborted, exited(130)),
                 "the run was aborted at epoch 2 (lusid-apply exited with code 130)",
+            ),
+            (
+                succeeded(&needs_approval, exited(4)),
+                "the run needs approval at epoch 2: command:web/migrate would change, \
+                 which the preview could not know (lusid-apply exited with code 4)",
             ),
             (
                 succeeded(&no_final_event, exited(101)),

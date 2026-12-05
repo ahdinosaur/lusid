@@ -1366,15 +1366,18 @@ fn draw_header(
 /// asked to confirm (the one about to run); during apply, `K` is the resource
 /// epoch the most recently emitted op epoch belongs to (both phases report
 /// the same K). After the final event, `K = N` for a run that succeeded, and
-/// the epoch it was aborted at for one that was aborted. A failed run stays
-/// where it was.
+/// the epoch it stopped at for one that was aborted or needs approval. A
+/// failed run stays where it was.
 fn epoch_label(view: &AppView) -> String {
     let Some(total) = view.resource_epochs_total() else {
         return "epoch ?/?".to_string();
     };
     let current = if let Some(RunEnding::Succeeded { .. }) = view.ending {
         total
-    } else if let Some(RunEnding::Aborted { resource_epoch }) = view.ending {
+    } else if let Some(
+        RunEnding::Aborted { resource_epoch } | RunEnding::NeedsApproval { resource_epoch, .. },
+    ) = &view.ending
+    {
         resource_epoch + 1
     } else if let Some((pending_epoch, _)) = view.pending_epoch.as_ref() {
         pending_epoch + 1
@@ -1389,8 +1392,9 @@ fn epoch_label(view: &AppView) -> String {
 /// The header's status: how the run ended, or how far it has come. `outcome`
 /// is the worker process's own, `None` until it has exited.
 ///
-/// The final event comes first. A run that failed or was aborted has a
-/// worker that exits non-zero, which adds nothing to the ending it sent.
+/// The final event comes first. A run that failed, was aborted or needs
+/// approval has a worker that exits non-zero, which adds nothing to the
+/// ending it sent.
 /// With no such ending, a process that ended badly is the status. A stream
 /// that ended with no final event is a failed run.
 fn status_summary(app: &TuiApp, outcome: Option<&Result<(), TuiError>>) -> (String, Style) {
@@ -1410,6 +1414,15 @@ fn status_summary(app: &TuiApp, outcome: Option<&Result<(), TuiError>>) -> (Stri
         Some(RunEnding::Aborted { resource_epoch }) => {
             return (
                 format!("aborted at epoch {}", resource_epoch + 1),
+                Style::default().fg(Color::Yellow),
+            );
+        }
+        // Under this UI a run is watched, so it asks where one that is
+        // not ends this way. The ending is shown all the same, for a
+        // stream that holds it.
+        Some(RunEnding::NeedsApproval { resource_epoch, .. }) => {
+            return (
+                format!("needs approval at epoch {}", resource_epoch + 1),
                 Style::default().fg(Color::Yellow),
             );
         }
@@ -3235,7 +3248,8 @@ mod tests {
     use std::path::PathBuf;
 
     use lusid_apply_stdio::{
-        AppUpdate, ConflictPlace, RunError, STREAM_VERSION, SourcePosition, SourceSpan,
+        AppUpdate, ConflictPlace, Difference, RunError, STREAM_VERSION, SourcePosition, SourceSpan,
+        Unapproved,
     };
     use lusid_operation::operations::file::FilePath;
     use lusid_plan::{Atom, PlanId, PlanMeta, PlanNodeId, PlanTree, SubItemScope};
@@ -5635,6 +5649,21 @@ mod tests {
         assert_eq!(status, "aborted at epoch 2");
     }
 
+    #[test]
+    fn status_shows_a_run_that_needs_approval_with_its_epoch() {
+        let app = app_ended(RunEnding::NeedsApproval {
+            resource_epoch: 3,
+            differences: vec![Unapproved {
+                atom: AtomKey::new("command", "check"),
+                difference: Difference::WasUnknown {},
+            }],
+        });
+        let outcome = Err(TuiError::Worker(WorkerFailure::Exited { code: 4 }));
+        let (status, style) = status_summary(&app, Some(&outcome));
+        assert_eq!(status, "needs approval at epoch 4");
+        assert_eq!(style.fg, Some(Color::Yellow));
+    }
+
     /// The TUI reads each line through the stream's reader: a stream of
     /// the version it knows is folded, and one of another version, or that
     /// opens with none, is refused before anything of it is.
@@ -5713,7 +5742,8 @@ mod tests {
     }
 
     /// The epoch label ends on the last epoch only for a run that
-    /// succeeded. An aborted run stays on the epoch it was aborted at.
+    /// succeeded. A run that was aborted or needs approval stays on the
+    /// epoch it stopped at.
     #[test]
     fn epoch_label_follows_how_the_run_ended() {
         let view = AppView::default()
@@ -5732,10 +5762,19 @@ mod tests {
         assert_eq!(epoch_label(&succeeded), "epoch 3/3");
 
         let aborted = view
+            .clone()
             .update(AppUpdate::RunEnded(RunEnding::Aborted {
                 resource_epoch: 1,
             }))
             .unwrap();
         assert_eq!(epoch_label(&aborted), "epoch 2/3");
+
+        let needs_approval = view
+            .update(AppUpdate::RunEnded(RunEnding::NeedsApproval {
+                resource_epoch: 1,
+                differences: Vec::new(),
+            }))
+            .unwrap();
+        assert_eq!(epoch_label(&needs_approval), "epoch 2/3");
     }
 }

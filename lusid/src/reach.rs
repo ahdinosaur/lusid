@@ -43,11 +43,20 @@ pub(crate) enum Approval {
     Yes { selection: Vec<SelectionName> },
 
     /// The change set a preview gave, which was approved whole. The worker
-    /// asks nothing: it applies each epoch it finds as the change set
-    /// holds it, and stops before the first operation of one that is not.
-    /// It takes no selection: the change set holds that of its own
-    /// preview, and the run covers the same part.
-    ChangeSet(ChangeSet),
+    /// applies each epoch it finds as the change set holds it, and stops
+    /// before the first operation of one that is not. It takes no
+    /// selection: the change set holds that of its own preview, and the
+    /// run covers the same part.
+    ///
+    /// `watched` is whether whoever reads the worker's stream can show an
+    /// ask and answer it, which the terminal UI alone can. The worker is
+    /// started as `--watched` then, and asks about a change the preview
+    /// could not know. A run that nobody watches ends there as one that
+    /// needs approval.
+    ChangeSet {
+        change_set: ChangeSet,
+        watched: bool,
+    },
 }
 
 /// What a run has its worker do with the plan.
@@ -76,7 +85,7 @@ impl Mode {
             }
             | Mode::Preview { selection } => selection,
             Mode::Apply {
-                approval: Approval::ChangeSet(_),
+                approval: Approval::ChangeSet { .. },
             }
             | Mode::Parse => &[],
         }
@@ -125,7 +134,7 @@ impl Job<'_> {
     pub fn change_set_file(&self) -> Result<Option<Vec<u8>>, AppError> {
         match &self.mode {
             Mode::Apply {
-                approval: Approval::ChangeSet(change_set),
+                approval: Approval::ChangeSet { change_set, .. },
             } => serde_json::to_vec(change_set)
                 .map(Some)
                 .map_err(AppError::ChangeSetToJson),
@@ -190,7 +199,7 @@ impl Job<'_> {
                 || matches!(
                     self.mode,
                     Mode::Apply {
-                        approval: Approval::ChangeSet(_)
+                        approval: Approval::ChangeSet { .. }
                     }
                 ),
             "a change set was staged for a run that is held to none"
@@ -203,11 +212,14 @@ impl Job<'_> {
                 approval: Approval::Yes { .. },
             } => args.push("--yes".to_owned()),
             Mode::Apply {
-                approval: Approval::ChangeSet(_),
+                approval: Approval::ChangeSet { watched, .. },
             } => {
                 let staged = change_set.ok_or(AppError::ChangeSetNotStaged)?;
                 args.push("--change-set".to_owned());
                 args.push(staged.to_owned());
+                if *watched {
+                    args.push("--watched".to_owned());
+                }
             }
             Mode::Parse => args.push("--parse-only".to_owned()),
             Mode::Preview { .. } => args.push("--preview".to_owned()),

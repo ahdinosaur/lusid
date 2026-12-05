@@ -78,6 +78,28 @@ impl Difference {
     }
 }
 
+impl Unapproved {
+    /// How many differences [`named`](Self::named) names before it counts
+    /// the rest.
+    const MAX_NAMED: usize = 8;
+
+    /// `differences` in words, for a message or a line of a log: the
+    /// first eight, each as its `Display`, then a count of the rest. So a
+    /// list of any length makes a line a person can read. The final event
+    /// holds every difference.
+    pub fn named(differences: &[Unapproved]) -> String {
+        let mut named: Vec<String> = differences
+            .iter()
+            .take(Self::MAX_NAMED)
+            .map(Unapproved::to_string)
+            .collect();
+        if differences.len() > Self::MAX_NAMED {
+            named.push(format!("and {} more", differences.len() - Self::MAX_NAMED));
+        }
+        named.join("; ")
+    }
+}
+
 impl fmt::Display for Unapproved {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let atom = &self.atom;
@@ -103,5 +125,37 @@ impl fmt::Display for Unapproved {
             write!(f, " (a prediction, made ahead of an earlier change)")?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unknown(id: usize) -> Unapproved {
+        Unapproved {
+            atom: AtomKey::new("command", format!("c{id}")),
+            difference: Difference::WasUnknown {},
+        }
+    }
+
+    #[test]
+    fn named_names_the_first_eight_differences_and_counts_the_rest() {
+        let eight: Vec<Unapproved> = (0..8).map(unknown).collect();
+        let all_eight = Unapproved::named(&eight);
+        assert_eq!(all_eight.matches("would change").count(), 8);
+        assert!(!all_eight.contains("more"), "{all_eight}");
+
+        let eleven: Vec<Unapproved> = (0..11).map(unknown).collect();
+        assert_eq!(
+            Unapproved::named(&eleven),
+            format!("{all_eight}; and 3 more")
+        );
+
+        assert_eq!(
+            Unapproved::named(&eight[..1]),
+            "command:c0 would change, which the preview could not know"
+        );
+        assert_eq!(Unapproved::named(&[]), "");
     }
 }

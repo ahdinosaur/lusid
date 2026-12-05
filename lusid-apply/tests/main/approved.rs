@@ -2,7 +2,10 @@
 //! no answer, or stops. An apply with none asks before each epoch, and
 //! `--yes` answers for it.
 
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 use serde_json::{Value, json};
 
@@ -311,103 +314,191 @@ setup: (params, system) =>
 /// `installed` stands beside it.
 const TOOL: &str = "#!/bin/sh\ntest -e \"$(dirname \"$0\")/installed\"\n";
 
+/// A scratch project that holds [`TOOL`], and [`program_then_command_plan`]
+/// over its target, with `on_change` after the command's item where it is
+/// given: the rest of the plan's text. The preview has run, and its change
+/// set is kept in a file. In it the command is unknown, and no handler is
+/// held.
+struct ProgramThenCommand {
+    scratch: Scratch,
+    target: PathBuf,
+    plan: String,
+    approved: String,
+}
+
+impl ProgramThenCommand {
+    fn previewed(on_change: &str) -> Self {
+        let scratch = Scratch::where_a_program_runs();
+        let project = scratch.dir.path().join("project");
+        fs::create_dir(&project).expect("create the project");
+        fs::write(project.join("tool"), TOOL).expect("write the plan's source");
+        let target = scratch.target().join("machine");
+        let on_change = on_change.replace("{target}", &target.display().to_string());
+        let plan = format!("{}{on_change}", program_then_command_plan(&target));
+
+        let preview = scratch.preview(&plan);
+        let change_set = change_set(&preview);
+        let check = answer(change_set, "command:check");
+        assert_eq!(check["answer"], json!({ "Unknown": {} }), "{preview}");
+        assert_eq!(change_set["handlers"], json!([]), "{preview}");
+        let approved = scratch.keep(change_set);
+        Self {
+            scratch,
+            target,
+            plan,
+            approved,
+        }
+    }
+
+    /// Apply the plan held to the change set, with `args` after it and
+    /// `answers` on the worker's stdin.
+    fn apply(&self, args: &[&str], answers: &str) -> Run {
+        let args = [&["--change-set", &self.approved], args].concat();
+        self.scratch.run_answering(&self.plan, &args, answers)
+    }
+}
+
+/// A handler on the command's item, which makes the file `fired`.
+const FIRES: &str = r#"    on_change:
+      - module: "@operation/command"
+        params:
+          command: "touch {target}/fired"
+"#;
+
+/// The epochs of the operations a run sent to be applied.
+fn applied_epochs(run: &Run) -> Vec<u64> {
+    let epochs = run.events_named("OperationsApplyEpochAdded");
+    let epochs = epochs.iter().map(|epoch| epoch["resource_epoch"].as_u64());
+    epochs.map(|epoch| epoch.expect("an epoch")).collect()
+}
+
+/// The command is in the plan's fourth and last epoch. Nobody watches the
+/// run, so nobody can approve the change the preview could not know: the
+/// run ends as one that needs approval, which is no failure and no abort,
+/// with a code of its own.
 #[test]
-fn an_unknown_that_turns_out_to_be_a_change_stops_the_run_before_its_epoch_s_first_operation() {
-    let scratch = Scratch::where_a_program_runs();
-    let project = scratch.dir.path().join("project");
-    fs::create_dir(&project).expect("create the project");
-    fs::write(project.join("tool"), TOOL).expect("write the plan's source");
-    let target = scratch.target().join("machine");
-    let plan = program_then_command_plan(&target);
+fn an_unknown_that_turns_out_to_be_a_change_ends_a_run_nobody_watches_as_needing_approval() {
+    let fixture = ProgramThenCommand::previewed("");
 
-    let preview = scratch.preview(&plan);
-    let approved = change_set(&preview);
-    let check = answer(approved, "command:check");
-    assert_eq!(check["answer"], json!({ "Unknown": {} }), "{preview}");
+    // A yes stands on the worker's stdin, which a run nobody watches
+    // never reads.
+    let run = fixture.apply(&[], YES);
 
-    let run = scratch.apply_held_to(&plan, &scratch.keep(approved));
-
-    assert_eq!(run.code, Some(3), "{run}");
-    let error = failure(&run);
-    assert_eq!(error["kind"], "NotAsApproved", "{run}");
-    assert_eq!(
-        error["differences"],
-        json!([{ "atom": "command:check", "difference": { "WasUnknown": {} } }]),
-        "{run}"
-    );
-    // The command is in the plan's last epoch. Nothing moved the machine,
-    // and the message does not say so.
-    let last_epoch = error["resource_epoch"].as_u64().expect("an epoch");
-    let message = error["message"].as_str().expect("a message");
+    assert_eq!(run.code, Some(4), "{run}");
+    let ended = json!({ "RunEnded": { "NeedsApproval": {
+        "resource_epoch": 3,
+        "differences": [{ "atom": "command:check", "difference": { "WasUnknown": {} } }],
+    } } });
+    assert_eq!(run.events.last(), Some(&ended), "{run}");
+    assert_eq!(run.events_named("EpochReady").len(), 0, "{run}");
+    // The worker's log says so too, and names no failure.
     assert!(
-        message
-            .starts_with("the change set does not approve a change the preview could not know: "),
+        run.stderr
+            .contains("resource epoch 4 of 4 needs approval: "),
         "{run}"
     );
-    assert!(!message.contains("moved"), "{run}");
+    assert!(!run.stderr.contains("not as its change set"), "{run}");
     // Every epoch before the command's was applied, and no operation of
     // the command's was run.
-    assert!(target.join("tool").is_file(), "{run}");
-    assert!(!target.join("installed").exists(), "{run}");
-    let epochs = run.events_named("OperationsApplyEpochAdded");
-    assert!(!epochs.is_empty(), "{run}");
-    for epoch in epochs {
-        let resource_epoch = epoch["resource_epoch"].as_u64().expect("an epoch");
-        assert!(resource_epoch < last_epoch, "{run}");
-    }
+    assert!(fixture.target.join("tool").is_file(), "{run}");
+    assert!(!fixture.target.join("installed").exists(), "{run}");
+    assert_eq!(applied_epochs(&run), [0, 1, 2], "{run}");
 }
 
 /// The command of the fixture, with a handler on its item. The preview
 /// could not know that the command would change, so it could not know
 /// that the handler would fire either: the change set does not hold it.
-/// Nothing moved the machine and nobody edited the plan, and the message
-/// says neither.
+/// The run needs approval of both.
 #[test]
-fn an_unknown_that_changes_and_fires_a_handler_is_not_said_to_be_a_machine_or_a_plan_that_changed()
-{
-    let scratch = Scratch::where_a_program_runs();
-    let project = scratch.dir.path().join("project");
-    fs::create_dir(&project).expect("create the project");
-    fs::write(project.join("tool"), TOOL).expect("write the plan's source");
-    let target = scratch.target().join("machine");
-    let plan = format!(
-        r#"{}    on_change:
-      - module: "@operation/command"
-        params:
-          command: "touch {}/fired"
-"#,
-        program_then_command_plan(&target),
-        target.display()
-    );
+fn a_run_that_needs_approval_names_the_handler_the_unknown_s_change_fires() {
+    let fixture = ProgramThenCommand::previewed(FIRES);
 
-    let preview = scratch.preview(&plan);
-    let approved = change_set(&preview);
-    assert_eq!(approved["handlers"], json!([]), "{preview}");
+    let run = fixture.apply(&[], "");
 
-    let run = scratch.apply_held_to(&plan, &scratch.keep(approved));
-
-    assert_eq!(run.code, Some(3), "{run}");
-    let error = failure(&run);
-    assert_eq!(error["kind"], "NotAsApproved", "{run}");
+    assert_eq!(run.code, Some(4), "{run}");
+    let ended = &run.events.last().expect("a final event")["RunEnded"]["NeedsApproval"];
     assert_eq!(
-        error["differences"],
+        ended["differences"],
         json!([
             { "atom": "command:check", "difference": { "WasUnknown": {} } },
             { "atom": "command:check", "difference": { "Handlers": { "item": "check" } } },
         ]),
         "{run}"
     );
-    let message = error["message"].as_str().expect("a message");
-    assert!(message.contains("the `on_change` of check"), "{run}");
-    assert!(
-        message
-            .starts_with("the change set does not approve a change the preview could not know: "),
-        "{run}"
-    );
-    assert!(!message.contains("moved"), "{run}");
-    assert!(!message.contains("edited"), "{run}");
-    assert!(!target.join("installed").exists(), "{run}");
-    assert!(!target.join("fired").exists(), "{run}");
+    assert!(!fixture.target.join("installed").exists(), "{run}");
+    assert!(!fixture.target.join("fired").exists(), "{run}");
+}
+
+/// Started as watched, the run asks about the change the preview could
+/// not know, and shows it with the handler it fires and nothing else of
+/// the epoch. A yes on its stdin approves both: the change is applied,
+/// the handler fires, and the run succeeds.
+#[test]
+fn a_watched_apply_fed_a_yes_applies_the_change_the_preview_could_not_know_and_succeeds() {
+    let fixture = ProgramThenCommand::previewed(FIRES);
+
+    let run = fixture.apply(&["--watched"], YES);
+
+    assert_eq!(run.code, Some(0), "{run}");
+    let asks = run.events_named("EpochReady");
+    assert_eq!(asks.len(), 1, "{run}");
+    assert_eq!(asks[0]["resource_epoch"], 3, "{run}");
+    let summary = &asks[0]["summary"];
+    assert_eq!(summary["atoms_changed"], 1, "{run}");
+    assert_eq!(summary["handlers_pending"], 1, "{run}");
+    let labels = summary["change_labels"].as_array().expect("labels");
+    let shown: Vec<&Value> = labels.iter().map(|label| &label["atom"]).collect();
+    assert_eq!(shown, ["command:check"], "{run}");
+
+    assert!(fixture.target.join("installed").is_file(), "{run}");
+    assert!(fixture.target.join("fired").is_file(), "{run}");
+    assert_eq!(applied_epochs(&run), [0, 1, 2, 3, 3], "{run}");
+    let succeeded = json!({ "RunEnded": { "Succeeded": { "had_changes": true } } });
+    assert_eq!(run.events.last(), Some(&succeeded), "{run}");
+}
+
+/// A no to that ask ends the run as aborted, with nothing of the epoch
+/// applied. So does a stdin that has closed: a run started as watched
+/// takes no answer for a no.
+#[test]
+fn a_watched_apply_fed_a_no_ends_as_aborted_before_the_epoch_s_first_operation() {
+    for answers in [NO, ""] {
+        let fixture = ProgramThenCommand::previewed(FIRES);
+
+        let run = fixture.apply(&["--watched"], answers);
+
+        assert_eq!(run.code, Some(130), "answered {answers:?}: {run}");
+        assert_eq!(run.events_named("EpochReady").len(), 1, "{run}");
+        let aborted = json!({ "RunEnded": { "Aborted": { "resource_epoch": 3 } } });
+        assert_eq!(run.events.last(), Some(&aborted), "{run}");
+        assert!(fixture.target.join("tool").is_file(), "{run}");
+        assert!(!fixture.target.join("installed").exists(), "{run}");
+        assert!(!fixture.target.join("fired").exists(), "{run}");
+        assert_eq!(applied_epochs(&run), [0, 1, 2], "{run}");
+    }
+}
+
+/// A run someone watches is one held to a change set: an apply with none
+/// asks about every epoch already, and a preview asks nothing. The worker
+/// refuses the flag without one before it writes a line, beside each flag
+/// a change set is refused beside too.
+#[test]
+fn watched_is_refused_without_a_change_set() {
+    let scratch = Scratch::new();
+    let plan = chain_plan(&scratch.target());
+
+    for args in [
+        &["--watched"][..],
+        &["--watched", "--yes"],
+        &["--watched", "--preview"],
+        &["--watched", "--parse-only"],
+        &["--watched", "--select", "first"],
+    ] {
+        let (code, stdout) = run_refused(scratch.dir.path(), &plan, args);
+        assert_eq!(code, Some(2), "{args:?}");
+        assert_eq!(stdout, "", "{args:?}");
+    }
+    assert_eq!(scratch.target_holds(), [] as [&str; 0]);
 }
 
 #[test]

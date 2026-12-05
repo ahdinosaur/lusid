@@ -32,7 +32,7 @@ The examples below show the `event` alone.
 The first line of every stream is the version:
 
 ```json
-{"seq":0,"event":{"StreamVersion":{"version":13}}}
+{"seq":0,"event":{"StreamVersion":{"version":14}}}
 ```
 
 `version` is [`STREAM_VERSION`](src/lib.rs), a whole number. It goes up by
@@ -172,11 +172,9 @@ Outline:
       read; EOF or parse error is treated as
       `Abort` and halts the apply.
 
-      A run that applies a change set (`--change-set`) sends no
-      `EpochReady` and reads no answer: the change set approved its epochs
-      before it began. An epoch found as the change set holds it goes
-      straight on to (e). One that is not ends the run as failed, with the
-      kind `NotAsApproved`, before any of its ops.
+      A run that applies a change set (`--change-set`) sends no `EpochReady` for an epoch that is as approved, and reads no answer for one: the change set approved its epochs before it began. An epoch found as the change set holds it goes straight on to (e). One that is not ends the run as failed, with the kind `NotAsApproved`, before any of its ops.
+
+      One epoch is neither: all that is not as approved in it is an atom the preview could not probe, answered `Unknown`, that turns out to change. A run started as watched (`--watched`) sends `EpochReady` for it and reads one answer, as above. The summary then holds what is asked and no other change of the epoch: `atoms_changed` and `change_labels` are those atoms, and `handlers_pending` the handlers their changes fire, in this epoch or a later one. `atoms_total` counts the epoch's atoms, as ever. A yes approves both. A run that nobody watches sends no `EpochReady`, reads nothing, and ends as `NeedsApproval` (5), before any of the epoch's ops.
 
    e. **Change phase**:
       `OperationsApplyEpochAdded { epoch_index, resource_epoch, phase: Change, operations }`
@@ -214,6 +212,7 @@ Outline:
    - `{"RunEnded":{"Aborted":{"resource_epoch":0}}}` - the run stopped at
      the confirm (4d) of that epoch, zero-based, before any of its ops.
      `lusid-apply` exits 130.
+   - `{"RunEnded":{"NeedsApproval":{"resource_epoch":3,"differences":[{"atom":"command:check","difference":{"WasUnknown":{}}}]}}}` - a run that applies a change set stopped before any op of that epoch, zero-based: an atom the preview could not probe turns out to change, and nobody is watching the run to approve that (4d). It is no failure and no abort. `differences` holds each such atom as `WasUnknown`, in the epoch's order, and after them each handler their changes fire as `Handlers`, in the shape a run that is not as approved holds its differences in, below. Epochs before it stay applied. `lusid-apply` exits 4.
    - `{"RunEnded":{"Failed":{"error":{"kind":"Secrets","message":"..."}}}}` -
      the run stopped on an error, at any step above, the first included: a
      plan that does not load ends the stream with this event, straight
@@ -295,8 +294,7 @@ Outline:
      done other to the atom than the preview predicted. Where it is
      `false`, the run made no change before it probed the atom, so the
      machine or the plan has changed since the preview.
-   - `{"WasUnknown":{}}`: the atom would change, and the preview could not
-     probe it, so nothing approved the change. It has no mark.
+   - `{"WasUnknown":{}}`: the atom would change, and the preview could not probe it, so nothing approved the change. It has no mark. It is here only beside another difference: alone in its epoch it is asked about, or ends the run as `NeedsApproval`.
    - `{"Handlers":{"item":"web/conf"}}`: the atom's change fires the
      `on_change` of that item, which the change set does not hold as it
      would fire. The atom's own change may be as approved, and may be of an

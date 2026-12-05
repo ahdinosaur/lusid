@@ -127,14 +127,16 @@ pub struct ApprovalArgs {
     #[arg(long = "yes", short = 'y')]
     pub yes: bool,
 
-    /// Apply exactly the change set a preview gave, and ask nothing.
+    /// Apply exactly the change set a preview gave.
     ///
     /// FILE holds what `preview --json` wrote on stdout for the same
     /// machine. The change set in it is the approval, so the apply needs
     /// no terminal and no --yes. Each epoch is probed again, and the run
     /// stops before the first operation of an epoch that is not as the
     /// change set holds it, as when the machine or the plan has changed
-    /// since the preview. Refused beside --yes, which would approve what the change
+    /// since the preview. A change the preview could not know is asked
+    /// about in the terminal UI. With none, the run ends there as one
+    /// that needs approval, and exits 4. Refused beside --yes, which would approve what the change
     /// set does not hold, and beside --select: the apply covers what the
     /// change set does, the selection of its preview included.
     #[arg(long = "change-set", value_name = "FILE", conflicts_with_all = ["yes", "select"])]
@@ -465,7 +467,7 @@ pub enum AppError {
          preview wrote under --json, or --yes / -y to auto-accept every epoch, or run from \
          a terminal without --no-tui or --json"
     )]
-    NeedsApproval,
+    NoApproval,
 
     /// The file `--change-set` names holds no change set an apply can
     /// take. No machine was reached. The reason says what to do.
@@ -807,7 +809,10 @@ fn resolve_identity_path_with_home(
 /// A change set is the approval, whole, so an apply handed one needs no
 /// terminal, and `yes` adds nothing to it: the command line refuses the
 /// pair, and a caller that makes it approves no more than the change set
-/// holds.
+/// holds. Such an apply is watched where the terminal UI is there: its
+/// prompt can show a change the preview could not know, and take the
+/// answer. The plain log, `--json` and a pipe have no prompt, so a run
+/// under one of them is watched by nobody.
 ///
 /// `selection` is the part of the plan an apply with no change set
 /// covers. A change set holds the selection of its own preview, so the
@@ -828,11 +833,14 @@ fn approval(
                 selection.is_empty(),
                 "the command line refuses `--select` beside a change set"
             );
-            Ok(Approval::ChangeSet(change_set))
+            Ok(Approval::ChangeSet {
+                change_set,
+                watched: use_tui,
+            })
         }
         (None, true) => Ok(Approval::Yes { selection }),
         (None, false) if use_tui => Ok(Approval::Asked { selection }),
-        (None, false) => Err(AppError::NeedsApproval),
+        (None, false) => Err(AppError::NoApproval),
     }
 }
 
@@ -2642,6 +2650,37 @@ mod tests {
         }
     }
 
+    /// The worker cannot tell for itself whether anyone can answer an
+    /// ask, so a job held to a change set tells it.
+    #[test]
+    fn a_job_held_to_a_change_set_starts_its_worker_as_watched_only_where_it_is() {
+        let change_set = ChangeSet::new(Vec::new(), Vec::new());
+        for (watched, flags) in [
+            (false, " --change-set /staged/change-set.json"),
+            (true, " --change-set /staged/change-set.json --watched"),
+        ] {
+            let approval = Approval::ChangeSet {
+                change_set: change_set.clone(),
+                watched,
+            };
+            let job = Job {
+                mode: Mode::Apply { approval },
+                ..job()
+            };
+            let staged = Some("/staged/change-set.json");
+            let command = job
+                .command("lusid-apply", "/project", Vec::new(), staged)
+                .unwrap();
+            assert_eq!(
+                command.shell_line(),
+                format!(
+                    "lusid-apply --root /project --plan /project/plans/web.lusid --log info{flags}"
+                ),
+                "watched: {watched}"
+            );
+        }
+    }
+
     #[test]
     fn a_job_hands_its_worker_each_name_of_its_selection_as_one_word() {
         let selection: Vec<SelectionName> = ["web/nginx", "file:/etc/my motd"]
@@ -2680,7 +2719,10 @@ mod tests {
     fn held_to(change_set: &ChangeSet) -> Job<'static> {
         Job {
             mode: Mode::Apply {
-                approval: Approval::ChangeSet(change_set.clone()),
+                approval: Approval::ChangeSet {
+                    change_set: change_set.clone(),
+                    watched: false,
+                },
             },
             ..job()
         }
@@ -2917,12 +2959,13 @@ mod tests {
             // is refused.
             ((None, true, false), Some("yes")),
             ((None, false, false), None),
-            // A change set approves with a terminal UI or without one.
-            ((change_set(), false, true), Some("change set")),
+            // A change set approves with a terminal UI or without one,
+            // and the run is watched where the terminal UI is there.
+            ((change_set(), false, true), Some("change set, watched")),
             ((change_set(), false, false), Some("change set")),
             // The command line refuses `--yes` beside one. A caller that
             // gives both gets the change set's approval and no more.
-            ((change_set(), true, true), Some("change set")),
+            ((change_set(), true, true), Some("change set, watched")),
             ((change_set(), true, false), Some("change set")),
         ];
         for ((change_set, yes, use_tui), expected) in cases {
@@ -2933,8 +2976,9 @@ mod tests {
             let approved = match approval(change_set, yes, use_tui, Vec::new()) {
                 Ok(Approval::Asked { .. }) => Some("asked"),
                 Ok(Approval::Yes { .. }) => Some("yes"),
-                Ok(Approval::ChangeSet(_)) => Some("change set"),
-                Err(AppError::NeedsApproval) => None,
+                Ok(Approval::ChangeSet { watched: true, .. }) => Some("change set, watched"),
+                Ok(Approval::ChangeSet { watched: false, .. }) => Some("change set"),
+                Err(AppError::NoApproval) => None,
                 Err(other) => panic!("{case}: {other}"),
             };
             assert_eq!(approved, expected, "{case}");
