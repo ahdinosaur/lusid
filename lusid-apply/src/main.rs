@@ -10,7 +10,9 @@
 //!   plan or its declared targets are wrong.
 //! - `2` on IO / context / system / JSON-parameter errors - the operator's
 //!   environment is wrong - and on a `--select` name that names no atom of
-//!   the plan, as on a command line that does not read.
+//!   the plan, as on a command line that does not read. A `--plan` that
+//!   lies outside the project at `--root` is such a command line, and
+//!   writes no stream.
 //! - `3` where the change set of `--change-set` was not applied in full:
 //!   it was refused before any probe, or the run stopped at an epoch that
 //!   is not as it approved: the machine has moved since the preview, or
@@ -21,21 +23,27 @@
 //!   "something broke").
 
 use clap::Parser;
-use lusid_plan::{PlanId, SelectionName};
+use lusid_plan::SelectionName;
 use std::path::PathBuf;
 use tracing::{debug, error};
 use tracing_subscriber::{EnvFilter, fmt};
 
-use lusid_apply::{ApplyError, ApplyOptions, Approval, Mode, apply};
+use lusid_apply::{ApplyError, ApplyOptions, Approval, Mode, apply, plan_in_project};
 
 #[derive(Parser, Debug)]
 #[command(name = "lusid-apply", about = "Apply a Lusid plan.", version)]
 struct Cli {
-    /// Absolute or relative path to the lusid root.
+    /// Absolute or relative path to the project's directory on this
+    /// machine: the one that holds `lusid.toml`, or where its plan files
+    /// were staged.
     #[arg(long = "root")]
     root_path: PathBuf,
 
-    /// Absolute or relative path to the .lusid plan file.
+    /// Absolute or relative path to the .lusid plan file, which lies in
+    /// the root. Its location relative to the root is its name, which is
+    /// what an error and the stream call it. A nested plan is named the
+    /// same way, by its `module` string resolved against the name of the
+    /// file that calls it.
     #[arg(long = "plan")]
     plan_path: PathBuf,
 
@@ -121,13 +129,18 @@ async fn main() {
     install_tracing(&cli.log);
     debug!(cli = ?cli, "parsed cli");
 
-    let plan_path = cli
-        .plan_path
-        .canonicalize()
-        .unwrap_or(cli.plan_path.clone());
-    let plan_id = PlanId::Path(plan_path.clone());
+    // A `--plan` that lies outside the project at `--root` is a command
+    // line the worker cannot use, so it ends as one that does not read:
+    // with no stream.
+    let (root_path, plan_id) = match plan_in_project(&cli.root_path, &cli.plan_path) {
+        Ok(found) => found,
+        Err(err) => {
+            error!("{err}");
+            std::process::exit(2);
+        }
+    };
     let options = ApplyOptions {
-        root_path: cli.root_path,
+        root_path,
         plan_id,
         params_json: cli.params_json,
         identity_path: cli.identity_path,
@@ -170,6 +183,7 @@ fn exit_code(error: &ApplyError) -> i32 {
         ApplyError::Context(_)
         | ApplyError::GetSystem(_)
         | ApplyError::JsonParameters(_)
+        | ApplyError::SecretsDir(_)
         | ApplyError::RimuParameters(_)
         | ApplyError::JsonOutput(_)
         | ApplyError::ReadOperationStdio(_)

@@ -328,7 +328,7 @@ It sets the protocol's `readOnlyHint`, which is a hint to the client and no guar
       "atom": null,
       "depth": 1,
       "epoch": null,
-      "meta": { "id": { "PlanItem": { "path": "www", "plan_id": { "Path": "/home/me/infra/web.lusid" } } } }
+      "meta": { "id": { "PlanItem": { "path": "www", "plan_id": { "Path": "web.lusid" } } } }
     },
     {
       "atom": {
@@ -362,10 +362,10 @@ What reaching the machine does depends on `via`, and the tool's description says
 A run that did not succeed is a tool error. The tool reads how the run ended from the stream's final event and from how the worker exited, and returns the tree only where both say the run succeeded. A plan error's text holds the plan file, the line and the column where the error has a place in the file, then the message, then how the worker exited:
 
 ```
-the run failed (plan): /home/me/infra/web.lusid:7:14: <message> (lusid-apply exited with code 1)
+the run failed (plan): plans/web.lusid:7:14: <message> (lusid-apply exited with code 1)
 ```
 
-The file is named as the worker read it: on `dev` and `remote`, the copy on the machine.
+The file is named by its place in the project, relative to `lusid.toml`: the same by every way in.
 
 The tool reads the stream as every reader in lusid does, so a stream lusid would refuse under `--json` is a tool error. A machine that cannot be reached the way `via` names is one too: an id `lusid.toml` does not have, `local` for a machine that is not this one, `remote` for a machine with no `remote` block.
 
@@ -511,7 +511,7 @@ Stdout is then the stream of the `lusid-apply` worker: one JSON object per line,
 Three lines of one run's fifteen:
 
 ```json
-{"seq":0,"event":{"StreamVersion":{"version":11}}}
+{"seq":0,"event":{"StreamVersion":{"version":12}}}
 {"seq":2,"event":{"ResourcesStart":{}}}
 {"seq":14,"event":{"RunEnded":{"Succeeded":{"had_changes":true}}}}
 ```

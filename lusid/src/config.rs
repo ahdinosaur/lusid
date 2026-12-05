@@ -1,7 +1,7 @@
 //! `lusid.toml` deserialization. Splits into an on-disk `ConfigToml`
-//! (deserialized straight from TOML) and an in-memory [`Config`] where plan
-//! paths have been resolved to absolute, CLI/env overrides have been
-//! applied, and defaults filled in.
+//! (deserialized straight from TOML) and an in-memory [`Config`] where each
+//! plan path has been resolved to the plan file's name in the project,
+//! CLI/env overrides have been applied, and defaults filled in.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -13,6 +13,8 @@ use tokio::fs::read_to_string;
 use toml::Value;
 
 use lusid_machine::Machine;
+use lusid_params::{DotDotAfterSymlink, resolve_by_text};
+use lusid_plan::{PlanId, PlanNameError};
 use lusid_system::{Arch, Hostname, Os};
 
 use crate::Cli;
@@ -67,10 +69,21 @@ pub enum ConfigError {
         source: toml::de::Error,
     },
 
-    #[error("failed to resolve plan path: {base_path} + {plan_path}")]
-    ResolvingPlanPath {
-        base_path: PathBuf,
-        plan_path: PathBuf,
+    /// A `..` of the path to `lusid.toml` follows a symlink.
+    #[error("the config path cannot be spelled one way: {0}")]
+    ConfigPath(#[source] DotDotAfterSymlink),
+
+    /// A machine's `plan` leads outside the project, or through a `..`
+    /// that follows a symlink, so the file has no name in the project.
+    #[error(
+        "machine {machine_id:?}: the plan {plan:?} is no plan file of the project at {project:?}: {source}"
+    )]
+    PlanNotInProject {
+        machine_id: String,
+        plan: PathBuf,
+        project: PathBuf,
+        #[source]
+        source: PlanNameError,
     },
 }
 
@@ -81,9 +94,10 @@ struct ConfigToml {
     pub log: Option<String>,
 }
 
-/// Resolved configuration. `path` is the absolute config file location
-/// (used to derive `root()`, the plan-resolution base). `machines` map is
-/// keyed by the TOML section name.
+/// Resolved configuration. `path` is the absolute config file location,
+/// spelled one way (used to derive `root()`, the project's directory, which
+/// a plan file is named within). `machines` map is keyed by the TOML
+/// section name.
 #[derive(Debug, Clone)]
 pub struct Config {
     pub path: PathBuf,
@@ -99,13 +113,13 @@ struct MachineConfigToml {
     pub params: Option<Value>,
 }
 
-/// Per-machine entry. `plan` is already resolved to an absolute path (see
-/// [`Config::resolve_plan_path`]); `params` is a raw TOML value that will
-/// be converted to JSON and handed to `lusid-apply --params`.
+/// Per-machine entry. `plan` is the plan file's name in the project (see
+/// [`Config::plan_name`]); `params` is a raw TOML value that will be
+/// converted to JSON and handed to `lusid-apply --params`.
 #[derive(Debug, Clone)]
 pub struct MachineConfig {
     pub machine: Machine,
-    pub plan: PathBuf,
+    pub plan: PlanId,
     pub params: Option<Value>,
 }
 
@@ -115,6 +129,7 @@ pub struct MachineConfig {
 pub struct ListedMachine {
     /// The machine's name in `lusid.toml`, its `[machines.<id>]`.
     pub id: String,
+    /// Where the plan file is on this machine.
     pub plan: PathBuf,
     pub hostname: Hostname,
     pub arch: Arch,
@@ -134,10 +149,7 @@ pub struct ListedRemote {
 
 impl Config {
     pub async fn load(path: &Path, cli: &Cli) -> Result<Self, ConfigError> {
-        let path = Self::file_path(path).map_err(|source| ConfigError::Absolute {
-            path: path.to_owned(),
-            source,
-        })?;
+        let path = Self::file_path(path)?;
 
         let config = Self::load_config(&path).await?;
         let ConfigToml { machines, log } = config;
@@ -220,7 +232,7 @@ impl Config {
                 } = machine;
                 ListedMachine {
                     id: id.clone(),
-                    plan: plan.clone(),
+                    plan: plan.location(self.root()),
                     hostname: hostname.clone(),
                     arch: *arch,
                     os: os.clone(),
@@ -238,12 +250,18 @@ impl Config {
         self.path.parent().unwrap()
     }
 
-    /// The config file's absolute path. Callers may pass the directory
-    /// that holds `lusid.toml` or the file itself, either one relative.
-    /// The path is absolute so that its parent, `root()`, is a directory:
-    /// a bare file name's parent is the empty path.
-    fn file_path(path: &Path) -> io::Result<PathBuf> {
-        let path = std::path::absolute(path)?;
+    /// The config file's absolute path, spelled one way by its text.
+    /// Callers may pass the directory that holds `lusid.toml` or the file
+    /// itself, either one relative. The path is absolute so that its
+    /// parent, `root()`, is a directory: a bare file name's parent is the
+    /// empty path. It is spelled one way so that a plan file's location
+    /// starts with it, which is how the file gets its name.
+    fn file_path(path: &Path) -> Result<PathBuf, ConfigError> {
+        let absolute = std::path::absolute(path).map_err(|source| ConfigError::Absolute {
+            path: path.to_owned(),
+            source,
+        })?;
+        let path = resolve_by_text(&absolute).map_err(ConfigError::ConfigPath)?;
         Ok(if path.is_dir() {
             path.join("lusid.toml")
         } else {
@@ -267,7 +285,7 @@ impl Config {
 
     fn resolve_machines(
         machines: BTreeMap<String, MachineConfigToml>,
-        plan_path: &Path,
+        config_path: &Path,
     ) -> Result<BTreeMap<String, MachineConfig>, ConfigError> {
         machines
             .into_iter()
@@ -277,33 +295,33 @@ impl Config {
                     plan,
                     params,
                 } = config;
-                Ok((
-                    name,
-                    MachineConfig {
-                        machine,
-                        plan: Self::resolve_plan_path(plan_path, &plan)?,
-                        params,
-                    },
-                ))
+                let plan = Self::plan_name(config_path, &plan).map_err(|source| {
+                    ConfigError::PlanNotInProject {
+                        machine_id: name.clone(),
+                        plan,
+                        project: config_path.parent().unwrap_or(config_path).to_owned(),
+                        source,
+                    }
+                })?;
+                let config = MachineConfig {
+                    machine,
+                    plan,
+                    params,
+                };
+                Ok((name, config))
             })
             .collect::<Result<_, _>>()
     }
 
-    fn resolve_plan_path(base_path: &Path, plan_path: &Path) -> Result<PathBuf, ConfigError> {
-        let path = if plan_path.is_absolute() {
-            plan_path.to_path_buf()
-        } else {
-            base_path
-                .parent()
-                .map(|parent| parent.join(plan_path))
-                .ok_or_else(|| ConfigError::ResolvingPlanPath {
-                    base_path: base_path.to_owned(),
-                    plan_path: plan_path.to_owned(),
-                })?
-        };
-        // Drops each `.` but keeps each `..`, since where a `..` leads
-        // depends on the symlinks before it.
-        Ok(path.components().collect())
+    /// The name of the plan file a machine's `plan` leads to, in the
+    /// project of the config file at `config_path`: its location within
+    /// the project, with each `.` and `..` of `plan` taken out by the text
+    /// alone. A `plan` that leads outside the project names no plan file,
+    /// nor does one whose `..` follows a symlink, where the text and the
+    /// disk part ways.
+    fn plan_name(config_path: &Path, plan: &Path) -> Result<PlanId, PlanNameError> {
+        let root = config_path.parent().unwrap_or(config_path);
+        PlanId::within(root, &root.join(plan))
     }
 }
 
@@ -329,29 +347,35 @@ mod tests {
     }
 
     #[test]
-    fn a_plan_path_is_resolved_without_its_dot_components() {
-        // `Path` equality skips a `.`, but its string, which a program reads
-        // in `machines list --json` and in a plan error's file, does not.
+    fn a_plan_is_named_by_its_location_within_the_project() {
+        // A program reads the name in a plan error's file and in each id
+        // of the tree, so one file has one spelling.
         let config = Path::new("/project/lusid.toml");
-        let resolved = |plan: &str| {
-            Config::resolve_plan_path(config, Path::new(plan))
-                .unwrap()
-                .into_os_string()
-        };
-        assert_eq!(resolved("./plan.lusid"), "/project/plan.lusid");
-        assert_eq!(resolved("./plans/./web.lusid"), "/project/plans/web.lusid");
-        assert_eq!(resolved("/elsewhere/./web.lusid"), "/elsewhere/web.lusid");
+        let named = |plan: &str| Config::plan_name(config, Path::new(plan)).map(|id| id.name());
+        assert_eq!(named("./plan.lusid"), Ok("plan.lusid".into()));
+        assert_eq!(named("./plans/./web.lusid"), Ok("plans/web.lusid".into()));
+        assert_eq!(named("plans/../web.lusid"), Ok("web.lusid".into()));
         assert_eq!(
-            resolved("../shared/web.lusid"),
-            "/project/../shared/web.lusid"
+            named("/project/plans/web.lusid"),
+            Ok("plans/web.lusid".into())
         );
+    }
+
+    #[test]
+    fn a_plan_outside_the_project_has_no_name() {
+        let config = Path::new("/project/lusid.toml");
+        let named = |plan: &str| Config::plan_name(config, Path::new(plan));
+        let outside = Err(PlanNameError::OutsideProject);
+        assert_eq!(named("../shared/web.lusid"), outside);
+        assert_eq!(named("/elsewhere/./web.lusid"), outside);
+        assert_eq!(named("plans/../../project-2/web.lusid"), outside);
     }
 
     #[test]
     fn machines_list_holds_each_machine_with_its_remote_or_null() {
         let machine = |toml: &str| MachineConfig {
             machine: toml::from_str(toml).unwrap(),
-            plan: PathBuf::from("/project/plan.lusid"),
+            plan: PlanId::Path(PathBuf::from("plan.lusid")),
             params: Some(toml::from_str("secret = \"not listed\"").unwrap()),
         };
         let config = Config {
@@ -383,9 +407,9 @@ vm = { cpu_count = 2 }
             log: DEFAULT_LOG.to_owned(),
         };
 
-        // In the order of their ids. The remote's port is the default it
-        // falls back to, and neither `params`, `vm` nor the SSH key is a
-        // field.
+        // In the order of their ids. The plan is where the file is, the
+        // remote's port is the default it falls back to, and neither
+        // `params`, `vm` nor the SSH key is a field.
         let expected = serde_json::json!([
             {
                 "id": "laptop",

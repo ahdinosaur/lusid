@@ -1,57 +1,156 @@
 //! Identifiers for plans and their internal nodes.
 //!
-//! - [`PlanId`] - where to find a plan (local path or, eventually, a git URL).
+//! - [`PlanId`] - a plan file's name: its location within the project.
 //! - [`PlanNodeId`] - how to name a specific node inside a planned tree for causality
 //!   references (`requires` / `required_by`).
 
-use lusid_resource::AtomKey;
-use lusid_store::StoreItemId;
-use rimu::SourceId;
-use serde::{Deserialize, Serialize};
 use std::{
     fmt::Display,
     path::{Path, PathBuf},
 };
+
+use displaydoc::Display as DisplayDoc;
+use rimu::SourceId;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
 use url::Url;
+
+use lusid_params::{DotDotAfterSymlink, resolve_by_text};
+use lusid_resource::AtomKey;
 
 use crate::path::PlanPath;
 
-/// Location of a plan source. `PlanId::Git` is declared but not yet wired through the
-/// store (see the `From<PlanId> for StoreItemId` impl below).
+/// A plan file, by its name.
+///
+/// `Path` holds the file's location within the project, relative to the
+/// directory that holds `lusid.toml`, with no `.` and no `..` in it, as
+/// `plans/web.lusid`. So a path has the same name on every machine and by
+/// every way in, and the name is what lusid sends and shows. Where the file
+/// is read from is another thing: [`location`](Self::location), under the
+/// project's directory as this machine holds it.
+///
+/// `Git` is declared but not yet wired through the store (see
+/// [`location`](Self::location)).
+///
+/// Note(cc): `Path` is public and read off the wire, so nothing holds a
+/// value to the rule above but the functions that make one, `within` and
+/// `join`. Make the field private once a caller builds one from input.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum PlanId {
     Path(PathBuf),
     Git(Url, PathBuf),
 }
 
-impl PlanId {
-    /// Resolve a child plan reference against this plan's directory.
-    ///
-    /// `self` is treated as a file path; the child is joined against the file's parent
-    /// directory. So joining `"foo/bar.lusid"` with `"baz.lusid"` yields `"foo/baz.lusid"`.
-    pub fn join<P: AsRef<Path>>(&self, path: P) -> PlanId {
-        match self {
-            PlanId::Path(current_path) => PlanId::Path(relative(current_path, path)),
-            PlanId::Git(url, current_path) => {
-                PlanId::Git(url.clone(), relative(current_path, path))
-            }
-        }
-    }
+/// Why a path names no plan file of the project.
+#[derive(Debug, Clone, PartialEq, Eq, Error, DisplayDoc)]
+pub enum PlanNameError {
+    /// it is outside the project
+    OutsideProject,
 
-    /// The local filesystem path, if this plan is a local file. `None` for `Git`.
-    pub fn as_path(self) -> Option<PathBuf> {
-        match self {
-            PlanId::Path(path) => Some(path),
-            PlanId::Git(_, _) => None,
+    /// a ".." in it follows the symlink "{symlink}", so its text and the disk lead to different files
+    DotDotAfterSymlink { symlink: String },
+
+    /// it is an absolute path, where a module is written relative to the plan file that calls it
+    AbsoluteModule,
+}
+
+impl PlanNameError {
+    /// `error`, with its symlink named within the project at `root` where
+    /// it is in it.
+    fn dot_dot(root: &Path, error: DotDotAfterSymlink) -> Self {
+        let symlink = error.symlink.strip_prefix(root).unwrap_or(&error.symlink);
+        Self::DotDotAfterSymlink {
+            symlink: symlink.to_string_lossy().into_owned(),
         }
     }
 }
 
-fn relative<P: AsRef<Path>>(current_path: &Path, next_path: P) -> PathBuf {
+impl PlanId {
+    /// The name of the plan file at `location`, in the project at `root`.
+    /// `root` is absolute and spelled one way, and `location` is spelled
+    /// one way here, by its text ([`resolve_by_text`]).
+    ///
+    /// A location outside the project has no name, and neither has one
+    /// whose `..` follows a symlink.
+    pub fn within(root: &Path, location: &Path) -> Result<Self, PlanNameError> {
+        let location =
+            resolve_by_text(location).map_err(|error| PlanNameError::dot_dot(root, error))?;
+        match location.strip_prefix(root) {
+            Ok(name) if name.file_name().is_some() => Ok(PlanId::Path(name.to_path_buf())),
+            _ => Err(PlanNameError::OutsideProject),
+        }
+    }
+
+    /// The plan file a `module` string of this plan names: `module`
+    /// resolved against this file's directory, by its text.
+    ///
+    /// So joining `"plans/web.lusid"` with `"../shared/tools.lusid"` yields
+    /// `"shared/tools.lusid"`.
+    ///
+    /// An absolute `module` is refused, though it may lie in the project
+    /// here: the project is another directory on another machine, so the
+    /// path would name the file by one way in and nothing by the next.
+    pub fn join(&self, root: &Path, module: &str) -> Result<PlanId, PlanNameError> {
+        if Path::new(module).is_absolute() {
+            return Err(PlanNameError::AbsoluteModule);
+        }
+        match self {
+            PlanId::Path(_) => Self::within(root, &relative(&self.location(root), module)),
+            PlanId::Git(url, current_path) => {
+                Ok(PlanId::Git(url.clone(), relative(current_path, module)))
+            }
+        }
+    }
+
+    /// Where this machine holds the file: under `root`, the project's
+    /// directory here.
+    pub fn location(&self, root: &Path) -> PathBuf {
+        match self {
+            PlanId::Path(name) => root.join(name),
+            // TODO(cc): wire `PlanId::Git` through the store. The rest of the pipeline
+            // already accepts it (SourceId, diagnostics, etc.) - the missing piece is
+            // a Git-aware `StoreItemId` variant.
+            PlanId::Git(_url, _path) => todo!(),
+        }
+    }
+
+    /// The name, as it is sent and shown: `plans/web.lusid`.
+    pub fn name(&self) -> String {
+        match self {
+            PlanId::Path(name) => name.to_string_lossy().into_owned(),
+            PlanId::Git(url, path) => git_source(url, path),
+        }
+    }
+
+    /// The id rimu knows the file's source by. It is the file's location,
+    /// since a relative `host-path` is resolved against it, and a span in
+    /// the file is turned back into the name by [`of_source`](Self::of_source).
+    pub fn source_id(&self, root: &Path) -> SourceId {
+        match self {
+            PlanId::Path(_) => SourceId::from(self.location(root).to_string_lossy().into_owned()),
+            PlanId::Git(url, path) => SourceId::from(git_source(url, path)),
+        }
+    }
+
+    /// The name of the plan file whose [`source_id`](Self::source_id) is
+    /// `source`, in the project at `root`.
+    pub fn of_source(root: &Path, source: &SourceId) -> Result<Self, PlanNameError> {
+        Self::within(root, Path::new(source.as_str()))
+    }
+}
+
+fn relative(current_path: &Path, next_path: &str) -> PathBuf {
     current_path
         .parent()
         .unwrap_or(&PathBuf::default())
         .join(next_path)
+}
+
+fn git_source(url: &Url, path: &Path) -> String {
+    let mut url = url.clone();
+    url.query_pairs_mut()
+        .append_pair("path", &path.to_string_lossy());
+    url.to_string()
 }
 
 impl Display for PlanId {
@@ -59,31 +158,6 @@ impl Display for PlanId {
         match self {
             PlanId::Path(path) => write!(f, "Path({})", path.display()),
             PlanId::Git(url, path) => write!(f, "Git({}, {})", url, path.display()),
-        }
-    }
-}
-
-impl From<PlanId> for StoreItemId {
-    fn from(value: PlanId) -> Self {
-        match value {
-            PlanId::Path(path) => StoreItemId::LocalFile(path),
-            // TODO(cc): wire `PlanId::Git` through the store. The rest of the pipeline
-            // already accepts it (SourceId, diagnostics, etc.) - the missing piece is
-            // a Git-aware `StoreItemId` variant.
-            PlanId::Git(_url, _path) => todo!(),
-        }
-    }
-}
-
-impl From<PlanId> for SourceId {
-    fn from(value: PlanId) -> Self {
-        match value {
-            PlanId::Path(path) => SourceId::from(path.to_string_lossy().to_string()),
-            PlanId::Git(mut url, path) => {
-                url.query_pairs_mut()
-                    .append_pair("path", &path.to_string_lossy());
-                SourceId::from(url.to_string())
-            }
         }
     }
 }
@@ -152,13 +226,99 @@ impl Display for SubItemScope {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
 
     fn plan_item(path: &str) -> PlanNodeId {
         PlanNodeId::PlanItem {
             path: path.parse().expect("the test's path is one"),
             plan_id: PlanId::Path(PathBuf::from("nginx.lusid")),
         }
+    }
+
+    fn named(root: &str, location: &str) -> Result<String, PlanNameError> {
+        PlanId::within(Path::new(root), Path::new(location)).map(|id| id.name())
+    }
+
+    #[test]
+    fn a_plan_file_is_named_by_its_location_within_the_project() {
+        assert_eq!(
+            named("/project", "/project/plan.lusid"),
+            Ok("plan.lusid".into())
+        );
+        assert_eq!(
+            named("/project", "/project/./plans/../plans/web.lusid"),
+            Ok("plans/web.lusid".into())
+        );
+        let id = PlanId::Path(PathBuf::from("plans/web.lusid"));
+        assert_eq!(
+            id.location(Path::new("/var/lib/lusid/project")),
+            PathBuf::from("/var/lib/lusid/project/plans/web.lusid")
+        );
+    }
+
+    #[test]
+    fn a_location_outside_the_project_has_no_name() {
+        let outside = Err(PlanNameError::OutsideProject);
+        assert_eq!(named("/project", "/elsewhere/plan.lusid"), outside);
+        assert_eq!(named("/project", "/project/../shared/plan.lusid"), outside);
+        assert_eq!(named("/project", "/projects/plan.lusid"), outside);
+        // The project's directory is no plan file.
+        assert_eq!(named("/project", "/project/plans/.."), outside);
+    }
+
+    #[test]
+    fn a_module_is_resolved_against_the_name_of_the_file_that_calls_it() {
+        let root = Path::new("/project");
+        let caller = PlanId::Path(PathBuf::from("plans/web.lusid"));
+        let joined = |module: &str| caller.join(root, module).map(|id| id.name());
+        assert_eq!(joined("./tools.lusid"), Ok("plans/tools.lusid".into()));
+        assert_eq!(
+            joined("./../shared/./tools.lusid"),
+            Ok("shared/tools.lusid".into())
+        );
+        assert_eq!(
+            joined("../../tools.lusid"),
+            Err(PlanNameError::OutsideProject)
+        );
+        // An absolute module is refused wherever it leads: the project is
+        // another directory on the next machine.
+        assert_eq!(
+            joined("/project/shared/tools.lusid"),
+            Err(PlanNameError::AbsoluteModule)
+        );
+        assert_eq!(
+            joined("/elsewhere/tools.lusid"),
+            Err(PlanNameError::AbsoluteModule)
+        );
+    }
+
+    #[test]
+    fn a_source_id_is_the_location_and_reads_back_as_the_name() {
+        let root = Path::new("/var/lib/lusid/project");
+        let id = PlanId::Path(PathBuf::from("plans/web.lusid"));
+        let source = id.source_id(root);
+        assert_eq!(source.as_str(), "/var/lib/lusid/project/plans/web.lusid");
+        assert_eq!(PlanId::of_source(root, &source), Ok(id));
+    }
+
+    #[test]
+    fn a_module_whose_dot_dot_follows_a_symlink_names_the_symlink_within_the_project() {
+        let dir = tempfile::tempdir().expect("create the temp dir");
+        let root = dir.path();
+        std::fs::create_dir(root.join("real")).expect("create the real directory");
+        std::os::unix::fs::symlink(root.join("real"), root.join("linked"))
+            .expect("create the symlink");
+
+        let caller = PlanId::Path(PathBuf::from("plan.lusid"));
+        assert_eq!(
+            caller.join(root, "./linked/../tools.lusid"),
+            Err(PlanNameError::DotDotAfterSymlink {
+                symlink: "linked".into()
+            })
+        );
+        assert_eq!(
+            caller.join(root, "./real/../tools.lusid"),
+            Ok(PlanId::Path(PathBuf::from("tools.lusid")))
+        );
     }
 
     #[test]

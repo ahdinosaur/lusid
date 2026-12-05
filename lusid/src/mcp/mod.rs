@@ -882,7 +882,7 @@ mod tests {
         let plan_error = ended(RunEnding::Failed {
             error: RunError {
                 kind: RunErrorKind::Plan {
-                    file: "/project/plan.lusid".to_owned(),
+                    file: "plan.lusid".to_owned(),
                     span: Some(SourceSpan {
                         start: SourcePosition {
                             line: 7,
@@ -918,12 +918,12 @@ mod tests {
             ),
             (
                 succeeded(&plan_error, exited(1)),
-                "the run failed (plan): /project/plan.lusid:7:14: no such state \
+                "the run failed (plan): plan.lusid:7:14: no such state \
                  (lusid-apply exited with code 1)",
             ),
             (
                 succeeded(&plan_error, Ok(())),
-                "the run failed (plan): /project/plan.lusid:7:14: no such state \
+                "the run failed (plan): plan.lusid:7:14: no such state \
                  (lusid-apply exited with code 0)",
             ),
             (

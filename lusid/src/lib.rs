@@ -914,7 +914,7 @@ where
     let MachineConfig { plan, params, .. } = machine;
     let job = Job {
         root: config.root(),
-        plan: &plan,
+        plan,
         log: &config.log,
         params: params.as_ref(),
         mode,
@@ -932,8 +932,8 @@ where
 /// The `local` way in: the worker is a child of this process. It stages the
 /// worker, written out of this binary into lusid's cache, and beside it the
 /// change set of an apply held to one. The worker reads the plan and the
-/// project's secrets where they are. It gives back the change set's file,
-/// which it removes.
+/// project's secrets where they are, in the project's own directory. It
+/// gives back the change set's file, which it removes.
 struct LocalWay<'a> {
     job: Job<'a>,
     secrets_dir: &'a Path,
@@ -985,7 +985,7 @@ impl Way for LocalWay<'_> {
         };
         let command = self.job.command(
             worker,
-            &self.job.plan.to_string_lossy(),
+            &self.job.root.to_string_lossy(),
             secrets,
             change_set.as_deref(),
         )?;
@@ -1037,8 +1037,9 @@ where
 }
 
 /// Working directory on the target for `remote apply`. Persistent across
-/// applies. Holds the uploaded `lusid-apply` binary, the uploaded plan dir,
-/// and (transiently) the per-apply re-encrypted secrets ciphertexts.
+/// applies. Holds the uploaded `lusid-apply` binary, the plan's directory
+/// at its place in the project under `project`, and (transiently) the
+/// per-apply re-encrypted secrets ciphertexts.
 const REMOTE_ROOT: &str = "/var/lib/lusid";
 
 /// The project's secrets as one run forwards them: a future that
@@ -1106,7 +1107,7 @@ where
 
     let job = Job {
         root: config.root(),
-        plan: &plan,
+        plan,
         log: &config.log,
         params: params.as_ref(),
         mode,
@@ -1135,8 +1136,9 @@ where
 
 /// The `remote` way in: the worker runs on the target itself, over SSH. It
 /// stages under [`REMOTE_ROOT`] the secrets re-encrypted for the target,
-/// the plan's directory, the change set of an apply held to one, and the
-/// worker. It gives back those secrets, that change set and the session.
+/// the plan's directory at its place in a project directory there, the
+/// change set of an apply held to one, and the worker. It gives back those
+/// secrets, that change set and the session.
 struct RemoteWay<'a, S> {
     session: S,
 
@@ -1167,7 +1169,7 @@ impl<S: Session> Way for RemoteWay<'_, S> {
     async fn start(&mut self) -> Result<Worker, AppError> {
         let remote = self.remote;
         let guest_secrets_dir = format!("{REMOTE_ROOT}/secrets");
-        let guest_plan_dir = format!("{REMOTE_ROOT}/plan");
+        let guest_project = format!("{REMOTE_ROOT}/project");
         let guest_apply_path = format!("{REMOTE_ROOT}/lusid-apply");
 
         // 1. Bootstrap (non-root only): create dirs and chown them so SFTP can write.
@@ -1209,13 +1211,12 @@ impl<S: Session> Way for RemoteWay<'_, S> {
         }
         self.secrets_staged = forward_secrets;
 
-        // 4. Upload plan dir.
-        let plan_local_dir = self.job.plan.parent().unwrap();
-        let plan_filename = self.job.plan.file_name().unwrap().to_string_lossy();
+        // 4. Upload plan dir, to its place in the project.
+        let (local, staged) = self.job.staged_plan_dir(&guest_project);
         self.session
             .put(SshVolume::DirPath {
-                local: plan_local_dir.to_path_buf(),
-                remote: guest_plan_dir.clone(),
+                local,
+                remote: staged,
             })
             .await?;
 
@@ -1276,7 +1277,7 @@ impl<S: Session> Way for RemoteWay<'_, S> {
         };
         let mut command = self.job.command(
             &guest_apply_path,
-            &format!("{guest_plan_dir}/{plan_filename}"),
+            &guest_project,
             secrets,
             self.staged_change_set.as_deref(),
         )?;
@@ -1517,7 +1518,7 @@ async fn wait_for_vm_ready<S: Session>(
     Ok(())
 }
 
-/// Create `/var/lib/lusid` and its `plan` / `secrets` subdirs on the target
+/// Create `/var/lib/lusid` and its `project` / `secrets` subdirs on the target
 /// and chown them to the SSH user. Idempotent. Only called when `user` is
 /// non-root; root SFTP can mkdir directly via `sftp_mkdirs`.
 ///
@@ -1530,8 +1531,8 @@ async fn bootstrap_remote_dirs<S: Session>(
     root: &str,
 ) -> Result<(), AppError> {
     let cmd = format!(
-        "sudo -n mkdir -p {root} {root}/plan {root}/secrets \
-         && sudo -n chown {user} {root} {root}/plan {root}/secrets",
+        "sudo -n mkdir -p {root} {root}/project {root}/secrets \
+         && sudo -n chown {user} {root} {root}/project {root}/secrets",
         root = shell_words::quote(root),
         user = shell_words::quote(user),
     );
@@ -1662,7 +1663,7 @@ where
 
     let job = Job {
         root,
-        plan: &plan,
+        plan,
         log: &config.log,
         params: params.as_ref(),
         mode,
@@ -1686,7 +1687,8 @@ where
 
 /// The `dev` way in, from the point where the machine's VM is up: the
 /// worker runs in the VM, over SSH. It stages in the home of the VM's user
-/// the worker, the plan's directory, the change set of an apply held to
+/// the worker, the plan's directory at its place in a project directory
+/// there, the change set of an apply held to
 /// one and, where the project has secrets for the machine, the VM's own
 /// key and the secrets re-encrypted for it. It gives back the session
 /// alone: the VM is the operator's own, and keeps what was staged.
@@ -1712,8 +1714,8 @@ impl<S: Session> Way for DevWay<'_, S> {
         wait_for_vm_ready(&mut self.session, self.ready_check).await?;
 
         let dev_dir = format!("/home/{}", self.user);
-        let plan_dir = self.job.plan.parent().unwrap();
-        let plan_filename = self.job.plan.file_name().unwrap().to_string_lossy();
+        let guest_project = format!("{dev_dir}/project");
+        let (local, remote) = self.job.staged_plan_dir(&guest_project);
 
         let mut volumes = vec![
             SshVolume::FileBytes {
@@ -1721,10 +1723,7 @@ impl<S: Session> Way for DevWay<'_, S> {
                 permissions: Some(0o755),
                 remote: format!("{dev_dir}/lusid-apply"),
             },
-            SshVolume::DirPath {
-                local: plan_dir.to_path_buf(),
-                remote: format!("{dev_dir}/plan"),
-            },
+            SshVolume::DirPath { local, remote },
         ];
 
         let mut change_set = None;
@@ -1765,7 +1764,7 @@ impl<S: Session> Way for DevWay<'_, S> {
 
         let command = self.job.command(
             format!("{dev_dir}/lusid-apply"),
-            &format!("{dev_dir}/plan/{plan_filename}"),
+            &guest_project,
             secrets,
             change_set.as_deref(),
         )?;
@@ -1834,6 +1833,7 @@ mod tests {
     use std::ffi::OsStr;
 
     use lusid_apply_stdio::{ChangeSet, STREAM_VERSION, StreamError};
+    use lusid_plan::PlanId;
 
     use super::*;
     use crate::reach::WorkerCommand;
@@ -2051,7 +2051,7 @@ mod tests {
     fn job() -> Job<'static> {
         Job {
             root: Path::new("/project"),
-            plan: Path::new("/project/plans/web.lusid"),
+            plan: PlanId::Path(PathBuf::from("plans/web.lusid")),
             log: "info",
             params: None,
             mode: Mode::Apply {
@@ -2400,15 +2400,15 @@ mod tests {
         assert_eq!(
             steps.taken(),
             [
-                "run sudo -n mkdir -p /var/lib/lusid /var/lib/lusid/plan /var/lib/lusid/secrets \
-                 && sudo -n chown deploy /var/lib/lusid /var/lib/lusid/plan /var/lib/lusid/secrets",
+                "run sudo -n mkdir -p /var/lib/lusid /var/lib/lusid/project /var/lib/lusid/secrets \
+                 && sudo -n chown deploy /var/lib/lusid /var/lib/lusid/project /var/lib/lusid/secrets",
                 CLEAR_AS_DEPLOY,
                 r#"put "sealed" at /var/lib/lusid/secrets/api_token.age, mode 600"#,
-                "put the directory /project/plans at /var/lib/lusid/plan",
+                "put the directory /project/plans at /var/lib/lusid/project/plans",
                 r#"put "worker" at /var/lib/lusid/lusid-apply.upload, mode 755"#,
                 "run sudo -n install -m 0755 -o root -g root /var/lib/lusid/lusid-apply.upload \
                  /var/lib/lusid/lusid-apply && rm -f /var/lib/lusid/lusid-apply.upload",
-                r#"start sudo -n /var/lib/lusid/lusid-apply --root /project --plan /var/lib/lusid/plan/web.lusid --log info --guest-mode --identity /etc/ssh/ssh_host_ed25519_key --secrets-dir /var/lib/lusid/secrets --yes --params '{"greeting":"it'\''s on"}'"#,
+                r#"start sudo -n /var/lib/lusid/lusid-apply --root /var/lib/lusid/project --plan /var/lib/lusid/project/plans/web.lusid --log info --guest-mode --identity /etc/ssh/ssh_host_ed25519_key --secrets-dir /var/lib/lusid/secrets --yes --params '{"greeting":"it'\''s on"}'"#,
                 "the worker ended",
                 CLEAR_AS_DEPLOY,
                 "close",
@@ -2433,10 +2433,10 @@ mod tests {
             steps.taken(),
             [
                 "run rm -rf /var/lib/lusid/secrets && mkdir -p /var/lib/lusid/secrets",
-                "put the directory /project/plans at /var/lib/lusid/plan",
+                "put the directory /project/plans at /var/lib/lusid/project/plans",
                 r#"put "worker" at /var/lib/lusid/lusid-apply, mode 755"#,
-                "start /var/lib/lusid/lusid-apply --root /project \
-                 --plan /var/lib/lusid/plan/web.lusid --log info --parse-only",
+                "start /var/lib/lusid/lusid-apply --root /var/lib/lusid/project \
+                 --plan /var/lib/lusid/project/plans/web.lusid --log info --parse-only",
                 "the worker ended",
                 "close",
             ]
@@ -2461,11 +2461,11 @@ mod tests {
             [
                 "run cloud-init status --wait",
                 r#"put "worker" at /home/debian/lusid-apply, mode 755"#,
-                "put the directory /project/plans at /home/debian/plan",
+                "put the directory /project/plans at /home/debian/project/plans",
                 r#"put "the vm's key" at /home/debian/identity, mode 600"#,
                 r#"put "sealed" at /home/debian/secrets/api_token.age"#,
-                "start /home/debian/lusid-apply --root /project \
-                 --plan /home/debian/plan/web.lusid --log info --guest-mode \
+                "start /home/debian/lusid-apply --root /home/debian/project \
+                 --plan /home/debian/project/plans/web.lusid --log info --guest-mode \
                  --identity /home/debian/identity --secrets-dir /home/debian/secrets --yes",
                 "the worker ended",
                 "close",
@@ -2483,11 +2483,11 @@ mod tests {
             ..job()
         };
 
-        // The local way hands `Job::command` the worker and the plan file
+        // The local way hands `Job::command` the worker and the project
         // where they are, and its own arguments for the secrets, left out
         // here.
         let local = job
-            .command("lusid-apply", "/project/plans/web.lusid", Vec::new(), None)
+            .command("lusid-apply", "/project", Vec::new(), None)
             .unwrap();
         assert_eq!(
             local.shell_line(),
@@ -2506,13 +2506,13 @@ mod tests {
         let starts = [
             (
                 "dev preview",
-                "start /home/debian/lusid-apply --root /project \
-                 --plan /home/debian/plan/web.lusid --log info --preview",
+                "start /home/debian/lusid-apply --root /home/debian/project \
+                 --plan /home/debian/project/plans/web.lusid --log info --preview",
             ),
             (
                 "remote preview",
-                "start /var/lib/lusid/lusid-apply --root /project \
-                 --plan /var/lib/lusid/plan/web.lusid --log info --preview",
+                "start /var/lib/lusid/lusid-apply --root /var/lib/lusid/project \
+                 --plan /var/lib/lusid/project/plans/web.lusid --log info --preview",
             ),
         ];
         for (label, start) in starts {
@@ -2534,6 +2534,66 @@ mod tests {
                 .collect();
             assert_eq!(started, [start], "{label}");
             assert_eq!(String::from_utf8_lossy(&written), stream, "{label}");
+        }
+    }
+
+    /// The plan file's name as a worker started by `line` works it out:
+    /// its `--plan` within its `--root`.
+    fn name_the_worker_is_handed(line: &str) -> String {
+        let words = shell_words::split(line).expect("the line splits into words");
+        let after = |flag: &str| {
+            let at = words.iter().position(|word| word == flag);
+            let at = at.unwrap_or_else(|| panic!("{flag} is in {line:?}"));
+            PathBuf::from(&words[at + 1])
+        };
+        let (root, plan) = (after("--root"), after("--plan"));
+        let name = plan
+            .strip_prefix(&root)
+            .unwrap_or_else(|_| panic!("the plan is in the root: {line:?}"));
+        name.to_string_lossy().into_owned()
+    }
+
+    #[tokio::test]
+    async fn the_dev_and_the_remote_way_each_hand_the_worker_what_names_the_plan_file_as_the_local_way_does()
+     {
+        // The local way hands `Job::command` the project where it is.
+        let local = job()
+            .command("lusid-apply", "/project", Vec::new(), None)
+            .unwrap();
+        assert_eq!(
+            name_the_worker_is_handed(&local.shell_line()),
+            "plans/web.lusid"
+        );
+
+        // The dev and the remote way stage the plan's directory at its
+        // place in a project directory of their machine, and hand the
+        // worker that directory: the plan file has the same name there.
+        let staged = [
+            ("dev parse", "/home/debian/project"),
+            ("remote parse", "/var/lib/lusid/project"),
+        ];
+        for (label, project) in staged {
+            let session = clean_session(Some(0));
+            let steps = session.steps();
+            run_over(label, session, PLAIN).await.unwrap();
+            let steps = steps.taken();
+
+            let put = format!("put the directory /project/plans at {project}/plans");
+            assert!(steps.contains(&put), "{label}: {steps:?}");
+            let started: Vec<&String> = steps
+                .iter()
+                .filter(|step| step.starts_with("start "))
+                .collect();
+            assert_eq!(started.len(), 1, "{label}: {steps:?}");
+            assert!(
+                started[0].contains(&format!("--root {project} ")),
+                "{label}: {steps:?}"
+            );
+            assert_eq!(
+                name_the_worker_is_handed(started[0]),
+                "plans/web.lusid",
+                "{label}"
+            );
         }
     }
 
@@ -2566,11 +2626,13 @@ mod tests {
         for (mode, flag, label) in cases {
             let job = Job { mode, ..job() };
             let command = job
-                .command("lusid-apply", "/plan.lusid", Vec::new(), None)
+                .command("lusid-apply", "/project", Vec::new(), None)
                 .unwrap();
             assert_eq!(
                 command.shell_line(),
-                format!("lusid-apply --root /project --plan /plan.lusid --log info{flag}"),
+                format!(
+                    "lusid-apply --root /project --plan /project/plans/web.lusid --log info{flag}"
+                ),
                 "{:?}",
                 job.mode
             );
@@ -2600,12 +2662,12 @@ mod tests {
         for (mode, flag) in cases {
             let job = Job { mode, ..job() };
             let command = job
-                .command("lusid-apply", "/plan.lusid", Vec::new(), None)
+                .command("lusid-apply", "/project", Vec::new(), None)
                 .unwrap();
             assert_eq!(
                 command.shell_line(),
                 format!(
-                    "lusid-apply --root /project --plan /plan.lusid --log info{flag} \
+                    "lusid-apply --root /project --plan /project/plans/web.lusid --log info{flag} \
                      --select web/nginx --select 'file:/etc/my motd'"
                 ),
                 "{:?}",
@@ -2643,7 +2705,7 @@ mod tests {
         let local = job
             .command(
                 "lusid-apply",
-                "/project/plans/web.lusid",
+                "/project",
                 Vec::new(),
                 Some("/cache/7.change-set.json"),
             )
@@ -2666,10 +2728,10 @@ mod tests {
             [
                 "run cloud-init status --wait".to_owned(),
                 r#"put "worker" at /home/debian/lusid-apply, mode 755"#.to_owned(),
-                "put the directory /project/plans at /home/debian/plan".to_owned(),
+                "put the directory /project/plans at /home/debian/project/plans".to_owned(),
                 format!("put {json:?} at /home/debian/change-set.json, mode 600"),
-                "start /home/debian/lusid-apply --root /project \
-                 --plan /home/debian/plan/web.lusid --log info \
+                "start /home/debian/lusid-apply --root /home/debian/project \
+                 --plan /home/debian/project/plans/web.lusid --log info \
                  --change-set /home/debian/change-set.json"
                     .to_owned(),
                 "the worker ended".to_owned(),
@@ -2697,11 +2759,11 @@ mod tests {
             steps.taken(),
             [
                 "run rm -rf /var/lib/lusid/secrets && mkdir -p /var/lib/lusid/secrets".to_owned(),
-                "put the directory /project/plans at /var/lib/lusid/plan".to_owned(),
+                "put the directory /project/plans at /var/lib/lusid/project/plans".to_owned(),
                 r#"put "worker" at /var/lib/lusid/lusid-apply, mode 755"#.to_owned(),
                 format!("put {json:?} at /var/lib/lusid/change-set.json, mode 600"),
-                "start /var/lib/lusid/lusid-apply --root /project \
-                 --plan /var/lib/lusid/plan/web.lusid --log info \
+                "start /var/lib/lusid/lusid-apply --root /var/lib/lusid/project \
+                 --plan /var/lib/lusid/project/plans/web.lusid --log info \
                  --change-set /var/lib/lusid/change-set.json"
                     .to_owned(),
                 "the worker ended".to_owned(),
@@ -2716,7 +2778,7 @@ mod tests {
         let job = held_to(&ChangeSet::new(Vec::new(), Vec::new()));
 
         let refused = job
-            .command("lusid-apply", "/plan.lusid", Vec::new(), None)
+            .command("lusid-apply", "/project", Vec::new(), None)
             .unwrap_err();
 
         assert!(
@@ -2732,7 +2794,7 @@ mod tests {
         let steps = session.steps();
         let job = Job {
             root: Path::new("/my project"),
-            plan: Path::new("/my project/web plan.lusid"),
+            plan: PlanId::Path(PathBuf::from("web plan.lusid")),
             ..job()
         };
 
@@ -2745,9 +2807,9 @@ mod tests {
             [
                 "run cloud-init status --wait",
                 r#"put "worker" at /home/debian/lusid-apply, mode 755"#,
-                "put the directory /my project at /home/debian/plan",
-                "start /home/debian/lusid-apply --root '/my project' \
-                 --plan '/home/debian/plan/web plan.lusid' --log info --yes",
+                "put the directory /my project at /home/debian/project",
+                "start /home/debian/lusid-apply --root /home/debian/project \
+                 --plan '/home/debian/project/web plan.lusid' --log info --yes",
                 "the worker ended",
                 "close",
             ]

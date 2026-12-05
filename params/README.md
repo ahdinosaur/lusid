@@ -10,7 +10,7 @@ Parameter schemas, validation, and typed parsing for lusid plans.
 
 ## Path types
 
-- `HostPath` - local-machine path. Accepts a typed `Value::HostPath` or a relative `Value::String`; strings are rewritten to a typed `Value::HostPath` resolved against the value's span source (or `ParamsContext::root_path` if the span has none - e.g. CLI-supplied `--params`).
+- `HostPath` - local-machine path. Accepts a typed `Value::HostPath` or a relative `Value::String`; strings are rewritten to a typed `Value::HostPath` resolved against the value's span source (or `ParamsContext::root_path` if the span has none - e.g. CLI-supplied `--params`). At the resource boundary, `parse_host_path` spells the path one way by its text (`resolve_by_text`): each `.` dropped and each `..` taken out with the part before it, and a `..` that follows a symlink refused.
 - `TargetPath` - absolute path on the managed host. Accepts a typed `Value::TargetPath` or an absolute `Value::String` (no resolution - target paths live on the managed host). At the resource boundary, `parse_target_path` also refuses a second spelling of one location: a `.` or `..` part, an empty part, or a `/` at the end.
 
 ## Spans

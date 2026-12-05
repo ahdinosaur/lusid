@@ -6,7 +6,7 @@
 //! renderer's line starts with `run `, the worker's with its timestamp.
 
 use crate::harness::{
-    FAILING_PROBE_PLAN, NO_SUCH_PROGRAM, Run, ScratchProject, directory_plan, final_line,
+    FAILING_PROBE_PLAN, NO_SUCH_PROGRAM, PLAN_NAME, Run, ScratchProject, directory_plan, final_line,
 };
 
 /// A plan whose one command exits non-zero, and needs no root: the probe
@@ -142,7 +142,7 @@ fn plan_mistake_prints_a_final_line_with_the_file_and_the_place() {
         let line = final_line(&run);
         // The mistake is on line 8 of `directory_plan`, and its value
         // starts at column 14.
-        let place = format!("{}:8:14: ", project.plan_file().display());
+        let place = format!("{PLAN_NAME}:8:14: ");
         assert!(
             line.starts_with(&format!("run failed (plan): {place}")),
             "{args:?}: {run}"

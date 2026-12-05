@@ -12,7 +12,8 @@ use lusid_resource::AtomKey;
 use serde_json::Value;
 
 use crate::harness::{
-    FAILING_PROBE_PLAN, NO_SUCH_PROGRAM, Run, ScratchProject, directory_plan, ending, events, lines,
+    FAILING_PROBE_PLAN, NO_SUCH_PROGRAM, PLAN_NAME, Run, ScratchProject, directory_plan, ending,
+    events, lines,
 };
 
 /// A plan whose one command exits non-zero, and needs no root: the probe
@@ -279,11 +280,7 @@ fn json_stream_of_a_plan_mistake_ends_with_the_error_and_its_place() {
         else {
             panic!("{args:?}: a plan error with its place: {run}");
         };
-        assert_eq!(
-            file,
-            project.plan_file().display().to_string(),
-            "{args:?}: {run}"
-        );
+        assert_eq!(file, PLAN_NAME, "{args:?}: {run}");
         // The mistake is on line 8 of `directory_plan`, and its value
         // starts at column 14.
         assert_eq!(
@@ -356,11 +353,7 @@ fn assert_item_with_no_id_is_placed(project: &ScratchProject) {
         else {
             panic!("{args:?}: a plan error with its place: {run}");
         };
-        assert_eq!(
-            file,
-            project.plan_file().display().to_string(),
-            "{args:?}: {run}"
-        );
+        assert_eq!(file, PLAN_NAME, "{args:?}: {run}");
         assert_eq!(
             span.start,
             SourcePosition { line: 5, column: 5 },

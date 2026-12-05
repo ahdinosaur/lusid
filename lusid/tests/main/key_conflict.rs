@@ -3,12 +3,12 @@
 //! probed, and where they agree they are one atom, which the tree holds
 //! once with both paths and the run probes and changes once.
 
-use std::{fs, path::Path};
+use std::fs;
 
 use lusid_apply_stdio::{AppUpdate, RunEnding, RunErrorKind};
 
 use crate::atom_names::{stream_names, tool_names};
-use crate::harness::{Run, ScratchProject, ending, events, final_line};
+use crate::harness::{PLAN_NAME, Run, ScratchProject, ending, events, final_line};
 use crate::mcp::plan_tree;
 
 /// The file every plan here manages, inside `project`'s target directory.
@@ -64,9 +64,9 @@ fn assert_target_is_as_it_was(project: &ScratchProject, run: &Run) {
 
 /// Run `lusid` over `project` to apply, and to parse, and hold that each
 /// run exits 1 with a final event that is a key conflict over the managed
-/// file, naming `places`, each a path and the plan file it is declared in,
-/// that nothing was probed, and that the target is as it was.
-fn assert_key_conflict(project: &ScratchProject, places: &[(&str, &Path)]) {
+/// file, naming `places`, each a path and the name of the plan file it is
+/// declared in, that nothing was probed, and that the target is as it was.
+fn assert_key_conflict(project: &ScratchProject, places: &[(&str, &str)]) {
     for args in [
         &["local", "apply", "-y", "--json"][..],
         &["local", "parse", "--json"][..],
@@ -91,7 +91,7 @@ fn assert_key_conflict(project: &ScratchProject, places: &[(&str, &Path)]) {
             .collect();
         let places: Vec<(String, String)> = places
             .iter()
-            .map(|(path, file)| (path.to_string(), file.display().to_string()))
+            .map(|(path, file)| (path.to_string(), file.to_string()))
             .collect();
         assert_eq!(named, places, "{args:?}: {run}");
         for (path, file) in &places {
@@ -122,8 +122,7 @@ fn two_items_that_want_different_content_for_one_file_are_a_key_conflict_that_na
         ],
     ));
 
-    let plan_file = project.plan_file();
-    assert_key_conflict(&project, &[("one", &plan_file), ("other", &plan_file)]);
+    assert_key_conflict(&project, &[("one", PLAN_NAME), ("other", PLAN_NAME)]);
 }
 
 #[test]
@@ -143,11 +142,9 @@ fn two_items_in_two_plan_files_that_want_different_content_for_one_file_are_a_ke
         &plan("nested", &[sourced_item("motd", "other.txt", &path)]),
     );
 
-    let plan_file = project.plan_file();
-    let nested_file = plan_file.with_file_name("nested.lusid");
     assert_key_conflict(
         &project,
-        &[("motd", &plan_file), ("web/motd", &nested_file)],
+        &[("motd", PLAN_NAME), ("web/motd", "nested.lusid")],
     );
 }
 
@@ -166,8 +163,7 @@ fn two_items_that_source_one_file_from_two_host_files_of_the_same_bytes_are_a_ke
         ],
     ));
 
-    let plan_file = project.plan_file();
-    assert_key_conflict(&project, &[("one", &plan_file), ("other", &plan_file)]);
+    assert_key_conflict(&project, &[("one", PLAN_NAME), ("other", PLAN_NAME)]);
 }
 
 #[test]
@@ -307,12 +303,11 @@ fn the_plain_log_s_run_failed_line_names_both_paths_of_a_key_conflict() {
         let run = project.lusid(args);
 
         assert_eq!(run.code, Some(1), "{args:?}: {run}");
-        let plan_file = project.plan_file().display().to_string();
         assert_eq!(
             final_line(&run),
             format!(
                 "run failed (key-conflict): items that declare file:{path} want different \
-                 things for it: one in {plan_file}, other in {plan_file}"
+                 things for it: one in {PLAN_NAME}, other in {PLAN_NAME}"
             ),
             "{args:?}: {run}"
         );

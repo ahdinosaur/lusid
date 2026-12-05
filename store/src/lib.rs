@@ -43,7 +43,7 @@ pub enum StoreItemId {
 
 #[derive(Debug, Error, Display)]
 pub enum StoreError {
-    /// Local file store failed
+    /// Local file store failed: {0}
     LocalFile(#[from] io::Error),
 }
 

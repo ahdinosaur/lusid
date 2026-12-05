@@ -39,6 +39,10 @@ use lusid_system::{Arch, Hostname};
 /// hangs meets it, on a loaded machine too.
 const RUN_BUDGET: Duration = Duration::from_secs(300);
 
+/// The name of a scratch project's plan file, as `lusid` names it in an
+/// error and in the tree's ids: its place in the project.
+pub const PLAN_NAME: &str = "plan.lusid";
+
 /// A lusid project in a temp dir, removed when dropped. Its `lusid.toml`
 /// holds one machine, the machine the test runs on, so a `local` command
 /// finds it.
@@ -128,12 +132,42 @@ plan = "./plan.lusid"
         fs::write(self.root().join(name), text).expect("write the source file");
     }
 
+    /// Write `text` as the file at `name` within the project, a path
+    /// relative to its `lusid.toml`, with the directories above it.
+    pub fn write_at(&self, name: &str, text: &str) {
+        let file = self.root().join(name);
+        fs::create_dir_all(file.parent().expect("a file is in a directory"))
+            .expect("create the file's directory");
+        fs::write(file, text).expect("write the file");
+    }
+
+    /// Have the project's machine take the plan file `plan`, as
+    /// `lusid.toml` writes it, in place of [`PLAN_NAME`].
+    pub fn plan_at(&self, plan: &str) {
+        let config = fs::read_to_string(self.config_file()).expect("read lusid.toml");
+        let line = format!("plan = \"./{PLAN_NAME}\"\n");
+        assert!(
+            config.contains(&line),
+            "lusid.toml holds the plan: {config}"
+        );
+        fs::write(
+            self.config_file(),
+            config.replace(&line, &format!("plan = \"{plan}\"\n")),
+        )
+        .expect("write lusid.toml");
+    }
+
+    /// The project's directory: the one that holds `lusid.toml`.
+    pub fn project_dir(&self) -> PathBuf {
+        self.root()
+    }
+
     /// The project's `lusid.toml`, as `lusid` names it in an error.
     pub fn config_file(&self) -> PathBuf {
         self.root().join("lusid.toml")
     }
 
-    /// The project's plan file, as a local run's worker names it.
+    /// Where the project's plan file is. `lusid` names it [`PLAN_NAME`].
     pub fn plan_file(&self) -> PathBuf {
         self.root().join("plan.lusid")
     }

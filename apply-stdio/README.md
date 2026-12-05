@@ -32,7 +32,7 @@ The examples below show the `event` alone.
 The first line of every stream is the version:
 
 ```json
-{"seq":0,"event":{"StreamVersion":{"version":11}}}
+{"seq":0,"event":{"StreamVersion":{"version":12}}}
 ```
 
 `version` is [`STREAM_VERSION`](src/lib.rs), a whole number. It goes up by
@@ -241,11 +241,12 @@ Outline:
    A plan error says where it is:
 
    ```json
-   {"kind":"Plan","file":"/project/plan.lusid","span":{"start":{"line":7,"column":14},"end":{"line":7,"column":22}},"message":"..."}
+   {"kind":"Plan","file":"plans/web.lusid","span":{"start":{"line":7,"column":14},"end":{"line":7,"column":22}},"message":"..."}
    ```
 
-   - `file` is the plan file the place is in, named as the worker sees it,
-     so the copy on the target for a dev or remote apply. It is the file
+   - `file` is the plan file the place is in, by its name: its location
+     within the project, with no `.` and no `..` in it, the same on every
+     machine and by every way in. It is the file
      the span is in, which for a value a nested plan refuses is the plan
      that wrote the value. An error with no span names the plan it arose
      in, a nested plan's own file for an error in one.
@@ -260,7 +261,7 @@ Outline:
    A key conflict names the key and every item that declares it:
 
    ```json
-   {"kind":"KeyConflict","key":"file:/etc/motd","places":[{"path":"motd","file":"/project/plan.lusid"},{"path":"web/motd","file":"/project/web.lusid"}],"message":"..."}
+   {"kind":"KeyConflict","key":"file:/etc/motd","places":[{"path":"motd","file":"plan.lusid"},{"path":"web/motd","file":"plans/web.lusid"}],"message":"..."}
    ```
 
    - `key` is the key the items' atoms share, in its

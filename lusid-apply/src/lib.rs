@@ -31,11 +31,11 @@ use lusid_apply_stdio::{
 use lusid_causality::{EpochError, compute_epochs, compute_requirements};
 use lusid_ctx::{Context, ContextError};
 use lusid_operation::{Operation, OperationApplyError};
-use lusid_params::ParamsContext;
+use lusid_params::{DotDotAfterSymlink, ParamsContext, resolve_by_text};
 use lusid_plan::{
     self, Atom, KeyConflict, MergeCycle, MergeError, NothingNamed, PlanError, PlanId, PlanMeta,
-    PlanNodeId, PlanPath, PlanTree, Selected, SelectionName, SubItemScope, map_plan_subitems,
-    merge_atoms, plan, select,
+    PlanNameError, PlanNodeId, PlanPath, PlanTree, Selected, SelectionName, SubItemScope,
+    map_plan_subitems, merge_atoms, plan, select,
 };
 use lusid_resource::{
     AtomKey, HostPathValidationError, Resource, ResourcePrepareError, ResourceStateError,
@@ -58,9 +58,16 @@ use crate::run::{Effect, Ending, Input, Probe, Run, Writes};
 mod approval;
 mod run;
 
-/// Inputs for [`apply`]. `root_path` is the lusid working-dir root passed to
-/// [`Context::create`]; `plan_id` selects a plan; `params_json` is an
-/// optional JSON object (validated against the plan's params schema).
+/// Inputs for [`apply`]. `root_path` is the project's directory as this
+/// machine holds it, absolute and spelled one way; `plan_id` is the name of
+/// the plan file in it, which [`plan_in_project`] gives both of;
+/// `params_json` is an optional JSON object (validated against the plan's
+/// params schema).
+///
+/// On the operator's machine the project's directory is the one that holds
+/// `lusid.toml`. On a dev or a remote target it is where `lusid` staged the
+/// plan's directory, at its place in the project, so a plan file has the
+/// same name there.
 ///
 /// Secrets: if `identity_path` is `Some`, `lusid-apply` loads that SSH
 /// identity, reads `lusid-secrets.toml` from `secrets_dir` (defaulting to
@@ -84,6 +91,51 @@ pub struct ApplyOptions {
     pub guest_mode: bool,
     /// Whether the run applies, previews or only parses.
     pub mode: Mode,
+}
+
+/// Why the worker's `--root` and `--plan` name no plan file of a project.
+#[derive(Error, Debug)]
+pub enum PlanInProjectError {
+    /// A path could not be made absolute against the working directory.
+    #[error("failed to make the path {path:?} absolute: {source}")]
+    Absolute {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
+    /// A `..` of the root follows a symlink.
+    #[error("the root cannot be spelled one way: {0}")]
+    Root(#[source] DotDotAfterSymlink),
+
+    /// The plan is outside the root, or a `..` of it follows a symlink.
+    #[error("the plan {plan:?} is no plan file of the project at {root:?}: {source}")]
+    Plan {
+        plan: PathBuf,
+        root: PathBuf,
+        #[source]
+        source: PlanNameError,
+    },
+}
+
+/// The project's directory and the name of the plan file in it, from the
+/// worker's `--root` and `--plan`. Each is made absolute against the
+/// working directory and spelled one way by its text, and no symlink is
+/// followed: the name is the plan's location relative to the root, the
+/// same whatever the root is on this machine.
+pub fn plan_in_project(root: &Path, plan: &Path) -> Result<(PathBuf, PlanId), PlanInProjectError> {
+    let absolute = |path: &Path| {
+        std::path::absolute(path).map_err(|source| PlanInProjectError::Absolute {
+            path: path.to_path_buf(),
+            source,
+        })
+    };
+    let root = resolve_by_text(&absolute(root)?).map_err(PlanInProjectError::Root)?;
+    let plan = absolute(plan)?;
+    match PlanId::within(&root, &plan) {
+        Ok(plan_id) => Ok((root, plan_id)),
+        Err(source) => Err(PlanInProjectError::Plan { plan, root, source }),
+    }
 }
 
 /// How far a run goes once the plan is a tree of atoms in epochs.
@@ -173,6 +225,9 @@ pub enum ApplyError {
 
     #[error("failed to parse JSON parameters: {0}")]
     JsonParameters(#[source] serde_json::Error),
+
+    #[error("the secrets directory cannot be spelled one way: {0}")]
+    SecretsDir(#[source] DotDotAfterSymlink),
 
     #[error("failed to parse parameters into rimu value: {0}")]
     RimuParameters(#[from] ToRimuError),
@@ -369,6 +424,7 @@ fn format_moved(resource_epoch: usize, total: usize, atoms: &[Unapproved]) -> St
 /// The final event is written once, on every ending this function returns
 /// from. A panic, or a signal that ends the process, writes none.
 pub async fn apply(options: ApplyOptions) -> Result<(), ApplyError> {
+    let root = options.root_path.clone();
     let plan_id = options.plan_id.clone();
     // The version opens the stream, before anything of the plan is read,
     // so a reader knows what it reads however the run goes on.
@@ -380,7 +436,7 @@ pub async fn apply(options: ApplyOptions) -> Result<(), ApplyError> {
         Ok(()) => run(options).await,
         Err(error) => Err(error),
     };
-    let ending = run_ending(&result, &plan_id, read_plan_source);
+    let ending = run_ending(&result, &root, &plan_id, read_plan_source);
     let written = emit(AppUpdate::RunEnded(ending)).await;
     // The run's own error is the one to return, ahead of a final event that
     // could not be written. A run that broke on its stdout fails here again.
@@ -394,11 +450,13 @@ pub async fn apply(options: ApplyOptions) -> Result<(), ApplyError> {
 /// error that exits 2 but a selection that names nothing, which has a kind
 /// of its own, and an abort is no failure.
 ///
-/// A plan error says where it is. `plan_id` is the plan the run was given,
-/// and `read_source` returns the text of the plan file a span names, which
-/// turns the span's offsets into lines and columns.
+/// A plan error says where it is. `root` is the project's directory,
+/// `plan_id` is the plan the run was given, and `read_source` returns the
+/// text of the plan file at a location, which turns a span's offsets into
+/// lines and columns.
 fn run_ending(
     result: &Result<bool, ApplyError>,
+    root: &Path,
     plan_id: &PlanId,
     read_source: impl Fn(&str) -> Option<String>,
 ) -> RunEnding {
@@ -420,13 +478,14 @@ fn run_ending(
         ApplyError::Context(_)
         | ApplyError::GetSystem(_)
         | ApplyError::JsonParameters(_)
+        | ApplyError::SecretsDir(_)
         | ApplyError::RimuParameters(_)
         | ApplyError::JsonOutput(_)
         | ApplyError::ReadOperationStdio(_)
         | ApplyError::WriteStdout(_)
         | ApplyError::FlushStdout(_) => RunErrorKind::Environment,
 
-        ApplyError::Plan(error) => plan_error_kind(error, plan_id, read_source),
+        ApplyError::Plan(error) => plan_error_kind(error, root, plan_id, read_source),
         ApplyError::KeyConflict(conflict) => RunErrorKind::KeyConflict {
             key: conflict.key.clone(),
             places: conflict
@@ -483,25 +542,42 @@ fn moved_keys(atoms: &[Unapproved]) -> Vec<AtomKey> {
 }
 
 /// The kind of a plan error, which holds where the error is: the plan file,
-/// and the span in it where the error carries one. The file is the one the
-/// span names, and for an error with no span the plan it arose in.
+/// by its name, and the span in it where the error carries one. The file is
+/// the one the span names, and for an error with no span the plan it arose
+/// in.
 ///
-/// A span whose file `read_source` cannot give has offsets nothing can turn
-/// into a line, so that error names its file alone.
+/// A span names its file by where the file is, in the project at `root`,
+/// and `read_source` reads it there. A span whose file it cannot give has
+/// offsets nothing can turn into a line, so that error names its file
+/// alone.
 fn plan_error_kind(
     error: &PlanError,
+    root: &Path,
     plan_id: &PlanId,
     read_source: impl Fn(&str) -> Option<String>,
 ) -> RunErrorKind {
     let Some(span) = error.span() else {
-        let source = SourceId::from(error.plan_id(plan_id).clone());
         return RunErrorKind::Plan {
-            file: source.to_string(),
+            file: error.plan_id(plan_id).name(),
             span: None,
         };
     };
-    let file = span.source().to_string();
-    let span = read_source(&file).map(|source| source_span(&source, &span));
+    let source = span.source();
+    let file = match PlanId::of_source(root, &source) {
+        Ok(plan_id) => plan_id.name(),
+        // Every plan file is read from under the root, so no span is in a
+        // file outside it. Were one, where the file is stays off the wire:
+        // the error names the plan it arose in, and no place.
+        Err(name_error) => {
+            debug_assert!(false, "a span's source {source} has no name: {name_error}");
+            warn!(%source, error = %name_error, "a plan error's file has no name in the project: the final event names the plan it arose in, and no place");
+            return RunErrorKind::Plan {
+                file: error.plan_id(plan_id).name(),
+                span: None,
+            };
+        }
+    };
+    let span = read_source(source.as_str()).map(|text| source_span(&text, &span));
     RunErrorKind::Plan { file, span }
 }
 
@@ -527,7 +603,7 @@ fn source_span(source: &str, span: &Span) -> SourceSpan {
     }
 }
 
-/// The text of the plan file `file`, read again to place an error in it.
+/// The text of the plan file at `file`, read again to place an error in it.
 /// The run has ended by now, so one blocking read holds nothing up.
 fn read_plan_source(file: &str) -> Option<String> {
     std::fs::read_to_string(file)
@@ -591,13 +667,13 @@ async fn run(options: ApplyOptions) -> Result<bool, ApplyError> {
     // so the directory's existence is irrelevant.
     let secrets_dir = secrets_dir.unwrap_or_else(|| root_path.join("secrets"));
     // The is_secret tag on file resources compares against this dir by
-    // lexical prefix; the comparison only works if both sides are absolute
-    // and free of `.`/`..`. Canonicalise here so a relative `--root` or
-    // missing canonicalisation upstream doesn't silently void redaction.
-    // Falls through unchanged when the dir doesn't exist yet - no file
-    // source can lie under a missing directory anyway.
-    let secrets_dir_for_mark = match tokio::fs::canonicalize(&secrets_dir).await {
-        Ok(p) => p,
+    // lexical prefix, so both sides must be spelled by one rule: absolute,
+    // and by the text alone, as a file's source is. Following a symlink
+    // here would spell the two apart for a project reached through one,
+    // and void redaction with no word of it. A path that cannot be made
+    // absolute is an empty one, which holds no file.
+    let secrets_dir_for_mark = match std::path::absolute(&secrets_dir) {
+        Ok(dir) => resolve_by_text(&dir).map_err(ApplyError::SecretsDir)?,
         Err(_) => secrets_dir.clone(),
     };
     // Built alongside `Secrets` so it can be cloned into per-operation
@@ -628,9 +704,10 @@ async fn run(options: ApplyOptions) -> Result<bool, ApplyError> {
     // invocation resolves "./foo" relative to the directory the user thinks of
     // as their project root, not the CWD lusid-apply happens to run from.
     //
-    // In guest mode we refuse that fallback: the operator's root path
-    // doesn't exist on this target, so synthesising a path there would
-    // surface as a confusing "host-path not found" downstream. See
+    // In guest mode we refuse that fallback: the root on this target holds
+    // the plan's directory alone, staged there, so synthesising a path
+    // under it would surface as a confusing "host-path not found"
+    // downstream. See
     // `ParamsContext::forbid_cli_relative_host_paths` for the TODO on
     // future upload+rewrite support.
     let params_ctx = if guest_mode {
@@ -1365,12 +1442,13 @@ mod tests {
 
         let span = || Span::new(SourceId::empty(), 0, 0);
         let io_error = || std::io::Error::other("pipe closed");
-        let plan_id = PlanId::Path(PathBuf::from("/project/plan.lusid"));
+        let root = Path::new("/project");
+        let plan_id = PlanId::Path(PathBuf::from("plan.lusid"));
         let cases: Vec<(ApplyError, RunErrorKind)> = vec![
             (
                 PlanError::InvalidUtf8(String::from_utf8(vec![0xff]).unwrap_err()).into(),
                 RunErrorKind::Plan {
-                    file: "/project/plan.lusid".into(),
+                    file: "plan.lusid".into(),
                     span: None,
                 },
             ),
@@ -1384,7 +1462,7 @@ mod tests {
                         },
                         ItemPlace {
                             path: "web/motd".parse().unwrap(),
-                            plan_id: PlanId::Path(PathBuf::from("/project/web.lusid")),
+                            plan_id: PlanId::Path(PathBuf::from("plans/web.lusid")),
                         },
                     ],
                 }
@@ -1394,11 +1472,11 @@ mod tests {
                     places: vec![
                         ConflictPlace {
                             path: "motd".parse().unwrap(),
-                            file: "/project/plan.lusid".into(),
+                            file: "plan.lusid".into(),
                         },
                         ConflictPlace {
                             path: "web/motd".parse().unwrap(),
-                            file: "/project/web.lusid".into(),
+                            file: "plans/web.lusid".into(),
                         },
                     ],
                 },
@@ -1518,7 +1596,7 @@ mod tests {
             let message = error.to_string();
             assert!(!message.is_empty());
             assert_eq!(
-                run_ending(&Err(error), &plan_id, no_source),
+                run_ending(&Err(error), root, &plan_id, no_source),
                 RunEnding::Failed {
                     error: RunError { kind, message }
                 },
@@ -1531,17 +1609,18 @@ mod tests {
                     resource_epoch: 1,
                     total: 3,
                 }),
+                root,
                 &plan_id,
                 no_source,
             ),
             RunEnding::Aborted { resource_epoch: 1 },
         );
         assert_eq!(
-            run_ending(&Ok(true), &plan_id, no_source),
+            run_ending(&Ok(true), root, &plan_id, no_source),
             RunEnding::Succeeded { had_changes: true },
         );
         assert_eq!(
-            run_ending(&Ok(false), &plan_id, no_source),
+            run_ending(&Ok(false), root, &plan_id, no_source),
             RunEnding::Succeeded { had_changes: false },
         );
     }
@@ -1636,31 +1715,30 @@ mod tests {
         None
     }
 
-    /// A scratch plan directory, planned as the worker plans it.
+    /// A scratch project, planned as the worker plans it.
     struct ScratchPlans {
         dir: tempfile::TempDir,
     }
 
     impl ScratchPlans {
-        /// Write each `(name, source)` of `files` into a fresh directory.
+        /// Write each `(name, source)` of `files` into a fresh directory,
+        /// each at its name in the project.
         fn new(files: &[(&str, &str)]) -> Self {
             let dir = tempfile::TempDir::new().expect("create the scratch plan directory");
             for (name, source) in files {
-                std::fs::write(dir.path().join(name), source).expect("write a plan file");
+                let file = dir.path().join(name);
+                std::fs::create_dir_all(file.parent().expect("a file is in a directory"))
+                    .expect("create a plan file's directory");
+                std::fs::write(file, source).expect("write a plan file");
             }
             Self { dir }
-        }
-
-        /// The path of the file `name`, as a plan error names it.
-        fn file(&self, name: &str) -> String {
-            self.dir.path().join(name).display().to_string()
         }
 
         /// Plan `plan.lusid` with no parameters, and return the kind of the
         /// error in the final event of the run that the plan's error ends.
         /// The system is a fixed one, which no plan here reads.
         async fn failed_kind(&self) -> RunErrorKind {
-            let plan_id = PlanId::Path(self.dir.path().join("plan.lusid"));
+            let plan_id = PlanId::Path(PathBuf::from("plan.lusid"));
             let system = System {
                 hostname: Hostname::from("scratch".to_string()),
                 arch: Arch::X86_64,
@@ -1680,7 +1758,12 @@ mod tests {
             )
             .await
             .expect_err("the plan has a mistake");
-            match run_ending(&Err(error.into()), &plan_id, read_plan_source) {
+            match run_ending(
+                &Err(error.into()),
+                self.dir.path(),
+                &plan_id,
+                read_plan_source,
+            ) {
                 RunEnding::Failed { error } => error.kind,
                 other => panic!("a plan error fails the run, got {other:?}"),
             }
@@ -1703,7 +1786,7 @@ mod tests {
         assert_eq!(
             plans.failed_kind().await,
             RunErrorKind::Plan {
-                file: plans.file("plan.lusid"),
+                file: "plan.lusid".into(),
                 span: spanning(start, end),
             },
         );
@@ -1788,7 +1871,7 @@ setup: (params, system) =>
         assert_eq!(
             plans.failed_kind().await,
             RunErrorKind::Plan {
-                file: plans.file("plan.lusid"),
+                file: "plan.lusid".into(),
                 span: None,
             },
         );
@@ -1817,7 +1900,7 @@ setup: (params, system) =>
         assert_eq!(
             plans.failed_kind().await,
             RunErrorKind::Plan {
-                file: plans.file("nested.lusid"),
+                file: "nested.lusid".into(),
                 span: None,
             },
             "a nested plan file that is not there",
@@ -1827,7 +1910,7 @@ setup: (params, system) =>
         assert_eq!(
             plans.failed_kind().await,
             RunErrorKind::Plan {
-                file: plans.file("nested.lusid"),
+                file: "nested.lusid".into(),
                 span: spanning((5, 13), (5, 17)),
             },
             "a nested plan file with a mistake",
@@ -1860,7 +1943,7 @@ setup: (params, system) =>
         assert_eq!(
             plans.failed_kind().await,
             RunErrorKind::Plan {
-                file: plans.file("nested.lusid"),
+                file: "nested.lusid".into(),
                 span: spanning((5, 5), (9, 1)),
             },
         );

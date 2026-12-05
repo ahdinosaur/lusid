@@ -29,9 +29,10 @@ lusid CLI ──spawn──> lusid-apply ──stdout: AppUpdate JSON──> TUI
 | Way | The worker runs | Staged before it starts | Given back after it ends |
 |---|---|---|---|
 | `local` | as a child of `lusid` | in lusid's cache: the worker, and the change set of an apply held to one | that change set, removed |
-| `dev` | in the machine's VM, over SSH | in the home of the VM's user: the worker, the plan's directory, the change set of an apply held to one and, where the machine has secrets, the VM's own key and the secrets re-encrypted for it | the SSH session |
-| `remote` | on the machine, over SSH | under `/var/lib/lusid`: the secrets re-encrypted for the machine's host key, the plan's directory, the change set of an apply held to one and the worker | those secrets, that change set and the SSH session |
+| `dev` | in the machine's VM, over SSH | in the home of the VM's user: the worker, the plan's directory at its place in the project under `project/`, the change set of an apply held to one and, where the machine has secrets, the VM's own key and the secrets re-encrypted for it | the SSH session |
+| `remote` | on the machine, over SSH | under `/var/lib/lusid`: the secrets re-encrypted for the machine's host key, the plan's directory at its place in the project under `project/`, the change set of an apply held to one and the worker | those secrets, that change set and the SSH session |
 
+- Every way hands the worker the project's directory on the worker's machine as `--root`, and the plan file in it as `--plan`. The worker names a plan file by its location within the root, so a file has the same name by every way in: `plans/web.lusid` is `/var/lib/lusid/project/plans/web.lusid` on a remote machine. `Job::command` builds both words, and `Job::staged_plan_dir` says where the plan's directory goes.
 - One function, `run_worker`, runs a worker by any way in. Every command and every MCP tool that runs a worker starts it there.
 - What the worker does with the plan is the run's `Mode`: an apply, a parse or a preview. It is one word of the worker's command line, the same by every way in.
 - The part of the plan an apply or a preview covers is its `selection`: the names `--select` gave, and none for the whole plan. A preview's `Mode` holds it, and so does each `Approval` but a change set, which holds the selection of its own preview. `Job::command` hands each name to the worker as `--select`, and the worker works out what they cover.

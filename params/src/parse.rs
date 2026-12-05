@@ -44,7 +44,7 @@ use indexmap::IndexMap;
 use rimu::{Number, Span, Spanned, Value};
 use thiserror::Error;
 
-use crate::innermost_span;
+use crate::{innermost_span, spelling::resolve_by_text};
 
 /// Failures while parsing a Rimu value into a typed Rust value.
 #[derive(Debug, Clone, Error, Display)]
@@ -63,6 +63,9 @@ pub enum ParseError {
 
     /// Cannot resolve relative host-path \"{value}\": its value-span source ({source_id:?}) has no parent directory to anchor against. This usually means the value came from CLI `--params` JSON (empty source) or a synthesised string. Declare the field as `host-path` in the plan's params schema so [`crate::validate`] coerces it once at the plan boundary against `ctx.root_path`.
     HostPathNoSourceDir { value: String, source_id: String },
+
+    /// Host-path "{value}" cannot be spelled one way: a ".." in it follows the symlink "{symlink}", so its text and the disk lead to different files
+    HostPathDotDotAfterSymlink { value: String, symlink: String },
 
     /// Target-path string \"{value}\" must be absolute
     TargetPathNotAbsolute { value: String },
@@ -114,6 +117,7 @@ impl ParseError {
             | Self::NumberOutOfRangeU32 { .. }
             | Self::HostPathNotRelative { .. }
             | Self::HostPathNoSourceDir { .. }
+            | Self::HostPathDotDotAfterSymlink { .. }
             | Self::TargetPathNotAbsolute { .. }
             | Self::TargetPathNotOneSpelling { .. }
             | Self::MissingField { .. }
@@ -466,14 +470,18 @@ pub fn parse_u32(value: Spanned<Value>) -> Result<u32, Spanned<ParseError>> {
 ///   plans that wrote `source: "./gitconfig"` rather than
 ///   `source: host_path("./gitconfig")`.
 ///
-/// Whether the resulting `PathBuf` is filesystem-absolute depends on the
-/// source itself: a plan loaded from an absolute path produces an absolute
-/// result; a plan loaded from a relative path produces a CWD-relative
-/// result. Downstream code that needs an absolute path should canonicalise.
+/// Either way the path is spelled one way, by [`resolve_by_text`]: it holds
+/// no `.` and no `..`, so one host file that two plan files reach by
+/// different relative paths has one location. A `..` that follows a symlink
+/// is refused.
+///
+/// The result is absolute where the source is: the worker reads every plan
+/// file from under its root, which it holds as an absolute path. No symlink
+/// is followed.
 pub fn parse_host_path(value: Spanned<Value>) -> Result<PathBuf, Spanned<ParseError>> {
     let (value, span) = value.take();
-    match value {
-        Value::HostPath(path) => Ok(path),
+    let path = match value {
+        Value::HostPath(path) => path,
         Value::String(s) => {
             let value_path = PathBuf::from(&s);
             // Forwarded host paths arrive typed as `Value::HostPath` -
@@ -496,16 +504,37 @@ pub fn parse_host_path(value: Spanned<Value>) -> Result<PathBuf, Spanned<ParseEr
                     span,
                 ));
             };
-            Ok(source_dir.join(value_path))
+            source_dir.join(value_path)
         }
-        other => Err(Spanned::new(
-            ParseError::TypeMismatch {
-                expected: "host-path or relative string",
-                got: Box::new(other),
-            },
-            span,
-        )),
-    }
+        other => {
+            return Err(Spanned::new(
+                ParseError::TypeMismatch {
+                    expected: "host-path or relative string",
+                    got: Box::new(other),
+                },
+                span,
+            ));
+        }
+    };
+    resolve_by_text(&path).map_err(|error| {
+        // Both are named from the plan file's directory where they are
+        // under it, so the message holds no location on the worker's
+        // machine.
+        let source = span.source();
+        let source_dir = Path::new(source.as_str()).parent();
+        let written = |path: &Path| {
+            source_dir
+                .and_then(|dir| path.strip_prefix(dir).ok())
+                .unwrap_or(path)
+                .to_string_lossy()
+                .into_owned()
+        };
+        let error = ParseError::HostPathDotDotAfterSymlink {
+            value: written(&error.path),
+            symlink: written(&error.symlink),
+        };
+        Spanned::new(error, span)
+    })
 }
 
 /// Parse a target-path field into an absolute path string on the managed host.
@@ -620,6 +649,40 @@ mod tests {
         let value = Spanned::new(Value::String("bar".into()), span("/plans/foo.lusid"));
         let result = parse_host_path(value).expect("ok");
         assert_eq!(result, PathBuf::from("/plans/bar"));
+    }
+
+    #[test]
+    fn parse_host_path_spells_a_path_one_way_whichever_plan_file_reaches_it() {
+        let from = |source: &str, written: &str| {
+            parse_host_path(Spanned::new(Value::String(written.into()), span(source))).expect("ok")
+        };
+        let shared = PathBuf::from("/plans/shared/motd");
+        assert_eq!(from("/plans/a/web.lusid", "../shared/motd"), shared);
+        assert_eq!(from("/plans/b/web.lusid", "./../shared/./motd"), shared);
+        // A typed value was joined where it was made, and is spelled here.
+        let typed = Value::HostPath(PathBuf::from("/plans/a/./../shared/motd"));
+        assert_eq!(
+            parse_host_path(Spanned::new(typed, empty_span())).expect("ok"),
+            shared
+        );
+    }
+
+    #[test]
+    fn parse_host_path_refuses_a_dot_dot_that_follows_a_symlink() {
+        let dir = tempfile::tempdir().expect("create the temp dir");
+        std::fs::create_dir(dir.path().join("real")).expect("create the real directory");
+        std::os::unix::fs::symlink(dir.path().join("real"), dir.path().join("linked"))
+            .expect("create the symlink");
+        let plan = dir.path().join("plan.lusid");
+        let source = plan.to_str().expect("the temp dir's path is UTF-8");
+
+        let value = Spanned::new(Value::String("./linked/../motd".into()), span(source));
+        let err = parse_host_path(value).unwrap_err();
+        // Both are named from the plan file's directory.
+        assert_eq!(
+            err.inner().to_string(),
+            r#"Host-path "linked/../motd" cannot be spelled one way: a ".." in it follows the symlink "linked", so its text and the disk lead to different files"#
+        );
     }
 
     #[test]

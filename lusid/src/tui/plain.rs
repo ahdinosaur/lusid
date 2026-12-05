@@ -949,7 +949,7 @@ mod tests {
         let failed = |span| {
             let error = RunError {
                 kind: RunErrorKind::Plan {
-                    file: "/project/plan.lusid".into(),
+                    file: "plan.lusid".into(),
                     span,
                 },
                 message: "Failed to load plan source".into(),
@@ -968,11 +968,11 @@ mod tests {
         };
         assert_eq!(
             failed(Some(span)),
-            "run failed (plan): /project/plan.lusid:7:14: Failed to load plan source"
+            "run failed (plan): plan.lusid:7:14: Failed to load plan source"
         );
         assert_eq!(
             failed(None),
-            "run failed (plan): /project/plan.lusid: Failed to load plan source"
+            "run failed (plan): plan.lusid: Failed to load plan source"
         );
     }
 

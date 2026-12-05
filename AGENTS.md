@@ -61,12 +61,23 @@ Many errors are `Spanned<...>` or embed `Span` to point to plan source locations
 
 ### ParamType HostPath vs TargetPath
 In `params`:
-- `HostPath` expects a **relative** string; it is resolved relative to the source file directory using span source info.
+- `HostPath` expects a **relative** string; it is resolved relative to the source file directory using span source info, and spelled one way by its text (`resolve_by_text` in `params/src/spelling.rs`): no `.` and no `..`, with a `..` that follows a symlink refused.
 - `TargetPath` expects an **absolute** path string.
 
 A `TargetPath` a resource takes is also spelled one way: `parse_target_path` (`params/src/parse.rs`) refuses a `.` or `..` part, an empty part and a `/` at the end, at the path's place, and rewrites nothing. One location then has one spelling, which the key of what is there rests on.
 
 If you add new path-like types, follow this pattern and be explicit about absolute/relative requirements.
+
+### A plan file's name is its place in the project
+A plan file is named by its location within the project, as `plans/web.lusid` (`PlanId` in `plan/src/id.rs`), the same on every machine and by every way in. `lusid-apply/README.md`, "A plan file's name", has the rules.
+
+- The name is what goes on the wire and in front of a person: a plan error's `file`, a key conflict's places, the `plan_id` of an id. Never put where the file is on the worker's machine into a field or a line that names the file.
+- Note(cc): a plan error's message is not held to that yet. A parse error's message dumps rimu's error, whose span holds the source id, the file's location.
+- The name and the place are two things. The file is read at `PlanId::location`, under the project's directory as the worker's machine holds it, its `--root`. Rimu's `SourceId` is that location, since a relative `host-path` and `host_path()` resolve against it, so a span's source is turned back into the name where it is sent (`PlanId::of_source`).
+- A relative path a plan or `lusid.toml` writes is resolved by its text alone, through `resolve_by_text`, which is the one read of the disk: a `..` that follows a symlink is refused. Do not make a path canonical: the dev and the remote way stage a copy with no symlinks, so a name from the disk would differ by the way in.
+- A plan file lies in the project. A machine's `plan` outside it is refused by `Config` before any worker starts, and a `module` outside it is a plan error at the `module`. So is a `module` that is an absolute path, wherever it leads: the project is another directory on the next machine.
+- A file's secret mark compares its source with the secrets directory by their text, so the worker spells that directory as it spells a source, with `resolve_by_text`.
+- Every way in hands the worker the project's directory on its machine and the plan file in it (`Job::command`), and the dev and the remote way stage the plan's directory at its place in the project (`Job::staged_plan_dir`).
 
 ### Every atom has a key
 An atom's key (`AtomKey` in `resource/src/key.rs`) is its identity: what it is on the machine. `ResourceType::key` gives it as a pure function of the atom. `docs/reference/resources.md`, "Keys", has the written form, every type's keys and what a key leaves out.

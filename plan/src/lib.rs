@@ -1,7 +1,7 @@
 //! Planning: turn a `.lusid` plan (written in Rimu) into a tree of typed resource params.
 //!
-//! The entry point is [`plan`]. Given a root [`PlanId`] (local path, eventually also git),
-//! optional Rimu params, and a reference to the current [`System`], it:
+//! The entry point is [`plan`]. Given a root [`PlanId`] (a plan file's name in the project,
+//! eventually also git), optional Rimu params, and a reference to the current [`System`], it:
 //!
 //! 1. Reads the plan source from the [`Store`].
 //! 2. Parses + evaluates Rimu into a [`Plan`] (via [`load::load`]).
@@ -9,8 +9,8 @@
 //! 4. Invokes the plan's `setup(params, system)` function to get a list of `PlanItem`s.
 //! 5. For each item, either:
 //!    - If `module` starts with `@resource/<id>` → convert to [`ResourceParams`] (a leaf).
-//!    - Otherwise → resolve the module as a sibling `.lusid` file, recurse, and attach
-//!      as a subtree (a branch).
+//!    - Otherwise → resolve the module against the calling file's name, by its text,
+//!      recurse, and attach as a subtree (a branch).
 //!
 //! The result is a [`PlanTree<ResourceParams>`] whose branch/leaf metadata carries the
 //! [`PlanNodeId`] identifiers used by causality scheduling downstream.
@@ -23,7 +23,7 @@ use lusid_resource::ResourceParams;
 use lusid_store::{Store, StoreError, StoreItemId};
 use lusid_system::System;
 use rimu::{Span, Spanned, Value};
-use std::{path::PathBuf, string::FromUtf8Error};
+use std::string::FromUtf8Error;
 use thiserror::Error;
 
 mod atom;
@@ -41,7 +41,7 @@ mod tree;
 
 pub use crate::atom::Atom;
 pub use crate::conflict::{ItemPlace, KeyConflict, atoms_by_key, check_keys};
-pub use crate::id::{PlanId, PlanNodeId, SubItemScope};
+pub use crate::id::{PlanId, PlanNameError, PlanNodeId, SubItemScope};
 pub use crate::merge::{MergeCycle, MergeError, merge_atoms};
 pub use crate::path::{ItemId, ItemIdError, PlanPath, PlanPathError};
 pub use crate::select::{NothingNamed, Selected, SelectionName, SelectionNameError, select};
@@ -56,9 +56,10 @@ use crate::{
 
 #[derive(Debug, Error, Display)]
 pub enum PlanError {
-    /// Failed to read plan source from store for id {id:?}: {source}
+    /// Failed to read the plan file "{plan}": {source}
     StoreRead {
-        id: StoreItemId,
+        /// The plan file's name.
+        plan: String,
         #[source]
         source: StoreError,
     },
@@ -112,8 +113,9 @@ impl PlanError {
 /// Wraps the recursive subplan in a root [`PlanTree::Branch`] with default metadata so
 /// callers always get a tree (never a bare list).
 ///
-/// `ctx` carries the fallback root path used to resolve relative `host-path`
-/// strings - typically the project root. The same `ctx` is shared across the
+/// `ctx` carries the project's directory as this machine holds it. Each plan
+/// file is read from under it, at its name, and it is the fallback root
+/// used to resolve relative `host-path` strings. The same `ctx` is shared across the
 /// whole plan tree: each plan's `validate` rewrites string-shaped paths into
 /// the typed Rimu variants before forwarding, so a sub-plan only ever sees a
 /// `Value::String` for a `host-path` field if a literal one was written
@@ -150,16 +152,16 @@ async fn plan_recursive(
     store: &mut Store,
     system: &System,
 ) -> Result<Vec<PlanTree<ResourceParams>>, PlanError> {
-    let store_item_id: StoreItemId = plan_id.clone().into();
+    let root = ctx.root_path();
     let bytes = store
-        .read(&store_item_id)
+        .read(&StoreItemId::LocalFile(plan_id.location(root)))
         .await
         .map_err(|source| PlanError::StoreRead {
-            id: store_item_id.clone(),
+            plan: plan_id.name(),
             source,
         })?;
     let code = String::from_utf8(bytes)?;
-    let plan = load(&code, &plan_id)?;
+    let plan = load(&code, plan_id.source_id(root))?;
 
     let Plan {
         name: _,
@@ -216,6 +218,14 @@ pub enum PlanItemToResourceError {
         span: Span,
     },
 
+    /// module "{module}" names no plan file of the project: {error}
+    Module {
+        module: String,
+        #[source]
+        error: PlanNameError,
+        span: Span,
+    },
+
     /// Failed to compute subtree for nested plan: {error}
     PlanSubtree {
         /// The nested plan.
@@ -234,7 +244,8 @@ impl PlanItemToResourceError {
             | Self::OperationModuleAsTopLevel { span, .. }
             | Self::OnChangeOnNonResource { span, .. }
             | Self::OnChangeItemModuleNotAnOperation { span, .. }
-            | Self::UnsupportedOperationModuleId { span, .. } => Some(span.clone()),
+            | Self::UnsupportedOperationModuleId { span, .. }
+            | Self::Module { span, .. } => Some(span.clone()),
             Self::PlanSubtree { error, .. } => error.span(),
             Self::MissingParams => None,
         }
@@ -243,7 +254,8 @@ impl PlanItemToResourceError {
 
 /// Lower a single `PlanItem` to a subtree. Resource modules produce a leaf with
 /// [`ResourceParams`]; every other module name is treated as a path relative to the
-/// parent plan and recursed into as a branch.
+/// parent plan, resolved by its text into the name of a plan file of the project, and
+/// recursed into as a branch.
 ///
 /// `calls` holds the ids of the plan calls that reach the current plan
 /// (empty at the top level). This item's path is `calls` and then its own
@@ -323,7 +335,13 @@ async fn plan_item_to_resource(
             node: params,
         })
     } else {
-        let plan_id = current_plan_id.join(PathBuf::from(module.inner()));
+        let plan_id = current_plan_id
+            .join(ctx.root_path(), module.inner())
+            .map_err(|error| PlanItemToResourceError::Module {
+                module: module.inner().to_string(),
+                error,
+                span: module.span(),
+            })?;
         // Descending into a nested invocation: its path is the calls of the
         // plan it invokes, so two invocations of one subplan give their
         // items different paths.
@@ -466,7 +484,7 @@ setup: (params, system) =>
             },
         };
         plan(
-            PlanId::Path(dir.path().join("plan.lusid")),
+            PlanId::Path("plan.lusid".into()),
             params.map(|params| {
                 to_rimu(params, SourceId::empty()).expect("the test's params convert")
             }),

@@ -90,15 +90,15 @@ fn hex_encode(bytes: &[u8]) -> String {
 /// True when `source` points into (or under) `secrets_dir`.
 ///
 /// Comparison is lexical path-prefix-based; both arguments are expected to
-/// be absolute and free of `.`/`..` components. The caller (`lusid-apply`)
-/// canonicalises `secrets_dir` before passing it in. A non-absolute
-/// `secrets_dir` short-circuits to `false` rather than producing a
-/// confusing false match.
+/// be absolute and free of `.`/`..` components, each spelled one way by its
+/// text: a source where its host path is parsed, and `secrets_dir` by the
+/// caller (`lusid-apply`). The two must be spelled by one rule, or a file
+/// under the directory is not marked. A non-absolute `secrets_dir`
+/// short-circuits to `false` rather than producing a confusing false match.
 ///
-/// Note(cc): a `source` containing `..` segments that walks through
-/// `secrets_dir` (e.g. `/proj/secrets/../leaked/api.txt`) will not match -
-/// future hardening could canonicalise `source` too, but that requires
-/// the file to exist (cleared by `validate_host_paths`) and an async
+/// Note(cc): no symlink is followed, so a `source` that reaches
+/// `secrets_dir` through a symlink elsewhere is not marked. Following one
+/// needs the file to exist (cleared by `validate_host_paths`) and an async
 /// I/O hop at construction time.
 pub fn is_secret_source(source: &FilePath, secrets_dir: &Path) -> bool {
     if !secrets_dir.is_absolute() {

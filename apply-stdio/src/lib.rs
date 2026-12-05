@@ -105,7 +105,7 @@ pub use reader::{StreamError, StreamReader};
 /// before would misread or refuse: an event added, or an event or a field
 /// renamed, removed or given another meaning. A [`StreamReader`] refuses an
 /// event it does not know, and skips a field it does not know.
-pub const STREAM_VERSION: u32 = 11;
+pub const STREAM_VERSION: u32 = 12;
 
 /// One line of the stream: an event, and its place in the run's stream.
 ///
@@ -357,8 +357,9 @@ pub enum RunErrorKind {
     /// `file` the error points, and `None` for an error that points nowhere
     /// in a file, as when the file cannot be read. `file` is the plan file
     /// the span is in, or with no span the plan the error arose in, a
-    /// nested plan's own file for an error in one. It is named as the
-    /// worker sees it: the copy on the target for a dev or remote apply.
+    /// nested plan's own file for an error in one. It is the file's name:
+    /// its location within the project, as `plans/web.lusid`, the same on
+    /// every machine and by every way in.
     Plan {
         file: String,
         span: Option<SourceSpan>,
@@ -443,7 +444,8 @@ pub enum RunErrorKind {
 }
 
 /// One item of a [`RunErrorKind::KeyConflict`]: its path, and the plan
-/// file it is declared in, named as the worker sees it.
+/// file it is declared in, by the file's name, as a plan error names its
+/// file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConflictPlace {
     /// The item's path.
@@ -2270,7 +2272,7 @@ mod tests {
     fn a_failed_ending_keeps_its_error() {
         let error = RunError {
             kind: RunErrorKind::Plan {
-                file: "/project/plan.lusid".into(),
+                file: "plan.lusid".into(),
                 span: Some(SourceSpan {
                     start: SourcePosition {
                         line: 7,
@@ -2521,7 +2523,7 @@ mod tests {
                 RunEnding::Failed {
                     error: RunError {
                         kind: RunErrorKind::Plan {
-                            file: "/project/plan.lusid".into(),
+                            file: "plan.lusid".into(),
                             span: Some(SourceSpan {
                                 start: SourcePosition {
                                     line: 7,
@@ -2536,19 +2538,19 @@ mod tests {
                         message: "bad".into(),
                     },
                 },
-                r#"{"RunEnded":{"Failed":{"error":{"kind":"Plan","file":"/project/plan.lusid","span":{"start":{"line":7,"column":14},"end":{"line":7,"column":22}},"message":"bad"}}}}"#,
+                r#"{"RunEnded":{"Failed":{"error":{"kind":"Plan","file":"plan.lusid","span":{"start":{"line":7,"column":14},"end":{"line":7,"column":22}},"message":"bad"}}}}"#,
             ),
             (
                 RunEnding::Failed {
                     error: RunError {
                         kind: RunErrorKind::Plan {
-                            file: "/project/plan.lusid".into(),
+                            file: "plan.lusid".into(),
                             span: None,
                         },
                         message: "bad".into(),
                     },
                 },
-                r#"{"RunEnded":{"Failed":{"error":{"kind":"Plan","file":"/project/plan.lusid","span":null,"message":"bad"}}}}"#,
+                r#"{"RunEnded":{"Failed":{"error":{"kind":"Plan","file":"plan.lusid","span":null,"message":"bad"}}}}"#,
             ),
             (
                 RunEnding::Failed {
@@ -2558,18 +2560,18 @@ mod tests {
                             places: vec![
                                 ConflictPlace {
                                     path: "motd".parse().unwrap(),
-                                    file: "/project/plan.lusid".into(),
+                                    file: "plan.lusid".into(),
                                 },
                                 ConflictPlace {
                                     path: "web/motd".parse().unwrap(),
-                                    file: "/project/web.lusid".into(),
+                                    file: "plans/web.lusid".into(),
                                 },
                             ],
                         },
                         message: "bad".into(),
                     },
                 },
-                r#"{"RunEnded":{"Failed":{"error":{"kind":"KeyConflict","key":"file.mode:/etc/motd","places":[{"path":"motd","file":"/project/plan.lusid"},{"path":"web/motd","file":"/project/web.lusid"}],"message":"bad"}}}}"#,
+                r#"{"RunEnded":{"Failed":{"error":{"kind":"KeyConflict","key":"file.mode:/etc/motd","places":[{"path":"motd","file":"plan.lusid"},{"path":"web/motd","file":"plans/web.lusid"}],"message":"bad"}}}}"#,
             ),
             (
                 RunEnding::Failed {

@@ -47,10 +47,19 @@ vm = { cpu_count = 4, memory_size = 4294967296, graphics = true }
 | `hostname` | string | yes | The target's `hostname`. Used by `local apply` to match the machine. |
 | `arch` | string | yes | `"x86-64"` or `"aarch64"`. |
 | `os` | table | yes | See [`os`](#os) below. |
-| `plan` | string (path) | yes | Path to the `.lusid` plan file, relative to `lusid.toml`. |
+| `plan` | string (path) | yes | Path to the `.lusid` plan file, relative to `lusid.toml`. The file lies in the project, the directory that holds `lusid.toml`: see [below](#where-a-plan-file-lies). |
 | `params` | table | optional | Params forwarded to the plan's `setup` function. Schema validated against the plan's `params:`. |
 | `remote` | table | optional | SSH connection details for `remote apply` / `remote ssh`. See [`remote`](#remote). |
 | `vm` | table | optional | QEMU options for `dev apply` / `dev ssh`. See [`vm`](#vm). |
+
+### Where a plan file lies
+
+A plan file is named by its place in the project: its location relative to the directory that holds `lusid.toml`, as `plans/web.lusid`. That name is what an error and the tree of a run call the file, and it is the same on every machine.
+
+- `plan` is resolved by its text alone: each `.` is dropped, and each `..` is taken out with the part before it. `./plans/../web.lusid` is `web.lusid`.
+- A `plan` that leads outside the project is refused, and the error names the machine: `plan = "../shared/web.lusid"` names no plan file. So does an absolute path outside the project. An absolute path inside it is taken, and named by its place.
+- A `..` that follows a symlink is refused, since the text and the disk lead to different files there.
+- A nested plan is held to the same rules: see [module forms](./plan-syntax.md#module-forms).
 
 ### `os`
 

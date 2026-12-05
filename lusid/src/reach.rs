@@ -10,13 +10,17 @@
 //! steps before a worker starts, and what a way gives back after it, run in
 //! a test with no connection.
 
-use std::{ffi::OsString, path::Path, pin::Pin};
+use std::{
+    ffi::OsString,
+    path::{Path, PathBuf},
+    pin::Pin,
+};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 
 use lusid_apply_stdio::ChangeSet;
 use lusid_cmd::Command;
-use lusid_plan::SelectionName;
+use lusid_plan::{PlanId, SelectionName};
 use lusid_ssh::{Ssh, SshVolume};
 
 use crate::tui::TuiError;
@@ -82,18 +86,16 @@ impl Mode {
 /// What one run asks of its worker, the same whatever the way in.
 #[derive(Debug, Clone)]
 pub(crate) struct Job<'a> {
-    /// The project's root on the operator's machine, the worker's `--root`.
-    ///
-    /// TODO(cc): audit `--root` semantics for remote/dev apply. We pass the
-    /// operator's local path, but `lusid-apply` uses it on the guest to
-    /// anchor relative `host-path` resolution and the cache dir - and plans
-    /// typically anchor host-paths on the source span (the uploaded plan
-    /// file's location), making the operator-side path largely ineffective.
+    /// The project's directory on the operator's machine: the one that
+    /// holds `lusid.toml`.
     pub root: &'a Path,
 
-    /// The machine's plan file on the operator's machine. A way that
-    /// stages the plan uploads the directory that holds it.
-    pub plan: &'a Path,
+    /// The machine's plan file, by its name in the project. A way that
+    /// stages the plan uploads the directory that holds it, to the same
+    /// place in a project directory of the worker's machine
+    /// ([`staged_plan_dir`](Self::staged_plan_dir)), so the file has its
+    /// name there too.
+    pub plan: PlanId,
 
     pub log: &'a str,
 
@@ -135,8 +137,26 @@ impl Job<'_> {
         }
     }
 
-    /// The command that starts the worker at `worker` over the plan file at
-    /// `plan`, both as the worker's own machine names them. `secrets` is
+    /// The directory that holds the plan file on the operator's machine,
+    /// and where it goes under `project`, the project's directory on the
+    /// worker's machine: the plan's own place in the project.
+    pub fn staged_plan_dir(&self, project: &str) -> (PathBuf, String) {
+        let parent = |location: PathBuf| {
+            location
+                .parent()
+                .expect("a plan file's name ends in a file name, so its location has a parent")
+                .to_path_buf()
+        };
+        let local = parent(self.plan.location(self.root));
+        let staged = parent(self.plan.location(Path::new(project)));
+        (local, staged.to_string_lossy().into_owned())
+    }
+
+    /// The command that starts the worker at `worker` over the project at
+    /// `project`, both as the worker's own machine names them. The worker
+    /// is told the project's directory and the plan file in it, at its
+    /// name, which is how every way in names one plan file one way: the
+    /// worker names a file by its location within `--root`. `secrets` is
     /// the arguments that say where the worker's secrets are, which each
     /// way in gives its own. `change_set` is where the way staged the file
     /// of [`change_set_file`](Self::change_set_file), as the worker's
@@ -149,15 +169,18 @@ impl Job<'_> {
     pub fn command(
         &self,
         worker: impl Into<OsString>,
-        plan: &str,
+        project: &str,
         secrets: Vec<String>,
         change_set: Option<&str>,
     ) -> Result<WorkerCommand, AppError> {
         let mut args = vec![
             "--root".to_owned(),
-            self.root.to_string_lossy().into_owned(),
+            project.to_owned(),
             "--plan".to_owned(),
-            plan.to_owned(),
+            self.plan
+                .location(Path::new(project))
+                .to_string_lossy()
+                .into_owned(),
             "--log".to_owned(),
             self.log.to_owned(),
         ];

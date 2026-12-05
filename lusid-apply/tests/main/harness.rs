@@ -119,18 +119,34 @@ impl Scratch {
 /// then closed, and everything the worker writes stays inside `dir`. One
 /// `dir` takes any number of runs.
 fn worker_output(dir: &Path, plan: &str, args: &[&str], answers: &str) -> Output {
-    for name in ["project", "home", "cache", "data", "runtime"] {
+    let root = dir.join("project");
+    fs::create_dir_all(&root).expect("create the scratch project");
+    let plan_path = root.join("plan.lusid");
+    fs::write(&plan_path, plan).expect("write the plan file");
+    worker_output_at(dir, &root, &plan_path, args, answers)
+}
+
+/// Run the built worker with `root` as its `--root` and `plan_path` as its
+/// `--plan`, then `args`, to its end. `answers` is written to its stdin,
+/// which is then closed, and everything the worker writes stays inside
+/// `dir`.
+fn worker_output_at(
+    dir: &Path,
+    root: &Path,
+    plan_path: &Path,
+    args: &[&str],
+    answers: &str,
+) -> Output {
+    for name in ["home", "cache", "data", "runtime"] {
         fs::create_dir_all(dir.join(name)).expect("create a scratch directory");
     }
-    let plan_path = dir.join("project/plan.lusid");
-    fs::write(&plan_path, plan).expect("write the plan file");
 
     let mut command = Command::new(env!("CARGO_BIN_EXE_lusid-apply"));
     command
         .arg("--root")
-        .arg(dir.join("project"))
+        .arg(root)
         .arg("--plan")
-        .arg(&plan_path)
+        .arg(plan_path)
         .args(args)
         .env_clear()
         .env("HOME", dir.join("home"))
@@ -183,7 +199,35 @@ pub(crate) fn run_refused(dir: &Path, plan: &str, args: &[&str]) -> (Option<i32>
 /// event in its envelope, the first the version, and the sequence numbers
 /// counting the lines from 0. So each test here holds that for its ending.
 pub(crate) fn run_worker(dir: &Path, plan: &str, args: &[&str], answers: &str) -> Run {
-    let output = worker_output(dir, plan, args, answers);
+    read_run(worker_output(dir, plan, args, answers))
+}
+
+/// Run the built worker over the plan file at `plan_path` in the project
+/// at `root`, each as its command line names it, with `args` after them
+/// and its stdin closed, to its end. Panics as [`run_worker`] does.
+pub(crate) fn run_worker_at(dir: &Path, root: &Path, plan_path: &Path, args: &[&str]) -> Run {
+    read_run(worker_output_at(dir, root, plan_path, args, ""))
+}
+
+/// As [`run_worker_at`], with a command line the worker refuses: its exit
+/// code and what it wrote to stdout and to stderr.
+pub(crate) fn run_refused_at(
+    dir: &Path,
+    root: &Path,
+    plan_path: &Path,
+    args: &[&str],
+) -> (Option<i32>, String, String) {
+    let output = worker_output_at(dir, root, plan_path, args, "");
+    (
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+/// What a worker that ended with `output` wrote, as a [`Run`]. Panics
+/// unless its stdout is a stream as every run writes it.
+fn read_run(output: Output) -> Run {
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     let events: Vec<Value> = stdout

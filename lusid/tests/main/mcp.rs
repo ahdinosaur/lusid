@@ -11,7 +11,7 @@ use rmcp::{
 use serde_json::{Value, json};
 
 use crate::harness::{
-    FAILING_PROBE_PLAN, McpClient, NO_SUCH_PROGRAM, Run, ScratchProject, directory_plan,
+    FAILING_PROBE_PLAN, McpClient, NO_SUCH_PROGRAM, PLAN_NAME, Run, ScratchProject, directory_plan,
 };
 use crate::preview::{change_set, is_a_digest, program_then_command};
 
@@ -83,10 +83,10 @@ setup: (params, system) =>
 }
 
 /// The source of [`file_plan`]'s file, as the plan's `./hello.txt` resolves
-/// against the plan file's directory: the `.` stays.
+/// against the plan file's directory: the `.` goes.
 fn file_source(project: &ScratchProject) -> String {
-    let directory = project.plan_file().with_file_name(".");
-    format!("{}/hello.txt", directory.display())
+    let source = project.plan_file().with_file_name("hello.txt");
+    source.display().to_string()
 }
 
 /// What the preview shows for the write of [`file_plan`]'s file with
@@ -191,7 +191,7 @@ fn add_machines(project: &ScratchProject, count: usize) {
 hostname = "web-{index:04}"
 arch = "aarch64"
 os = {{ type = "linux", linux = "arch" }}
-plan = "/elsewhere/web.lusid"
+plan = "./plans/web.lusid"
 remote = {{ host = "web-{index:04}.lan" }}
 "#
         ));
@@ -416,7 +416,8 @@ fn the_plan_tree_tool_returns_the_tree_of_a_scratch_plan_and_leaves_the_target_a
     assert_eq!(nodes.len(), 3, "{run}");
     let branch = |depth: usize, meta: Value| json!({ "depth": depth, "meta": meta, "atom": null, "epoch": null });
     assert_eq!(nodes[0], branch(0, json!({})), "{run}");
-    let item_id = json!({ "id": { "PlanItem": { "path": "directory", "plan_id": { "Path": project.plan_file() } } } });
+    let item_id =
+        json!({ "id": { "PlanItem": { "path": "directory", "plan_id": { "Path": PLAN_NAME } } } });
     assert_eq!(nodes[1], branch(1, item_id), "{run}");
     let atom = &nodes[2];
     let fields: Vec<&String> = atom
@@ -465,7 +466,7 @@ fn a_plan_mistake_is_a_tool_error_with_the_message_the_file_and_the_place() {
     let message = text(&result);
     // The mistake is on line 8 of `directory_plan`, and its value starts
     // at column 14.
-    let place = format!("{}:8:14: ", project.plan_file().display());
+    let place = format!("{PLAN_NAME}:8:14: ");
     assert!(
         message.starts_with("the run failed (plan): ") && message.contains(&place),
         "the error names the file and the place: {message:?}"

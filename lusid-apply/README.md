@@ -63,6 +63,18 @@ A preview applies nothing, so a probe must write nothing a plan manages. One pro
 
 A plan that was edited after its preview and still holds the same atoms is not told from a machine that moved: an atom whose wanted state changed would change another way than was approved, and an item that gained an `on_change` would fire handlers the change set does not hold.
 
+## A plan file's name
+
+The worker names a plan file by its location within `--root`, as `plans/web.lusid`, with no `.` and no `..` in it. The name is what a plan error's `file`, a key conflict's places and the `plan_id` in each id of the tree hold. It is the same on every machine and by every way in, since `lusid` hands every worker the project's directory on the worker's own machine: the directory that holds `lusid.toml` on a local run, and on a dev or a remote run the directory it staged the plan's directory into, at the plan's own place in the project. The worker follows no symlink to find the name, and makes neither path canonical.
+
+- A nested plan is named the same way: its `module` string resolved against the name of the file that calls it, by its text. `PlanId::join` in `plan/src/id.rs` does it.
+- Each `.` is dropped and each `..` taken out with the part before it, by the text alone (`resolve_by_text` in `params/src/spelling.rs`). A `..` that follows a symlink is refused, since the text and the disk part ways there: a plan error at the `module`.
+- A `module` that leads outside the root is a plan error at the `module` too, and so is one that is an absolute path.
+- The worker sees a symlink only where its machine holds one. A dev or a remote run stages a copy with every symlink left out, so a `..` the local way refuses is taken out by the text there.
+- A relative `host-path` is spelled the same way, against the directory of the plan file that writes it. It may lead outside the root.
+
+The name and the place are two things. A plan file is read at its name under the root (`PlanId::location`), and rimu knows its source by that location, since a relative `host-path` is resolved against it. A span's source is turned back into the name where an error is sent (`plan_error_kind` in `src/lib.rs`).
+
 ## The core and the driver
 
 Steps 1 to 4 load and plan, and read the project's files. Step 5 is a core and a driver.
@@ -96,7 +108,7 @@ JSON `AppUpdate`s on stdout; tracing on stderr - nothing else. See [`apply-stdio
 Every line of stdout is one JSON object: an event, in an envelope that numbers it.
 
 ```json
-{"seq":0,"event":{"StreamVersion":{"version":11}}}
+{"seq":0,"event":{"StreamVersion":{"version":12}}}
 {"seq":2,"event":{"ResourcesStart":{}}}
 ```
 
@@ -105,7 +117,7 @@ Every line of stdout is one JSON object: an event, in an envelope that numbers i
 
 `lusid --json` passes each event's line on as the bytes the worker wrote, so what the worker writes here is what a program reads from `lusid`.
 
-The last line of stdout is the final event, `RunEnded`, which says how the run ended: succeeded, failed or aborted. It is written once, on every ending the worker returns from: a clean apply, a preview, a `--parse-only` run, an abort at a confirm, and any error, from a plan that does not load to an operation that fails. A failed run's error is in the event, as its kind and its message, and the worker logs it on stderr after. Every event that names an atom names it by its key, which the core reads from the tree as it writes the event: inside, it holds an atom by its index in the tree, and no index leaves it. A failed probe names its atom, which no event before the final one marks: the worker's error carries the atom out of the join that runs an epoch's probes together. A key conflict names its key and the items that declare it, and a selection that names nothing its names. A plan error says where it is too: the plan file as the worker sees it, and the line and column where the error carries a span. The worker reads that file again to turn the span into lines, so a span in a file it can no longer read leaves the error with its file alone, and a warning on stderr. The mapping from the worker's error to the event is `run_ending` in `src/lib.rs`, and the kinds follow the exit codes in `src/main.rs`.
+The last line of stdout is the final event, `RunEnded`, which says how the run ended: succeeded, failed or aborted. It is written once, on every ending the worker returns from: a clean apply, a preview, a `--parse-only` run, an abort at a confirm, and any error, from a plan that does not load to an operation that fails. A failed run's error is in the event, as its kind and its message, and the worker logs it on stderr after. Every event that names an atom names it by its key, which the core reads from the tree as it writes the event: inside, it holds an atom by its index in the tree, and no index leaves it. A failed probe names its atom, which no event before the final one marks: the worker's error carries the atom out of the join that runs an epoch's probes together. A key conflict names its key and the items that declare it, and a selection that names nothing its names. A plan error says where it is too: the plan file by its name, its place in the project (see [A plan file's name](#a-plan-files-name)), and the line and column where the error carries a span. The worker reads that file again to turn the span into lines, so a span in a file it can no longer read leaves the error with its file alone, and a warning on stderr. The mapping from the worker's error to the event is `run_ending` in `src/lib.rs`, and the kinds follow the exit codes in `src/main.rs`.
 
 A worker that panics, that a signal ends, or that cannot read its own command line writes no final event, and the last of these writes no version either. A reader treats a stream that ends without a final event as a failed run.
 
@@ -123,5 +135,7 @@ lusid-apply --root <path> --plan <path.lusid> [--params '{"k":"v"}'] [--log info
 ```
 
 An apply asks before each epoch that has something to do, and `--yes` answers each ask itself. `--parse-only` stops once the plan is a tree of atoms in epochs, and probes nothing. `--preview` probes every atom and changes nothing, and is refused beside either of the other two. `--change-set` applies exactly the change set a preview gave and asks nothing, and is refused beside each of the other three. `--select` has an apply or a preview cover a part of the plan, and is refused beside `--parse-only` and `--change-set`.
+
+`--root` is the project's directory as this machine holds it, and `--plan` is a plan file in it. A `--plan` that lies outside the root is refused as a command line that does not read: with exit 2 and no stream.
 
 It exits 0 on a run that succeeded, 1 where the plan or what it targets is wrong, 2 where its environment is or a name of its selection names nothing, 3 where its change set was not applied in full, and 130 on a no at an ask (`src/main.rs`).

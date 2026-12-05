@@ -3,7 +3,6 @@
 use std::{collections::BTreeMap, fmt};
 
 use lusid_resource::{AtomKey, Resource};
-use rimu::SourceId;
 use thiserror::Error;
 
 use crate::{ItemLeaf, PlanId, PlanPath, PlanTree, item_leaves};
@@ -87,7 +86,7 @@ impl ItemPlace {
 
     /// The plan file, named as a plan error names its file.
     pub fn file(&self) -> String {
-        SourceId::from(self.plan_id.clone()).to_string()
+        self.plan_id.name()
     }
 }
 

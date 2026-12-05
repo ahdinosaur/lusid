@@ -76,7 +76,7 @@ Use `system` to make a plan portable - write a dotfile to `system.user.home + "/
 
 ## Nested plans
 
-A `module:` that isn't a `@resource/*` or `@operation/*` is resolved as a file path relative to the current plan. The named file is planned recursively, its `setup` invoked with whatever `params:` you pass.
+A `module:` that isn't a `@resource/*` or `@operation/*` is resolved as a file path relative to the current plan. The named file is planned recursively, its `setup` invoked with whatever `params:` you pass. A plan file lies in the project and is named by its place there, as the [plan syntax](../reference/plan-syntax.md#module-forms) page says.
 
 ```yaml
 setup: (params, system) =>

@@ -12,6 +12,7 @@ mod key_conflict;
 mod local_apply;
 mod machines_list;
 mod mcp;
+mod plan_names;
 mod preview;
 mod requires_key;
 mod selection;

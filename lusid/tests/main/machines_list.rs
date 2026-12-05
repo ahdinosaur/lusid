@@ -19,7 +19,7 @@ fn machines_list_json_prints_the_machines_as_one_array_and_nothing_else() {
 hostname = "web-a"
 arch = "aarch64"
 os = { type = "linux", linux = "arch" }
-plan = "/elsewhere/web.lusid"
+plan = "./plans/web.lusid"
 remote = { host = "web-a.lan", port = 2222 }
 "#,
     );
@@ -41,7 +41,7 @@ remote = { host = "web-a.lan", port = 2222 }
         },
         {
             "id": "web",
-            "plan": "/elsewhere/web.lusid",
+            "plan": project.project_dir().join("plans/web.lusid"),
             "hostname": "web-a",
             "arch": "aarch64",
             "os": { "type": "linux", "linux": "arch" },

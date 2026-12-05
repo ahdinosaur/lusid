@@ -4,14 +4,13 @@
 use std::{cell::RefCell, rc::Rc};
 
 use displaydoc::Display;
-use rimu::{ErrorReport, Span, Spanned};
+use rimu::{ErrorReport, SourceId, Span, Spanned};
 use rimu_interop::FromRimu;
 use thiserror::Error;
 
 use lusid_params::innermost_span;
 
 use crate::{
-    PlanId,
     eval::rimu_eval_error_span,
     model::{Plan, PlanFromRimuError},
 };
@@ -58,10 +57,9 @@ impl LoadError {
 /// `to_string`, `length`, `map`, `range`, `host_path`, `target_path` from any plan
 /// expression.
 ///
-/// `plan_id` becomes the Rimu `SourceId` so downstream span-aware errors can point back
-/// at the real file.
-pub fn load(code: &str, plan_id: &PlanId) -> Result<Spanned<Plan>, LoadError> {
-    let source_id = plan_id.clone().into();
+/// `source_id` is the plan file's [`PlanId::source_id`](crate::PlanId::source_id), so
+/// downstream span-aware errors can point back at the real file.
+pub fn load(code: &str, source_id: SourceId) -> Result<Spanned<Plan>, LoadError> {
     let (ast, errors) = rimu::parse(code, source_id);
     if !errors.is_empty() {
         // Rimu's parse error gives up its span only by value, so its text
@@ -101,7 +99,7 @@ version: to_string(0) + ".1.0"
 
 setup: (params, ctx) => []
 "#;
-        let plan_id = PlanId::Path("/tmp/test.lusid".into());
-        load(code, &plan_id).expect("load should see to_string in scope");
+        let source_id = SourceId::from("/tmp/test.lusid".to_string());
+        load(code, source_id).expect("load should see to_string in scope");
     }
 }

@@ -5572,7 +5572,7 @@ mod tests {
         let app = app_ended(RunEnding::Failed {
             error: RunError {
                 kind: RunErrorKind::Plan {
-                    file: "/project/plan.lusid".into(),
+                    file: "plan.lusid".into(),
                     span: Some(SourceSpan {
                         start: SourcePosition { line: 3, column: 9 },
                         end: SourcePosition {
@@ -5589,7 +5589,7 @@ mod tests {
         let (status, style) = status_summary(&app, None);
         assert_eq!(
             status,
-            "failed (plan): /project/plan.lusid:3:9: Failed to load plan source: no such state"
+            "failed (plan): plan.lusid:3:9: Failed to load plan source: no such state"
         );
         assert_eq!(style.fg, Some(Color::Red));
 
@@ -5602,7 +5602,7 @@ mod tests {
     #[test]
     fn status_shows_a_failed_run_after_a_key_conflict() {
         let message = "items that declare file:/etc/motd want different things for it: \
-                       motd in /project/plan.lusid, web/motd in /project/web.lusid";
+                       motd in plan.lusid, web/motd in plans/web.lusid";
         let app = app_ended(RunEnding::Failed {
             error: RunError {
                 kind: RunErrorKind::KeyConflict {
@@ -5610,11 +5610,11 @@ mod tests {
                     places: vec![
                         ConflictPlace {
                             path: "motd".parse().unwrap(),
-                            file: "/project/plan.lusid".into(),
+                            file: "plan.lusid".into(),
                         },
                         ConflictPlace {
                             path: "web/motd".parse().unwrap(),
-                            file: "/project/web.lusid".into(),
+                            file: "plans/web.lusid".into(),
                         },
                     ],
                 },
