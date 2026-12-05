@@ -5,8 +5,8 @@ use lusid_causality::{CausalityMeta, CausalityTree};
 use lusid_cmd::{Command, CommandError};
 use lusid_ctx::Context;
 use lusid_operation::{Operation, operations::apt::AptOperation};
-use lusid_params::{ParseError, ParseParams, StructFields};
-use rimu::{Spanned, Value};
+use lusid_params::{DeclaredParams, Kind, Param, ParseError, Shape, StructFields};
+use rimu::Spanned;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -18,12 +18,32 @@ pub enum AptParams {
     Packages { packages: Vec<String> },
 }
 
-impl ParseParams for AptParams {
-    fn parse_params(value: Spanned<Value>) -> Result<Self, Spanned<ParseError>> {
-        let mut fields = StructFields::new(value)?;
+impl DeclaredParams for AptParams {
+    const MEANS: &'static str = "Debian packages, installed with apt.";
+
+    const SHAPES: &'static [Shape] = &[
+        Shape::of(
+            &[Param::new(
+                "package",
+                Kind::String,
+                "The package to install.",
+            )],
+            &[],
+        ),
+        Shape::of(
+            &[Param::new(
+                "packages",
+                Kind::StringList,
+                "The packages to install, each an atom of its own.",
+            )],
+            &[],
+        ),
+    ];
+
+    fn parse_fields(fields: &mut StructFields) -> Result<Self, Spanned<ParseError>> {
         // Untagged dispatch: `packages` (the more specific list form) wins
         // when present; otherwise we read the singular `package` field.
-        let out = if fields.has("packages") {
+        Ok(if fields.has("packages") {
             AptParams::Packages {
                 packages: fields.required_string_list("packages")?,
             }
@@ -31,9 +51,7 @@ impl ParseParams for AptParams {
             AptParams::Package {
                 package: fields.required_string("package")?,
             }
-        };
-        fields.finish()?;
-        Ok(out)
+        })
     }
 }
 

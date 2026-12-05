@@ -5,8 +5,8 @@ use lusid_causality::{CausalityMeta, CausalityTree};
 use lusid_cmd::{Command, CommandError};
 use lusid_ctx::Context;
 use lusid_operation::{Operation, operations::flatpak::FlatpakOperation};
-use lusid_params::{ParseError, ParseParams, StructFields};
-use rimu::{Spanned, Value};
+use lusid_params::{DeclaredParams, Kind, Param, ParseError, Shape, StructFields};
+use rimu::Spanned;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -56,11 +56,55 @@ pub enum FlatpakParams {
     },
 }
 
-impl ParseParams for FlatpakParams {
-    fn parse_params(value: Spanned<Value>) -> Result<Self, Spanned<ParseError>> {
-        let mut fields = StructFields::new(value)?;
+impl DeclaredParams for FlatpakParams {
+    const MEANS: &'static str = "A Flatpak application. Experimental.";
+
+    const SHAPES: &'static [Shape] = {
+        const NAME: Param = Param::new(
+            "name",
+            Kind::String,
+            "The application's id, as `org.signal.Signal`.",
+        );
+        const USER: Param = Param::new(
+            "user",
+            Kind::Boolean,
+            "True for the user's own installation, false for the machine's. False where it is left out.",
+        );
+        &[
+            Shape::when(
+                "state",
+                "present",
+                "The application is installed.",
+                &[NAME],
+                &[
+                    Param::new(
+                        "remote",
+                        Kind::String,
+                        "The remote to install from. `flathub` where it is left out.",
+                    ),
+                    USER,
+                ],
+            ),
+            Shape::when(
+                "state",
+                "absent",
+                "The application is not installed.",
+                &[NAME],
+                &[
+                    USER,
+                    Param::new(
+                        "delete_data",
+                        Kind::Boolean,
+                        "True to delete the application's data too. False where it is left out.",
+                    ),
+                ],
+            ),
+        ]
+    };
+
+    fn parse_fields(fields: &mut StructFields) -> Result<Self, Spanned<ParseError>> {
         let state = fields.take_discriminator("state", &["present", "absent"])?;
-        let out = match state {
+        Ok(match state {
             "present" => FlatpakParams::Present {
                 name: fields.required_string("name")?,
                 remote: fields.optional_string("remote")?,
@@ -72,9 +116,7 @@ impl ParseParams for FlatpakParams {
                 delete_data: fields.optional_bool("delete_data")?,
             },
             _ => unreachable!(),
-        };
-        fields.finish()?;
-        Ok(out)
+        })
     }
 }
 

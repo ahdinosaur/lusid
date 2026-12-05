@@ -14,7 +14,7 @@ use lusid_operation::{
         podman_compose::{COMPOSE_CONFIG_HASH_LABEL, PodmanComposeOperation, marker_network_name},
     },
 };
-use lusid_params::{ParseError, ParseParams, StructFields};
+use lusid_params::{DeclaredParams, Kind, Param, ParseError, Shape, StructFields};
 use rimu::{Span, Spanned, Value};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -79,11 +79,61 @@ pub enum PodmanComposeParams {
     },
 }
 
-impl ParseParams for PodmanComposeParams {
-    fn parse_params(value: Spanned<Value>) -> Result<Self, Spanned<ParseError>> {
-        let mut fields = StructFields::new(value)?;
+impl DeclaredParams for PodmanComposeParams {
+    const MEANS: &'static str =
+        "A podman-compose project. `podman-compose` must be on the machine.";
+
+    const SHAPES: &'static [Shape] = {
+        const PROJECT: Param = Param::new(
+            "project",
+            Kind::String,
+            "The project's name: lowercase letters, digits, `_` and `-`, starting with a letter or a digit, 63 at most.",
+        );
+        const SUDO: Param = Param::new(
+            "sudo",
+            Kind::Boolean,
+            "True for root's podman, reached under `sudo -n`, false for the user's own. False where it is left out.",
+        );
+        &[
+            Shape::when(
+                "state",
+                "present",
+                "The project is up, from its compose files as they are now.",
+                &[
+                    PROJECT,
+                    Param::new(
+                        "files",
+                        Kind::HostPathList,
+                        "The compose files, in order: at least one.",
+                    ),
+                ],
+                &[
+                    Param::new(
+                        "working_dir",
+                        Kind::HostPath,
+                        "The project's working directory. The first file's directory where it is left out.",
+                    ),
+                    Param::new(
+                        "env_file",
+                        Kind::HostPath,
+                        "A file of environment variables for the project.",
+                    ),
+                    SUDO,
+                ],
+            ),
+            Shape::when(
+                "state",
+                "absent",
+                "The project is down. Its named volumes are kept.",
+                &[PROJECT],
+                &[SUDO],
+            ),
+        ]
+    };
+
+    fn parse_fields(fields: &mut StructFields) -> Result<Self, Spanned<ParseError>> {
         let state = fields.take_discriminator("state", &["present", "absent"])?;
-        let out = match state {
+        Ok(match state {
             "present" => {
                 let (project, project_span) = fields.required_string_spanned("project")?.take();
                 validate_project_name(&project, &project_span)?;
@@ -156,9 +206,7 @@ impl ParseParams for PodmanComposeParams {
                 }
             }
             _ => unreachable!(),
-        };
-        fields.finish()?;
-        Ok(out)
+        })
     }
 }
 
@@ -790,6 +838,8 @@ impl PodmanComposeParams {
 
 #[cfg(test)]
 mod tests {
+    use lusid_params::ParseParams;
+
     use super::*;
 
     fn resource(project: &str, hash: &str) -> PodmanComposeResource {

@@ -9,8 +9,8 @@ use lusid_operation::{
     Operation,
     operations::{file::FilePath, git::GitOperation},
 };
-use lusid_params::{ParseError, ParseParams, StructFields};
-use rimu::{Spanned, Value};
+use lusid_params::{DeclaredParams, Kind, Param, ParseError, Shape, StructFields};
+use rimu::Spanned;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -25,15 +25,43 @@ pub struct GitParams {
     pub force: Option<bool>,
 }
 
-impl ParseParams for GitParams {
-    fn parse_params(value: Spanned<Value>) -> Result<Self, Spanned<ParseError>> {
-        let mut fields = StructFields::new(value)?;
+impl DeclaredParams for GitParams {
+    const MEANS: &'static str = "A git checkout at a path on the machine.";
+
+    const SHAPES: &'static [Shape] = &[Shape::of(
+        &[
+            Param::new("repo", Kind::String, "The repository's URL."),
+            Param::new(
+                "path",
+                Kind::TargetPath,
+                "Where the checkout is on the machine.",
+            ),
+        ],
+        &[
+            Param::new(
+                "version",
+                Kind::String,
+                "The branch, tag or commit to check out.",
+            ),
+            Param::new(
+                "update",
+                Kind::Boolean,
+                "Whether a checkout on a branch is pulled on every apply, fast-forward only, and whether a checkout of `version` fetches first. True where it is left out.",
+            ),
+            Param::new(
+                "force",
+                Kind::Boolean,
+                "True to go on where the checkout has local changes: a checkout of `version` then discards them. False where it is left out, and such a checkout then fails where it would be pulled or checked out.",
+            ),
+        ],
+    )];
+
+    fn parse_fields(fields: &mut StructFields) -> Result<Self, Spanned<ParseError>> {
         let repo = fields.required_string("repo")?;
         let path = FilePath::new(fields.required_target_path("path")?);
         let version = fields.optional_string("version")?;
         let update = fields.optional_bool("update")?;
         let force = fields.optional_bool("force")?;
-        fields.finish()?;
         Ok(GitParams {
             repo,
             path,

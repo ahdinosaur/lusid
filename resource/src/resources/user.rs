@@ -8,8 +8,8 @@ use lusid_operation::{
     Operation,
     operations::{file::FilePath, user::UserOperation},
 };
-use lusid_params::{ParseError, ParseParams, StructFields};
-use rimu::{Spanned, Value};
+use lusid_params::{DeclaredParams, Kind, Param, ParseError, Shape, StructFields};
+use rimu::Spanned;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -46,11 +46,65 @@ pub enum UserParams {
     },
 }
 
-impl ParseParams for UserParams {
-    fn parse_params(value: Spanned<Value>) -> Result<Self, Spanned<ParseError>> {
-        let mut fields = StructFields::new(value)?;
+impl DeclaredParams for UserParams {
+    const MEANS: &'static str = "A Unix user account. It sets no password.";
+
+    const SHAPES: &'static [Shape] = {
+        const NAME: Param = Param::new("name", Kind::String, "The account's name.");
+        &[
+            Shape::when(
+                "state",
+                "present",
+                "The account is there.",
+                &[NAME],
+                &[
+                    Param::new(
+                        "uid",
+                        Kind::Number,
+                        "The account's id. The machine picks one where it is left out.",
+                    ),
+                    Param::new("group", Kind::String, "The account's primary group."),
+                    Param::new(
+                        "append_groups",
+                        Kind::StringList,
+                        "Groups the account must be in. A group the list leaves out is kept.",
+                    ),
+                    Param::new(
+                        "comment",
+                        Kind::String,
+                        "The account's comment, as a full name.",
+                    ),
+                    Param::new("home", Kind::TargetPath, "The home directory."),
+                    Param::new("shell", Kind::String, "The login shell, as `/bin/bash`."),
+                    Param::new(
+                        "system",
+                        Kind::Boolean,
+                        "True to make a system account. False where it is left out.",
+                    ),
+                    Param::new(
+                        "create_home",
+                        Kind::Boolean,
+                        "Whether to make the home directory. Left out, it is made for an account that is no system account.",
+                    ),
+                ],
+            ),
+            Shape::when(
+                "state",
+                "absent",
+                "The account is not there.",
+                &[NAME],
+                &[Param::new(
+                    "remove_home",
+                    Kind::Boolean,
+                    "True to remove the home directory too. False where it is left out.",
+                )],
+            ),
+        ]
+    };
+
+    fn parse_fields(fields: &mut StructFields) -> Result<Self, Spanned<ParseError>> {
         let state = fields.take_discriminator("state", &["present", "absent"])?;
-        let out = match state {
+        Ok(match state {
             "present" => UserParams::Present {
                 name: fields.required_string("name")?,
                 uid: fields.optional_u32("uid")?,
@@ -67,9 +121,7 @@ impl ParseParams for UserParams {
                 remove_home: fields.optional_bool("remove_home")?,
             },
             _ => unreachable!(),
-        };
-        fields.finish()?;
-        Ok(out)
+        })
     }
 }
 

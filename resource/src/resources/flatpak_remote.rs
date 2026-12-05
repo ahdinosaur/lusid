@@ -5,8 +5,8 @@ use lusid_causality::{CausalityMeta, CausalityTree};
 use lusid_cmd::{Command, CommandError};
 use lusid_ctx::Context;
 use lusid_operation::{Operation, operations::flatpak::FlatpakOperation};
-use lusid_params::{ParseError, ParseParams, StructFields};
-use rimu::{Spanned, Value};
+use lusid_params::{DeclaredParams, Kind, Param, ParseError, Shape, StructFields};
+use rimu::Spanned;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -48,11 +48,45 @@ pub enum FlatpakRemoteParams {
     },
 }
 
-impl ParseParams for FlatpakRemoteParams {
-    fn parse_params(value: Spanned<Value>) -> Result<Self, Spanned<ParseError>> {
-        let mut fields = StructFields::new(value)?;
+impl DeclaredParams for FlatpakRemoteParams {
+    const MEANS: &'static str =
+        "A Flatpak remote, which applications are installed from. Experimental.";
+
+    const SHAPES: &'static [Shape] = {
+        const NAME: Param = Param::new("name", Kind::String, "The remote's name, as `flathub`.");
+        const USER: Param = Param::new(
+            "user",
+            Kind::Boolean,
+            "True for the user's own installation, false for the machine's. False where it is left out.",
+        );
+        &[
+            Shape::when(
+                "state",
+                "present",
+                "The remote is set up.",
+                &[
+                    NAME,
+                    Param::new(
+                        "url",
+                        Kind::String,
+                        "The remote's URL, of a repository or of a `.flatpakrepo` file.",
+                    ),
+                ],
+                &[USER],
+            ),
+            Shape::when(
+                "state",
+                "absent",
+                "The remote is not set up.",
+                &[NAME],
+                &[USER],
+            ),
+        ]
+    };
+
+    fn parse_fields(fields: &mut StructFields) -> Result<Self, Spanned<ParseError>> {
         let state = fields.take_discriminator("state", &["present", "absent"])?;
-        let out = match state {
+        Ok(match state {
             "present" => FlatpakRemoteParams::Present {
                 name: fields.required_string("name")?,
                 url: fields.required_string("url")?,
@@ -63,9 +97,7 @@ impl ParseParams for FlatpakRemoteParams {
                 user: fields.optional_bool("user")?,
             },
             _ => unreachable!(),
-        };
-        fields.finish()?;
-        Ok(out)
+        })
     }
 }
 

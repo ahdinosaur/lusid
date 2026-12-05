@@ -5,12 +5,14 @@
 //! so diagnostics can point at the offending plan line. When adding a new
 //! type or error variant, keep the span all the way through.
 
+pub mod catalog;
 pub mod parse;
 mod spelling;
 
+pub use crate::catalog::{DeclaredParams, Kind, Param, Shape, When};
 pub use crate::parse::{
-    ParseError, ParseParams, StructFields, parse_bool, parse_host_path, parse_list, parse_number,
-    parse_string, parse_target_path, parse_u32,
+    Asked, How, ParseError, ParseParams, StructFields, parse_bool, parse_host_path, parse_list,
+    parse_number, parse_string, parse_target_path, parse_u32,
 };
 pub use crate::spelling::{DotDotAfterSymlink, resolve_by_text};
 

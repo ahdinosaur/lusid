@@ -436,7 +436,7 @@ An MCP client starts this command as a stdio server, for the project `--config` 
 - Stdout carries the protocol's messages, one JSON object per line, and nothing else. lusid's log goes to stderr, at the level `--log` gives.
 - The server takes a client that opens with `server/discover`, as the 2026-07-28 revision of the protocol has it, and one that opens with `initialize`, as the revisions before it do.
 - It runs until the client closes stdin, and then exits `0`, whatever the client asked before: a client may send `server/discover` and go. A stdin that can no longer be read counts as closed.
-- `lusid.toml` is read when the server starts, as for every command, and again at each call of a tool, so a tool answers for the file as it stands. A tool that fails returns a tool error, a result with `isError` set and the message as its text: a `lusid.toml` that no longer loads is one.
+- `lusid.toml` is read when the server starts, as for every command, and again at each call of a tool that reads the project, so a tool answers for the file as it stands. A tool that fails returns a tool error, a result with `isError` set and the message as its text: a `lusid.toml` that no longer loads is one.
 - The server runs one worker at a time. A call that needs a run waits while another call's run goes on.
 
 ### Tools
@@ -448,6 +448,7 @@ Every tool changes nothing a plan manages, and its description says so in those 
 | `machines_list` | None. | The project's machines, as [`machines list --json`](#machines-list) prints them. |
 | `plan_tree` | `machine`, a machine's id. `dev`, true to run in the machine's dev VM in place of it, false where it is not given. | The tree of atoms the machine's plan makes, as a list of its nodes. |
 | `plan_preview` | The same two. | The change set of the machine's whole plan, with nothing applied: for each atom whether it would change, each handler that would fire, and the digest. |
+| `resource_types` | None. | The resource types a plan can declare, each with the params it takes. |
 
 A result is one JSON object, as the call's `structuredContent`, and the same JSON as its one block of text.
 
@@ -609,6 +610,58 @@ the run failed (probe): atom command:web/migrate: <message> (lusid-apply exited 
 Under `--log debug` the log on stderr holds each result whole, a file's diff included.
 
 It sets `readOnlyHint` to `false` and leaves `destructiveHint` unset, as `plan_tree` does and for the same reasons.
+
+`resource_types` returns the catalog under `resource_types`: every `@resource/<id>` type a plan can declare, in the order of the ids, each with the shapes its params take. It reaches no machine and reads no project, `lusid.toml` included, so it answers the same for every project. One type of the list:
+
+```json
+{
+  "means": "A Flatpak remote, which applications are installed from. Experimental.",
+  "resource_type": "flatpak-remote",
+  "shapes": [
+    {
+      "optional": [
+        {
+          "means": "True for the user's own installation, false for the machine's. False where it is left out.",
+          "name": "user",
+          "type": "boolean"
+        }
+      ],
+      "required": [
+        { "means": "The remote's name, as `flathub`.", "name": "name", "type": "string" },
+        {
+          "means": "The remote's URL, of a repository or of a `.flatpakrepo` file.",
+          "name": "url",
+          "type": "string"
+        }
+      ],
+      "when": { "is": "present", "means": "The remote is set up.", "param": "state" }
+    },
+    {
+      "optional": [
+        {
+          "means": "True for the user's own installation, false for the machine's. False where it is left out.",
+          "name": "user",
+          "type": "boolean"
+        }
+      ],
+      "required": [{ "means": "The remote's name, as `flathub`.", "name": "name", "type": "string" }],
+      "when": { "is": "absent", "means": "The remote is not set up.", "param": "state" }
+    }
+  ]
+}
+```
+
+- `resource_type` is the id a plan item names the type by, as `module: "@resource/flatpak-remote"`, and `means` says what the type manages.
+- A shape is one form the item's `params` take: `required`, the params an item of the shape must hold, and `optional`, those it may. An item must fit one shape: it holds every required param and no param the shape lacks. A param's `means` says where its value is held to more than its type. An item that fits no shape is a plan error.
+- `when` holds the param whose value picks the shape, as `param` and `is`, and what an item of the shape asks for, as `means`. An item of the shape holds that param with that value: `state: "present"` above. It is `null` for a type's one shape, and for shapes that no one param's value picks, whose params say what tells them apart: the `package` and the `packages` of `apt`, and the two kinds of `suites` of `apt-repo`.
+- A param has its `name`, its `type` and its `means`. A `type` is `string`, `number`, `boolean`, `host-path` or `target-path`, as the [plan-syntax vocabulary](./plan-syntax.md#type-vocabulary) has them, or a list of one of those, written `list of string` or `list of host-path`.
+- The list holds no operation type. The [operations reference](./operations.md) has those an `on_change` names.
+
+The catalog is data each type declares beside its parser, and a test holds the two together, so the tool lists what a plan may write. The [resources reference](./resources.md) says the same in prose, with examples and with what each type does.
+
+The whole catalog is under the list's bound today. The tool takes no argument, so a type that a [cut](#a-bounded-result) left out could not be asked for.
+
+It sets `readOnlyHint`, as `machines_list` does.
 
 ### A bounded result
 

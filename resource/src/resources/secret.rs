@@ -34,8 +34,8 @@ use lusid_operation::{
     Operation,
     operations::file::{FileGroup, FileMode, FilePath, FileUser},
 };
-use lusid_params::{ParseError, ParseParams, StructFields};
-use rimu::{Spanned, Value};
+use lusid_params::{DeclaredParams, Kind, Param, ParseError, Shape, StructFields};
+use rimu::Spanned;
 use serde::{Deserialize, Serialize};
 
 use crate::resources::file::{File, FileChange, FileResource, FileState, FileStateError};
@@ -58,16 +58,46 @@ pub struct SecretParams {
     pub sudo: bool,
 }
 
-impl ParseParams for SecretParams {
-    fn parse_params(value: Spanned<Value>) -> Result<Self, Spanned<ParseError>> {
-        let mut fields = StructFields::new(value)?;
+impl DeclaredParams for SecretParams {
+    const MEANS: &'static str =
+        "A file that holds one of the project's secrets, decrypted on the way to the machine.";
+
+    const SHAPES: &'static [Shape] = &[Shape::of(
+        &[
+            Param::new(
+                "name",
+                Kind::String,
+                "The secret's name: the file `<name>.age` in the project's secrets directory.",
+            ),
+            Param::new(
+                "path",
+                Kind::TargetPath,
+                "Where the file is on the machine.",
+            ),
+        ],
+        &[
+            Param::new(
+                "mode",
+                Kind::Number,
+                "The file's mode. `0o600` where it is left out.",
+            ),
+            Param::new("user", Kind::String, "The user that owns the file."),
+            Param::new("group", Kind::String, "The group that owns the file."),
+            Param::new(
+                "sudo",
+                Kind::Boolean,
+                "True to read and write the file under `sudo -n`. False where it is left out.",
+            ),
+        ],
+    )];
+
+    fn parse_fields(fields: &mut StructFields) -> Result<Self, Spanned<ParseError>> {
         let name = fields.required_string("name")?;
         let path = FilePath::new(fields.required_target_path("path")?);
         let mode = fields.optional_u32("mode")?.map(FileMode::new);
         let user = fields.optional_string("user")?.map(FileUser::new);
         let group = fields.optional_string("group")?.map(FileGroup::new);
         let sudo = fields.optional_bool("sudo")?.unwrap_or(false);
-        fields.finish()?;
         Ok(SecretParams {
             name,
             path,

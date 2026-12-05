@@ -225,7 +225,12 @@ fn a_client_lists_the_tools_and_each_says_it_changes_nothing_a_plan_manages() {
     let names: Vec<&str> = tools.iter().map(|tool| tool.name.as_ref()).collect();
     assert_eq!(
         names,
-        ["machines_list", "plan_preview", "plan_tree"],
+        [
+            "machines_list",
+            "plan_preview",
+            "plan_tree",
+            "resource_types"
+        ],
         "{run}"
     );
     for tool in &tools {
@@ -258,7 +263,7 @@ fn a_client_that_opens_with_initialize_is_served_too() {
     );
 
     assert_eq!(run.code, Some(0), "{run}");
-    assert_eq!(tools.len(), 3, "{run}");
+    assert_eq!(tools.len(), 4, "{run}");
     assert_eq!(value(&result)["machines"][0]["id"], "scratch", "{run}");
 }
 
@@ -326,6 +331,92 @@ fn a_machines_list_over_the_bound_is_cut_and_says_so() {
         !fits(machines.len() + 1),
         "one machine more would be over it"
     );
+}
+
+/// The resource types `resource/src/resources/mod.rs` declares, each by
+/// the id a plan names it by: a module's name with `-` for each `_`.
+fn declared_resource_types() -> Vec<String> {
+    include_str!("../../../resource/src/resources/mod.rs")
+        .lines()
+        .filter_map(|line| line.strip_prefix("pub mod ")?.strip_suffix(';'))
+        .map(|module| module.replace('_', "-"))
+        .collect()
+}
+
+/// The names of the params under `key` of a shape, `required` or
+/// `optional`, each of which has a type and says what it means.
+fn param_names<'shape>(shape: &'shape Value, key: &str) -> Vec<&'shape str> {
+    let params = shape[key].as_array().expect("an array of params");
+    params
+        .iter()
+        .map(|param| {
+            for word in ["type", "means"] {
+                let said = param[word].as_str().unwrap_or_default();
+                assert!(!said.is_empty(), "{param} has its {word}");
+            }
+            param["name"].as_str().expect("a param has a name")
+        })
+        .collect()
+}
+
+#[test]
+fn the_resource_types_tool_lists_every_type_and_each_state_of_a_file_with_its_params() {
+    let project = ScratchProject::new();
+
+    let (result, run) = project.mcp(&["mcp"], async |client| {
+        // The tool reads no project: it answers over a `lusid.toml` that
+        // no longer loads.
+        fs::write(project.config_file(), "machines = 7\n").expect("write lusid.toml");
+        client
+            .call_tool(CallToolRequestParams::new("resource_types"))
+            .await
+            .expect("call the resource types tool")
+    });
+
+    assert_eq!(run.code, Some(0), "{run}");
+    let value = value(&result);
+    let types = value["resource_types"].as_array().expect("an array");
+    let ids: Vec<&str> = types
+        .iter()
+        .map(|entry| entry["resource_type"].as_str().expect("a type has an id"))
+        .collect();
+    assert_eq!(ids, declared_resource_types(), "{run}");
+    assert_eq!(value["cut"], json!(null), "the list is whole: {run}");
+
+    let file = types
+        .iter()
+        .find(|entry| entry["resource_type"] == "file")
+        .expect("the list holds the file type");
+    let shapes: Vec<(&Value, Vec<&str>, Vec<&str>)> = file["shapes"]
+        .as_array()
+        .expect("an array of shapes")
+        .iter()
+        .map(|shape| {
+            assert_eq!(shape["when"]["param"], "state", "{shape}");
+            (
+                &shape["when"]["is"],
+                param_names(shape, "required"),
+                param_names(shape, "optional"),
+            )
+        })
+        .collect();
+    let all = vec!["mode", "user", "group", "sudo"];
+    assert_eq!(
+        shapes,
+        [
+            (&json!("sourced"), vec!["source", "path"], all.clone()),
+            (&json!("linked"), vec!["source", "path"], vec!["sudo"]),
+            (&json!("present"), vec!["path"], all),
+            (&json!("absent"), vec!["path"], vec!["sudo"]),
+        ]
+    );
+    let sourced = &file["shapes"][0];
+    assert_eq!(sourced["required"][0]["type"], "host-path", "{sourced}");
+    assert_eq!(sourced["required"][1]["type"], "target-path", "{sourced}");
+
+    // No machine was reached: no worker ran, so none kept a record.
+    assert!(!project.has_records_dir(), "{run}");
+    assert!(!project.target().exists(), "{run}");
 }
 
 #[test]

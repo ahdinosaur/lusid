@@ -5,8 +5,8 @@ use lusid_causality::{CausalityMeta, CausalityTree};
 use lusid_cmd::{Command, CommandError};
 use lusid_ctx::Context;
 use lusid_operation::{Operation, operations::systemd::SystemdOperation};
-use lusid_params::{ParseError, ParseParams, StructFields};
-use rimu::{Spanned, Value};
+use lusid_params::{DeclaredParams, Kind, Param, ParseError, Shape, StructFields};
+use rimu::Spanned;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -21,14 +21,40 @@ pub struct SystemdParams {
     pub user: Option<bool>,
 }
 
-impl ParseParams for SystemdParams {
-    fn parse_params(value: Spanned<Value>) -> Result<Self, Spanned<ParseError>> {
-        let mut fields = StructFields::new(value)?;
+impl DeclaredParams for SystemdParams {
+    const MEANS: &'static str =
+        "A systemd unit: whether it starts at boot, and whether it runs now.";
+
+    const SHAPES: &'static [Shape] = &[Shape::of(
+        &[Param::new(
+            "name",
+            Kind::String,
+            "The unit, as `nginx` or `nginx.service`.",
+        )],
+        &[
+            Param::new(
+                "enabled",
+                Kind::Boolean,
+                "Whether the unit starts at boot. True where it is left out.",
+            ),
+            Param::new(
+                "active",
+                Kind::Boolean,
+                "Whether the unit runs now. True where it is left out.",
+            ),
+            Param::new(
+                "user",
+                Kind::Boolean,
+                "True for a unit of the user's own systemd instance. False where it is left out.",
+            ),
+        ],
+    )];
+
+    fn parse_fields(fields: &mut StructFields) -> Result<Self, Spanned<ParseError>> {
         let name = fields.required_string("name")?;
         let enabled = fields.optional_bool("enabled")?;
         let active = fields.optional_bool("active")?;
         let user = fields.optional_bool("user")?;
-        fields.finish()?;
         Ok(SystemdParams {
             name,
             enabled,

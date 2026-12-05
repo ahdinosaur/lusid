@@ -11,7 +11,9 @@ use lusid_operation::{
         file::{FileGroup, FileMode, FilePath, FileUser},
     },
 };
-use lusid_params::{ParseError, ParseParams, StructFields, parse_list, parse_string};
+use lusid_params::{
+    DeclaredParams, Kind, Param, ParseError, Shape, StructFields, parse_list, parse_string,
+};
 use rimu::{Span, Spanned, Value};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -102,12 +104,75 @@ fn parse_entry_name(value: Spanned<Value>) -> Result<String, Spanned<ParseError>
     }
 }
 
-impl ParseParams for DirectoryParams {
-    fn parse_params(value: Spanned<Value>) -> Result<Self, Spanned<ParseError>> {
-        let mut fields = StructFields::new(value)?;
+impl DeclaredParams for DirectoryParams {
+    const MEANS: &'static str = "A directory at a path on the machine.";
+
+    const SHAPES: &'static [Shape] = {
+        const SOURCE: Param = Param::new(
+            "source",
+            Kind::HostPath,
+            "A directory beside the plan file, which must be there when the plan is read.",
+        );
+        const PATH: Param = Param::new(
+            "path",
+            Kind::TargetPath,
+            "Where the directory is on the machine.",
+        );
+        const MODE: Param = Param::new("mode", Kind::Number, "The directory's mode, as `0o755`.");
+        const USER: Param = Param::new("user", Kind::String, "The user that owns the directory.");
+        const GROUP: Param =
+            Param::new("group", Kind::String, "The group that owns the directory.");
+        const SUDO: Param = Param::new(
+            "sudo",
+            Kind::Boolean,
+            "True to read and write the directory under `sudo -n`. False where it is left out.",
+        );
+        &[
+            Shape::when(
+                "state",
+                "sourced",
+                "The directory holds a copy of the tree at `source`. Once it is there, a change to `source` is not copied.",
+                &[SOURCE, PATH],
+                &[MODE, USER, GROUP, SUDO],
+            ),
+            Shape::when(
+                "state",
+                "linked",
+                "The path is a symlink to `source`.",
+                &[SOURCE, PATH],
+                &[SUDO],
+            ),
+            Shape::when(
+                "state",
+                "present",
+                "The directory is there.",
+                &[PATH],
+                &[
+                    MODE,
+                    USER,
+                    GROUP,
+                    Param::new(
+                        "keep_only",
+                        Kind::StringList,
+                        "The names of the entries the directory keeps. Every other entry is removed, so an empty list empties it.",
+                    ),
+                    SUDO,
+                ],
+            ),
+            Shape::when(
+                "state",
+                "absent",
+                "The directory and all it holds are not there.",
+                &[PATH],
+                &[SUDO],
+            ),
+        ]
+    };
+
+    fn parse_fields(fields: &mut StructFields) -> Result<Self, Spanned<ParseError>> {
         let state =
             fields.take_discriminator("state", &["sourced", "linked", "present", "absent"])?;
-        let out = match state {
+        Ok(match state {
             "sourced" => {
                 let (source_path, source_span) =
                     fields.required_host_path_spanned("source")?.take();
@@ -145,9 +210,7 @@ impl ParseParams for DirectoryParams {
                 sudo: fields.optional_bool("sudo")?.unwrap_or(false),
             },
             _ => unreachable!(),
-        };
-        fields.finish()?;
-        Ok(out)
+        })
     }
 }
 
@@ -1136,6 +1199,8 @@ mod keep_only_parse_tests {
     use super::*;
     use indexmap::IndexMap;
     use rimu::SourceId;
+
+    use lusid_params::ParseParams;
 
     fn s(value: Value) -> Spanned<Value> {
         Spanned::new(value, Span::new(SourceId::empty(), 0, 0))

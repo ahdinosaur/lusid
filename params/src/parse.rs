@@ -3,8 +3,10 @@
 //!
 //! This is the lusid-side of "Option C" in the params roadmap: the schema
 //! ([`ParamType`] / [`ParamTypes`]) and the typed extraction live in the same
-//! pass. Resources implement [`ParseParams`] for their `Params` types and pull
-//! fields out via [`StructFields`].
+//! pass. A resource's `Params` type has [`ParseParams`] through its
+//! [`DeclaredParams`](crate::DeclaredParams), which holds the parser beside
+//! what it takes, as data. An operation implements [`ParseParams`] itself.
+//! Both pull fields out via [`StructFields`].
 //!
 //! # Path types
 //!
@@ -131,8 +133,9 @@ impl ParseError {
 /// Parse a typed Rust value from a Rimu [`Spanned<Value>`].
 ///
 /// Implementors decide how to read their shape out of the dynamic Rimu value.
-/// This is the resource-boundary trait - every `@resource/<id>` resource impls it
-/// for its `Params` type.
+/// This is the resource-boundary trait: an `@operation/<id>` implements it,
+/// and the `Params` type of a `@resource/<id>` has it through its
+/// [`DeclaredParams`](crate::DeclaredParams).
 pub trait ParseParams: Sized {
     fn parse_params(value: Spanned<Value>) -> Result<Self, Spanned<ParseError>>;
 }
@@ -145,10 +148,39 @@ pub trait ParseParams: Sized {
 /// fields remain.
 ///
 /// `finish` must be called even on the optional path - otherwise extra keys
-/// the user passed go undetected.
+/// the user passed go undetected. A parser that is handed its fields, as
+/// [`DeclaredParams::parse_fields`](crate::DeclaredParams::parse_fields) is,
+/// leaves that to its caller.
 pub struct StructFields {
     map: IndexMap<String, Spanned<Value>>,
     span: Span,
+    asked: Vec<Asked>,
+}
+
+/// One key a parser asked [`StructFields`] for, and how it asked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Asked {
+    /// The key it asked for.
+    pub key: String,
+
+    /// How it asked.
+    pub how: How,
+}
+
+/// How a parser asked for a key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum How {
+    /// As a field the value must hold.
+    Required,
+
+    /// As a field the value may leave out.
+    Optional,
+
+    /// As the field whose value picks the shape, which is one of these.
+    OneOf(Vec<&'static str>),
+
+    /// Only for whether it is there, to pick the shape.
+    Peeked,
 }
 
 impl StructFields {
@@ -156,7 +188,11 @@ impl StructFields {
     pub fn new(value: Spanned<Value>) -> Result<Self, Spanned<ParseError>> {
         let (value, span) = value.take();
         match value {
-            Value::Object(map) => Ok(StructFields { map, span }),
+            Value::Object(map) => Ok(StructFields {
+                map,
+                span,
+                asked: Vec::new(),
+            }),
             other => Err(Spanned::new(
                 ParseError::TypeMismatch {
                     expected: "object",
@@ -169,11 +205,28 @@ impl StructFields {
 
     /// Peek at whether a key is present without consuming it. Useful for
     /// untagged-union dispatch (e.g. apt's `package` vs `packages`).
-    pub fn has(&self, key: &str) -> bool {
+    pub fn has(&mut self, key: &str) -> bool {
+        self.note(key, How::Peeked);
         self.map.contains_key(key)
     }
 
-    fn take(&mut self, key: &str) -> Option<Spanned<Value>> {
+    /// Each key the parser has asked for, in the order it asked, whether
+    /// or not the value holds it. This is what the parser takes, read from
+    /// the parser itself, which a resource type's declared shapes are held
+    /// to (`DeclaredParams` in `catalog.rs`).
+    pub fn asked(&self) -> &[Asked] {
+        &self.asked
+    }
+
+    fn note(&mut self, key: &str, how: How) {
+        self.asked.push(Asked {
+            key: key.to_string(),
+            how,
+        });
+    }
+
+    fn take(&mut self, key: &str, how: How) -> Option<Spanned<Value>> {
+        self.note(key, how);
         self.map.swap_remove(key)
     }
 
@@ -202,7 +255,9 @@ impl StructFields {
     where
         F: FnOnce(Spanned<Value>) -> Result<T, Spanned<ParseError>>,
     {
-        let value = self.take(key).ok_or_else(|| self.missing(key))?;
+        let value = self
+            .take(key, How::Required)
+            .ok_or_else(|| self.missing(key))?;
         parse(value).map_err(|error| Self::wrap_field(key, error))
     }
 
@@ -213,7 +268,7 @@ impl StructFields {
     where
         F: FnOnce(Spanned<Value>) -> Result<T, Spanned<ParseError>>,
     {
-        let Some(value) = self.take(key) else {
+        let Some(value) = self.take(key, How::Optional) else {
             return Ok(None);
         };
         if matches!(value.inner(), Value::Null) {
@@ -237,7 +292,9 @@ impl StructFields {
         key: &'static str,
         expected: &[&'static str],
     ) -> Result<&'static str, Spanned<ParseError>> {
-        let value = self.take(key).ok_or_else(|| self.missing(key))?;
+        let value = self
+            .take(key, How::OneOf(expected.to_vec()))
+            .ok_or_else(|| self.missing(key))?;
         let (inner, span) = value.take();
         let Value::String(got) = inner else {
             return Err(Self::wrap_field(
@@ -635,6 +692,37 @@ mod tests {
 
     fn empty_span() -> Span {
         Span::new(SourceId::empty(), 0, 0)
+    }
+
+    #[test]
+    fn the_fields_keep_each_key_a_parser_asked_for_and_how_whether_or_not_it_is_there() {
+        let mut map: IndexMap<String, Spanned<Value>> = IndexMap::new();
+        let state = Value::String("present".into());
+        map.insert("state".into(), Spanned::new(state, empty_span()));
+        let value = Spanned::new(Value::Object(map), empty_span());
+        let mut fields = StructFields::new(value).expect("an object");
+
+        assert!(!fields.has("packages"));
+        let state = fields.take_discriminator("state", &["present", "absent"]);
+        let name = fields.required_string("name");
+        let sudo = fields.optional_bool("sudo");
+
+        assert_eq!(state.ok(), Some("present"));
+        assert!(name.is_err(), "the value holds no name");
+        assert_eq!(sudo.ok(), Some(None));
+        let asked = |key: &str, how| Asked {
+            key: key.to_owned(),
+            how,
+        };
+        assert_eq!(
+            fields.asked(),
+            [
+                asked("packages", How::Peeked),
+                asked("state", How::OneOf(vec!["present", "absent"])),
+                asked("name", How::Required),
+                asked("sudo", How::Optional),
+            ]
+        );
     }
 
     #[test]

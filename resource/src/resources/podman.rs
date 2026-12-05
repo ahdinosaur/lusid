@@ -10,8 +10,8 @@ use lusid_operation::{
     Operation,
     operations::podman::{CONFIG_HASH_LABEL, PodmanOperation},
 };
-use lusid_params::{ParseError, ParseParams, StructFields};
-use rimu::{Spanned, Value};
+use lusid_params::{DeclaredParams, Kind, Param, ParseError, Shape, StructFields};
+use rimu::Spanned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -59,11 +59,77 @@ pub enum PodmanParams {
     },
 }
 
-impl ParseParams for PodmanParams {
-    fn parse_params(value: Spanned<Value>) -> Result<Self, Spanned<ParseError>> {
-        let mut fields = StructFields::new(value)?;
+impl DeclaredParams for PodmanParams {
+    const MEANS: &'static str = "A podman container.";
+
+    const SHAPES: &'static [Shape] = {
+        const NAME: Param = Param::new("name", Kind::String, "The container's name.");
+        const SUDO: Param = Param::new(
+            "sudo",
+            Kind::Boolean,
+            "True for root's containers, reached under `sudo -n`, false for the user's own. False where it is left out.",
+        );
+        &[
+            Shape::when(
+                "state",
+                "present",
+                "The container is there, made from what the item declares.",
+                &[
+                    NAME,
+                    Param::new("image", Kind::String, "The image, as `docker.io/redis:7`."),
+                ],
+                &[
+                    Param::new(
+                        "command",
+                        Kind::StringList,
+                        "The command the container runs, in place of the image's.",
+                    ),
+                    Param::new(
+                        "env",
+                        Kind::StringList,
+                        "Environment variables, each as `KEY=value`.",
+                    ),
+                    Param::new(
+                        "ports",
+                        Kind::StringList,
+                        "Published ports, each as `8080:80`.",
+                    ),
+                    Param::new(
+                        "volumes",
+                        Kind::StringList,
+                        "Mounts, each as `/data/redis:/data`.",
+                    ),
+                    Param::new(
+                        "restart_policy",
+                        Kind::String,
+                        "Podman's restart policy, as `always`.",
+                    ),
+                    Param::new(
+                        "network",
+                        Kind::String,
+                        "The network: `host`, `none` or a network's name. Podman's default where it is left out.",
+                    ),
+                    Param::new(
+                        "running",
+                        Kind::Boolean,
+                        "Whether the container runs. True where it is left out.",
+                    ),
+                    SUDO,
+                ],
+            ),
+            Shape::when(
+                "state",
+                "absent",
+                "The container is not there.",
+                &[NAME],
+                &[SUDO],
+            ),
+        ]
+    };
+
+    fn parse_fields(fields: &mut StructFields) -> Result<Self, Spanned<ParseError>> {
         let state = fields.take_discriminator("state", &["present", "absent"])?;
-        let out = match state {
+        Ok(match state {
             "present" => PodmanParams::Present {
                 name: fields.required_string("name")?,
                 image: fields.required_string("image")?,
@@ -81,9 +147,7 @@ impl ParseParams for PodmanParams {
                 sudo: fields.optional_bool("sudo")?.unwrap_or(false),
             },
             _ => unreachable!(),
-        };
-        fields.finish()?;
-        Ok(out)
+        })
     }
 }
 

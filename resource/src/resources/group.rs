@@ -5,8 +5,8 @@ use lusid_causality::{CausalityMeta, CausalityTree};
 use lusid_cmd::{Command, CommandError};
 use lusid_ctx::Context;
 use lusid_operation::{Operation, operations::group::GroupOperation};
-use lusid_params::{ParseError, ParseParams, StructFields};
-use rimu::{Spanned, Value};
+use lusid_params::{DeclaredParams, Kind, Param, ParseError, Shape, StructFields};
+use rimu::Spanned;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -36,11 +36,42 @@ pub enum GroupParams {
     },
 }
 
-impl ParseParams for GroupParams {
-    fn parse_params(value: Spanned<Value>) -> Result<Self, Spanned<ParseError>> {
-        let mut fields = StructFields::new(value)?;
+impl DeclaredParams for GroupParams {
+    const MEANS: &'static str = "A Unix group.";
+
+    const SHAPES: &'static [Shape] = {
+        const NAME: Param = Param::new("name", Kind::String, "The group's name.");
+        &[
+            Shape::when(
+                "state",
+                "present",
+                "The group is there.",
+                &[NAME],
+                &[
+                    Param::new(
+                        "gid",
+                        Kind::Number,
+                        "The group's id. The machine picks one where it is left out.",
+                    ),
+                    Param::new(
+                        "system",
+                        Kind::Boolean,
+                        "True to make a system group. False where it is left out.",
+                    ),
+                    Param::new(
+                        "append_users",
+                        Kind::StringList,
+                        "Users the group must hold. A member the list leaves out is kept.",
+                    ),
+                ],
+            ),
+            Shape::when("state", "absent", "The group is not there.", &[NAME], &[]),
+        ]
+    };
+
+    fn parse_fields(fields: &mut StructFields) -> Result<Self, Spanned<ParseError>> {
         let state = fields.take_discriminator("state", &["present", "absent"])?;
-        let out = match state {
+        Ok(match state {
             "present" => GroupParams::Present {
                 name: fields.required_string("name")?,
                 gid: fields.optional_u32("gid")?,
@@ -51,9 +82,7 @@ impl ParseParams for GroupParams {
                 name: fields.required_string("name")?,
             },
             _ => unreachable!(),
-        };
-        fields.finish()?;
-        Ok(out)
+        })
     }
 }
 

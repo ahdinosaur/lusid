@@ -10,8 +10,10 @@ use lusid_operation::{
     openpgp::{Fingerprint, check_holds_exactly},
     operations::{apt_repo::AptRepoOperation, file::FilePath},
 };
-use lusid_params::{ParseError, ParseParams, StructFields, parse_list, parse_string};
-use rimu::{Span, Spanned, Value};
+use lusid_params::{
+    DeclaredParams, Kind, Param, ParseError, Shape, StructFields, parse_list, parse_string,
+};
+use rimu::{Spanned, Value};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::warn;
@@ -57,21 +59,97 @@ pub struct AptRepoParams {
     pub enabled: Option<bool>,
 }
 
-impl ParseParams for AptRepoParams {
-    fn parse_params(value: Spanned<Value>) -> Result<Self, Spanned<ParseError>> {
-        let params_span = value.span();
-        let mut fields = StructFields::new(value)?;
+impl DeclaredParams for AptRepoParams {
+    const MEANS: &'static str =
+        "A third-party APT repository: its sources file and its signing key.";
+
+    const SHAPES: &'static [Shape] = {
+        const NAME: Param = Param::new(
+            "name",
+            Kind::String,
+            "The name of the sources file and the key file, under /etc/apt.",
+        );
+        const URIS: Param = Param::new("uris", Kind::StringList, "The repository's URIs.");
+        const KEY_URL: Param = Param::new(
+            "key_url",
+            Kind::String,
+            "The URL of the signing key, ASCII-armored.",
+        );
+        const KEY_FINGERPRINTS: Param = Param::new(
+            "key_fingerprints",
+            Kind::StringList,
+            "The fingerprints the key file is held to, each 40 hex digits, or 64 for a version 6 key. Left out, the key is trusted as `key_url` serves it.",
+        );
+        const TYPES: Param = Param::new(
+            "types",
+            Kind::StringList,
+            "The archive types. `[\"deb\"]` where it is left out.",
+        );
+        const ARCHITECTURES: Param = Param::new(
+            "architectures",
+            Kind::StringList,
+            "The architectures, as `[\"amd64\"]`.",
+        );
+        const ENABLED: Param = Param::new(
+            "enabled",
+            Kind::Boolean,
+            "Whether apt reads the repository. True where it is left out.",
+        );
+        &[
+            Shape::of(
+                &[
+                    NAME,
+                    URIS,
+                    Param::new(
+                        "suites",
+                        Kind::StringList,
+                        "The suites, as `[\"bookworm\"]`.",
+                    ),
+                    Param::new(
+                        "components",
+                        Kind::StringList,
+                        "The components, as `[\"main\"]`: at least one.",
+                    ),
+                    KEY_URL,
+                ],
+                &[KEY_FINGERPRINTS, TYPES, ARCHITECTURES, ENABLED],
+            ),
+            Shape::of(
+                &[
+                    NAME,
+                    URIS,
+                    Param::new(
+                        "suites",
+                        Kind::StringList,
+                        "For a flat repository: exact paths under the URI, each ending in `/`, as `[\"/\"]`.",
+                    ),
+                    KEY_URL,
+                ],
+                &[
+                    Param::new(
+                        "components",
+                        Kind::StringList,
+                        "A flat repository takes none: an empty list, or left out.",
+                    ),
+                    KEY_FINGERPRINTS,
+                    TYPES,
+                    ARCHITECTURES,
+                    ENABLED,
+                ],
+            ),
+        ]
+    };
+
+    fn parse_fields(fields: &mut StructFields) -> Result<Self, Spanned<ParseError>> {
         let name = fields.required_string("name")?;
         let uris = fields.required_string_list("uris")?;
         let suites = fields.required("suites", parse_string_list_spanned)?;
-        let components = fields.optional("components", parse_string_list_spanned)?;
+        let components = parse_components(fields, &suites)?;
         let key_url = fields.required_string("key_url")?;
         let key_fingerprints = fields.optional("key_fingerprints", parse_fingerprints)?;
         let types = fields.optional_string_list("types")?;
         let architectures = fields.optional_string_list("architectures")?;
         let enabled = fields.optional_bool("enabled")?;
-        fields.finish()?;
-        let components = check_components(&suites, components, params_span)?;
         let suites = suites.into_inner();
         Ok(AptRepoParams {
             name,
@@ -94,14 +172,16 @@ fn parse_string_list_spanned(
     Ok(Spanned::new(parse_list(value, parse_string)?, span))
 }
 
-/// Hold `components` to the rule of sources.list(5): a suite that ends
-/// in `/` is an exact path and takes no component, and any other suite
-/// takes at least one. One repository is all of one kind, since its
-/// suites share one `Components` line.
-fn check_components(
+/// Read `components` by the rule of sources.list(5): a suite that ends in
+/// `/` is an exact path and takes no component, and any other suite takes
+/// at least one. One repository is all of one kind, since its suites share
+/// one `Components` line.
+///
+/// So the two kinds are two shapes: a repository of named suites must hold
+/// `components`, and a flat one may hold it only as an empty list.
+fn parse_components(
+    fields: &mut StructFields,
     suites: &Spanned<Vec<String>>,
-    components: Option<Spanned<Vec<String>>>,
-    params_span: Span,
 ) -> Result<Vec<String>, Spanned<ParseError>> {
     let invalid = |reason, got: &Spanned<Vec<String>>| {
         Spanned::new(
@@ -126,23 +206,23 @@ fn check_components(
         ));
     }
 
-    match components {
-        Some(components) if flat && !components.inner().is_empty() => Err(invalid(
-            "a suite that ends in `/` is an exact path, and its repository takes no components",
-            &components,
-        )),
-        Some(components) if !flat && components.inner().is_empty() => Err(invalid(
-            "`components` needs at least one entry, unless every suite is an exact path ending in `/`",
-            &components,
-        )),
-        None if !flat => Err(Spanned::new(
-            ParseError::MissingField {
-                key: "components".into(),
-            },
-            params_span,
-        )),
-        Some(components) => Ok(components.into_inner()),
-        None => Ok(Vec::new()),
+    if flat {
+        match fields.optional("components", parse_string_list_spanned)? {
+            Some(components) if !components.inner().is_empty() => Err(invalid(
+                "a suite that ends in `/` is an exact path, and its repository takes no components",
+                &components,
+            )),
+            _ => Ok(Vec::new()),
+        }
+    } else {
+        let components = fields.required("components", parse_string_list_spanned)?;
+        if components.inner().is_empty() {
+            return Err(invalid(
+                "`components` needs at least one entry, unless every suite is an exact path ending in `/`",
+                &components,
+            ));
+        }
+        Ok(components.into_inner())
     }
 }
 
@@ -497,7 +577,7 @@ struct Deb822Inputs<'a> {
 /// `/etc/apt/sources.list.d/<name>.sources`.
 ///
 /// A flat repository, whose suites are exact paths, has no components
-/// and so no `Components` line. `check_components` holds the two to each
+/// and so no `Components` line. `parse_components` holds the two to each
 /// other when the plan loads.
 ///
 /// Spec reference: <https://manpages.debian.org/bookworm/apt/sources.list.5.en.html>
@@ -855,7 +935,9 @@ a8ImCepfoAD/YpL9JVMeVbj4T8n76g6+dbZjVuHmPx3Mj8wU41AW2oIBAL6F3mRh
 #[cfg(test)]
 mod parse_tests {
     use indexmap::IndexMap;
-    use rimu::SourceId;
+    use rimu::{SourceId, Span};
+
+    use lusid_params::ParseParams;
 
     use super::*;
 

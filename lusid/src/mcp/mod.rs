@@ -5,9 +5,10 @@
 //! the log goes to stderr, as for every command.
 //!
 //! Every tool changes nothing a plan manages, and its description says so
-//! in those words. A tool is a `#[tool]` method of [`Server`]. It reads the
-//! project through [`Server::project`], bounds its list through
-//! [`bound::fit`], and answers a failure of its own with [`tool_error`].
+//! in those words. A tool is a `#[tool]` method of [`Server`]. It bounds its
+//! list through [`bound::fit`], and answers a failure of its own with
+//! [`tool_error`]. One that reads the project reads it through
+//! [`Server::project`].
 //!
 //! A tool that needs a machine's plan read runs the worker through
 //! [`Server::run`], which returns the run's events, and reads how the run
@@ -633,6 +634,18 @@ fn covers(counts: Counts) -> String {
     )
 }
 
+/// The catalog as the resource types tool returns it: each resource type,
+/// as many as make a list of at most `max_bytes`, and the cut.
+///
+/// Note(cc): the tool takes no argument, so a type that is cut cannot be
+/// asked for. The whole catalog fits the bound today, which a test here
+/// holds. When a new type puts it over, the tool takes the ids of the types
+/// to list.
+fn resource_types_listed(max_bytes: usize) -> Result<serde_json::Value, serde_json::Error> {
+    let (resource_types, cut) = bound::fit(&lusid_resource::catalog(), max_bytes)?;
+    Ok(json!({ "resource_types": resource_types, "cut": cut }))
+}
+
 /// A tool's failure, as a result its caller reads. A protocol error would
 /// reach most callers without its message (`rmcp` 3.12.1, `src/model.rs`,
 /// the doc of `CallToolResult::error`).
@@ -843,6 +856,45 @@ impl Server {
             Err(error) => tool_error(
                 "plan_preview",
                 format!("failed to encode the change set as JSON: {error}"),
+            ),
+        })
+    }
+
+    #[tool(
+        name = "resource_types",
+        description = "List the resource types a lusid plan can declare, each with the params it takes. \
+            Takes no argument, reaches no machine and reads no project: \
+            the list is lusid's own, the same for every project. \
+            Returns `resource_types`, in the order of their ids: for each its `resource_type`, \
+            the id a plan item names as `module: \"@resource/<id>\"`, \
+            its `means`, what the type manages, and its `shapes`. \
+            A shape is one form the item's `params` take: `required`, the params an item \
+            of the shape must hold, and `optional`, those it may. \
+            Each param has its `name`, its `type` and its `means`. \
+            A `type` is `string`, `number`, `boolean`, `host-path`, a path beside the plan file \
+            written relative to it, `target-path`, an absolute path on the machine, \
+            or a list of one of those, as `list of string`. \
+            A shape's `when` holds the param whose value picks the shape, as `param` and `is`, \
+            and what an item of the shape asks for, as `means`: \
+            an item of the shape holds that param with that value. \
+            `when` is null for a type's one shape, and for shapes that no one param's value picks, \
+            whose params then say what tells them apart. \
+            An item must fit one shape: it holds every required param and no param the shape lacks. \
+            A param's `means` says where its value is held to more than its type. \
+            An item that fits no shape is a plan error. \
+            Each type declares its shapes beside its parser, and a test holds the two together. \
+            The list holds no operation type, which an `on_change` names. \
+            Changes nothing a plan manages. \
+            A list over 24 KiB is cut at a whole type: `cut` is then `returned` and `total`, \
+            how many of how many types the list holds, and is null for a whole list.",
+        annotations(read_only_hint = true)
+    )]
+    async fn resource_types(&self) -> Result<CallToolResult, ErrorData> {
+        Ok(match resource_types_listed(bound::MAX_LIST_BYTES) {
+            Ok(listed) => CallToolResult::structured(listed),
+            Err(error) => tool_error(
+                "resource_types",
+                format!("failed to encode the resource types as JSON: {error}"),
             ),
         })
     }
@@ -1166,5 +1218,39 @@ mod tests {
                  0 atom(s) would change, 3 unknown. {whole}"
             )
         );
+    }
+
+    #[test]
+    fn the_whole_catalog_is_within_the_bound_and_a_cut_catalog_says_so() {
+        let bytes = |listed: &serde_json::Value| listed["resource_types"].to_string().len();
+        let total = lusid_resource::catalog().len();
+
+        let whole = resource_types_listed(bound::MAX_LIST_BYTES).expect("encode");
+        // One byte less than the whole list takes.
+        let short = bytes(&whole) - 1;
+        let cut = resource_types_listed(short).expect("encode");
+
+        assert_eq!(whole["cut"], json!(null));
+        assert_eq!(
+            whole["resource_types"].as_array().map(Vec::len),
+            Some(total)
+        );
+        assert!(
+            bytes(&whole) <= bound::MAX_LIST_BYTES,
+            "the whole catalog is {} bytes",
+            bytes(&whole)
+        );
+        assert_eq!(
+            cut["cut"],
+            json!({ "returned": total - 1, "total": total }),
+            "the last type is left out, and the result says so"
+        );
+        let types = |listed: &serde_json::Value| listed["resource_types"].as_array().cloned();
+        assert_eq!(
+            types(&cut),
+            types(&whole).map(|types| types[..total - 1].to_vec()),
+            "the first types, each whole"
+        );
+        assert!(bytes(&cut) <= short);
     }
 }

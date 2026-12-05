@@ -4,6 +4,7 @@
 use std::fmt::Display;
 use std::path::{Path, PathBuf};
 
+pub use crate::catalog::{CatalogEntry, catalog};
 pub use crate::key::{AtomKey, AtomKeyError, Scope};
 pub use crate::resources::*;
 
@@ -12,11 +13,12 @@ use lusid_causality::CausalityTree;
 use lusid_ctx::Context;
 use lusid_fs::FsError;
 use lusid_operation::{Operation, operations::file::FilePath};
-use lusid_params::ParseParams;
+use lusid_params::DeclaredParams;
 use rimu::Span;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub mod catalog;
 pub mod key;
 pub mod probe;
 mod resources;
@@ -95,10 +97,11 @@ pub trait ResourceType {
     const ID: &'static str;
 
     /// User-facing params struct, parsed directly from the plan's Rimu value
-    /// via [`ParseParams`]. Each variant of the struct/enum corresponds to an
+    /// via [`DeclaredParams`]. Each variant of the struct/enum corresponds to an
     /// allowed shape - the parser does shape validation and typed extraction
-    /// in one pass.
-    type Params: ParseParams;
+    /// in one pass, and the impl declares the shapes beside it, for the
+    /// [`catalog`].
+    type Params: DeclaredParams;
 
     /// Indivisible unit of managed state. One `Params` may produce many atoms (e.g. one
     /// per package in a packages list).

@@ -8,8 +8,8 @@ use lusid_operation::{
     Operation,
     operations::command::{CommandExecutor, CommandOperation},
 };
-use lusid_params::{ParseError, ParseParams, StructFields};
-use rimu::{Spanned, Value};
+use lusid_params::{DeclaredParams, Kind, Param, ParseError, Shape, StructFields};
+use rimu::Spanned;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -45,11 +45,51 @@ pub enum CommandParams {
     },
 }
 
-impl ParseParams for CommandParams {
-    fn parse_params(value: Spanned<Value>) -> Result<Self, Spanned<ParseError>> {
-        let mut fields = StructFields::new(value)?;
+impl DeclaredParams for CommandParams {
+    const MEANS: &'static str = "A thing no other type manages, installed or uninstalled by a shell command the plan gives.";
+
+    const SHAPES: &'static [Shape] = {
+        const IS_INSTALLED: Param = Param::new(
+            "is_installed",
+            Kind::String,
+            "A command that exits 0 where the thing is installed, run with no shell. It is the probe, so a preview runs it too: write one that only reads. Left out, neither `install` nor `uninstall` ever runs.",
+        );
+        const INSTALL: Param = Param::new(
+            "install",
+            Kind::String,
+            "The shell command that installs the thing.",
+        );
+        const UNINSTALL: Param = Param::new(
+            "uninstall",
+            Kind::String,
+            "The shell command that uninstalls the thing.",
+        );
+        const SUDO: Param = Param::new(
+            "sudo",
+            Kind::Boolean,
+            "True to run each command under `sudo -n`. False where it is left out.",
+        );
+        &[
+            Shape::when(
+                "status",
+                "install",
+                "The thing is installed: `install` runs where `is_installed` fails.",
+                &[INSTALL],
+                &[IS_INSTALLED, UNINSTALL, SUDO],
+            ),
+            Shape::when(
+                "status",
+                "uninstall",
+                "The thing is not installed: `uninstall` runs where `is_installed` passes.",
+                &[UNINSTALL],
+                &[IS_INSTALLED, INSTALL, SUDO],
+            ),
+        ]
+    };
+
+    fn parse_fields(fields: &mut StructFields) -> Result<Self, Spanned<ParseError>> {
         let status = fields.take_discriminator("status", &["install", "uninstall"])?;
-        let out = match status {
+        Ok(match status {
             "install" => CommandParams::Install {
                 is_installed: fields.optional_string("is_installed")?,
                 install: fields.required_string("install")?,
@@ -63,9 +103,7 @@ impl ParseParams for CommandParams {
                 sudo: fields.optional_bool("sudo")?.unwrap_or(false),
             },
             _ => unreachable!(),
-        };
-        fields.finish()?;
-        Ok(out)
+        })
     }
 }
 

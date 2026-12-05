@@ -6,7 +6,8 @@ Parameter schemas, validation, and typed parsing for lusid plans.
 
 - **Schema** (`ParamType`, `ParamField`, `ParamTypes`) - what shape of value is accepted. `ParamTypes` is either a `Struct` or a `Union` of struct cases. Parsed from the plan's Rimu source via `FromRimu`.
 - **`validate()`** - checks user-supplied values against a plan's schema *and* coerces string-shaped paths into typed `Value::HostPath` / `Value::TargetPath` before forwarding to `setup`. Unions use first-match (declaration order).
-- **Parser** (`ParseParams`, `StructFields`, the `parse_*` helpers) - resource-boundary, one-pass conversion from `Spanned<Value>` to a typed `Params` struct. Each `@resource/<id>` resource implements `ParseParams`.
+- **Parser** (`ParseParams`, `StructFields`, the `parse_*` helpers) - resource-boundary, one-pass conversion from `Spanned<Value>` to a typed `Params` struct. `StructFields` keeps each key a parser asked for (`asked`), so what a parser takes can be read from the parser.
+- **Declared params** (`DeclaredParams`, `Shape`, `Param`, `Kind`) - what a resource type's params are, as data a program can read, in one impl with the parser that reads them. Each `@resource/<id>` resource implements `DeclaredParams`, which gives it `ParseParams`. An `@operation/<id>` implements `ParseParams` itself.
 
 ## Path types
 

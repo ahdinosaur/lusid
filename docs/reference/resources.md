@@ -4,6 +4,8 @@ Every built-in `@resource/<id>` module and its parameters.
 
 Param types use the [plan-syntax vocabulary](./plan-syntax.md#param-schema): `string`, `number`, `boolean`, `list`, `host-path`, `target-path`.
 
+The catalog leads, and this page follows it. Each type declares its params as data beside its parser, a test holds the two together, and the MCP tool [`resource_types`](./cli.md#tools) returns that catalog. This page says the same in prose, with examples and with what each type does. Where the two differ, the catalog is right and this page is the bug. A test holds that each type's section here names every param and every `state` the catalog holds for it.
+
 ---
 
 ## Target paths
@@ -272,8 +274,9 @@ Run a shell command idempotently - gated by an `is_installed` probe.
 | --- | --- | --- | --- |
 | `status` | `"install"` or `"uninstall"` | yes | Discriminator. |
 | `install` | string | when `status = "install"` | Shell command to run when not installed. |
-| `is_installed` | string | optional | Shell command; non-zero exit means "not installed, run `install`". |
+| `is_installed` | string | optional | Command, run with no shell; non-zero exit means "not installed, run `install`". |
 | `uninstall` | string | when `status = "uninstall"` | Shell command to run when installed. |
+| `sudo` | boolean | optional | Default `false`. `true` runs `is_installed`, `install` and `uninstall` under `sudo -n`. |
 
 Without `is_installed`, the `install` command runs on every apply - use it only for genuinely idempotent operations.
 
@@ -458,8 +461,8 @@ Clone or update a git working tree.
 | `repo` | string | yes | Git URL. |
 | `path` | target-path | yes | Where to clone. |
 | `version` | string | optional | Branch / tag / SHA to check out. |
-| `update` | boolean | optional | Pull on re-apply when the working tree exists. |
-| `force` | boolean | optional | Allow destructive updates (overwrites local changes). |
+| `update` | boolean | optional | Default `true`. Pulls a checkout that is on a branch on every apply, fast-forward only, and fetches before a checkout of `version`. |
+| `force` | boolean | optional | Default `false`. `true` goes on where the working tree has local changes, and a checkout of `version` then discards them. A pull stays fast-forward only. |
 
 ---
 
@@ -592,6 +595,7 @@ Materialise an age-encrypted secret as a file on the target.
 | `mode` | number | optional | Default `0o600`. |
 | `user` | string | optional | Target file owner. |
 | `group` | string | optional | Target file group. |
+| `sudo` | boolean | optional | Default `false`. `true` reads and writes the file under `sudo -n`, as for [`@resource/file`](#resourcefile). |
 
 See the [secrets guide](../guides/secrets.md) for the full flow.
 

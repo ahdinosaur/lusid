@@ -20,6 +20,14 @@ Every atom has a key, an [`AtomKey`](./src/key.rs): its resource type, what name
 - A type whose atoms nothing on the machine names, as `command`, keys them by the path of the item that declared them. That path is the second argument, and every other type leaves it unread.
 - The [resources reference](../docs/reference/resources.md#keys) has the written form, every type's keys and what a key leaves out.
 
+## The catalog
+
+`catalog()` in [`src/catalog.rs`](./src/catalog.rs) lists every resource type with the shapes its params take, as data: for each shape its required and its optional params, and for each param its type and a line that says what it means. The MCP tool `resource_types` returns it.
+
+- A type declares its shapes beside its parser, in one impl of `DeclaredParams` ([`lusid-params`](../params)).
+- The parser decides what a plan may write. `StructFields` keeps each key the parser asks for and how, and `the_catalog_and_the_parser_agree_for_every_type` holds every shape to that: a param the parser takes and the shape lacks fails, and so does a param the shape holds that the parser does not take, a required param declared optional, and a `state` with no shape.
+- The words are a plan author's to read. Say what a param means on the machine, and what it is where it is left out.
+
 ## Adding a new resource
 
 1. New module under `src/resources/`.
@@ -35,11 +43,16 @@ Every atom has a key, an [`AtomKey`](./src/key.rs): its resource type, what name
    - It reads the error's variants and never a message's text. Where only a message could tell, it says no, and the probe has failed.
    - A probe that can answer for a machine without the thing answers, with a state, and returns no error.
    - It decides nothing more. The run makes the atom unknown only in a preview, and only where something the atom requires is still to be applied.
-6. Add a variant to each of: `ResourceParams`, `Resource`, `ResourceState`, `ResourceStateError`, `ResourceChange`.
-7. Thread it through the match arms in `src/lib.rs`, `Resource::key` and `ResourceStateError::cannot_probe_yet` among them.
-8. Register the module in [`lusid-plan`](../plan) so plans can reference `@resource/<id>`.
+6. Declare its params in its impl of `DeclaredParams`, beside the parser: `MEANS`, what the type manages, and `SHAPES`, each shape its params take, with a line for every param. This is the type's entry in the catalog:
+   - A shape is what one arm of the parser reads: the params it asks for as required, and those it asks for as optional.
+   - A shape that a param's value picks, as `state: "present"`, says so with `Shape::when`.
+   - The parser asks for every key through the `StructFields` it is handed, and never calls `finish`: `ParseParams::parse_params` does.
+7. Give it its line in `each_type` in [`src/catalog.rs`](./src/catalog.rs), in the order of the ids. That lists it in the catalog and puts it under the test that holds its shapes to its parser.
+8. Give it its section in the [resources reference](../docs/reference/resources.md), which names every param and every state.
+9. Add a variant to each of: `ResourceParams`, `Resource`, `ResourceState`, `ResourceStateError`, `ResourceChange`.
+10. Thread it through the match arms in `src/lib.rs`, `Resource::key` and `ResourceStateError::cannot_probe_yet` among them.
+11. Register the module in [`lusid-plan`](../plan) so plans can reference `@resource/<id>`.
 
 ## Notes
 
 - Resource types implement `Display` for human-facing text. [`lusid-render`](../render) attaches a `Render` impl per type via its `display_render!` macro so the TUI can lower the structured wire to ratatui output.
-- Params types use `#[serde(tag = "...")]` or `#[serde(untagged)]` to match the union arms in `param_types()`. Keep the two in sync.

@@ -9,8 +9,8 @@ use lusid_operation::{
     Operation,
     operations::file::{FileGroup, FileMode, FileOperation, FilePath, FileSource, FileUser},
 };
-use lusid_params::{ParseError, ParseParams, StructFields};
-use rimu::{Span, Spanned, Value};
+use lusid_params::{DeclaredParams, Kind, Param, ParseError, Shape, StructFields};
+use rimu::{Span, Spanned};
 use secrecy::ExposeSecret;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -199,12 +199,64 @@ pub enum FileParams {
     },
 }
 
-impl ParseParams for FileParams {
-    fn parse_params(value: Spanned<Value>) -> Result<Self, Spanned<ParseError>> {
-        let mut fields = StructFields::new(value)?;
+impl DeclaredParams for FileParams {
+    const MEANS: &'static str = "A file at a path on the machine.";
+
+    const SHAPES: &'static [Shape] = {
+        const SOURCE: Param = Param::new(
+            "source",
+            Kind::HostPath,
+            "A file beside the plan file, which must be there when the plan is read.",
+        );
+        const PATH: Param = Param::new(
+            "path",
+            Kind::TargetPath,
+            "Where the file is on the machine.",
+        );
+        const MODE: Param = Param::new("mode", Kind::Number, "The file's mode, as `0o644`.");
+        const USER: Param = Param::new("user", Kind::String, "The user that owns the file.");
+        const GROUP: Param = Param::new("group", Kind::String, "The group that owns the file.");
+        const SUDO: Param = Param::new(
+            "sudo",
+            Kind::Boolean,
+            "True to read and write the file under `sudo -n`. False where it is left out.",
+        );
+        &[
+            Shape::when(
+                "state",
+                "sourced",
+                "The file holds a copy of `source`, written again when `source` differs.",
+                &[SOURCE, PATH],
+                &[MODE, USER, GROUP, SUDO],
+            ),
+            Shape::when(
+                "state",
+                "linked",
+                "The path is a symlink to `source`.",
+                &[SOURCE, PATH],
+                &[SUDO],
+            ),
+            Shape::when(
+                "state",
+                "present",
+                "The file is there. One that is not is made empty.",
+                &[PATH],
+                &[MODE, USER, GROUP, SUDO],
+            ),
+            Shape::when(
+                "state",
+                "absent",
+                "The file is not there.",
+                &[PATH],
+                &[SUDO],
+            ),
+        ]
+    };
+
+    fn parse_fields(fields: &mut StructFields) -> Result<Self, Spanned<ParseError>> {
         let state =
             fields.take_discriminator("state", &["sourced", "linked", "present", "absent"])?;
-        let out = match state {
+        Ok(match state {
             "sourced" => {
                 // `source` is a `host-path`; the parser resolves a relative
                 // string against the plan's source dir (or accepts a typed
@@ -248,9 +300,7 @@ impl ParseParams for FileParams {
                 sudo: fields.optional_bool("sudo")?.unwrap_or(false),
             },
             _ => unreachable!(),
-        };
-        fields.finish()?;
-        Ok(out)
+        })
     }
 }
 
