@@ -253,14 +253,14 @@ pub(crate) fn digest(update: &AppUpdate, app: &AppView) -> Option<String> {
 fn change_set_lines(change_set: &ChangeSet, app: &AppView) -> String {
     let answers = change_set.answers();
     let handlers = change_set.handlers();
-    let unknown = match count_unknown(change_set) {
+    let unknown = match change_set.count_unknown() {
         0 => String::new(),
         n => format!(" {n} unknown,"),
     };
     let mut lines = vec![format!(
         "[change set] {}: {} of {} atom(s) would change,{unknown} {} handler(s) would fire",
         change_set.digest(),
-        count_changes(change_set),
+        change_set.count_changes(),
         answers.len(),
         handlers.len(),
     )];
@@ -345,18 +345,6 @@ fn selection_line(change_set: &ChangeSet, app: &AppView) -> Option<String> {
     ))
 }
 
-/// How many atoms `change_set` says would change.
-fn count_changes(change_set: &ChangeSet) -> usize {
-    let answers = change_set.answers().iter();
-    answers.filter(|answer| answer.is_change()).count()
-}
-
-/// How many atoms `change_set` is unknown for.
-fn count_unknown(change_set: &ChangeSet) -> usize {
-    let answers = change_set.answers().iter();
-    answers.filter(|answer| answer.is_unknown()).count()
-}
-
 /// The `[failed]` line for the atom whose probe ended the run, as
 /// `ResourceApplyFailed` gives one to an atom whose operation failed. A
 /// failed probe has no event of its own: the final event's error names its
@@ -392,7 +380,7 @@ fn failed_probe_line(ending: &RunEnding, app: &AppView) -> Option<String> {
 fn ending_line(ending: &RunEnding, app: &AppView) -> String {
     match ending {
         RunEnding::Succeeded { had_changes } => match &app.change_set {
-            Some(change_set) => match (count_changes(change_set), count_unknown(change_set)) {
+            Some(change_set) => match (change_set.count_changes(), change_set.count_unknown()) {
                 (0, 0) => "run succeeded: nothing would change".to_string(),
                 (n, 0) => format!("run succeeded: {n} atom(s) would change"),
                 (n, unknown) => {

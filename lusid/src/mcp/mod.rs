@@ -11,13 +11,14 @@
 //!
 //! A tool that needs a machine's plan read runs the worker through
 //! [`Server::run`], which returns the run's events, and reads how the run
-//! ended through [`succeeded`]. No run is told `--yes`, and the reader of
-//! its events answers an epoch that asks with an abort, so no tool can
-//! apply one.
+//! ended through [`succeeded`]. A run here is a parse or a preview, and
+//! neither asks for an approval or runs an operation. The reader of its
+//! events answers an epoch that asks with an abort all the same, so no tool
+//! can apply one.
 
 mod bound;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use rmcp::{
@@ -34,15 +35,16 @@ use serde_json::json;
 use thiserror::Error;
 use tokio::sync::Mutex;
 
-use lusid_apply_stdio::{AppUpdate, RunEnding, RunError, RunErrorKind};
+use lusid_apply_stdio::{
+    Answer, AppUpdate, AtomAnswer, ChangeSet, FiredHandler, RunEnding, RunError, RunErrorKind,
+};
 use lusid_plan::{Atom, PlanFlatTree, PlanFlatTreeNode, PlanMeta, PlanPath, PlanTree};
-use lusid_render::{DiffOptions, render_change};
-use lusid_resource::{AtomKey, ChangeKind, ResourceChange, ResourceChangeTrait};
+use lusid_render::{DiffOptions, Render, render_change};
+use lusid_resource::{AtomKey, ChangeKind};
 
 use crate::config::{Config, ConfigError};
-use crate::reach::{Approval, Mode};
-use crate::tui::{TuiError, kind_word, placed};
-use crate::worker::WorkerFailure;
+use crate::reach::Mode;
+use crate::tui::{kind_word, placed};
 use crate::{AppError, Renderer};
 
 /// Why `lusid mcp` ended, where it was not its client closing stdin.
@@ -173,62 +175,102 @@ enum Extent {
     /// The worker parses the plan and no more.
     Parse,
 
-    /// The worker goes on as an apply does, epoch by epoch, to the first
-    /// epoch that asks to be applied, where it is told no. A plan with no
-    /// such epoch is probed to its end.
-    FirstAsk,
+    /// The worker's preview: it probes every atom of every epoch, runs no
+    /// operation, and ends by sending the change set.
+    Preview,
 }
 
-/// One atom a preview's epoch would change.
+/// One entry of a change set, as the preview tool lists it: what a
+/// preview found for one atom, or the handlers of one plan item that would
+/// fire.
+///
+/// A name is whole or it is no name, so no key and no path here is ever
+/// cut: an entry they put over the list's bound is left out, as
+/// [`bound::fit`] says.
 #[derive(Debug, PartialEq, Eq, Serialize)]
-struct PreviewedChange {
-    /// The atom's key, as the plan tree tool gives it. A name is whole or
-    /// it is no name, so neither it nor a path is ever cut: an item they
-    /// put over the list's bound is left out, as [`bound::fit`] says.
-    key: AtomKey,
+#[serde(tag = "entry", rename_all = "lowercase")]
+enum PreviewEntry {
+    /// What the preview found for one atom.
+    Atom {
+        /// The atom's key, as the plan tree tool gives it.
+        key: AtomKey,
 
-    /// The path of each plan item that declares the atom.
-    paths: Vec<PlanPath>,
+        /// The path of each plan item that declares the atom.
+        paths: Vec<PlanPath>,
 
-    /// The atom, as lusid shows it to a person.
-    atom: String,
+        /// The atom's resource type, as a plan names it after `@resource/`.
+        resource_type: String,
 
-    kind: ChangeKind,
+        /// Whether an apply would probe the atom after it has made a
+        /// change, so that the answer is a prediction
+        /// ([`AtomAnswer::follows_a_change`]).
+        follows_a_change: bool,
 
-    /// The change, as lusid shows it to a person: a file's write as a diff
-    /// of its text.
-    change: String,
+        /// Which of the three answers the change set gives for the atom.
+        answer: AnswerWord,
 
-    /// Each text above that was cut to fit [`bound::MAX_TEXT_BYTES`].
-    shortened: Vec<Shortened>,
+        /// The kind of the change, and `None` unless the atom would change.
+        kind: Option<ChangeKind>,
+
+        /// The change, as lusid shows it to a person: a file's write as a
+        /// diff of its text. `None` unless the atom would change.
+        change: Option<String>,
+
+        /// The `change`, where it was cut to fit [`bound::MAX_TEXT_BYTES`].
+        shortened: Vec<Shortened>,
+    },
+
+    /// A plan item's `on_change` handlers, which would fire.
+    Handler {
+        /// The path of the plan item whose `on_change` this is.
+        item: PlanPath,
+
+        /// The keys of the atoms whose change would fire it.
+        atoms: Vec<AtomKey>,
+
+        /// The item's `on_change` operations, as lusid shows them to a
+        /// person, with a newline between one and the next.
+        operations: String,
+
+        /// The `operations`, where they were cut to fit
+        /// [`bound::MAX_TEXT_BYTES`].
+        shortened: Vec<Shortened>,
+    },
 }
 
-/// What an item says of a text of its own that was cut.
+/// Which of its three answers a change set gives for an atom, by the name
+/// the stream gives the answer ([`Answer`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+enum AnswerWord {
+    NoChange,
+    Change,
+    Unknown,
+}
+
+/// What an entry says of a text of its own that was cut.
 #[derive(Debug, PartialEq, Eq, Serialize)]
 struct Shortened {
-    /// The key of the text in the item.
+    /// The key of the text in the entry.
     field: &'static str,
 
     /// The whole text's length.
     bytes: usize,
 }
 
-/// What a preview's run found.
-#[derive(Debug, PartialEq, Eq)]
-struct Preview {
-    /// The first changing epoch, which is the one that asked, and `None`
-    /// where no epoch asked: nothing would change.
-    epoch: Option<usize>,
+/// How much a change set holds, whatever a list of its entries was cut to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+struct Counts {
+    /// How many atoms the change set answers for: every atom of the plan.
+    atoms: usize,
 
-    /// How many epochs the plan has.
-    epochs_total: usize,
+    /// How many of them would change.
+    would_change: usize,
 
-    /// How many plan items would run their `on_change` handlers at the end
-    /// of `epoch`.
-    handlers_pending: usize,
+    /// How many of them the preview could not know of.
+    unknown: usize,
 
-    /// The atoms `epoch` would change, in the tree's order.
-    changes: Vec<PreviewedChange>,
+    /// How many plan items would run their `on_change` handlers.
+    handlers: usize,
 }
 
 impl Server {
@@ -242,9 +284,10 @@ impl Server {
     /// hold the final event of a run that failed too, and how the run
     /// ended.
     ///
-    /// The worker is never told `--yes`, so it asks before the first
-    /// operation of any epoch, and the reader of its events says no
-    /// ([`Renderer::Events`]). Nothing here can say yes.
+    /// Neither extent asks for an approval or runs an operation, and no
+    /// run here is told `--yes`. The reader of the run's events says no to
+    /// an epoch that asks all the same ([`Renderer::Events`]). Nothing here
+    /// can say yes.
     async fn run(
         &self,
         config: Config,
@@ -259,10 +302,10 @@ impl Server {
         let identity_path = self.identity_path.clone();
         let mode = match extent {
             Extent::Parse => Mode::Parse,
-            Extent::FirstAsk => Mode::Apply {
-                approval: Approval::Asked {
-                    selection: Vec::new(),
-                },
+            // No tool takes a selection: a preview here is of the whole
+            // plan.
+            Extent::Preview => Mode::Preview {
+                selection: Vec::new(),
             },
         };
         let result = match via {
@@ -326,10 +369,6 @@ fn ending_word(ending: &RunEnding) -> &'static str {
         RunEnding::Aborted { .. } => "aborted",
     }
 }
-
-/// The code a worker exits with when it was told no at an epoch's confirm
-/// (`lusid-apply/src/main.rs`, `exit_code`).
-const WORKER_TOLD_NO: i32 = 130;
 
 /// How a run ended, where it did not succeed: what its final event said,
 /// and how its worker ended. Its message is a tool error's text. `worker`
@@ -472,179 +511,130 @@ fn tree_nodes<'tree>(
         .collect()
 }
 
-/// The epoch a preview's run was told no at, read from its final event
-/// and from how its worker ended, `result`: both must say so. `None` is a
-/// run that succeeded, where no epoch asked.
-///
-/// A run that the reader of its events told no is the preview that worked:
-/// its final event says it was aborted, and its worker exited
-/// [`WORKER_TOLD_NO`]. Any ending but these two is an `Err`.
-fn told_no_at(
-    events: &[AppUpdate],
-    result: Result<(), AppError>,
-) -> Result<Option<usize>, NotSucceeded> {
-    match succeeded(events, result) {
-        Ok(()) => Ok(None),
-        Err(NotSucceeded::Aborted {
-            resource_epoch,
-            worker: Some(worker),
-        }) if matches!(
-            *worker,
-            AppError::Tui(TuiError::Worker(WorkerFailure::Exited {
-                code: WORKER_TOLD_NO
-            }))
-        ) =>
-        {
-            Ok(Some(resource_epoch))
-        }
-        Err(ending) => Err(ending),
-    }
+/// Why a run that succeeded as a preview's does gave no change set. Its
+/// message is a tool error's text.
+#[derive(Error, Debug, PartialEq, Eq)]
+enum NoChangeSet {
+    /// The stream holds none. A preview that succeeds sends one, on the
+    /// line before its final event.
+    #[error("the run succeeded, and its stream lacks the change set")]
+    Lacks,
+
+    /// The stream holds more than one, and nothing says which is the
+    /// plan's. A preview sends one.
+    #[error("the run succeeded, and its stream holds more than one change set")]
+    Two,
 }
 
-/// Why a run that ended as a preview's does gave no preview. Its message
-/// is a tool error's text.
-#[derive(Error, Debug)]
-enum NoPreview {
-    /// The run went to its end and says it changed the machine. No run of
-    /// a tool is told `--yes`, so no worker should get that far.
-    #[error(
-        "the run ended as succeeded and says the plan changed the machine, \
-         though no epoch of it was approved"
-    )]
-    Changed,
-
-    /// The stream holds no such event.
-    #[error("the run ended as a preview's does, and its stream lacks {0}")]
-    Lacks(&'static str),
-}
-
-/// What a preview's run found, read from its events. `told_no_at` is the
-/// epoch the run was told no at ([`told_no_at`]).
-fn preview(events: Vec<AppUpdate>, told_no_at: Option<usize>) -> Result<Preview, NoPreview> {
-    let mut tree = None;
-    let mut epochs_total = None;
-    let mut asked = None;
-    let mut changed = Vec::new();
-    let mut said_changed = false;
-    let mut atom_epoch = AtomEpochs::new();
-    for event in events {
-        match event {
-            // The worker sends the whole tree once.
-            AppUpdate::ResourcesNode { tree: at } => tree = Some(at),
-            AppUpdate::PipelineInfo {
-                resource_epochs_total,
-                atom_epoch: of,
-            } => {
-                epochs_total = Some(resource_epochs_total);
-                atom_epoch = of;
-            }
-            AppUpdate::ResourceChangesNode {
-                atom,
-                change: Some(change),
-            } => changed.push((atom, change)),
-            AppUpdate::EpochReady {
-                resource_epoch,
-                summary,
-            } => asked = Some((resource_epoch, summary.handlers_pending)),
-            AppUpdate::RunEnded(RunEnding::Succeeded { had_changes }) => said_changed = had_changes,
-            _ => {}
-        }
-    }
-    let tree = PlanFlatTree::from(tree.ok_or(NoPreview::Lacks("the tree of its atoms"))?);
-    let epochs_total = epochs_total.ok_or(NoPreview::Lacks("the count of its epochs"))?;
-
-    // An epoch that would change nothing does not ask, so every change the
-    // stream holds is the asking epoch's.
-    let (epoch, handlers_pending) = match (told_no_at, asked) {
-        (None, _) if said_changed || !changed.is_empty() => return Err(NoPreview::Changed),
-        (None, _) => (None, 0),
-        (Some(told_no_at), Some((epoch, handlers_pending))) if epoch == told_no_at => {
-            (Some(epoch), handlers_pending)
-        }
-        (Some(_), _) => return Err(NoPreview::Lacks("the epoch that asked to be applied")),
-    };
-    debug_assert!(
-        changed
-            .iter()
-            .all(|(atom, _)| atom_epoch.get(atom).copied() == epoch),
-        "a change of an atom outside epoch {epoch:?}, the one that asked",
-    );
-
-    // A change names its atom by key. The tree holds the atom, and gives
-    // the changes their order: where each atom stands in it.
-    let atoms: HashMap<&AtomKey, (usize, &Atom)> = tree
-        .nodes_indexed()
-        .filter_map(|(index, node)| match node {
-            PlanFlatTreeNode::Leaf { node: atom, .. } => Some((&atom.key, (index, atom))),
-            PlanFlatTreeNode::Branch { .. } => None,
-        })
-        .collect();
-    let mut changed: Vec<(usize, &Atom, ResourceChange)> = changed
-        .into_iter()
-        .map(|(key, change)| {
-            let (index, atom) = atoms
-                .get(&key)
-                .ok_or(NoPreview::Lacks("the atom of a change"))?;
-            Ok((*index, *atom, change))
-        })
-        .collect::<Result<_, _>>()?;
-    changed.sort_by_key(|(index, _, _)| *index);
-    let changes = changed
-        .into_iter()
-        .map(|(_, atom, change)| previewed_change(atom, &change))
-        .collect();
-    Ok(Preview {
-        epoch,
-        epochs_total,
-        handlers_pending,
-        changes,
-    })
-}
-
-/// `change`, which `atom` would make, as a preview lists it: the atom's
-/// key and its paths whole, and each of its texts cut to
-/// [`bound::MAX_TEXT_BYTES`].
-fn previewed_change(atom: &Atom, change: &ResourceChange) -> PreviewedChange {
-    let texts = [
-        ("atom", atom.resource.to_string()),
-        (
-            "change",
-            render_change(change, DiffOptions::default()).to_plain_string(),
-        ),
-    ];
-    let mut shortened = Vec::new();
-    let [atom_text, change_text] = texts.map(|(field, text)| {
-        let (text, whole) = bound::shorten(&text, bound::MAX_TEXT_BYTES);
-        shortened.extend(whole.map(|bytes| Shortened { field, bytes }));
-        text
+/// The change set a preview's run sent, read from its events.
+fn previewed(events: Vec<AppUpdate>) -> Result<ChangeSet, NoChangeSet> {
+    let mut change_sets = events.into_iter().filter_map(|event| match event {
+        AppUpdate::ChangeSet(change_set) => Some(change_set),
+        _ => None,
     });
-    PreviewedChange {
-        key: atom.key.clone(),
-        paths: atom.paths.clone(),
-        atom: atom_text,
-        kind: change.kind(),
-        change: change_text,
+    match (change_sets.next(), change_sets.next()) {
+        (Some(change_set), None) => Ok(change_set),
+        (None, _) => Err(NoChangeSet::Lacks),
+        (Some(_), Some(_)) => Err(NoChangeSet::Two),
+    }
+}
+
+/// How much `change_set` holds.
+fn counts(change_set: &ChangeSet) -> Counts {
+    Counts {
+        atoms: change_set.answers().len(),
+        would_change: change_set.count_changes(),
+        unknown: change_set.count_unknown(),
+        handlers: change_set.handlers().len(),
+    }
+}
+
+/// The entries of `change_set` in the order the preview tool lists them:
+/// each atom that would change or is unknown, in the order of the keys,
+/// then each handler that would fire, in the order of the items' paths,
+/// then each atom that would not change, in the order of the keys.
+///
+/// So a list cut to its bound loses first what a reader needs least: the
+/// atoms that are as the plan wants them.
+fn preview_entries(change_set: &ChangeSet) -> Vec<PreviewEntry> {
+    let (settled, open): (Vec<&AtomAnswer>, Vec<&AtomAnswer>) = change_set
+        .answers()
+        .iter()
+        .partition(|answer| matches!(answer.answer, Answer::NoChange {}));
+    let handlers = change_set.handlers().iter().map(handler_entry);
+    let open = open.into_iter().map(atom_entry);
+    let settled = settled.into_iter().map(atom_entry);
+    open.chain(handlers).chain(settled).collect()
+}
+
+/// What a change set answers for one atom, as the preview tool lists it:
+/// the atom's key and its paths whole, and the change, where there is one,
+/// cut to [`bound::MAX_TEXT_BYTES`].
+fn atom_entry(answer: &AtomAnswer) -> PreviewEntry {
+    let (word, kind, change) = match &answer.answer {
+        Answer::NoChange {} => (AnswerWord::NoChange, None, None),
+        Answer::Change { kind, change } => {
+            let text = render_change(change, DiffOptions::default()).to_plain_string();
+            (AnswerWord::Change, Some(*kind), Some(text))
+        }
+        Answer::Unknown {} => (AnswerWord::Unknown, None, None),
+    };
+    let mut shortened = Vec::new();
+    let change = change.map(|text| shorten("change", &text, &mut shortened));
+    PreviewEntry::Atom {
+        key: answer.atom.clone(),
+        paths: answer.paths.clone(),
+        resource_type: answer.resource_type.clone(),
+        follows_a_change: answer.follows_a_change,
+        answer: word,
+        kind,
+        change,
         shortened,
     }
 }
 
-/// What a preview covers, in a sentence for its reader: the first changing
-/// epoch `epoch` of `epochs_total` and nothing after it, or the whole plan
-/// where nothing would change.
-fn covers(epoch: Option<usize>, epochs_total: usize) -> String {
-    match epoch {
-        Some(epoch) => format!(
-            "The first changing epoch only: epoch {epoch} of the plan's {epochs_total}, \
-             counted from 0. \
-             Every epoch before it was probed and would change nothing. \
-             No epoch after it was probed, since what it would change \
-             depends on this one being applied."
-        ),
-        None => format!(
-            "The whole plan: every atom of every epoch was probed, {epochs_total} in all, \
-             and nothing would change."
-        ),
+/// The handlers of one plan item that would fire, as the preview tool
+/// lists them: the item's path and the atoms' keys whole, and the
+/// operations as one text, cut to [`bound::MAX_TEXT_BYTES`].
+fn handler_entry(handler: &FiredHandler) -> PreviewEntry {
+    let operations: Vec<String> = handler
+        .operations
+        .iter()
+        .map(|operation| operation.render().to_plain_string())
+        .collect();
+    let mut shortened = Vec::new();
+    let operations = shorten("operations", &operations.join("\n"), &mut shortened);
+    PreviewEntry::Handler {
+        item: handler.item.clone(),
+        atoms: handler.atoms.clone(),
+        operations,
+        shortened,
     }
+}
+
+/// `text`, an entry's `field`, cut to [`bound::MAX_TEXT_BYTES`], with the
+/// cut noted in `shortened` where there was one.
+fn shorten(field: &'static str, text: &str, shortened: &mut Vec<Shortened>) -> String {
+    let (text, whole) = bound::shorten(text, bound::MAX_TEXT_BYTES);
+    shortened.extend(whole.map(|bytes| Shortened { field, bytes }));
+    text
+}
+
+/// What a preview's result covers, in a sentence for its reader: the whole
+/// plan, what was found, and that the digest and the counts are of the
+/// whole change set, which a list cut to its bound is not.
+fn covers(counts: Counts) -> String {
+    let found = match (counts.would_change, counts.unknown) {
+        (0, 0) => "Nothing would change.".to_owned(),
+        (changes, 0) => format!("{changes} atom(s) would change."),
+        (changes, unknown) => format!("{changes} atom(s) would change, {unknown} unknown."),
+    };
+    format!(
+        "The whole plan: an answer for each of its {} atom(s). {found} \
+         The digest and the counts are of the whole change set, \
+         whatever was cut from the list.",
+        counts.atoms
+    )
 }
 
 /// A tool's failure, as a result its caller reads. A protocol error would
@@ -764,33 +754,45 @@ impl Server {
 
     #[tool(
         name = "plan_preview",
-        description = "Preview what applying a machine's plan would change first: \
-            the changes of the plan's first changing epoch, with nothing applied. \
+        description = "Preview what applying a machine's plan would change: \
+            the change set of the whole plan, with nothing applied. \
             Takes `machine`, the machine's id in `lusid.toml`, and `via`, the way to reach it: \
             `local`, `dev` or `remote`. \
-            Returns `changes`, in the order of their atoms in the tree: for each atom that epoch \
-            would change its `key` and its `paths`, which name the atom as `plan_tree` does, \
-            the `atom` as lusid shows it to a person, \
-            the `kind` of change, `Added`, `Removed` or `Modified`, and the `change` as lusid \
-            shows it to a person, a file's write as a diff of its text. \
-            `epoch` is the first changing epoch, counted from 0, `epochs_total` how many epochs \
-            the plan has, and `handlers_pending` how many plan items would run their `on_change` \
-            handlers at that epoch's end. \
-            `covers` says in a sentence what the result covers: that epoch only. \
-            No later epoch is probed, since what it would change depends on that one \
-            being applied. \
-            Where nothing would change, `changes` is empty, `epoch` is null, \
-            and `covers` says that the whole plan was probed. \
-            The run probes the machine and runs no operation: \
-            it is told no at the first epoch that asks to be applied, and ends there. \
+            Returns `entries`, the change set as one list. \
+            An entry whose `entry` is `atom` is what the preview found for one atom: \
+            its `key` and its `paths`, which name the atom as `plan_tree` does, \
+            its `resource_type`, and its `answer`, `Change`, `NoChange` or `Unknown`. \
+            A `Change` has its `kind`, `Added`, `Removed` or `Modified`, and the `change` as \
+            lusid shows it to a person, a file's write as a diff of its text. \
+            Both are null for any other answer. \
+            `Unknown` is an atom that cannot be probed until something it requires is applied, \
+            such as a program its probe runs: nothing says whether it would change. \
+            `follows_a_change` is true where an apply would probe the atom after a change \
+            of an earlier epoch. The answer is then a prediction, which that change may alter. \
+            An entry whose `entry` is `handler` is a plan item whose `on_change` handlers \
+            would fire: its `item`, the item's path, the `atoms` whose change fires it, \
+            by their keys, and its `operations` as lusid shows them to a person, \
+            with a newline between one and the next. \
+            The list holds each atom that would change or is unknown, in the order of the keys, \
+            then each handler, in the order of the items' paths, \
+            then each atom that would not change. \
+            `digest` names the change set, as `sha256:` and 64 hex digits: \
+            the digest `lusid local preview`, `lusid dev preview` or `lusid remote preview` \
+            gives for the same plan and the same machine. \
+            `counts` holds how many `atoms` the plan has, how many `would_change`, \
+            how many are `unknown`, and how many `handlers` would fire. \
+            The digest and the counts are of the whole change set, whatever was cut \
+            from the list, and `covers` says so in a sentence. \
+            The run is a preview: it probes every atom of every epoch and runs no operation. \
             A probe reads the machine, and the probe of a `@resource/command` atom runs \
             the command the plan gives it as `is_installed`. \
+            The run asks for no approval, and this tool can give none. \
             Changes nothing a plan manages. \
             What reaching the machine does, by the way. \
             `local` runs lusid's worker on this machine, \
             and writes the worker into lusid's cache directory here. \
             The machine named must be this one. \
-            `dev` boots the machine's VM where it is not running, as `lusid dev apply` does, \
+            `dev` boots the machine's VM where it is not running, as `lusid dev preview` does, \
             and copies into it the worker, the plan directory, \
             and the plan's secrets where it has any, which stay there. \
             The secrets go with the VM's own key, which reads them. \
@@ -805,11 +807,11 @@ impl Server {
             would write. A file whose contents are a secret is shown by its length and its hash. \
             A run that failed is a tool error that holds the message: a plan error with its \
             place in the plan file, and a failed probe with its atom's key. \
-            A text that is over 4 KiB as a JSON string, an `atom` or a `change`, \
+            A text that is over 4 KiB as a JSON string, a `change` or an `operations`, \
             is cut to its first 4 KiB, \
-            and the item's `shortened` then holds its `field` and its whole length in `bytes`. \
-            A list over 24 KiB is cut at a whole change: `cut` is then `returned` and `total`, \
-            how many of how many changes the list holds, and is null for a whole list.",
+            and the entry's `shortened` then holds its `field` and its whole length in `bytes`. \
+            A list over 24 KiB is cut at a whole entry: `cut` is then `returned` and `total`, \
+            how many of how many entries the list holds, and is null for a whole list.",
         annotations(read_only_hint = false)
     )]
     async fn plan_preview(
@@ -820,27 +822,27 @@ impl Server {
             Ok(config) => config,
             Err(error) => return Ok(tool_error("plan_preview", error)),
         };
-        let (events, result) = self.run(config, machine, via, Extent::FirstAsk).await;
-        let told_no_at = match told_no_at(&events, result) {
-            Ok(told_no_at) => told_no_at,
-            Err(ending) => return Ok(tool_error("plan_preview", ending)),
-        };
-        let preview = match preview(events, told_no_at) {
-            Ok(preview) => preview,
+        let (events, result) = self.run(config, machine, via, Extent::Preview).await;
+        if let Err(ending) = succeeded(&events, result) {
+            return Ok(tool_error("plan_preview", ending));
+        }
+        let change_set = match previewed(events) {
+            Ok(change_set) => change_set,
             Err(error) => return Ok(tool_error("plan_preview", error)),
         };
-        Ok(match bound::fit(&preview.changes, bound::MAX_LIST_BYTES) {
-            Ok((changes, cut)) => CallToolResult::structured(json!({
-                "changes": changes,
+        let counts = counts(&change_set);
+        let entries = preview_entries(&change_set);
+        Ok(match bound::fit(&entries, bound::MAX_LIST_BYTES) {
+            Ok((entries, cut)) => CallToolResult::structured(json!({
+                "entries": entries,
                 "cut": cut,
-                "epoch": preview.epoch,
-                "epochs_total": preview.epochs_total,
-                "handlers_pending": preview.handlers_pending,
-                "covers": covers(preview.epoch, preview.epochs_total),
+                "digest": change_set.digest(),
+                "counts": counts,
+                "covers": covers(counts),
             })),
             Err(error) => tool_error(
                 "plan_preview",
-                format!("failed to encode the changes as JSON: {error}"),
+                format!("failed to encode the change set as JSON: {error}"),
             ),
         })
     }
@@ -851,12 +853,16 @@ impl ServerHandler for Server {}
 
 #[cfg(test)]
 mod tests {
-    use lusid_apply_stdio::{EpochSummary, SourcePosition, SourceSpan};
+    use lusid_apply_stdio::{SourcePosition, SourceSpan};
+    use lusid_operation::Operation;
     use lusid_operation::operations::file::FilePath;
-    use lusid_resource::Resource;
+    use lusid_operation::operations::systemd::SystemdOperation;
     use lusid_resource::file::{FileChange, FileResource};
+    use lusid_resource::{Resource, ResourceChange};
 
     use super::*;
+    use crate::tui::TuiError;
+    use crate::worker::WorkerFailure;
 
     /// The events of a run that ended as `ending` says.
     fn ended(ending: RunEnding) -> Vec<AppUpdate> {
@@ -944,196 +950,209 @@ mod tests {
         }
     }
 
-    /// The events of a run over a plan of two epochs and one atom, the
-    /// file `/srv/www` held absent, with `rest` after its tree.
-    fn probed(rest: Vec<AppUpdate>) -> Vec<AppUpdate> {
+    /// The atom that holds the file at `path` absent, for the item `item`.
+    fn absent(path: &str, item: &str) -> Atom {
         let resource = Resource::File(FileResource::Absent {
-            path: FilePath::new("/srv/www"),
+            path: FilePath::new(path),
             sudo: false,
         });
-        let atom = PlanTree::Leaf {
-            meta: PlanMeta::default(),
-            node: Atom::of(resource, "www".parse().expect("the test's path is one")),
-        };
-        let mut events = vec![
-            AppUpdate::ResourcesNode {
-                tree: PlanTree::Branch {
-                    meta: PlanMeta::default(),
-                    children: vec![atom],
-                },
-            },
-            AppUpdate::PipelineInfo {
-                resource_epochs_total: 2,
-                atom_epoch: BTreeMap::from([(www(), 0)]),
-            },
-        ];
-        events.extend(rest);
-        events
+        Atom::of(resource, item.parse().expect("the test's path is one"))
     }
 
-    /// The key of the atom of [`probed`].
-    fn www() -> AtomKey {
-        AtomKey::new("file", "/srv/www")
+    /// The file at `path` would be removed.
+    fn remove(path: &str) -> ResourceChange {
+        ResourceChange::File(FileChange::Remove {
+            path: FilePath::new(path),
+            sudo: false,
+        })
     }
 
-    /// The atom of [`probed`] would be removed.
-    fn would_remove() -> AppUpdate {
-        AppUpdate::ResourceChangesNode {
-            atom: www(),
-            change: Some(ResourceChange::File(FileChange::Remove {
-                path: FilePath::new("/srv/www"),
-                sudo: false,
-            })),
-        }
-    }
-
-    /// Epoch 0 asks to be applied.
-    fn asks() -> AppUpdate {
-        AppUpdate::EpochReady {
-            resource_epoch: 0,
-            summary: EpochSummary {
-                atoms_total: 1,
-                atoms_changed: 1,
-                handlers_pending: 1,
-                change_labels: Vec::new(),
-                truncated_count: 0,
-            },
-        }
-    }
-
-    fn told_no() -> AppUpdate {
-        AppUpdate::RunEnded(RunEnding::Aborted { resource_epoch: 0 })
-    }
-
-    /// What the preview tool makes of a run: its preview, or the text of
-    /// its tool error.
-    fn previewed(events: Vec<AppUpdate>, result: Result<(), AppError>) -> Result<Preview, String> {
-        let told_no_at = told_no_at(&events, result).map_err(|ending| ending.to_string())?;
-        preview(events, told_no_at).map_err(|error| error.to_string())
+    fn reload(name: &str) -> Operation {
+        Operation::Systemd(SystemdOperation::Reload {
+            name: name.into(),
+            user: false,
+        })
     }
 
     #[test]
-    fn a_run_told_no_at_the_epoch_that_asked_is_the_preview_of_that_epoch() {
-        let events = probed(vec![would_remove(), asks(), told_no()]);
+    fn a_preview_s_run_gives_the_one_change_set_its_stream_holds() {
+        let change_set = ChangeSet::new(
+            vec![AtomAnswer::new(&absent("/srv/www", "www"), false, None)],
+            Vec::new(),
+        );
+        let sent = || AppUpdate::ChangeSet(change_set.clone());
+        let succeeded = || AppUpdate::RunEnded(RunEnding::Succeeded { had_changes: false });
 
-        let preview = previewed(events, exited(WORKER_TOLD_NO)).expect("a preview");
+        let one = previewed(vec![AppUpdate::ResourcesStart {}, sent(), succeeded()]);
+        let none = previewed(vec![AppUpdate::ResourcesStart {}, succeeded()]);
+        let two = previewed(vec![sent(), sent(), succeeded()]);
 
         assert_eq!(
-            preview,
-            Preview {
-                epoch: Some(0),
-                epochs_total: 2,
-                handlers_pending: 1,
-                changes: vec![PreviewedChange {
-                    key: www(),
-                    paths: vec!["www".parse().expect("the test's path is one")],
-                    atom: "FileAbsent(/srv/www)".to_owned(),
-                    kind: ChangeKind::Removed,
-                    change: "File::Remove(path = /srv/www)".to_owned(),
+            one.map(|read| read.digest().to_owned()),
+            Ok(change_set.digest().to_owned())
+        );
+        assert_eq!(
+            none.map(|_| ()).map_err(|error| error.to_string()),
+            Err("the run succeeded, and its stream lacks the change set".to_owned())
+        );
+        assert_eq!(
+            two.map(|_| ()).map_err(|error| error.to_string()),
+            Err("the run succeeded, and its stream holds more than one change set".to_owned())
+        );
+    }
+
+    #[test]
+    fn the_entries_are_what_may_change_then_the_handlers_then_what_would_not_change() {
+        // In the order of the keys: `/srv/a` as the plan wants it, `/srv/b`
+        // to remove, `/srv/c` unknown, `/srv/d` as the plan wants it.
+        let change_set = ChangeSet::new(
+            vec![
+                AtomAnswer::new(&absent("/srv/a", "a"), false, None),
+                AtomAnswer::new(&absent("/srv/b", "web/b"), false, Some(remove("/srv/b"))),
+                AtomAnswer::unknown(&absent("/srv/c", "c"), true),
+                AtomAnswer::new(&absent("/srv/d", "d"), true, None),
+            ],
+            vec![FiredHandler {
+                item: "web/b".parse().expect("a path"),
+                atoms: vec![AtomKey::new("file", "/srv/b")],
+                operations: vec![reload("nginx"), reload("php-fpm")],
+            }],
+        );
+
+        let entries = preview_entries(&change_set);
+
+        let atom =
+            |path: &str, item: &str, follows_a_change, answer, kind, change: Option<&str>| {
+                PreviewEntry::Atom {
+                    key: AtomKey::new("file", path),
+                    paths: vec![item.parse().expect("a path")],
+                    resource_type: "file".to_owned(),
+                    follows_a_change,
+                    answer,
+                    kind,
+                    change: change.map(str::to_owned),
                     shortened: Vec::new(),
-                }],
-            }
-        );
-    }
-
-    #[test]
-    fn a_run_that_ended_with_no_change_is_a_preview_of_nothing() {
-        let events = probed(vec![AppUpdate::RunEnded(RunEnding::Succeeded {
-            had_changes: false,
-        })]);
-
-        let preview = previewed(events, Ok(())).expect("a preview");
-
+                }
+            };
         assert_eq!(
-            preview,
-            Preview {
-                epoch: None,
-                epochs_total: 2,
-                handlers_pending: 0,
-                changes: Vec::new(),
+            entries,
+            [
+                atom(
+                    "/srv/b",
+                    "web/b",
+                    false,
+                    AnswerWord::Change,
+                    Some(ChangeKind::Removed),
+                    Some("File::Remove(path = /srv/b)")
+                ),
+                atom("/srv/c", "c", true, AnswerWord::Unknown, None, None),
+                PreviewEntry::Handler {
+                    item: "web/b".parse().expect("a path"),
+                    atoms: vec![AtomKey::new("file", "/srv/b")],
+                    operations: "Systemd::Reload(nginx)\nSystemd::Reload(php-fpm)".to_owned(),
+                    shortened: Vec::new(),
+                },
+                atom("/srv/a", "a", false, AnswerWord::NoChange, None, None),
+                atom("/srv/d", "d", true, AnswerWord::NoChange, None, None),
+            ]
+        );
+        assert_eq!(
+            counts(&change_set),
+            Counts {
+                atoms: 4,
+                would_change: 1,
+                unknown: 1,
+                handlers: 1
             }
         );
     }
 
     #[test]
-    fn a_run_that_ended_any_other_way_is_no_preview() {
-        let aborted = || probed(vec![would_remove(), asks(), told_no()]);
-        let cases = [
-            // Aborted, by a worker that did not exit as one told no.
-            (
-                previewed(aborted(), exited(1)),
-                "the run was aborted at epoch 0 (lusid-apply exited with code 1)",
-            ),
-            (
-                previewed(aborted(), Ok(())),
-                "the run was aborted at epoch 0 (lusid-apply exited with code 0)",
-            ),
-            // Aborted, at an epoch that never asked.
-            (
-                previewed(
-                    probed(vec![would_remove(), told_no()]),
-                    exited(WORKER_TOLD_NO),
-                ),
-                "the run ended as a preview's does, \
-                 and its stream lacks the epoch that asked to be applied",
-            ),
-            // Run to its end, with a change made.
-            (
-                previewed(
-                    probed(vec![AppUpdate::RunEnded(RunEnding::Succeeded {
-                        had_changes: true,
-                    })]),
-                    Ok(()),
-                ),
-                "the run ended as succeeded and says the plan changed the machine, \
-                 though no epoch of it was approved",
-            ),
-            // No tree to name a change's atom by.
-            (
-                previewed(
-                    vec![would_remove(), asks(), told_no()],
-                    exited(WORKER_TOLD_NO),
-                ),
-                "the run ended as a preview's does, and its stream lacks the tree of its atoms",
-            ),
-        ];
-        for (preview, words) in cases {
-            assert_eq!(preview.expect_err(words), words);
-        }
-    }
-
-    #[test]
-    fn a_previewed_change_cuts_a_long_text_and_says_which() {
+    fn an_entry_cuts_a_long_text_and_says_which() {
         let path = "/srv/".to_owned() + &"w".repeat(bound::MAX_TEXT_BYTES);
-        let resource = Resource::File(FileResource::Absent {
-            path: FilePath::new(path.clone()),
-            sudo: false,
-        });
-        let atom = Atom::of(resource, "www".parse().expect("the test's path is one"));
-        let change = ResourceChange::File(FileChange::Remove {
-            path: FilePath::new(path.clone()),
-            sudo: false,
-        });
+        let atom = absent(&path, "www");
+        let answer = AtomAnswer::new(&atom, false, Some(remove(&path)));
+        let handler = FiredHandler {
+            item: "www".parse().expect("a path"),
+            atoms: vec![atom.key.clone()],
+            operations: vec![reload(&path), reload("nginx")],
+        };
 
-        let previewed = previewed_change(&atom, &change);
+        let PreviewEntry::Atom {
+            key,
+            paths,
+            change,
+            shortened: of_atom,
+            ..
+        } = atom_entry(&answer)
+        else {
+            panic!("an answer makes an atom's entry");
+        };
+        let PreviewEntry::Handler {
+            atoms,
+            operations,
+            shortened: of_handler,
+            ..
+        } = handler_entry(&handler)
+        else {
+            panic!("a fired handler makes a handler's entry");
+        };
 
         // A name is never cut.
-        assert_eq!(previewed.key, AtomKey::new("file", path));
-        assert_eq!(previewed.paths, atom.paths);
-        assert_eq!(previewed.atom.len(), bound::MAX_TEXT_BYTES);
-        assert_eq!(previewed.change.len(), bound::MAX_TEXT_BYTES);
+        assert_eq!(key, AtomKey::new("file", path));
+        assert_eq!(paths, atom.paths);
+        assert_eq!(atoms, [atom.key]);
+        assert_eq!(change.map(|text| text.len()), Some(bound::MAX_TEXT_BYTES));
+        assert_eq!(operations.len(), bound::MAX_TEXT_BYTES);
         assert_eq!(
-            previewed.shortened,
-            [
-                Shortened {
-                    field: "atom",
-                    bytes: "FileAbsent()".len() + 5 + bound::MAX_TEXT_BYTES
-                },
-                Shortened {
-                    field: "change",
-                    bytes: "File::Remove(path = )".len() + 5 + bound::MAX_TEXT_BYTES
-                },
-            ]
+            of_atom,
+            [Shortened {
+                field: "change",
+                bytes: "File::Remove(path = )".len() + 5 + bound::MAX_TEXT_BYTES
+            }]
+        );
+        assert_eq!(
+            of_handler,
+            [Shortened {
+                field: "operations",
+                bytes: "Systemd::Reload()\nSystemd::Reload(nginx)".len()
+                    + 5
+                    + bound::MAX_TEXT_BYTES
+            }]
+        );
+    }
+
+    #[test]
+    fn what_a_result_covers_says_what_was_found_and_what_the_digest_is_of() {
+        let of = |would_change, unknown| {
+            covers(Counts {
+                atoms: 7,
+                would_change,
+                unknown,
+                handlers: 0,
+            })
+        };
+        let whole = "The digest and the counts are of the whole change set, \
+                     whatever was cut from the list.";
+
+        assert_eq!(
+            of(0, 0),
+            format!(
+                "The whole plan: an answer for each of its 7 atom(s). Nothing would change. {whole}"
+            )
+        );
+        assert_eq!(
+            of(2, 0),
+            format!(
+                "The whole plan: an answer for each of its 7 atom(s). 2 atom(s) would change. {whole}"
+            )
+        );
+        assert_eq!(
+            of(0, 3),
+            format!(
+                "The whole plan: an answer for each of its 7 atom(s). \
+                 0 atom(s) would change, 3 unknown. {whole}"
+            )
         );
     }
 }

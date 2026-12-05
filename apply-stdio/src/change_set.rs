@@ -260,6 +260,18 @@ impl ChangeSet {
     pub fn handlers(&self) -> &[FiredHandler] {
         &self.handlers
     }
+
+    /// How many atoms the change set says would change.
+    pub fn count_changes(&self) -> usize {
+        let answers = self.answers.iter();
+        answers.filter(|answer| answer.is_change()).count()
+    }
+
+    /// How many atoms the change set is unknown for.
+    pub fn count_unknown(&self) -> usize {
+        let answers = self.answers.iter();
+        answers.filter(|answer| answer.is_unknown()).count()
+    }
 }
 
 impl AtomAnswer {

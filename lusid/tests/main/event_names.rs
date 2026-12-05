@@ -287,17 +287,18 @@ fn neither_tool_of_the_mcp_server_names_an_atom_by_an_index() {
         assert_eq!(places, [], "{tool} holds a place in the tree: {run}");
     }
 
-    // Each change names its atom as the tree does: by its key and its
-    // paths, whole.
-    let atoms = tool_names(&tree);
-    let changes = value(&preview)["changes"]
+    // The preview answers for each atom of the tree, and names it as the
+    // tree does: by its key and its paths, whole.
+    let mut atoms = tool_names(&tree);
+    let entries = value(&preview)["entries"]
         .as_array()
-        .expect("changes is an array");
-    let changed: Vec<Name> = changes
+        .expect("entries is an array");
+    let mut answered: Vec<Name> = entries
         .iter()
-        .map(|change| {
-            let key = change["key"].as_str().expect("a change has its atom's key");
-            let paths = change["paths"].as_array().expect("and its atom's paths");
+        .filter(|entry| entry["entry"] == "atom")
+        .map(|entry| {
+            let key = entry["key"].as_str().expect("an entry has its atom's key");
+            let paths = entry["paths"].as_array().expect("and its atom's paths");
             let paths = paths
                 .iter()
                 .map(|path| path.as_str().expect("a path is a string").to_owned());
@@ -305,14 +306,12 @@ fn neither_tool_of_the_mcp_server_names_an_atom_by_an_index() {
         })
         .collect();
     assert!(
-        !changed.is_empty(),
+        entries.iter().any(|entry| entry["answer"] == "Change"),
         "the plan would change the machine: {run}"
     );
-    // In the tree's order, and none that the tree does not hold.
-    let of_tree: Vec<Name> = atoms
-        .iter()
-        .filter(|atom| changed.contains(atom))
-        .cloned()
-        .collect();
-    assert_eq!(changed, of_tree, "{run}");
+    // The tree lists its atoms in its own order, and the preview those
+    // that would change ahead of the others.
+    atoms.sort();
+    answered.sort();
+    assert_eq!(answered, atoms, "{run}");
 }

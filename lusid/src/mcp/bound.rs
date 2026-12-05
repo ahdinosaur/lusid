@@ -25,8 +25,8 @@ use serde_json::Value;
 pub const MAX_LIST_BYTES: usize = 24 * 1024;
 
 /// The most bytes of JSON one text of an item takes, where the text can be
-/// of any length, as a file's diff can. An item of two such texts is then
-/// about a third of [`MAX_LIST_BYTES`], so a list of them is never cut to
+/// of any length, as a file's diff can. An item of one such text is then
+/// about a sixth of [`MAX_LIST_BYTES`], so a list of them is never cut to
 /// nothing.
 ///
 /// The preview tool's description states the number, and so does

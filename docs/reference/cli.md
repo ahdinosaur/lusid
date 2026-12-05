@@ -293,7 +293,7 @@ Every tool changes nothing a plan manages, and its description says so in those 
 | --- | --- | --- |
 | `machines_list` | None. | The project's machines, as [`machines list --json`](#machines-list) prints them. |
 | `plan_tree` | `machine`, a machine's id. `via`, the way to reach it: `local`, `dev` or `remote`. | The tree of atoms the machine's plan makes, as a list of its nodes. |
-| `plan_preview` | The same two. | What the plan's first changing epoch would change on the machine, as a list of changes, with nothing applied. |
+| `plan_preview` | The same two. | The change set of the machine's whole plan, with nothing applied: for each atom whether it would change, each handler that would fire, and the digest. |
 
 A result is one JSON object, as the call's `structuredContent`, and the same JSON as its one block of text.
 
@@ -373,43 +373,80 @@ The tree holds what the plan evaluates to, so a value that `params` in `lusid.to
 
 It sets `readOnlyHint` to `false`, since reaching a machine writes lusid's own files. It leaves `destructiveHint` unset, which the protocol reads as true: a `remote` run replaces the files lusid staged before and clears its secrets directory there. Both are hints.
 
-`plan_preview` returns what the plan's first changing epoch would change, under `changes`. It starts a run as `local apply`, `dev apply` or `remote apply` does, without `--yes`: the worker probes the machine epoch by epoch, and the first epoch that would change something asks to be applied. The tool answers no, and the worker ends there, before any operation. The tool has no way to answer yes.
+`plan_preview` returns the change set of a machine's whole plan, as a list under `entries`, with its `digest`. It starts a [`preview`](#preview), as `local preview`, `dev preview` or `remote preview` does: the worker probes every atom of every epoch and computes each change. It asks nothing and runs no operation, and the tool has no way to approve one. The tool takes no selection, so the change set is of the whole plan. The digest is cut short here:
 
 ```json
 {
-  "changes": [
+  "counts": { "atoms": 3, "handlers": 1, "unknown": 0, "would_change": 2 },
+  "covers": "The whole plan: an answer for each of its 3 atom(s). 2 atom(s) would change. The digest and the counts are of the whole change set, whatever was cut from the list.",
+  "cut": null,
+  "digest": "sha256:7c1f93b2...",
+  "entries": [
     {
-      "atom": "FileSourced(/home/me/infra/motd -> /etc/motd)",
-      "change": "path: /etc/motd\nsource: host path /home/me/infra/motd\n\n--- before\n+++ after\n- hello\n+ hello, world\n",
-      "key": "file:/etc/motd",
-      "kind": "Modified",
+      "answer": "Change",
+      "change": "Directory::Create(path = /srv/www)",
+      "entry": "atom",
+      "follows_a_change": false,
+      "key": "directory:/srv/www",
+      "kind": "Added",
+      "paths": ["www"],
+      "resource_type": "directory",
+      "shortened": []
+    },
+    {
+      "answer": "Change",
+      "change": "path: /srv/www/motd\nsource: host path /home/me/infra/motd\n\n(no file)\n---\n+ hello\n",
+      "entry": "atom",
+      "follows_a_change": true,
+      "key": "file:/srv/www/motd",
+      "kind": "Added",
       "paths": ["motd"],
+      "resource_type": "file",
+      "shortened": []
+    },
+    {
+      "atoms": ["file:/srv/www/motd"],
+      "entry": "handler",
+      "item": "motd",
+      "operations": "Command(echo reloaded)",
+      "shortened": []
+    },
+    {
+      "answer": "NoChange",
+      "change": null,
+      "entry": "atom",
+      "follows_a_change": false,
+      "key": "apt:curl",
+      "kind": null,
+      "paths": ["tools"],
+      "resource_type": "apt",
       "shortened": []
     }
-  ],
-  "covers": "The first changing epoch only: epoch 0 of the plan's 2, counted from 0. Every epoch before it was probed and would change nothing. No epoch after it was probed, since what it would change depends on this one being applied.",
-  "cut": null,
-  "epoch": 0,
-  "epochs_total": 2,
-  "handlers_pending": 0
+  ]
 }
 ```
 
-- `changes` holds one item for each atom the epoch would change, in the tree's order. An atom the epoch would leave as it is has no item.
-- `key` and `paths` name the atom, as `plan_tree` gives them. `atom` is the atom as lusid shows it to a person.
-- `kind` is `Added`, `Removed` or `Modified`.
-- `change` is the change as lusid shows it to a person. The write of a file is a diff of the text the file has on the machine and the text the plan would write, so the result can hold both. A file whose contents are a secret is shown by its length and its hash, and a file that is no text by its length.
-- `shortened` says which of the item's two texts were cut, `atom` or `change`: see [A bounded result](#a-bounded-result).
-- `epoch` is the first changing epoch, counted from `0` as `plan_tree` counts it, and `epochs_total` is how many epochs the plan has. `handlers_pending` is how many plan items would run their `on_change` handlers at that epoch's end.
-- `covers` says in a sentence what the result covers. The tool's preview covers one epoch: what a later epoch would change depends on this one being applied, so no later epoch is probed. The [`preview`](#preview) command is another run, the worker's own `--preview`, which probes every epoch.
+- `entries` holds the change set as one list. An entry's `entry` says which it is: `atom`, what the preview found for one atom, or `handler`, a plan item whose `on_change` handlers would fire. The preview answers for every atom of the plan, so each atom has an entry.
+- The list holds each atom that would change or is unknown, in the order of the keys, then each handler, in the order of the items' paths, then each atom that would not change, in the order of the keys. So a list that was cut has lost the atoms that would not change first.
+- An atom's `key` and `paths` name it, as `plan_tree` gives them, and `resource_type` is the type its key holds.
+- `answer` is `Change`, `NoChange` or `Unknown`, as the change set names its three answers. An atom is unknown where its probe needs something an earlier item of the plan is still to put on the machine: see [`preview`](#preview).
+- `kind` is `Added`, `Removed` or `Modified`, and `change` is the change as lusid shows it to a person. The write of a file is a diff of the text the file has on the machine and the text the plan would write, so the result can hold both. A file whose contents are a secret is shown by its length and its hash, and a file that is no text by its length. Both are `null` unless the answer is `Change`.
+- `follows_a_change` is `true` where the atom is in a later epoch than an atom that would change. Its answer is then a prediction: an apply would probe it again after that change, and may find another answer.
+- A handler's `item` is the [path](./plan-syntax.md#paths) of the plan item whose `on_change` it is, its `atoms` are the keys of the atoms whose change fires it, and its `operations` are the item's `on_change` operations as lusid shows them to a person, with a newline between one and the next.
+- `shortened` says whether the entry's text was cut, an atom's `change` or a handler's `operations`: see [A bounded result](#a-bounded-result).
+- `digest` names the change set, written `sha256:` and 64 hex digits. It is the digest the [`preview`](#preview) command gives for the same plan and the same machine, in its `[change set]` line and in its `ChangeSet` event.
+- `counts` holds how many `atoms` the plan has, how many of them `would_change`, how many are `unknown`, and how many plan items' `handlers` would fire.
+- The digest and the counts are of the whole change set, whatever `cut` says of the list. `covers` says so in a sentence, with what the preview found.
 
-Where nothing would change, no epoch asks and the run ends by itself. `changes` is then empty, `epoch` is `null`, and `covers` says that the whole plan was probed.
+Where nothing would change, every atom's `answer` is `NoChange`, `counts` holds `0` for `would_change`, `unknown` and `handlers`, and `covers` says `Nothing would change.`
 
-A probe reads the machine. The probe of a `@resource/command` atom runs the command its plan gives as `is_installed`, and the probe of an atom with `sudo: true` runs under `sudo -n`.
+The result is the change set for a reader, and not the one an apply takes. It gives each change and each handler's operations as text, where the change set holds the values, and it leaves out the change set's `selection`, which is empty for a whole plan, and each answer's `pulled_in`. So the digest cannot be computed from the result, and [`--change-set`](#--change-set-file) takes the stream of a `preview --json`.
+
+A probe reads the machine, with one exception a preview cannot rule out: the probe of a `@resource/command` atom runs the command its plan gives as `is_installed`. The probe of an atom with `sudo: true` runs under `sudo -n`.
 
 Reaching the machine does what the table above says for each `via`, and the tool's description says it too.
 
-The tool reads how the run ended from the stream's final event and from how the worker exited. The tool's preview is a run whose final event says it was aborted and whose worker exited `130`, or one that succeeded with no change. Any other ending is a tool error, with the text `plan_tree` gives it. A failed probe names its atom by its key:
+The tool reads how the run ended from the stream's final event and from how the worker exited, as `plan_tree` does, and returns the change set only where both say the run succeeded. Any other ending is a tool error, with the text `plan_tree` gives it. A preview that fails sends no change set, so no part of one is returned. A failed probe names its atom by its key:
 
 ```
 the run failed (probe): atom command:web/migrate: <message> (lusid-apply exited with code 1)
@@ -428,12 +465,14 @@ A tool's result holds one list, and the list's JSON is at most 24 KiB, 24,576 by
 
 The cut falls at a whole item, so the list is always valid JSON. An item that is over the bound by itself is left out with every item after it, so `returned` can be `0`. The bound is on the list alone: the result carries it twice, as structured content and as text. `machines list --json` prints every machine, whatever their number.
 
-An item of `plan_preview` holds two texts that can be of any length, `atom` and `change`. Each is cut to its first 4 KiB, 4,096 bytes, counted as the JSON string it makes, so that the texts put no item over the list's bound by themselves. The item's `shortened` then names each text that was cut and gives its whole length:
+An entry of `plan_preview` holds one text that can be of any length: an atom's `change`, or a handler's `operations`. It is cut to its first 4 KiB, 4,096 bytes, counted as the JSON string it makes, so that no text puts an entry over the list's bound by itself. The entry's `shortened` then names the text that was cut and gives its whole length:
 
-- `[]`: both texts are whole.
+- `[]`: the text is whole.
 - `[{ "field": "change", "bytes": 51234 }]`: `change` holds the first of a text of 51,234 bytes.
 
-The item's `key` and its `paths` are names, so they are never cut. An item they put over the bound is left out, as above.
+An entry's `key`, `paths`, `item` and `atoms` are names, so they are never cut. An entry they put over the bound is left out, as above.
+
+The `digest` and the `counts` of `plan_preview` are no part of its list. They are of the whole change set, however many entries the list was cut to.
 
 ## Output
 

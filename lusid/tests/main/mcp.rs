@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use crate::harness::{
     FAILING_PROBE_PLAN, McpClient, NO_SUCH_PROGRAM, Run, ScratchProject, directory_plan,
 };
+use crate::preview::{change_set, is_a_digest, program_then_command};
 
 /// What every tool of the server says in its description.
 const CHANGES_NOTHING: &str = "Changes nothing a plan manages.";
@@ -21,7 +22,7 @@ const CHANGES_NOTHING: &str = "Changes nothing a plan manages.";
 /// `lusid/src/mcp/bound.rs`).
 const MAX_LIST_BYTES: usize = 24 * 1024;
 
-/// The most bytes of JSON one text of a previewed change takes
+/// The most bytes of JSON one text of a preview's entry takes
 /// (`MAX_TEXT_BYTES` in `lusid/src/mcp/bound.rs`).
 const MAX_TEXT_BYTES: usize = 4 * 1024;
 
@@ -103,7 +104,8 @@ fn new_file_text(project: &ScratchProject, contents: &str) -> String {
 }
 
 /// A plan of two epochs: the directory at the scratch target, then the
-/// directory `child` in it, which requires the first.
+/// directory `child` in it, which requires the first. A change to the
+/// child fires a handler, which makes the file `fired` in the first.
 fn two_epochs_plan(project: &ScratchProject) -> String {
     format!(
         r#"name: "scratch"
@@ -121,6 +123,10 @@ setup: (params, system) =>
     params:
       state: "present"
       path: "{target}/child"
+    on_change:
+      - module: "@operation/command"
+        params:
+          command: "touch {target}/fired"
 "#,
         target = project.target().display()
     )
@@ -538,9 +544,10 @@ fn each_tool_that_reaches_a_machine_says_what_that_does_each_way() {
         ),
         (
             "plan_preview",
-            "lusid dev apply",
-            "The run probes the machine and runs no operation: \
-             it is told no at the first epoch that asks to be applied, and ends there.",
+            "lusid dev preview",
+            "The run is a preview: it probes every atom of every epoch and runs no operation. \
+             A probe reads the machine, and the probe of a `@resource/command` atom runs \
+             the command the plan gives it as `is_installed`.",
         ),
     ];
     for (name, dev_command, of_the_run) in reaching {
@@ -659,8 +666,207 @@ fn calls_made_at_once_each_get_the_tree() {
 }
 
 #[test]
-fn the_preview_tool_returns_the_change_of_a_plan_that_would_write_a_file_and_leaves_the_target_as_it_was()
- {
+fn the_preview_tool_returns_the_change_set_of_a_plan_of_two_epochs_and_leaves_the_target_as_it_was()
+{
+    let project = ScratchProject::new();
+    project.write_plan(&two_epochs_plan(&project));
+    assert!(!project.target().exists(), "nothing is at the target yet");
+
+    let (result, run) = project.mcp(&["mcp"], async |client| {
+        plan_preview(client, "scratch", "local").await
+    });
+
+    assert_eq!(run.code, Some(0), "{run}");
+    let value = value(&result);
+    let target = project.target().display().to_string();
+    let parent = format!("directory:{target}");
+    let child = format!("directory:{target}/child");
+    // The changes of both epochs, then the handler the second one fires.
+    // The child was probed with no parent there, and its change is
+    // predicted all the same, and marked.
+    assert_eq!(
+        value["entries"],
+        json!([
+            {
+                "entry": "atom",
+                "key": parent,
+                "paths": ["parent"],
+                "resource_type": "directory",
+                "follows_a_change": false,
+                "answer": "Change",
+                "kind": "Added",
+                "change": format!("Directory::Create(path = {target})"),
+                "shortened": [],
+            },
+            {
+                "entry": "atom",
+                "key": child,
+                "paths": ["child"],
+                "resource_type": "directory",
+                "follows_a_change": true,
+                "answer": "Change",
+                "kind": "Added",
+                "change": format!("Directory::Create(path = {target}/child)"),
+                "shortened": [],
+            },
+            {
+                "entry": "handler",
+                "item": "child",
+                "atoms": [child],
+                "operations": format!("Command(touch {target}/fired)"),
+                "shortened": [],
+            },
+        ]),
+        "{run}"
+    );
+    assert_eq!(value["cut"], Value::Null, "{run}");
+    assert_eq!(
+        value["counts"],
+        json!({ "atoms": 2, "would_change": 2, "unknown": 0, "handlers": 1 }),
+        "{run}"
+    );
+    let digest = value["digest"].as_str().expect("the digest is a string");
+    assert!(is_a_digest(digest), "{digest:?}: {run}");
+    assert_eq!(
+        value["covers"],
+        "The whole plan: an answer for each of its 2 atom(s). 2 atom(s) would change. \
+         The digest and the counts are of the whole change set, \
+         whatever was cut from the list.",
+        "{run}"
+    );
+
+    assert!(!project.target().exists(), "nothing was made: {run}");
+}
+
+#[test]
+fn the_digest_the_preview_tool_returns_is_the_one_lusid_s_own_preview_gives() {
+    let project = ScratchProject::new();
+    project.write_plan(&two_epochs_plan(&project));
+    // The digest of the tool's preview and of lusid's own, for the plan
+    // and the target as they stand.
+    let both = || {
+        let (result, run) = project.mcp(&["mcp"], async |client| {
+            plan_preview(client, "scratch", "local").await
+        });
+        assert_eq!(run.code, Some(0), "{run}");
+        let of_tool = value(&result)["digest"]
+            .as_str()
+            .unwrap_or_else(|| panic!("the digest is a string: {run}"))
+            .to_owned();
+        let own = project.lusid(&["local", "preview", "--json"]);
+        assert_eq!(own.code, Some(0), "{own}");
+        (of_tool, change_set(&own).digest().to_owned())
+    };
+
+    let (of_tool, of_lusid) = both();
+    // The first epoch's directory is there now, so the change set is
+    // another, and so is its digest.
+    fs::create_dir(project.target()).expect("make the target");
+    let (of_tool_after, of_lusid_after) = both();
+
+    assert_eq!(of_tool, of_lusid);
+    assert_eq!(of_tool_after, of_lusid_after);
+    assert_ne!(of_tool, of_tool_after, "a digest names one change set");
+}
+
+#[test]
+fn an_atom_the_change_set_marks_unknown_comes_back_from_the_preview_tool_as_unknown() {
+    // The plan writes a program and then probes a command through it, so
+    // the command's probe cannot be started until the program is applied.
+    let project = program_then_command("{tool}");
+
+    let (result, run) = project.mcp(&["mcp"], async |client| {
+        plan_preview(client, "scratch", "local").await
+    });
+
+    assert_eq!(run.code, Some(0), "{run}");
+    let value = value(&result);
+    let entries = value["entries"].as_array().expect("entries is an array");
+    let unknown: Vec<&Value> = entries
+        .iter()
+        .filter(|entry| entry["answer"] == "Unknown")
+        .collect();
+    assert_eq!(
+        unknown,
+        [&json!({
+            "entry": "atom",
+            "key": "command:check",
+            "paths": ["check"],
+            "resource_type": "command",
+            "follows_a_change": true,
+            "answer": "Unknown",
+            "kind": null,
+            "change": null,
+            "shortened": [],
+        })],
+        "{run}"
+    );
+    assert_eq!(
+        value["counts"],
+        json!({ "atoms": 4, "would_change": 3, "unknown": 1, "handlers": 0 }),
+        "{run}"
+    );
+    assert_eq!(
+        value["covers"],
+        "The whole plan: an answer for each of its 4 atom(s). \
+         3 atom(s) would change, 1 unknown. \
+         The digest and the counts are of the whole change set, \
+         whatever was cut from the list.",
+        "{run}"
+    );
+    assert!(!project.target().exists(), "nothing was made: {run}");
+}
+
+#[test]
+fn the_preview_tool_lists_an_atom_that_would_not_change_after_those_that_would() {
+    let project = ScratchProject::new();
+    project.write_plan(&two_epochs_plan(&project));
+    // The first epoch's directory is there already.
+    fs::create_dir(project.target()).expect("make the target");
+
+    let (result, run) = project.mcp(&["mcp"], async |client| {
+        plan_preview(client, "scratch", "local").await
+    });
+
+    assert_eq!(run.code, Some(0), "{run}");
+    let value = value(&result);
+    let entries = value["entries"].as_array().expect("entries is an array");
+    // The parent's key is first in the order of the keys, and it would not
+    // change, so it stands last: after the child and the handler.
+    let listed: Vec<(&Value, &Value)> = entries
+        .iter()
+        .map(|entry| match entry["entry"].as_str() {
+            Some("atom") => (&entry["paths"][0], &entry["answer"]),
+            _ => (&entry["item"], &entry["entry"]),
+        })
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            (&json!("child"), &json!("Change")),
+            (&json!("child"), &json!("handler")),
+            (&json!("parent"), &json!("NoChange")),
+        ],
+        "{run}"
+    );
+    // Nothing would change ahead of the child, so its answer is what an
+    // apply would find.
+    assert_eq!(entries[0]["follows_a_change"], false, "{run}");
+    assert_eq!(entries[2]["kind"], Value::Null, "{run}");
+    assert_eq!(entries[2]["change"], Value::Null, "{run}");
+    assert_eq!(
+        value["counts"],
+        json!({ "atoms": 2, "would_change": 1, "unknown": 0, "handlers": 1 }),
+        "{run}"
+    );
+    assert!(
+        !project.target().join("child").exists(),
+        "nothing was made: {run}"
+    );
+}
+
+#[test]
+fn the_preview_tool_shows_a_file_s_write_as_a_diff_and_names_its_atom_as_the_plan_tree_does() {
     let project = ScratchProject::new();
     project.write_plan(&file_plan(&project, "hello\nworld\n"));
     assert!(!project.target().exists(), "nothing is at the target yet");
@@ -675,12 +881,9 @@ fn the_preview_tool_returns_the_change_of_a_plan_that_would_write_a_file_and_lea
     assert_eq!(run.code, Some(0), "{run}");
     let preview = value(&preview);
     assert_eq!(preview["cut"], Value::Null, "{run}");
-    assert_eq!(preview["epoch"], 0, "{run}");
-    assert_eq!(preview["epochs_total"], 1, "{run}");
-    assert_eq!(preview["handlers_pending"], 0, "{run}");
-    let changes = preview["changes"].as_array().expect("changes is an array");
-    assert_eq!(changes.len(), 1, "{run}");
-    let change = &changes[0];
+    let entries = preview["entries"].as_array().expect("entries is an array");
+    assert_eq!(entries.len(), 1, "{run}");
+    let entry = &entries[0];
     // The atom is named as the plan tree names it.
     let nodes = value(&tree)["nodes"].as_array().expect("nodes is an array");
     let atoms: Vec<&Value> = nodes
@@ -688,28 +891,21 @@ fn the_preview_tool_returns_the_change_of_a_plan_that_would_write_a_file_and_lea
         .filter(|node| !node["atom"].is_null())
         .collect();
     assert_eq!(atoms.len(), 1, "the plan's one atom: {run}");
-    assert_eq!(change["key"], atoms[0]["atom"]["key"], "{run}");
+    assert_eq!(entry["key"], atoms[0]["atom"]["key"], "{run}");
     assert_eq!(
-        change["key"],
+        entry["key"],
         format!("file:{}", project.target().display()),
         "{run}"
     );
-    assert_eq!(change["paths"], atoms[0]["atom"]["paths"], "{run}");
-    assert_eq!(change["paths"], json!(["hello"]), "{run}");
-    assert_eq!(
-        change["atom"],
-        format!(
-            "FileSourced({} -> {})",
-            file_source(&project),
-            project.target().display()
-        ),
-        "{run}"
-    );
-    assert_eq!(change["kind"], "Added", "{run}");
+    assert_eq!(entry["paths"], atoms[0]["atom"]["paths"], "{run}");
+    assert_eq!(entry["paths"], json!(["hello"]), "{run}");
+    assert_eq!(entry["resource_type"], "file", "{run}");
+    assert_eq!(entry["answer"], "Change", "{run}");
+    assert_eq!(entry["kind"], "Added", "{run}");
     let shown = new_file_text(&project, "hello\nworld\n");
     assert!(shown.ends_with("\n---\n+ hello\n+ world\n"), "{shown:?}");
-    assert_eq!(change["change"], shown, "{run}");
-    assert_eq!(change["shortened"], json!([]), "{run}");
+    assert_eq!(entry["change"], shown, "{run}");
+    assert_eq!(entry["shortened"], json!([]), "{run}");
 
     assert!(
         !project.target().exists(),
@@ -718,7 +914,7 @@ fn the_preview_tool_returns_the_change_of_a_plan_that_would_write_a_file_and_lea
 }
 
 #[test]
-fn the_run_the_preview_tool_started_ended_as_aborted() {
+fn the_run_the_preview_tool_started_asked_nothing_and_ended_as_succeeded() {
     let project = ScratchProject::new();
     project.write_plan(&directory_plan(&project.target()));
 
@@ -727,18 +923,21 @@ fn the_run_the_preview_tool_started_ended_as_aborted() {
     });
 
     assert_eq!(run.code, Some(0), "{run}");
-    assert_eq!(value(&result)["epoch"], 0, "the preview worked: {run}");
+    assert_eq!(
+        value(&result)["counts"]["would_change"],
+        1,
+        "the plan would change the machine: {run}"
+    );
     // What the tool read, where it read it: the final event, and the exit
-    // of a worker that was told no.
+    // of a worker that ran to its end. A run that asks is told no by the
+    // reader of its events, and ends as aborted with a worker that exits
+    // 130.
     let ended = run_ended_line(&run);
     assert!(
-        ended.contains("\"aborted\""),
-        "the final event says the run was aborted: {ended:?}"
+        ended.contains("\"succeeded\"") && ended.contains("lusid-apply exited with code 0"),
+        "{ended:?}"
     );
-    assert!(
-        ended.contains("lusid-apply exited with code 130"),
-        "the worker exited as one that was told no: {ended:?}"
-    );
+    assert!(!project.target().exists(), "nothing was made: {run}");
 }
 
 #[test]
@@ -749,87 +948,43 @@ fn the_preview_tool_says_nothing_would_change_on_a_plan_already_applied() {
     assert_eq!(applied.code, Some(0), "{applied}");
     assert!(project.target().is_dir(), "{applied}");
 
-    let (result, run) = project.mcp(&["--log", "info", "mcp"], async |client| {
+    let (result, run) = project.mcp(&["mcp"], async |client| {
         plan_preview(client, "scratch", "local").await
     });
 
     assert_eq!(run.code, Some(0), "{run}");
     let value = value(&result);
-    assert_eq!(value["changes"], json!([]), "{run}");
+    assert_eq!(
+        value["covers"],
+        "The whole plan: an answer for each of its 1 atom(s). Nothing would change. \
+         The digest and the counts are of the whole change set, \
+         whatever was cut from the list.",
+        "{run}"
+    );
+    assert_eq!(
+        value["counts"],
+        json!({ "atoms": 1, "would_change": 0, "unknown": 0, "handlers": 0 }),
+        "{run}"
+    );
+    // The plan's one atom is listed all the same, with its answer.
+    assert_eq!(
+        value["entries"],
+        json!([{
+            "entry": "atom",
+            "key": format!("directory:{}", project.target().display()),
+            "paths": ["directory"],
+            "resource_type": "directory",
+            "follows_a_change": false,
+            "answer": "NoChange",
+            "kind": null,
+            "change": null,
+            "shortened": [],
+        }]),
+        "{run}"
+    );
     assert_eq!(value["cut"], Value::Null, "{run}");
-    assert_eq!(value["epoch"], Value::Null, "{run}");
-    assert_eq!(value["epochs_total"], 1, "{run}");
-    assert_eq!(
-        value["covers"],
-        "The whole plan: every atom of every epoch was probed, 1 in all, \
-         and nothing would change.",
-        "{run}"
-    );
-    // No epoch asked, so the run ended by itself.
-    let ended = run_ended_line(&run);
-    assert!(
-        ended.contains("\"succeeded\"") && ended.contains("lusid-apply exited with code 0"),
-        "{ended:?}"
-    );
-}
-
-#[test]
-fn the_preview_tool_covers_the_first_of_two_changing_epochs_and_says_so() {
-    let project = ScratchProject::new();
-    project.write_plan(&two_epochs_plan(&project));
-
-    let (result, run) = project.mcp(&["mcp"], async |client| {
-        plan_preview(client, "scratch", "local").await
-    });
-
-    assert_eq!(run.code, Some(0), "{run}");
-    let value = value(&result);
-    assert_eq!(value["epoch"], 0, "{run}");
-    assert_eq!(value["epochs_total"], 2, "{run}");
-    let changes = value["changes"].as_array().expect("changes is an array");
-    assert_eq!(changes.len(), 1, "the first epoch's one change: {run}");
-    assert_eq!(
-        changes[0]["atom"],
-        format!("DirectoryPresent({})", project.target().display()),
-        "{run}"
-    );
-    assert_eq!(
-        value["covers"],
-        "The first changing epoch only: epoch 0 of the plan's 2, counted from 0. \
-         Every epoch before it was probed and would change nothing. \
-         No epoch after it was probed, since what it would change \
-         depends on this one being applied.",
-        "{run}"
-    );
-    assert!(!project.target().exists(), "nothing was made: {run}");
-}
-
-#[test]
-fn the_preview_tool_passes_an_epoch_that_would_change_nothing() {
-    let project = ScratchProject::new();
-    project.write_plan(&two_epochs_plan(&project));
-    // The first epoch's directory is there already.
-    fs::create_dir(project.target()).expect("make the target");
-
-    let (result, run) = project.mcp(&["mcp"], async |client| {
-        plan_preview(client, "scratch", "local").await
-    });
-
-    assert_eq!(run.code, Some(0), "{run}");
-    let value = value(&result);
-    assert_eq!(value["epoch"], 1, "{run}");
-    assert_eq!(value["epochs_total"], 2, "{run}");
-    let changes = value["changes"].as_array().expect("changes is an array");
-    assert_eq!(changes.len(), 1, "{run}");
-    assert_eq!(
-        changes[0]["atom"],
-        format!("DirectoryPresent({}/child)", project.target().display()),
-        "{run}"
-    );
-    assert!(
-        !project.target().join("child").exists(),
-        "nothing was made: {run}"
-    );
+    let digest = value["digest"].as_str().expect("the digest is a string");
+    assert!(is_a_digest(digest), "{digest:?}: {run}");
 }
 
 #[test]
@@ -887,9 +1042,9 @@ fn a_long_change_is_shortened_and_says_so() {
 
     assert_eq!(run.code, Some(0), "{run}");
     let value = value(&result);
-    assert_eq!(value["cut"], Value::Null, "the list holds its one change");
-    let change = &value["changes"][0];
-    let text = change["change"].as_str().expect("the change is text");
+    assert_eq!(value["cut"], Value::Null, "the list holds its one entry");
+    let entry = &value["entries"][0];
+    let text = entry["change"].as_str().expect("the change is text");
     let whole = new_file_text(&project, &contents);
     assert!(whole.starts_with(text), "the first of the text: {text:?}");
     let as_json = |text: &str| serde_json::to_string(text).expect("encode").len() - 2;
@@ -897,17 +1052,22 @@ fn a_long_change_is_shortened_and_says_so() {
     // A newline is two bytes of JSON, so one character more may be two.
     assert!(as_json(text) + 2 > MAX_TEXT_BYTES, "cut at the bound");
     assert_eq!(
-        change["shortened"],
+        entry["shortened"],
         json!([{ "field": "change", "bytes": whole.len() }]),
-        "the item says which text was cut, and its whole length"
+        "the entry says which text was cut, and its whole length"
     );
 }
 
 #[test]
-fn a_preview_over_the_bound_is_cut_and_says_so() {
+fn a_preview_cut_to_its_bound_says_so_and_still_carries_the_digest_of_the_whole_change_set() {
     let project = ScratchProject::new();
     let items = 400;
     project.write_plan(&directories_plan(&project, items));
+    // The change set whole, as lusid's own preview gives it.
+    let own = project.lusid(&["local", "preview", "--json"]);
+    assert_eq!(own.code, Some(0), "{own}");
+    let whole = change_set(&own);
+    assert_eq!(whole.answers().len(), items, "{own}");
 
     let (result, run) = project.mcp(&["mcp"], async |client| {
         plan_preview(client, "scratch", "local").await
@@ -915,22 +1075,31 @@ fn a_preview_over_the_bound_is_cut_and_says_so() {
 
     assert_eq!(run.code, Some(0), "{run}");
     let value = value(&result);
-    let changes = value["changes"].as_array().expect("changes is an array");
+    let entries = value["entries"].as_array().expect("entries is an array");
+    assert!(entries.len() < items, "the list was cut: {run}");
     assert_eq!(
         value["cut"],
-        json!({ "returned": changes.len(), "total": items })
+        json!({ "returned": entries.len(), "total": items })
     );
-    let bytes = |changes: &[Value]| serde_json::to_string(changes).expect("encode").len();
+    let bytes = |entries: &[Value]| serde_json::to_string(entries).expect("encode").len();
     assert!(
-        bytes(changes) <= MAX_LIST_BYTES,
+        bytes(entries) <= MAX_LIST_BYTES,
         "what is returned is within the bound"
     );
-    // The changes are in the order of their atoms, and the names are of
-    // one length, so the change left out first is no shorter than the last.
-    let like_the_next = &changes[changes.len() - 1..];
+    // The entries are in the order of their keys, and the names are of one
+    // length, so the entry left out first is no shorter than the last.
+    let like_the_next = &entries[entries.len() - 1..];
     assert!(
-        bytes(changes) + 1 + bytes(like_the_next) - 2 > MAX_LIST_BYTES,
-        "one change more would be over it"
+        bytes(entries) + 1 + bytes(like_the_next) - 2 > MAX_LIST_BYTES,
+        "one entry more would be over it"
+    );
+    // The digest and the counts are of all 400 atoms, and not of the
+    // entries the list holds.
+    assert_eq!(value["digest"], whole.digest(), "{run}");
+    assert_eq!(
+        value["counts"],
+        json!({ "atoms": items, "would_change": items, "unknown": 0, "handlers": 0 }),
+        "{run}"
     );
     assert!(!project.target().exists(), "nothing was made: {run}");
 }

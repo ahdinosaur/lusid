@@ -61,7 +61,7 @@ fn change_set_line(run: &Run) -> &str {
 
 /// Whether `digest` is written as a change set's digest is: `sha256:` and
 /// 64 hex digits.
-fn is_a_digest(digest: &str) -> bool {
+pub(crate) fn is_a_digest(digest: &str) -> bool {
     digest.strip_prefix("sha256:").is_some_and(|hex| {
         hex.len() == 64 && hex.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f'))
     })
@@ -250,7 +250,7 @@ fn a_preview_takes_no_yes() {
 /// A project that holds [`program_then_command_plan`], whose `check` item
 /// has `is_installed` as its probe. `{tool}` in it stands for the program
 /// the plan writes.
-fn program_then_command(is_installed: &str) -> ScratchProject {
+pub(crate) fn program_then_command(is_installed: &str) -> ScratchProject {
     let project = ScratchProject::where_a_program_runs();
     project.write_source("tool", TOOL);
     let tool = project.target().join("tool");
