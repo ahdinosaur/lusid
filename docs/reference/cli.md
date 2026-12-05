@@ -11,7 +11,7 @@ lusid [--config <path>] <subcommand>
 | `--config <path>` | `LUSID_CONFIG` | `./lusid.toml` | Path to the project config. |
 | `--log <level>` | `LUSID_LOG` | `error` | Log level: `error`, `warn`, `info`, `debug`, `trace`. |
 | `--secrets-dir <path>` | `LUSID_SECRETS_DIR` | `<root>/secrets` | Override the secrets directory. |
-| `--identity <path>` | `LUSID_IDENTITY` | `~/.ssh/id_ed25519` if present | SSH private key for decrypting project secrets. Required by `local apply`, `secrets cat`, `secrets edit`, `secrets rekey`; ignored by `secrets ls` and `secrets check`. |
+| `--identity <path>` | `LUSID_IDENTITY` | `~/.ssh/id_ed25519` if present | SSH private key for decrypting project secrets. Required by `local apply`, `secrets cat`, `secrets edit`, `secrets rekey`; ignored by `check`, `secrets ls` and `secrets check`. |
 | `--no-tui` | `LUSID_NO_TUI` | off | Print a plain log on stderr where the TUI would be drawn. See [Output](#output). |
 
 The TOML `log = "..."` in `lusid.toml` is overridden by `--log` / `LUSID_LOG`.
@@ -46,6 +46,84 @@ With `--json`, stdout is one JSON array and nothing else, an object per machine,
 - `remote` is `null` for a machine with no `remote` block. Otherwise its `user` and `port` are what `remote apply` uses, the defaults `root` and `22` where `lusid.toml` gives none.
 
 The array is printed on one line. A config that does not load exits `1`, with the error on stderr and nothing on stdout. So does a plan path that is not valid UTF-8, which JSON cannot hold, though the table prints it.
+
+## `check`
+
+Say whether the project's plans are sound, with no machine reached.
+
+```sh
+lusid --config ./lusid.toml check
+lusid --config ./lusid.toml check my-server
+lusid --config ./lusid.toml check --json
+```
+
+- With no machine named, the plan of every machine in `lusid.toml` is checked, in the order of their ids. With one, by its id, that machine's plan alone. An id that `lusid.toml` does not hold is refused by its name.
+- A plan is read on the machine lusid runs on, as far as a parse goes: it loads, its params and its `host-path` sources validate, its items expand to atoms, atoms of one key agree, and the epochs order. Nothing is probed.
+- No machine is reached and no worker is started, whatever the entry holds: no SSH connection, no VM, and nothing staged. So a check keeps no [record](#the-record-of-a-run).
+- What a plan reads as [`system`](./system.md#in-a-check) is what the machine's entry declares: its `hostname`, its `arch`, its `os`, and its [`user`](./lusid-toml.md#user) where it declares one. Nothing is read off the machine lusid runs on. A plan that reads `system.user` for an entry that declares no `user` has a mistake, at the read.
+- A `host-path` source is a file on the machine lusid runs on, so one that is not there yet, as a program still to be built, is a mistake.
+- No secret is decrypted, so `--identity` is not read. Nor is any directory of lusid's own: a check runs with no home set.
+- A project that declares no machine is refused, since a check of it would read no plan.
+
+Stdout holds one line for each machine, written as that machine's plan is checked:
+
+```
+[mistake] db (plan): plans/db.lusid:7:5: <error>
+[sound] web: plans/web.lusid: 12 atom(s) in 3 epoch(s)
+```
+
+- A sound plan's line holds the machine, its plan file by [its name](./lusid-toml.md#where-a-plan-file-lies), and how many atoms it reads to, in how many epochs.
+- A mistake's line holds the machine, the kind of the mistake in a word, as [the plain log](#output) has it after `run failed`, and the error. A plan error says where it is, as `<file>:<line>:<column>`, or its file alone where the error points nowhere in it.
+- It never says `no changes`: a check looks at no machine.
+
+With `--json`, stdout is one JSON object on one line, and nothing else:
+
+```json
+{
+  "sound": false,
+  "machines": [
+    {
+      "id": "db",
+      "plan": "plans/db.lusid",
+      "system": {
+        "hostname": "db-a",
+        "arch": "x86-64",
+        "os": { "type": "linux", "linux": "debian", "debian": 13 },
+        "user": { "name": "deploy", "home": "/srv/deploy", "primary_group": "deploy" }
+      },
+      "sound": false,
+      "error": {
+        "kind": "Plan",
+        "file": "plans/db.lusid",
+        "span": { "start": { "line": 7, "column": 5 }, "end": { "line": 7, "column": 12 } },
+        "message": "<error>"
+      }
+    },
+    {
+      "id": "web",
+      "plan": "plans/web.lusid",
+      "system": {
+        "hostname": "web-a",
+        "arch": "x86-64",
+        "os": { "type": "linux", "linux": "debian", "debian": 13 }
+      },
+      "sound": true,
+      "atoms": 12,
+      "epochs": 3
+    }
+  ]
+}
+```
+
+- `sound` at the top says whether every plan checked is sound.
+- `machines` holds each machine checked, in the order of their ids. `id` is its `[machines.<id>]`, and `plan` its plan file's name.
+- `system` is what the plan was given as `system`. It has no `user` for an entry that declares none.
+- A sound plan has `atoms` and `epochs`, the counts of its line.
+- A mistake has `error`, in the shape the final event of [a run's stream](#--json) gives a failed run's error: its `kind`, the fields of that kind, and its `message`. A plan error's `file` is the plan file's name and its `span` the place, each line and column counted from 1, with `span` `null` where the error points nowhere in the file.
+
+`check` exits `0` where every plan it checked is sound, and `1` where one has a mistake, with the machines named on stderr. It exits `1` with nothing on stdout where it checked nothing: a config that does not load, a machine `lusid.toml` does not hold, a project that declares no machine.
+
+A check reads the project where it is. A run in a dev VM or over SSH reads a copy of the plan file's directory alone, so a nested plan or a `host-path` source outside that directory is sound in a check and missing in that run. Such a run of a machine that has secrets also refuses a relative `host-path` among the machine's `params`, which a check takes.
 
 ## `preview <machine>` and `apply <machine>`
 
@@ -599,7 +677,7 @@ lusid's own log lines go to stderr in every mode, for every command, at the leve
 
 ### `--json`
 
-`preview <machine>` and `apply <machine>` take `--json`, and so does each `apply`, each `parse` and each `preview` of `local`, `dev` and `remote`, after the subcommand. [`machines list`](#machines-list) has a `--json` of its own, which prints a JSON array, and no other command takes one.
+`preview <machine>` and `apply <machine>` take `--json`, and so does each `apply`, each `parse` and each `preview` of `local`, `dev` and `remote`, after the subcommand. [`check`](#check) and [`machines list`](#machines-list) each have a `--json` of their own, which prints one JSON object or one JSON array, and no other command takes one.
 
 ```sh
 lusid --config ./lusid.toml preview my-server --json
@@ -660,6 +738,8 @@ A front end that drives a preview and then an apply reads three of these to pick
 | `4` | The run needs approval for a change the preview could not know. | Preview again, show that change, and apply that change set. |
 
 A dev or a remote worker runs over SSH, where lusid reads the exit status the server reports and nothing else. A server reports a command that a signal ended in a message with no exit status, so such a worker exits `1`, unless something between the server and the worker, such as a shell, turned the signal into a status of its own. A status above `255`, which no process exits with, exits `1` too.
+
+[`check`](#check) starts no worker, and exits `0` or `1`: see there.
 
 Every other failure exits `1`: a config that does not load, a machine `lusid.toml` does not hold, a machine with no `remote` that is not this one, no machine for this host, a `--change-set` file that cannot be read, a worker that cannot be started or that ends with no exit status, an SSH connection that fails or is lost, a `secrets` command that fails, an [`mcp`](#mcp) session that ends in any way but its stdin closing. So does a worker's stream that lusid refuses, in the TUI, the plain log and under `--json`: one that opens with a version lusid does not know or with none, one with a line that is no event, and one that ends with no final event though its worker exited `0`. A command line lusid cannot read exits `2`.
 

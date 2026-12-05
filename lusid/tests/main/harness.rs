@@ -120,6 +120,15 @@ plan = "./plan.lusid"
         project
     }
 
+    /// As [`new`](Self::new), with `config` as the project's `lusid.toml`,
+    /// whole: for a project whose machines are not the one the test runs
+    /// on.
+    pub fn with_config(config: &str) -> Self {
+        let project = Self::new();
+        fs::write(project.config_file(), config).expect("write lusid.toml");
+        project
+    }
+
     /// Write `plan` as the project's plan file, replacing any before it.
     pub fn write_plan(&self, plan: &str) {
         fs::write(self.plan_file(), plan).expect("write the plan file");
@@ -222,8 +231,7 @@ plan = "./{PLAN_NAME}"
     /// run's name, and the text of its record. They are kept under the
     /// state directory a run is handed, which is inside the temp dir.
     pub fn records(&self) -> Vec<(String, String)> {
-        let dir = self.dir.path().join("state").join("lusid").join("runs");
-        let mut records: Vec<(String, String)> = fs::read_dir(dir)
+        let mut records: Vec<(String, String)> = fs::read_dir(self.records_dir())
             .expect("read the records' directory")
             .map(|entry| {
                 let path = entry
@@ -240,6 +248,16 @@ plan = "./{PLAN_NAME}"
             .collect();
         records.sort();
         records
+    }
+
+    /// Whether a worker has run here: the first makes the directory its
+    /// record is kept in, and nothing else does.
+    pub fn has_records_dir(&self) -> bool {
+        self.records_dir().exists()
+    }
+
+    fn records_dir(&self) -> PathBuf {
+        self.dir.path().join("state").join("lusid").join("runs")
     }
 
     /// Run the `lusid` binary over this project with `args`, to its end.

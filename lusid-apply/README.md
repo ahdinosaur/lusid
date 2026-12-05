@@ -2,7 +2,7 @@
 
 Pipeline orchestrator. Loads a plan, builds the atom tree, schedules atoms into dependency epochs, and processes each epoch in order - probing state, computing changes, expanding operations, and executing them - streaming progress as newline-delimited JSON [`AppUpdate`](../apply-stdio)s on stdout. [`lusid`](../lusid) reads the stream: it renders it as a TUI or a plain log, or under `--json` passes it on to a program as its own stdout.
 
-Shipped as both a library (`lusid_apply::apply`) and a binary (`lusid-apply`). Entry point: `src/lib.rs::apply()`.
+Shipped as both a library (`lusid_apply::apply`) and a binary (`lusid-apply`). Entry point: `src/lib.rs::apply()`. The library has a second entry, [`check`](#check), which reads a plan and is no run.
 
 ## Pipeline
 
@@ -32,6 +32,16 @@ Within each epoch, [`Operation::merge`] coalesces like-typed operations (e.g. mu
 - **Beside other flags.** `--preview` is refused beside `--yes`, which has nothing to answer, and beside `--parse-only`.
 
 A preview applies nothing, so a probe must write nothing a plan manages. One probe is no free read: a `@resource/command` item's probe runs the plan's own `is_installed`, and lusid cannot know what that command does. Write an `is_installed` that only reads.
+
+## Check
+
+`lusid_apply::check` (`src/check.rs`) is steps 1 to 4 of the pipeline and nothing after: the plan loads, its params and its `host-path` sources validate, its items expand to atoms, atoms of one key agree, and the epochs order. [`lusid check`](../docs/reference/cli.md#check) calls it in its own process, for a machine it does not reach.
+
+- **It is no run.** It writes no stream, keeps no [record](#the-record) and probes nothing. The binary has no flag for it: `--parse-only` is the run that stops at the same place, on the machine, and keeps its record.
+- **The system is the caller's.** A run reads its `System` off the machine it runs on. A check is handed one. It reads no fact about this machine, and no part of its environment: only the files the plan names, which are the project's, and a `host-path` source wherever its path leads. A system with no user gives the plan no `system.user`, and a read of it is a plan error at the read.
+- **No secret is read.** A file sourced from under the secrets directory is marked as one, as in a run.
+- **What it returns.** For a sound plan, how many atoms it reads to and in how many epochs. For a mistake, the error as a failed run's final event holds it, a plan error with its file's name and its place: the same mapping, `error_ending` in `src/lib.rs`.
+- **One road.** A run and a check read a plan through one function, `read_plan` in `src/lib.rs`. A run hands it `emit`, so each event of the plan goes on the stream, and a check drops them.
 
 ## A selection
 

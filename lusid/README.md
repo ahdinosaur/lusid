@@ -5,6 +5,7 @@ User-facing CLI. Reads `lusid.toml`, spawns the [`lusid-apply`](../lusid-apply) 
 ## Subcommands
 
 - `machines list` - table of machines from `lusid.toml`, or a JSON array under `--json`.
+- `check [<machine>]` - say whether each machine's plan is sound, or one machine's, with no machine reached. The plan is read in this process, as far as a parse goes, with the `hostname`, `arch`, `os` and `user` its entry declares as its `system`. A line for each machine on stdout, or one JSON object under `--json`, and exit `1` where a plan has a mistake.
 - `preview <machine>` and `apply <machine>` - the verb, then the machine's id. How the machine is reached is read from its entry: over SSH where the entry has a `remote`, and on this machine where it has none. `--dev` rehearses in the machine's dev VM in place of it. Each takes `--select <name>` and `--json`, and `apply` takes `--yes` and `--change-set <file>` too.
 - `local apply` - apply locally; matches the entry whose `hostname` is `$(hostname)`.
 - `dev {apply,ssh} --machine <id>` - bring up a QEMU VM via [`lusid-vm`](../vm), then apply or shell into it.
@@ -20,6 +21,8 @@ User-facing CLI. Reads `lusid.toml`, spawns the [`lusid-apply`](../lusid-apply) 
 lusid CLI ──spawn──> lusid-apply ──stdout: AppUpdate JSON──> TUI (ratatui)
                                  ──stderr: text lines ─────> stderr pane
 ```
+
+`check` is the one command that starts no worker: it calls [`lusid_apply::check`](../lusid-apply/README.md#check) in this process ([`src/check.rs`](./src/check.rs)), which reads a plan and writes no stream.
 
 `lusid-apply` ships the structured domain types ([`ResourceParams`](../resource), [`Resource`](../resource), [`Operation`](../operation), …) on the wire; the TUI folds them into [`AppView`](../apply-stdio) and lowers them to ratatui text through [`lusid-render`](../render).
 

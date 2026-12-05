@@ -3,7 +3,7 @@
 use displaydoc::Display;
 use lusid_params::innermost_span;
 use lusid_system::System;
-use rimu::{ErrorReport, SourceId, Span, Spanned, Value, call};
+use rimu::{ErrorReport, SerdeValue, SourceId, Span, Spanned, Value, call};
 use rimu_interop::{FromRimu, to_rimu};
 use thiserror::Error;
 
@@ -17,6 +17,12 @@ pub enum EvalError {
     /// Calling setup function failed: {0}
     RimuCall(#[from] Box<rimu::EvalError>),
 
+    /// The plan reads `system.user`, and no user is declared for the machine: its entry in `lusid.toml` has no `user`
+    NoUser {
+        /// Where the plan reads it.
+        span: Span,
+    },
+
     /// Setup returned a non-list value
     ReturnedNotList,
 
@@ -29,6 +35,7 @@ impl EvalError {
     pub fn span(&self) -> Option<Span> {
         match self {
             Self::RimuCall(error) => Some(rimu_eval_error_span(error)),
+            Self::NoUser { span } => Some(span.clone()),
             Self::InvalidPlanItem(error) => Some(innermost_span(error, IntoPlanItemError::span)),
             Self::System(_) | Self::ReturnedNotList => None,
         }
@@ -38,6 +45,19 @@ impl EvalError {
 /// The span rimu reports one of its evaluation errors at.
 pub(crate) fn rimu_eval_error_span(error: &rimu::EvalError) -> Span {
     ErrorReport::from(error.clone()).span
+}
+
+/// Whether `error` is a read of `user` from `system`, which holds none: the
+/// key that was not found is `user`, and the object it was read from is the
+/// system the plan was handed, `system_value`, wherever the plan passed it
+/// on to. Rimu's own error for it dumps the object and names no remedy.
+fn reads_no_user(system: &System, system_value: &Spanned<Value>, error: &rimu::EvalError) -> bool {
+    let rimu::EvalError::KeyNotFound { key, object, .. } = error else {
+        return false;
+    };
+    system.user.is_none()
+        && key == "user"
+        && SerdeValue::Object((**object).clone()) == SerdeValue::from(system_value.inner().clone())
 }
 
 /// Call the plan's `setup` function with `(params, system)` and parse its returned list
@@ -70,7 +90,15 @@ pub(crate) fn evaluate(
         Some(params_value) => vec![params_value, system_value],
     };
 
-    let result = call(setup_span, setup.0, &args).map_err(Box::new)?;
+    let result = call(setup_span, setup.0, &args).map_err(|error| {
+        if reads_no_user(system, &args[1], &error) {
+            EvalError::NoUser {
+                span: rimu_eval_error_span(&error),
+            }
+        } else {
+            EvalError::RimuCall(Box::new(error))
+        }
+    })?;
     let (result, _result_span) = result.take();
 
     let Value::List(items) = result else {

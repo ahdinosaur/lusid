@@ -4,6 +4,7 @@ version = "0.2.0"
 edition = "2024"
 
 [dependencies]
+lusid-apply = { path = "../lusid-apply", version = "0.2" }
 lusid-apply-stdio = { path = "../apply-stdio", version = "0.2" }
 lusid-cmd = { path = "../cmd", version = "0.2" }
 lusid-ctx = { path = "../ctx", version = "0.2" }

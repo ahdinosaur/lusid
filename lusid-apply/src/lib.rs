@@ -1,5 +1,5 @@
 //! Pipeline orchestrator. Public surface: [`apply`], [`ApplyOptions`],
-//! [`Mode`] and [`Approval`].
+//! [`Mode`] and [`Approval`], and [`check`], which reads a plan with no run.
 //! See the crate README for the phase-by-phase pipeline.
 //!
 //! Once a plan is a tree of atoms in epochs, the run is a core and a
@@ -59,11 +59,13 @@ use tracing::{debug, info, warn};
 
 use crate::approval::Approved;
 pub use crate::approval::OtherPlan;
+pub use crate::check::{CheckOptions, Sound, check};
 use crate::record::Record;
 pub use crate::record::{RECORDS_KEPT, RecordError};
 use crate::run::{Effect, Ending, Input, Probe, Run, Writes};
 
 mod approval;
+mod check;
 mod record;
 mod run;
 
@@ -664,14 +666,22 @@ fn run_ending(
     plan_id: &PlanId,
     read_source: impl Fn(&str) -> Option<String>,
 ) -> RunEnding {
-    let error = match result {
-        Ok(had_changes) => {
-            return RunEnding::Succeeded {
-                had_changes: *had_changes,
-            };
-        }
-        Err(error) => error,
-    };
+    match result {
+        Ok(had_changes) => RunEnding::Succeeded {
+            had_changes: *had_changes,
+        },
+        Err(error) => error_ending(error, root, plan_id, read_source),
+    }
+}
+
+/// How a run that `error` ended is said to have ended, as [`run_ending`]
+/// says it of a run that returned the error.
+fn error_ending(
+    error: &ApplyError,
+    root: &Path,
+    plan_id: &PlanId,
+    read_source: impl Fn(&str) -> Option<String>,
+) -> RunEnding {
     let kind = match error {
         ApplyError::AbortedByUser { resource_epoch, .. } => {
             return RunEnding::Aborted {
@@ -870,16 +880,8 @@ async fn run(
     // an identity is supplied - without one, there's no key to decrypt with
     // so the directory's existence is irrelevant.
     let secrets_dir = secrets_dir.unwrap_or_else(|| root_path.join("secrets"));
-    // The is_secret tag on file resources compares against this dir by
-    // lexical prefix, so both sides must be spelled by one rule: absolute,
-    // and by the text alone, as a file's source is. Following a symlink
-    // here would spell the two apart for a project reached through one,
-    // and void redaction with no word of it. A path that cannot be made
-    // absolute is an empty one, which holds no file.
-    let secrets_dir_for_mark = match std::path::absolute(&secrets_dir) {
-        Ok(dir) => resolve_by_text(&dir).map_err(ApplyError::SecretsDir)?,
-        Err(_) => secrets_dir.clone(),
-    };
+    let secrets_dir_for_mark =
+        secrets_dir_for_mark(&secrets_dir).map_err(ApplyError::SecretsDir)?;
     // Built alongside `Secrets` so it can be cloned into per-operation
     // stdout/stderr scrubbing below. Holds `Arc` clones of the plaintexts,
     // so constructing it here and then moving `secrets` into `ctx` is safe.
@@ -887,136 +889,24 @@ async fn run(
     let redactor: Redactor = secrets.redactor();
     ctx.set_secrets(secrets);
 
-    info!(plan = %plan_id, "using plan");
-
-    let param_values = match params_json {
-        None => {
-            info!("no parameters provided");
-            None
-        }
-        Some(json) => {
-            let value: serde_json::Value =
-                serde_json::from_str(&json).map_err(ApplyError::JsonParameters)?;
-            let value = to_rimu(value, SourceId::empty())?;
-            Some(value)
-        }
-    };
-
-    // Fallback root path for resolving relative `host-path` strings that
-    // arrive without a real source span - i.e. CLI-supplied `--params`.
-    // Anchoring on the project root means a `--params '{"src": "./foo"}'`
-    // invocation resolves "./foo" relative to the directory the user thinks of
-    // as their project root, not the CWD lusid-apply happens to run from.
-    //
-    // In guest mode we refuse that fallback: the root on this target holds
-    // the plan's directory alone, staged there, so synthesising a path
-    // under it would surface as a confusing "host-path not found"
-    // downstream. See
-    // `ParamsContext::forbid_cli_relative_host_paths` for the TODO on
-    // future upload+rewrite support.
-    let params_ctx = if guest_mode {
-        ParamsContext::new(root_path.clone()).forbid_cli_relative_host_paths()
-    } else {
-        ParamsContext::new(root_path.clone())
-    };
-
-    // Parse + evaluate to a tree of resource params.
-    let resource_params = plan(plan_id, param_values, &params_ctx, &mut store, &system).await?;
-    debug!("Resource params: {resource_params:?}");
-    emit(AppUpdate::ResourceParams {
-        resource_params: resource_params.clone(),
-    })
+    let PlanRead {
+        atoms,
+        requires,
+        atom_epochs,
+    } = read_plan(
+        PlanSource {
+            root_path: &root_path,
+            plan_id,
+            params_json,
+            guest_mode,
+            secrets_dir: &secrets_dir_for_mark,
+            system: &system,
+        },
+        &mut store,
+        emit,
+    )
     .await?;
-    let resource_params_flat = FlatTree::from(resource_params);
-
-    // Validate `host-path` sources up front so a typo doesn't surface as a
-    // confusing apply-time symlink/copy failure. Only `@resource/file` and
-    // `@resource/directory` "sourced" / "linked" variants currently have a
-    // host-path source to validate; everything else is a no-op. The probes
-    // are independent `lstat`/`stat` calls, so we fan them out - on a
-    // network filesystem a serial walk would multiply round-trips by the
-    // leaf count.
-    let validations = resource_params_flat
-        .leaves()
-        .map(|params| params.validate_host_paths());
-    futures_util::future::try_join_all(validations).await?;
-
-    // Post-validation preparation. Today only `@resource/podman` compose
-    // variants do work here (reading the compose files to compute the
-    // declared config hash). Other variants pass through. We thread this in
-    // owned-self form via `map_result_async` so the hash lands on the
-    // ResourceParams before `resources()` expansion sees them.
-    let resource_params_flat = resource_params_flat
-        .map_result_async(
-            |params| async move { params.prepare().await.map_err(ApplyError::ResourcePrepare) },
-            |_idx| async { Ok::<(), ApplyError>(()) },
-            |_idx, _node| async { Ok::<(), ApplyError>(()) },
-        )
-        .await?;
-
-    // Expand each ResourceParams into a tree of Resource atoms. Hand the
-    // resolved secrets dir down so file sources rooted under it are tagged
-    // `is_secret` and downstream state/change ship redacted Content.
-    let secrets_dir_ref = secrets_dir_for_mark.as_path();
-    let resources = resource_params_flat
-        .map_tree(
-            |node, meta| {
-                let path = meta
-                    .item_path()
-                    .expect("every leaf of a planned tree is a plan item")
-                    .clone();
-                let atoms = map_plan_subitems(SubItemScope::Atoms(path), node, |n| {
-                    n.resources(secrets_dir_ref)
-                });
-                PlanTree::branch(meta, atoms)
-            },
-            |_index, _tree| async { Ok::<(), ApplyError>(()) },
-        )
-        .await?;
-    let atoms_nested: PlanTree<Resource> = resources.into();
-    debug!("Atoms tree: {atoms_nested:?}");
-
-    // Two items that manage one thing must agree on it, and what they
-    // agree on is one atom, probed once and changed once. Merged before
-    // the tree is sent and the epochs are computed, so before any probe.
-    // From here on a key names one atom, and an arena index is one of the
-    // merged tree.
-    let atoms: PlanTree<Atom> = merge_atoms(&atoms_nested)?;
-
-    emit(AppUpdate::ResourcesStart {}).await?;
-    emit(AppUpdate::ResourcesNode {
-        tree: atoms.clone(),
-    })
-    .await?;
-    emit(AppUpdate::ResourcesComplete {}).await?;
-
-    // Tag each leaf with its arena index, so that an epoch holds
-    // `(arena_index, atom)` pairs. `enumerate_atoms` numbers the leaves as
-    // `FlatTree::from` does, which is how the core holds the tree. The
-    // index is the core's address for an atom and goes on no event: the
-    // stream names an atom by its key.
-    let indexed_atoms: PlanTree<(usize, Atom)> = enumerate_atoms(atoms.clone());
-    // What each atom requires directly, by the same edges as the epochs.
-    // A preview reads it to tell an atom that cannot be probed yet from
-    // one whose probe has failed.
-    let requires: HashMap<usize, BTreeSet<usize>> = compute_requirements(
-        indexed_atoms
-            .clone()
-            .map(|(index, _)| index)
-            .map_meta(PlanMeta::to_causality),
-    )?
-    .into_iter()
-    .map(|(atom, required)| (atom, required.into_iter().collect()))
-    .collect();
-    let atom_epochs = compute_epochs(indexed_atoms.map(Some).map_meta(PlanMeta::to_causality))?;
     let epochs_count = atom_epochs.len();
-    info!(epochs = epochs_count, "scheduled resource epochs");
-
-    emit(AppUpdate::PipelineInfo {
-        resource_epochs_total: epochs_count,
-        atom_epoch: build_atom_epoch_map(&atom_epochs),
-    })
-    .await?;
     let atom_epochs: Vec<Vec<(usize, Resource)>> = atom_epochs
         .into_iter()
         .map(|atoms| {
@@ -1143,6 +1033,215 @@ async fn run(
             })
         }
     }
+}
+
+/// The directory a file's secret mark is compared with, from the secrets
+/// directory a run was given.
+///
+/// The is_secret tag on file resources compares against this dir by
+/// lexical prefix, so both sides must be spelled by one rule: absolute,
+/// and by the text alone, as a file's source is. Following a symlink
+/// here would spell the two apart for a project reached through one,
+/// and void redaction with no word of it. A path that cannot be made
+/// absolute is an empty one, which holds no file.
+fn secrets_dir_for_mark(secrets_dir: &Path) -> Result<PathBuf, DotDotAfterSymlink> {
+    match std::path::absolute(secrets_dir) {
+        Ok(dir) => resolve_by_text(&dir),
+        Err(_) => Ok(secrets_dir.to_path_buf()),
+    }
+}
+
+/// What a plan is read from.
+struct PlanSource<'a> {
+    /// The project's directory as this machine holds it.
+    root_path: &'a Path,
+
+    /// The plan file, by its name in the project.
+    plan_id: PlanId,
+
+    params_json: Option<String>,
+
+    /// Whether the project's directory is a copy staged for this run,
+    /// which holds the plan's directory alone: see `params_ctx` in
+    /// [`read_plan`].
+    guest_mode: bool,
+
+    /// The secrets directory, spelled as [`secrets_dir_for_mark`] spells
+    /// it. No secret is read: a file sourced from under it is marked.
+    secrets_dir: &'a Path,
+
+    /// What the plan is given as `system`.
+    system: &'a System,
+}
+
+/// A plan as far as reading it goes: its tree of atoms, each key one atom,
+/// what each atom requires directly, and the atoms in their epochs. An
+/// atom is held with its index in the tree, as [`enumerate_atoms`] numbers
+/// it.
+struct PlanRead {
+    atoms: PlanTree<Atom>,
+    requires: HashMap<usize, BTreeSet<usize>>,
+    atom_epochs: Vec<Vec<(usize, Atom)>>,
+}
+
+/// Read a plan as far as a parse goes: load and evaluate it, validate its
+/// params and its `host-path` sources, expand its items to atoms, hold
+/// that atoms of one key agree and make one atom of them, and order the
+/// epochs. No machine is probed, and nothing is read of the machine this
+/// runs on but the files the plan names, the project's and a `host-path`
+/// source wherever its path leads: `system` is the caller's to give.
+///
+/// `send` is handed each event of it as it is ready: `ResourceParams`,
+/// `ResourcesStart`, `ResourcesNode`, `ResourcesComplete` and
+/// `PipelineInfo`. A run sends them on its stream ([`emit`]), and a check
+/// drops them.
+async fn read_plan(
+    source: PlanSource<'_>,
+    store: &mut Store,
+    mut send: impl AsyncFnMut(AppUpdate) -> Result<(), ApplyError>,
+) -> Result<PlanRead, ApplyError> {
+    let PlanSource {
+        root_path,
+        plan_id,
+        params_json,
+        guest_mode,
+        secrets_dir,
+        system,
+    } = source;
+
+    info!(plan = %plan_id, "using plan");
+
+    let param_values = match params_json {
+        None => {
+            info!("no parameters provided");
+            None
+        }
+        Some(json) => {
+            let value: serde_json::Value =
+                serde_json::from_str(&json).map_err(ApplyError::JsonParameters)?;
+            let value = to_rimu(value, SourceId::empty())?;
+            Some(value)
+        }
+    };
+
+    // Fallback root path for resolving relative `host-path` strings that
+    // arrive without a real source span - i.e. CLI-supplied `--params`.
+    // Anchoring on the project root means a `--params '{"src": "./foo"}'`
+    // invocation resolves "./foo" relative to the directory the user thinks of
+    // as their project root, not the CWD lusid-apply happens to run from.
+    //
+    // In guest mode we refuse that fallback: the root on this target holds
+    // the plan's directory alone, staged there, so synthesizing a path
+    // under it would surface as a confusing "host-path not found"
+    // downstream. See
+    // `ParamsContext::forbid_cli_relative_host_paths` for the TODO on
+    // future upload+rewrite support.
+    let params_ctx = if guest_mode {
+        ParamsContext::new(root_path).forbid_cli_relative_host_paths()
+    } else {
+        ParamsContext::new(root_path)
+    };
+
+    // Parse + evaluate to a tree of resource params.
+    let resource_params = plan(plan_id, param_values, &params_ctx, store, system).await?;
+    debug!("Resource params: {resource_params:?}");
+    send(AppUpdate::ResourceParams {
+        resource_params: resource_params.clone(),
+    })
+    .await?;
+    let resource_params_flat = FlatTree::from(resource_params);
+
+    // Validate `host-path` sources up front so a typo doesn't surface as a
+    // confusing apply-time symlink/copy failure. Only `@resource/file` and
+    // `@resource/directory` "sourced" / "linked" variants currently have a
+    // host-path source to validate; everything else is a no-op. The probes
+    // are independent `lstat`/`stat` calls, so we fan them out - on a
+    // network filesystem a serial walk would multiply round-trips by the
+    // leaf count.
+    let validations = resource_params_flat
+        .leaves()
+        .map(|params| params.validate_host_paths());
+    futures_util::future::try_join_all(validations).await?;
+
+    // Post-validation preparation. Today only `@resource/podman` compose
+    // variants do work here (reading the compose files to compute the
+    // declared config hash). Other variants pass through. We thread this in
+    // owned-self form via `map_result_async` so the hash lands on the
+    // ResourceParams before `resources()` expansion sees them.
+    let resource_params_flat = resource_params_flat
+        .map_result_async(
+            |params| async move { params.prepare().await.map_err(ApplyError::ResourcePrepare) },
+            |_idx| async { Ok::<(), ApplyError>(()) },
+            |_idx, _node| async { Ok::<(), ApplyError>(()) },
+        )
+        .await?;
+
+    // Expand each ResourceParams into a tree of Resource atoms. Hand the
+    // resolved secrets dir down so file sources rooted under it are tagged
+    // `is_secret` and downstream state/change ship redacted Content.
+    let resources = resource_params_flat
+        .map_tree(
+            |node, meta| {
+                let path = meta
+                    .item_path()
+                    .expect("every leaf of a planned tree is a plan item")
+                    .clone();
+                let atoms = map_plan_subitems(SubItemScope::Atoms(path), node, |n| {
+                    n.resources(secrets_dir)
+                });
+                PlanTree::branch(meta, atoms)
+            },
+            |_index, _tree| async { Ok::<(), ApplyError>(()) },
+        )
+        .await?;
+    let atoms_nested: PlanTree<Resource> = resources.into();
+    debug!("Atoms tree: {atoms_nested:?}");
+
+    // Two items that manage one thing must agree on it, and what they
+    // agree on is one atom, probed once and changed once. Merged before
+    // the tree is sent and the epochs are computed, so before any probe.
+    // From here on a key names one atom, and an arena index is one of the
+    // merged tree.
+    let atoms: PlanTree<Atom> = merge_atoms(&atoms_nested)?;
+
+    send(AppUpdate::ResourcesStart {}).await?;
+    send(AppUpdate::ResourcesNode {
+        tree: atoms.clone(),
+    })
+    .await?;
+    send(AppUpdate::ResourcesComplete {}).await?;
+
+    // Tag each leaf with its arena index, so that an epoch holds
+    // `(arena_index, atom)` pairs. `enumerate_atoms` numbers the leaves as
+    // `FlatTree::from` does, which is how the core holds the tree. The
+    // index is the core's address for an atom and goes on no event: the
+    // stream names an atom by its key.
+    let indexed_atoms: PlanTree<(usize, Atom)> = enumerate_atoms(atoms.clone());
+    // What each atom requires directly, by the same edges as the epochs.
+    // A preview reads it to tell an atom that cannot be probed yet from
+    // one whose probe has failed.
+    let requires: HashMap<usize, BTreeSet<usize>> = compute_requirements(
+        indexed_atoms
+            .clone()
+            .map(|(index, _)| index)
+            .map_meta(PlanMeta::to_causality),
+    )?
+    .into_iter()
+    .map(|(atom, required)| (atom, required.into_iter().collect()))
+    .collect();
+    let atom_epochs = compute_epochs(indexed_atoms.map(Some).map_meta(PlanMeta::to_causality))?;
+    info!(epochs = atom_epochs.len(), "scheduled resource epochs");
+
+    send(AppUpdate::PipelineInfo {
+        resource_epochs_total: atom_epochs.len(),
+        atom_epoch: build_atom_epoch_map(&atom_epochs),
+    })
+    .await?;
+    Ok(PlanRead {
+        atoms,
+        requires,
+        atom_epochs,
+    })
 }
 
 /// The part of `atoms` that the names of `selection` cover, by the edges
@@ -2172,11 +2271,11 @@ mod tests {
                 hostname: Hostname::from("scratch".to_string()),
                 arch: Arch::X86_64,
                 os: Os::Linux(Linux::Debian { version: 13 }),
-                user: User {
+                user: Some(User {
                     name: "scratch".into(),
                     home: "/home/scratch".into(),
                     primary_group: "scratch".into(),
-                },
+                }),
             };
             let error = plan(
                 plan_id.clone(),

@@ -1,6 +1,6 @@
 # Quickstart
 
-A minimal end-to-end walkthrough: write a plan, apply it locally.
+A minimal end-to-end walkthrough: write a plan, check it, apply it locally.
 
 This assumes you've finished [Installation](./installation.md) and have `lusid` on your PATH.
 
@@ -43,7 +43,23 @@ setup: (params, system) =>
 
 This says: ensure `curl`, `git`, and `htop` are installed via `apt`. Plans are written in [Rimu](https://rimu.dev) - a small expression language. The `setup` function returns a list of items.
 
-## 4. Apply
+## 4. Check
+
+```sh
+lusid --config ./lusid.toml check
+```
+
+```
+[sound] dev: dev.lusid: 3 atom(s) in 1 epoch(s)
+```
+
+`check` reads the plan where you are and reaches no machine, so it works before the box exists. A mistake in the plan exits `1` with the plan file, the line and the column:
+
+```
+[mistake] dev (plan): dev.lusid:5:5: ...
+```
+
+## 5. Apply
 
 ```sh
 lusid --config ./lusid.toml local apply
@@ -51,7 +67,7 @@ lusid --config ./lusid.toml local apply
 
 You'll see a live TUI showing each phase: planning, observing current state, computing changes, and running the apt install. On a fresh machine this installs the packages; on a machine that already has them it prints "no changes" and exits.
 
-## 5. Re-apply
+## 6. Re-apply
 
 ```sh
 lusid --config ./lusid.toml local apply

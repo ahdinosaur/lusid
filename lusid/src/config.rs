@@ -232,6 +232,7 @@ impl Config {
                     hostname,
                     arch,
                     os,
+                    user: _,
                     vm: _,
                     remote,
                 } = machine;

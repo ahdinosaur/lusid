@@ -1,0 +1,477 @@
+//! `lusid check`: whether a project's plans are sound, read on the machine
+//! `lusid` runs on, with no machine reached. What stands in for a machine
+//! is what its entry in `lusid.toml` declares.
+//!
+//! Every project here but one declares machines that are not the one the
+//! test runs on: another hostname, another architecture and another OS,
+//! and a `remote` whose host does not resolve.
+
+use std::fs;
+
+use serde_json::{Value, json};
+
+use lusid_system::{Arch, Hostname};
+
+use crate::harness::{MACHINE, PLAN_NAME, Run, ScratchProject, directory_plan};
+
+/// The id of the machine of [`elsewhere`].
+const ELSEWHERE: &str = "elsewhere";
+
+/// A hostname that is no machine's the tests run on.
+const ANOTHER_HOSTNAME: &str = "lusid-test-another-machine";
+
+/// An SSH host that does not resolve: no name under `.invalid` does.
+const NO_SUCH_HOST: &str = "lusid-test-no-such-host.invalid";
+
+/// The login of every entry's `remote`, which is no user a plan reads.
+const LOGIN: &str = "lusid-test-login";
+
+/// An architecture that is not this machine's.
+fn another_arch() -> Arch {
+    match Arch::get() {
+        Arch::X86_64 => Arch::Aarch64,
+        Arch::Aarch64 => Arch::X86_64,
+    }
+}
+
+/// A Linux that is not this machine's.
+struct AnotherOs {
+    /// As `lusid.toml` writes an `os`.
+    toml: &'static str,
+    /// As a plan reads `system.os.linux`.
+    linux: &'static str,
+    /// As `check --json` writes it.
+    json: Value,
+}
+
+fn another_os() -> AnotherOs {
+    let release = fs::read_to_string("/etc/os-release").expect("read this machine's os-release");
+    let is_arch = release
+        .lines()
+        .any(|line| matches!(line.trim(), "ID=arch" | "ID=\"arch\""));
+    if is_arch {
+        AnotherOs {
+            toml: r#"{ type = "linux", linux = "debian", debian = 13 }"#,
+            linux: "debian",
+            json: json!({ "type": "linux", "linux": "debian", "debian": 13 }),
+        }
+    } else {
+        AnotherOs {
+            toml: r#"{ type = "linux", linux = "arch" }"#,
+            linux: "arch",
+            json: json!({ "type": "linux", "linux": "arch" }),
+        }
+    }
+}
+
+/// The entry of the machine `id` whose plan file is `plan`: a machine that
+/// is not the test's own, with the lines of `keys` as its further keys.
+fn entry(id: &str, plan: &str, keys: &str) -> String {
+    format!(
+        r#"[machines.{id}]
+hostname = "{ANOTHER_HOSTNAME}"
+arch = "{arch}"
+os = {os}
+plan = "./{plan}"
+remote = {{ host = "{NO_SUCH_HOST}", user = "{LOGIN}" }}
+{keys}
+"#,
+        arch = another_arch(),
+        os = another_os().toml,
+    )
+}
+
+/// A project whose one machine, [`ELSEWHERE`], is not the test's own.
+fn elsewhere(keys: &str) -> ScratchProject {
+    ScratchProject::with_config(&entry(ELSEWHERE, PLAN_NAME, keys))
+}
+
+/// What `check --json` writes as the `system` of an [`entry`] that
+/// declares no user.
+fn declared_system() -> Value {
+    json!({
+        "hostname": ANOTHER_HOSTNAME,
+        "arch": another_arch().to_string(),
+        "os": another_os().json,
+    })
+}
+
+/// A plan file that does not parse: line 4 holds a second `=>`, at columns
+/// 28 and 29.
+const MISTAKEN_PLAN: &str = r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) => =>
+  - 1
+"#;
+
+/// Hold that `run` started no worker, here or on a machine. A worker is
+/// written into lusid's cache before it is started anywhere, it keeps a
+/// record of its run, and a connection to a host that does not resolve
+/// fails by the host's name.
+fn assert_no_worker_was_started(project: &ScratchProject, run: &Run) {
+    let cached: Vec<_> = fs::read_dir(project.cache())
+        .expect("read the cache")
+        .map(|entry| entry.expect("read an entry of the cache").path())
+        .collect();
+    assert!(cached.is_empty(), "the cache holds {cached:?}: {run}");
+    assert!(!project.has_records_dir(), "a worker kept a record: {run}");
+    assert!(!run.stderr.contains(NO_SUCH_HOST), "{run}");
+    assert!(!run.stdout.contains(NO_SUCH_HOST), "{run}");
+}
+
+#[test]
+fn check_of_a_plan_with_a_mistake_exits_non_zero_and_names_the_plan_file_and_the_line_with_no_machine_reached()
+ {
+    let project = elsewhere("");
+    project.write_plan(MISTAKEN_PLAN);
+
+    let run = project.lusid(&["check"]);
+
+    assert_eq!(run.code, Some(1), "{run}");
+    let lines: Vec<&str> = run.stdout.lines().collect();
+    assert_eq!(lines.len(), 1, "one line for the one machine: {run}");
+    let place = format!("[mistake] {ELSEWHERE} (plan): {PLAN_NAME}:4:28: ");
+    assert!(lines[0].starts_with(&place), "{run}");
+    // The one machine is not this one, and its host does not resolve.
+    assert_no_worker_was_started(&project, &run);
+}
+
+#[test]
+fn a_sound_plan_exits_0_and_is_read_with_the_hostname_the_arch_and_the_os_its_entry_declares() {
+    let project = elsewhere("");
+    // The source is named for what the plan reads of `system`, and a
+    // `host-path` source has to be there for the plan to be sound.
+    project.write_plan(
+        r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/file"
+    id: "facts"
+    params:
+      state: "sourced"
+      source: "./" + system.hostname + "." + system.arch + "." + system.os.linux
+      path: "/etc/lusid-test-facts"
+"#,
+    );
+    let declared = format!(
+        "{ANOTHER_HOSTNAME}.{}.{}",
+        another_arch(),
+        another_os().linux
+    );
+    project.write_source(&declared, "facts\n");
+
+    let run = project.lusid(&["check"]);
+
+    assert_eq!(run.code, Some(0), "{run}");
+    assert_eq!(
+        run.stdout,
+        format!("[sound] {ELSEWHERE}: {PLAN_NAME}: 1 atom(s) in 1 epoch(s)\n"),
+        "{run}"
+    );
+    assert_no_worker_was_started(&project, &run);
+
+    // The file named for the entry's values is what makes the plan sound:
+    // without it the same check finds the source missing.
+    fs::remove_file(project.project_dir().join(&declared)).expect("remove the source");
+    let run = project.lusid(&["check"]);
+    assert_eq!(run.code, Some(1), "{run}");
+    let missing = format!("[mistake] {ELSEWHERE} (host-path): ");
+    assert!(run.stdout.starts_with(&missing), "{run}");
+    assert!(run.stdout.contains(&declared), "{run}");
+}
+
+/// A plan that reads each field of the user: its source is named for all
+/// three, and its path is under the home. The read of `system.user` on
+/// line 9 starts at column 27.
+const READS_THE_USER: &str = r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/file"
+    id: "motd"
+    params:
+      state: "sourced"
+      source: "./users" + system.user.home + "/" + system.user.name + "." + system.user.primary_group
+      path: system.user.home + "/.motd"
+"#;
+
+#[test]
+fn a_plan_that_reads_the_user_is_given_the_user_its_entry_declares() {
+    let project = elsewhere(
+        r#"user = { name = "lusid-test-user", home = "/home/lusid-test-user", primary_group = "lusid-test-group" }"#,
+    );
+    project.write_plan(READS_THE_USER);
+    let declared = "users/home/lusid-test-user/lusid-test-user.lusid-test-group";
+    project.write_at(declared, "motd\n");
+
+    let run = project.lusid(&["check"]);
+
+    assert_eq!(run.code, Some(0), "{run}");
+    assert_eq!(
+        run.stdout,
+        format!("[sound] {ELSEWHERE}: {PLAN_NAME}: 1 atom(s) in 1 epoch(s)\n"),
+        "{run}"
+    );
+
+    // Sound by the declared user alone: without the file named for it
+    // the source is missing.
+    fs::remove_file(project.project_dir().join(declared)).expect("remove the source");
+    let run = project.lusid(&["check"]);
+    assert_eq!(run.code, Some(1), "{run}");
+    assert!(run.stdout.contains(declared), "{run}");
+}
+
+#[test]
+fn a_plan_that_reads_the_user_of_an_entry_that_declares_none_is_a_mistake_at_the_read() {
+    // The entry's `remote` has a login, and the test runs as a user: a
+    // plan is given neither.
+    let project = elsewhere("");
+    project.write_plan(READS_THE_USER);
+
+    let run = project.lusid(&["check"]);
+
+    assert_eq!(run.code, Some(1), "{run}");
+    let place = format!("[mistake] {ELSEWHERE} (plan): {PLAN_NAME}:9:27: ");
+    assert!(run.stdout.starts_with(&place), "{run}");
+    assert!(
+        run.stdout
+            .contains("reads `system.user`, and no user is declared for the machine"),
+        "{run}"
+    );
+    assert!(!run.stdout.contains(LOGIN), "{run}");
+    assert_no_worker_was_started(&project, &run);
+}
+
+/// The one object `run` wrote on stdout under `--json`. Panics unless
+/// stdout is that object on one line, and nothing else.
+fn report(run: &Run) -> Value {
+    let line = run
+        .stdout
+        .strip_suffix('\n')
+        .unwrap_or_else(|| panic!("stdout ends with a newline: {run}"));
+    assert!(!line.contains('\n'), "stdout is one line: {run}");
+    let report: Value = serde_json::from_str(line)
+        .unwrap_or_else(|error| panic!("stdout is not JSON ({error}): {run}"));
+    assert!(report.is_object(), "stdout is one JSON object: {run}");
+    report
+}
+
+#[test]
+fn under_json_check_writes_one_object_that_holds_a_mistake_s_plan_file_and_its_place() {
+    let project = elsewhere("");
+    project.write_plan(MISTAKEN_PLAN);
+
+    let run = project.lusid(&["check", "--json"]);
+
+    assert_eq!(run.code, Some(1), "{run}");
+    let mut report = report(&run);
+    // The message is rimu's own words for the mistake, so it is held to
+    // be there and taken out of what is compared.
+    let message = report["machines"][0]["error"]
+        .as_object_mut()
+        .and_then(|error| error.remove("message"))
+        .unwrap_or_else(|| panic!("the mistake has a message: {run}"));
+    assert!(
+        message.as_str().is_some_and(|text| !text.is_empty()),
+        "{run}"
+    );
+    assert_eq!(
+        report,
+        json!({
+            "sound": false,
+            "machines": [{
+                "id": ELSEWHERE,
+                "plan": PLAN_NAME,
+                "system": declared_system(),
+                "sound": false,
+                "error": {
+                    "kind": "Plan",
+                    "file": PLAN_NAME,
+                    "span": {
+                        "start": { "line": 4, "column": 28 },
+                        "end": { "line": 4, "column": 30 },
+                    },
+                },
+            }],
+        }),
+        "{run}"
+    );
+    assert_no_worker_was_started(&project, &run);
+}
+
+#[test]
+fn under_json_a_sound_plan_holds_what_stood_in_for_its_machine_and_what_it_read_to() {
+    let project = elsewhere(
+        r#"user = { name = "lusid-test-user", home = "/home/lusid-test-user", primary_group = "lusid-test-group" }"#,
+    );
+    project.write_plan(&directory_plan(&project.target()));
+
+    let run = project.lusid(&["check", "--json"]);
+
+    assert_eq!(run.code, Some(0), "{run}");
+    let mut system = declared_system();
+    system["user"] = json!({
+        "name": "lusid-test-user",
+        "home": "/home/lusid-test-user",
+        "primary_group": "lusid-test-group",
+    });
+    assert_eq!(
+        report(&run),
+        json!({
+            "sound": true,
+            "machines": [{
+                "id": ELSEWHERE,
+                "plan": PLAN_NAME,
+                "system": system,
+                "sound": true,
+                "atoms": 1,
+                "epochs": 1,
+            }],
+        }),
+        "{run}"
+    );
+}
+
+#[test]
+fn check_of_a_sound_plan_never_says_no_changes() {
+    let project = elsewhere("");
+    project.write_plan(&directory_plan(&project.target()));
+
+    // With the log at `info`, so that a line of the log would be read too.
+    for args in [
+        &["--log", "info", "check"][..],
+        &["--log", "info", "check", ELSEWHERE],
+        &["--log", "info", "check", "--json"],
+    ] {
+        let run = project.lusid(args);
+
+        assert_eq!(run.code, Some(0), "{args:?}: {run}");
+        assert!(!run.stdout.is_empty(), "{args:?}: {run}");
+        for output in [&run.stdout, &run.stderr] {
+            assert!(
+                !output.to_lowercase().contains("no changes"),
+                "{args:?}: {run}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_check_needs_nothing_of_this_machine_s_environment() {
+    let project = elsewhere("");
+    project.write_plan(&directory_plan(&project.target()));
+
+    // No home and no directory of lusid's own: a check keeps nothing, so
+    // it has no use for either.
+    let unset = [
+        "HOME",
+        "XDG_CACHE_HOME",
+        "XDG_DATA_HOME",
+        "XDG_RUNTIME_DIR",
+        "XDG_STATE_HOME",
+    ];
+    let run = project.lusid_without(&unset, &["check"]);
+
+    assert_eq!(run.code, Some(0), "{run}");
+    assert_eq!(
+        run.stdout,
+        format!("[sound] {ELSEWHERE}: {PLAN_NAME}: 1 atom(s) in 1 epoch(s)\n"),
+        "{run}"
+    );
+}
+
+/// The one project here whose machine is the test's own: a run reads the
+/// user off the machine its worker runs on, and a declared user is a
+/// check's alone.
+#[test]
+fn a_run_reads_the_user_off_its_machine_and_not_the_one_its_entry_declares() {
+    let hostname = Hostname::get().expect("read this machine's hostname");
+    let project = ScratchProject::with_config(&format!(
+        r#"[machines.{MACHINE}]
+hostname = "{hostname}"
+arch = "{arch}"
+os = {{ type = "linux", linux = "debian", debian = 13 }}
+plan = "./{PLAN_NAME}"
+user = {{ name = "lusid-test-user", home = "/home/lusid-test-user", primary_group = "lusid-test-group" }}
+"#,
+        arch = Arch::get(),
+    ));
+    project.write_plan(
+        r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/directory"
+    id: "made"
+    params:
+      state: "present"
+      path: system.user.home + "/made"
+"#,
+    );
+
+    let run = project.lusid(&["local", "parse", "--json"]);
+
+    assert_eq!(run.code, Some(0), "{run}");
+    // The worker's own home, which the harness sets beside the project.
+    let home = project.project_dir().with_file_name("home");
+    let made = home.join("made").display().to_string();
+    assert!(run.stdout.contains(&made), "{run}");
+    assert!(!run.stdout.contains("/home/lusid-test-user"), "{run}");
+}
+
+#[test]
+fn check_with_no_machine_reads_every_machine_s_plan_and_with_one_reads_that_one() {
+    let config = entry("mistaken", "mistaken.lusid", "") + &entry("sound", "sound.lusid", "");
+    let project = ScratchProject::with_config(&config);
+    project.write_at("mistaken.lusid", MISTAKEN_PLAN);
+    project.write_at("sound.lusid", &directory_plan(&project.target()));
+    let sound_line = "[sound] sound: sound.lusid: 1 atom(s) in 1 epoch(s)";
+
+    // Every machine, in the order of their ids, the sound one after the
+    // mistake too.
+    let all = project.lusid(&["check"]);
+    assert_eq!(all.code, Some(1), "{all}");
+    let lines: Vec<&str> = all.stdout.lines().collect();
+    assert_eq!(lines.len(), 2, "{all}");
+    assert!(
+        lines[0].starts_with("[mistake] mistaken (plan): mistaken.lusid:4:28: "),
+        "{all}"
+    );
+    assert_eq!(lines[1], sound_line, "{all}");
+    assert!(all.stderr.contains("mistaken"), "{all}");
+
+    let one = project.lusid(&["check", "sound"]);
+    assert_eq!(one.code, Some(0), "{one}");
+    assert_eq!(one.stdout, format!("{sound_line}\n"), "{one}");
+
+    let other = project.lusid(&["check", "mistaken"]);
+    assert_eq!(other.code, Some(1), "{other}");
+    assert_eq!(other.stdout.lines().count(), 1, "{other}");
+
+    // A machine `lusid.toml` does not hold is refused by its name.
+    let unknown = project.lusid(&["check", "nowhere"]);
+    assert_eq!(unknown.code, Some(1), "{unknown}");
+    assert_eq!(unknown.stdout, "", "{unknown}");
+    assert!(
+        unknown.stderr.contains("machine id not found: nowhere"),
+        "{unknown}"
+    );
+}
+
+#[test]
+fn check_of_a_project_with_no_machine_is_refused_since_it_would_read_no_plan() {
+    let project = ScratchProject::with_config("");
+
+    for args in [&["check"][..], &["check", "--json"]] {
+        let run = project.lusid(args);
+
+        assert_eq!(run.code, Some(1), "{args:?}: {run}");
+        assert_eq!(run.stdout, "", "{args:?}: {run}");
+        assert!(
+            run.stderr.contains("declares no machine"),
+            "{args:?}: {run}"
+        );
+    }
+}

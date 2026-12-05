@@ -6,6 +6,8 @@ Runtime detection of the host machine.
 
 Contrast with [`lusid-machine`](../machine): `System` describes the *current* host; `Machine` describes the *target*.
 
+A `System` need not be detected. `lusid check` reaches no machine and builds one from what a `Machine` declares, and its `user` is then optional: a system with none is given to a plan with no `user` key.
+
 Detection covers:
 
 - **Arch**: `cfg(target_arch)` → `X86_64` / `Aarch64`.

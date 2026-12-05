@@ -3,6 +3,7 @@
 
 mod approved_apply;
 mod atom_names;
+mod check;
 mod dev_apply;
 mod event_names;
 mod final_event;

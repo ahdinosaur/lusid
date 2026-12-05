@@ -9,6 +9,10 @@
 //! nothing else. Every other line of an apply, a parse or a preview goes to
 //! stderr: the plain digest, the worker's stderr, and this crate's own log.
 //!
+//! `lusid check` is the one command that reads a plan in this process
+//! ([`check`]). It is no run: it reaches no machine and starts no worker,
+//! and its result is what it prints on stdout.
+//!
 //! `lusid mcp` serves a project to an agent over the Model Context
 //! Protocol, see [`mcp`]. A tool of it that runs a worker reads the
 //! worker's events itself, through [`Renderer::Events`].
@@ -19,6 +23,7 @@
 //! its entry in `lusid.toml` gives.
 
 mod change_set;
+mod check;
 mod config;
 mod embedded;
 mod mcp;
@@ -107,9 +112,9 @@ pub struct Cli {
 }
 
 /// How a command that runs a worker writes what the worker reports. Each
-/// `apply`, `parse` and `preview` takes it. `machines list` has a `--json`
-/// of its own, and no other command takes one, so `--json` is refused where
-/// it would do nothing.
+/// `apply`, `parse` and `preview` takes it. `check` and `machines list`
+/// each have a `--json` of their own, and no other command takes one, so
+/// `--json` is refused where it would do nothing.
 #[derive(Args, Debug, Clone, Copy)]
 pub struct OutputArgs {
     /// Write the worker's event stream on stdout, one JSON object per line,
@@ -217,6 +222,29 @@ impl ApprovalArgs {
 
 #[derive(Subcommand, Debug)]
 pub enum Cmd {
+    /// Say whether the project's plans are sound, with no machine reached.
+    ///
+    /// Each machine's plan is read on this machine as far as a parse
+    /// goes: the plan loads, its params and its host paths validate, its
+    /// items expand to atoms, atoms of one key agree, and the epochs
+    /// order. Nothing is probed. What a plan reads as `system` is what the
+    /// machine's entry in `lusid.toml` declares: its `hostname`, its
+    /// `arch`, its `os`, and its `user` where it declares one. A line is
+    /// printed on stdout for each machine. Exits 1 where a plan has a
+    /// mistake, which its line places by the plan file, the line and the
+    /// column.
+    Check {
+        /// The machine whose plan to check, by its id in `lusid.toml`.
+        /// With none, the plan of every machine is checked, in the order
+        /// of their ids.
+        #[arg(value_name = "MACHINE")]
+        machine_id: Option<String>,
+
+        /// Print the result as one JSON object on stdout, and nothing
+        /// else there.
+        #[arg(long = "json")]
+        json: bool,
+    },
     /// Show what a machine's whole plan would change on it, without
     /// applying it.
     ///
@@ -529,6 +557,27 @@ pub enum AppError {
     #[error("failed to write to stdout: {0}")]
     WriteStdout(#[source] std::io::Error),
 
+    /// `check` with no machine named was given a project that declares
+    /// none, so it would read no plan and say nothing is wrong.
+    #[error("{} declares no machine, so there is no plan to check", config.display())]
+    NoMachineToCheck { config: PathBuf },
+
+    /// `check --json` could not encode its result.
+    #[error("failed to encode the check as JSON: {0}")]
+    CheckJson(#[source] serde_json::Error),
+
+    /// `check` found a mistake in the plan of each of `machines`, of the
+    /// `checked` it read. Each mistake is on stdout, with its place.
+    #[error(
+        "the plan of {} of {checked} machine(s) checked is not sound: {}",
+        machines.len(),
+        machines.join(", ")
+    )]
+    NotSound {
+        machines: Vec<String>,
+        checked: usize,
+    },
+
     /// An apply was given no approval and has no terminal UI to ask for
     /// one in.
     #[error(
@@ -654,7 +703,11 @@ impl<Out> Renderer<'_, Out> {
 /// Dispatch on the parsed subcommand.
 pub async fn run(cli: Cli, config: Config) -> Result<(), AppError> {
     let secrets_dir = resolve_secrets_dir(&cli, &config);
-    let identity_path = resolve_identity_path(cli.identity.as_deref());
+    let identity_path = match &cli.command {
+        // A check decrypts no secret, so it looks for no identity.
+        Cmd::Check { .. } => None,
+        _ => resolve_identity_path(cli.identity.as_deref()),
+    };
     let no_tui = cli.no_tui;
     let pick = |output: OutputArgs| Renderer::pick(output.json, no_tui, is_tty_stdout());
     // The terminal UI has no flow over a preview, so a preview's changes
@@ -667,6 +720,7 @@ pub async fn run(cli: Cli, config: Config) -> Result<(), AppError> {
         }
     };
     match cli.command {
+        Cmd::Check { machine_id, json } => cmd_check(config, machine_id, secrets_dir, json).await,
         Cmd::Preview {
             machine,
             select,
@@ -959,6 +1013,66 @@ fn approval(
     }
 }
 
+/// `check`: read the plan of the machine `machine_id` names, or of every
+/// machine of `config` with none named, and print whether each is sound.
+/// Reaches no machine. A plain line is printed as its machine is checked,
+/// and the JSON form once, at the end.
+async fn cmd_check(
+    config: Config,
+    machine_id: Option<String>,
+    secrets_dir: PathBuf,
+    json: bool,
+) -> Result<(), AppError> {
+    let entries: Vec<(String, MachineConfig)> = match machine_id {
+        Some(id) => {
+            let entry = config.get_machine(&id)?;
+            vec![(id, entry)]
+        }
+        None => config.machines.clone().into_iter().collect(),
+    };
+    if entries.is_empty() {
+        return Err(AppError::NoMachineToCheck {
+            config: config.path.clone(),
+        });
+    }
+
+    let mut checked = Vec::with_capacity(entries.len());
+    for (id, entry) in entries {
+        let machine = check::check_machine(&config, id, entry, &secrets_dir).await?;
+        if !json {
+            write_stdout_line(&machine.line())?;
+        }
+        checked.push(machine);
+    }
+    if json {
+        write_stdout_line(&check::report_json(&checked).map_err(AppError::CheckJson)?)?;
+    }
+
+    let mistaken: Vec<String> = checked
+        .iter()
+        .filter(|machine| machine.result.is_err())
+        .map(|machine| machine.id.clone())
+        .collect();
+    if mistaken.is_empty() {
+        Ok(())
+    } else {
+        Err(AppError::NotSound {
+            machines: mistaken,
+            checked: checked.len(),
+        })
+    }
+}
+
+/// Write `line` and a newline to stdout, and flush it.
+fn write_stdout_line(line: &str) -> Result<(), AppError> {
+    let mut stdout = std::io::stdout().lock();
+    stdout
+        .write_all(line.as_bytes())
+        .and_then(|()| stdout.write_all(b"\n"))
+        .and_then(|()| stdout.flush())
+        .map_err(AppError::WriteStdout)
+}
+
 async fn cmd_machines_list(config: Config, json: bool) -> Result<(), AppError> {
     let machines = config.machines_list();
     let out = if json {
@@ -966,12 +1080,7 @@ async fn cmd_machines_list(config: Config, json: bool) -> Result<(), AppError> {
     } else {
         machines_table(&machines).to_string()
     };
-    let mut stdout = std::io::stdout().lock();
-    stdout
-        .write_all(out.as_bytes())
-        .and_then(|()| stdout.write_all(b"\n"))
-        .and_then(|()| stdout.flush())
-        .map_err(AppError::WriteStdout)
+    write_stdout_line(&out)
 }
 
 /// The machines as a table for a person to read, a row each.

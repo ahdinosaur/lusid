@@ -1,4 +1,5 @@
-//! Runtime information about the machine lusid is running on.
+//! What a plan reads of a machine: read off the machine lusid is running on, or
+//! declared for one that is not reached.
 //!
 //! [`System`] is the Rust side of what plans receive as the `system` argument to
 //! their `setup(params, system)` function. It's serialized into a Rimu value via
@@ -26,13 +27,20 @@ pub use crate::id::*;
 pub use crate::os::*;
 pub use crate::user::*;
 
-/// Information about the host machine, surfaced to plan scripts.
+/// Information about a machine, surfaced to plan scripts.
+///
+/// A run reads it off the machine it runs on ([`System::get`]), and then
+/// it holds a user: the one the worker runs as. A check reaches no machine
+/// and is handed what the machine's entry declares, which may be no user.
+/// A system with none is given to a plan with no `user` key, so a plan
+/// that reads `system.user` fails where it reads it.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct System {
     pub hostname: Hostname,
     pub arch: Arch,
     pub os: Os,
-    pub user: User,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<User>,
 }
 
 #[derive(Error, Debug)]
@@ -58,7 +66,7 @@ impl System {
             hostname,
             arch,
             os,
-            user,
+            user: Some(user),
         })
     }
 }

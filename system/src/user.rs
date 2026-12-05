@@ -1,4 +1,7 @@
-//! Current user info: the name, `$HOME`, and the primary group of the running process.
+//! A user as a plan reads one: the name, the home and the primary group.
+//!
+//! [`User::get`] reads the user of the running process, the name, `$HOME`, and the
+//! primary group. A machine's entry in `lusid.toml` may declare one in the same shape.
 //!
 //! On Unix the name is `$USER` where it is set, else the real uid's entry in the user
 //! database, so a process a system unit starts with no login session still has one.
@@ -19,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct User {
     pub name: String,
     pub home: PathBuf,

@@ -2643,6 +2643,7 @@ dependencies = [
  "comfy-table",
  "crossterm",
  "displaydoc",
+ "lusid-apply",
  "lusid-apply-stdio",
  "lusid-cmd",
  "lusid-ctx",

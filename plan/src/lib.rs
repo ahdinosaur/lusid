@@ -462,27 +462,39 @@ setup: (params, system) =>
         ("inner.lusid", INNER_PLAN),
     ];
 
+    /// A fixed system, with a user.
+    fn scratch_system() -> System {
+        System {
+            hostname: Hostname::from("scratch".to_string()),
+            arch: Arch::X86_64,
+            os: Os::Linux(Linux::Debian { version: 13 }),
+            user: Some(User {
+                name: "scratch".into(),
+                home: "/home/scratch".into(),
+                primary_group: "scratch".into(),
+            }),
+        }
+    }
+
     /// Plan `plan.lusid` of `files` in a fresh directory, with `params`
-    /// where the plan declares any. The system is a fixed one, which no
-    /// plan here reads.
+    /// where the plan declares any, and [`scratch_system`] as its system.
     async fn planned(
         files: &[(&str, &str)],
         params: Option<serde_json::Value>,
+    ) -> Result<PlanTree<ResourceParams>, PlanError> {
+        planned_on(files, params, &scratch_system()).await
+    }
+
+    /// As [`planned`], with `system` as the plan's system.
+    async fn planned_on(
+        files: &[(&str, &str)],
+        params: Option<serde_json::Value>,
+        system: &System,
     ) -> Result<PlanTree<ResourceParams>, PlanError> {
         let dir = tempfile::TempDir::new().expect("create the scratch plan directory");
         for (name, source) in files {
             std::fs::write(dir.path().join(name), source).expect("write a plan file");
         }
-        let system = System {
-            hostname: Hostname::from("scratch".to_string()),
-            arch: Arch::X86_64,
-            os: Os::Linux(Linux::Debian { version: 13 }),
-            user: User {
-                name: "scratch".into(),
-                home: "/home/scratch".into(),
-                primary_group: "scratch".into(),
-            },
-        };
         plan(
             PlanId::Path("plan.lusid".into()),
             params.map(|params| {
@@ -490,9 +502,100 @@ setup: (params, system) =>
             }),
             &ParamsContext::new(dir.path()),
             &mut Store::new(&dir.path().join("cache")),
-            &system,
+            system,
         )
         .await
+    }
+
+    /// A plan whose nested plan reads the user's home, on line 9 from
+    /// column 13.
+    const READS_THE_USER: [(&str, &str); 2] = [
+        (
+            "plan.lusid",
+            r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "./home.lusid"
+    id: "home"
+"#,
+        ),
+        (
+            "home.lusid",
+            r#"name: "home"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/directory"
+    id: "config"
+    params:
+      state: "present"
+      path: system.user.home + "/.config"
+"#,
+        ),
+    ];
+
+    #[tokio::test]
+    async fn a_plan_reads_the_user_its_system_holds() {
+        let tree = planned(&READS_THE_USER, None)
+            .await
+            .expect("the plan reads a user that is there");
+
+        let atoms: Vec<String> = atoms_with_paths(&expand(tree))
+            .into_iter()
+            .map(|(atom, _path)| atom.to_string())
+            .collect();
+        assert_eq!(atoms, ["DirectoryPresent(/home/scratch/.config)"]);
+    }
+
+    #[tokio::test]
+    async fn a_read_of_the_user_from_a_system_with_none_says_so_at_the_read() {
+        let system = System {
+            user: None,
+            ..scratch_system()
+        };
+
+        let error = planned_on(&READS_THE_USER, None, &system)
+            .await
+            .expect_err("the system holds no user to read");
+
+        let message = error.to_string();
+        assert!(
+            message.contains("reads `system.user`, and no user is declared for the machine"),
+            "{message}"
+        );
+        // The place is the read itself, in the nested plan: `system.user`
+        // on its ninth line, from column 13 up to column 24.
+        let span = error.span().expect("the read has a place");
+        assert!(span.source().as_str().ends_with("/home.lusid"), "{span:?}");
+        let source = READS_THE_USER[1].1;
+        assert_eq!(&source[span.start()..span.end()], "system.user");
+    }
+
+    #[tokio::test]
+    async fn a_missing_key_of_another_object_keeps_rimu_s_own_error() {
+        let plan = r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/directory"
+    id: "config"
+    params:
+      state: "present"
+      path: system.os.user + "/.config"
+"#;
+        let system = System {
+            user: None,
+            ..scratch_system()
+        };
+
+        let error = planned_on(&[("plan.lusid", plan)], None, &system)
+            .await
+            .expect_err("the os holds no user");
+
+        let message = error.to_string();
+        assert!(message.contains("key error, key: user"), "{message}");
+        assert!(!message.contains("no user is declared"), "{message}");
     }
 
     /// The atoms of a planned tree, each item expanded under its own branch

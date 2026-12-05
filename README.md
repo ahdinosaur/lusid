@@ -62,6 +62,24 @@ See the [examples](./examples/) for configs that use `params`, dependency orderi
 
 > ⓘ Use [`@resource/secret`](./secrets/README.md) for sensitive material.
 
+### Check a plan
+
+Before a plan goes near a machine, ask whether it is sound:
+
+```sh
+lusid --config ./lusid.toml check              # every machine's plan
+lusid --config ./lusid.toml check my-server    # one machine's plan
+```
+
+`check` reads each plan where you are and reaches no machine: no SSH, no VM, and nothing is probed. It prints a line for each machine, and exits `1` where a plan has a mistake, which it places by the plan file, the line and the column:
+
+```
+[sound] my-server: server.lusid: 3 atom(s) in 1 epoch(s)
+[mistake] my-laptop (plan): laptop.lusid:7:5: ...
+```
+
+What a plan reads as `system` in a check is what the machine's entry declares: its `hostname`, `arch` and `os`. A plan that reads `system.user` needs the entry to declare a `user` too. Pass `--json` for one JSON object. See the [CLI reference](docs/reference/cli.md#check).
+
 ### Apply a plan
 
 There are three ways to run a plan, depending on where the target machine is:

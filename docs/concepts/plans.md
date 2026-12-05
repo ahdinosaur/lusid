@@ -72,6 +72,8 @@ system.user.home       # current user's $HOME
 
 The version field is named after the distro and only exists on that distro (Arch is rolling, so no version field).
 
+That is a run. A [`lusid check`](../reference/cli.md#check) reaches no machine, and gives a plan what the machine's entry in `lusid.toml` declares: see [In a check](../reference/system.md#in-a-check).
+
 Use `system` to make a plan portable - write a dotfile to `system.user.home + "/.zshrc"` instead of hard-coding a path. Full schema: [the system object](../reference/system.md).
 
 ## Nested plans

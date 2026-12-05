@@ -1,0 +1,200 @@
+//! A check: read a plan as far as a parse goes, on the machine the caller
+//! runs on, for a machine that is not reached.
+//!
+//! It is no run. It starts no worker, writes no stream and keeps no
+//! record, and what a plan reads as `system` is the caller's to give. A
+//! mistake comes back as the error a run's final event would hold, so a
+//! plan error says where it is the same way.
+
+use std::path::PathBuf;
+
+use lusid_apply_stdio::{RunEnding, RunError, RunErrorKind};
+use lusid_plan::PlanId;
+use lusid_store::Store;
+use lusid_system::System;
+
+use crate::{
+    ApplyError, PlanSource, error_ending, read_plan, read_plan_source, secrets_dir_for_mark,
+};
+
+/// Inputs for [`check`]. `root_path` is the project's directory, absolute
+/// and spelled one way, and `plan_id` the name of the plan file in it.
+/// `params_json` is an optional JSON object, validated against the plan's
+/// params schema.
+///
+/// `secrets_dir` is where the project's secrets are, `<root>/secrets` with
+/// none given. No secret is read: a file sourced from under it is marked.
+///
+/// `system` is what the plan is given as `system`. Nothing of it is read
+/// off this machine.
+pub struct CheckOptions {
+    pub root_path: PathBuf,
+    pub plan_id: PlanId,
+    pub params_json: Option<String>,
+    pub secrets_dir: Option<PathBuf>,
+    pub system: System,
+}
+
+/// What a sound plan reads to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sound {
+    /// The atoms of the plan, each key once.
+    pub atoms: usize,
+
+    /// The epochs those atoms are ordered into.
+    pub epochs: usize,
+}
+
+/// Say whether a plan is sound: it loads, its params and its `host-path`
+/// sources validate, its items expand to atoms, atoms of one key agree,
+/// and the epochs order. Nothing is probed.
+///
+/// A mistake is returned as a failed run's error is sent: its kind, which
+/// for a plan error holds the plan file by its name and the place in it,
+/// and its message.
+pub async fn check(options: CheckOptions) -> Result<Sound, RunError> {
+    let CheckOptions {
+        root_path,
+        plan_id,
+        params_json,
+        secrets_dir,
+        system,
+    } = options;
+
+    let read = async {
+        // Note(cc): a check needs nothing of this machine's environment,
+        // so it names no cache directory of lusid's, which a home or
+        // `XDG_CACHE_HOME` would give. The store's one backend reads local
+        // files and ignores the directory it is handed, so it is handed
+        // the project's. Once a backend caches, a check's caller says
+        // where.
+        let mut store = Store::new(&root_path);
+        let secrets_dir = secrets_dir.unwrap_or_else(|| root_path.join("secrets"));
+        let secrets_dir = secrets_dir_for_mark(&secrets_dir).map_err(ApplyError::SecretsDir)?;
+        let source = PlanSource {
+            root_path: &root_path,
+            plan_id: plan_id.clone(),
+            params_json,
+            guest_mode: false,
+            secrets_dir: &secrets_dir,
+            system: &system,
+        };
+        read_plan(source, &mut store, async |_event| Ok(())).await
+    };
+    match read.await {
+        Ok(read) => Ok(Sound {
+            atoms: read.atom_epochs.iter().map(Vec::len).sum(),
+            epochs: read.atom_epochs.len(),
+        }),
+        Err(error) => Err(mistake(&error, &root_path, &plan_id)),
+    }
+}
+
+/// `error` as a failed run's final event would hold it.
+fn mistake(error: &ApplyError, root_path: &std::path::Path, plan_id: &PlanId) -> RunError {
+    match error_ending(error, root_path, plan_id, read_plan_source) {
+        RunEnding::Failed { error } => error,
+        // Reading a plan asks for no approval, so no error of it is an
+        // abort or a wait for one.
+        ending => {
+            debug_assert!(false, "reading a plan ended as {ending:?}");
+            RunError {
+                kind: RunErrorKind::Environment,
+                message: error.to_string(),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use lusid_system::{Arch, Hostname, Linux, Os};
+
+    use super::*;
+
+    /// The options of a check of `plan.lusid` in `dir`, for a system with
+    /// no user.
+    fn options(dir: &std::path::Path) -> CheckOptions {
+        CheckOptions {
+            root_path: dir.to_path_buf(),
+            plan_id: PlanId::Path(PathBuf::from("plan.lusid")),
+            params_json: None,
+            secrets_dir: None,
+            system: System {
+                hostname: Hostname::from("scratch".to_string()),
+                arch: Arch::X86_64,
+                os: Os::Linux(Linux::Debian { version: 13 }),
+                user: None,
+            },
+        }
+    }
+
+    /// A file that sets a mode is two atoms in two epochs, the mode after
+    /// the file, and the directory it requires is an epoch before both.
+    #[tokio::test]
+    async fn a_sound_plan_reads_to_its_atoms_and_its_epochs() {
+        let dir = tempfile::TempDir::new().expect("create the scratch plan directory");
+        let plan = r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/directory"
+    id: "dir"
+    params:
+      state: "present"
+      path: "/scratch"
+  - module: "@resource/file"
+    id: "conf"
+    params:
+      state: "present"
+      path: "/scratch/conf"
+      mode: 0o644
+    requires: ["dir"]
+"#;
+        std::fs::write(dir.path().join("plan.lusid"), plan).expect("write the plan file");
+
+        let sound = check(options(dir.path())).await;
+
+        assert_eq!(
+            sound,
+            Ok(Sound {
+                atoms: 3,
+                epochs: 3
+            })
+        );
+    }
+
+    /// A mistake past the plan's own text is one too: two items that want
+    /// different things for one key.
+    #[tokio::test]
+    async fn two_items_that_differ_on_one_key_are_a_mistake_of_that_kind() {
+        let dir = tempfile::TempDir::new().expect("create the scratch plan directory");
+        let plan = r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/directory"
+    id: "there"
+    params:
+      state: "present"
+      path: "/scratch"
+  - module: "@resource/directory"
+    id: "gone"
+    params:
+      state: "absent"
+      path: "/scratch"
+"#;
+        std::fs::write(dir.path().join("plan.lusid"), plan).expect("write the plan file");
+
+        let error = check(options(dir.path()))
+            .await
+            .expect_err("the two items conflict");
+
+        let RunErrorKind::KeyConflict { key, places } = error.kind else {
+            panic!("a key conflict, got {error:?}");
+        };
+        assert_eq!(key.to_string(), "directory:/scratch");
+        let paths: Vec<String> = places.iter().map(|place| place.path.to_string()).collect();
+        assert_eq!(paths, ["there", "gone"]);
+    }
+}

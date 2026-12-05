@@ -21,6 +21,8 @@ No operation runs that no **approval** covers, and an approval is given in one o
 
 A **preview** (`lusid-apply --preview`) is steps 1 to 6, then step 7 with the writes off: every epoch is probed and its changes computed, with no ack and no operation, so each atom is probed before any change is made. An atom of an epoch that follows a change is answered from what is there now, a prediction the change set marks as `follows_a_change`. An atom whose probe cannot be made until something it requires is applied is **unknown**. The run ends by sending the **change set**, `ChangeSet` in `apply-stdio/src/change_set.rs`: for every atom whether it would change, or that it is unknown, the `on_change` handlers that would fire, and a digest of what it holds. `lusid local preview`, `lusid dev preview` and `lusid remote preview` each start one, and print the change set at the end of the plain log (`change_set_lines` in `lusid/src/tui/plain.rs`), or pass the stream on under `--json`. The MCP tool `plan_preview` starts one too, and returns the change set. The TUI has no flow over a preview, so none is drawn for one.
 
+A **check** (`lusid check`, with a machine's id or with none for every machine) is steps 1 to 6 and no more, in the `lusid` process itself: `lusid_apply::check` (`lusid-apply/src/check.rs`), which reads a plan through the same `read_plan` a run does. It reaches no machine and starts no worker, so it writes no stream and keeps no record. It prints a line for each machine on stdout, or one JSON object under `--json`, and exits 1 where a plan has a mistake. `docs/reference/cli.md`, "check", has both forms.
+
 A **selection** (`lusid-apply --select <name>`, on an apply or a preview) is a list of names, each an atom's key or a path, and the run covers the atoms they name and every atom those require. `select` in `plan/src/select.rs` works the part out from the merged tree, the edges step 6 computes the epochs from and the names, and reads no machine: keep it so, since a preview and the apply of its change set each work it out and must agree. A name that names nothing ends the run as failed with the kind `Selection`, before any probe. The core drops every atom that is left out from its epoch as it starts (`Run::start`), so no probe and no operation is asked for one, and the tree and `PipelineInfo` still hold the whole plan. A change set holds the names of its preview's selection and marks each atom that was pulled in, and an apply held to it covers what those names cover in the plan as it is. `lusid-apply/README.md`, "A selection", has the whole of it.
 
 ## Principles
@@ -158,6 +160,15 @@ A tool that needs a worker's run starts it through `Server::run`, as a parse or 
 
 `plan_preview` returns the change set its run sent, the one the `preview` command gives. Its list holds both of the change set's lists as entries, an atom's answer or an item's handlers that would fire, with the atoms that would not change last, so that a cut drops those first. The digest and the counts stand beside the list and are of the whole change set, whatever was cut, and the result's `covers` says so. Its description says that a preview probes every atom, and that the probe of a `command` item runs the plan's own `is_installed`.
 
+### A check reads nothing off a machine
+`lusid check` says whether a plan is sound for a machine it does not reach, so nothing a plan reads may come from the machine `lusid` runs on.
+
+- What a plan is given as `system` is what the machine's entry declares: `declared_system` in `lusid/src/check.rs`, the entry's `hostname`, `arch`, `os` and `user`. Never call `System::get` on that road, and never fill a field from the environment.
+- An entry may declare no `user`, and then the system holds none (`System::user` is an `Option`). The plan is given no `system.user`, and a read of it is the plan error `EvalError::NoUser` at the read (`plan/src/eval.rs`). Nothing stands in: not the entry's `remote.user`, which is the SSH login, and not the user who runs the check.
+- A run still reads its `System` off the machine its worker runs on, user included.
+- A check starts no worker. Keep it so: a worker would keep a record, and the tests in `lusid/tests/main/check.rs` hold that none is kept.
+- A plan reads to the same tree in a check and in a run only through `read_plan` (`lusid-apply/src/lib.rs`). A new step of reading a plan goes there, so that both take it.
+
 ### Reaching a machine
 `lusid` reaches the machine a worker runs on through one interface, `Way` in `lusid/src/reach.rs`: `start` stages lusid's own files and starts the worker, and `give_back` returns what the way took. `local`, `dev` and `remote` are `LocalWay`, `DevWay` and `RemoteWay` in `lusid/src/lib.rs`. `lusid/README.md`, "Reaching a machine", says what each stages and gives back.
 
@@ -235,6 +246,8 @@ The core asks for no operation that no approval covers: every road to `begin_pha
   - `cargo run -p lusid -- --help`
 - Run apply binary (manual):
   - `cargo run -p lusid-apply -- --root <root> --plan <path/to/plan.lusid> --log info --params '{"k":"v"}'`
+- Check a project's plans, with no machine reached:
+  - `cargo run -p lusid -- --config <dir> check`
 - Run tests:
   - `just test` (builds the worker for this machine first; the tests that run the `lusid` binary fail under a plain `cargo test`)
 - Lint:

@@ -30,6 +30,14 @@ lusid --config examples/dotfiles/lusid.toml local apply
 
 The plan reads `system.user.home` (the `$HOME` of whoever runs apply), so the symlinks always land under the invoking user's home - no config edits needed.
 
+To ask whether the plan is sound without applying it:
+
+```sh
+lusid --config examples/dotfiles/lusid.toml check
+```
+
+A check reaches no machine, so it reads the plan with the `user` that `lusid.toml` declares, and not with whoever runs it. An apply does not read that `user`.
+
 Back up any existing `~/.zshrc` or `~/.config/helix/` first - `linked` atomically replaces files and stale symlinks at `path`.
 
 Why use lusid for dotfiles? You get dependency ordering, idempotent re-apply, and the same machinery as your system configs.

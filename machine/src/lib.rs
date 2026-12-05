@@ -10,7 +10,7 @@
 
 use std::path::PathBuf;
 
-use lusid_system::{Arch, CpuCount, DiskSize, Hostname, MemorySize, Os};
+use lusid_system::{Arch, CpuCount, DiskSize, Hostname, MemorySize, Os, User};
 use serde::{Deserialize, Serialize};
 
 /// Declarative spec of a machine we want to provision.
@@ -19,6 +19,11 @@ pub struct Machine {
     pub hostname: Hostname,
     pub arch: Arch,
     pub os: Os,
+    /// The user a plan reads as `system.user` where the machine is not
+    /// reached, as in `lusid check`: all three of its fields, as the plan
+    /// is to read them. With none, such a plan is given no `system.user`.
+    /// It is no login: [`Remote::user`] is the one SSH connects as.
+    pub user: Option<User>,
     pub vm: Option<MachineVmOptions>,
     pub remote: Option<Remote>,
 }
@@ -146,6 +151,52 @@ remote = { host = "web-a.lan", user = "mikey" }
     }
 
     #[test]
+    fn machine_declares_the_user_a_plan_reads_beside_the_login() {
+        let m: Machine = toml::from_str(
+            r#"
+hostname = "web-a"
+arch = "x86-64"
+os = { type = "linux", linux = "debian", debian = 13 }
+user = { name = "deploy", home = "/srv/deploy", primary_group = "www-data" }
+remote = { host = "web-a.lan", user = "mikey" }
+"#,
+        )
+        .unwrap();
+        let user = m.user.expect("user field deserialized");
+        assert_eq!(user.name, "deploy");
+        assert_eq!(user.home, PathBuf::from("/srv/deploy"));
+        assert_eq!(user.primary_group, "www-data");
+        assert_eq!(m.remote.expect("remote field deserialized").user(), "mikey");
+    }
+
+    #[test]
+    fn a_declared_user_holds_all_three_fields_and_no_other() {
+        let entry = |user: &str| {
+            toml::from_str::<Machine>(&format!(
+                r#"
+hostname = "web-a"
+arch = "x86-64"
+os = {{ type = "linux", linux = "debian", debian = 13 }}
+user = {user}
+"#
+            ))
+        };
+
+        let missing = entry(r#"{ name = "deploy", home = "/srv/deploy" }"#).unwrap_err();
+        assert!(
+            missing
+                .to_string()
+                .contains("missing field `primary_group`"),
+            "{missing}"
+        );
+        let unknown = entry(
+            r#"{ name = "deploy", home = "/srv/deploy", primary_group = "deploy", shell = "zsh" }"#,
+        )
+        .unwrap_err();
+        assert!(unknown.to_string().contains("unknown field"), "{unknown}");
+    }
+
+    #[test]
     fn machine_without_remote_round_trips() {
         let m: Machine = toml::from_str(
             r#"
@@ -156,5 +207,6 @@ os = { type = "linux", linux = "debian", debian = 13 }
         )
         .unwrap();
         assert!(m.remote.is_none());
+        assert!(m.user.is_none());
     }
 }

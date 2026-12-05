@@ -13,3 +13,7 @@ plan = "./dotfiles.lusid"
 # The plan reads `system.user.home` directly, so no params are needed -
 # `lusid local apply` drops symlinks under whatever `$HOME` the invoking
 # shell has.
+#
+# `lusid check` reaches no machine, so it reads the plan with the user
+# declared here. Put your own in to check the plan as you.
+user = { name = "me", home = "/home/me", primary_group = "me" }
