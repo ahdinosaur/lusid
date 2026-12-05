@@ -105,7 +105,7 @@ pub use reader::{StreamError, StreamReader};
 /// before would misread or refuse: an event added, or an event or a field
 /// renamed, removed or given another meaning. A [`StreamReader`] refuses an
 /// event it does not know, and skips a field it does not know.
-pub const STREAM_VERSION: u32 = 8;
+pub const STREAM_VERSION: u32 = 9;
 
 /// One line of the stream: an event, and its place in the run's stream.
 ///
@@ -297,7 +297,9 @@ pub enum AppUpdate {
     /// prompt fatigue). The producer then blocks reading one line of
     /// [`AckAction`] JSON from stdin before running any op in this epoch.
     /// With `--yes` the producer still writes the event, and answers it
-    /// itself, with no read.
+    /// itself, with no read. A run that applies a change set asks nothing,
+    /// and sends no such event: the change set approved its epochs before
+    /// it began.
     EpochReady {
         resource_epoch: usize,
         summary: EpochSummary,
@@ -398,6 +400,34 @@ pub enum RunErrorKind {
     /// that triggered it for a merged operation or an `on_change` handler.
     /// Each got a [`AppUpdate::ResourceApplyFailed`] first.
     Operation { atoms: Vec<AtomKey> },
+
+    /// The change set the run was to apply cannot be applied: its file
+    /// cannot be read, it does not read as a change set whose digest is
+    /// its content's, or it is of another plan than the run's. Nothing was
+    /// probed. The message says which.
+    ChangeSet,
+
+    /// What the run found at `resource_epoch`, zero-based, is not what its
+    /// change set approved, so the run stopped before that epoch's first
+    /// operation. The machine has moved since the preview, or one of the
+    /// two things below. `atoms` are the
+    /// keys of the atoms that are not as approved, each once. First, in
+    /// the epoch's order, those of the epoch whose own change is not as
+    /// approved: one that would change where no change was approved, one
+    /// that would not where a change was, and one that would change
+    /// another way. An atom of a later epoch than a change is among them
+    /// where that change did other to it than the preview predicted. So is
+    /// an atom the preview could not probe, which turned out to change.
+    /// After them, the atoms whose changes fire an item's `on_change` that
+    /// the change set does not hold for those atoms, item by item in the
+    /// tree's order and by key within an item: such an atom's own change
+    /// may be as approved, and may be of an earlier epoch, already
+    /// applied. The message says which each is, of as many
+    /// as it names. Epochs applied before it stay applied.
+    Moved {
+        resource_epoch: usize,
+        atoms: Vec<AtomKey>,
+    },
 
     /// The worker's own environment is wrong: its directories, the system
     /// it inspects, its parameters, or the pipes it reads and writes.
@@ -2555,6 +2585,27 @@ mod tests {
                     },
                 },
                 r#"{"RunEnded":{"Failed":{"error":{"kind":"Probe","atom":"systemd@user:syncthing.service","message":"bad"}}}}"#,
+            ),
+            (
+                RunEnding::Failed {
+                    error: RunError {
+                        kind: RunErrorKind::ChangeSet,
+                        message: "bad".into(),
+                    },
+                },
+                r#"{"RunEnded":{"Failed":{"error":{"kind":"ChangeSet","message":"bad"}}}}"#,
+            ),
+            (
+                RunEnding::Failed {
+                    error: RunError {
+                        kind: RunErrorKind::Moved {
+                            resource_epoch: 1,
+                            atoms: vec![key("/a"), AtomKey::new("apt", "curl")],
+                        },
+                        message: "bad".into(),
+                    },
+                },
+                r#"{"RunEnded":{"Failed":{"error":{"kind":"Moved","resource_epoch":1,"atoms":["file:/a","apt:curl"],"message":"bad"}}}}"#,
             ),
         ];
         for (ending, line) in cases {

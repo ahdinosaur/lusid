@@ -32,7 +32,7 @@ The examples below show the `event` alone.
 The first line of every stream is the version:
 
 ```json
-{"seq":0,"event":{"StreamVersion":{"version":8}}}
+{"seq":0,"event":{"StreamVersion":{"version":9}}}
 ```
 
 `version` is [`STREAM_VERSION`](src/lib.rs), a whole number. It goes up by
@@ -166,6 +166,12 @@ Outline:
       read; EOF or parse error is treated as
       `Abort` and halts the apply.
 
+      A run that applies a change set (`--change-set`) sends no
+      `EpochReady` and reads no answer: the change set approved its epochs
+      before it began. An epoch found as the change set holds it goes
+      straight on to (e). One that is not ends the run as failed, with the
+      kind `Moved`, before any of its ops.
+
    e. **Change phase**:
       `OperationsApplyEpochAdded { epoch_index, resource_epoch, phase: Change, operations }`
       with merged change ops, then per-op
@@ -206,7 +212,8 @@ Outline:
      the run stopped on an error, at any step above, the first included: a
      plan that does not load ends the stream with this event, straight
      after the version.
-     `lusid-apply` exits 2 for the kind `Environment` and 1 for every other.
+     `lusid-apply` exits 2 for the kind `Environment`, 3 for the kinds
+     `ChangeSet` and `Moved`, and 1 for every other.
 
    The error's `kind` is one of:
 
@@ -220,6 +227,8 @@ Outline:
    | `ResourcePrepare` | A resource could not be prepared for expansion. |
    | `Probe` | An atom's state could not be probed. `atom` beside `kind` holds the key of that atom, as in `{"kind":"Probe","atom":"command:web/migrate","message":"..."}`. It was sent `ResourceStatesNodeStart`, and no event after. |
    | `Operation` | An operation failed. `atoms` beside `kind` holds the keys of the atoms it ran for, in the tree's order, the ones sent `ResourceApplyFailed`. |
+   | `ChangeSet` | The change set the run was to apply cannot be applied: its file cannot be read, it does not read as a change set whose digest is its content's, or it is of another plan. Nothing was probed. The message says which. |
+   | `Moved` | What the run found at an epoch is not what its change set approved, so it stopped before that epoch's first op. The machine has moved since the preview, or one of the two things below. `resource_epoch` beside `kind` holds the epoch, zero-based, and `atoms` the keys of the atoms that are not as approved, each once, as in `{"kind":"Moved","resource_epoch":1,"atoms":["file:/etc/motd"],"message":"..."}`. First, in the epoch's order, the atoms of the epoch whose own change is not as approved. An atom is among them too where an earlier change of the run did other to it than the preview predicted, and where the preview could not probe it and it turned out to change. After them, the atoms whose changes fire an item's `on_change` that the change set does not hold for those atoms, item by item in the tree's order and by key within an item: such an atom's own change may be as approved, and may be of an earlier epoch, already applied. The message says which each is, of as many as it names. Epochs before it stay applied. |
    | `Environment` | The worker's own environment is wrong: its directories, the system, its parameters, or its pipes. |
 
    A plan error says where it is:

@@ -1,0 +1,401 @@
+//! An apply held to a change set does what the change set holds and reads
+//! no answer, or stops. An apply with none asks before each epoch, and
+//! `--yes` answers for it.
+
+use std::{fs, path::Path};
+
+use serde_json::{Value, json};
+
+use crate::harness::{Run, Scratch, run_refused};
+use crate::preview::{answer, change_set};
+
+/// A plan of two epochs under `target`: the directory `first`, and the
+/// file `second`, which requires it and stands beside it. A change to the
+/// file fires a handler, which makes the file `fired`.
+fn chain_plan(target: &Path) -> String {
+    let target = target.display();
+    format!(
+        r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/directory"
+    id: "first"
+    params:
+      state: "present"
+      path: "{target}/first"
+  - module: "@resource/file"
+    id: "second"
+    params:
+      state: "present"
+      path: "{target}/second"
+    requires: ["first"]
+    on_change:
+      - module: "@operation/command"
+        params:
+          command: "touch {target}/fired"
+"#
+    )
+}
+
+const YES: &str = "{\"action\":\"apply\"}\n";
+const NO: &str = "{\"action\":\"abort\"}\n";
+
+impl Scratch {
+    /// Write `change_set` to a file, as the worker takes one, and return
+    /// the file's path.
+    fn keep(&self, change_set: &Value) -> String {
+        let path = self.dir.path().join("change-set.json");
+        fs::write(&path, change_set.to_string()).expect("write the change set");
+        path.display().to_string()
+    }
+
+    /// Apply `plan`, held to the change set in the file at `path`.
+    fn apply_held_to(&self, plan: &str, path: &str) -> Run {
+        self.run(plan, &["--change-set", path])
+    }
+}
+
+/// The operations at the leaves of a tree of them, as an event holds it.
+fn leaves(tree: &Value) -> Vec<Value> {
+    if let Some(leaf) = tree.get("Leaf") {
+        return vec![leaf["node"].clone()];
+    }
+    let children = tree["Branch"]["children"].as_array();
+    let children = children.expect("a branch of operations");
+    children.iter().flat_map(leaves).collect()
+}
+
+/// The operations a run sent to be applied, in order.
+fn applied(run: &Run) -> Vec<Value> {
+    let epochs = run.events_named("OperationsApplyEpochAdded");
+    let operations = epochs
+        .iter()
+        .flat_map(|epoch| epoch["operations"].as_array());
+    operations.flatten().cloned().collect()
+}
+
+/// The error of a run's final event, for a run that failed.
+fn failure(run: &Run) -> &Value {
+    let ended = run.events.last().expect("a final event");
+    let error = &ended["RunEnded"]["Failed"]["error"];
+    assert!(error.is_object(), "the run failed: {run}");
+    error
+}
+
+#[test]
+fn an_apply_of_its_approved_change_set_applies_exactly_it_and_reads_no_answer() {
+    let scratch = Scratch::new();
+    let plan = chain_plan(&scratch.target());
+    let preview = scratch.preview(&plan);
+    let approved = change_set(&preview);
+
+    // The worker's stdin is closed, so an answer it read would be an
+    // abort.
+    let run = scratch.apply_held_to(&plan, &scratch.keep(approved));
+
+    assert_eq!(run.code, Some(0), "{run}");
+    assert_eq!(run.events_named("EpochReady").len(), 0, "{run}");
+    // The operations are those of the approved changes, as the preview
+    // sent them, and then those of the approved handler.
+    let nodes = preview.events_named("OperationsNode");
+    let mut approved_operations: Vec<Value> = nodes
+        .iter()
+        .flat_map(|node| leaves(&node["operations"]))
+        .collect();
+    let handlers = approved["handlers"].as_array().expect("a list of handlers");
+    assert_eq!(handlers.len(), 1, "{preview}");
+    approved_operations.extend(
+        handlers[0]["operations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .cloned(),
+    );
+    assert_eq!(approved_operations.len(), 3, "{preview}");
+    assert_eq!(applied(&run), approved_operations, "{run}");
+
+    assert_eq!(
+        scratch.target_holds(),
+        ["fired", "first", "second"],
+        "{run}"
+    );
+    let succeeded = json!({ "RunEnded": { "Succeeded": { "had_changes": true } } });
+    assert_eq!(run.events.last(), Some(&succeeded), "{run}");
+}
+
+#[test]
+fn an_apply_stops_and_says_the_machine_has_moved_where_the_target_changed_after_the_preview() {
+    let scratch = Scratch::new();
+    let target = scratch.target();
+    let plan = chain_plan(&target);
+    let approved = scratch.keep(change_set(&scratch.preview(&plan)));
+    // The file of the second epoch is made behind the plan's back, so it
+    // would not change where its change was approved.
+    fs::write(target.join("second"), "").expect("change the scratch target");
+
+    let run = scratch.apply_held_to(&plan, &approved);
+
+    assert_eq!(run.code, Some(3), "{run}");
+    let error = failure(&run);
+    assert_eq!(error["kind"], "Moved", "{run}");
+    assert_eq!(error["resource_epoch"], 1, "{run}");
+    let second = format!("file:{}/second", target.display());
+    assert_eq!(error["atoms"], json!([second]), "{run}");
+    let message = error["message"].as_str().expect("a message");
+    assert!(
+        message.starts_with("the machine has moved since the preview: "),
+        "{run}"
+    );
+    assert!(message.contains(&second), "{run}");
+    // The first epoch was as approved, and was applied. No operation of
+    // the second was run: neither a change's nor the handler's.
+    let epochs = run.events_named("OperationsApplyEpochAdded");
+    assert_eq!(epochs.len(), 1, "{run}");
+    assert_eq!(epochs[0]["resource_epoch"], 0, "{run}");
+    assert_eq!(run.events_named("OperationApplyStart").len(), 1, "{run}");
+    assert_eq!(scratch.target_holds(), ["first", "second"], "{run}");
+}
+
+/// The plan of the `lusid` binary's fixture `program_then_command_plan`,
+/// given as text: the worker's tests share no code with those. It puts a
+/// program in place under `target` and then probes a `command` through it,
+/// so the command cannot be probed until the program is applied, and once
+/// it is, the probe says that the command is not installed.
+fn program_then_command_plan(target: &Path) -> String {
+    let target = target.display();
+    format!(
+        r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/directory"
+    id: "dir"
+    params:
+      state: "present"
+      path: "{target}"
+  - module: "@resource/file"
+    id: "tool"
+    params:
+      state: "sourced"
+      source: "./tool"
+      path: "{target}/tool"
+      mode: 0o755
+    requires: ["dir"]
+  - module: "@resource/command"
+    id: "check"
+    params:
+      status: "install"
+      is_installed: "{target}/tool"
+      install: "touch {target}/installed"
+    requires: ["tool"]
+"#
+    )
+}
+
+/// The program of [`program_then_command_plan`]: it exits 0 once the file
+/// `installed` stands beside it.
+const TOOL: &str = "#!/bin/sh\ntest -e \"$(dirname \"$0\")/installed\"\n";
+
+#[test]
+fn an_unknown_that_turns_out_to_be_a_change_stops_the_run_before_its_epoch_s_first_operation() {
+    let scratch = Scratch::where_a_program_runs();
+    let project = scratch.dir.path().join("project");
+    fs::create_dir(&project).expect("create the project");
+    fs::write(project.join("tool"), TOOL).expect("write the plan's source");
+    let target = scratch.target().join("machine");
+    let plan = program_then_command_plan(&target);
+
+    let preview = scratch.preview(&plan);
+    let approved = change_set(&preview);
+    let check = answer(approved, "command:check");
+    assert_eq!(check["answer"], json!({ "Unknown": {} }), "{preview}");
+
+    let run = scratch.apply_held_to(&plan, &scratch.keep(approved));
+
+    assert_eq!(run.code, Some(3), "{run}");
+    let error = failure(&run);
+    assert_eq!(error["kind"], "Moved", "{run}");
+    assert_eq!(error["atoms"], json!(["command:check"]), "{run}");
+    // The command is in the plan's last epoch. Nothing moved the machine,
+    // and the message does not say so.
+    let last_epoch = error["resource_epoch"].as_u64().expect("an epoch");
+    let message = error["message"].as_str().expect("a message");
+    assert!(message.contains("the preview could not know"), "{run}");
+    assert!(!message.contains("has moved"), "{run}");
+    // Every epoch before the command's was applied, and no operation of
+    // the command's was run.
+    assert!(target.join("tool").is_file(), "{run}");
+    assert!(!target.join("installed").exists(), "{run}");
+    let epochs = run.events_named("OperationsApplyEpochAdded");
+    assert!(!epochs.is_empty(), "{run}");
+    for epoch in epochs {
+        let resource_epoch = epoch["resource_epoch"].as_u64().expect("an epoch");
+        assert!(resource_epoch < last_epoch, "{run}");
+    }
+}
+
+/// The command of the fixture, with a handler on its item. The preview
+/// could not know that the command would change, so it could not know
+/// that the handler would fire either: the change set does not hold it.
+/// Nothing moved the machine, and the message does not say so.
+#[test]
+fn an_unknown_that_changes_and_fires_a_handler_is_not_said_to_be_a_machine_that_moved() {
+    let scratch = Scratch::where_a_program_runs();
+    let project = scratch.dir.path().join("project");
+    fs::create_dir(&project).expect("create the project");
+    fs::write(project.join("tool"), TOOL).expect("write the plan's source");
+    let target = scratch.target().join("machine");
+    let plan = format!(
+        r#"{}    on_change:
+      - module: "@operation/command"
+        params:
+          command: "touch {}/fired"
+"#,
+        program_then_command_plan(&target),
+        target.display()
+    );
+
+    let preview = scratch.preview(&plan);
+    let approved = change_set(&preview);
+    assert_eq!(approved["handlers"], json!([]), "{preview}");
+
+    let run = scratch.apply_held_to(&plan, &scratch.keep(approved));
+
+    assert_eq!(run.code, Some(3), "{run}");
+    let error = failure(&run);
+    assert_eq!(error["kind"], "Moved", "{run}");
+    assert_eq!(error["atoms"], json!(["command:check"]), "{run}");
+    let message = error["message"].as_str().expect("a message");
+    assert!(message.contains("the `on_change` of check"), "{run}");
+    assert!(!message.contains("has moved"), "{run}");
+    assert!(!target.join("installed").exists(), "{run}");
+    assert!(!target.join("fired").exists(), "{run}");
+}
+
+#[test]
+fn a_change_set_whose_digest_is_not_its_content_s_is_refused_before_any_probe() {
+    let scratch = Scratch::new();
+    let plan = chain_plan(&scratch.target());
+    // What the change set holds is changed, and the digest it states is
+    // left: the file's change is taken out of it.
+    let mut edited = change_set(&scratch.preview(&plan)).clone();
+    let answers = edited["answers"].as_array_mut().expect("a list of answers");
+    let file = answers.last_mut().expect("the file's answer");
+    assert_eq!(file["resource_type"], "file");
+    file["answer"] = json!({ "NoChange": {} });
+
+    let run = scratch.apply_held_to(&plan, &scratch.keep(&edited));
+
+    assert_eq!(run.code, Some(3), "{run}");
+    let error = failure(&run);
+    assert_eq!(error["kind"], "ChangeSet", "{run}");
+    let message = error["message"].as_str().expect("a message");
+    assert!(message.contains("states the digest"), "{run}");
+    assert_eq!(
+        run.events_named("ResourceStatesNodeStart").len(),
+        0,
+        "{run}"
+    );
+    assert_eq!(scratch.target_holds(), [] as [&str; 0], "{run}");
+}
+
+/// A change set approves the plan it was made of. Here the plan gained an
+/// item after its preview.
+#[test]
+fn a_change_set_of_another_plan_is_refused_before_any_probe() {
+    let scratch = Scratch::new();
+    let target = scratch.target();
+    let plan = chain_plan(&target);
+    let approved = scratch.keep(change_set(&scratch.preview(&plan)));
+    let grown = format!(
+        r#"{plan}  - module: "@resource/directory"
+    id: "third"
+    params:
+      state: "present"
+      path: "{}/third"
+"#,
+        target.display()
+    );
+
+    let run = scratch.apply_held_to(&grown, &approved);
+
+    assert_eq!(run.code, Some(3), "{run}");
+    let error = failure(&run);
+    assert_eq!(error["kind"], "ChangeSet", "{run}");
+    let message = error["message"].as_str().expect("a message");
+    let third = format!("directory:{}/third", target.display());
+    assert!(message.contains("it is of another plan"), "{run}");
+    assert!(message.contains(&third), "{run}");
+    assert_eq!(
+        run.events_named("ResourceStatesNodeStart").len(),
+        0,
+        "{run}"
+    );
+    assert_eq!(scratch.target_holds(), [] as [&str; 0], "{run}");
+}
+
+/// A change set is the whole approval. `--yes` beside it would approve
+/// what it does not hold, a preview applies nothing, and a run that only
+/// parses probes nothing. The worker refuses each pair by name, before it
+/// writes a line.
+#[test]
+fn a_change_set_is_refused_beside_yes_beside_preview_and_beside_parse_only() {
+    let scratch = Scratch::new();
+    let plan = chain_plan(&scratch.target());
+    let approved = scratch.keep(change_set(&scratch.preview(&plan)));
+
+    for other in ["--yes", "--preview", "--parse-only"] {
+        let args = ["--change-set", &approved, other];
+        let (code, stdout) = run_refused(scratch.dir.path(), &plan, &args);
+        assert_eq!(code, Some(2), "--change-set {other}");
+        assert_eq!(stdout, "", "--change-set {other}");
+    }
+    assert_eq!(scratch.target_holds(), [] as [&str; 0]);
+}
+
+#[test]
+fn an_apply_with_no_change_set_applies_the_epochs_answered_yes_and_stops_at_the_first_no() {
+    let scratch = Scratch::new();
+    let plan = chain_plan(&scratch.target());
+
+    let run = scratch.run_answering(&plan, &[], &format!("{YES}{NO}"));
+
+    assert_eq!(run.code, Some(130), "{run}");
+    assert_eq!(run.events_named("EpochReady").len(), 2, "{run}");
+    let aborted = json!({ "RunEnded": { "Aborted": { "resource_epoch": 1 } } });
+    assert_eq!(run.events.last(), Some(&aborted), "{run}");
+    // The first epoch was answered yes and applied. The second was
+    // answered no: neither its change nor its handler was run.
+    assert_eq!(scratch.target_holds(), ["first"], "{run}");
+
+    // Run again, the epoch that was told no asks again. Told yes, it is
+    // applied.
+    let run = scratch.run_answering(&plan, &[], YES);
+    assert_eq!(run.code, Some(0), "{run}");
+    assert_eq!(
+        scratch.target_holds(),
+        ["fired", "first", "second"],
+        "{run}"
+    );
+}
+
+#[test]
+fn an_apply_under_yes_applies_every_epoch_and_reads_no_answer() {
+    let scratch = Scratch::new();
+    let plan = chain_plan(&scratch.target());
+
+    // A no stands on the worker's stdin, which `--yes` never reads.
+    let run = scratch.run_answering(&plan, &["--yes"], NO);
+
+    assert_eq!(run.code, Some(0), "{run}");
+    // Each epoch still says what it is about to apply.
+    assert_eq!(run.events_named("EpochReady").len(), 2, "{run}");
+    assert_eq!(
+        scratch.target_holds(),
+        ["fired", "first", "second"],
+        "{run}"
+    );
+    let succeeded = json!({ "RunEnded": { "Succeeded": { "had_changes": true } } });
+    assert_eq!(run.events.last(), Some(&succeeded), "{run}");
+}

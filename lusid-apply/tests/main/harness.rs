@@ -2,13 +2,14 @@
 
 use std::{
     fmt, fs,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Output, Stdio},
     time::Duration,
 };
 
 use serde_json::{Value, json};
-use tokio::{process::Command, runtime, time::timeout};
+use tempfile::TempDir;
+use tokio::{io::AsyncWriteExt, process::Command, runtime, time::timeout};
 
 use lusid_apply_stdio::STREAM_VERSION;
 
@@ -47,10 +48,77 @@ impl Run {
     }
 }
 
+/// A scratch directory, with the directory a plan manages things under:
+/// `target`, there and empty.
+pub(crate) struct Scratch {
+    pub(crate) dir: TempDir,
+}
+
+impl Scratch {
+    pub(crate) fn new() -> Self {
+        Self::in_dir(TempDir::new().expect("create the temp dir"))
+    }
+
+    /// As [`new`](Self::new), in cargo's own temp dir for these tests,
+    /// which a program can be run from where the system's is mounted
+    /// `noexec`. For a plan that writes a program and then runs it.
+    pub(crate) fn where_a_program_runs() -> Self {
+        let dir = TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).expect("create the temp dir");
+        Self::in_dir(dir)
+    }
+
+    fn in_dir(dir: TempDir) -> Self {
+        fs::create_dir(dir.path().join("target")).expect("create the scratch target");
+        Self { dir }
+    }
+
+    pub(crate) fn target(&self) -> PathBuf {
+        self.dir.path().join("target")
+    }
+
+    /// The name of everything in the target, in order.
+    pub(crate) fn target_holds(&self) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(self.target())
+            .expect("read the scratch target")
+            .map(|entry| {
+                let entry = entry.expect("read an entry of the scratch target");
+                entry.file_name().to_string_lossy().into_owned()
+            })
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Run the worker over `plan`, with its stdin closed.
+    pub(crate) fn run(&self, plan: &str, args: &[&str]) -> Run {
+        run_worker(self.dir.path(), plan, args, "")
+    }
+
+    /// Run the worker over `plan`, with `answers` on its stdin, which is
+    /// then closed.
+    pub(crate) fn run_answering(&self, plan: &str, args: &[&str], answers: &str) -> Run {
+        run_worker(self.dir.path(), plan, args, answers)
+    }
+
+    /// Preview `plan`, and return the run. Panics unless it succeeded.
+    pub(crate) fn preview(&self, plan: &str) -> Run {
+        let run = self.run(plan, &["--preview"]);
+        assert_eq!(run.code, Some(0), "{run}");
+        run
+    }
+
+    /// Apply `plan` with every epoch approved. Panics unless it succeeded.
+    pub(crate) fn apply(&self, plan: &str) {
+        let run = self.run(plan, &["--yes"]);
+        assert_eq!(run.code, Some(0), "{run}");
+    }
+}
+
 /// Run the built worker over `plan` in `dir`, with `args` after the root
-/// and the plan, to its end. Stdin is closed, and everything the worker
-/// writes stays inside `dir`. One `dir` takes any number of runs.
-fn worker_output(dir: &Path, plan: &str, args: &[&str]) -> Output {
+/// and the plan, to its end. `answers` is written to its stdin, which is
+/// then closed, and everything the worker writes stays inside `dir`. One
+/// `dir` takes any number of runs.
+fn worker_output(dir: &Path, plan: &str, args: &[&str], answers: &str) -> Output {
     for name in ["project", "home", "cache", "data", "runtime"] {
         fs::create_dir_all(dir.join(name)).expect("create a scratch directory");
     }
@@ -69,7 +137,9 @@ fn worker_output(dir: &Path, plan: &str, args: &[&str]) -> Output {
         .env("XDG_CACHE_HOME", dir.join("cache"))
         .env("XDG_DATA_HOME", dir.join("data"))
         .env("XDG_RUNTIME_DIR", dir.join("runtime"))
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .kill_on_drop(true);
     for name in ["PATH", "USER"] {
         if let Some(value) = std::env::var_os(name) {
@@ -80,15 +150,26 @@ fn worker_output(dir: &Path, plan: &str, args: &[&str]) -> Output {
         .enable_all()
         .build()
         .expect("build a runtime to wait on the worker")
-        .block_on(async { timeout(RUN_BUDGET, command.output()).await })
+        .block_on(async {
+            let mut child = command.spawn().expect("start the lusid-apply binary");
+            let mut stdin = child.stdin.take().expect("the worker's stdin is a pipe");
+            let ended = async {
+                // A worker that reads no answer may have ended by now, and
+                // a write to a pipe nobody reads is no failure of the test.
+                let _ = stdin.write_all(answers.as_bytes()).await;
+                drop(stdin);
+                child.wait_with_output().await
+            };
+            timeout(RUN_BUDGET, ended).await
+        })
         .unwrap_or_else(|_| panic!("`lusid-apply` had not ended after {RUN_BUDGET:?}"))
-        .expect("start the lusid-apply binary")
+        .expect("wait on the lusid-apply binary")
 }
 
 /// Run the worker as [`run_worker`] does, with a command line it refuses,
 /// and return its exit code and what it wrote to stdout.
 pub(crate) fn run_refused(dir: &Path, plan: &str, args: &[&str]) -> (Option<i32>, String) {
-    let output = worker_output(dir, plan, args);
+    let output = worker_output(dir, plan, args, "");
     (
         output.status.code(),
         String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -96,13 +177,13 @@ pub(crate) fn run_refused(dir: &Path, plan: &str, args: &[&str]) -> (Option<i32>
 }
 
 /// Run the built worker over `plan` in `dir`, with `args` after the root
-/// and the plan, to its end.
+/// and the plan and `answers` on its stdin, to its end.
 ///
 /// Panics unless stdout is a stream as every run writes it: each line an
 /// event in its envelope, the first the version, and the sequence numbers
 /// counting the lines from 0. So each test here holds that for its ending.
-pub(crate) fn run_worker(dir: &Path, plan: &str, args: &[&str]) -> Run {
-    let output = worker_output(dir, plan, args);
+pub(crate) fn run_worker(dir: &Path, plan: &str, args: &[&str], answers: &str) -> Run {
+    let output = worker_output(dir, plan, args, answers);
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     let events: Vec<Value> = stdout

@@ -10,6 +10,11 @@
 //!   plan or its declared targets are wrong.
 //! - `2` on IO / context / system / JSON-parameter errors - the operator's
 //!   environment is wrong.
+//! - `3` where the change set of `--change-set` was not applied in full:
+//!   it was refused before any probe, or the run stopped at an epoch that
+//!   is not as it approved: the machine has moved since the preview, or
+//!   the preview could not know or predict what the epoch holds. A fresh
+//!   preview gives a change set that fits.
 //! - `130` on user abort at a per-epoch confirm prompt (mirrors the SIGINT
 //!   convention so shells / CI can distinguish "operator said no" from
 //!   "something broke").
@@ -20,7 +25,7 @@ use std::path::PathBuf;
 use tracing::{debug, error};
 use tracing_subscriber::{EnvFilter, fmt};
 
-use lusid_apply::{ApplyError, ApplyOptions, Mode, apply};
+use lusid_apply::{ApplyError, ApplyOptions, Approval, Mode, apply};
 
 #[derive(Parser, Debug)]
 #[command(name = "lusid-apply", about = "Apply a Lusid plan.", version)]
@@ -83,6 +88,15 @@ struct Cli {
     #[arg(long = "yes", short = 'y')]
     yes: bool,
 
+    /// Apply exactly the change set in this file, which a `--preview` of
+    /// the same plan gave: the value of its `ChangeSet` event, as JSON.
+    /// The change set is the approval, so no confirm is asked and stdin is
+    /// not read. The run stops before the first operation of an epoch
+    /// that is not as the change set holds it. Refused beside `--yes`,
+    /// which would approve what the change set does not hold.
+    #[arg(long = "change-set", conflicts_with_all = ["parse_only", "preview", "yes"])]
+    change_set: Option<PathBuf>,
+
     /// Log level (e.g., trace, debug, info, warn, error). Default: info.
     #[arg(long = "log", default_value = "info")]
     log: String,
@@ -111,7 +125,12 @@ async fn main() {
         } else if cli.preview {
             Mode::Preview
         } else {
-            Mode::Apply { yes: cli.yes }
+            let approval = match (cli.change_set, cli.yes) {
+                (Some(path), _) => Approval::ChangeSet(path),
+                (None, true) => Approval::Yes,
+                (None, false) => Approval::Asked,
+            };
+            Mode::Apply { approval }
         },
     };
 
@@ -125,9 +144,10 @@ async fn main() {
 /// declared targets are wrong (validation, key conflicts, cycles, missing
 /// secrets, bad host-paths, probe / apply failures); `2` means the operator's
 /// environment is wrong (IO, context, system inspection, JSON parameters);
-/// `130` means the operator aborted the per-epoch confirm prompt (mirrors
-/// the SIGINT convention). Kept as an exhaustive `match` so new error
-/// variants force a deliberate classification.
+/// `3` means the run's change set was not applied in full (it was refused,
+/// or an epoch is not as it approved), which a fresh preview mends; `130` means the operator aborted the per-epoch confirm prompt
+/// (mirrors the SIGINT convention). Kept as an exhaustive `match` so new
+/// error variants force a deliberate classification.
 fn exit_code(error: &ApplyError) -> i32 {
     match error {
         ApplyError::Context(_)
@@ -148,6 +168,8 @@ fn exit_code(error: &ApplyError) -> i32 {
         | ApplyError::Secrets(_)
         | ApplyError::HostPathValidation(_)
         | ApplyError::ResourcePrepare(_) => 1,
+
+        ApplyError::ChangeSet { .. } | ApplyError::Moved { .. } => 3,
 
         ApplyError::AbortedByUser { .. } => 130,
     }

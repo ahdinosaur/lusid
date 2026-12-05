@@ -14,8 +14,10 @@ Lusid takes a `.lusid` plan (written in the **Rimu** language), optionally a par
 4. Expands ResourceParams into a tree of resource **atoms**. `on_change` operations stay on each plan-item branch's `PlanMeta::handlers`.
 5. Makes one atom of the atoms of each key (`merge_atoms` in `plan/src/merge.rs`). Two items that manage one thing and want different things for it end the run as a key conflict, before any probe (`check_keys` in `plan/src/conflict.rs`). Where they agree, the thing is one atom that lists each item's path, and is probed once and changed once.
 6. Computes dependency **epochs** over the atom tree (topological layers via Kahn's algorithm).
-7. For each epoch in order: probe state for atoms in that epoch, compute changes, then pause for an operator ack (skipped with `--yes` or when the epoch is empty) before applying the change operations (change phase, `Phase::Change`), then applying `on_change` ops for any plan item whose last atom is in this epoch and which had at least one atom change (on-change phase, `Phase::OnChange`). An atom that several items declare is an atom of each of them. Streams structured updates as JSON to stdout; reads `AckAction` JSON from stdin at each epoch boundary.
+7. For each epoch in order: probe state for atoms in that epoch, compute changes, then get the epoch approved (see below) before applying the change operations (change phase, `Phase::Change`), then applying `on_change` ops for any plan item whose last atom is in this epoch and which had at least one atom change (on-change phase, `Phase::OnChange`). An atom that several items declare is an atom of each of them. Streams structured updates as JSON to stdout.
 8. The `lusid` CLI renders a TUI from those updates.
+
+No operation runs that no **approval** covers, and an approval is given in one of two ways. With no change set it is given an epoch at a time: an epoch that has something to do sends `EpochReady` and reads one `AckAction` from stdin, and a yes approves what that event showed. `--yes` answers each ask itself, with no read. With a change set (`lusid-apply --change-set <file>`) it was given whole, before the run: the run asks nothing, applies each epoch it finds as the change set holds it, and stops before the first operation of one that is not, as failed with the kind `Moved`. `lusid-apply/README.md`, "An approved change set", says what is the same change, what becomes of an unknown and of a prediction that missed, and which change sets are refused before any probe.
 
 A **preview** (`lusid-apply --preview`) is steps 1 to 6, then step 7 with the writes off: every epoch is probed and its changes computed, with no ack and no operation, so each atom is probed before any change is made. An atom of an epoch that follows a change is answered from what is there now, a prediction the change set marks as `follows_a_change`. An atom whose probe cannot be made until something it requires is applied is **unknown**. The run ends by sending the **change set**, `ChangeSet` in `apply-stdio/src/change_set.rs`: for every atom whether it would change, or that it is unknown, the `on_change` handlers that would fire, and a digest of both. `lusid local preview`, `lusid dev preview` and `lusid remote preview` each start one, and print the change set at the end of the plain log (`change_set_lines` in `lusid/src/tui/plain.rs`), or pass the stream on under `--json`. The TUI has no flow over a preview, so none is drawn for one.
 
@@ -39,7 +41,7 @@ A **preview** (`lusid-apply --preview`) is steps 1 to 6, then step 7 with the wr
 
 To understand the runtime behavior, read in this order:
 1. `lusid-apply/src/lib.rs` (full pipeline, and the driver of a run)
-2. `lusid-apply/src/run.rs` (the core of a run: what each resource epoch decides)
+2. `lusid-apply/src/run.rs` (the core of a run: what each resource epoch decides), then `lusid-apply/src/approval.rs` (what an apply held to a change set is checked against)
 3. `plan/src/lib.rs` (planning recursion + resource modules)
 4. `params/src/lib.rs` (schema/value validation)
 5. `causality/src/epoch.rs` (dependency scheduling)
@@ -125,7 +127,9 @@ A failed probe has no event of its own: the final event's error names its atom (
 
 A plan error's kind holds its plan file and its place there, found by `PlanError::span`, which walks to the innermost span: a new variant under `PlanError` gets an arm in its type's `span`.
 
-The protocol is bidirectional: at each resource-epoch boundary the producer emits `AppUpdate::EpochReady` and blocks reading one line of `AckAction` JSON (`{"action":"apply"}` / `{"action":"abort"}`) from stdin before running any op. `--yes` skips both the emission and the read. EOF or a parse error halts the apply. The reverse channel sees no other traffic; never write anything else to the child's stdin.
+The protocol is bidirectional: at the boundary of each resource epoch that has something to do, the producer emits `AppUpdate::EpochReady` and blocks reading one line of `AckAction` JSON (`{"action":"apply"}` / `{"action":"abort"}`) from stdin before running any op. With `--yes` it still emits the event, and answers it itself, with no read. EOF or a parse error halts the apply. A run that applies a change set emits no `EpochReady` and reads nothing from stdin. The reverse channel sees no other traffic; never write anything else to the child's stdin.
+
+A run held to a change set that stops, or whose change set is refused, ends as failed with a kind of its own, `Moved` or `ChangeSet`, and the worker exits 3 for both, since a fresh preview mends both. `Moved` names the epoch and its atoms' keys under `atoms`.
 
 ### The MCP server
 `lusid mcp` (`lusid/src/mcp/`) serves the Model Context Protocol on stdin and stdout, through `rmcp`. Stdout carries the protocol's messages and nothing else: never print there, and log through tracing, which writes to stderr.
@@ -188,7 +192,7 @@ The core holds every decision of the per-epoch loop, and its tests step each one
 Per resource epoch K, the core:
 
 - **Probes**: asks for a probe of each atom, all in one effect. When every probe is back it takes the atoms in the epoch's order, whatever order the probes came back in, and computes each atom's change. When an atom changes, the core records it under each branch of `handler_branches_of` in `changed_atoms_by_branch: HashMap<usize, BTreeSet<usize>>`.
-- **Ask**: sends `EpochReady` and asks for an approval, where an atom changes or a handler is due. An epoch with neither asks nothing.
+- **Approval**: with no change set (`Writes::Asked`), sends `EpochReady` and asks for an approval, where an atom changes or a handler is due. An epoch with neither asks nothing. Held to a change set (`Writes::Approved`), asks nothing: it goes on where each atom's change and each due handler is what the change set holds (`Approved` in `lusid-apply/src/approval.rs`), and ends the run where one is not (`Ending::Moved`).
 - **Change phase** (`Phase::Change`): orders the change ops through `compute_epochs` + `Operation::merge`, and asks for them one at a time.
 - **On-change phase** (`Phase::OnChange`): iterates `latest_epoch_by_branch` in (deterministic) BTreeMap order. For each `(branch_idx, latest)` where `latest == K` and `changed_atoms_by_branch` holds `branch_idx`, it reads the handlers off that branch's `meta.handlers` and runs them through the same merge + apply flow. The branch's entry is taken as its handlers are, so a handler fires once.
 
@@ -198,6 +202,7 @@ The first probe or operation that fails ends the run, and `Cancelled` ends it as
 
 A preview is the same core, started with `Writes::Off`: `Run::start` takes it beside the tree, the epochs and what each atom requires. Each epoch is the probes alone. The core keeps an `AtomAnswer` for each atom as it diffs, goes straight on to the next epoch, and past the last epoch sends the change set and ends. It keeps the atoms that are still to be applied (`unsettled`), marks the probe of an atom that requires one (`Probe::may_be_unknown`), and answers unknown for such an atom where its probe cannot be made yet. It asks for no approval and no operation, which a test of the core holds. A change is still recorded under each branch whose handlers it fires, and the change set's handlers are those branches. A new decision of the per-epoch loop says what it does with the writes off.
 
+The core asks for no operation that no approval covers: every road to `begin_phase` for an epoch's changes goes through a yes to that epoch's ask or through the change set's check. A new road does too. `Effect::RunOperation` names the atoms the operation runs for, and the test `no_operation_is_asked_for_outside_the_approved_change_set` holds the property over every pair of machines a preview and an apply can find for a small plan of files, each there or not.
 
 ## Build / run / test (agent checklist)
 

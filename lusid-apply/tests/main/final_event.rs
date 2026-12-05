@@ -36,7 +36,7 @@ fn an_abort_at_a_confirm_ends_stdout_with_the_final_event_once() {
 
     // No `--yes`, and a closed stdin: the worker asks at the first epoch
     // and reads no answer, which is an abort.
-    let run = run_worker(dir.path(), &plan, &[]);
+    let run = run_worker(dir.path(), &plan, &[], "");
 
     assert_eq!(run.code, Some(130), "{run}");
     assert!(!target.exists(), "an aborted run made the target: {run}");
@@ -70,7 +70,7 @@ fn an_operation_that_cannot_start_fails_its_atom_and_the_run() {
     );
     let plan = directory_plan(&target, &on_change);
 
-    let run = run_worker(dir.path(), &plan, &["--yes"]);
+    let run = run_worker(dir.path(), &plan, &["--yes"], "");
 
     assert_eq!(run.code, Some(1), "{run}");
     assert!(target.is_dir(), "the change before the handler: {run}");

@@ -13,9 +13,15 @@
 //!   one effect. Nothing is diffed until every probe is back, and then the
 //!   atoms are taken in the epoch's order, whatever order the probes came
 //!   back in.
-//! - **The ask.** An epoch in which an atom changes, or a handler is due,
-//!   sends [`AppUpdate::EpochReady`] and asks for an approval. An epoch
-//!   with nothing to do asks nothing.
+//! - **The approval.** No operation is asked for that no approval covers.
+//!   An approval is one thing, given in one of two ways. With no change
+//!   set ([`Writes::Asked`]) it is given a step at a time: an epoch in
+//!   which an atom changes, or a handler is due, sends
+//!   [`AppUpdate::EpochReady`] and asks, and a yes approves what that ask
+//!   showed. An epoch with nothing to do asks nothing. With a change set
+//!   ([`Writes::Approved`]) it was given whole, before the run: the epoch
+//!   asks nothing, and goes on only where what it found is what the
+//!   change set holds for it.
 //! - **The change phase** ([`Phase::Change`]). The operations of the
 //!   epoch's changes are ordered into operation epochs, merged by family
 //!   within each, and run one at a time.
@@ -25,6 +31,15 @@
 //!   fires once. An atom that several items declare is an atom of each of
 //!   them, so a change to it fires the handlers of each, once each.
 //! - **A failure.** The first probe or operation that fails ends the run.
+//!
+//! A run held to a change set stops before the first operation of an epoch
+//! that is not as approved ([`Ending::Moved`]): an atom would change where
+//! no change was approved, would not where one was, or would change another
+//! way, or a handler is due that the change set does not hold so. An atom
+//! the preview could not probe is as approved where it turns out not to
+//! change, and not where it does. The core cannot tell a machine that
+//! something else moved from a prediction that missed, so both stop the
+//! run, and the ending says which answers were predictions.
 //!
 //! A preview is the same run with the writes off ([`Writes::Off`]). Every
 //! epoch is probed and diffed as above, and none asks and none runs an
@@ -63,12 +78,21 @@ use lusid_plan::{
 use lusid_resource::{AtomKey, Resource, ResourceChangeTrait, ResourceState, ResourceStateError};
 use lusid_tree::Tree;
 
-/// Whether a run makes the changes it finds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+use crate::approval::{Approved, Difference, Unapproved};
+
+/// Whether a run makes the changes it finds, and what approves them.
+#[derive(Debug)]
 pub(crate) enum Writes {
-    /// An apply: the changes of each epoch are asked about and made before
-    /// the next epoch is probed.
-    On,
+    /// An apply with no change set: the changes of each epoch are asked
+    /// about, and made before the next epoch is probed. A yes to an ask
+    /// approves what that ask showed.
+    Asked,
+
+    /// An apply held to a change set, which approved its changes before
+    /// it began: an epoch found as the change set holds it is applied with
+    /// nothing asked, and the run stops before the first operation of one
+    /// that is not.
+    Approved(Approved),
 
     /// A preview: every epoch is probed and diffed, and the run asks for
     /// no approval and no operation. It ends by sending the change set.
@@ -130,10 +154,12 @@ pub(crate) enum Effect<F> {
     AskApproval,
 
     /// Run this operation, and answer with [`Input::OperationDone`].
-    /// `index` is the operation's place in the stream. One operation is
-    /// out at a time.
+    /// `index` is the operation's place in the stream, and `atoms` are the
+    /// keys of the atoms it runs for, in the tree's order: each has a
+    /// change that an approval covers. One operation is out at a time.
     RunOperation {
         index: (usize, usize),
+        atoms: Vec<AtomKey>,
         operation: Operation,
     },
 
@@ -182,6 +208,15 @@ pub(crate) enum Ending<F> {
 
     /// The operations of an epoch's changes could not be ordered.
     Unordered(EpochError<PlanNodeId>),
+
+    /// What the run found in this epoch is not what its change set
+    /// approved, so it stopped before the epoch's first operation. `atoms`
+    /// are the atoms that are not as approved, in the epoch's order, and
+    /// after them those that fire a handler the change set does not hold.
+    Moved {
+        resource_epoch: usize,
+        atoms: Vec<Unapproved>,
+    },
 }
 
 /// An operation, or a subtree of them, with the atoms it runs for.
@@ -466,7 +501,7 @@ impl Run {
     fn begin_epoch<F>(&mut self, resource_epoch: usize, effects: &mut Vec<Effect<F>>) {
         let Some(atoms) = self.epochs.get_mut(resource_epoch).map(std::mem::take) else {
             let had_changes = match self.writes {
-                Writes::On => self.found_changes,
+                Writes::Asked | Writes::Approved(_) => self.found_changes,
                 Writes::Off => {
                     effects.push(Effect::Emit(AppUpdate::ChangeSet(self.take_change_set())));
                     false
@@ -525,12 +560,17 @@ impl Run {
         let mut epoch_changes = false;
         let mut changes: Vec<Attributed<PlanTree<Operation>>> = Vec::new();
         let mut change_labels: Vec<ChangeLabel> = Vec::new();
+        // The atoms of this epoch that are not as a change set approved.
+        let mut unapproved: Vec<Unapproved> = Vec::new();
         for (atom, resource) in atoms {
             let found = states
                 .remove(&atom)
                 .expect("every atom of the epoch was probed");
             let Some(state) = found else {
-                debug_assert_eq!(self.writes, Writes::Off, "an apply holds no unknown atom");
+                debug_assert!(
+                    matches!(self.writes, Writes::Off),
+                    "an apply holds no unknown atom",
+                );
                 let answer = AtomAnswer::unknown(self.atom_at(atom), follows_a_change);
                 self.answers.push(answer);
                 self.unsettled.insert(atom);
@@ -543,11 +583,23 @@ impl Run {
                 state,
             }));
 
-            if let Writes::Off = self.writes {
-                let answer = AtomAnswer::new(self.atom_at(atom), follows_a_change, change.clone());
-                self.answers.push(answer);
-                if change.is_some() || self.requires_unsettled(atom) {
-                    self.unsettled.insert(atom);
+            match &self.writes {
+                Writes::Asked => {}
+                Writes::Approved(approved) => {
+                    if let Some(difference) = approved.difference(&key, change.as_ref()) {
+                        unapproved.push(Unapproved {
+                            atom: key.clone(),
+                            difference,
+                        });
+                    }
+                }
+                Writes::Off => {
+                    let answer =
+                        AtomAnswer::new(self.atom_at(atom), follows_a_change, change.clone());
+                    self.answers.push(answer);
+                    if change.is_some() || self.requires_unsettled(atom) {
+                        self.unsettled.insert(atom);
+                    }
                 }
             }
 
@@ -595,23 +647,42 @@ impl Run {
 
         self.found_changes |= epoch_changes;
 
-        // A preview asks nothing and runs nothing. What this epoch would
-        // change, and which handlers it would fire, are in the change set
-        // the run ends with.
-        if let Writes::Off = self.writes {
-            return self.begin_epoch(resource_epoch + 1, effects);
-        }
+        match &self.writes {
+            // A preview asks nothing and runs nothing. What this epoch
+            // would change, and which handlers it would fire, are in the
+            // change set the run ends with.
+            Writes::Off => return self.begin_epoch(resource_epoch + 1, effects),
 
-        // The handlers due in this epoch: those of each branch whose last
-        // atom is in it, and under which an atom has changed, in this
-        // epoch or an earlier one.
-        let handlers_pending = self
-            .latest_epoch_by_branch
-            .iter()
-            .filter(|(branch, latest)| {
-                **latest == resource_epoch && self.changed_atoms_by_branch.contains_key(branch)
-            })
-            .count();
+            // The change set approved this epoch before the run, where
+            // the epoch is as the change set holds it: each atom's change,
+            // and each handler that is due. Then nothing is asked. Where
+            // it is not, nothing approves it, and no operation of it is
+            // asked for.
+            Writes::Approved(approved) => {
+                for (branch, atoms) in self.due_handlers(resource_epoch) {
+                    let fired = self.fired_handler(branch, atoms);
+                    if !approved.covers(&fired) {
+                        unapproved.extend(fired.atoms.into_iter().map(|atom| Unapproved {
+                            atom,
+                            difference: Difference::Handlers {
+                                item: fired.item.clone(),
+                            },
+                        }));
+                    }
+                }
+                if !unapproved.is_empty() {
+                    effects.push(Effect::End(Ending::Moved {
+                        resource_epoch,
+                        atoms: unapproved,
+                    }));
+                    return;
+                }
+                return self.begin_phase(resource_epoch, Phase::Change, changes, effects);
+            }
+
+            Writes::Asked => {}
+        }
+        let handlers_pending = self.due_handlers(resource_epoch).count();
         let atoms_changed = change_labels.len();
 
         // An epoch with no change and no handler due changes nothing on the
@@ -696,7 +767,13 @@ impl Run {
                 let index = (queue.operation_epoch, queue.next);
                 queue.next += 1;
                 effects.push(Effect::Emit(AppUpdate::OperationApplyStart { index }));
-                effects.push(Effect::RunOperation { index, operation });
+                effects.push(Effect::RunOperation {
+                    index,
+                    // A set of arena indices, so the keys are in the
+                    // tree's order.
+                    atoms: atoms.iter().map(|&atom| self.key_of(atom)).collect(),
+                    operation,
+                });
                 self.stage = Stage::Operating {
                     index,
                     atoms,
@@ -734,6 +811,43 @@ impl Run {
                 self.begin_phase(resource_epoch, Phase::OnChange, handlers, effects);
             }
             Phase::OnChange => self.begin_epoch(resource_epoch + 1, effects),
+        }
+    }
+
+    /// The branches whose handlers are due in this epoch, each with the
+    /// atoms that fire them: a branch whose last atom is in this epoch,
+    /// and under which an atom has changed, in this epoch or an earlier
+    /// one.
+    fn due_handlers(
+        &self,
+        resource_epoch: usize,
+    ) -> impl Iterator<Item = (usize, &BTreeSet<usize>)> {
+        self.latest_epoch_by_branch
+            .iter()
+            .filter(move |(_, latest)| **latest == resource_epoch)
+            .filter_map(|(branch, _)| Some((*branch, self.changed_atoms_by_branch.get(branch)?)))
+    }
+
+    /// The handlers of `branch` as they fire for the changes of `atoms`,
+    /// as a change set holds them.
+    fn fired_handler(&self, branch: usize, atoms: &BTreeSet<usize>) -> FiredHandler {
+        let meta = match self.tree.get(branch) {
+            Ok(PlanFlatTreeNode::Branch { meta, .. }) => meta,
+            _ => unreachable!("an atom's change is recorded under a branch with handlers"),
+        };
+        FiredHandler {
+            item: meta
+                .item_path()
+                .expect("a branch with handlers is a plan item's")
+                .clone(),
+            // A set of arena indices, so sorted here by key.
+            atoms: atoms
+                .iter()
+                .map(|&atom| self.key_of(atom))
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect(),
+            operations: meta.handlers.clone(),
         }
     }
 
@@ -779,26 +893,7 @@ impl Run {
         let handlers = self
             .changed_atoms_by_branch
             .iter()
-            .map(|(branch, atoms)| {
-                let meta = match self.tree.get(*branch) {
-                    Ok(PlanFlatTreeNode::Branch { meta, .. }) => meta,
-                    _ => unreachable!("an atom's change is recorded under a branch with handlers"),
-                };
-                FiredHandler {
-                    item: meta
-                        .item_path()
-                        .expect("a branch with handlers is a plan item's")
-                        .clone(),
-                    // A set of arena indices, so sorted here by key.
-                    atoms: atoms
-                        .iter()
-                        .map(|&atom| self.key_of(atom))
-                        .collect::<BTreeSet<_>>()
-                        .into_iter()
-                        .collect(),
-                    operations: meta.handlers.clone(),
-                }
-            })
+            .map(|(branch, atoms)| self.fired_handler(*branch, atoms))
             .collect();
         ChangeSet::new(std::mem::take(&mut self.answers), handlers)
     }
@@ -1005,7 +1100,7 @@ mod tests {
     use lusid_operation::operations::command::{CommandExecutor, CommandOperation};
     use lusid_operation::operations::file::FilePath;
     use lusid_plan::{PlanId, merge_atoms};
-    use lusid_resource::file::{FileResource, FileState, FileStateError};
+    use lusid_resource::file::{Content, FileResource, FileState, FileStateError};
 
     use super::*;
 
@@ -1074,7 +1169,7 @@ mod tests {
     /// (`/c`). `/a` and `/b` are in epoch 0 and `/c` in epoch 1, since
     /// `/c` requires `/a`.
     fn two_epochs() -> (Run, Vec<Effect<Failure>>) {
-        two_epochs_with(Writes::On)
+        two_epochs_with(Writes::Asked)
     }
 
     /// [`two_epochs`], as an apply or as a preview.
@@ -1136,6 +1231,16 @@ mod tests {
                     )
                 }
                 Effect::End(Ending::Unordered(error)) => format!("-> end: unordered: {error}"),
+                Effect::End(Ending::Moved {
+                    resource_epoch,
+                    atoms,
+                }) => {
+                    let atoms: Vec<String> = atoms.iter().map(Unapproved::to_string).collect();
+                    format!(
+                        "-> end: moved at epoch {resource_epoch}: {}",
+                        atoms.join("; ")
+                    )
+                }
             })
             .collect()
     }
@@ -1637,7 +1742,7 @@ mod tests {
     /// One item with a handler and two atoms, `/a` (2) in epoch 0 and `/b`
     /// (3) in epoch 1.
     fn item_with_a_handler() -> (Run, Vec<Effect<Failure>>) {
-        item_with_a_handler_with(Writes::On)
+        item_with_a_handler_with(Writes::Asked)
     }
 
     /// [`item_with_a_handler`], as an apply or as a preview.
@@ -1784,7 +1889,7 @@ mod tests {
         ]);
         let epochs = vec![vec![(2, file("/a"))], vec![(4, file("/b"))]];
         let (mut run, _) =
-            Run::start::<Failure>(atoms(tree), epochs, requires(&[(4, 2)]), Writes::On);
+            Run::start::<Failure>(atoms(tree), epochs, requires(&[(4, 2)]), Writes::Asked);
 
         assert_eq!(
             step(&mut run, probed(2, absent())),
@@ -1844,13 +1949,478 @@ mod tests {
         );
     }
 
+    /// Three items of one file each, as [`two_epochs`] has them, where `a`
+    /// and `c` each have a handler of their own. `/a` (2) and `/b` (4) are
+    /// in epoch 0, and `/c` (6), which requires `/a`, in epoch 1.
+    fn two_epochs_with_handlers(writes: Writes) -> (Run, Vec<Effect<Failure>>) {
+        let epochs = vec![
+            vec![(2, file("/a")), (4, file("/b"))],
+            vec![(6, file("/c"))],
+        ];
+        Run::start(handlers_tree(), epochs, requires(&[(6, 2)]), writes)
+    }
+
+    fn handlers_tree() -> PlanTree<Atom> {
+        atoms(plain_branch(vec![
+            item("a", vec![shell_op("reload a")], &["/a"]),
+            item("b", vec![], &["/b"]),
+            item("c", vec![shell_op("reload c")], &["/c"]),
+        ]))
+    }
+
+    /// Step a run to its end with no machine: `found` answers each probe,
+    /// by its atom, and every operation succeeds. Returns each effect the
+    /// run asked for, in order. A run that asks for an approval is not one
+    /// of these.
+    fn stepped_to_its_end(
+        (mut run, opening): (Run, Vec<Effect<Failure>>),
+        found: impl Fn(usize) -> Input<Failure>,
+    ) -> Vec<Effect<Failure>> {
+        let mut asked = Vec::new();
+        let mut effects: VecDeque<Effect<Failure>> = opening.into();
+        while let Some(effect) = effects.pop_front() {
+            match &effect {
+                Effect::Probe { probes, .. } => {
+                    for probe in probes {
+                        effects.extend(run.step(found(probe.atom)));
+                    }
+                }
+                Effect::RunOperation { .. } => {
+                    effects.extend(run.step(Input::OperationDone(Ok(()))));
+                }
+                Effect::AskApproval => panic!("the run asked for an approval"),
+                Effect::Emit(_) | Effect::End(_) => {}
+            }
+            asked.push(effect);
+        }
+        asked
+    }
+
+    /// The change set a preview's run sent.
+    fn change_set_of(effects: &[Effect<Failure>]) -> ChangeSet {
+        let mut sent = effects.iter().filter_map(|effect| match effect {
+            Effect::Emit(AppUpdate::ChangeSet(change_set)) => Some(change_set.clone()),
+            _ => None,
+        });
+        sent.next().expect("the preview sent a change set")
+    }
+
+    /// The change set of a preview of [`two_epochs`] that finds `/a` and
+    /// `/c` absent and `/b` present: `/a` and `/c` would change.
+    fn a_and_c_would_change() -> ChangeSet {
+        let found = |atom| probed(atom, if atom == 4 { present() } else { absent() });
+        change_set_of(&stepped_to_its_end(two_epochs_with(Writes::Off), found))
+    }
+
+    /// [`two_epochs`], as an apply held to `change_set`.
+    fn two_epochs_held_to(change_set: &ChangeSet) -> (Run, Vec<Effect<Failure>>) {
+        let tree = atoms(plain_branch(vec![
+            item("a", vec![], &["/a"]),
+            item("b", vec![], &["/b"]),
+            item("c", vec![], &["/c"]),
+        ]));
+        let approved = Approved::of(change_set, &tree).expect("the change set is of this plan");
+        two_epochs_with(Writes::Approved(approved))
+    }
+
+    /// The change set is the approval, so the run asks nothing and sends
+    /// no `EpochReady`: each epoch goes from its diff to its operations.
+    #[test]
+    fn an_apply_held_to_a_change_set_asks_nothing_where_each_epoch_is_as_approved() {
+        let (mut run, _) = two_epochs_held_to(&a_and_c_would_change());
+        step(&mut run, probed(4, present()));
+        assert_eq!(
+            step(&mut run, probed(2, absent())),
+            [
+                "ResourceStatesNodeComplete file:/a: Absent",
+                "ResourceChangesNode file:/a: a change",
+                "OperationsNode file:/a",
+                "ResourceStatesNodeComplete file:/b: Present",
+                "ResourceChangesNode file:/b: no change",
+                "OperationsApplyEpochAdded 0: epoch 0, Change, 1 operations",
+                "OperationApplyStart 0.0",
+                "-> run 0.0",
+            ],
+        );
+        step(&mut run, Input::OperationDone(Ok(())));
+        assert_eq!(
+            step(&mut run, probed(6, absent())),
+            [
+                "ResourceStatesNodeComplete file:/c: Absent",
+                "ResourceChangesNode file:/c: a change",
+                "OperationsNode file:/c",
+                "OperationsApplyEpochAdded 1: epoch 1, Change, 1 operations",
+                "OperationApplyStart 1.0",
+                "-> run 1.0",
+            ],
+        );
+        assert_eq!(
+            step(&mut run, Input::OperationDone(Ok(()))),
+            [
+                "OperationApplyComplete 1.0",
+                "-> end: succeeded, with changes",
+            ],
+        );
+    }
+
+    /// Each way an epoch can be other than approved stops the run before
+    /// the epoch's first operation, and names the atom. `/b` was approved
+    /// to stand and `/a` to change, and both were probed before any
+    /// change.
+    #[test]
+    fn an_epoch_that_is_not_as_approved_stops_the_run_before_its_first_operation() {
+        let (mut run, _) = two_epochs_held_to(&a_and_c_would_change());
+        step(&mut run, probed(2, absent()));
+        assert_eq!(
+            step(&mut run, probed(4, absent()))
+                .last()
+                .map(String::as_str),
+            Some("-> end: moved at epoch 0: file:/b would change, where no change was approved"),
+        );
+
+        let (mut run, _) = two_epochs_held_to(&a_and_c_would_change());
+        step(&mut run, probed(2, present()));
+        assert_eq!(
+            step(&mut run, probed(4, present())),
+            [
+                "ResourceStatesNodeComplete file:/a: Present",
+                "ResourceChangesNode file:/a: no change",
+                "ResourceStatesNodeComplete file:/b: Present",
+                "ResourceChangesNode file:/b: no change",
+                "-> end: moved at epoch 0: file:/a would not change, where a change was approved",
+            ],
+        );
+        // The run has ended, and asks for nothing more.
+        assert_eq!(step(&mut run, probed(6, absent())), [] as [&str; 0]);
+    }
+
+    /// The change of `/c` was predicted, with the change to `/a` not yet
+    /// made. Found other in the apply, it stops the run as a machine that
+    /// moved does, since the core cannot tell the two apart, and the
+    /// ending says that the answer was a prediction. Epoch 0 was applied
+    /// first.
+    #[test]
+    fn a_change_that_turns_out_other_than_predicted_stops_the_run_at_its_epoch() {
+        let (mut run, _) = two_epochs_held_to(&a_and_c_would_change());
+        step(&mut run, probed(2, absent()));
+        step(&mut run, probed(4, present()));
+        step(&mut run, Input::OperationDone(Ok(())));
+
+        assert_eq!(
+            step(&mut run, probed(6, present())),
+            [
+                "ResourceStatesNodeComplete file:/c: Present",
+                "ResourceChangesNode file:/c: no change",
+                "-> end: moved at epoch 1: file:/c would not change, where a change was approved \
+                 (a prediction, made ahead of an earlier change)",
+            ],
+        );
+    }
+
+    /// A change is approved as it was read, to its last field. The file
+    /// `/a` is to hold the bytes of a source, and the preview found no
+    /// file there. The apply finds one that holds other bytes, so its
+    /// change would overwrite what nobody approved the loss of: it is
+    /// another change than the approved one.
+    #[test]
+    fn a_change_other_than_the_approved_one_stops_the_run() {
+        let sourced = || {
+            Resource::File(FileResource::Sourced {
+                source: FilePath::new("/source"),
+                path: FilePath::new("/a"),
+                is_secret: false,
+                sudo: false,
+            })
+        };
+        let tree = || {
+            let mut item = item("a", vec![], &[]);
+            if let PlanTree::Branch { children, .. } = &mut item {
+                children.push(PlanTree::Leaf {
+                    meta: PlanMeta::default(),
+                    node: sourced(),
+                });
+            }
+            atoms(plain_branch(vec![item]))
+        };
+        let run = |writes| Run::start(tree(), vec![vec![(2, sourced())]], requires(&[]), writes);
+        let not_sourced = |current: Option<&str>| {
+            ResourceState::File(FileState::NotSourced {
+                current: current.map(|bytes| Content::Bytes(bytes.into())),
+                desired: Content::Bytes("wanted".into()),
+            })
+        };
+
+        let preview = stepped_to_its_end(run(Writes::Off), |atom| probed(atom, not_sourced(None)));
+        let held = || {
+            let approved = Approved::of(&change_set_of(&preview), &tree());
+            run(Writes::Approved(
+                approved.expect("the change set is of this plan"),
+            ))
+            .0
+        };
+
+        // Found as the preview found it, the file's change is the approved
+        // one, and its operation is asked for.
+        let as_approved = step(&mut held(), probed(2, not_sourced(None)));
+        assert_eq!(as_approved.last().map(String::as_str), Some("-> run 0.0"));
+
+        let other = step(&mut held(), probed(2, not_sourced(Some("someone else's"))));
+        assert_eq!(
+            other.last().map(String::as_str),
+            Some("-> end: moved at epoch 0: file:/a would change another way than was approved"),
+        );
+    }
+
+    /// `/c` could not be probed in the preview, so the change set answers
+    /// unknown for it. Found as the plan wants it, it is no change, and
+    /// the run goes on. Found to change, it was not approved.
+    #[test]
+    fn an_unknown_that_is_no_change_goes_on_and_one_that_is_a_change_stops_the_run() {
+        let unknown = || {
+            let found = |atom| match atom {
+                2 => probed(2, absent()),
+                4 => probed(4, present()),
+                _ => cannot_probe_yet(atom),
+            };
+            change_set_of(&stepped_to_its_end(two_epochs_with(Writes::Off), found))
+        };
+
+        let (mut run, _) = two_epochs_held_to(&unknown());
+        step(&mut run, probed(2, absent()));
+        step(&mut run, probed(4, present()));
+        step(&mut run, Input::OperationDone(Ok(())));
+        assert_eq!(
+            step(&mut run, probed(6, present())),
+            [
+                "ResourceStatesNodeComplete file:/c: Present",
+                "ResourceChangesNode file:/c: no change",
+                "-> end: succeeded, with changes",
+            ],
+        );
+
+        let (mut run, _) = two_epochs_held_to(&unknown());
+        step(&mut run, probed(2, absent()));
+        step(&mut run, probed(4, present()));
+        step(&mut run, Input::OperationDone(Ok(())));
+        assert_eq!(
+            step(&mut run, probed(6, absent())),
+            [
+                "ResourceStatesNodeComplete file:/c: Absent",
+                "ResourceChangesNode file:/c: a change",
+                "OperationsNode file:/c",
+                "-> end: moved at epoch 1: file:/c would change, which the preview could not know",
+            ],
+        );
+    }
+
+    /// The property an approval rests on, over every pair of machines a
+    /// preview and an apply can find for three files, each there or not,
+    /// where the preview may also be unable to probe `/c`: 80 runs. A
+    /// file here changes one way alone, so a change that is another than
+    /// the approved one has a test of its own. The apply is held to the
+    /// preview's change set, and its probes answer what the apply's
+    /// machine holds, whatever the preview found.
+    ///
+    /// - An operation runs only for atoms the change set approves a
+    ///   change for, and a handler's only where the change set holds it.
+    /// - The run stops at the first epoch that is not as approved, with no
+    ///   operation of that epoch or a later one.
+    /// - Where every epoch is as approved, it runs every approved change
+    ///   and handler.
+    #[test]
+    fn no_operation_is_asked_for_outside_the_approved_change_set() {
+        // Whether `/a`, `/b` and `/c` are there, and for a preview whether
+        // `/c` can be probed.
+        let machines = |with_unknown: bool| {
+            let mut machines = Vec::new();
+            for bits in 0..8 {
+                let there = [bits & 1 != 0, bits & 2 != 0, bits & 4 != 0];
+                machines.push((there, true));
+                // `/c` cannot be probed yet only where `/a` would change.
+                if with_unknown && !there[0] && there[2] {
+                    machines.push((there, false));
+                }
+            }
+            machines
+        };
+        let found = |(there, probes_c): ([bool; 3], bool)| {
+            move |atom: usize| {
+                let there = there[atom / 2 - 1];
+                match (atom, probes_c) {
+                    (6, false) => cannot_probe_yet(6),
+                    _ => probed(atom, if there { present() } else { absent() }),
+                }
+            }
+        };
+        let key = |atom: usize| AtomKey::new("file", ["/a", "/b", "/c"][atom / 2 - 1]);
+
+        let mut runs = 0;
+        for previewed in machines(true) {
+            let preview =
+                stepped_to_its_end(two_epochs_with_handlers(Writes::Off), found(previewed));
+            let change_set = change_set_of(&preview);
+            let approved_changes: BTreeSet<AtomKey> = change_set
+                .answers()
+                .iter()
+                .filter(|answer| answer.is_change())
+                .map(|answer| answer.atom.clone())
+                .collect();
+            let approved_handlers: Vec<String> = change_set
+                .handlers()
+                .iter()
+                .flat_map(|fired| &fired.operations)
+                .map(|operation| format!("{operation:?}"))
+                .collect();
+
+            for applied in machines(false) {
+                runs += 1;
+                let said = format!("previewed {previewed:?}, applied to {applied:?}");
+                let approved = Approved::of(&change_set, &handlers_tree()).expect(&said);
+                let apply = stepped_to_its_end(
+                    two_epochs_with_handlers(Writes::Approved(approved)),
+                    found(applied),
+                );
+
+                let mut ran_for: BTreeSet<AtomKey> = BTreeSet::new();
+                let mut handlers_run = 0;
+                for effect in &apply {
+                    let Effect::RunOperation {
+                        atoms, operation, ..
+                    } = effect
+                    else {
+                        continue;
+                    };
+                    assert!(
+                        atoms.iter().all(|atom| approved_changes.contains(atom)),
+                        "{said}: an operation ran for {atoms:?}",
+                    );
+                    if let Operation::Command(_) = operation {
+                        handlers_run += 1;
+                        assert!(
+                            approved_handlers.contains(&format!("{operation:?}")),
+                            "{said}: the handler {operation:?} ran",
+                        );
+                    }
+                    ran_for.extend(atoms.iter().cloned());
+                }
+
+                // An atom is as approved where the apply finds it as the
+                // preview did, or finds an unknown `/c` there.
+                let as_approved = |atom: usize| {
+                    let at = atom / 2 - 1;
+                    match (atom, previewed.1) {
+                        (6, false) => applied.0[at],
+                        _ => previewed.0[at] == applied.0[at],
+                    }
+                };
+                let stopped_at = if !(as_approved(2) && as_approved(4)) {
+                    Some(0)
+                } else if !as_approved(6) {
+                    Some(1)
+                } else {
+                    None
+                };
+                match (apply.last(), stopped_at) {
+                    (Some(Effect::End(Ending::Moved { resource_epoch, .. })), Some(epoch)) => {
+                        assert_eq!(*resource_epoch, epoch, "{said}");
+                        let later: Vec<AtomKey> = match epoch {
+                            0 => vec![key(2), key(4), key(6)],
+                            _ => vec![key(6)],
+                        };
+                        assert!(
+                            later.iter().all(|atom| !ran_for.contains(atom)),
+                            "{said}: an operation ran for {ran_for:?}",
+                        );
+                    }
+                    (Some(Effect::End(Ending::Succeeded { .. })), None) => {
+                        assert_eq!(ran_for, approved_changes, "{said}");
+                        assert_eq!(handlers_run, approved_handlers.len(), "{said}");
+                    }
+                    (ending, _) => panic!("{said}: ended as {ending:?}"),
+                }
+            }
+        }
+        assert_eq!(runs, 80);
+    }
+
+    /// A handler is an entry of the change set, and one that is due fires
+    /// only where the change set holds it. Here the plan gained an
+    /// `on_change` after its preview, on an item whose atom changes as
+    /// approved.
+    #[test]
+    fn a_handler_that_the_change_set_does_not_hold_stops_the_run_before_its_epoch_s_operations() {
+        let conf = |handlers| atoms(plain_branch(vec![item("conf", handlers, &["/a"])]));
+        let epochs = || vec![vec![(2, file("/a"))]];
+        let preview = Run::start(conf(vec![]), epochs(), requires(&[]), Writes::Off);
+        let change_set = change_set_of(&stepped_to_its_end(preview, |atom| probed(atom, absent())));
+
+        let approved = Approved::of(&change_set, &conf(vec![handler_op()])).expect("its atoms");
+        let (mut run, _) = Run::start::<Failure>(
+            conf(vec![handler_op()]),
+            epochs(),
+            requires(&[]),
+            Writes::Approved(approved),
+        );
+        assert_eq!(
+            step(&mut run, probed(2, absent()))
+                .last()
+                .map(String::as_str),
+            Some(
+                "-> end: moved at epoch 0: file:/a would fire the `on_change` of conf, \
+                 which was not approved as it would fire"
+            ),
+        );
+    }
+
+    /// A change set approves the plan it was made of. One of another plan
+    /// approves no run: it is refused before the run starts, so before any
+    /// probe.
+    #[test]
+    fn a_change_set_of_another_plan_is_refused() {
+        let plan = |items: Vec<PlanTree<Resource>>| atoms(plain_branch(items));
+        let change_set_of_plan = |tree: PlanTree<Atom>, epochs| {
+            let preview = Run::start(tree, epochs, requires(&[]), Writes::Off);
+            change_set_of(&stepped_to_its_end(preview, |atom| probed(atom, absent())))
+        };
+        let a = || item("a", vec![handler_op()], &["/a"]);
+        let change_set = change_set_of_plan(plan(vec![a()]), vec![vec![(2, file("/a"))]]);
+        let refused = |tree: PlanTree<Atom>| {
+            let refusal = Approved::of(&change_set, &tree).expect_err("another plan");
+            refusal.to_string()
+        };
+
+        assert_eq!(
+            refused(plan(vec![a(), item("b", vec![], &["/b"])])),
+            "the plan holds the atom file:/b, and the change set has no answer for it",
+        );
+        assert_eq!(
+            refused(plan(vec![])),
+            "the change set answers for the atom file:/a, which the plan does not hold",
+        );
+        assert_eq!(
+            refused(plan(vec![item("renamed", vec![handler_op()], &["/a"])])),
+            "the plan declares the atom file:/a in other items than the change set lists for it",
+        );
+        assert_eq!(
+            refused(plan(vec![item("a", vec![shell_op("false")], &["/a"])])),
+            "the change set holds `on_change` operations for the item a, and the plan declares \
+             others for it, or none",
+        );
+        assert_eq!(
+            refused(plan(vec![item("a", vec![], &["/a"])])),
+            "the change set holds `on_change` operations for the item a, and the plan declares \
+             others for it, or none",
+        );
+        assert!(Approved::of(&change_set, &plan(vec![a()])).is_ok());
+    }
+
     #[test]
     fn a_run_of_no_epochs_ends_at_its_start_with_no_change() {
         let (_, opening) = Run::start::<Failure>(
             atoms(plain_branch(vec![])),
             vec![],
             requires(&[]),
-            Writes::On,
+            Writes::Asked,
         );
         assert_eq!(told(&opening), ["-> end: succeeded, with no change"]);
     }

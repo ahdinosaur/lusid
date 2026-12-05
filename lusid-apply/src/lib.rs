@@ -1,12 +1,14 @@
-//! Pipeline orchestrator. Public surface: [`apply`], [`ApplyOptions`] and
-//! [`Mode`].
+//! Pipeline orchestrator. Public surface: [`apply`], [`ApplyOptions`],
+//! [`Mode`] and [`Approval`].
 //! See the crate README for the phase-by-phase pipeline.
 //!
 //! Once a plan is a tree of atoms in epochs, the run is a core and a
 //! driver: the core, `Run` in `run.rs`, decides each step, and the driver,
 //! `drive`, does what it asks. A preview ([`Mode::Preview`]) goes the same
 //! road with the writes off: the core asks for every probe and for no
-//! operation, and ends by sending the plan's change set.
+//! operation, and ends by sending the plan's change set. An apply may be
+//! held to such a change set ([`Approval::ChangeSet`]): it then asks
+//! nothing, and does what the change set holds or stops.
 //!
 //! Stdout is reserved for the newline-delimited [`AppUpdate`] protocol;
 //! human-facing output goes to stderr via `tracing`. The stream's first
@@ -15,12 +17,12 @@
 //! [`AppUpdate::RunEnded`], on every ending.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use lusid_apply_stdio::{
-    AckAction, AppUpdate, ConflictPlace, RunEnding, RunError, RunErrorKind, STREAM_VERSION,
-    Sequenced, SourcePosition, SourceSpan,
+    AckAction, AppUpdate, ChangeSet, ConflictPlace, RunEnding, RunError, RunErrorKind,
+    STREAM_VERSION, Sequenced, SourcePosition, SourceSpan,
 };
 use lusid_causality::{EpochError, compute_epochs, compute_requirements};
 use lusid_ctx::{Context, ContextError};
@@ -28,7 +30,7 @@ use lusid_operation::{Operation, OperationApplyError};
 use lusid_params::ParamsContext;
 use lusid_plan::{
     self, Atom, KeyConflict, MergeCycle, MergeError, PlanError, PlanId, PlanMeta, PlanNodeId,
-    PlanTree, SubItemScope, map_plan_subitems, merge_atoms, plan,
+    PlanPath, PlanTree, SubItemScope, map_plan_subitems, merge_atoms, plan,
 };
 use lusid_resource::{
     AtomKey, HostPathValidationError, Resource, ResourcePrepareError, ResourceStateError,
@@ -44,8 +46,11 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
 
+use crate::approval::Approved;
+pub use crate::approval::{Difference, OtherPlan, Unapproved};
 use crate::run::{Effect, Ending, Input, Probe, Run, Writes};
 
+mod approval;
 mod run;
 
 /// Inputs for [`apply`]. `root_path` is the lusid working-dir root passed to
@@ -77,16 +82,11 @@ pub struct ApplyOptions {
 }
 
 /// How far a run goes once the plan is a tree of atoms in epochs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Mode {
-    /// Probe each epoch, ask, and make its changes before the next epoch
-    /// is probed.
-    ///
-    /// With `yes` every ask is answered `Apply` and no line is read. When
-    /// `false`, the run sends [`AppUpdate::EpochReady`] before the
-    /// operations of each epoch that has any, and reads one line of
-    /// [`AckAction`] JSON from stdin.
-    Apply { yes: bool },
+    /// Probe each epoch, and make the changes `approval` covers before
+    /// the next epoch is probed.
+    Apply { approval: Approval },
 
     /// Probe every atom of every epoch and change nothing: no ask and no
     /// operation. The run ends by sending [`AppUpdate::ChangeSet`], what
@@ -103,6 +103,46 @@ pub enum Mode {
     /// `ResourcesNode`, `ResourcesComplete`, `PipelineInfo` and the final
     /// event.
     ParseOnly,
+}
+
+/// What approves the changes of an apply. No operation is run that no
+/// approval covers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Approval {
+    /// An answer for each epoch as it comes. The run sends
+    /// [`AppUpdate::EpochReady`] before the operations of each epoch that
+    /// has any, and reads one line of [`AckAction`] JSON from stdin: a yes
+    /// approves what that event showed.
+    Asked,
+
+    /// Each epoch as it comes, unseen: every ask is answered `Apply`, and
+    /// no line is read.
+    Yes,
+
+    /// The change set in this file, which a preview of the same plan gave:
+    /// the value of its [`AppUpdate::ChangeSet`] event, as JSON. It
+    /// approves the whole run before it begins. The run asks nothing and
+    /// reads nothing from stdin. It applies each epoch that it finds as
+    /// the change set holds it, and stops before the first operation of
+    /// one that it does not.
+    ChangeSet(PathBuf),
+}
+
+/// Why the change set an apply was given was refused, before any probe.
+#[derive(Error, Debug)]
+pub enum ChangeSetRefusal {
+    /// The file cannot be read. Check the path given as `--change-set`.
+    #[error("it cannot be read: {0}")]
+    Unread(#[source] std::io::Error),
+
+    /// It is no change set, or its digest is not that of what it holds.
+    #[error("it does not read as a change set: {0}")]
+    Unparsed(#[source] serde_json::Error),
+
+    /// It is of another plan than the run's, or the plan was changed
+    /// after the preview. Preview the plan as it is now.
+    #[error("it is of another plan: {0}")]
+    OtherPlan(#[source] OtherPlan),
 }
 
 #[derive(Error, Debug)]
@@ -185,6 +225,26 @@ pub enum ApplyError {
         format_aborted_by_user(*resource_epoch, *total)
     )]
     AbortedByUser { resource_epoch: usize, total: usize },
+
+    /// The change set the run was to apply was refused. Raised once the
+    /// tree of atoms is built, before any probe.
+    #[error("the change set at {} cannot be applied: {reason}. Preview again, and apply that change set.", path.display())]
+    ChangeSet {
+        path: PathBuf,
+        #[source]
+        reason: ChangeSetRefusal,
+    },
+
+    /// What the run found at `resource_epoch` is not what its change set
+    /// approved, so it stopped before that epoch's first operation.
+    /// `atoms` are the atoms that are not as approved. Earlier epochs stay
+    /// applied.
+    #[error("{}", format_moved(*resource_epoch, *total, atoms))]
+    Moved {
+        resource_epoch: usize,
+        total: usize,
+        atoms: Vec<Unapproved>,
+    },
 }
 
 impl From<MergeError> for ApplyError {
@@ -202,16 +262,74 @@ impl From<MergeError> for ApplyError {
 /// so we singularise to avoid the "epochs 1 through 1" awkwardness.
 fn format_aborted_by_user(resource_epoch: usize, total: usize) -> String {
     let one_based = resource_epoch + 1;
-    let prior_summary = match resource_epoch {
+    let prior_summary = prior_epochs_summary(resource_epoch);
+    format!(
+        "aborted at resource epoch {one_based} of {total}; {prior_summary}. \
+         Re-run to retry from this epoch."
+    )
+}
+
+/// What became of the epochs before `resource_epoch`, zero-based, in a
+/// run that stopped there.
+fn prior_epochs_summary(resource_epoch: usize) -> String {
+    match resource_epoch {
         0 => "no earlier epochs ran".to_string(),
         1 => "epoch 1 has already been applied to the target".to_string(),
         prior_count => {
             format!("epochs 1 through {prior_count} have already been applied to the target")
         }
+    }
+}
+
+/// How many atoms the message of [`ApplyError::Moved`] names. Past it the
+/// message counts the rest, so that an epoch of any size makes a message
+/// a person can read. The final event names every atom by its key.
+const MAX_MOVED_NAMED: usize = 8;
+
+/// Build the operator-facing message for [`ApplyError::Moved`]. It says
+/// that the machine has moved, but where every difference comes of an
+/// atom the preview could not probe: that atom's own change, and the
+/// handlers of an item that such an atom's change fires, which the
+/// preview could not know would fire so. Then nothing moved, and the
+/// change was never approved.
+fn format_moved(resource_epoch: usize, total: usize, atoms: &[Unapproved]) -> String {
+    let one_based = resource_epoch + 1;
+    let unknown: Vec<&AtomKey> = atoms
+        .iter()
+        .filter(|atom| atom.difference == Difference::WasUnknown)
+        .map(|atom| &atom.atom)
+        .collect();
+    let fired_by_an_unknown = |item: &PlanPath| {
+        atoms.iter().any(|atom| {
+            unknown.contains(&&atom.atom)
+                && matches!(&atom.difference, Difference::Handlers { item: fired } if fired == item)
+        })
     };
+    let could_not_know = atoms.iter().all(|atom| match &atom.difference {
+        Difference::WasUnknown => true,
+        Difference::Handlers { item } => fired_by_an_unknown(item),
+        Difference::Change { .. }
+        | Difference::NoChange { .. }
+        | Difference::OtherChange { .. } => false,
+    });
+    let headline = if could_not_know {
+        "the change set does not approve a change the preview could not know"
+    } else {
+        "the machine has moved since the preview"
+    };
+    let mut named: Vec<String> = atoms
+        .iter()
+        .take(MAX_MOVED_NAMED)
+        .map(Unapproved::to_string)
+        .collect();
+    if atoms.len() > MAX_MOVED_NAMED {
+        named.push(format!("and {} more", atoms.len() - MAX_MOVED_NAMED));
+    }
     format!(
-        "aborted at resource epoch {one_based} of {total}; {prior_summary}. \
-         Re-run to retry from this epoch."
+        "{headline}: at resource epoch {one_based} of {total}, {}. No operation of that epoch \
+         was run; {}. Preview again, and apply that change set.",
+        named.join("; "),
+        prior_epochs_summary(resource_epoch),
     )
 }
 
@@ -304,6 +422,15 @@ fn run_ending(
         ApplyError::OperationApply { atoms, .. } => RunErrorKind::Operation {
             atoms: atoms.clone(),
         },
+        ApplyError::ChangeSet { .. } => RunErrorKind::ChangeSet,
+        ApplyError::Moved {
+            resource_epoch,
+            atoms,
+            ..
+        } => RunErrorKind::Moved {
+            resource_epoch: *resource_epoch,
+            atoms: moved_keys(atoms),
+        },
     };
     RunEnding::Failed {
         error: RunError {
@@ -311,6 +438,21 @@ fn run_ending(
             message: error.to_string(),
         },
     }
+}
+
+/// The key of each atom that is not as approved, each once, in the order
+/// the core gives them in: the epoch's atoms whose own change is not as
+/// approved, then the atoms that fire a handler the change set does not
+/// hold so. An atom may be given twice, for its own change and for a
+/// handler it fires.
+fn moved_keys(atoms: &[Unapproved]) -> Vec<AtomKey> {
+    let mut keys: Vec<AtomKey> = Vec::new();
+    for unapproved in atoms {
+        if !keys.contains(&unapproved.atom) {
+            keys.push(unapproved.atom.clone());
+        }
+    }
+    keys
 }
 
 /// The kind of a plan error, which holds where the error is: the plan file,
@@ -577,15 +719,28 @@ async fn run(options: ApplyOptions) -> Result<bool, ApplyError> {
         })
         .collect();
 
+    // A preview asks nothing, and so does an apply held to a change set,
+    // so neither ever reads an answer.
     let (writes, yes) = match mode {
         Mode::ParseOnly => {
             info!("parse-only: skipping per-epoch apply loop");
             return Ok(false);
         }
-        Mode::Apply { yes } => (Writes::On, yes),
-        // A preview asks nothing, so no answer is ever read.
+        Mode::Apply {
+            approval: Approval::Asked,
+        } => (Writes::Asked, false),
+        Mode::Apply {
+            approval: Approval::Yes,
+        } => (Writes::Asked, true),
+        Mode::Apply {
+            approval: Approval::ChangeSet(path),
+        } => match read_approved(&path, &atoms).await {
+            Ok(approved) => (Writes::Approved(approved), false),
+            Err(reason) => return Err(ApplyError::ChangeSet { path, reason }),
+        },
         Mode::Preview => (Writes::Off, false),
     };
+    let previews = matches!(writes, Writes::Off);
 
     // From here the core decides and the driver does. The plan is loaded
     // and planned, so nothing below reads a plan file.
@@ -605,10 +760,10 @@ async fn run(options: ApplyOptions) -> Result<bool, ApplyError> {
 
     match ending {
         Ending::Succeeded { had_changes } => {
-            match (writes, had_changes) {
-                (Writes::Off, _) => info!("Preview completed: nothing was changed"),
-                (Writes::On, false) => info!("No changes to apply"),
-                (Writes::On, true) => info!("Apply completed"),
+            match (previews, had_changes) {
+                (true, _) => info!("Preview completed: nothing was changed"),
+                (false, false) => info!("No changes to apply"),
+                (false, true) => info!("Apply completed"),
             }
             Ok(had_changes)
         }
@@ -625,7 +780,34 @@ async fn run(options: ApplyOptions) -> Result<bool, ApplyError> {
             OperationFailure::Output(error) => error,
         }),
         Ending::Unordered(error) => Err(ApplyError::Epoch(error)),
+        Ending::Moved {
+            resource_epoch,
+            atoms,
+        } => {
+            info!(
+                epoch = resource_epoch,
+                "stopped: the epoch is not as the change set approved"
+            );
+            Err(ApplyError::Moved {
+                resource_epoch,
+                total: epochs_count,
+                atoms,
+            })
+        }
     }
+}
+
+/// Read the change set at `path` as the approval of a run of `atoms`. A
+/// change set reads only where its digest is that of what it holds, and
+/// approves only the plan it was made of.
+async fn read_approved(path: &Path, atoms: &PlanTree<Atom>) -> Result<Approved, ChangeSetRefusal> {
+    let written = tokio::fs::read(path)
+        .await
+        .map_err(ChangeSetRefusal::Unread)?;
+    let change_set: ChangeSet =
+        serde_json::from_slice(&written).map_err(ChangeSetRefusal::Unparsed)?;
+    info!(digest = change_set.digest(), "applying a change set");
+    Approved::of(&change_set, atoms).map_err(ChangeSetRefusal::OtherPlan)
 }
 
 /// Why an operation did not run to a good end, as the driver tells the
@@ -660,7 +842,9 @@ enum OperationFailure {
 /// - An operation is run to its end, its output streamed as it comes.
 ///
 /// A preview's core asks for no approval and no operation, so its driver
-/// makes probes and writes events, and nothing else.
+/// makes probes and writes events, and nothing else. The core of an apply
+/// held to a change set asks for no approval, so its driver reads no
+/// answer.
 async fn drive<R>(
     mut run: Run,
     opening: Vec<Effect<OperationFailure>>,
@@ -702,7 +886,12 @@ where
                 effects.extend(run.step(input));
             }
 
-            Effect::RunOperation { index, operation } => {
+            Effect::RunOperation {
+                index,
+                atoms,
+                operation,
+            } => {
+                debug!(?index, ?atoms, "running an operation");
                 let done = run_operation(index, &operation, ctx, redactor).await;
                 effects.extend(run.step(Input::OperationDone(done)));
             }
@@ -1209,6 +1398,35 @@ mod tests {
                 },
             ),
             (
+                ApplyError::ChangeSet {
+                    path: PathBuf::from("/tmp/change-set.json"),
+                    reason: ChangeSetRefusal::Unread(io_error()),
+                },
+                RunErrorKind::ChangeSet,
+            ),
+            (
+                // An atom that is there twice, for its own change and for
+                // a handler it fires, is named once.
+                ApplyError::Moved {
+                    resource_epoch: 1,
+                    total: 3,
+                    atoms: vec![
+                        unapproved("/b", Difference::Change { predicted: false }),
+                        unapproved("/a", Difference::WasUnknown),
+                        unapproved(
+                            "/b",
+                            Difference::Handlers {
+                                item: "web/conf".parse().unwrap(),
+                            },
+                        ),
+                    ],
+                },
+                RunErrorKind::Moved {
+                    resource_epoch: 1,
+                    atoms: vec![AtomKey::new("file", "/b"), AtomKey::new("file", "/a")],
+                },
+            ),
+            (
                 ApplyError::ReadOperationStdio(io_error()),
                 RunErrorKind::Environment,
             ),
@@ -1251,6 +1469,91 @@ mod tests {
             run_ending(&Ok(false), &plan_id, no_source),
             RunEnding::Succeeded { had_changes: false },
         );
+    }
+
+    fn unapproved(path: &str, difference: Difference) -> Unapproved {
+        Unapproved {
+            atom: AtomKey::new("file", path),
+            difference,
+        }
+    }
+
+    /// The message says the machine has moved, names each atom with how it
+    /// differs, and says what was applied before the run stopped.
+    #[test]
+    fn format_moved_says_the_machine_has_moved_and_names_each_atom() {
+        let atoms = [
+            unapproved("/a", Difference::Change { predicted: false }),
+            unapproved("/b", Difference::NoChange { predicted: true }),
+        ];
+        assert_eq!(
+            format_moved(1, 3, &atoms),
+            "the machine has moved since the preview: at resource epoch 2 of 3, \
+             file:/a would change, where no change was approved; \
+             file:/b would not change, where a change was approved \
+             (a prediction, made ahead of an earlier change). \
+             No operation of that epoch was run; \
+             epoch 1 has already been applied to the target. \
+             Preview again, and apply that change set.",
+        );
+    }
+
+    /// Where every atom is one the preview could not probe, nothing has
+    /// moved, and the message does not say so.
+    #[test]
+    fn format_moved_of_unknown_atoms_alone_does_not_say_the_machine_has_moved() {
+        let message = format_moved(0, 1, &[unapproved("/a", Difference::WasUnknown)]);
+        assert_eq!(
+            message,
+            "the change set does not approve a change the preview could not know: \
+             at resource epoch 1 of 1, \
+             file:/a would change, which the preview could not know. \
+             No operation of that epoch was run; no earlier epochs ran. \
+             Preview again, and apply that change set.",
+        );
+    }
+
+    /// An unknown atom that changes fires its item's handlers, which the
+    /// preview could not know either: the change set holds them for the
+    /// item's other atoms alone, or not at all. Nothing moved there. A
+    /// handler that no unknown atom fires is a machine that moved.
+    #[test]
+    fn format_moved_of_an_unknown_and_the_handlers_it_fires_does_not_say_the_machine_has_moved() {
+        let handlers = |item: &str| Difference::Handlers {
+            item: item.parse().expect("the test's path is one"),
+        };
+        let by_the_unknown = [
+            unapproved("/b", Difference::WasUnknown),
+            unapproved("/a", handlers("web")),
+            unapproved("/b", handlers("web")),
+        ];
+        let message = format_moved(1, 2, &by_the_unknown);
+        assert!(message.contains("the preview could not know"), "{message}");
+        assert!(!message.contains("has moved"), "{message}");
+
+        let by_another = [
+            unapproved("/b", Difference::WasUnknown),
+            unapproved("/a", handlers("db")),
+        ];
+        let message = format_moved(1, 2, &by_another);
+        assert!(message.starts_with("the machine has moved"), "{message}");
+    }
+
+    #[test]
+    fn format_moved_counts_the_atoms_past_those_it_names() {
+        let atoms: Vec<Unapproved> = (0..MAX_MOVED_NAMED + 3)
+            .map(|n| {
+                unapproved(
+                    &format!("/{n}"),
+                    Difference::OtherChange { predicted: false },
+                )
+            })
+            .collect();
+        let message = format_moved(0, 1, &atoms);
+        assert!(
+            message.contains("file:/7 would change another way than was approved; and 3 more. ")
+        );
+        assert!(!message.contains("file:/8 "), "{message}");
     }
 
     /// A reader of plan sources for an error that names none.

@@ -4,59 +4,10 @@
 use std::{fs, path::Path};
 
 use serde_json::{Value, json};
-use tempfile::TempDir;
 
 use lusid_apply_stdio::ChangeSet;
 
-use crate::harness::{Run, run_refused, run_worker};
-
-/// A scratch directory, with the directory a plan manages things under:
-/// `target`, there and empty.
-struct Scratch {
-    dir: TempDir,
-}
-
-impl Scratch {
-    fn new() -> Self {
-        let dir = TempDir::new().expect("create the temp dir");
-        fs::create_dir(dir.path().join("target")).expect("create the scratch target");
-        Self { dir }
-    }
-
-    fn target(&self) -> std::path::PathBuf {
-        self.dir.path().join("target")
-    }
-
-    /// The name of everything in the target, in order.
-    fn target_holds(&self) -> Vec<String> {
-        let mut names: Vec<String> = fs::read_dir(self.target())
-            .expect("read the scratch target")
-            .map(|entry| {
-                let entry = entry.expect("read an entry of the scratch target");
-                entry.file_name().to_string_lossy().into_owned()
-            })
-            .collect();
-        names.sort();
-        names
-    }
-
-    fn run(&self, plan: &str, args: &[&str]) -> Run {
-        run_worker(self.dir.path(), plan, args)
-    }
-
-    /// Preview `plan`, and return the run. Panics unless it succeeded.
-    fn preview(&self, plan: &str) -> Run {
-        let run = self.run(plan, &["--preview"]);
-        assert_eq!(run.code, Some(0), "{run}");
-        run
-    }
-
-    /// Apply `plan` with every epoch approved. Panics unless it succeeded.
-    fn apply(&self, plan: &str) {
-        let run = self.run(plan, &["--yes"]);
-        assert_eq!(run.code, Some(0), "{run}");
-    }
-}
+use crate::harness::{Run, Scratch, run_refused};
 
 /// A plan of two epochs: the directory `dir` under `target`, and a file in
 /// it, which requires the directory. `on_change` is appended to the
@@ -85,7 +36,7 @@ setup: (params, system) =>
 
 /// The change set of a preview's run: the one `ChangeSet` event, which
 /// stands just before the final event.
-fn change_set(run: &Run) -> &Value {
+pub(crate) fn change_set(run: &Run) -> &Value {
     let sent = run.events_named("ChangeSet");
     assert_eq!(sent.len(), 1, "a preview sends one change set: {run}");
     let before_last = &run.events[run.events.len() - 2];
@@ -100,7 +51,7 @@ fn digest(run: &Run) -> &str {
 }
 
 /// The answer of `change_set` for the atom of `key`.
-fn answer<'run>(change_set: &'run Value, key: &str) -> &'run Value {
+pub(crate) fn answer<'run>(change_set: &'run Value, key: &str) -> &'run Value {
     let answers = change_set["answers"].as_array().expect("a list of answers");
     answers
         .iter()

@@ -84,6 +84,8 @@ pub(crate) fn kind_word(kind: &RunErrorKind) -> &'static str {
         RunErrorKind::ResourcePrepare => "resource-prepare",
         RunErrorKind::Probe { .. } => "probe",
         RunErrorKind::Operation { .. } => "operation",
+        RunErrorKind::ChangeSet => "change-set",
+        RunErrorKind::Moved { .. } => "moved",
         RunErrorKind::Environment => "environment",
     }
 }

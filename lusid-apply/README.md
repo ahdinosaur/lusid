@@ -12,7 +12,7 @@ Shipped as both a library (`lusid_apply::apply`) and a binary (`lusid-apply`). E
 4. **Epoch scheduling** - [`lusid_causality::compute_epochs`] orders atoms into topological layers.
 5. **Per-epoch processing** - for each layer in order:
    - **Probes**: probe state for the layer's atoms together, then compute the change per atom, in the layer's order. When an atom changes, it is recorded under the plan-item branch of each item that declares it and has `meta.handlers` (`changed_atoms_by_branch`).
-   - **Ask**: where an atom changes or a handler is due, send `EpochReady` and read one answer from stdin. Under `--yes` no answer is read, and the layer goes on. A layer with nothing to do asks nothing.
+   - **Approval**: no operation runs that no approval covers. With no change set, a layer in which an atom changes or a handler is due sends `EpochReady` and reads one answer from stdin, and a yes approves what that event showed. Under `--yes` no answer is read, and the layer goes on. A layer with nothing to do asks nothing. With a change set, see [An approved change set](#an-approved-change-set).
    - **Change phase** (`Phase::Change`): run the change ops through `compute_epochs` + `Operation::merge`, one at a time.
    - **On-change phase** (`Phase::OnChange`): for every handler-bearing branch whose item's latest atom is in this epoch and which has a changed atom recorded, collect its `on_change` operations and apply them through the same merge + apply flow. The on-change phase fires after the change phase's ops complete and before the next epoch's change phase begins, so handlers run strictly after the atoms they watch and strictly before any dependent's atoms.
 
@@ -33,11 +33,27 @@ Within each epoch, [`Operation::merge`] coalesces like-typed operations (e.g. mu
 
 A preview applies nothing, so a probe must write nothing a plan manages. One probe is no free read: a `@resource/command` item's probe runs the plan's own `is_installed`, and lusid cannot know what that command does. Write an `is_installed` that only reads.
 
+## An approved change set
+
+`--change-set <file>` holds an apply to the change set a preview gave. The file holds the value of the preview's `ChangeSet` event, as JSON: `{"digest":...,"answers":[...],"handlers":[...]}`. The change set is the approval of the whole run, given before it begins.
+
+- **What it asks.** Nothing. It sends no `EpochReady` and reads nothing from stdin.
+- **What it applies.** Each layer is probed and diffed as in any apply. Where what it finds is what the change set holds for it, its operations run: each atom's change, and each handler that is due.
+- **Where it stops.** Before the first operation of a layer that is not as approved: an atom would change where no change was approved, would not where one was, or would change another way, or a handler is due that the change set does not hold with the same operations for the same atoms. Layers applied before it stay applied.
+- **What is the same change.** Two changes are the same where they are written the same on the wire, which is what the digest is computed over. So a file whose bytes differ from those the preview read is another change.
+- **An unknown.** An atom the preview could not probe is as approved where the apply finds no change for it. Where it finds one, that change was not approved, and the run stops there.
+- **A prediction.** The preview probed an atom of a later layer ahead of the changes before it. Where one of those changes did other to the atom than the preview predicted, the run stops as it does for a machine that something else moved: the worker cannot tell the two apart. The message says which answers were predictions.
+- **How it ends where it stops.** As failed, with the kind `Moved`, the layer and the atoms' keys, and the worker exits 3. The message says how each atom differs, for the first eight differences, and counts the rest. A fresh preview gives a change set that fits what is there now.
+- **What is refused.** A file that cannot be read, one that is no change set, one whose digest is not that of what it holds, and a change set of another plan: one that does not answer for exactly the plan's atoms, each declared by the same items, or that holds handlers the plan does not declare so. Each ends the run as failed with the kind `ChangeSet`, once the tree of atoms is built and before any probe, and the worker exits 3.
+- **Beside other flags.** `--change-set` is refused beside `--yes`, which would approve what the change set does not hold, and beside `--preview` and `--parse-only`.
+
+A plan that was edited after its preview and still holds the same atoms is not told from a machine that moved: an atom whose wanted state changed would change another way than was approved, and an item that gained an `on_change` would fire handlers the change set does not hold.
+
 ## The core and the driver
 
 Steps 1 to 4 load and plan, and read the project's files. Step 5 is a core and a driver.
 
-- **The core** (`src/run.rs`, `Run`) decides. It holds where the run stands: which atoms are probed, which epoch waits on an approval, which operation is out. `Run::step` takes one input and returns the effects to do, in order. It reads no machine, no clock and no stream, so its tests step a whole run, a failure and a cancel included, with values alone.
+- **The core** (`src/run.rs`, `Run`) decides. It holds where the run stands: which atoms are probed, which epoch waits on an approval, which operation is out. It asks for no operation that no approval covers. An approval is one thing given in one of two ways: a step at a time, where a yes to an ask approves what that ask showed (`Writes::Asked`), or whole, as a change set (`Writes::Approved`). `src/approval.rs` holds what a run is held to, and a test steps every pair of machines a preview and an apply can find for a small plan of files, each there or not. `Run::step` takes one input and returns the effects to do, in order. It reads no machine, no clock and no stream, so its tests step a whole run, a failure and a cancel included, with values alone.
 - **A preview** is the same core, started with `Writes::Off`. It asks for every epoch's probes, and never for an approval or an operation. It keeps each atom's answer as it diffs, and its last event before the end is the change set. It marks the probe of each atom that requires something still to be applied (`Probe::may_be_unknown`). Where such a probe cannot be made yet, the driver feeds the failure back with the epoch's other answers, and the core makes the atom unknown. Any other failed probe ends the epoch's probes and the run, as in an apply.
 - **The driver** (`src/lib.rs`, `drive`) does. It makes each probe, runs each operation and streams its output, reads each answer from stdin, writes each event, and feeds the core what came of it.
 
@@ -53,7 +69,7 @@ Steps 1 to 4 load and plan, and read the project's files. Step 5 is a core and a
 | `Emit` | write this event to the stream |
 | `Probe` | make these probes, an epoch's, together, and write each one's start event as it starts |
 | `AskApproval` | get an answer for the epoch `EpochReady` just described |
-| `RunOperation` | run this operation |
+| `RunOperation` | run this operation, which the effect names the atoms of |
 | `End` | the run has ended, thus |
 
 The core takes a cancel at any step: it asks for nothing more and ends the run as aborted at the epoch it stands in. The driver sends one only in answer to an ask, so a run of the binary is aborted before any of that epoch's operations, never in the middle of one.
@@ -65,7 +81,7 @@ JSON `AppUpdate`s on stdout; tracing on stderr - nothing else. See [`apply-stdio
 Every line of stdout is one JSON object: an event, in an envelope that numbers it.
 
 ```json
-{"seq":0,"event":{"StreamVersion":{"version":8}}}
+{"seq":0,"event":{"StreamVersion":{"version":9}}}
 {"seq":2,"event":{"ResourcesStart":{}}}
 ```
 
@@ -85,6 +101,10 @@ lusid-apply --root <path> --plan <path.lusid> [--params '{"k":"v"}'] [--log info
              [--yes] [--parse-only]
 lusid-apply --root <path> --plan <path.lusid> [--params '{"k":"v"}'] [--log info]
              --preview
+lusid-apply --root <path> --plan <path.lusid> [--params '{"k":"v"}'] [--log info]
+             --change-set <file>
 ```
 
-An apply asks before each epoch that has something to do, and `--yes` answers each ask itself. `--parse-only` stops once the plan is a tree of atoms in epochs, and probes nothing. `--preview` probes every atom and changes nothing, and is refused beside either of the other two.
+An apply asks before each epoch that has something to do, and `--yes` answers each ask itself. `--parse-only` stops once the plan is a tree of atoms in epochs, and probes nothing. `--preview` probes every atom and changes nothing, and is refused beside either of the other two. `--change-set` applies exactly the change set a preview gave and asks nothing, and is refused beside each of the other three.
+
+It exits 0 on a run that succeeded, 1 where the plan or what it targets is wrong, 2 where its environment is, 3 where its change set was not applied in full, and 130 on a no at an ask (`src/main.rs`).
