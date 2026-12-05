@@ -220,7 +220,7 @@ pub(crate) fn digest(update: &AppUpdate, app: &AppView) -> Option<String> {
             resource_epoch + 1,
             summary.atoms_total,
             summary.atoms_changed,
-            summary.handlers_pending,
+            summary.handlers.len(),
         )),
         AppUpdate::ChangeSet(change_set) => Some(change_set_lines(change_set, app)),
         AppUpdate::RunEnded(ending) => {

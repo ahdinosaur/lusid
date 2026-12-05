@@ -117,7 +117,7 @@ pub use unapproved::{Difference, Unapproved};
 /// before would misread or refuse: an event added, or an event or a field
 /// renamed, removed or given another meaning. A [`StreamReader`] refuses an
 /// event it does not know, and skips a field it does not know.
-pub const STREAM_VERSION: u32 = 15;
+pub const STREAM_VERSION: u32 = 16;
 
 /// One line of the stream: an event, its place in the run's stream, and
 /// when it was written.
@@ -342,12 +342,12 @@ pub enum AppUpdate {
     /// is as approved: the change set approved its epochs before it began.
     /// It sends this event for one thing alone, and only where it was
     /// started as watched: an epoch in which an atom that the preview
-    /// could not probe turns out to change. The summary then holds what
-    /// the ask is about, and no other change of the epoch: `atoms_changed`
-    /// and `change_labels` are those atoms, and `handlers_pending` the
-    /// handlers their changes fire, in this epoch or a later one.
-    /// `atoms_total` counts the epoch's atoms, as ever. A yes approves
-    /// both.
+    /// could not probe turns out to change. The summary's `ask` is then
+    /// [`EpochAsk::Unknown`], and it holds what the ask is about and no
+    /// other change of the epoch: `atoms_changed` and `change_labels` are
+    /// those atoms, and `handlers` the handlers their changes fire, in
+    /// this epoch or a later one. `atoms_total` counts the epoch's atoms,
+    /// as ever. A yes approves both.
     EpochReady {
         resource_epoch: usize,
         summary: EpochSummary,
@@ -557,17 +557,39 @@ pub struct ChangeLabel {
     pub summary: String,
 }
 
-/// Payload for [`AppUpdate::EpochReady`]: counts to size the prompt header
-/// plus a (possibly truncated) list of per-atom one-liners. `truncated_count`
-/// is the number of additional change labels not included in `change_labels`
-/// (zero when the list is complete).
+/// Payload for [`AppUpdate::EpochReady`]: which ask it is, counts to size
+/// the prompt header, a (possibly truncated) list of per-atom one-liners,
+/// and each handler a yes approves. `truncated_count` is the number of
+/// additional change labels not included in `change_labels` (zero when the
+/// list is complete).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EpochSummary {
+    /// Which ask this is: an epoch's, or an unknown's in a run held to a
+    /// change set.
+    pub ask: EpochAsk,
     pub atoms_total: usize,
     pub atoms_changed: usize,
-    pub handlers_pending: usize,
+    /// Each handler a yes approves, as a change set holds one: in an
+    /// epoch's ask those due in the epoch, and in an unknown's those its
+    /// change fires, whichever epoch each is due in.
+    pub handlers: Vec<FiredHandler>,
     pub change_labels: Vec<ChangeLabel>,
     pub truncated_count: usize,
+}
+
+/// Which ask an [`AppUpdate::EpochReady`] is. A reader that comes back to
+/// a run knows only what the stream says, so the stream tells the two
+/// apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EpochAsk {
+    /// An epoch's, in an apply with no change set: what the epoch would
+    /// change and the handlers due in it.
+    Epoch,
+
+    /// An unknown's, in a run held to a change set: the changes the
+    /// preview could not know, which nothing approved, and the handlers
+    /// they fire. The rest of the epoch is as approved.
+    Unknown,
 }
 
 /// Which phase of a resource epoch an [`AppUpdate::OperationsApplyEpochAdded`]
@@ -2998,14 +3020,15 @@ mod tests {
                 AppUpdate::EpochReady {
                     resource_epoch: 0,
                     summary: EpochSummary {
+                        ask: EpochAsk::Epoch,
                         atoms_total: 1,
                         atoms_changed: 1,
-                        handlers_pending: 0,
+                        handlers: vec![],
                         change_labels: vec![change_label("/a")],
                         truncated_count: 0,
                     },
                 },
-                r#"{"EpochReady":{"resource_epoch":0,"summary":{"atoms_total":1,"atoms_changed":1,"handlers_pending":0,"change_labels":[{"atom":"file:/a","kind":"Modified","summary":"change /a"}],"truncated_count":0}}}"#,
+                r#"{"EpochReady":{"resource_epoch":0,"summary":{"ask":"Epoch","atoms_total":1,"atoms_changed":1,"handlers":[],"change_labels":[{"atom":"file:/a","kind":"Modified","summary":"change /a"}],"truncated_count":0}}}"#,
             ),
         ];
         for (event, line) in cases {

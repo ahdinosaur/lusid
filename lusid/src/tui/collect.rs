@@ -166,9 +166,10 @@ mod tests {
         let ready = AppUpdate::EpochReady {
             resource_epoch: 0,
             summary: EpochSummary {
+                ask: lusid_apply_stdio::EpochAsk::Epoch,
                 atoms_total: 1,
                 atoms_changed: 1,
-                handlers_pending: 0,
+                handlers: Vec::new(),
                 change_labels: Vec::new(),
                 truncated_count: 0,
             },

@@ -430,7 +430,7 @@ A preview answers [unknown](#preview) for an atom it cannot probe until what the
 
 | The run | What it does at that epoch |
 | --- | --- |
-| In the TUI: a terminal, with neither `--no-tui` nor `--json`. The apply that follows [a preview's yes](#on-a-terminal) is one. | It asks, in the prompt an apply under `--step` shows for an epoch. The prompt shows the changes the preview could not know, and counts the handlers they fire. A yes approves those, and the run goes on, held to its change set as before. A no ends the run as aborted, and lusid exits `130`. |
+| In the TUI: a terminal, with neither `--no-tui` nor `--json`. The apply that follows [a preview's yes](#on-a-terminal) is one. | It asks, in the footer's prompt an apply under `--step` shows for an epoch. The pane above the pages says that the run is held to an approved change set and that the rest of the epoch is as approved, then names each change the preview could not know by its atom's key, with the change, and each handler it fires by its item's path, with its operations, as `web fires: Command(reload), on a change of file:/c`. Under `--step` the same pane names an epoch's changes and the handlers due in it. A yes approves those, and the run goes on, held to its change set as before. A no ends the run as aborted, and lusid exits `130`. |
 | Under the plain log, `--json` or a pipe | Nobody is there to answer, so the run ends as one that needs approval, before that epoch's first operation, and lusid exits `4`. |
 
 A run that needs approval is no failure and no abort. The final line of the plain log names the epoch and each change that needs approval, for the first eight:
@@ -772,7 +772,7 @@ Stdout is then the stream of the `lusid-apply` worker: one JSON object per line,
 Four lines of one run's sixteen:
 
 ```json
-{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":15}}}
+{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":16}}}
 {"seq":1,"at":"2026-12-06T02:36:43.123Z","event":{"RunStarted":{"run":"20261206-023643-123-apply","kind":"Apply","plan":"plans/web.lusid","selection":[]}}}
 {"seq":3,"at":"2026-12-06T02:36:43.151Z","event":{"ResourcesStart":{}}}
 {"seq":15,"at":"2026-12-06T02:36:44.902Z","event":{"RunEnded":{"Succeeded":{"had_changes":true}}}}

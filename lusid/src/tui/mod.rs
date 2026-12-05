@@ -61,8 +61,8 @@ use std::pin::Pin;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use lusid_apply_stdio::{
     AckAction, Answer, AppUpdate, AppView, AppViewError, AtomAnswer, ChangeSet, ChangeSetDiff,
-    Differs, EpochSummary, FiredHandler, LeafState, OperationView, Phase, ResourcesNode, RunEnding,
-    RunError, RunErrorKind, RunKind, StreamError, StreamReader, Unapproved,
+    Differs, EpochAsk, EpochSummary, FiredHandler, LeafState, OperationView, Phase, ResourcesNode,
+    RunEnding, RunError, RunErrorKind, RunKind, StreamError, StreamReader, Unapproved,
 };
 use lusid_cmd::CommandError;
 use lusid_plan::{PlanMeta, PlanNodeId, PlanPath, SelectionName};
@@ -1741,19 +1741,23 @@ fn is_disabling_nav_key(code: KeyCode) -> bool {
 
 fn draw_ui(frame: &mut ratatui::Frame, app: &mut TuiApp, outcome: Option<&Result<(), TuiError>>) {
     // The pane above every page: why an apply held to a change set
-    // stopped, or what a preview found, once its change set is in. The
-    // first may take half of the screen, since it is what the run ended
-    // on, and the second a third.
+    // stopped, what the run asks about, or what a preview found, once its
+    // change set is in. The first two may take half of the screen, since
+    // the run ended or waits on them, and the third a third.
     let view = &app.app_view;
     let inner_width = frame.area().width.saturating_sub(2);
-    let pane = match Stop::of(view.ending.as_ref()) {
-        Some(stop) => {
-            let most = usize::from(frame.area().height / 2);
-            let total = view.resource_epochs_total();
-            let text = stop.text(total, inner_width, most.saturating_sub(2));
-            Some((stop.title(), text, most))
+    let half = usize::from(frame.area().height / 2);
+    let total = view.resource_epochs_total();
+    let pane = match (Stop::of(view.ending.as_ref()), app.pending_epoch.as_ref()) {
+        (Some(stop), _) => {
+            let text = stop.text(total, inner_width, half.saturating_sub(2));
+            Some((stop.title(), text, half))
         }
-        None => view.change_set.as_ref().map(|change_set| {
+        (None, Some((epoch, summary))) => {
+            let text = ask_text(*epoch, summary, total, inner_width, half.saturating_sub(2));
+            Some((ask_title(summary), text, half))
+        }
+        (None, None) => view.change_set.as_ref().map(|change_set| {
             let differing = app.tree.differing.as_ref();
             let since = differing.map(|differing| (&differing.differs, differing.whole));
             let text = change_set_text(change_set, view, since);
@@ -1771,7 +1775,7 @@ fn draw_ui(frame: &mut ratatui::Frame, app: &mut TuiApp, outcome: Option<&Result
             [
                 Constraint::Length(1),           // header strip
                 Constraint::Length(1),           // tab strip
-                Constraint::Length(pane_height), // a stop, or a preview's change set
+                Constraint::Length(pane_height), // a stop, an ask, or a preview's change set
                 Constraint::Min(3),              // body
                 Constraint::Length(1),           // footer hints / filter prompt
             ]
@@ -2039,35 +2043,119 @@ impl<'a> Stop<'a> {
                 differences,
             } => (resource_epoch, "needs approval", differences),
         };
-        let total = total.map_or_else(|| "?".to_string(), |total| total.to_string());
-        let mut lines = vec![Line::from(format!(
-            "epoch {} of {total} {what}, and no operation of it was run:",
-            resource_epoch + 1
-        ))];
-        let mut rows = wrapped_rows(&Text::from(lines.clone()), width);
-        let mut unnamed = differences.len();
-        for unapproved in differences.iter() {
+        let head = Line::from(format!(
+            "epoch {} of {} {what}, and no operation of it was run:",
+            resource_epoch + 1,
+            of_total(total),
+        ));
+        let named = differences.iter().map(|unapproved| {
             let mut named = vec![bullet_line(&unapproved.to_string())];
             if unapproved.difference.predicted() == Some(false) {
                 named.push(status_line(
                     "      no prediction: the machine or the plan has changed since the preview",
                 ));
             }
-            // A row is kept for the count of the rest, under every
-            // difference but the last.
-            let count = usize::from(unnamed > 1);
-            rows += wrapped_rows(&Text::from(named.clone()), width);
-            if rows + count > most {
-                break;
-            }
-            lines.extend(named);
-            unnamed -= 1;
-        }
-        if unnamed > 0 {
-            lines.push(Line::from(format!("  and {unnamed} more")));
-        }
-        Text::from(lines)
+            named
+        });
+        fit_items(head, named.collect(), 0, width, most)
     }
+}
+
+/// How many resource epochs the plan has, or `?` before the stream says.
+fn of_total(total: Option<usize>) -> String {
+    total.map_or_else(|| "?".to_string(), |total| total.to_string())
+}
+
+/// `head`, then as many of `items` as fit a pane `width` columns wide
+/// inside and at most `most` rows tall, each item one or more lines, then
+/// a count of the rest and of `more`, which were never items. So the pane
+/// never drops one unsaid.
+fn fit_items(
+    head: Line<'static>,
+    items: Vec<Vec<Line<'static>>>,
+    more: usize,
+    width: u16,
+    most: usize,
+) -> Text<'static> {
+    let mut lines = vec![head];
+    let mut rows = wrapped_rows(&Text::from(lines.clone()), width);
+    let mut unnamed = items.len() + more;
+    for item in items {
+        // A row is kept for the count of the rest, under every item but
+        // the last.
+        let count = usize::from(unnamed > 1);
+        rows += wrapped_rows(&Text::from(item.clone()), width);
+        if rows + count > most {
+            break;
+        }
+        lines.extend(item);
+        unnamed -= 1;
+    }
+    if unnamed > 0 {
+        lines.push(Line::from(format!("  and {unnamed} more")));
+    }
+    Text::from(lines)
+}
+
+/// The title of the pane that shows what the run asks about.
+fn ask_title(summary: &EpochSummary) -> &'static str {
+    match summary.ask {
+        EpochAsk::Epoch => "apply this epoch?",
+        EpochAsk::Unknown => "a change the preview could not know",
+    }
+}
+
+/// What the run asks about, as the pane above the pages holds it, at
+/// most `most` rows `width` columns wide: what a yes approves, then each
+/// change by its atom's key, then each handler by its item's path, with
+/// its operations and the atoms that fire it.
+///
+/// An unknown's ask says first that the run is held to an approved change
+/// set, and that the rest of `epoch` is as approved.
+fn ask_text(
+    epoch: usize,
+    summary: &EpochSummary,
+    total: Option<usize>,
+    width: u16,
+    most: usize,
+) -> Text<'static> {
+    let total = of_total(total);
+    let head = match summary.ask {
+        EpochAsk::Epoch => format!("epoch {} of {total}: a yes applies", epoch + 1),
+        EpochAsk::Unknown => format!(
+            "held to an approved change set: the rest of epoch {} of {total} is as approved, \
+             and a yes applies what the preview could not know",
+            epoch + 1
+        ),
+    };
+    let changes = summary.change_labels.iter().map(|label| {
+        let kind = plain::kind_of_change(label.kind);
+        vec![bullet_line(&format!(
+            "{}: {kind}: {}",
+            label.atom, label.summary
+        ))]
+    });
+    let handlers = summary.handlers.iter().map(|handler| {
+        let atoms: Vec<String> = handler.atoms.iter().map(ToString::to_string).collect();
+        let on = if atoms.is_empty() {
+            String::new()
+        } else {
+            format!(", on a change of {}", atoms.join(", "))
+        };
+        vec![bullet_line(&format!(
+            "{} fires: {}{on}",
+            handler.item,
+            plain::operations_of(handler)
+        ))]
+    });
+    let items = changes.chain(handlers).collect();
+    fit_items(
+        Line::from(head),
+        items,
+        summary.truncated_count,
+        width,
+        most,
+    )
 }
 
 /// Whether an apply of `change_set` has nothing to do: no atom would
@@ -2357,11 +2445,12 @@ fn status_summary(app: &TuiApp, outcome: Option<&Result<(), TuiError>>) -> (Stri
         }
     } else if app.stream_ended {
         (format!("failed: {}", StreamError::NoFinalEvent), failed)
-    } else if app.pending_epoch.is_some() {
-        (
-            "awaiting confirm".to_string(),
-            Style::default().fg(Color::Yellow),
-        )
+    } else if let Some((_, summary)) = &app.pending_epoch {
+        let status = match summary.ask {
+            EpochAsk::Epoch => "awaiting confirm",
+            EpochAsk::Unknown => "awaiting confirm of a change the preview could not know",
+        };
+        (status.to_string(), Style::default().fg(Color::Yellow))
     } else if !view.operations_epochs.is_empty() {
         ("applying".to_string(), Style::default().fg(Color::Blue))
     } else if view.resources.is_some() && is_preview(view) {
@@ -2415,7 +2504,7 @@ fn draw_footer(frame: &mut ratatui::Frame, area: Rect, app: &TuiApp) {
             "Epoch {}/{total} · {} atoms, {} handlers",
             epoch + 1,
             summary.atoms_changed,
-            summary.handlers_pending,
+            summary.handlers.len(),
         );
         ask_line(&head, "apply", "abort")
     } else if let Some(toast) = match app.page {
@@ -3399,7 +3488,8 @@ fn build_epochs_rows(
                 badge: None,
                 label: format!(
                     "Pending: {} atom changes, {} handlers",
-                    summary.atoms_changed, summary.handlers_pending,
+                    summary.atoms_changed,
+                    summary.handlers.len(),
                 ),
                 annotation: None,
             });
@@ -5139,14 +5229,19 @@ mod tests {
         assert!(build_epochs_rows(&view, None, &state).is_empty());
     }
 
-    fn empty_summary(
-        atoms_changed: usize,
-        handlers_pending: usize,
-    ) -> lusid_apply_stdio::EpochSummary {
+    /// An epoch's ask, with `atoms_changed` changes and `handlers` items'
+    /// handlers due, each of which fires for no atom of its own.
+    fn empty_summary(atoms_changed: usize, handlers: usize) -> lusid_apply_stdio::EpochSummary {
+        let fired = |n: usize| FiredHandler {
+            item: format!("item{n}").parse().expect("a path"),
+            atoms: vec![],
+            operations: vec![],
+        };
         lusid_apply_stdio::EpochSummary {
+            ask: lusid_apply_stdio::EpochAsk::Epoch,
             atoms_total: 0,
             atoms_changed,
-            handlers_pending,
+            handlers: (0..handlers).map(fired).collect(),
             change_labels: vec![],
             truncated_count: 0,
         }
@@ -5828,9 +5923,10 @@ mod tests {
     #[test]
     fn help_overlay_passes_through_confirm_keys() {
         let summary = lusid_apply_stdio::EpochSummary {
+            ask: lusid_apply_stdio::EpochAsk::Epoch,
             atoms_total: 1,
             atoms_changed: 1,
-            handlers_pending: 0,
+            handlers: Vec::new(),
             change_labels: vec![],
             truncated_count: 0,
         };
@@ -5847,9 +5943,10 @@ mod tests {
         app.pending_epoch = Some((
             0,
             lusid_apply_stdio::EpochSummary {
+                ask: lusid_apply_stdio::EpochAsk::Epoch,
                 atoms_total: 1,
                 atoms_changed: 1,
-                handlers_pending: 0,
+                handlers: Vec::new(),
                 change_labels: vec![],
                 truncated_count: 0,
             },
@@ -6083,9 +6180,10 @@ mod tests {
 
     fn summary_of(atoms_changed: usize) -> lusid_apply_stdio::EpochSummary {
         lusid_apply_stdio::EpochSummary {
+            ask: lusid_apply_stdio::EpochAsk::Epoch,
             atoms_total: 2,
             atoms_changed,
-            handlers_pending: 0,
+            handlers: Vec::new(),
             change_labels: vec![],
             truncated_count: 0,
         }
@@ -6621,9 +6719,10 @@ mod tests {
             app.pending_epoch = Some((
                 0,
                 lusid_apply_stdio::EpochSummary {
+                    ask: lusid_apply_stdio::EpochAsk::Epoch,
                     atoms_total: 1,
                     atoms_changed: 1,
-                    handlers_pending: 0,
+                    handlers: Vec::new(),
                     change_labels: vec![],
                     truncated_count: 0,
                 },
@@ -6645,9 +6744,10 @@ mod tests {
         app.pending_epoch = Some((
             0,
             lusid_apply_stdio::EpochSummary {
+                ask: lusid_apply_stdio::EpochAsk::Epoch,
                 atoms_total: 1,
                 atoms_changed: 1,
-                handlers_pending: 0,
+                handlers: Vec::new(),
                 change_labels: vec![],
                 truncated_count: 0,
             },
@@ -6876,9 +6976,10 @@ mod tests {
         app.apply_update(AppUpdate::EpochReady {
             resource_epoch: 1,
             summary: lusid_apply_stdio::EpochSummary {
+                ask: lusid_apply_stdio::EpochAsk::Epoch,
                 atoms_total: 1,
                 atoms_changed: 1,
-                handlers_pending: 0,
+                handlers: Vec::new(),
                 change_labels: vec![],
                 truncated_count: 0,
             },
@@ -7689,6 +7790,101 @@ mod tests {
             "the atom's answer in its detail:\n{screen}"
         );
         assert!(screen.contains("hello"), "the diff:\n{screen}");
+    }
+
+    /// A terminal UI of an apply that has read `events` after the stream's
+    /// version, and whose stream has not ended: what it asks, it asks now.
+    fn app_asked(events: Vec<AppUpdate>) -> TuiApp {
+        let mut app = TuiApp::new("apply web".into());
+        for line in stream_of(events) {
+            app.read_line(&line).expect("the line is folded");
+        }
+        app
+    }
+
+    /// An apply of the item `web`, which declares `/a` and `/c` and the
+    /// handler `reload`: epoch 1 has probed `/c`, found that it changes,
+    /// and asks `ask` about that change and the handler it fires. The
+    /// worker left two more changes out of the summary.
+    fn asked_about_c(ask: lusid_apply_stdio::EpochAsk) -> TuiApp {
+        let tree = PlanTree::Branch {
+            meta: PlanMeta::default(),
+            children: vec![item_branch(
+                "web",
+                vec![command_op("reload")],
+                vec![resource_leaf("/a"), resource_leaf("/c")],
+            )],
+        };
+        let mut events = run_begins(RunKind::Apply, Vec::new(), tree, [("/a", 0), ("/c", 1)]);
+        events.extend(probed("/c", Some(write_of("/c"))));
+        events.push(AppUpdate::EpochReady {
+            resource_epoch: 1,
+            summary: lusid_apply_stdio::EpochSummary {
+                ask,
+                atoms_total: 1,
+                atoms_changed: 1,
+                handlers: vec![FiredHandler {
+                    item: "web".parse().expect("a path"),
+                    atoms: vec![key("/c")],
+                    operations: vec![command_op("reload")],
+                }],
+                change_labels: vec![lusid_apply_stdio::ChangeLabel {
+                    atom: key("/c"),
+                    kind: lusid_apply_stdio::ChangeKind::Added,
+                    summary: "write /c".to_string(),
+                }],
+                truncated_count: 2,
+            },
+        });
+        app_asked(events)
+    }
+
+    /// The ask of a run held to a change set says that the run is held to
+    /// one and that the rest of the epoch is as approved, and names the
+    /// change the preview could not know by its atom's key, and the
+    /// handler it fires by its item's path, with its operations, and
+    /// counts the changes the worker left out. The header says what is
+    /// asked. An epoch's ask, in an apply with no change set, names the
+    /// handler too, and says nothing of a change set.
+    #[test]
+    fn the_ask_of_a_run_held_to_a_change_set_says_so_and_names_the_atom_and_the_handler() {
+        let mut app = asked_about_c(lusid_apply_stdio::EpochAsk::Unknown);
+        let screen = draw_screen(&mut app);
+        assert!(
+            screen.contains("held to an approved change set"),
+            "that the run is held to one:\n{screen}"
+        );
+        assert!(
+            screen.contains("the rest of epoch 2 of 2 is as approved"),
+            "that the rest is as approved:\n{screen}"
+        );
+        assert!(
+            screen.contains("• file:/c: added: write /c"),
+            "the atom's key, with its change:\n{screen}"
+        );
+        assert!(
+            screen.contains("  and 2 more"),
+            "the changes left out, counted:\n{screen}"
+        );
+        assert!(
+            screen.contains("awaiting confirm of a change the preview could not know"),
+            "the header:\n{screen}"
+        );
+        assert!(
+            screen.contains("web fires: Command(reload), on a change of file:/c"),
+            "the handler's item path, with its operations:\n{screen}"
+        );
+
+        let mut app = asked_about_c(lusid_apply_stdio::EpochAsk::Epoch);
+        let screen = draw_screen(&mut app);
+        assert!(
+            screen.contains("web fires: Command(reload), on a change of file:/c"),
+            "an epoch's ask names the handler:\n{screen}"
+        );
+        assert!(
+            !screen.contains("change set"),
+            "an epoch's ask is held to no change set:\n{screen}"
+        );
     }
 
     /// While a preview probes, the header says that it previews, where an

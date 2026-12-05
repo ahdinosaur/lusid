@@ -34,6 +34,7 @@ What the TUI draws of any run, a preview's or an apply's:
 - The detail of a plan item lists each atom it declares. An atom that several items declare stands once in the tree, under the first of them, and is listed in the detail of each.
 - An entry of `requires` that is a key reads as the key, as `apt:curl`.
 - An apply held to a change set that stopped short of it has a pane above the pages that says why: `Stop` reads the three endings a fresh preview mends off the final event, a change set that was refused, an epoch that is not as approved and a run that needs approval. It holds the worker's reason for the first, and for the other two each difference as `Unapproved` writes it, with one line more under a difference on an answer that was no prediction. The pane is sized to hold its whole text (`wrapped_rows`), and where the differences do not all fit half of the screen it names as many as fit and counts the rest.
+- While the worker asks, the same pane holds what the ask is about, read off `EpochReady` alone (`ask_text`): each change by its atom's key, and each handler a yes approves by its item's path, with its operations and the atoms that fire it. The summary's `ask` says which ask it is. The ask about a change the preview could not know says first that the run is held to an approved change set, and that the rest of the epoch is as approved. The pane fits half of the screen as a stop's does (`fit_items`), and counts what it does not name, the changes the worker left out of the summary among them.
 
 ### A preview's screen
 

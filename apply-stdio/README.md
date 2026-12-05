@@ -37,7 +37,7 @@ The examples below show the `event` alone.
 The first line of every stream is the version:
 
 ```json
-{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":15}}}
+{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":16}}}
 ```
 
 `version` is [`STREAM_VERSION`](src/lib.rs), a whole number. It goes up by
@@ -195,8 +195,12 @@ Outline:
    d. **Confirm**: `EpochReady { resource_epoch, summary }` fires after
       (a)-(c) complete for this epoch, but only if at least one atom changed
       or a handler is queued (otherwise the epoch is empty and skipped).
-      The summary's `change_labels` hold one entry for each changed atom,
-      up to a bound, each with the atom's key under `atom`.
+      The summary's `ask` says which ask it is: `Epoch` here, and
+      `Unknown` for the ask below. Its `change_labels` hold one entry for
+      each changed atom, up to a bound, each with the atom's key under
+      `atom`. Its `handlers` hold each handler due in the epoch, as the
+      change set holds one: the item's path under `item`, the keys of the
+      atoms that fire it under `atoms`, and its `operations`.
       The producer then blocks reading one line of [`AckAction`] JSON from
       stdin (`{"action":"apply"}` / `{"action":"abort"}`). Under `--yes` the
       event is still written, and the producer answers it itself, with no
@@ -205,7 +209,7 @@ Outline:
 
       A run that applies a change set (`--change-set`) sends no `EpochReady` for an epoch that is as approved, and reads no answer for one: the change set approved its epochs before it began. An epoch found as the change set holds it goes straight on to (e). One that is not ends the run as failed, with the kind `NotAsApproved`, before any of its ops.
 
-      One epoch is neither: all that is not as approved in it is an atom the preview could not probe, answered `Unknown`, that turns out to change. A run started as watched (`--watched`) sends `EpochReady` for it and reads one answer, as above. The summary then holds what is asked and no other change of the epoch: `atoms_changed` and `change_labels` are those atoms, and `handlers_pending` the handlers their changes fire, in this epoch or a later one. `atoms_total` counts the epoch's atoms, as ever. A yes approves both. A run that nobody watches sends no `EpochReady`, reads nothing, and ends as `NeedsApproval` (5), before any of the epoch's ops.
+      One epoch is neither: all that is not as approved in it is an atom the preview could not probe, answered `Unknown`, that turns out to change. A run started as watched (`--watched`) sends `EpochReady` for it and reads one answer, as above. The summary's `ask` is then `Unknown`, and it holds what is asked and no other change of the epoch: `atoms_changed` and `change_labels` are those atoms, and `handlers` the handlers their changes fire, in this epoch or a later one, each with those atoms alone under `atoms`. `atoms_total` counts the epoch's atoms, as ever. A yes approves both. A run that nobody watches sends no `EpochReady`, reads nothing, and ends as `NeedsApproval` (5), before any of the epoch's ops.
 
    e. **Change phase**:
       `OperationsApplyEpochAdded { epoch_index, resource_epoch, phase: Change, operations }`

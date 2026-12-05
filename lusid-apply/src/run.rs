@@ -85,8 +85,8 @@ use std::fmt::Display;
 use std::mem::Discriminant;
 
 use lusid_apply_stdio::{
-    AppUpdate, AtomAnswer, ChangeLabel, ChangeSet, Difference, EpochSummary, FiredHandler, Phase,
-    Unapproved,
+    AppUpdate, AtomAnswer, ChangeLabel, ChangeSet, Difference, EpochAsk, EpochSummary,
+    FiredHandler, Phase, Unapproved,
 };
 use lusid_causality::{EpochError, compute_epochs};
 use lusid_operation::Operation;
@@ -813,9 +813,10 @@ impl Run {
                 effects.push(Effect::Emit(AppUpdate::EpochReady {
                     resource_epoch,
                     summary: build_epoch_summary(
+                        EpochAsk::Unknown,
                         atoms_total,
                         unknown.len(),
-                        fires.len(),
+                        fires,
                         change_labels,
                     ),
                 }));
@@ -830,18 +831,22 @@ impl Run {
 
             Writes::Asked => {}
         }
-        let handlers_pending = self.due_handlers(resource_epoch).count();
+        let handlers: Vec<FiredHandler> = self
+            .due_handlers(resource_epoch)
+            .map(|(branch, atoms)| self.fired_handler(branch, atoms))
+            .collect();
         let atoms_changed = change_labels.len();
 
         // An epoch with no change and no handler due changes nothing on the
         // target, so nobody is asked about it.
-        if atoms_changed > 0 || handlers_pending > 0 {
+        if atoms_changed > 0 || !handlers.is_empty() {
             effects.push(Effect::Emit(AppUpdate::EpochReady {
                 resource_epoch,
                 summary: build_epoch_summary(
+                    EpochAsk::Epoch,
                     atoms_total,
                     atoms_changed,
-                    handlers_pending,
+                    handlers,
                     change_labels,
                 ),
             }));
@@ -1254,10 +1259,14 @@ const MAX_CHANGE_LABELS: usize = 16;
 /// Build an [`EpochSummary`] for the confirm prompt, truncating
 /// `change_labels` at [`MAX_CHANGE_LABELS`] so a wide-fanout epoch can't
 /// produce an unbounded wire payload.
+///
+/// `handlers` is not cut: a yes approves each, and they are at most the
+/// plan's items, as a change set's are.
 fn build_epoch_summary(
+    ask: EpochAsk,
     atoms_total: usize,
     atoms_changed: usize,
-    handlers_pending: usize,
+    handlers: Vec<FiredHandler>,
     mut change_labels: Vec<ChangeLabel>,
 ) -> EpochSummary {
     let truncated_count = change_labels.len().saturating_sub(MAX_CHANGE_LABELS);
@@ -1265,9 +1274,10 @@ fn build_epoch_summary(
         change_labels.truncate(MAX_CHANGE_LABELS);
     }
     EpochSummary {
+        ask,
         atoms_total,
         atoms_changed,
-        handlers_pending,
+        handlers,
         change_labels,
         truncated_count,
     }
@@ -1453,7 +1463,9 @@ mod tests {
                 summary,
             } => format!(
                 "EpochReady {resource_epoch}: {} of {} atoms change, {} handlers due",
-                summary.atoms_changed, summary.atoms_total, summary.handlers_pending,
+                summary.atoms_changed,
+                summary.atoms_total,
+                summary.handlers.len(),
             ),
             AppUpdate::OperationsApplyEpochAdded {
                 epoch_index,
@@ -2047,6 +2059,61 @@ mod tests {
         );
     }
 
+    /// An epoch's ask, in an apply with no change set, says that it is
+    /// one, and holds each handler due in the epoch, with its item's path,
+    /// the atoms that fire it, in this epoch or an earlier one, and its
+    /// operations.
+    #[test]
+    fn an_epoch_s_ask_holds_each_handler_that_is_due() {
+        let (mut run, _) = item_with_a_handler();
+        step(&mut run, probed(2, absent()));
+        step(&mut run, Input::Approved);
+        step(&mut run, Input::OperationDone(Ok(())));
+        let last = run.step(probed(3, absent()));
+        let summary = asked(&last);
+        assert_eq!(summary.ask, EpochAsk::Epoch);
+        assert_eq!(
+            handlers_of(summary),
+            [(
+                "conf".to_string(),
+                vec!["file:/a".to_string(), "file:/b".to_string()],
+                vec!["true".to_string()],
+            )],
+        );
+    }
+
+    /// The summary of the one `EpochReady` among `effects`.
+    fn asked(effects: &[Effect<Failure>]) -> &EpochSummary {
+        let mut asks = effects.iter().filter_map(|effect| match effect {
+            Effect::Emit(AppUpdate::EpochReady { summary, .. }) => Some(summary),
+            _ => None,
+        });
+        let summary = asks.next().expect("the step asks");
+        assert!(asks.next().is_none(), "the step asks once");
+        summary
+    }
+
+    /// Each handler `summary` holds: its item's path, the keys of the
+    /// atoms that fire it, and the shell command of each of its
+    /// operations.
+    fn handlers_of(summary: &EpochSummary) -> Vec<(String, Vec<String>, Vec<String>)> {
+        summary
+            .handlers
+            .iter()
+            .map(|fired| {
+                let commands = fired.operations.iter().map(|operation| match operation {
+                    Operation::Command(operation) => operation.command.clone(),
+                    other => panic!("a test's handler runs a command, not {other:?}"),
+                });
+                (
+                    fired.item.to_string(),
+                    fired.atoms.iter().map(ToString::to_string).collect(),
+                    commands.collect(),
+                )
+            })
+            .collect()
+    }
+
     /// The shell command of each operation `effects` asks to run.
     fn commands(effects: &[Effect<Failure>]) -> Vec<&str> {
         effects
@@ -2600,6 +2667,26 @@ mod tests {
                 "OperationApplyComplete 3.0",
                 "-> end: succeeded, with changes",
             ],
+        );
+    }
+
+    /// The ask about a change the preview could not know says that it is
+    /// one, and holds the handler that change fires, with its item's path,
+    /// the unknown atom that fires it and no other, and its operations.
+    #[test]
+    fn the_ask_about_an_unknown_says_so_and_holds_each_handler_its_change_fires() {
+        let mut run = three_epochs_with_an_unknown(true);
+        step(&mut run, probed(4, absent()));
+        let effects = run.step(probed(5, absent()));
+        let summary = asked(&effects);
+        assert_eq!(summary.ask, EpochAsk::Unknown);
+        assert_eq!(
+            handlers_of(summary),
+            [(
+                "web".to_string(),
+                vec!["file:/c".to_string()],
+                vec!["reload web".to_string()],
+            )],
         );
     }
 
@@ -3357,7 +3444,7 @@ mod tests {
             })
             .collect();
         let total_labels = labels.len();
-        let summary = build_epoch_summary(20, total_labels, 0, labels);
+        let summary = build_epoch_summary(EpochAsk::Epoch, 20, total_labels, Vec::new(), labels);
         assert_eq!(summary.change_labels.len(), MAX_CHANGE_LABELS);
         assert_eq!(summary.truncated_count, 5);
         // atoms_changed mirrors the producer's count, not the truncated
@@ -3372,7 +3459,7 @@ mod tests {
             kind: ChangeKind::Modified,
             summary: "modify".into(),
         }];
-        let summary = build_epoch_summary(1, 1, 0, labels);
+        let summary = build_epoch_summary(EpochAsk::Epoch, 1, 1, Vec::new(), labels);
         assert_eq!(summary.change_labels.len(), 1);
         assert_eq!(summary.truncated_count, 0);
     }

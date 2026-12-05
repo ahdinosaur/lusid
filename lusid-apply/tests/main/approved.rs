@@ -445,7 +445,11 @@ fn a_watched_apply_fed_a_yes_applies_the_change_the_preview_could_not_know_and_s
     assert_eq!(asks[0]["resource_epoch"], 3, "{run}");
     let summary = &asks[0]["summary"];
     assert_eq!(summary["atoms_changed"], 1, "{run}");
-    assert_eq!(summary["handlers_pending"], 1, "{run}");
+    assert_eq!(summary["ask"], "Unknown", "{run}");
+    let handlers = summary["handlers"].as_array().expect("handlers");
+    assert_eq!(handlers.len(), 1, "{run}");
+    assert_eq!(handlers[0]["item"], "check", "{run}");
+    assert_eq!(handlers[0]["atoms"], json!(["command:check"]), "{run}");
     let labels = summary["change_labels"].as_array().expect("labels");
     let shown: Vec<&Value> = labels.iter().map(|label| &label["atom"]).collect();
     assert_eq!(shown, ["command:check"], "{run}");
