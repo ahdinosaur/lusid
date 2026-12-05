@@ -129,7 +129,8 @@ struct Cli {
     watched: bool,
 
     /// What whoever handed the change set over calls it: the file a person
-    /// gave `lusid`, which the file at `--change-set` is a copy of. Takes
+    /// gave `lusid`, which the file at `--change-set` is a copy of, or
+    /// what `lusid` showed the person where no file holds it. Takes
     /// `--change-set`. A change set that is refused is named by it, since
     /// the copy may be gone once the run has ended. Without it the change
     /// set is named by the file at `--change-set`.

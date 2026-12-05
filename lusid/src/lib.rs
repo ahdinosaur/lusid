@@ -5,6 +5,12 @@
 //! to a remote machine) and pipes its stdout JSON into the [`tui`] module
 //! to render a live pipeline view. stderr is buffered into a separate pane.
 //!
+//! On a terminal `lusid apply` runs two workers, one after the other: a
+//! preview, which the terminal UI shows whole and asks about once, and on a
+//! yes the apply held to that preview's change set
+//! ([`tui::preview_then_apply`]). A flag that approves the apply, or no
+//! terminal, starts the apply alone ([`approval`]).
+//!
 //! Stdout is the terminal UI's, or under `--json` the worker's stream and
 //! nothing else. Every other line of an apply, a parse or a preview goes to
 //! stderr: the plain digest, the worker's stderr, and this crate's own log.
@@ -75,7 +81,9 @@ use crate::reach::{
     Approval, CHANGE_SET_FILE, Job, Mode, Session, Way, WayIn, Worker, run_worker, staged_secrets,
     start_here, way_in,
 };
-use crate::tui::{TuiError, collect, is_tty_stdout, pass_through, plain, tui};
+use crate::tui::{
+    Screen, TuiError, collect, is_tty_stdout, pass_through, plain, preview_then_apply, tui,
+};
 
 /// Parsed CLI. The `lusid-apply` worker is baked into this binary at build
 /// time for each supported target arch (see [`crate::embedded`] /
@@ -126,15 +134,25 @@ pub struct OutputArgs {
     pub json: bool,
 }
 
-/// What approves an `apply`. With neither flag the terminal UI asks before
-/// each epoch, so an apply with no terminal needs one of the two.
+/// What approves an `apply`. With none of these the terminal UI previews
+/// the plan, shows the whole preview and asks once, so an apply with no
+/// terminal needs `--yes` or `--change-set`.
 #[derive(Args, Debug, Clone)]
 pub struct ApprovalArgs {
-    /// Skip the per-epoch confirm prompt; auto-accept every epoch, unseen.
-    /// An apply with no terminal to prompt in (CI, pipes, --no-tui,
-    /// --json) needs this or --change-set.
+    /// Preview nothing and ask nothing: approve every epoch, unseen. An
+    /// apply with no terminal to ask in (CI, pipes, --no-tui, --json)
+    /// needs this or --change-set.
     #[arg(long = "yes", short = 'y')]
     pub yes: bool,
+
+    /// Preview nothing, and ask in the terminal UI before each epoch that
+    /// has something to do.
+    ///
+    /// A yes approves the changes of that epoch, as its prompt shows
+    /// them. Needs a terminal. Refused beside --yes, which answers each
+    /// ask itself, and beside --change-set.
+    #[arg(long = "step", conflicts_with_all = ["yes", "change_set"])]
+    pub step: bool,
 
     /// Apply exactly the change set a preview gave.
     ///
@@ -208,15 +226,15 @@ fn way_in_to(config: &Config, machine_id: &str, dev: bool) -> Result<WayIn, Conf
 }
 
 impl ApprovalArgs {
-    /// What approves the apply these flags were given to, where the
-    /// terminal UI is there to ask in or not, and `selection` is the
+    /// How the apply these flags were given to gets its approval, where
+    /// the terminal UI is there to ask in or not, and `selection` is the
     /// names `--select` gave. A change set's file is read here, so a file
     /// that holds none is refused before any machine is reached.
     async fn settle(
         self,
         use_tui: bool,
         selection: Vec<SelectionName>,
-    ) -> Result<Approval, AppError> {
+    ) -> Result<ApplyFlow, AppError> {
         let change_set = match self.change_set {
             Some(path) => match change_set::read(&path).await {
                 Ok(change_set) => Some((change_set, path)),
@@ -224,7 +242,7 @@ impl ApprovalArgs {
             },
             None => None,
         };
-        approval(change_set, self.yes, use_tui, selection)
+        approval(change_set, self.yes, self.step, use_tui, selection)
     }
 }
 
@@ -262,10 +280,11 @@ pub enum Cmd {
     /// Every atom is probed, nothing is asked and no operation is run, so
     /// nothing a plan manages is changed. A probe is a read, except the
     /// probe of a `@resource/command` item, which runs the plan's own
-    /// `is_installed`. The plain log is printed on stderr, on a terminal
-    /// too. Its last lines are the change set, which is its digest, each
-    /// atom that would change and each handler that would fire, and then
-    /// how the run ended.
+    /// `is_installed`. On a terminal the terminal UI shows the whole
+    /// preview. With none, or under --no-tui, the plain log is printed on
+    /// stderr. Its last lines are the change set, which is its digest,
+    /// each atom that would change and each handler that would fire, and
+    /// then how the run ended.
     Preview {
         #[command(flatten)]
         machine: MachineArgs,
@@ -278,6 +297,13 @@ pub enum Cmd {
     ///
     /// The machine is reached as its entry in `lusid.toml` says. With
     /// --dev the run goes to its dev VM, in place of the machine.
+    ///
+    /// On a terminal, with none of --yes, --change-set and --step, the
+    /// plan is previewed first. The terminal UI shows the whole preview
+    /// and asks once, and a yes applies exactly the change set it showed.
+    /// A no applies nothing, and exits 130. A preview that finds nothing
+    /// to change asks nothing. With no terminal an apply needs --yes or
+    /// --change-set.
     Apply {
         #[command(flatten)]
         machine: MachineArgs,
@@ -474,6 +500,12 @@ pub enum AppError {
     )]
     NoApproval,
 
+    /// The terminal UI showed an apply's preview and was left with no yes
+    /// to it: the operator said no, or left before the ask or at it. No
+    /// apply was started.
+    #[error("nothing was applied: the terminal UI was left with no yes to the preview")]
+    NotApproved,
+
     /// The file `--change-set` names holds no change set an apply can
     /// take. No machine was reached. The reason says what to do.
     #[error("no change set can be taken from {}: {reason}", path.display())]
@@ -510,11 +542,17 @@ pub enum AppError {
 /// take no change set from. A fresh preview mends each.
 const EXIT_CHANGE_SET_NOT_APPLIED: i32 = 3;
 
+/// The code `lusid` exits with where the operator gave no yes to the
+/// preview an apply showed: the worker's own code for a run aborted at an
+/// ask (`lusid-apply/src/main.rs`).
+const EXIT_NOT_APPROVED: i32 = 130;
+
 impl AppError {
     /// The code `lusid` exits with for this error: a worker's failure gives
     /// `WorkerFailure::exit_code`, a file that was read and holds no change
     /// set an apply can take gives the worker's code for a change set it
-    /// refused, and every other error gives 1. A file that could not be
+    /// refused, a preview that got no yes gives the worker's code for an
+    /// abort, and every other error gives 1. A file that could not be
     /// read is one of those: no fresh preview mends a path that names
     /// nothing.
     pub fn exit_code(&self) -> i32 {
@@ -527,6 +565,7 @@ impl AppError {
                     | ChangeSetFileError::TwoChangeSets,
                 ..
             } => EXIT_CHANGE_SET_NOT_APPLIED,
+            AppError::NotApproved => EXIT_NOT_APPROVED,
             _ => 1,
         }
     }
@@ -549,8 +588,10 @@ pub async fn get_config(cli: &Cli) -> Result<Config, AppError> {
 /// dispatch.
 #[derive(Debug)]
 enum Renderer<'events, Out> {
-    /// Draw the terminal UI on stdout.
-    Tui,
+    /// Draw the terminal UI on stdout: on the screen the caller keeps,
+    /// where its command shows more than one run, and else on a screen of
+    /// this run's own.
+    Tui(Option<&'events mut Screen>),
 
     /// Print a digest on stderr, a line per event.
     Plain,
@@ -575,7 +616,7 @@ impl Renderer<'static, tokio::io::Stdout> {
         if json {
             Renderer::Json(tokio::io::stdout())
         } else if !no_tui && stdout_is_tty {
-            Renderer::Tui
+            Renderer::Tui(None)
         } else {
             Renderer::Plain
         }
@@ -584,7 +625,7 @@ impl Renderer<'static, tokio::io::Stdout> {
 
 impl<Out> Renderer<'_, Out> {
     fn is_tui(&self) -> bool {
-        matches!(self, Renderer::Tui)
+        matches!(self, Renderer::Tui(_))
     }
 }
 
@@ -630,17 +671,37 @@ pub async fn run(cli: Cli, config: Config) -> Result<(), AppError> {
             // is refused as that, whatever else the command line holds.
             let way = machine.way_in(&config)?;
             let renderer = pick(output);
-            let approval = approval.settle(renderer.is_tui(), select.select).await?;
-            cmd_run(
-                way,
-                config,
-                machine.machine_id,
-                secrets_dir,
-                identity_path,
-                Mode::Apply { approval },
-                renderer,
-            )
-            .await
+            match approval.settle(renderer.is_tui(), select.select).await? {
+                ApplyFlow::Start(approval) => {
+                    cmd_run(
+                        way,
+                        config,
+                        machine.machine_id,
+                        secrets_dir,
+                        identity_path,
+                        Mode::Apply { approval },
+                        renderer,
+                    )
+                    .await
+                }
+                // Each of the two runs reaches the machine anew, as a
+                // `preview` and then an `apply --change-set` would.
+                ApplyFlow::PreviewFirst { selection } => {
+                    let run = async |mode: Mode, screen: &mut Screen| {
+                        cmd_run(
+                            way,
+                            config.clone(),
+                            machine.machine_id.clone(),
+                            secrets_dir.clone(),
+                            identity_path.clone(),
+                            mode,
+                            Renderer::<tokio::io::Stdout>::Tui(Some(screen)),
+                        )
+                        .await
+                    };
+                    preview_then_apply(selection, run).await
+                }
+            }
         }
         Cmd::Ssh { machine } => {
             let way = machine.way_in(&config)?;
@@ -707,8 +768,23 @@ fn resolve_identity_path_with_home(
     exists(&candidate).then_some(candidate)
 }
 
-/// What approves an apply: the change set it was handed, or `--yes`, or
-/// else the answers the terminal UI's prompt gets before each epoch.
+/// How an `apply` gets its approval.
+#[derive(Debug)]
+enum ApplyFlow {
+    /// Preview first, on the terminal UI, which shows the whole preview
+    /// and asks once. A yes starts the apply, held to the change set that
+    /// preview gave ([`preview_then_apply`]). `selection` is the part of
+    /// the plan the preview covers, and so the apply.
+    PreviewFirst { selection: Vec<SelectionName> },
+
+    /// Start the worker's apply, which this approves.
+    Start(Approval),
+}
+
+/// How an apply gets its approval: from the change set it was handed, or
+/// from `--yes`, or under `--step` from the answers the terminal UI's
+/// prompt gets before each epoch, or else from the one answer the terminal
+/// UI gets to the preview it shows first.
 ///
 /// A change set is the approval, whole, so an apply handed one needs no
 /// terminal, and `yes` adds nothing to it: the command line refuses the
@@ -720,36 +796,45 @@ fn resolve_identity_path_with_home(
 ///
 /// A change set comes with the file it was read from, as the command
 /// line named it, which is what the worker calls it in a refusal.
+/// The change set of a preview the terminal UI showed never comes here:
+/// [`preview_then_apply`] makes that approval itself.
 ///
 /// `selection` is the part of the plan an apply with no change set
 /// covers. A change set holds the selection of its own preview, so the
 /// command line refuses `--select` beside one.
 ///
-/// With neither, an apply that would block on a per-epoch confirm nothing
-/// can display is refused: the plain log, `--json` and a pipe have no
-/// prompt. A parse and a preview never prompt, so neither calls this.
+/// With neither a change set nor `yes`, an apply needs the terminal UI:
+/// the plain log, `--json` and a pipe can show no ask, so the apply is
+/// refused, under `step` too. On the terminal UI `step` keeps the prompt
+/// before each epoch, and without it the apply previews first. The command
+/// line refuses `step` beside `yes` and beside a change set, and a caller
+/// that gives such a pair gets what the other of the two approves. A parse
+/// and a preview never ask, so neither calls this.
 fn approval(
     change_set: Option<(ChangeSet, PathBuf)>,
     yes: bool,
+    step: bool,
     use_tui: bool,
     selection: Vec<SelectionName>,
-) -> Result<Approval, AppError> {
-    match (change_set, yes) {
+) -> Result<ApplyFlow, AppError> {
+    let approval = match (change_set, yes) {
         (Some((change_set, file)), _) => {
             debug_assert!(
                 selection.is_empty(),
                 "the command line refuses `--select` beside a change set"
             );
-            Ok(Approval::ChangeSet {
+            Approval::ChangeSet {
                 change_set,
                 watched: use_tui,
-                file,
-            })
+                name: file.to_string_lossy().into_owned(),
+            }
         }
-        (None, true) => Ok(Approval::Yes { selection }),
-        (None, false) if use_tui => Ok(Approval::Asked { selection }),
-        (None, false) => Err(AppError::NoApproval),
-    }
+        (None, true) => Approval::Yes { selection },
+        (None, false) if !use_tui => return Err(AppError::NoApproval),
+        (None, false) if step => Approval::Asked { selection },
+        (None, false) => return Ok(ApplyFlow::PreviewFirst { selection }),
+    };
+    Ok(ApplyFlow::Start(approval))
 }
 
 /// `check`: read the plan of the machine `machine_id` names, or of every
@@ -1048,7 +1133,11 @@ where
     Out: AsyncWrite + Unpin,
 {
     match renderer {
-        Renderer::Tui => tui(subcommand, stdin, stdout, stderr, wait).await,
+        Renderer::Tui(screen) => {
+            let mut own = Screen::new();
+            let screen = screen.unwrap_or(&mut own);
+            tui(screen, subcommand, stdin, stdout, stderr, wait).await
+        }
         Renderer::Plain => plain(stdin, stdout, stderr, wait).await,
         Renderer::Json(out) => {
             pass_through(stdin, stdout, stderr, wait, out, tokio::io::stderr()).await
@@ -2012,7 +2101,7 @@ mod tests {
     /// A renderer's name, for a table of cases.
     fn name_of<Out>(renderer: &Renderer<'_, Out>) -> &'static str {
         match renderer {
-            Renderer::Tui => "tui",
+            Renderer::Tui(_) => "tui",
             Renderer::Plain => "plain",
             Renderer::Json(_) => "json",
             // No flag picks it: a caller inside `lusid` asks for it.
@@ -2736,7 +2825,7 @@ mod tests {
             let approval = Approval::ChangeSet {
                 change_set: change_set.clone(),
                 watched,
-                file: PathBuf::from("my preview.jsonl"),
+                name: "my preview.jsonl".to_owned(),
             };
             let job = Job {
                 mode: Mode::Apply { approval },
@@ -2797,7 +2886,7 @@ mod tests {
                 approval: Approval::ChangeSet {
                     change_set: change_set.clone(),
                     watched: false,
-                    file: PathBuf::from("preview.jsonl"),
+                    name: "preview.jsonl".to_owned(),
                 },
             },
             ..job()
@@ -3025,42 +3114,70 @@ mod tests {
         );
     }
 
+    /// How `apply`'s flags and the terminal settle where its approval
+    /// comes from, case by case.
     #[test]
-    fn an_apply_is_approved_by_its_change_set_or_by_yes_or_else_by_a_terminal_s_prompt() {
+    fn an_apply_is_approved_by_a_previews_one_answer_or_by_yes_or_a_change_set_or_each_epochs_prompt()
+     {
         let change_set = || {
             let handed_over = PathBuf::from("preview.jsonl");
             Some((ChangeSet::new(Vec::new(), Vec::new()), handed_over))
         };
-        // (a change set, --yes, a terminal UI), then what approves.
+        // (a change set, --yes, --step, a terminal UI), then what approves.
         let cases = [
-            // The terminal UI is there: its prompt has a place to render,
-            // and `--yes` answers it unseen.
-            ((None, false, true), Some("asked")),
-            ((None, true, true), Some("yes")),
-            // No terminal UI, as in the plain log and under `--json`:
-            // `--yes` answers, and without it nothing can, so the apply
-            // is refused.
-            ((None, true, false), Some("yes")),
-            ((None, false, false), None),
-            // A change set approves with a terminal UI or without one,
-            // and the run is watched where the terminal UI is there.
-            ((change_set(), false, true), Some("change set, watched")),
-            ((change_set(), false, false), Some("change set")),
-            // The command line refuses `--yes` beside one. A caller that
-            // gives both gets the change set's approval and no more.
-            ((change_set(), true, true), Some("change set, watched")),
-            ((change_set(), true, false), Some("change set")),
+            // On a terminal with no flag, the flow is the preview and one
+            // approval.
+            ((None, false, false, true), Some("the preview's answer")),
+            // `--step` on a terminal asks before each epoch.
+            ((None, false, true, true), Some("asked")),
+            // `--yes` approves each epoch unseen, with a terminal UI or
+            // without one.
+            ((None, true, false, true), Some("yes")),
+            ((None, true, false, false), Some("yes")),
+            // No terminal UI, as in the plain log and under `--json`, and
+            // neither `--yes` nor a change set: nothing can show an ask,
+            // so the apply is refused, under `--step` too.
+            ((None, false, false, false), None),
+            ((None, false, true, false), None),
+            // A change set's file is the approval, with a terminal UI or
+            // without one, and the run is watched where the terminal UI
+            // is there.
+            (
+                (change_set(), false, false, true),
+                Some("change set, watched"),
+            ),
+            ((change_set(), false, false, false), Some("change set")),
+            // The command line refuses each pair of the three flags. A
+            // caller that gives one gets the change set's approval and no
+            // more, and `--yes` over `--step`.
+            (
+                (change_set(), true, false, true),
+                Some("change set, watched"),
+            ),
+            ((change_set(), true, false, false), Some("change set")),
+            (
+                (change_set(), false, true, true),
+                Some("change set, watched"),
+            ),
+            ((None, true, true, true), Some("yes")),
         ];
-        for ((change_set, yes, use_tui), expected) in cases {
+        for ((change_set, yes, step, use_tui), expected) in cases {
             let case = format!(
-                "a change set {}, --yes {yes}, a terminal UI {use_tui}",
+                "a change set {}, --yes {yes}, --step {step}, a terminal UI {use_tui}",
                 change_set.is_some()
             );
-            let approved = match approval(change_set, yes, use_tui, Vec::new()) {
-                Ok(Approval::Asked { .. }) => Some("asked"),
-                Ok(Approval::Yes { .. }) => Some("yes"),
-                Ok(Approval::ChangeSet { watched: true, .. }) => Some("change set, watched"),
-                Ok(Approval::ChangeSet { watched: false, .. }) => Some("change set"),
+            let approved = match approval(change_set, yes, step, use_tui, Vec::new()) {
+                Ok(ApplyFlow::PreviewFirst { .. }) => Some("the preview's answer"),
+                Ok(ApplyFlow::Start(Approval::Asked { .. })) => Some("asked"),
+                Ok(ApplyFlow::Start(Approval::Yes { .. })) => Some("yes"),
+                Ok(ApplyFlow::Start(Approval::ChangeSet { watched, name, .. })) => {
+                    assert_eq!(name, "preview.jsonl", "{case}");
+                    Some(if watched {
+                        "change set, watched"
+                    } else {
+                        "change set"
+                    })
+                }
                 Err(AppError::NoApproval) => None,
                 Err(other) => panic!("{case}: {other}"),
             };
@@ -3071,12 +3188,43 @@ mod tests {
     #[test]
     fn an_apply_with_no_change_set_holds_the_selection_it_was_given() {
         let selection: Vec<SelectionName> = vec!["web/nginx".parse().expect("a path")];
+        let settle = |yes, step| approval(None, yes, step, true, selection.clone());
 
-        let yes = approval(None, true, false, selection.clone()).expect("--yes approves");
-        let asked = approval(None, false, true, selection.clone()).expect("the prompt approves");
+        let yes = settle(true, false).expect("--yes approves");
+        let asked = settle(false, true).expect("each epoch's prompt approves");
+        let previewed = settle(false, false).expect("the preview's answer approves");
 
-        assert!(matches!(yes, Approval::Yes { selection: held } if held == selection));
-        assert!(matches!(asked, Approval::Asked { selection: held } if held == selection));
+        assert!(
+            matches!(yes, ApplyFlow::Start(Approval::Yes { selection: held }) if held == selection)
+        );
+        assert!(
+            matches!(asked, ApplyFlow::Start(Approval::Asked { selection: held }) if held == selection)
+        );
+        assert!(
+            matches!(previewed, ApplyFlow::PreviewFirst { selection: held } if held == selection)
+        );
+    }
+
+    /// `--step` asks before each epoch, so the command line refuses it
+    /// beside a flag that asks nothing.
+    #[test]
+    fn the_command_line_refuses_step_beside_yes_and_beside_a_change_set() {
+        let apply =
+            |flags: &[&str]| Cli::try_parse_from([&["lusid", "apply", "web"], flags].concat());
+
+        let Cmd::Apply { approval, .. } = apply(&["--step"]).expect("--step reads").command else {
+            panic!("an apply");
+        };
+        assert!(approval.step && !approval.yes && approval.change_set.is_none());
+
+        for flags in [&["--step", "--yes"][..], &["--step", "--change-set", "f"]] {
+            let refused = apply(flags).expect_err("the pair is refused");
+            assert_eq!(
+                refused.kind(),
+                clap::error::ErrorKind::ArgumentConflict,
+                "{flags:?}"
+            );
+        }
     }
 
     #[test]

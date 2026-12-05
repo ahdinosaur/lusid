@@ -14,6 +14,10 @@
 //! handlers would fire says so. The header says that a preview ended and
 //! what it found.
 //!
+//! `lusid apply` with no flag that approves it shows two runs, one after
+//! the other ([`preview_then_apply`]): the preview, whose screen asks once
+//! whether to apply its change set, and on a yes the apply held to it.
+//!
 //! Input: crossterm events are read on a dedicated OS thread (blocking read)
 //! and forwarded into a tokio mpsc channel so the main select loop stays
 //! responsive. Terminal raw-mode is acquired via `ratatui::init` and
@@ -58,7 +62,7 @@ use lusid_apply_stdio::{
     RunErrorKind, RunKind, StreamError, StreamReader,
 };
 use lusid_cmd::CommandError;
-use lusid_plan::{PlanMeta, PlanNodeId, PlanPath};
+use lusid_plan::{PlanMeta, PlanNodeId, PlanPath, SelectionName};
 use lusid_render::{DiffOptions, Palette as RenderPalette, Render, RenderedNode, render_change};
 use lusid_resource::AtomKey;
 use lusid_ssh::SshError;
@@ -76,6 +80,8 @@ use tokio::{
     sync::mpsc::{UnboundedReceiver, unbounded_channel},
 };
 
+use crate::AppError;
+use crate::reach::{Approval, Mode};
 use crate::tui::palette::{Badge, rollup};
 use crate::worker::WorkerFailure;
 
@@ -177,6 +183,94 @@ pub enum TuiError {
     SerializeAck(#[source] SerdeJsonError),
 }
 
+/// What the terminal UI holds across the runs one command shows: the state
+/// [`tui`] draws, and the reader of the terminal's keys.
+///
+/// `lusid apply` with no flag that approves it shows two runs on one
+/// screen ([`preview_then_apply`]). Every other command shows one.
+pub struct Screen {
+    app: TuiApp,
+
+    /// The keys, read on a thread that starts with the first run shown and
+    /// reads the terminal for as long as the process lives. A second run
+    /// reads its keys from the same thread: a thread of its own would lose
+    /// keys to the first.
+    ///
+    /// Note(cc): the thread reads the terminal between two runs too, when
+    /// no screen is up, and [`tui`] drops what it read there. Nothing
+    /// `lusid` does between two runs asks on the terminal today: every
+    /// `sudo` is `sudo -n`, and a key with a passphrase is refused. A
+    /// step that does ask there would lose its answer to this thread.
+    keys: Option<UnboundedReceiver<Event>>,
+}
+
+// The state it draws holds a terminal emulator for each operation, which
+// has no `Debug`.
+impl std::fmt::Debug for Screen {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Screen").finish_non_exhaustive()
+    }
+}
+
+impl Screen {
+    /// The screen of one run, which asks what its worker asks and no more.
+    pub(crate) fn new() -> Self {
+        Self {
+            app: TuiApp::new(String::new()),
+            keys: None,
+        }
+    }
+}
+
+/// What a refusal calls the change set of [`preview_then_apply`]: no file
+/// holds it, so the worker is told what the operator knows it as. The
+/// worker's message reads `the change set at <this> cannot be applied`.
+pub(crate) const SHOWN_CHANGE_SET: &str = "the preview shown before this apply";
+
+/// `lusid apply` on a terminal, with no flag that approves it: a preview,
+/// shown whole, then one answer, and on a yes the apply, held to the change
+/// set the screen showed.
+///
+/// `run` runs one worker in the mode it is handed and shows the run on the
+/// screen it is handed, until the operator leaves that screen. It is
+/// called once for the preview. It is called a second time only on a yes,
+/// with an apply whose approval is the change set of the preview's screen,
+/// watched: a change the preview could not know is asked about there.
+///
+/// - A preview that finds nothing to change asks nothing, and ends the
+///   command with nothing applied and no error.
+/// - A no, or a screen the operator leaves before a yes, ends it as
+///   [`AppError::NotApproved`].
+/// - A preview that failed ends it with that failure.
+pub(crate) async fn preview_then_apply<Run>(
+    selection: Vec<SelectionName>,
+    mut run: Run,
+) -> Result<(), AppError>
+where
+    Run: AsyncFnMut(Mode, &mut Screen) -> Result<(), AppError>,
+{
+    let mut screen = Screen::new();
+    screen.app.asks_to_apply = true;
+    run(Mode::Preview { selection }, &mut screen).await?;
+
+    let Screen { app, keys } = screen;
+    let change_set = match app.previewed() {
+        Previewed::Approved(change_set) => change_set,
+        Previewed::NothingToChange => return Ok(()),
+        Previewed::NotApproved => return Err(AppError::NotApproved),
+    };
+    let approval = Approval::ChangeSet {
+        change_set,
+        watched: true,
+        name: SHOWN_CHANGE_SET.to_owned(),
+    };
+    let mut screen = Screen {
+        app: TuiApp::new(String::new()),
+        keys,
+    };
+    run(Mode::Apply { approval }, &mut screen).await
+}
+
 /// Drive the TUI. Reads `stdout` line-by-line as the worker's stream and
 /// `stderr` line-by-line as raw text, while racing a `wait` future that
 /// resolves when the apply process exits. Returns when the user quits, with
@@ -190,6 +284,14 @@ pub enum TuiError {
 /// not read yet. Trigger to revisit: the TUI reading its stream to the end
 /// before it returns.
 ///
+/// `screen` is what the run is drawn on. The terminal is taken for the
+/// length of this call and given back at its end, so what `lusid` does
+/// between two runs of one screen is done on the operator's own terminal:
+/// its log lines show, and Ctrl-C raises its signal.
+///
+/// The screen of the preview `lusid apply` shows first is left on the
+/// operator's answer too ([`TuiApp::asked`]).
+///
 /// `subcommand` is the human label shown in the header strip (e.g.
 /// `"apply web"`, `"preview web --dev"`), so the operator can confirm at a
 /// glance which command they're watching.
@@ -200,6 +302,7 @@ pub enum TuiError {
 /// Generic over the IO and wait types so the same function works for a
 /// subprocess (`lusid-cmd`) and an SSH command handle (`lusid-ssh`).
 pub async fn tui<Stdin, Stdout, Stderr, Wait, WaitError>(
+    screen: &mut Screen,
     subcommand: &str,
     mut stdin: Stdin,
     stdout: Stdout,
@@ -214,14 +317,17 @@ where
     WaitError: Into<TuiError>,
 {
     let mut terminal = TerminalSession::init();
-    let mut app = TuiApp::new(subcommand.to_string());
+    let Screen { app, keys } = screen;
+    app.subcommand = subcommand.to_string();
 
     let mut stdout_lines = BufReader::new(stdout).lines();
     let mut stderr_lines = BufReader::new(stderr).lines();
     let mut stdout_done = false;
     let mut stderr_done = false;
 
-    let mut events = read_events();
+    let events = keys.get_or_insert_with(read_events);
+    // A key pressed while no screen was up answers nothing on this one.
+    while events.try_recv().is_ok() {}
 
     let mut outcome: Option<Result<(), TuiError>> = None;
     // What the reader said of the stream's end, once it was seen.
@@ -231,12 +337,14 @@ where
     tokio::pin!(wait);
 
     loop {
-        terminal.draw(|frame| draw_ui(frame, &mut app, outcome.as_ref()))?;
+        terminal.draw(|frame| draw_ui(frame, app, outcome.as_ref()))?;
 
         tokio::select! {
             result = &mut wait, if outcome.is_none() => {
+                let result = result.map_err(Into::into);
                 app.child_exited = true;
-                outcome = Some(result.map_err(Into::into));
+                app.child_failed = result.is_err();
+                outcome = Some(result);
             }
 
             line = stdout_lines.next_line(), if !stdout_done => {
@@ -500,6 +608,18 @@ struct TuiApp {
 
     child_exited: bool,
 
+    /// The worker ended any way but cleanly. Set with `child_exited`.
+    child_failed: bool,
+
+    /// This screen is of the preview `lusid apply` shows before it applies
+    /// ([`preview_then_apply`]). Once such a preview has ended with
+    /// something to change, the screen asks whether to apply its change
+    /// set ([`TuiApp::asked`]).
+    asks_to_apply: bool,
+
+    /// The operator's answer to that ask: a yes, or a no.
+    answer: Option<bool>,
+
     /// The worker's stream has ended: no more events will arrive. A view
     /// that holds no ending by then never will.
     stream_ended: bool,
@@ -584,6 +704,9 @@ impl TuiApp {
             tree: TreePageState::new(),
             epochs: EpochsPageState::default(),
             child_exited: false,
+            child_failed: false,
+            asks_to_apply: false,
+            answer: None,
             stream_ended: false,
             stderr_buffer: String::new(),
             stderr_lines_count: 0,
@@ -601,6 +724,53 @@ impl TuiApp {
             auto_follow_armed: false,
             op_terminals: HashMap::new(),
         }
+    }
+
+    /// The change set of the preview `lusid apply` shows first, once that
+    /// preview has ended as succeeded. `None` on every other screen.
+    fn previewed_change_set(&self) -> Option<&ChangeSet> {
+        let succeeded = matches!(self.app_view.ending, Some(RunEnding::Succeeded { .. }));
+        let change_set = self.app_view.change_set.as_ref();
+        change_set.filter(|_| self.asks_to_apply && succeeded)
+    }
+
+    /// The change set this screen asks to apply, while it asks: the
+    /// preview's, once its worker has ended cleanly, where it holds
+    /// something to do and the operator has not answered.
+    fn asked(&self) -> Option<&ChangeSet> {
+        let exited = self.child_exited && !self.child_failed;
+        let asks = exited && self.answer.is_none();
+        let change_set = self.previewed_change_set();
+        change_set.filter(|change_set| asks && !nothing_to_change(change_set))
+    }
+
+    /// Whether the preview `lusid apply` shows first found nothing to
+    /// change, so that the screen asks nothing and no apply follows it.
+    fn nothing_to_apply(&self) -> bool {
+        self.previewed_change_set().is_some_and(nothing_to_change)
+    }
+
+    /// What became of the preview `lusid apply` shows first, once its
+    /// screen was left. A yes is given only to the ask, so the change set
+    /// it approves is the one the screen showed.
+    fn previewed(self) -> Previewed {
+        debug_assert!(
+            self.answer.is_none() || !self.nothing_to_apply(),
+            "an answer was taken to a preview that asked nothing"
+        );
+        if self.nothing_to_apply() {
+            return Previewed::NothingToChange;
+        }
+        match (self.app_view.change_set, self.answer) {
+            (Some(change_set), Some(true)) => Previewed::Approved(change_set),
+            _ => Previewed::NotApproved,
+        }
+    }
+
+    /// Whether the keys go to the filter's prompt, which then takes each
+    /// letter, Enter and Esc as its own.
+    fn edits_filter(&self) -> bool {
+        self.page == UiPage::Tree && self.tree.filter_editing
     }
 
     /// Read one line of the worker's stream, and fold the event it holds.
@@ -789,15 +959,34 @@ impl TuiApp {
             return Ok(false);
         }
 
+        // The ask of the preview `lusid apply` shows first: a yes or a no
+        // is kept, and either leaves this screen. The keys are those of
+        // the per-epoch confirm below, and are taken as its are.
+        if self.asked().is_some() && !self.edits_filter() {
+            match code {
+                KeyCode::Char('y') | KeyCode::Enter => {
+                    self.answer = Some(true);
+                    return Ok(true);
+                }
+                KeyCode::Esc => {
+                    self.answer = Some(false);
+                    return Ok(true);
+                }
+                _ => {}
+            }
+        }
+
         // While a per-epoch confirm is on screen, intercept y/Enter (apply)
         // and Esc (abort) before they reach the page handler. Everything
         // else passes through, including `n`/`N` change-walk, so the
         // operator can inspect the pending epoch in the tree/detail pane
         // before answering. The help overlay does not block these keys:
         // the operator must never lose the ack channel while help is open.
+        // The filter's prompt does: a `y` typed there is a letter of the
+        // filter, and its Enter and Esc end the prompt.
         // Follow-mode is preserved across the ack so the cursor can track
         // the apply phase's ops as they stream in.
-        if self.pending_epoch.is_some() {
+        if self.pending_epoch.is_some() && !self.edits_filter() {
             match code {
                 KeyCode::Char('y') | KeyCode::Enter => {
                     self.pending_ack = Some(AckAction::Apply);
@@ -1436,6 +1625,26 @@ fn change_set_text(change_set: &ChangeSet, view: &AppView) -> Text<'static> {
     Text::from(lines)
 }
 
+/// Whether an apply of `change_set` has nothing to do: no atom would
+/// change, and none is unknown, which may turn out to be a change.
+fn nothing_to_change(change_set: &ChangeSet) -> bool {
+    change_set.count_changes() == 0 && change_set.count_unknown() == 0
+}
+
+/// What became of the preview `lusid apply` shows before it applies.
+#[derive(Debug)]
+enum Previewed {
+    /// The operator said yes to this change set, which the screen showed.
+    Approved(ChangeSet),
+
+    /// The preview found nothing to change, so the screen asked nothing.
+    NothingToChange,
+
+    /// The operator said no, or left the screen before a yes: while the
+    /// preview ran, at the ask, or after a preview that did not succeed.
+    NotApproved,
+}
+
 /// What a preview found for one atom, as its change set says.
 #[derive(Debug, Clone, Copy)]
 enum Found<'a> {
@@ -1723,7 +1932,7 @@ fn is_preview(view: &AppView) -> bool {
 }
 
 fn draw_footer(frame: &mut ratatui::Frame, area: Rect, app: &TuiApp) {
-    let line = if app.page == UiPage::Tree && app.tree.filter_editing {
+    let line = if app.edits_filter() {
         Line::from(vec![
             Span::styled("/", Style::default().fg(Color::Yellow)),
             Span::raw(app.tree.filter.clone()),
@@ -1731,6 +1940,27 @@ fn draw_footer(frame: &mut ratatui::Frame, area: Rect, app: &TuiApp) {
                 "  (Enter to apply, Esc to clear)",
                 Style::default().fg(Color::DarkGray),
             ),
+        ])
+    } else if app.asked().is_some() {
+        // The change set's pane, above the page, holds what the yes
+        // approves: the digest and the counts.
+        Line::from(vec![
+            Span::styled(
+                "Apply this change set? · ",
+                Style::default().fg(Color::Yellow),
+            ),
+            Span::styled(
+                "↵/y apply",
+                Style::default()
+                    .fg(Color::Green)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("  ", Style::default()),
+            Span::styled(
+                "Esc abort",
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("  ? help", Style::default().fg(Color::DarkGray)),
         ])
     } else if let Some((epoch, summary)) = app.pending_epoch.as_ref() {
         let total = app
@@ -1776,8 +2006,13 @@ fn draw_footer(frame: &mut ratatui::Frame, area: Rect, app: &TuiApp) {
     frame.render_widget(widget, area);
 }
 
-fn footer_hint(_app: &TuiApp) -> String {
-    "1/2/e pages · Tab focus · f follow · ? help · q quit".to_string()
+fn footer_hint(app: &TuiApp) -> String {
+    let hint = "1/2/e pages · Tab focus · f follow · ? help · q quit";
+    if app.nothing_to_apply() {
+        format!("Nothing to apply · {hint}")
+    } else {
+        hint.to_string()
+    }
 }
 
 /// Render the modal help overlay centred inside the body rect. Anchored to
@@ -1816,7 +2051,10 @@ fn draw_help_overlay(frame: &mut Frame, body: Rect, _app: &TuiApp) {
         ),
         (
             "Confirm",
-            &["Enter / y    apply this epoch", "Esc          abort"],
+            &[
+                "Enter / y    apply what the footer asks",
+                "Esc          abort",
+            ],
         ),
         ("Quit", &["q / Ctrl-C   quit lusid"]),
     ];
@@ -6467,7 +6705,18 @@ mod tests {
         tree: PlanTree<Atom>,
         epochs: [(&str, usize); N],
     ) -> Vec<AppUpdate> {
-        let run = RunName::new("2026-12-06T02:36:43Z".parse().unwrap(), RunKind::Preview);
+        run_begins(RunKind::Preview, selection, tree, epochs)
+    }
+
+    /// What a run of `kind` sends as it begins: what the run is, the tree
+    /// and the epochs.
+    fn run_begins<const N: usize>(
+        kind: RunKind,
+        selection: Vec<lusid_plan::SelectionName>,
+        tree: PlanTree<Atom>,
+        epochs: [(&str, usize); N],
+    ) -> Vec<AppUpdate> {
+        let run = RunName::new("2026-12-06T02:36:43Z".parse().unwrap(), kind);
         vec![
             AppUpdate::RunStarted(RunStart::new(run, "plan.lusid".to_owned(), selection)),
             AppUpdate::ResourcesStart {},
@@ -6771,5 +7020,354 @@ mod tests {
         assert!(!q.unwrap(), "q is a letter of the filter");
         assert_eq!(filter.tree.filter, "q");
         assert!(filter.handle_event(ctrl('c')).unwrap(), "in the filter");
+    }
+
+    // ------------------------------------------------------------------
+    // `lusid apply` on a terminal: the preview, one approval, then the run
+    // ------------------------------------------------------------------
+
+    /// The plan of these tests: the item `web` and its two files, `/a` in
+    /// the first epoch and `/b` in the second.
+    fn web_tree() -> PlanTree<Atom> {
+        PlanTree::Branch {
+            meta: PlanMeta::default(),
+            children: vec![item_branch(
+                "web",
+                Vec::new(),
+                vec![resource_leaf("/a"), resource_leaf("/b")],
+            )],
+        }
+    }
+
+    const WEB_EPOCHS: [(&str, usize); 2] = [("/a", 0), ("/b", 1)];
+
+    /// The names of a selection of the whole of [`web_tree`].
+    fn web_selection() -> Vec<SelectionName> {
+        vec!["web".parse().expect("a path")]
+    }
+
+    /// The change set of a preview of [`web_tree`] under [`web_selection`]
+    /// that finds `a` for `/a`, a write or no change, and `b` for `/b`.
+    fn web_change_set(a: Option<lusid_resource::ResourceChange>, b: AtomAnswer) -> ChangeSet {
+        let a = AtomAnswer::new(&atom_of("/a"), false, a);
+        ChangeSet::of_selection(web_selection(), vec![a, b], Vec::new())
+    }
+
+    /// The lines of the stream of the preview that ends with `change_set`.
+    fn web_preview(change_set: &ChangeSet) -> Vec<String> {
+        let mut events = preview_begins(web_selection(), web_tree(), WEB_EPOCHS);
+        events.push(AppUpdate::ResourceStatesNodeStart { atom: key("/a") });
+        events.push(AppUpdate::ResourceStatesNodeStart { atom: key("/b") });
+        events.extend(preview_ends(change_set.clone()));
+        stream_of(events)
+    }
+
+    /// The first epoch of an apply of [`web_tree`], which writes `/a`.
+    fn web_apply_begins() -> Vec<AppUpdate> {
+        let mut events = run_begins(RunKind::Apply, web_selection(), web_tree(), WEB_EPOCHS);
+        events.extend(probed("/a", Some(write_of("/a"))));
+        events.extend([
+            AppUpdate::OperationsApplyEpochAdded {
+                epoch_index: 0,
+                resource_epoch: 0,
+                phase: Phase::Change,
+                operations: vec![command_op("write")],
+            },
+            AppUpdate::OperationApplyStart { index: (0, 0) },
+            AppUpdate::OperationApplyComplete {
+                index: (0, 0),
+                error: None,
+            },
+        ]);
+        events
+    }
+
+    /// What [`tui`] does with a run, with no terminal and no worker:
+    /// `screen` is given the run's label and reads `lines` of its stream.
+    fn read(screen: &mut Screen, label: &str, lines: &[String]) {
+        screen.app.subcommand = label.to_owned();
+        for line in lines {
+            screen.app.read_line(line).expect("the line is folded");
+        }
+    }
+
+    /// The run's stream ends, and its worker exits cleanly.
+    fn worker_ends(screen: &mut Screen) {
+        let app = &mut screen.app;
+        app.end_stream().expect("the stream holds its final event");
+        app.child_exited = true;
+    }
+
+    /// A key pressed on `screen`. Returns whether it leaves the screen.
+    fn press(screen: &mut Screen, code: KeyCode) -> bool {
+        screen.app.handle_event(key_event(code)).unwrap()
+    }
+
+    /// Whether `mode` is an apply held to the change set whose digest is
+    /// `digest`, watched, and called what the screen showed it as.
+    fn is_held_to(mode: &Mode, digest: &str) -> bool {
+        let Mode::Apply {
+            approval:
+                Approval::ChangeSet {
+                    change_set,
+                    watched: true,
+                    name,
+                },
+        } = mode
+        else {
+            return false;
+        };
+        change_set.digest() == digest && name == SHOWN_CHANGE_SET
+    }
+
+    /// `lusid apply` on a terminal runs a preview and shows it whole. A
+    /// yes starts the apply, held to the change set the screen showed, and
+    /// the screen then shows that apply's run.
+    #[tokio::test]
+    async fn apply_on_a_terminal_opens_on_the_preview_and_a_yes_starts_the_apply_of_the_change_set_it_showed()
+     {
+        let b = AtomAnswer::new(&atom_of("/b"), true, None);
+        let change_set = web_change_set(Some(write_of("/a")), b);
+        let digest = change_set.digest().to_string();
+        let mut started = Vec::new();
+        let mut screens = Vec::new();
+
+        let run = async |mode: Mode, screen: &mut Screen| {
+            if let Mode::Preview { .. } = mode {
+                read(screen, "preview web", &web_preview(&change_set));
+                // The ask waits for the worker's end, and a worker that
+                // ended badly gets none.
+                assert!(screen.app.asked().is_none(), "the worker still runs");
+                worker_ends(screen);
+                screen.app.child_failed = true;
+                assert!(screen.app.asked().is_none(), "the worker failed");
+                screen.app.child_failed = false;
+                screens.push(draw_screen(&mut screen.app));
+                assert!(press(screen, KeyCode::Char('y')), "a yes leaves the screen");
+            } else {
+                let mut events = web_apply_begins();
+                events.extend(probed("/b", None));
+                events.push(AppUpdate::RunEnded(RunEnding::Succeeded {
+                    had_changes: true,
+                }));
+                read(screen, "apply web", &stream_of(events));
+                worker_ends(screen);
+                screens.push(draw_screen(&mut screen.app));
+            }
+            started.push(mode);
+            Ok(())
+        };
+        preview_then_apply(web_selection(), run)
+            .await
+            .expect("the apply succeeded");
+
+        // The flow opens on the preview, of the selection it was given.
+        let [preview, apply] = &started[..] else {
+            panic!("a preview, then an apply: {started:?}");
+        };
+        assert!(
+            matches!(preview, Mode::Preview { selection } if *selection == web_selection()),
+            "{preview:?}"
+        );
+        let shown = &screens[0];
+        assert!(shown.contains("preview web"), "the label:\n{shown}");
+        assert!(
+            shown.contains("preview ended: 1 of 2 atom(s) would change"),
+            "the header:\n{shown}"
+        );
+        assert!(shown.contains(&digest), "the digest:\n{shown}");
+        assert!(
+            row_of(shown, "FilePresent(/a)").contains("would change: added"),
+            "the change:\n{shown}"
+        );
+        assert!(
+            shown.contains("Apply this change set? · ↵/y apply  Esc abort"),
+            "the ask:\n{shown}"
+        );
+
+        // The apply is held to the change set that screen showed.
+        assert!(is_held_to(apply, &digest), "{apply:?}");
+
+        // The screen then shows the apply's run, and asks nothing.
+        let shown = &screens[1];
+        assert!(shown.contains("apply web"), "the label:\n{shown}");
+        assert!(shown.contains("complete"), "the header:\n{shown}");
+        assert!(!shown.contains("preview"), "no preview:\n{shown}");
+        assert!(!shown.contains("Apply this"), "no ask:\n{shown}");
+    }
+
+    /// A no starts no apply, and neither does leaving the screen with no
+    /// answer: at the ask, or before the preview has ended. `lusid` then
+    /// exits as it does for an apply that was aborted.
+    #[tokio::test]
+    async fn a_no_to_the_preview_starts_no_apply_and_neither_does_leaving_its_screen() {
+        let b = AtomAnswer::new(&atom_of("/b"), true, None);
+        let change_set = web_change_set(Some(write_of("/a")), b);
+        // The key that leaves, and whether the preview has ended by then.
+        let cases = [
+            (KeyCode::Esc, true),
+            (KeyCode::Char('q'), true),
+            (KeyCode::Char('q'), false),
+        ];
+        for (key, ended) in cases {
+            let case = format!("{key:?}, the preview ended: {ended}");
+            let mut started = Vec::new();
+
+            let run = async |mode: Mode, screen: &mut Screen| {
+                if let Mode::Preview { .. } = mode {
+                    let lines = web_preview(&change_set);
+                    if ended {
+                        read(screen, "preview web", &lines);
+                        worker_ends(screen);
+                        assert!(screen.app.asked().is_some(), "{case}: the ask is up");
+                    } else {
+                        read(screen, "preview web", &lines[..lines.len() - 2]);
+                        assert!(screen.app.asked().is_none(), "{case}: no ask yet");
+                    }
+                    assert!(press(screen, key), "{case}: the key leaves the screen");
+                }
+                started.push(mode);
+                Ok(())
+            };
+            let refused = preview_then_apply(web_selection(), run)
+                .await
+                .expect_err("no apply");
+
+            assert!(
+                matches!(refused, AppError::NotApproved),
+                "{case}: {refused}"
+            );
+            assert_eq!(refused.exit_code(), 130, "{case}");
+            assert!(
+                matches!(&started[..], [Mode::Preview { .. }]),
+                "{case}: {started:?}"
+            );
+        }
+    }
+
+    /// A preview that finds nothing to change says so. It asks nothing, a
+    /// yes pressed there answers nothing, and no apply is started.
+    #[tokio::test]
+    async fn a_preview_with_nothing_to_change_asks_nothing_and_starts_no_apply() {
+        let b = AtomAnswer::new(&atom_of("/b"), false, None);
+        let change_set = web_change_set(None, b);
+        let mut started = Vec::new();
+        let mut screens = Vec::new();
+
+        let run = async |mode: Mode, screen: &mut Screen| {
+            if let Mode::Preview { .. } = mode {
+                read(screen, "preview web", &web_preview(&change_set));
+                worker_ends(screen);
+                screens.push(draw_screen(&mut screen.app));
+                assert!(!press(screen, KeyCode::Char('y')), "a yes answers nothing");
+                assert!(press(screen, KeyCode::Char('q')));
+            }
+            started.push(mode);
+            Ok(())
+        };
+        preview_then_apply(web_selection(), run)
+            .await
+            .expect("nothing to apply is no failure");
+
+        assert!(
+            matches!(&started[..], [Mode::Preview { .. }]),
+            "{started:?}"
+        );
+        let shown = &screens[0];
+        assert!(
+            shown.contains("preview ended: 0 of 2 atom(s) would change"),
+            "the header:\n{shown}"
+        );
+        assert!(shown.contains("Nothing to apply"), "the footer:\n{shown}");
+        assert!(!shown.contains("Apply this"), "no ask:\n{shown}");
+    }
+
+    /// The preview cannot probe `/b` until `/a` is written, so it answers
+    /// unknown for it. The apply finds that `/b` would change, which
+    /// nothing approved, and asks. The ask is shown on the screen of the
+    /// apply's run, and a yes there is the answer its worker reads.
+    #[tokio::test]
+    async fn an_ask_in_the_apply_for_an_unknown_that_changes_is_shown_and_answered_on_its_screen() {
+        let b = AtomAnswer::unknown(&atom_of("/b"), true);
+        let change_set = web_change_set(Some(write_of("/a")), b);
+        let digest = change_set.digest().to_string();
+        let mut started = Vec::new();
+        let mut asked = None;
+
+        let run = async |mode: Mode, screen: &mut Screen| {
+            if let Mode::Preview { .. } = mode {
+                read(screen, "preview web", &web_preview(&change_set));
+                worker_ends(screen);
+                assert!(press(screen, KeyCode::Enter), "a yes leaves the screen");
+            } else {
+                let mut events = web_apply_begins();
+                events.extend(probed("/b", Some(write_of("/b"))));
+                events.push(AppUpdate::EpochReady {
+                    resource_epoch: 1,
+                    summary: summary_of(1),
+                });
+                let asks = events.len() + 1;
+                events.push(AppUpdate::RunEnded(RunEnding::Succeeded {
+                    had_changes: true,
+                }));
+                let lines = stream_of(events);
+
+                read(screen, "apply web", &lines[..asks]);
+                asked = Some(draw_screen(&mut screen.app));
+                assert!(!press(screen, KeyCode::Char('y')), "the run goes on");
+                assert_eq!(screen.app.pending_ack, Some(AckAction::Apply));
+                read(screen, "apply web", &lines[asks..]);
+                worker_ends(screen);
+            }
+            started.push(mode);
+            Ok(())
+        };
+        preview_then_apply(web_selection(), run)
+            .await
+            .expect("the apply succeeded");
+
+        // The apply is watched, so its worker asks.
+        assert!(is_held_to(&started[1], &digest), "{started:?}");
+        let shown = asked.expect("the apply was started");
+        assert!(shown.contains("apply web"), "the label:\n{shown}");
+        assert!(shown.contains("awaiting confirm"), "the header:\n{shown}");
+        assert!(
+            shown.contains("Epoch 2/2 · 1 atoms, 0 handlers · ↵/y apply  Esc abort"),
+            "the ask:\n{shown}"
+        );
+    }
+
+    /// A key typed into the filter's prompt is the filter's: it answers
+    /// neither the ask of an apply's preview nor an epoch's.
+    #[test]
+    fn a_key_typed_into_the_filter_answers_no_ask() {
+        let b = AtomAnswer::new(&atom_of("/b"), true, None);
+        let change_set = web_change_set(Some(write_of("/a")), b);
+        let mut preview = Screen::new();
+        preview.app.asks_to_apply = true;
+        read(&mut preview, "preview web", &web_preview(&change_set));
+        worker_ends(&mut preview);
+        let mut epoch = Screen::new();
+        epoch.app.pending_epoch = Some((0, summary_of(1)));
+
+        for screen in [&mut preview, &mut epoch] {
+            for code in [KeyCode::Char('/'), KeyCode::Char('y'), KeyCode::Enter] {
+                assert!(!press(screen, code), "{code:?} leaves no screen");
+            }
+            assert_eq!(screen.app.tree.filter, "y");
+            for code in [KeyCode::Char('/'), KeyCode::Esc] {
+                assert!(!press(screen, code), "{code:?} leaves no screen");
+            }
+        }
+        assert_eq!(preview.app.answer, None);
+        assert!(preview.app.asked().is_some(), "the ask is still up");
+        assert_eq!(epoch.app.pending_ack, None);
+        assert!(epoch.app.pending_epoch.is_some(), "the ask is still up");
+
+        // With the prompt closed, the same keys answer.
+        assert!(press(&mut preview, KeyCode::Esc));
+        assert_eq!(preview.app.answer, Some(false));
+        assert!(!press(&mut epoch, KeyCode::Char('y')));
+        assert_eq!(epoch.app.pending_ack, Some(AckAction::Apply));
     }
 }

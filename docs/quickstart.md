@@ -65,7 +65,7 @@ lusid --config ./lusid.toml check
 lusid --config ./lusid.toml apply workstation
 ```
 
-You'll see a live TUI showing each phase: planning, observing current state, computing changes, and running the apt install. On a fresh machine this installs the packages; on a machine that already has them it prints "no changes" and exits.
+You'll see a live TUI. It first previews the plan: it observes current state, computes the changes and shows them all, with nothing applied. On a fresh machine the footer then asks `Apply this change set?`. Press `↵`, and the TUI shows the apt install as it runs. Press `q` to leave once it is done.
 
 ## 6. Re-apply
 
@@ -73,7 +73,7 @@ You'll see a live TUI showing each phase: planning, observing current state, com
 lusid --config ./lusid.toml apply workstation
 ```
 
-Same plan, second time: nothing happens. Re-applying is always safe - lusid only runs operations needed to close the gap between current state and what you declared.
+Same plan, second time: the preview finds nothing to change, so lusid asks nothing and applies nothing. Press `q` to leave. Re-applying is always safe - lusid only runs operations needed to close the gap between current state and what you declared.
 
 ## What just happened
 
@@ -81,7 +81,7 @@ Same plan, second time: nothing happens. Re-applying is always safe - lusid only
 2. Each resource probed the system (`dpkg -l curl` etc.) to find current state.
 3. lusid diffed current vs. desired - first run had three missing packages.
 4. The three diffs merged into one `apt install curl git htop` operation.
-5. The operation ran with its stdout streamed back to the TUI.
+5. You approved that change, and the operation ran with its stdout streamed back to the TUI.
 
 ## Next
 

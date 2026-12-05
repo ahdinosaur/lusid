@@ -6,8 +6,9 @@ User-facing CLI. Reads `lusid.toml`, spawns the [`lusid-apply`](../lusid-apply) 
 
 - `machines list` - table of machines from `lusid.toml`, or a JSON array under `--json`.
 - `check [<machine>]` - say whether each machine's plan is sound, or one machine's, with no machine reached. The plan is read in this process, as far as a parse goes, with the `hostname`, `arch`, `os` and `user` its entry declares as its `system`. A line for each machine on stdout, or one JSON object under `--json`, and exit `1` where a plan has a mistake.
-- `preview <machine>` and `apply <machine>` - the verb, then the machine's id. How the machine is reached is read from its entry: over SSH where the entry has a `remote`, and on this machine where it has none. `--dev` rehearses in the machine's dev VM in place of it, a QEMU VM [`lusid-vm`](../vm) brings up. Each takes `--select <name>` and `--json`, and `apply` takes `--yes` and `--change-set <file>` too.
+- `preview <machine>` and `apply <machine>` - the verb, then the machine's id. How the machine is reached is read from its entry: over SSH where the entry has a `remote`, and on this machine where it has none. `--dev` rehearses in the machine's dev VM in place of it, a QEMU VM [`lusid-vm`](../vm) brings up. Each takes `--select <name>` and `--json`, and `apply` takes `--yes`, `--change-set <file>` and `--step` too.
 - `preview <machine>` shows what the plan would change on the machine, with a digest, and changes nothing a plan manages. The TUI on a terminal, a plain log on stderr with none or under `--no-tui`, or the worker's stream under `--json`.
+- `apply <machine>` on a terminal, with none of those three flags, previews first: the TUI shows the whole preview and asks once, and a yes applies exactly the change set it showed. `--step` previews nothing, and asks before each epoch.
 - `apply <machine> --change-set <file>` applies exactly the change set in the stream a `preview --json` wrote, with no `--yes`, and no prompt but for a change the preview could not know, which the TUI asks about.
 - `--select <name>`, on `apply` and `preview`, covers a part of the plan: the atoms a key or a path selects, and every atom those require.
 - `ssh <machine>` - a shell on the machine over SSH, for an entry with a `remote = { host = "..." }` block, or in its dev VM under `--dev`. An entry with no `remote` is this machine, and is refused.
@@ -36,6 +37,18 @@ The TUI draws a preview on the pages it draws an apply on. What it adds, it read
 
 [The CLI reference](../docs/reference/cli.md#preview) says what a person sees.
 
+### An apply's two runs
+
+`apply <machine>` on a terminal, with no flag that approves it, is `preview_then_apply` in [`src/tui/mod.rs`](./src/tui/mod.rs): a preview, one answer, then the apply held to the preview's change set.
+
+- `approval` in [`src/lib.rs`](./src/lib.rs) says which apply takes this road, as a pure function of the flags and whether the TUI is there.
+- Each run is a `cmd_run` of its own, so each reaches the machine, stages and gives back as any run does.
+- One `Screen` is handed to both. It holds what the TUI draws, and the one thread that reads the terminal's keys.
+- The preview's screen asks once the preview has ended as succeeded, its worker has exited cleanly and the change set holds a change or an unknown (`TuiApp::asked`). A yes or a no leaves that screen, and `TuiApp::previewed` says what became of it.
+- The apply's `Approval::ChangeSet` holds the change set the fold kept, so the one the screen showed is the one the worker is held to. It is watched, and it is named `the preview shown before this apply`, since no file holds it.
+- `tui` takes the terminal for one run and gives it back at the run's end. So between the two runs lusid's own log lines show, and Ctrl-C raises its signal.
+- A no, or a screen left before a yes, is `AppError::NotApproved`, and lusid exits `130`.
+
 ## Reaching a machine
 
 The three ways in, `local`, `dev` and `remote`, differ only in how they reach the machine the worker runs on. Each is a type that meets the `Way` trait of [`src/reach.rs`](./src/reach.rs). A way stages lusid's own files on its machine and starts the worker, then gives back what it took.
@@ -55,7 +68,7 @@ The three ways in, `local`, `dev` and `remote`, differ only in how they reach th
 - One function, `run_worker`, runs a worker by any way in. Every command and every MCP tool that runs a worker starts it there.
 - What the worker does with the plan is the run's `Mode`: an apply, a parse or a preview. It is one word of the worker's command line, the same by every way in.
 - The part of the plan an apply or a preview covers is its `selection`: the names `--select` gave, and none for the whole plan. A preview's `Mode` holds it, and so does each `Approval` but a change set, which holds the selection of its own preview. `Job::command` hands each name to the worker as `--select`, and the worker works out what they cover.
-- What approves an apply is its `Approval`: the worker's ask before each epoch, `--yes`, or a change set. A change set reaches the worker as a file. `Job::change_set_file` gives its bytes, the same by every way in, each way stages them where it stages its other files, and `Job::command` names the file to the worker as `--change-set`. It names the file the person handed over too, as `--change-set-name`, which is what the worker calls the change set where it refuses it: the staged copy may be gone by the time the message is read. Such an apply is watched where its renderer is the TUI, which alone can show an ask and answer it, and `Job::command` then starts the worker as `--watched`: it asks about a change the preview could not know, where a run nobody watches ends as one that needs approval. `src/change_set.rs` reads a change set out of the stream a `preview --json` wrote, which is what `apply --change-set` is handed.
+- What approves an apply is its `Approval`: the worker's ask before each epoch, which is `--step`, or `--yes`, or a change set. A change set reaches the worker as a file. `Job::change_set_file` gives its bytes, the same by every way in, each way stages them where it stages its other files, and `Job::command` names the file to the worker as `--change-set`. It says what the change set is called too, as `--change-set-name`: the file the person handed over, or `the preview shown before this apply` for the change set of [an apply's own preview](#an-applys-two-runs). That is what the worker calls the change set where it refuses it: the staged copy may be gone by the time the message is read. Such an apply is watched where its renderer is the TUI, which alone can show an ask and answer it, and `Job::command` then starts the worker as `--watched`: it asks about a change the preview could not know, where a run nobody watches ends as one that needs approval. `src/change_set.rs` reads a change set out of the stream a `preview --json` wrote, which is what `apply --change-set` is handed.
 - What a way gives back, it gives back however the worker ended.
 - No way stages or gives back the record of a run. The worker keeps it itself, on its machine, in the state directory of the user it runs as: [`lusid-apply`](../lusid-apply/README.md#the-record) says where that is by each way in.
 - The dev and the remote way take every step on their machine through a `Session`: an SSH session, or in a test a stand-in that records each step and starts a worker of its own. So their steps run in a test with no connection.

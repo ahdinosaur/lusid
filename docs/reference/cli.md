@@ -134,7 +134,7 @@ lusid --config ./lusid.toml preview my-server
 lusid --config ./lusid.toml apply my-server
 ```
 
-`preview` shows what the machine's plan would change there and changes nothing a plan manages: see [`preview`](#preview). `apply` applies the plan: see [Approving an apply](#approving-an-apply).
+`preview` shows what the machine's plan would change there and changes nothing a plan manages: see [`preview`](#preview). `apply` applies the plan. On a terminal it previews first, shows the whole preview and asks once: see [Approving an apply](#approving-an-apply).
 
 How the machine is reached is read from its entry, so the command is the same for a machine wherever it is:
 
@@ -157,7 +157,8 @@ How the machine is reached is read from its entry, so the command is the same fo
 | [`--dev`](#--dev) | both | Rehearse in the machine's dev VM, in place of the machine. |
 | [`--select <name>`](#selecting-a-part-of-a-plan) | both | Cover a part of the plan. May be given more than once. |
 | [`--json`](#--json) | both | Write the worker's event stream on stdout, and nothing else there. |
-| `--yes` / `-y` | `apply` | Approve every epoch, unseen. See [Approving an apply](#approving-an-apply). |
+| `--yes` / `-y` | `apply` | Preview nothing, and approve every epoch, unseen. See [Approving an apply](#approving-an-apply). |
+| `--step` | `apply` | Preview nothing, and ask in the TUI before each epoch. See [Approving an apply](#approving-an-apply). |
 | [`--change-set <file>`](#--change-set-file) | `apply` | Apply exactly the change set a `preview --json` of the same machine wrote. |
 
 What either writes is under [Output](#output), and what it exits with under [Exit codes](#exit-codes).
@@ -322,15 +323,38 @@ lusid --config ./lusid.toml apply my-laptop --change-set preview.jsonl
 
 ## Approving an apply
 
-No operation of an apply runs that no approval covers. `apply <machine>` takes an approval in one of three ways:
+No operation of an apply runs that no approval covers. `apply <machine>` takes an approval in one of four ways:
 
 | Approval | What it approves | What it needs |
 | --- | --- | --- |
-| The per-epoch prompt | One epoch at a time: the changes the prompt showed, and the handlers they fire. A no ends the run before that epoch's first operation. | The TUI: a terminal, with neither `--no-tui` nor `--json`. |
+| [One answer to a preview](#on-a-terminal) | Exactly the change set of a preview the apply runs first and shows whole. A change that preview could not know is asked about on the apply's screen. | The TUI: a terminal, with neither `--no-tui` nor `--json`. None of the three flags below. |
 | `--yes` / `-y` | Every epoch, unseen: whatever each epoch is found to hold when the run reaches it. | Nothing. |
 | `--change-set <file>` | Exactly the change set a preview gave: each atom's change and each handler as the preview found them, and nothing else. A change the preview could not know is asked about in the TUI, and nowhere else. | The file. No terminal and no `--yes`. |
+| `--step` | One epoch at a time, with no preview: the changes that epoch's prompt showed, and the handlers they fire. A no ends the run before that epoch's first operation. | The TUI. |
 
-An apply with no terminal and neither flag is refused before any worker starts, and exits `1`: nothing can show its prompt. `--yes` beside `--change-set` is refused as a command line lusid cannot read, and exits `2`: it would approve what the change set does not hold.
+- An apply with no terminal and neither `--yes` nor `--change-set` is refused before any worker starts, and exits `1`: nothing can show a preview or a prompt.
+- Two of the three flags together are refused as a command line lusid cannot read, and exit `2`. `--yes` beside `--change-set` would approve what the change set does not hold, and `--step` asks where each of the other two asks nothing.
+
+### On a terminal
+
+```sh
+lusid --config ./lusid.toml apply my-server
+```
+
+With no flag that approves it, an apply on a terminal is two runs, one after the other:
+
+1. A [preview](#preview) of the plan, or of the part [`--select`](#selecting-a-part-of-a-plan) names. The TUI shows it whole, as `preview <machine>` does.
+2. Once the preview has ended, the footer asks `Apply this change set?`. Enter or `y` is a yes, and Esc is a no. Nothing is applied before the answer, so the screen can be read for as long as it takes.
+3. On a yes, an apply held to that change set, as [`--change-set`](#--change-set-file) holds an apply to one. The TUI shows that run.
+
+- The change set never leaves lusid: the one the screen showed is the one the apply is held to. No file is written for the operator to hand over.
+- A no applies nothing, and lusid exits `130`. So does leaving the preview's screen with `q` or Ctrl-C before a yes.
+- A preview that finds nothing to change, with no atom unknown, says so in its footer, asks nothing and starts no apply. Leaving its screen exits `0`.
+- A preview that failed is shown as any failed run is, and lusid exits as for that run.
+- Each of the two runs reaches the machine anew. Between them the TUI gives the terminal back for a moment.
+- The apply stops where an epoch is [not as approved](#--change-set-file), and exits `3`. Where the worker refuses the change set, as when the plan was edited after the preview, its message calls it `the preview shown before this apply`.
+- [A change the preview could not know](#a-change-the-preview-could-not-know) is asked about on the apply's screen.
+- A letter typed into the filter's prompt, opened with `/`, is the filter's, and answers nothing.
 
 ### `--change-set <file>`
 
@@ -372,7 +396,7 @@ A preview answers [unknown](#preview) for an atom it cannot probe until what the
 
 | The run | What it does at that epoch |
 | --- | --- |
-| In the TUI: a terminal, with neither `--no-tui` nor `--json` | It asks, in the prompt an apply with no change set shows for an epoch. The prompt shows the changes the preview could not know, and counts the handlers they fire. A yes approves those, and the run goes on, held to its change set as before. A no ends the run as aborted, and lusid exits `130`. |
+| In the TUI: a terminal, with neither `--no-tui` nor `--json`. The apply that follows [a preview's yes](#on-a-terminal) is one. | It asks, in the prompt an apply under `--step` shows for an epoch. The prompt shows the changes the preview could not know, and counts the handlers they fire. A yes approves those, and the run goes on, held to its change set as before. A no ends the run as aborted, and lusid exits `130`. |
 | Under the plain log, `--json` or a pipe | Nobody is there to answer, so the run ends as one that needs approval, before that epoch's first operation, and lusid exits `4`. |
 
 A run that needs approval is no failure and no abort. The final line of the plain log names the epoch and each change that needs approval, for the first eight:
@@ -677,7 +701,7 @@ For a program that reads it:
 - The last line is the final event, `RunEnded`, which says how the run ended: succeeded and whether anything changed, failed with the error, aborted, or needing an approval nobody was there to give. A failed operation names its atoms, a failed probe its atom, each by its key, a key conflict its key and the items that declare it, a selection that selects nothing its names, and a plan error its file, and its place there where the error points at one. It carries the highest sequence number.
 - A stream that ends on any other line is a failed run: the worker panicked or was killed before it could say how it ended. The exit code is not `0`, even where the worker's own was.
 - An empty stream with an exit code that is not `0` is a run that failed in lusid itself, before the worker wrote a line: a config that does not load, a machine that is not in it, no worker embedded for the target, a connection that fails. The error is on stderr.
-- An apply needs `--yes` or `--change-set`. With neither lusid exits `1` before it starts a worker, since it passes no answer on to a per-epoch confirm. An apply of a change set asks nothing under `--json`, so its stream holds no `EpochReady`, and where it finds a change the preview could not know it ends as `NeedsApproval`: see [Approving an apply](#approving-an-apply). A preview asks nothing, and takes no `--yes`.
+- An apply needs `--yes` or `--change-set`. With neither lusid exits `1` before it starts a worker, since it can show no preview and passes no answer on to an ask. An apply of a change set asks nothing under `--json`, so its stream holds no `EpochReady`, and where it finds a change the preview could not know it ends as `NeedsApproval`: see [Approving an apply](#approving-an-apply). A preview asks nothing, and takes no `--yes`.
 - A preview's stream holds the change set, the event `ChangeSet`, on the line before the final event: see [`preview`](#preview).
 - The exit code is the worker's, as [Exit codes](#exit-codes) gives it, except over a stream lusid refuses. lusid reads each line before it passes it on, and exits `1` over a stream that opens with a version it does not know or with none, over a line that is no event, and over a stream whose worker exited `0` with no final event. Over a version it does not know, the error on stderr names the version lusid read and the one it knows. A refused line is not passed on, and no line after it is. lusid embeds its worker, so the two are one version, and none of these happens in a run that works.
 - A stdout that lusid cannot write to exits `1`.
@@ -689,12 +713,12 @@ For a program that reads it:
 
 | Code | When |
 | --- | --- |
-| `0` | The apply or the preview succeeded. An apply that changed nothing counts, and so does a preview that found changes: its change set says what it found, and its exit code does not. |
+| `0` | The apply or the preview succeeded. An apply that changed nothing counts, and so does a preview that found changes: its change set says what it found, and its exit code does not. An apply [on a terminal](#on-a-terminal) whose preview found nothing to change counts too. |
 | `1` | The plan, or what it targets, is wrong: a plan that does not load or validate, two items that want different things for one key, a dependency cycle, a missing secret, a bad host path, a resource that cannot be prepared, a probe or an operation that failed. |
 | `2` | The environment is wrong: lusid's own directories or its HTTP client cannot be set up, [the run's record](#the-record-of-a-run) cannot be kept, the system cannot be inspected, the params are not valid, an operation's output cannot be read, or the worker's own output cannot be written. Or the run was asked for what the plan does not hold: a name of `--select` selects no atom. |
 | `3` | The change set of an apply's `--change-set` was not applied in full. The worker refused it before any probe, or the run stopped before the first operation of an epoch that is not as the change set holds it, as when the machine or the plan has changed since the preview. Epochs applied before it stay applied. lusid exits `3` itself, before any worker starts, over a file it read and can take no change set from. A fresh preview gives a change set that fits: see [Approving an apply](#approving-an-apply). |
 | `4` | An apply of a change set needs approval: it found a change the preview could not know, and nobody is watching the run to approve it. Nothing failed. Epochs applied before it stay applied, and no operation of that epoch has run. A fresh preview gives a change set that holds the change: see [A change the preview could not know](#a-change-the-preview-could-not-know). |
-| `130` | The run was aborted at a confirm, a per-epoch one or the one about a change the preview could not know: the operator said no, or the worker got no answer it could read. Epochs applied before it stay applied. |
+| `130` | The run was aborted at a confirm, a per-epoch one or the one about a change the preview could not know: the operator said no, or the worker got no answer it could read. Epochs applied before it stay applied. lusid exits `130` itself where an apply [on a terminal](#on-a-terminal) got no yes to its preview: nothing was applied. |
 | `128 + n` | Signal `n` ended a local worker, e.g. `143` for `SIGTERM`. A worker ended by `SIGINT` gives `130` too. |
 | any other | The worker's own code, passed on as it is, e.g. `101` when the worker panicked. |
 

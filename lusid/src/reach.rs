@@ -105,14 +105,15 @@ pub(crate) enum Approval {
     /// could not know. A run that nobody watches ends there as one that
     /// needs approval.
     ///
-    /// `file` is the file the change set was read from, as whoever handed
-    /// it over named it. The worker reads a copy a way in staged, and is
-    /// told this name for the change set, so that its refusal of one
-    /// names a file that is still there.
+    /// `name` is what whoever handed the change set over calls it: the
+    /// file it was read from, as the command line named it, or what the
+    /// terminal UI showed it as. The worker reads a copy a way in staged,
+    /// and is told this name for the change set, so that its refusal of
+    /// one names what the operator knows it by, and no copy that is gone.
     ChangeSet {
         change_set: ChangeSet,
         watched: bool,
-        file: PathBuf,
+        name: String,
     },
 }
 
@@ -232,7 +233,7 @@ impl Job<'_> {
     ///
     /// An apply held to a change set that the way staged nowhere is
     /// refused: its worker would be started with no approval, and ask.
-    /// The worker is told the file the change set was handed over as, as
+    /// The worker is told what the change set is called, as
     /// `--change-set-name`.
     ///
     /// Each name of the run's selection is handed on as `--select <name>`.
@@ -273,13 +274,13 @@ impl Job<'_> {
                 approval: Approval::Yes { .. },
             } => args.push("--yes".to_owned()),
             Mode::Apply {
-                approval: Approval::ChangeSet { watched, file, .. },
+                approval: Approval::ChangeSet { watched, name, .. },
             } => {
                 let staged = change_set.ok_or(AppError::ChangeSetNotStaged)?;
                 args.push("--change-set".to_owned());
                 args.push(staged.to_owned());
                 args.push("--change-set-name".to_owned());
-                args.push(file.to_string_lossy().into_owned());
+                args.push(name.clone());
                 if *watched {
                     args.push("--watched".to_owned());
                 }

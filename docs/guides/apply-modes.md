@@ -74,7 +74,7 @@ Trust-on-first-use against `~/.ssh/known_hosts`. The first connection pins whate
 
 ## Preview first
 
-`lusid preview` takes what `lusid apply` takes, except the two flags that approve one, `--yes` and `--change-set`:
+`lusid preview` takes what `lusid apply` takes, except the three flags that say how one is approved, `--yes`, `--change-set` and `--step`:
 
 ```sh
 lusid --config ./lusid.toml preview my-laptop         # this machine
@@ -96,7 +96,15 @@ The [CLI reference](../reference/cli.md#preview) has the output, the JSON and th
 
 ### Apply what was previewed
 
-Keep the stream a preview writes under `--json`, and hand it to the apply of the same machine:
+On a terminal, `lusid apply` does both:
+
+```sh
+lusid --config ./lusid.toml apply my-server
+```
+
+It previews the plan, shows the whole preview in the terminal UI and asks once. Enter or `y` applies exactly the change set the screen showed, and the terminal UI then shows that run. Esc applies nothing, and exits `130`. A preview that finds nothing to change asks nothing.
+
+With no terminal, as in a script, keep the stream a preview writes under `--json`, and hand it to the apply of the same machine:
 
 ```sh
 lusid --config ./lusid.toml preview my-server --json > preview.jsonl
@@ -108,14 +116,15 @@ The change set in that file is the approval, so this apply needs neither a termi
 - The apply probes each epoch again, and applies it only where the machine is as the preview found it.
 - Where it is not, the run stops before that epoch's first operation, says how the epoch differs from what was approved, and exits `3`. Earlier epochs stay applied. Preview again, and apply that change set.
 - A change marked `follows a change` was a prediction, and a prediction that missed stops the run the same way. So a plan whose later epochs rest on earlier ones may take more than one round of preview and apply.
-- An atom the preview lists as `[unknown]` could not be probed until an earlier item is applied. Where the apply finds that it would change, nothing approved it. In the terminal UI the apply asks about it, in the prompt it shows before an epoch. With no terminal UI, as in a pipe or under `--no-tui` or `--json`, nobody can answer, so the run ends before that epoch as one that needs approval, and exits `4`: preview again, and apply that change set.
+- An atom the preview lists as `[unknown]` could not be probed until an earlier item is applied. Where the apply finds that it would change, nothing approved it. In the terminal UI the apply asks about it, in its footer. With no terminal UI, as in a pipe or under `--no-tui` or `--json`, nobody can answer, so the run ends before that epoch as one that needs approval, and exits `4`: preview again, and apply that change set.
 - `--yes` beside `--change-set` is refused: it would approve what the change set does not hold.
 
-An apply is approved in one of three ways, and the [CLI reference](../reference/cli.md#approving-an-apply) says what each approves:
+An apply is approved in one of four ways, and the [CLI reference](../reference/cli.md#approving-an-apply) says what each approves:
 
-- **The prompt before each epoch**, on a terminal: a yes approves the changes that prompt showed.
+- **One answer to the preview**, on a terminal: a yes approves the whole change set the screen showed, and nothing else.
 - **`--yes`**: every epoch is approved unseen, whatever it turns out to hold.
 - **`--change-set <file>`**: the whole change set a preview gave is approved, and nothing else.
+- **`--step`**, on a terminal: no preview, and a prompt before each epoch. A yes approves the changes that prompt showed.
 
 ## Which one when
 
