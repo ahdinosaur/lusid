@@ -7,9 +7,11 @@
 //!
 //! ## Wire shape
 //!
-//! Each line is a [`Sequenced`]: an event, and the sequence number that
-//! counts the lines of the run's stream. The first line is the stream's
-//! version, [`AppUpdate::StreamVersion`], which holds [`STREAM_VERSION`].
+//! Each line is a [`Sequenced`]: an event, the sequence number that
+//! counts the lines of the run's stream, and when the line was written.
+//! The first line is the stream's version, [`AppUpdate::StreamVersion`],
+//! which holds [`STREAM_VERSION`]. The second says what the run is,
+//! [`AppUpdate::RunStarted`].
 //! A consumer reads the lines through a [`StreamReader`], which refuses a
 //! version it does not know.
 //!
@@ -19,7 +21,9 @@
 //!
 //! ## Pipeline shape
 //!
-//! 0. [`AppUpdate::StreamVersion`], the first event of every run.
+//! 0. [`AppUpdate::StreamVersion`], the first event of every run, then
+//!    [`AppUpdate::RunStarted`]: the run's name, what it does with the plan,
+//!    the plan file and the selection.
 //! 1. Plan source -> [`AppUpdate::ResourceParams`] (full tree, one event).
 //! 2. Resource expansion -> [`AppUpdate::ResourcesNode`] carrying the full
 //!    atoms tree (one event, bracketed by `ResourcesStart` and
@@ -83,6 +87,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD_NO_PAD;
+use jiff::Timestamp;
 use lusid_operation::Operation;
 use lusid_plan::{Atom, PlanMeta, PlanPath, PlanTree, SelectionName};
 pub use lusid_resource::ChangeKind;
@@ -93,10 +98,12 @@ use thiserror::Error;
 
 mod change_set;
 mod reader;
+mod started;
 mod unapproved;
 
 pub use change_set::{Answer, AtomAnswer, ChangeSet, ChangeSetError, FiredHandler};
 pub use reader::{StreamError, StreamReader};
+pub use started::{RunKind, RunName, RunNameError, RunStart, RunStartError};
 pub use unapproved::{Difference, Unapproved};
 
 /// The version of the stream this crate writes and reads. Every stream
@@ -107,11 +114,13 @@ pub use unapproved::{Difference, Unapproved};
 /// before would misread or refuse: an event added, or an event or a field
 /// renamed, removed or given another meaning. A [`StreamReader`] refuses an
 /// event it does not know, and skips a field it does not know.
-pub const STREAM_VERSION: u32 = 14;
+pub const STREAM_VERSION: u32 = 15;
 
-/// One line of the stream: an event, and its place in the run's stream.
+/// One line of the stream: an event, its place in the run's stream, and
+/// when it was written.
 ///
-/// On the wire: `{"seq":3,"event":{"ResourcesStart":{}}}`.
+/// On the wire:
+/// `{"seq":3,"at":"2026-12-06T02:36:43.123Z","event":{"ResourcesStart":{}}}`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Sequenced {
     /// The event's sequence number: 0 for the first event of a run, the
@@ -119,8 +128,26 @@ pub struct Sequenced {
     /// lines are written, with none missing. The final event carries the
     /// highest.
     pub seq: u64,
+    /// When the line was written, by the clock of the worker's machine, in
+    /// UTC and to the millisecond. So the first line's time is when the
+    /// run began, and the final event's is when it ended. No event holds a
+    /// time of its own.
+    pub at: Timestamp,
     /// The event the line holds.
     pub event: AppUpdate,
+}
+
+impl Sequenced {
+    /// The line of `event`, the `seq`th of its stream, written at `now`,
+    /// which is cut to the millisecond. The writer hands in the clock it
+    /// read: nothing here reads one.
+    pub fn at(seq: u64, now: Timestamp, event: AppUpdate) -> Self {
+        Self {
+            seq,
+            at: started::to_the_millisecond(now),
+            event,
+        }
+    }
 }
 
 /// Base64 codec for raw operation-output bytes on the JSON wire.
@@ -166,6 +193,13 @@ pub enum AppUpdate {
     StreamVersion {
         version: u32,
     },
+
+    /// What the run is: its name, what it does with the plan, the plan
+    /// file and the selection. The second event of every run, written
+    /// before anything of the plan is read. A run whose record could not
+    /// be opened has no name, and sends none: its final event follows the
+    /// version.
+    RunStarted(RunStart),
 
     /// Full resource-params tree, one event up front. Carries the planner's
     /// [`PlanMeta`] per branch (id / requires / required_by / on_change
@@ -952,6 +986,9 @@ pub struct AppView {
     /// What the whole plan would change: `Some` once a preview's
     /// [`AppUpdate::ChangeSet`] is folded, and `None` in every other run.
     pub change_set: Option<ChangeSet>,
+    /// What the run said of itself as it began: `Some` once
+    /// [`AppUpdate::RunStarted`] is folded.
+    pub started: Option<RunStart>,
     /// How the run ended, with the error of a failed run: `Some` once
     /// [`AppUpdate::RunEnded`] is folded. The view cannot see its stream
     /// end, so `None` is a run still going or one that ended with no final
@@ -1030,6 +1067,10 @@ impl AppView {
             // The reader of the stream has checked the version by the time
             // it is folded ([`StreamReader`]), and the view shows none.
             StreamVersion { .. } => {}
+
+            RunStarted(start) => {
+                self.started = Some(start);
+            }
 
             ResourceParams { resource_params } => {
                 self.resource_params = Some(project_plan_tree(resource_params));
@@ -1421,6 +1462,15 @@ impl AppView {
     /// yet.
     pub fn operation_epoch_meta(&self, epoch_index: usize) -> Option<&OperationEpochMeta> {
         self.operation_epoch_meta.get(epoch_index)
+    }
+
+    /// Whether the run said that it is a parse, which reads the plan and
+    /// probes no machine. So its `had_changes` of `false` is no finding
+    /// that nothing would change.
+    pub fn is_parse(&self) -> bool {
+        self.started
+            .as_ref()
+            .is_some_and(|start| start.kind == RunKind::Parse)
     }
 
     /// Count of leaves whose computed diff was non-empty: `LeafState::Changed`
@@ -2504,33 +2554,50 @@ mod tests {
     }
 
     /// A line of the stream is the event inside an envelope that numbers
-    /// it, and the version is an event like any other.
+    /// it and says when it was written, and the version is an event like
+    /// any other.
     #[test]
-    fn a_line_is_an_event_in_an_envelope_with_its_sequence_number() {
+    fn a_line_is_an_event_in_an_envelope_with_its_sequence_number_and_its_time() {
         let cases = [
             (
                 Sequenced {
                     seq: 0,
+                    at: "2026-12-06T02:36:43.123Z".parse().unwrap(),
                     event: AppUpdate::StreamVersion {
                         version: STREAM_VERSION,
                     },
                 },
                 format!(
-                    r#"{{"seq":0,"event":{{"StreamVersion":{{"version":{STREAM_VERSION}}}}}}}"#
+                    r#"{{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{{"StreamVersion":{{"version":{STREAM_VERSION}}}}}}}"#
                 ),
             ),
             (
                 Sequenced {
                     seq: 7,
+                    at: "2026-12-06T02:36:44Z".parse().unwrap(),
                     event: AppUpdate::ResourcesStart {},
                 },
-                r#"{"seq":7,"event":{"ResourcesStart":{}}}"#.to_string(),
+                r#"{"seq":7,"at":"2026-12-06T02:36:44Z","event":{"ResourcesStart":{}}}"#
+                    .to_string(),
             ),
         ];
+        // A line holds the time its writer hands it, cut to the
+        // millisecond and not rounded.
+        let written = Sequenced::at(
+            7,
+            "2026-12-06T02:36:43.9999Z".parse().unwrap(),
+            AppUpdate::ResourcesStart {},
+        );
+        assert_eq!(
+            serde_json::to_string(&written).unwrap(),
+            r#"{"seq":7,"at":"2026-12-06T02:36:43.999Z","event":{"ResourcesStart":{}}}"#
+        );
+
         for (sequenced, line) in cases {
             assert_eq!(serde_json::to_string(&sequenced).unwrap(), line);
             let read = serde_json::from_str::<Sequenced>(&line).unwrap();
             assert_eq!(read.seq, sequenced.seq);
+            assert_eq!(read.at, sequenced.at);
             assert_eq!(
                 std::mem::discriminant(&read.event),
                 std::mem::discriminant(&sequenced.event)
@@ -2554,6 +2621,30 @@ mod tests {
         let before = app_view_with_two_leaves();
         let after = before.clone().update(version).unwrap();
         assert_eq!(as_json(&after), as_json(&before));
+    }
+
+    /// What a run says as it begins is kept in the view, so a consumer of
+    /// a live run or of its record can say what the run is.
+    #[test]
+    fn folding_what_a_run_says_as_it_begins_keeps_it_and_changes_nothing_else() {
+        let run = RunName::new("2026-12-06T02:36:43.123Z".parse().unwrap(), RunKind::Parse);
+        let start = RunStart::new(run, "plans/web.lusid".to_owned(), Vec::new());
+        let line = r#"{"RunStarted":{"run":"20261206-023643-123-parse","kind":"Parse","plan":"plans/web.lusid","selection":[]}}"#;
+        let event = AppUpdate::RunStarted(start.clone());
+        assert_eq!(serde_json::to_string(&event).unwrap(), line);
+
+        let read: AppUpdate = serde_json::from_str(line).unwrap();
+        let view = AppView::default().update(read).unwrap();
+
+        assert_eq!(view.started, Some(start));
+        assert!(view.is_parse());
+        assert!(!AppView::default().is_parse());
+        let mut rest = view;
+        rest.started = None;
+        assert_eq!(
+            serde_json::to_value(&rest).unwrap(),
+            serde_json::to_value(AppView::default()).unwrap()
+        );
     }
 
     /// The wire shape of each ending, as a reader of the stream sees it.

@@ -22,7 +22,7 @@ const RUN_BUDGET: Duration = Duration::from_secs(300);
 pub(crate) struct Run {
     pub(crate) code: Option<i32>,
     /// The events on stdout in order, each without the envelope that
-    /// numbers it. The first is the version.
+    /// numbers it and says when it was written. The first is the version.
     pub(crate) events: Vec<Value>,
     pub(crate) stdout: String,
     pub(crate) stderr: String,
@@ -114,10 +114,38 @@ impl Scratch {
     }
 }
 
+/// The directory the records of the runs in `dir` are kept in: under the
+/// state directory a run there is handed, which is inside `dir`.
+pub(crate) fn records_dir(dir: &Path) -> PathBuf {
+    dir.join("state").join("lusid").join("runs")
+}
+
+/// The records of the runs in `dir`, oldest first: each run's name, and
+/// the text of its record.
+pub(crate) fn records(dir: &Path) -> Vec<(String, String)> {
+    let mut records: Vec<(String, String)> = fs::read_dir(records_dir(dir))
+        .expect("read the records' directory")
+        .map(|entry| {
+            let path = entry
+                .expect("read an entry of the records' directory")
+                .path();
+            let name = path.file_name().expect("a record's file has a name");
+            let name = name.to_string_lossy();
+            let name = name
+                .strip_suffix(".jsonl")
+                .expect("a record is a .jsonl file");
+            let text = fs::read_to_string(&path).expect("read a record");
+            (name.to_owned(), text)
+        })
+        .collect();
+    records.sort();
+    records
+}
+
 /// Run the built worker over `plan` in `dir`, with `args` after the root
 /// and the plan, to its end. `answers` is written to its stdin, which is
-/// then closed, and everything the worker writes stays inside `dir`. One
-/// `dir` takes any number of runs.
+/// then closed, and everything the worker writes stays inside `dir`, the
+/// run's record among it. One `dir` takes any number of runs.
 fn worker_output(dir: &Path, plan: &str, args: &[&str], answers: &str) -> Output {
     let root = dir.join("project");
     fs::create_dir_all(&root).expect("create the scratch project");
@@ -137,7 +165,7 @@ fn worker_output_at(
     args: &[&str],
     answers: &str,
 ) -> Output {
-    for name in ["home", "cache", "data", "runtime"] {
+    for name in ["home", "cache", "data", "runtime", "state"] {
         fs::create_dir_all(dir.join(name)).expect("create a scratch directory");
     }
 
@@ -153,6 +181,7 @@ fn worker_output_at(
         .env("XDG_CACHE_HOME", dir.join("cache"))
         .env("XDG_DATA_HOME", dir.join("data"))
         .env("XDG_RUNTIME_DIR", dir.join("runtime"))
+        .env("XDG_STATE_HOME", dir.join("state"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -240,6 +269,10 @@ fn read_run(output: Output) -> Run {
                 line["seq"],
                 json!(number),
                 "line {number} carries its number:\n{stdout}"
+            );
+            assert!(
+                line["at"].is_string(),
+                "line {number} says when it was written:\n{stdout}"
             );
             line["event"].take()
         })

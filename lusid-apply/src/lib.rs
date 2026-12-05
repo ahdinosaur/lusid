@@ -16,20 +16,26 @@
 //!
 //! Stdout is reserved for the newline-delimited [`AppUpdate`] protocol;
 //! human-facing output goes to stderr via `tracing`. The stream's first
-//! line is its version, [`AppUpdate::StreamVersion`], every line carries a
-//! sequence number, and the last line is the final event,
-//! [`AppUpdate::RunEnded`], on every ending.
+//! line is its version, [`AppUpdate::StreamVersion`], the second says what
+//! the run is, [`AppUpdate::RunStarted`], every line carries a sequence
+//! number and the time it was written, and the last line is the final
+//! event, [`AppUpdate::RunEnded`], on every ending.
+//!
+//! Every line is kept too, as it is written, in the run's record on this
+//! machine (`record.rs`). A run whose record cannot be kept fails before
+//! anything of the plan is read.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
+use jiff::Timestamp;
 use lusid_apply_stdio::{
     AckAction, AppUpdate, ChangeSet, ConflictPlace, Difference, RunEnding, RunError, RunErrorKind,
-    STREAM_VERSION, Sequenced, SourcePosition, SourceSpan, Unapproved,
+    RunKind, RunStart, STREAM_VERSION, Sequenced, SourcePosition, SourceSpan, Unapproved,
 };
 use lusid_causality::{EpochError, compute_epochs, compute_requirements};
-use lusid_ctx::{Context, ContextError};
+use lusid_ctx::{Context, ContextError, Paths};
 use lusid_operation::{Operation, OperationApplyError};
 use lusid_params::{DotDotAfterSymlink, ParamsContext, resolve_by_text};
 use lusid_plan::{
@@ -53,9 +59,12 @@ use tracing::{debug, info, warn};
 
 use crate::approval::Approved;
 pub use crate::approval::OtherPlan;
+use crate::record::Record;
+pub use crate::record::{RECORDS_KEPT, RecordError};
 use crate::run::{Effect, Ending, Input, Probe, Run, Writes};
 
 mod approval;
+mod record;
 mod run;
 
 /// Inputs for [`apply`]. `root_path` is the project's directory as this
@@ -165,6 +174,17 @@ pub enum Mode {
     ParseOnly,
 }
 
+impl Mode {
+    /// What the run is, as its name and its record say it.
+    fn kind(&self) -> RunKind {
+        match self {
+            Mode::Apply { .. } => RunKind::Apply,
+            Mode::Preview { .. } => RunKind::Preview,
+            Mode::ParseOnly => RunKind::Parse,
+        }
+    }
+}
+
 /// What approves the changes of an apply. No operation is run that no
 /// approval covers.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -268,6 +288,12 @@ pub enum ApplyError {
 
     #[error("failed to flush stdout: {0}")]
     FlushStdout(#[source] tokio::io::Error),
+
+    /// The run's record cannot be kept. No run goes on with no record:
+    /// one that cannot be begun ends the run before anything of the plan
+    /// is read, and a line that cannot be written ends it there.
+    #[error("the run's record cannot be kept: {0}")]
+    Record(#[from] RecordError),
 
     #[error(transparent)]
     Plan(#[from] PlanError),
@@ -541,24 +567,83 @@ fn gained_on_change(differences: &[Unapproved]) -> Vec<&PlanPath> {
 ///
 /// The final event is written once, on every ending this function returns
 /// from. A panic, or a signal that ends the process, writes none.
+///
+/// The run's record is begun first, so that it holds every line. A run
+/// whose record cannot be begun writes its version and its final event to
+/// stdout alone, and reads nothing of the plan.
 pub async fn apply(options: ApplyOptions) -> Result<(), ApplyError> {
     let root = options.root_path.clone();
     let plan_id = options.plan_id.clone();
+    let begun = begin(&options).await;
     // The version opens the stream, before anything of the plan is read,
     // so a reader knows what it reads however the run goes on.
     let opened = emit(AppUpdate::StreamVersion {
         version: STREAM_VERSION,
     })
     .await;
-    let result = match opened {
-        Ok(()) => run(options).await,
-        Err(error) => Err(error),
+    let result = match (opened, begun) {
+        (Ok(()), Ok(begun)) => match emit(AppUpdate::RunStarted(begun.start)).await {
+            Ok(()) => run(options, begun.paths, begun.change_set).await,
+            Err(error) => Err(error),
+        },
+        (Err(error), _) | (Ok(()), Err(error)) => Err(error),
     };
     let ending = run_ending(&result, &root, &plan_id, read_plan_source);
     let written = emit(AppUpdate::RunEnded(ending)).await;
     // The run's own error is the one to return, ahead of a final event that
     // could not be written. A run that broke on its stdout fails here again.
     result.and(written)
+}
+
+/// What a run has once it has begun: its record is open, and it knows what
+/// to say of itself.
+struct Begun {
+    /// This user's directories on this machine, which the record's was
+    /// read from.
+    paths: Paths,
+
+    /// What the run says of itself, as its second event.
+    start: RunStart,
+
+    /// The change set of an apply held to one, as it read.
+    change_set: Option<Result<ChangeSet, ChangeSetRefusal>>,
+}
+
+/// Begin the run: begin its record, under the name the run then has, and
+/// work out what the run says of itself. Nothing of the plan is read.
+///
+/// An apply held to a change set covers the selection of that change set,
+/// so its file is read here. One that does not read fails the run where it
+/// did before, once the tree of atoms is built.
+async fn begin(options: &ApplyOptions) -> Result<Begun, ApplyError> {
+    let paths = Paths::create().map_err(ContextError::from)?;
+    let dir = record::records_dir(&paths);
+    let (name, record) =
+        Record::begin(&dir, options.mode.kind(), Timestamp::now(), RECORDS_KEPT).await?;
+    STREAM.lock().await.record = Some(record);
+
+    let (selection, change_set) = match &options.mode {
+        Mode::Apply {
+            approval: Approval::Asked { selection } | Approval::Yes { selection },
+        }
+        | Mode::Preview { selection } => (selection.clone(), None),
+        Mode::Apply {
+            approval: Approval::ChangeSet { path, .. },
+        } => {
+            let read = read_change_set(path).await;
+            let selection = match &read {
+                Ok(change_set) => change_set.selection().to_vec(),
+                Err(_) => Vec::new(),
+            };
+            (selection, Some(read))
+        }
+        Mode::ParseOnly => (Vec::new(), None),
+    };
+    Ok(Begun {
+        paths,
+        start: RunStart::new(name, options.plan_id.name(), selection),
+        change_set,
+    })
 }
 
 /// How a run that returned `result` ended, as the final event says it. An
@@ -612,7 +697,8 @@ fn run_ending(
         | ApplyError::JsonOutput(_)
         | ApplyError::ReadOperationStdio(_)
         | ApplyError::WriteStdout(_)
-        | ApplyError::FlushStdout(_) => RunErrorKind::Environment,
+        | ApplyError::FlushStdout(_)
+        | ApplyError::Record(_) => RunErrorKind::Environment,
 
         ApplyError::Plan(error) => plan_error_kind(error, root, plan_id, read_source),
         ApplyError::KeyConflict(conflict) => RunErrorKind::KeyConflict {
@@ -759,8 +845,12 @@ fn source_position(source: &str, offset: usize) -> SourcePosition {
 
 /// The pipeline itself, without the final event. `Ok` holds whether the run
 /// changed anything, which a preview and a [`Mode::ParseOnly`] run never
-/// do.
-async fn run(options: ApplyOptions) -> Result<bool, ApplyError> {
+/// do. `paths` and `change_set` are what [`begin`] found.
+async fn run(
+    options: ApplyOptions,
+    paths: Paths,
+    change_set: Option<Result<ChangeSet, ChangeSetRefusal>>,
+) -> Result<bool, ApplyError> {
     info!("starting");
     let ApplyOptions {
         root_path,
@@ -772,7 +862,7 @@ async fn run(options: ApplyOptions) -> Result<bool, ApplyError> {
         mode,
     } = options;
 
-    let mut ctx = Context::create(&root_path)?;
+    let mut ctx = Context::with_paths(&root_path, paths)?;
     let mut store = Store::new(ctx.paths().cache_dir());
     let system = System::get().await?;
 
@@ -963,13 +1053,16 @@ async fn run(options: ApplyOptions) -> Result<bool, ApplyError> {
                     name,
                     watched,
                 },
-        } => match read_approved(&path, &atoms, &requires).await {
-            Ok((approved, cover)) => (Writes::Approved { approved, watched }, false, cover),
-            Err(reason) => {
-                let name = name.unwrap_or_else(|| path.display().to_string());
-                return Err(ApplyError::ChangeSet { name, reason });
+        } => {
+            let read = change_set.expect("an apply held to a change set read it as it began");
+            match read.and_then(|change_set| approved_by(&change_set, &atoms, &requires)) {
+                Ok((approved, cover)) => (Writes::Approved { approved, watched }, false, cover),
+                Err(reason) => {
+                    let name = name.unwrap_or_else(|| path.display().to_string());
+                    return Err(ApplyError::ChangeSet { name, reason });
+                }
             }
-        },
+        }
         Mode::Preview { selection } => {
             (Writes::Off, false, covered(&atoms, &requires, &selection)?)
         }
@@ -1065,16 +1158,9 @@ fn covered(
     select(atoms, requires, selection).map(Some)
 }
 
-/// Read the change set at `path` as the approval of a run of `atoms`,
-/// whose edges `requires` holds. A change set reads only where its digest
-/// is that of what it holds, and approves only the plan it was made of.
-/// It is returned with the part of the plan it covers: what its selection
-/// covers in `atoms`, and `None` for a change set of the whole plan.
-async fn read_approved(
-    path: &Path,
-    atoms: &PlanTree<Atom>,
-    requires: &HashMap<usize, BTreeSet<usize>>,
-) -> Result<(Approved, Option<Selected>), ChangeSetRefusal> {
+/// Read the change set at `path`. A change set reads only where its digest
+/// is that of what it holds.
+async fn read_change_set(path: &Path) -> Result<ChangeSet, ChangeSetRefusal> {
     let written = tokio::fs::read(path)
         .await
         .map_err(|source| ChangeSetRefusal::Unread {
@@ -1084,11 +1170,24 @@ async fn read_approved(
     let change_set: ChangeSet =
         serde_json::from_slice(&written).map_err(ChangeSetRefusal::Unparsed)?;
     info!(digest = change_set.digest(), "applying a change set");
+    Ok(change_set)
+}
+
+/// What `change_set` approves of a run of `atoms`, whose edges `requires`
+/// holds. A change set approves only the plan it was made of. The approval
+/// is returned with the part of the plan it covers: what the change set's
+/// selection covers in `atoms`, and `None` for a change set of the whole
+/// plan.
+fn approved_by(
+    change_set: &ChangeSet,
+    atoms: &PlanTree<Atom>,
+    requires: &HashMap<usize, BTreeSet<usize>>,
+) -> Result<(Approved, Option<Selected>), ChangeSetRefusal> {
     let cover = covered(atoms, requires, change_set.selection()).map_err(|nothing_named| {
         ChangeSetRefusal::OtherPlan(OtherPlan::NothingNamed(nothing_named))
     })?;
     let approved =
-        Approved::of(&change_set, atoms, cover.as_ref()).map_err(ChangeSetRefusal::OtherPlan)?;
+        Approved::of(change_set, atoms, cover.as_ref()).map_err(ChangeSetRefusal::OtherPlan)?;
     Ok((approved, cover))
 }
 
@@ -1487,47 +1586,75 @@ fn parse_ack(line: &str) -> AckAction {
     }
 }
 
-/// The sequence number of the next line of the stream, behind the lock that
-/// serializes access to stdout across the apply. Operation stdout/stderr are
-/// drained concurrently via `tokio::try_join!`, so without a mutex two
-/// `emit()` calls can interleave - one task's JSON can land between another's
-/// JSON and its trailing newline, which the TUI reads as a single line with
+/// Where the run's stream stands: the sequence number of its next line,
+/// and the record its lines are kept in.
+struct Stream {
+    next_seq: u64,
+
+    /// `None` until the run's record is begun, and for good where it
+    /// could not be: that run writes its version and its final event,
+    /// which says so, to stdout alone.
+    record: Option<Record>,
+}
+
+/// The run's stream, behind the lock that serializes access to stdout and
+/// to the record across the apply. Operation stdout/stderr are drained
+/// concurrently via `tokio::try_join!`, so without a mutex two `emit()`
+/// calls can interleave - one task's JSON can land between another's JSON
+/// and its trailing newline, which the TUI reads as a single line with
 /// trailing characters. Pipe writes are only atomic up to `PIPE_BUF` (4 KiB);
 /// AppUpdates with large trees exceed that easily.
 ///
-/// The count is the process's, as stdout is: one process writes one stream.
-static NEXT_SEQ: LazyLock<Mutex<u64>> = LazyLock::new(|| Mutex::new(0));
+/// The stream is the process's, as stdout is: one process writes one stream.
+static STREAM: LazyLock<Mutex<Stream>> = LazyLock::new(|| {
+    Mutex::new(Stream {
+        next_seq: 0,
+        record: None,
+    })
+});
 
-/// Write `update` as the next line of the stream: one JSON line on stdout,
-/// numbered, then a flush.
+/// Write `update` as the next line of the stream: one JSON line, numbered
+/// and timed, in the run's record and on stdout, then a flush. It is the
+/// one place a line is written, so the record's lines are stdout's.
 ///
-/// The line is numbered under the lock it is written under, so the numbers
-/// rise in the order of the lines. A line whose write fails has used its
-/// number, since how much of it reached the reader is not known.
+/// The line is numbered and timed under the lock it is written under, so
+/// the numbers rise in the order of the lines. A line whose write fails has
+/// used its number, since how much of it reached the reader is not known.
+///
+/// Each of the two is written whatever became of the other, so the final
+/// event of a run that failed on one reaches the other. The record's
+/// failure is returned ahead of stdout's.
 ///
 /// The flush is load-bearing: the TUI reads line-by-line with
 /// `AsyncBufRead::lines()`, so buffering would make progress updates
 /// invisible to the reader even though the work completed long before.
+//
+// Note(cc): a record is not synced to the disk, so a machine that loses
+// power may lose a record's last lines. The trigger to sync is a record
+// that is read to see what a run did before its machine went down.
 async fn emit(update: AppUpdate) -> Result<(), ApplyError> {
-    let mut next_seq = NEXT_SEQ.lock().await;
-    let sequenced = Sequenced {
-        seq: *next_seq,
-        event: update,
-    };
+    let mut stream = STREAM.lock().await;
+    let sequenced = Sequenced::at(stream.next_seq, Timestamp::now(), update);
     let mut line = serde_json::to_vec(&sequenced).map_err(ApplyError::JsonOutput)?;
     line.push(b'\n');
-    *next_seq += 1;
+    stream.next_seq += 1;
 
+    let recorded = match &mut stream.record {
+        Some(record) => record.write_line(&line).await,
+        None => Ok(()),
+    };
+    let written = write_stdout(&line).await;
+    recorded.map_err(ApplyError::from).and(written)
+}
+
+/// Write `line` to stdout, and flush it.
+async fn write_stdout(line: &[u8]) -> Result<(), ApplyError> {
     let mut stdout = tokio::io::stdout();
-
     stdout
-        .write_all(&line)
+        .write_all(line)
         .await
         .map_err(ApplyError::WriteStdout)?;
-
-    stdout.flush().await.map_err(ApplyError::FlushStdout)?;
-
-    Ok(())
+    stdout.flush().await.map_err(ApplyError::FlushStdout)
 }
 
 #[cfg(test)]

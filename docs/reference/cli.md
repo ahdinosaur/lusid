@@ -189,8 +189,8 @@ An atom is unknown where its probe needs something an earlier item of the plan i
 Under [`--json`](#--json) stdout is the worker's stream, and the change set is the event `ChangeSet`, on the line before the final event. The last two lines of the stream of another plan's preview, the digest cut short here:
 
 ```json
-{"seq":14,"event":{"ChangeSet":{"digest":"sha256:41c7d09a...","selection":[],"answers":[{"atom":"apt:curl","paths":["tools"],"resource_type":"apt","follows_a_change":false,"pulled_in":false,"answer":{"NoChange":{}}},{"atom":"directory:/srv/www","paths":["www"],"resource_type":"directory","follows_a_change":false,"pulled_in":false,"answer":{"Change":{"kind":"Added","change":{"Directory":{"Create":{"path":"/srv/www"}}}}}}],"handlers":[]}}}
-{"seq":15,"event":{"RunEnded":{"Succeeded":{"had_changes":false}}}}
+{"seq":15,"at":"2026-12-06T02:36:44.871Z","event":{"ChangeSet":{"digest":"sha256:41c7d09a...","selection":[],"answers":[{"atom":"apt:curl","paths":["tools"],"resource_type":"apt","follows_a_change":false,"pulled_in":false,"answer":{"NoChange":{}}},{"atom":"directory:/srv/www","paths":["www"],"resource_type":"directory","follows_a_change":false,"pulled_in":false,"answer":{"Change":{"kind":"Added","change":{"Directory":{"Create":{"path":"/srv/www"}}}}}}],"handlers":[]}}}
+{"seq":16,"at":"2026-12-06T02:36:44.902Z","event":{"RunEnded":{"Succeeded":{"had_changes":false}}}}
 ```
 
 - `selection` holds the names `--select` gave, each once, the keys before the paths, and is empty for a preview of the whole plan.
@@ -569,6 +569,32 @@ run failed (operation): command:web/migrate Command::Install(...): <error>
 
 An operation is named by its epoch and its place in it, as `op 0.1`, and an epoch of operations by its number, as `[epoch] #0`.
 
+The plain log ends with one line that starts with `run `, which says how the run ended. A `parse` that succeeded ends with:
+
+```
+run succeeded: the plan was read, and no machine was probed
+```
+
+It never says `no changes`: that is the line of an apply that found nothing to do, and a parse looks at no machine. In the TUI the header of such a parse says `plan read`.
+
+### The record of a run
+
+The worker keeps the stream of every `apply`, `parse` and `preview` in a file on the machine it runs on, whatever the mode: the run's record. It holds the lines `--json` prints, so it says what the run was, when it began and ended, what it changed and how it ended.
+
+| Way in | The records are in |
+| --- | --- |
+| `local` | `~/.local/state/lusid/runs` on this machine, or `/var/lib/lusid/runs` where lusid runs as root |
+| `remote` | `/var/lib/lusid/runs` on the machine, readable by root alone |
+| `dev` | `~/.local/state/lusid/runs` in the VM |
+
+- A set `XDG_STATE_HOME` moves the first and the last to `$XDG_STATE_HOME/lusid/runs`.
+- A record is named for its run: `20261206-023643-123-apply.jsonl` is an apply that began at 02:36:43 UTC on 6 December 2026. The names sort as the runs began.
+- The newest 100 applies are kept, the newest 100 previews and the newest 100 parses. A run drops the oldest of its own kind beyond that, so no preview drops an apply's record.
+- Only the user the worker ran as can read a record. It holds each change in full, and what it may hold of a secret is in [the secrets guide](../guides/secrets.md#where-plaintext-lives).
+- A run whose record cannot be kept fails before it reads the plan, and exits `2`. The error names the directory.
+
+[`lusid-apply`](../../lusid-apply/README.md#the-record) has the rest.
+
 lusid's own log lines go to stderr in every mode, for every command, at the level `--log` gives. The worker logs at the same level on its own stderr, which the plain log and `--json` pass on. An error that ends lusid is a log line too, so it is on stderr.
 
 ### `--json`
@@ -585,18 +611,21 @@ lusid --config ./lusid.toml remote preview --machine my-server --json
 
 Stdout is then the stream of the `lusid-apply` worker: one JSON object per line, each line the bytes the worker wrote, written as it arrives. lusid draws no TUI, prints no digest and adds no line of its own. [`apply-stdio`](../../apply-stdio/README.md) lists the events.
 
-Three lines of one run's fifteen:
+Four lines of one run's sixteen:
 
 ```json
-{"seq":0,"event":{"StreamVersion":{"version":14}}}
-{"seq":2,"event":{"ResourcesStart":{}}}
-{"seq":14,"event":{"RunEnded":{"Succeeded":{"had_changes":true}}}}
+{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":15}}}
+{"seq":1,"at":"2026-12-06T02:36:43.123Z","event":{"RunStarted":{"run":"20261206-023643-123-apply","kind":"Apply","plan":"plans/web.lusid","selection":[]}}}
+{"seq":3,"at":"2026-12-06T02:36:43.151Z","event":{"ResourcesStart":{}}}
+{"seq":15,"at":"2026-12-06T02:36:44.902Z","event":{"RunEnded":{"Succeeded":{"had_changes":true}}}}
 ```
 
 For a program that reads it:
 
 - Every line holds one event, under `event`, and its sequence number, under `seq`. The numbers start at `0` on the first line and rise by one, with none missing, so a reader can tell that it has every line up to the one it holds.
+- Every line holds the time the worker wrote it, under `at`: UTC, to the millisecond, by the clock of the machine the worker runs on. The first line's is when the run began, and the last line's is when it ended.
 - The first line is the version of the stream, the event `StreamVersion`. Check it before you read on: a reader written for one version may misread another.
+- The second line is the event `RunStarted`, which says what the run is: its name, under `run`, which [its record](#the-record-of-a-run) is kept under; its `kind`, `Apply`, `Preview` or `Parse`; its `plan` file; and its `selection`, the names `--select` gave, empty for the whole plan. A run whose record cannot be kept has no such line: the final event follows the version.
 - An event names an atom by its [key](./resources.md#keys): under `atom`, under `atoms` for a list, and as a key of `atom_epoch` in the event `PipelineInfo`. The tree of atoms, the event `ResourcesNode`, holds each atom's key with its paths. A key is the same on every run of one plan, and no event holds an atom's place in the tree.
 - The last line is the final event, `RunEnded`, which says how the run ended: succeeded and whether anything changed, failed with the error, aborted, or needing an approval nobody was there to give. A failed operation names its atoms, a failed probe its atom, each by its key, a key conflict its key and the items that declare it, a selection that selects nothing its names, and a plan error its file, and its place there where the error points at one. It carries the highest sequence number.
 - A stream that ends on any other line is a failed run: the worker panicked or was killed before it could say how it ended. The exit code is not `0`, even where the worker's own was.
@@ -615,7 +644,7 @@ For a program that reads it:
 | --- | --- |
 | `0` | The apply, the parse or the preview succeeded. An apply that changed nothing counts, and so does a preview that found changes: its change set says what it found, and its exit code does not. |
 | `1` | The plan, or what it targets, is wrong: a plan that does not load or validate, two items that want different things for one key, a dependency cycle, a missing secret, a bad host path, a resource that cannot be prepared, a probe or an operation that failed. |
-| `2` | The environment is wrong: lusid's own directories or its HTTP client cannot be set up, the system cannot be inspected, the params are not valid, an operation's output cannot be read, or the worker's own output cannot be written. Or the run was asked for what the plan does not hold: a name of `--select` selects no atom. |
+| `2` | The environment is wrong: lusid's own directories or its HTTP client cannot be set up, [the run's record](#the-record-of-a-run) cannot be kept, the system cannot be inspected, the params are not valid, an operation's output cannot be read, or the worker's own output cannot be written. Or the run was asked for what the plan does not hold: a name of `--select` selects no atom. |
 | `3` | The change set of an apply's `--change-set` was not applied in full. The worker refused it before any probe, or the run stopped before the first operation of an epoch that is not as the change set holds it, as when the machine or the plan has changed since the preview. Epochs applied before it stay applied. lusid exits `3` itself, before any worker starts, over a file it read and can take no change set from. A fresh preview gives a change set that fits: see [Approving an apply](#approving-an-apply). |
 | `4` | An apply of a change set needs approval: it found a change the preview could not know, and nobody is watching the run to approve it. Nothing failed. Epochs applied before it stay applied, and no operation of that epoch has run. A fresh preview gives a change set that holds the change: see [A change the preview could not know](#a-change-the-preview-could-not-know). |
 | `130` | The run was aborted at a confirm, a per-epoch one or the one about a change the preview could not know: the operator said no, or the worker got no answer it could read. Epochs applied before it stay applied. |

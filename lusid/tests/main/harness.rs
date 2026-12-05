@@ -3,8 +3,9 @@
 //!
 //! A run applies to the machine the test runs on, as the user running the
 //! test, with no sudo. Everything it writes stays inside the project's temp
-//! dir, lusid's own cache and data directories included, so a plan under
-//! test manages only paths under [`ScratchProject::target`].
+//! dir, lusid's own cache, data and state directories included, and with
+//! them the record its worker keeps of each run. So a plan under test
+//! manages only paths under [`ScratchProject::target`].
 //!
 //! The `lusid` under test must embed the worker `just test` builds first,
 //! from the code as it stands. Any other build fails every test here by
@@ -22,7 +23,7 @@ use rmcp::{
     model::ProtocolVersion,
     service::{ClientLifecycleMode, RunningService},
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -100,7 +101,7 @@ impl ScratchProject {
     }
 
     fn in_temp_dir(dir: TempDir) -> Self {
-        for name in ["project", "home", "cache", "data", "runtime"] {
+        for name in ["project", "home", "cache", "data", "runtime", "state"] {
             fs::create_dir(dir.path().join(name)).expect("create a scratch directory");
         }
         let hostname = Hostname::get().expect("read this machine's hostname");
@@ -217,13 +218,37 @@ plan = "./{PLAN_NAME}"
         self.dir.path().join("cache")
     }
 
+    /// The records of the runs of a local worker here, oldest first: each
+    /// run's name, and the text of its record. They are kept under the
+    /// state directory a run is handed, which is inside the temp dir.
+    pub fn records(&self) -> Vec<(String, String)> {
+        let dir = self.dir.path().join("state").join("lusid").join("runs");
+        let mut records: Vec<(String, String)> = fs::read_dir(dir)
+            .expect("read the records' directory")
+            .map(|entry| {
+                let path = entry
+                    .expect("read an entry of the records' directory")
+                    .path();
+                let name = path.file_name().expect("a record's file has a name");
+                let name = name.to_string_lossy();
+                let name = name
+                    .strip_suffix(".jsonl")
+                    .expect("a record is a .jsonl file");
+                let text = fs::read_to_string(&path).expect("read a record");
+                (name.to_owned(), text)
+            })
+            .collect();
+        records.sort();
+        records
+    }
+
     /// Run the `lusid` binary over this project with `args`, to its end.
     ///
-    /// The environment is this one's `PATH` and `USER` alone, plus the four
+    /// The environment is this one's `PATH` and `USER` alone, plus the five
     /// directories lusid and its worker write under, each inside the temp
-    /// dir. Stdin is closed, so a run that asks for an answer stops. A run
-    /// that has not ended within [`RUN_BUDGET`] is killed, and the test
-    /// fails.
+    /// dir. So a local run's worker keeps its record there too. Stdin is
+    /// closed, so a run that asks for an answer stops. A run that has not
+    /// ended within [`RUN_BUDGET`] is killed, and the test fails.
     ///
     /// For a plain `#[test]`: it blocks on a runtime of its own, which
     /// panics inside another runtime.
@@ -345,6 +370,7 @@ plan = "./{PLAN_NAME}"
             .env("XDG_CACHE_HOME", self.dir.path().join("cache"))
             .env("XDG_DATA_HOME", self.dir.path().join("data"))
             .env("XDG_RUNTIME_DIR", self.dir.path().join("runtime"))
+            .env("XDG_STATE_HOME", self.dir.path().join("state"))
             .kill_on_drop(true);
         for name in ["PATH", "USER"] {
             if let Some(value) = std::env::var_os(name) {
@@ -428,6 +454,26 @@ pub fn lines(run: &Run) -> Vec<Sequenced> {
                 .unwrap_or_else(|error| panic!("{line:?} is not an event ({error}): {run}"))
         })
         .collect()
+}
+
+/// The line that opens the stream `run` wrote on stdout, as JSON, with the
+/// time it was written taken out: what is left is the same from run to
+/// run. Panics unless the line holds a time.
+pub fn opening(run: &Run) -> Value {
+    let line = run.stdout.lines().next().expect("the stream has a line");
+    let mut line: Value = serde_json::from_str(line)
+        .unwrap_or_else(|error| panic!("{line:?} is not JSON ({error}): {run}"));
+    let at = line.as_object_mut().and_then(|line| line.remove("at"));
+    assert!(
+        at.is_some_and(|at| at.is_string()),
+        "the opening line says when it was written: {run}"
+    );
+    line
+}
+
+/// The line that opens a stream of `version`, as [`opening`] gives it.
+pub fn version_opening(version: u32) -> Value {
+    json!({ "seq": 0, "event": { "StreamVersion": { "version": version } } })
 }
 
 /// The events `run` wrote on stdout, in order.

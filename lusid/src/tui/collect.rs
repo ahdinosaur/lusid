@@ -110,7 +110,10 @@ mod tests {
 
     /// `event` as the line of a stream that holds it at `seq`.
     fn line(seq: u64, event: AppUpdate) -> String {
-        serde_json::to_string(&Sequenced { seq, event }).expect("encode an event")
+        let at = "2026-12-06T02:36:43Z"
+            .parse()
+            .expect("the test's time is one");
+        serde_json::to_string(&Sequenced { seq, at, event }).expect("encode an event")
     }
 
     #[tokio::test]

@@ -156,14 +156,22 @@ fn plan_mistake_prints_a_final_line_with_the_file_and_the_place() {
     }
 }
 
+/// A parse probes no machine, so its last line says that the plan was
+/// read, and not `no changes`, which is the line of an apply that found
+/// nothing to do.
 #[test]
-fn clean_apply_and_parse_each_print_that_the_run_succeeded() {
+fn a_clean_parse_prints_that_the_plan_was_read_and_not_no_changes_and_an_apply_its_changes() {
     let project = ScratchProject::new();
     project.write_plan(&directory_plan(&project.target()));
 
     let parse = project.lusid(&["--no-tui", "local", "parse"]);
     assert_eq!(parse.code, Some(0), "{parse}");
-    assert_eq!(final_line(&parse), "run succeeded: no changes", "{parse}");
+    assert_eq!(
+        final_line(&parse),
+        "run succeeded: the plan was read, and no machine was probed",
+        "{parse}"
+    );
+    assert!(!parse.stderr.contains("no changes"), "{parse}");
 
     let apply = project.lusid(&["--no-tui", "local", "apply", "-y"]);
     assert_eq!(apply.code, Some(0), "{apply}");

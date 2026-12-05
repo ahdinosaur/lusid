@@ -14,6 +14,7 @@ mod machines_list;
 mod mcp;
 mod plan_names;
 mod preview;
+mod record;
 mod requires_key;
 mod selection;
 mod verbs;

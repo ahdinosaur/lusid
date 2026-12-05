@@ -13,7 +13,7 @@ use serde_json::Value;
 
 use crate::harness::{
     FAILING_PROBE_PLAN, NO_SUCH_PROGRAM, PLAN_NAME, Run, ScratchProject, directory_plan, ending,
-    events, lines,
+    events, lines, opening, version_opening,
 };
 
 /// A plan whose one command exits non-zero, and needs no root: the probe
@@ -107,13 +107,8 @@ fn json_stream_opens_with_the_version_and_numbers_its_events_by_one_to_the_final
 
             // The first line is the version, as the worker writes it.
             assert_eq!(
-                run.stdout.lines().next(),
-                Some(
-                    format!(
-                        r#"{{"seq":0,"event":{{"StreamVersion":{{"version":{STREAM_VERSION}}}}}}}"#
-                    )
-                    .as_str()
-                ),
+                opening(&run),
+                version_opening(STREAM_VERSION),
                 "{name}, {args:?}: {run}"
             );
             let versions = lines

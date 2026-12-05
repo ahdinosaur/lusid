@@ -96,6 +96,10 @@ That's it. On apply, lusid decrypts `secrets/api_token.age`, writes the plaintex
 - **On the wire to dev/remote targets:** never. Bundles are re-encrypted to the destination's key alone before being SFTP'd.
 - **On the target:** at the `path` you declared, with the mode you set (default `0o600`).
 - **In RAM during apply:** wrapped in a zeroising container, lifespan = one atomic write.
+- **In the record of a run:** only where the run's stream holds it. The worker keeps every run's stream in a file on the machine it runs on, which only the user it ran as can read ([the CLI reference](../reference/cli.md#the-record-of-a-run) says where). A record is no more redacted than the stream:
+  - A `@resource/secret` never puts its plaintext on the stream, so none of it is in a record.
+  - The output of an operation, such as a command a plan runs, is on the stream with every secret of the run replaced by `<redacted>`. A secret shorter than 8 bytes is not replaced, and neither is one that the output's chunks cut in two, or one the command printed encoded.
+  - Anything else a plan holds is on the stream as it is: a file's content, a command's text, the params. So a secret you put there is in the record.
 
 Prefer a `/run/...` path when the consumer doesn't need plaintext to survive reboots - `/run` is tmpfs on every distro lusid targets, so the bytes never touch disk and never end up in backups.
 

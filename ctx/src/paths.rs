@@ -1,4 +1,4 @@
-//! Platform-specific directories (data/cache/runtime) for lusid.
+//! Platform-specific directories (data/cache/runtime/state) for lusid.
 //!
 //! On Linux follows the XDG Base Directory spec; on macOS uses `~/Library` conventions;
 //! on Windows uses `%LOCALAPPDATA%` / `%TEMP%`. Each directory is suffixed with the
@@ -15,13 +15,19 @@ use thiserror::Error;
 const PROJECT_NAME: &str = "lusid";
 
 /// Platform-specific directory bundle for lusid: persistent data, transient cache,
-/// and runtime (sockets / pid files) roots.
+/// runtime (sockets / pid files) and state (what lusid has done here) roots.
 #[derive(Debug, Clone)]
 pub struct Paths {
     data_dir: PathBuf,
     cache_dir: PathBuf,
     runtime_dir: PathBuf,
+    state_dir: PathBuf,
 }
+
+/// Where root keeps state that belongs to the machine, and no login
+/// session: lusid's is `/var/lib/lusid`.
+#[cfg(target_os = "linux")]
+const SYSTEM_STATE_DIR: &str = "/var/lib";
 
 #[derive(Error, Debug, Clone)]
 pub enum PathsError {
@@ -30,11 +36,17 @@ pub enum PathsError {
 }
 
 impl Paths {
-    pub fn new(data_dir: PathBuf, cache_dir: PathBuf, runtime_dir: PathBuf) -> Self {
+    pub fn new(
+        data_dir: PathBuf,
+        cache_dir: PathBuf,
+        runtime_dir: PathBuf,
+        state_dir: PathBuf,
+    ) -> Self {
         Self {
             data_dir,
             cache_dir,
             runtime_dir,
+            state_dir,
         }
     }
 
@@ -48,6 +60,12 @@ impl Paths {
     /// no `XDG_RUNTIME_DIR`: the runtime directory is then the one a login
     /// session would have, named from the uid. Nothing here makes it, so it
     /// may not exist.
+    ///
+    /// The state directory is `XDG_STATE_HOME` where that is set. Where it
+    /// is not, root's is the machine's own, `/var/lib`, whatever `HOME`
+    /// its process was started with: what root has done to a machine is
+    /// that machine's history, and `sudo` may or may not reset `HOME`. Any
+    /// other user's is `$HOME/.local/state`.
     #[cfg(target_os = "linux")]
     fn linux(
         var: impl Fn(&str) -> Result<String, VarError>,
@@ -68,11 +86,20 @@ impl Paths {
             }
             Err(error) => return Err(error.into()),
         };
+        let state_dirs: PathBuf = match var("XDG_STATE_HOME") {
+            Ok(dir) => dir.into(),
+            Err(VarError::NotPresent) if uid == 0 => SYSTEM_STATE_DIR.into(),
+            Err(VarError::NotPresent) => var("HOME")
+                .map(|home| format!("{home}/.local/state"))?
+                .into(),
+            Err(error) => return Err(error.into()),
+        };
 
         Ok(Paths::new(
             data_dirs.join(PROJECT_NAME),
             cache_dirs.join(PROJECT_NAME),
             runtime_dirs.join(PROJECT_NAME),
+            state_dirs.join(PROJECT_NAME),
         ))
     }
 
@@ -83,6 +110,7 @@ impl Paths {
             home_dir.join("Library").join(PROJECT_NAME),
             home_dir.join("Library").join("Caches").join(PROJECT_NAME),
             home_dir.join("Library").join("Caches").join(PROJECT_NAME),
+            home_dir.join("Library").join(PROJECT_NAME).join("state"),
         ))
     }
 
@@ -94,6 +122,7 @@ impl Paths {
             local_app_data_dir.join(PROJECT_NAME),
             temp_dir.join(PROJECT_NAME),
             temp_dir.join(PROJECT_NAME),
+            local_app_data_dir.join(PROJECT_NAME).join("state"),
         ))
     }
 
@@ -105,6 +134,11 @@ impl Paths {
     }
     pub fn runtime_dir(&self) -> &Path {
         &self.runtime_dir
+    }
+    /// Where lusid keeps what it has done on this machine, as this user:
+    /// the records of its runs.
+    pub fn state_dir(&self) -> &Path {
+        &self.state_dir
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -157,6 +191,34 @@ mod tests {
             matches!(error, PathsError::Var(VarError::NotUnicode(_))),
             "{error:?}"
         );
+    }
+
+    #[test]
+    fn the_state_directory_is_the_machine_s_for_root_and_under_home_for_any_other_user() {
+        // Root's does not follow `HOME`, which `sudo` may leave as the
+        // home of the user who called it.
+        for home in ["/root", "/home/alice"] {
+            let paths = Paths::linux(env(&[("HOME", home)]), 0).unwrap();
+            assert_eq!(paths.state_dir(), Path::new("/var/lib/lusid"));
+        }
+
+        let paths = Paths::linux(env(&[("HOME", "/home/alice")]), 1000).unwrap();
+        assert_eq!(
+            paths.state_dir(),
+            Path::new("/home/alice/.local/state/lusid")
+        );
+    }
+
+    #[test]
+    fn a_set_xdg_state_home_wins_for_root_and_for_any_other_user() {
+        for uid in [0, 1000] {
+            let paths = Paths::linux(
+                env(&[("HOME", "/home/alice"), ("XDG_STATE_HOME", "/tmp/state")]),
+                uid,
+            )
+            .unwrap();
+            assert_eq!(paths.state_dir(), Path::new("/tmp/state/lusid"));
+        }
     }
 
     #[test]

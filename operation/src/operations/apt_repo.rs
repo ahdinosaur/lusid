@@ -259,7 +259,12 @@ mod tests {
 
     /// A context whose cache, where a download is staged, is under `dir`.
     fn context(dir: &Path) -> Context {
-        let paths = Paths::new(dir.join("data"), dir.join("cache"), dir.join("runtime"));
+        let paths = Paths::new(
+            dir.join("data"),
+            dir.join("cache"),
+            dir.join("runtime"),
+            dir.join("state"),
+        );
         Context::with_paths(dir, paths).unwrap()
     }
 

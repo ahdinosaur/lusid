@@ -5,7 +5,10 @@
 use lusid_apply_stdio::{RunEnding, STREAM_VERSION};
 use lusid_system::Hostname;
 
-use crate::harness::{MACHINE, Run, ScratchProject, directory_plan, ending, final_line, lines};
+use crate::harness::{
+    MACHINE, Run, ScratchProject, directory_plan, ending, final_line, lines, opening,
+    version_opening,
+};
 use crate::preview::{change_set, would_change};
 
 /// A hostname that is no machine's the tests run on.
@@ -78,8 +81,7 @@ fn apply_of_a_machine_applies_the_change_set_its_preview_wrote_under_json() {
 fn under_json_each_verb_writes_the_worker_s_stream_on_stdout_and_nothing_else() {
     let project = ScratchProject::new();
     project.write_plan(&directory_plan(&project.target()));
-    let version =
-        format!(r#"{{"seq":0,"event":{{"StreamVersion":{{"version":{STREAM_VERSION}}}}}}}"#);
+    let version = version_opening(STREAM_VERSION);
 
     let cases = [
         (
@@ -99,11 +101,7 @@ fn under_json_each_verb_writes_the_worker_s_stream_on_stdout_and_nothing_else() 
         // is the version, as the worker writes it, and the numbers count
         // the lines with none missing, to the final event.
         let lines = lines(&run);
-        assert_eq!(
-            run.stdout.lines().next(),
-            Some(version.as_str()),
-            "{args:?}: {run}"
-        );
+        assert_eq!(opening(&run), version, "{args:?}: {run}");
         let numbers: Vec<u64> = lines.iter().map(|line| line.seq).collect();
         let counted: Vec<u64> = (0..lines.len() as u64).collect();
         assert_eq!(numbers, counted, "{args:?}: {run}");

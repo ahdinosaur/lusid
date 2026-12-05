@@ -158,7 +158,7 @@ mod tests {
     /// event, whose line has no newline here.
     fn worker_stdout() -> Vec<u8> {
         format!(
-            "{}\n{{\"seq\":1,\"event\":{{\"ResourcesStart\":{{}}}}}}\r\n{SUCCEEDED_LINE}",
+            "{}\n{{\"seq\":1,\"at\":\"2026-12-06T02:36:43Z\",\"event\":{{\"ResourcesStart\":{{}}}}}}\r\n{SUCCEEDED_LINE}",
             version_line(STREAM_VERSION)
         )
         .into_bytes()

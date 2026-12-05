@@ -12,7 +12,7 @@ use serde_json::Value;
 use lusid_apply_stdio::{STREAM_VERSION, StreamReader};
 
 use crate::atom_names::{Name, stream_names, tool_names, write_project};
-use crate::harness::{FAILING_PROBE_PLAN, Run, ScratchProject};
+use crate::harness::{FAILING_PROBE_PLAN, Run, ScratchProject, opening, version_opening};
 use crate::mcp::{plan_preview, plan_tree, value};
 
 /// A plan whose one command exits non-zero, and needs no root: the probe
@@ -244,20 +244,18 @@ fn the_stream_opens_with_its_version_and_a_reader_refuses_the_version_before_by_
     let run = project.lusid(&["local", "parse", "--json"]);
 
     assert_eq!(run.code, Some(0), "{run}");
-    let opening = run.stdout.lines().next().expect("the stream has a line");
-    let version = |version: u32| {
-        format!(r#"{{"seq":0,"event":{{"StreamVersion":{{"version":{version}}}}}}}"#)
-    };
-    assert_eq!(opening, version(STREAM_VERSION), "{run}");
+    assert_eq!(opening(&run), version_opening(STREAM_VERSION), "{run}");
+    let first = run.stdout.lines().next().expect("the stream has a line");
     StreamReader::new()
-        .read(opening.as_bytes())
+        .read(first.as_bytes())
         .expect("a reader takes the version the binary writes");
 
-    // A stream of the version before names an atom another way, so a
-    // reader refuses it whole, and says which version it is.
+    // A stream of the version before has no time on a line and does not
+    // say what its run is, so a reader refuses it whole, and says which
+    // version it is.
     let before = STREAM_VERSION - 1;
     let error = StreamReader::new()
-        .read(version(before).as_bytes())
+        .read(version_opening(before).to_string().as_bytes())
         .expect_err("a reader refuses the version before");
     assert_eq!(
         error.to_string(),

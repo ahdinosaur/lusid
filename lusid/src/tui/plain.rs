@@ -125,7 +125,8 @@ where
 /// more for each change and each handler. `None` for events the plain log
 /// intentionally suppresses
 /// (`ResourcesStart`/`ResourcesComplete` only bracket the single tree event,
-/// and `StreamVersion` is the reader's to check).
+/// `StreamVersion` is the reader's to check, and `RunStarted` says what the
+/// run is, which the final event's line reads from the view).
 ///
 /// An event names an atom by its key, and so does its line. `app` is the
 /// *pre-fold* view, used to put the atom's `resource` label after the key,
@@ -137,6 +138,7 @@ pub(crate) fn digest(update: &AppUpdate, app: &AppView) -> Option<String> {
             Some(format!("parsed plan: {n} items"))
         }
         AppUpdate::StreamVersion { .. }
+        | AppUpdate::RunStarted(_)
         | AppUpdate::ResourcesStart {}
         | AppUpdate::ResourcesComplete {} => None,
         AppUpdate::ResourcesNode { tree, .. } => {
@@ -398,6 +400,10 @@ fn ending_line(ending: &RunEnding, app: &AppView) -> String {
                     format!("run succeeded: {n} change(s)")
                 } else if *had_changes {
                     "run succeeded: changes applied".to_string()
+                } else if app.is_parse() {
+                    // A parse probes nothing, so it cannot say that
+                    // nothing would change.
+                    "run succeeded: the plan was read, and no machine was probed".to_string()
                 } else {
                     "run succeeded: no changes".to_string()
                 }
@@ -522,8 +528,8 @@ fn count_changed_leaves(app: &AppView) -> usize {
 mod tests {
     use super::*;
     use lusid_apply_stdio::{
-        AppUpdate, AtomAnswer, ChangeSet, Difference, FiredHandler, RunError, SourcePosition,
-        SourceSpan,
+        AppUpdate, AtomAnswer, ChangeSet, Difference, FiredHandler, RunError, RunKind, RunName,
+        RunStart, SourcePosition, SourceSpan,
     };
     use lusid_operation::Operation;
     use lusid_operation::operations::file::FilePath;
@@ -915,6 +921,34 @@ mod tests {
         )
         .unwrap();
         assert_eq!(line, "run succeeded: no changes");
+    }
+
+    /// A parse probes no machine, so its line does not say that nothing
+    /// changed, as the line of an apply that found nothing to do does.
+    #[test]
+    fn digest_of_a_parse_that_succeeded_says_the_plan_was_read_and_not_no_changes() {
+        let started = |kind: RunKind| {
+            let run = RunName::new("2026-12-06T02:36:43Z".parse().unwrap(), kind);
+            let start = RunStart::new(run, "plan.lusid".to_owned(), Vec::new());
+            // What a run says of itself has no line of its own.
+            assert_eq!(
+                digest(&AppUpdate::RunStarted(start.clone()), &AppView::default()),
+                None
+            );
+            AppView::default()
+                .update(AppUpdate::RunStarted(start))
+                .unwrap()
+        };
+        let succeeded = ended(RunEnding::Succeeded { had_changes: false });
+
+        assert_eq!(
+            digest(&succeeded, &started(RunKind::Parse)).unwrap(),
+            "run succeeded: the plan was read, and no machine was probed"
+        );
+        assert_eq!(
+            digest(&succeeded, &started(RunKind::Apply)).unwrap(),
+            "run succeeded: no changes"
+        );
     }
 
     #[test]

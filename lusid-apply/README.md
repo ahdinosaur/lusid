@@ -114,21 +114,47 @@ The core takes a cancel at any step: it asks for nothing more and ends the run a
 
 JSON `AppUpdate`s on stdout; tracing on stderr - nothing else. See [`apply-stdio`](../apply-stdio/README.md) for the message enum.
 
-Every line of stdout is one JSON object: an event, in an envelope that numbers it.
+Every line of stdout is one JSON object: an event, in an envelope that numbers it and says when it was written.
 
 ```json
-{"seq":0,"event":{"StreamVersion":{"version":14}}}
-{"seq":2,"event":{"ResourcesStart":{}}}
+{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":15}}}
+{"seq":1,"at":"2026-12-06T02:36:43.123Z","event":{"RunStarted":{"run":"20261206-023643-123-apply","kind":"Apply","plan":"plans/web.lusid","selection":[]}}}
+{"seq":3,"at":"2026-12-06T02:36:43.151Z","event":{"ResourcesStart":{}}}
 ```
 
 - **The version.** The first line is the event `StreamVersion`, written before anything of the plan is read. Its `version` is `STREAM_VERSION` in `apply-stdio`, the one place the number lives. A reader refuses a stream whose version it does not know.
+- **What the run is.** The second line is the event `RunStarted`, written before anything of the plan is read too: the run's name, whether it is an apply, a preview or a parse, the plan file by its name, and the names of its selection. An apply held to a change set names that change set's selection, so the worker reads the change set's file as it begins. Where the file does not read, the run names no selection, and fails where it did before, once the tree of atoms is built.
 - **The sequence number.** `seq` is 0 on the version and one more on each line after it, in the order the lines are written, with none missing. The final event carries the highest. The worker numbers a line under the lock it writes it under (`emit` in `src/lib.rs`).
+- **The time.** `at` is when the line was written, by the clock of the worker's machine, in UTC and to the millisecond. The first line's is when the run began, and the final event's is when it ended. The driver reads the clock as it writes a line, and the core reads none.
 
 `lusid --json` passes each event's line on as the bytes the worker wrote, so what the worker writes here is what a program reads from `lusid`.
 
 The last line of stdout is the final event, `RunEnded`, which says how the run ended: succeeded, failed, aborted or needing approval. It is written once, on every ending the worker returns from: a clean apply, a preview, a `--parse-only` run, an abort at a confirm, a run that needs an approval nobody is there to give, and any error, from a plan that does not load to an operation that fails. A failed run's error is in the event, as its kind and its message, and the worker logs it on stderr after. Every event that names an atom names it by its key, which the core reads from the tree as it writes the event: inside, it holds an atom by its index in the tree, and no index leaves it. A failed probe names its atom, which no event before the final one marks: the worker's error carries the atom out of the join that runs an epoch's probes together. A key conflict names its key and the items that declare it, and a selection that names nothing its names. A plan error says where it is too: the plan file by its name, its place in the project (see [A plan file's name](#a-plan-files-name)), and the line and column where the error carries a span. The worker reads that file again to turn the span into lines, so a span in a file it can no longer read leaves the error with its file alone, and a warning on stderr. The mapping from the worker's error to the event is `run_ending` in `src/lib.rs`, and the kinds follow the exit codes in `src/main.rs`.
 
 A worker that panics, that a signal ends, or that cannot read its own command line writes no final event, and the last of these writes no version either. A reader treats a stream that ends without a final event as a failed run.
+
+## The record
+
+The worker keeps every run's stream on the machine it runs on: each line it writes to stdout is written to the run's record too, as the same bytes. `emit` in `src/lib.rs` is the one place a line is written, and `src/record.rs` holds the record.
+
+- **Where.** In `runs/` under the state directory of the user the worker runs as, one file a run, `<name>.jsonl` (`Paths::state_dir` in [`lusid-ctx`](../ctx)):
+
+  | The worker runs as | The records are in |
+  | --- | --- |
+  | any user, with `XDG_STATE_HOME` set | `$XDG_STATE_HOME/lusid/runs` |
+  | root | `/var/lib/lusid/runs` |
+  | any other user | `$HOME/.local/state/lusid/runs` |
+
+  So a remote run, whose worker is root, keeps its record in the machine's own directory, whatever `HOME` its `sudo` left it. A local run keeps it in the operator's home, and a run in the dev VM in the home of the VM's user.
+- **The run's name.** When the run began, in UTC and to the millisecond, then what it is: `20261206-023643-123-apply`, `-preview` or `-parse`. It holds digits, lowercase letters and `-`, and no other character. Names sort as the runs began: a run takes the first name that sorts after every record in the directory and that no other run has taken, so two runs in one millisecond have two names, and a clock that was set back gives no name that sorts before an older record's. The time in a name is moved on in both cases. The times on the record's lines are the clock's.
+- **What it holds.** The stream's lines and nothing else, so a record read through `StreamReader` folds to the view the live run gave. The second line says what the run was, its plan file and its selection. The first line's `at` is when it began, and the final event's is when it ended. A record with no final event is of a run that was killed, or is still going.
+- **The bound.** The worker keeps the newest 100 records of each kind: of the applies, of the previews and of the parses (`RECORDS_KEPT`). A run that begins drops the oldest of its own kind beyond that. So a preview or a parse, which an agent may start freely, drops no apply's record. A file in the directory that is not named as a record is left alone.
+- **Who can read it.** The user the worker runs as, and no other: the directory is made with mode `0700` and a record with `0600`. A record holds each change in full, a file's content among it. The worker refuses a directory that was there and is not its user's alone, or is a link.
+- **What it may hold of a secret.** What the stream holds: a record is no more redacted than the stream. [The secrets guide](../docs/guides/secrets.md#where-plaintext-lives) says what that is.
+- **A record that cannot be kept.** No run goes on with no record. Where the record cannot be begun, the worker writes its version and a final event that names the directory to stdout alone, reads nothing of the plan, and exits 2. That run leaves no record, and so does one that cannot drop an older record to hold the bound. Where a line cannot be written later, the run ends there the same way, and its final event still goes to stdout. A line that cannot be written to stdout still goes to the record, the final event among them.
+- **In a test.** A test hands the worker a state directory inside its temp dir, as `XDG_STATE_HOME`, so no test writes a record anywhere else. The harness of the worker's tests does it (`tests/main/harness.rs`), and so does that of the `lusid` binary's.
+
+A record is not synced to the disk as it is written. On a remote machine whose SSH user is not root, `lusid` gives `/var/lib/lusid` to that user to stage its files in, so that user can move the `runs` directory away, though not read it or write into it. That user can already become root with no password, which the remote way needs.
 
 ## CLI
 
@@ -147,4 +173,4 @@ An apply asks before each epoch that has something to do, and `--yes` answers ea
 
 `--root` is the project's directory as this machine holds it, and `--plan` is a plan file in it. A `--plan` that lies outside the root is refused as a command line that does not read: with exit 2 and no stream.
 
-It exits 0 on a run that succeeded, 1 where the plan or what it targets is wrong, 2 where its environment is or a name of its selection names nothing, 3 where its change set was not applied in full, 4 where a run held to a change set needs an approval and nobody is watching, and 130 on a no at an ask (`src/main.rs`).
+It exits 0 on a run that succeeded, 1 where the plan or what it targets is wrong, 2 where its environment is, its record that cannot be kept among it, or a name of its selection names nothing, 3 where its change set was not applied in full, 4 where a run held to a change set needs an approval and nobody is watching, and 130 on a no at an ask (`src/main.rs`).

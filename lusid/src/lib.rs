@@ -2374,9 +2374,9 @@ mod tests {
         // newline.
         let lines = format!(
             "{}\n\
-             {{\"seq\":1,\"event\":{{\"ResourcesStart\":{{}}}}}}\n\
-             {{\"seq\":2,\"event\":{{\"ResourceStatesNodeStart\":{{\"atom\":\"apt:curl\"}}}}}}\n\
-             {{\"seq\":3,\"event\":{{\"RunEnded\":{{\"Succeeded\":{{\"had_changes\":false}}}}}}}}",
+             {{\"seq\":1,\"at\":\"2026-12-06T02:36:43Z\",\"event\":{{\"ResourcesStart\":{{}}}}}}\n\
+             {{\"seq\":2,\"at\":\"2026-12-06T02:36:43Z\",\"event\":{{\"ResourceStatesNodeStart\":{{\"atom\":\"apt:curl\"}}}}}}\n\
+             {{\"seq\":3,\"at\":\"2026-12-06T02:36:43Z\",\"event\":{{\"RunEnded\":{{\"Succeeded\":{{\"had_changes\":false}}}}}}}}",
             version_line(STREAM_VERSION)
         );
         for subcommand in ["dev apply", "dev parse", "remote apply", "remote parse"] {
@@ -2668,8 +2668,8 @@ mod tests {
         let change_set = serde_json::to_string(&ChangeSet::new(Vec::new(), Vec::new())).unwrap();
         let stream = format!(
             "{}\n\
-             {{\"seq\":1,\"event\":{{\"ChangeSet\":{change_set}}}}}\n\
-             {{\"seq\":2,\"event\":{{\"RunEnded\":{{\"Succeeded\":{{\"had_changes\":false}}}}}}}}\n",
+             {{\"seq\":1,\"at\":\"2026-12-06T02:36:43Z\",\"event\":{{\"ChangeSet\":{change_set}}}}}\n\
+             {{\"seq\":2,\"at\":\"2026-12-06T02:36:43Z\",\"event\":{{\"RunEnded\":{{\"Succeeded\":{{\"had_changes\":false}}}}}}}}\n",
             version_line(STREAM_VERSION)
         );
         let starts = [
@@ -2954,7 +2954,7 @@ mod tests {
         // too.
         let not_as_approved = format!(
             "{}\n\
-             {{\"seq\":1,\"event\":{{\"RunEnded\":{{\"Failed\":{{\"error\":{{\
+             {{\"seq\":1,\"at\":\"2026-12-06T02:36:43Z\",\"event\":{{\"RunEnded\":{{\"Failed\":{{\"error\":{{\
              \"kind\":\"NotAsApproved\",\"resource_epoch\":0,\"differences\":[\
              {{\"atom\":\"file:/a\",\"difference\":{{\"NoChange\":{{\"predicted\":false}}}}}}],\
              \"message\":\"resource epoch 1 of 1 is not as its change set approved\"}}}}}}}}}}\n",

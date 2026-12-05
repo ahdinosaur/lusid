@@ -158,6 +158,7 @@ mod tests {
             dir.path().join("data"),
             dir.path().join("cache"),
             dir.path().join("runtime"),
+            dir.path().join("state"),
         );
         let mut ctx = Context::with_paths(dir.path(), paths).unwrap();
         let operation = CommandOperation {

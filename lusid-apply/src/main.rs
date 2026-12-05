@@ -9,7 +9,8 @@
 //! - `1` on plan / validation / cycle / secrets / host-path errors - the
 //!   plan or its declared targets are wrong.
 //! - `2` on IO / context / system / JSON-parameter errors - the operator's
-//!   environment is wrong - and on a `--select` name that names no atom of
+//!   environment is wrong - a run's record that cannot be kept among them,
+//!   and on a `--select` name that names no atom of
 //!   the plan, as on a command line that does not read. A `--plan` that
 //!   lies outside the project at `--root` is such a command line, and
 //!   writes no stream.
@@ -236,6 +237,7 @@ fn exit_code(error: &ApplyError) -> i32 {
         | ApplyError::ReadOperationStdio(_)
         | ApplyError::WriteStdout(_)
         | ApplyError::FlushStdout(_)
+        | ApplyError::Record(_)
         | ApplyError::Selection(_) => 2,
 
         ApplyError::Plan(_)

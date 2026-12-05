@@ -1432,7 +1432,11 @@ fn status_summary(app: &TuiApp, outcome: Option<&Result<(), TuiError>>) -> (Stri
         return (format!("process error: {err}"), failed);
     }
     if view.ending.is_some() {
-        if !view.had_changes {
+        if !view.had_changes && view.is_parse() {
+            // A parse probes nothing, so it cannot say that nothing
+            // would change.
+            ("plan read".to_string(), Style::default().fg(Color::Green))
+        } else if !view.had_changes {
             ("no changes".to_string(), Style::default().fg(Color::Green))
         } else if app.child_exited {
             ("complete".to_string(), Style::default().fg(Color::Green))
@@ -3248,8 +3252,8 @@ mod tests {
     use std::path::PathBuf;
 
     use lusid_apply_stdio::{
-        AppUpdate, ConflictPlace, Difference, RunError, STREAM_VERSION, SourcePosition, SourceSpan,
-        Unapproved,
+        AppUpdate, ConflictPlace, Difference, RunError, RunKind, RunName, RunStart, STREAM_VERSION,
+        SourcePosition, SourceSpan, Unapproved,
     };
     use lusid_operation::operations::file::FilePath;
     use lusid_plan::{Atom, PlanId, PlanMeta, PlanNodeId, PlanTree, SubItemScope};
@@ -5639,6 +5643,31 @@ mod tests {
         let (status, style) = status_summary(&app, None);
         assert_eq!(status, format!("failed (key-conflict): {message}"));
         assert_eq!(style.fg, Some(Color::Red));
+    }
+
+    /// A parse probes no machine, so the header of one that succeeded says
+    /// that the plan was read, and "no changes" is an apply's alone.
+    #[test]
+    fn status_shows_a_parse_that_succeeded_as_plan_read_and_an_apply_as_no_changes() {
+        let ended = |kind: RunKind| {
+            let run = RunName::new("2026-12-06T02:36:43Z".parse().unwrap(), kind);
+            let start = RunStart::new(run, "plan.lusid".to_owned(), Vec::new());
+            let mut app = TuiApp::new("test".into());
+            app.app_view = AppView::default()
+                .update(AppUpdate::RunStarted(start))
+                .unwrap()
+                .update(AppUpdate::RunEnded(RunEnding::Succeeded {
+                    had_changes: false,
+                }))
+                .unwrap();
+            app
+        };
+
+        let (parse, _) = status_summary(&ended(RunKind::Parse), Some(&Ok(())));
+        let (apply, _) = status_summary(&ended(RunKind::Apply), Some(&Ok(())));
+
+        assert_eq!(parse, "plan read");
+        assert_eq!(apply, "no changes");
     }
 
     #[test]

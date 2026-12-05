@@ -11,16 +11,21 @@ to its own stdout, each event's line as the bytes the worker wrote.
 emits one update per newline on stdout; the TUI deserializes each and folds
 it into its [`AppView`](src/lib.rs) state.
 
-Every line is one JSON object, a [`Sequenced`](src/lib.rs): an event and
-its sequence number.
+Every line is one JSON object, a [`Sequenced`](src/lib.rs): an event, its
+sequence number and the time it was written.
 
 ```json
-{"seq":6,"event":{"ResourceStatesNodeStart":{"atom":"apt:curl"}}}
+{"seq":7,"at":"2026-12-06T02:36:43.151Z","event":{"ResourceStatesNodeStart":{"atom":"apt:curl"}}}
 ```
 
 - `seq` counts the lines of one run's stream: 0 on the first, and one more
   on each line after it, in the order they are written, with none missing.
   The final event carries the highest.
+- `at` is when the worker wrote the line, by its machine's clock: a time
+  in UTC as RFC 3339 writes one, to the millisecond. The first line's is
+  when the run began, and the final event's is when it ended. A clock that
+  is set back mid-run gives a line an earlier time than the line before
+  it: `seq` is the order, never `at`.
 - `event` is one JSON object with one key, the event's name, whose value
   holds the event's fields. An event with no fields has an empty object
   there, `{"ResourcesStart":{}}`.
@@ -32,7 +37,7 @@ The examples below show the `event` alone.
 The first line of every stream is the version:
 
 ```json
-{"seq":0,"event":{"StreamVersion":{"version":14}}}
+{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":15}}}
 ```
 
 `version` is [`STREAM_VERSION`](src/lib.rs), a whole number. It goes up by
@@ -74,6 +79,32 @@ Outline:
 0. `StreamVersion { version }` - the version of the stream, see above. It
    is written before the plan is read, so a plan that does not load still
    has it.
+
+   `RunStarted { run, kind, plan, selection }` - what the run is, on the
+   second line, before the plan is read too:
+
+   ```json
+   {"RunStarted":{"run":"20261206-023643-123-apply","kind":"Apply","plan":"plans/web.lusid","selection":["web/nginx"]}}
+   ```
+
+   - `run` is the run's name, a [`RunName`](src/started.rs): when it
+     began, in UTC and to the millisecond, then what it is. It holds
+     digits, lowercase letters and `-`. The worker keeps the run's record
+     under it: see [`lusid-apply`](../lusid-apply/README.md#the-record).
+     Its time is moved on where two runs would share a name, so read when
+     a run began from the first line's `at`.
+   - `kind` is `Apply`, `Preview` or `Parse`: what the name's last word
+     says, so a program need not take the name apart. A line whose `kind`
+     is not its name's does not read.
+   - `plan` is the plan file, named as every event names one: by its place
+     in the project.
+   - `selection` holds the names `--select` gave, as a change set holds
+     them, and is empty for a run of the whole plan. An apply held to a
+     change set holds that change set's selection.
+
+   A run whose record cannot be kept sends no `RunStarted`: its stream is
+   the version and the final event (5), whose error has the kind
+   `Environment`.
 1. `ResourceParams { resource_params: PlanTree<ResourceParams> }` - the plan
    tree with typed params filled in.
 
@@ -216,7 +247,7 @@ Outline:
    - `{"RunEnded":{"Failed":{"error":{"kind":"Secrets","message":"..."}}}}` -
      the run stopped on an error, at any step above, the first included: a
      plan that does not load ends the stream with this event, straight
-     after the version.
+     after `RunStarted`.
      `lusid-apply` exits 2 for the kinds `Environment` and `Selection`, 3
      for the kinds `ChangeSet` and `NotAsApproved`, and 1 for every other.
 
@@ -439,6 +470,11 @@ final event.
 
 Folding `StreamVersion` changes nothing in the view. The reader has checked
 the version by then.
+
+`AppView::started` holds what the run said of itself once `RunStarted` is
+folded: its name, its kind, its plan file and its selection. The view
+holds no line's time: a consumer that wants one reads the `at` of the
+`Sequenced` the reader gives it.
 
 `AppView` also surfaces pipeline-level metadata from `PipelineInfo`
 (`resource_epochs_total`, `epoch_of_atom`) and per-op-epoch metadata

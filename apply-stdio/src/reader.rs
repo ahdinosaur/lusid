@@ -142,10 +142,12 @@ mod tests {
 
     /// A version line as this crate's worker writes it.
     fn version_line(version: u32) -> String {
-        format!(r#"{{"seq":0,"event":{{"StreamVersion":{{"version":{version}}}}}}}"#)
+        format!(
+            r#"{{"seq":0,"at":"2026-12-06T02:36:43Z","event":{{"StreamVersion":{{"version":{version}}}}}}}"#
+        )
     }
 
-    const SUCCEEDED: &str = r#"{"seq":2,"event":{"RunEnded":{"Succeeded":{"had_changes":false}}}}"#;
+    const SUCCEEDED: &str = r#"{"seq":2,"at":"2026-12-06T02:36:44Z","event":{"RunEnded":{"Succeeded":{"had_changes":false}}}}"#;
 
     #[test]
     fn a_stream_of_the_known_version_is_read_event_by_event_to_its_final_event() {
@@ -167,7 +169,9 @@ mod tests {
 
         // A line is read with its newline too, and a blank line is none.
         let started = reader
-            .read(b"{\"seq\":1,\"event\":{\"ResourcesStart\":{}}}\r\n")
+            .read(
+                b"{\"seq\":1,\"at\":\"2026-12-06T02:36:43Z\",\"event\":{\"ResourcesStart\":{}}}\r\n",
+            )
             .unwrap()
             .expect("an event");
         assert_eq!(started.seq, 1);
@@ -238,7 +242,7 @@ mod tests {
             (br#"{"ResourcesStart":{}}"#, r#""{\"ResourcesStart\":{}}""#),
             (
                 SUCCEEDED.as_bytes(),
-                r#""{\"seq\":2,\"event\":{\"RunEnded\":{\"Succeeded\":{\"had_changes\":false}}}}""#,
+                r#""{\"seq\":2,\"at\":\"2026-12-06T02:36:44Z\",\"event\":{\"RunEnded\":{\"Succeeded\":{\"had_chan"..."#,
             ),
             (
                 br#"{"seq":0,"event":{"StreamVersion":{"version":"1"}}}"#,
@@ -277,10 +281,13 @@ mod tests {
         for line in [
             &b"not json"[..],
             br#"{"ResourcesStart":{}}"#,
-            br#"{"seq":1,"event":{"NoSuchEvent":{}}}"#,
-            br#"{"seq":1}"#,
-            br#"{"event":{"ResourcesStart":{}}}"#,
-            b"{\"seq\":1,\"event\":{\"ResourcesStart\":{}}}\xff",
+            br#"{"seq":1,"at":"2026-12-06T02:36:43Z","event":{"NoSuchEvent":{}}}"#,
+            br#"{"seq":1,"at":"2026-12-06T02:36:43Z"}"#,
+            br#"{"at":"2026-12-06T02:36:43Z","event":{"ResourcesStart":{}}}"#,
+            // A line with no time, and one whose time is none.
+            br#"{"seq":1,"event":{"ResourcesStart":{}}}"#,
+            br#"{"seq":1,"at":"noon","event":{"ResourcesStart":{}}}"#,
+            b"{\"seq\":1,\"at\":\"2026-12-06T02:36:43Z\",\"event\":{\"ResourcesStart\":{}}}\xff",
         ] {
             let mut reader = StreamReader::new();
             reader
@@ -308,7 +315,7 @@ mod tests {
         // killed.
         let mut cut = StreamReader::new();
         cut.read(version_line(STREAM_VERSION).as_bytes()).unwrap();
-        cut.read(br#"{"seq":1,"event":{"ResourcesStart":{}}}"#)
+        cut.read(br#"{"seq":1,"at":"2026-12-06T02:36:43Z","event":{"ResourcesStart":{}}}"#)
             .unwrap();
         let error = cut.end().unwrap_err();
         assert!(matches!(error, StreamError::NoFinalEvent), "{error:?}");
