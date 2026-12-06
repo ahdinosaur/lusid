@@ -669,7 +669,7 @@ An MCP client starts this command as a stdio server, for the project `--config` 
 - Stdout carries the protocol's messages, one JSON object per line, and nothing else. lusid's log goes to stderr, at the level `--log` gives.
 - The server takes a client that opens with `server/discover`, as the 2026-07-28 revision of the protocol has it, and one that opens with `initialize`, as the revisions before it do.
 - It runs until the client closes stdin, and then exits `0`, whatever the client asked before: a client may send `server/discover` and go. A stdin that can no longer be read counts as closed. Where an apply the session started is in flight then, the run goes on, and the server names it on stderr as it goes: the session's end is no failure, so the code is `0` and not the `6` of a command that leaves a run.
-- `lusid.toml` is read when the server starts, as for every command, and again at each call of a tool that reads the project, so a tool answers for the file as it stands. A tool that fails returns a tool error, a result with `isError` set and the message as its text: a `lusid.toml` that no longer loads is one.
+- `lusid.toml` is read when the server starts, as for every command, and again at each call of a tool that reads the project, so a tool answers for the file as it stands. A tool that fails returns a tool error, a result with `isError` set and the message as its text: a `lusid.toml` that no longer loads is one. The one exception is a call of [`change_set_apply`](#change_set_apply) from a client on revision 2026-07-28 or later that declares no form, which gets the protocol's own error, as the protocol demands.
 - The server starts one worker at a time. A call that needs a run, or a read of a machine's records, waits while another call's goes on. An apply is not waited out: [`change_set_apply`](#change_set_apply) and [`plan_rehearse`](#plan_rehearse) each return once their run has said its name, and later calls go on beside the run.
 - One dev VM boots at a time. A call that reaches a dev VM waits while one boots. A call that reaches none does not wait on a VM that `plan_rehearse` boots. It does wait where another tool's call boots a VM, since that boot is part of that call's start.
 
@@ -1121,7 +1121,13 @@ Each of these is a tool error, and no run starts:
 - a no, or a form that was dismissed or sent back unticked
 - an answer to no ask the server has open: one it never made, one answered before, or one that a later ask closed, or a later preview of the machine that succeeded
 - an answer that comes after `lusid.toml` changed how the machine is reached
-- a client that cannot be asked: one on a revision of the protocol before 2026-07-28, which has no `input_required`, or one that declares no `elicitation` in form mode
+- a client on a revision of the protocol before 2026-07-28, which has no `input_required`: the error names its revision
+
+A client on revision 2026-07-28 or later that declares no `elicitation` in form mode is refused before any ask with the protocol's error for a missing capability, as the protocol has it, and with no tool error. No run starts. The error's code is `-32021`, its `data.requiredCapabilities` holds `elicitation` with `form`, and its message ends "No run was started.":
+
+```json
+{ "code": -32021, "message": "nobody can be asked through this client: it declares no `elicitation` in form mode, which is how the server asks a person. No run was started.", "data": { "requiredCapabilities": { "elicitation": { "form": {} } } } }
+```
 
 A client that is handed the form and never answers gets no run either.
 

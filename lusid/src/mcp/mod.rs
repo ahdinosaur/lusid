@@ -53,8 +53,8 @@ use rmcp::{
     },
     model::{
         CallToolResponse, CallToolResult, ClientCapabilities, ContentBlock, ElicitRequest,
-        ElicitRequestParams, ElicitationSchema, InputRequest, InputRequests, InputRequiredResult,
-        MetaObject, ProtocolVersion,
+        ElicitRequestParams, ElicitationCapability, ElicitationSchema, FormElicitationCapability,
+        InputRequest, InputRequests, InputRequiredResult, MetaObject, ProtocolVersion,
     },
     schemars::JsonSchema,
     service::{QuitReason, RequestContext, ServerInitializeError},
@@ -675,8 +675,9 @@ async fn said_its_name(
 }
 
 /// Why a call of the apply tool starts no run. Its message is a tool
-/// error's text. Every road out of the tool but a started run, and the
-/// ask itself, ends in one.
+/// error's text, or the protocol error's where [`CannotAsk::refusal`]
+/// says so. Every road out of the tool but a started run, and the ask
+/// itself, ends in one.
 #[derive(Error, Debug)]
 enum NoRun {
     /// `lusid.toml` does not load, or gives no way in to the machine the
@@ -836,8 +837,8 @@ enum NotStarted {
 }
 
 /// Why the client of a call cannot be asked, so that the apply tool
-/// refuses the call before it asks anything. Its message is a tool error's
-/// text.
+/// refuses the call before it asks anything. Its message is the text of
+/// the refusal, which [`CannotAsk::refusal`] makes.
 #[derive(Error, Debug, PartialEq, Eq)]
 enum CannotAsk {
     /// The call is on a revision of the protocol that has no
@@ -856,6 +857,41 @@ enum CannotAsk {
     /// The client does not declare that it shows a form to a person.
     #[error("it declares no `elicitation` in form mode, which is how the server asks a person")]
     NoForm,
+}
+
+impl CannotAsk {
+    /// How `tool` answers a call it refuses for this, with `message` as
+    /// the refusal's text.
+    ///
+    /// A client that declares no form gets the protocol's error for a
+    /// missing capability, with form mode under its `requiredCapabilities`,
+    /// since a call on revision 2026-07-28 or later must be answered so
+    /// (<https://modelcontextprotocol.io/specification/2026-07-28/basic/index>,
+    /// "Per-request protocol fields", as it read on 2026-12-07). A call
+    /// that names an earlier revision, or none, gets a tool error: such a
+    /// revision has no such code, and what its call lacks is no capability.
+    ///
+    /// A caller may show a protocol error without its message, as
+    /// [`tool_error`] says, so the message is lusid's own for a caller
+    /// that does show it. The protocol leaves no choice of error here.
+    ///
+    /// Note(cc): the apply tool is the one caller. The cancel tool, which
+    /// asks a person too, is to be the second, and its refusal comes from
+    /// here.
+    fn refusal(&self, tool: &str, message: String) -> Result<CallToolResult, ErrorData> {
+        match self {
+            Self::NoForm => {
+                tracing::warn!(tool, error = %message, "a tool refused a client that declares no form");
+                let mut required = ClientCapabilities::default();
+                let form = ElicitationCapability::new().with_form(FormElicitationCapability::new());
+                required.elicitation = Some(form);
+                let mut error = ErrorData::missing_required_client_capability(required);
+                error.message = message.into();
+                Err(error)
+            }
+            Self::Revision(_) | Self::NoRevision => Ok(tool_error(tool, message)),
+        }
+    }
 }
 
 /// Whether the client of a call can be handed the server's ask, by what
@@ -1600,8 +1636,9 @@ impl<V: DevVms> Server<V> {
             Only a form accepted with `apply` set to true is a yes, and it is good for that one call. \
             A no, a form that was dismissed, an answer to no ask the server has open, \
             an answer that comes once the machine's entry is reached another way than the ask said, \
-            and a client that cannot be asked, one on a revision of the protocol before 2026-07-28 \
-            or one that declares no elicitation in form mode, are each a tool error, \
+            and a client on a revision of the protocol before 2026-07-28 are each a tool error, \
+            and no run starts. A client on 2026-07-28 or later that declares no elicitation \
+            in form mode gets the protocol's error for a missing capability, `-32021`, \
             and no run starts. So a person may be asked twice for one call. \
             Returns `run`, the name of the run that started, as `run_events` takes it, \
             with the `machine`, `dev` and `change_set` it was started for. \
@@ -1649,10 +1686,13 @@ impl<V: DevVms> Server<V> {
                 .await
                 .map(Into::into),
         };
-        Ok(outcome.unwrap_or_else(|error| {
-            let error = format!("{error}. No run was started.");
-            tool_error("change_set_apply", error).into()
-        }))
+        outcome.or_else(|error| {
+            let message = format!("{error}. No run was started.");
+            match error {
+                NoRun::CannotAsk(why) => why.refusal("change_set_apply", message).map(Into::into),
+                _ => Ok(tool_error("change_set_apply", message).into()),
+            }
+        })
     }
 
     #[tool(
@@ -2143,6 +2183,28 @@ mod tests {
         ];
         for (revision, capabilities, why) in cases {
             assert_eq!(can_be_asked(revision, capabilities), Err(why));
+        }
+    }
+
+    #[test]
+    fn a_client_that_declares_no_form_is_refused_with_the_protocol_s_error_and_one_on_another_revision_with_a_tool_error()
+     {
+        let refused = CannotAsk::NoForm.refusal("tool", "no form".to_owned());
+        let error = refused.expect_err("the protocol's error");
+        assert_eq!(error.code.0, -32021);
+        assert_eq!(error.message, "no form");
+        let required = json!({ "requiredCapabilities": { "elicitation": { "form": {} } } });
+        assert_eq!(error.data, Some(required));
+
+        for why in [
+            CannotAsk::Revision("2025-06-18".to_owned()),
+            CannotAsk::NoRevision,
+        ] {
+            let refused = why.refusal("tool", "no revision".to_owned());
+            let result = refused.expect("a tool error");
+            assert_eq!(result.is_error, Some(true), "{why:?}");
+            let text = serde_json::to_value(&result.content).expect("the content encodes");
+            assert_eq!(text[0]["text"], "no revision", "{why:?}");
         }
     }
 

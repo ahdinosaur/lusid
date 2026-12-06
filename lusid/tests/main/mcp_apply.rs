@@ -13,7 +13,8 @@
 use std::fs;
 
 use rmcp::{
-    model::{CallToolRequestParams, CallToolResponse, CallToolResult, InputResponses},
+    ServiceError,
+    model::{CallToolRequestParams, CallToolResponse, CallToolResult, ErrorCode, InputResponses},
     service::ClientLifecycleMode,
 };
 use serde_json::{Value, json};
@@ -427,19 +428,7 @@ fn an_apply_whose_ask_is_answered_with_a_no_or_not_answered_is_refused_and_no_ru
     );
     assert_eq!(person.asked(), [""; 0], "this client showed nobody the ask");
 
-    // A client that knows neither the mark nor the ask: it declares no way
-    // to ask a person, on the newest revision and on one before it.
-    let (unknowing, run) = project.mcp(&["mcp"], async |client| {
-        let digest = previewed(client).await;
-        apply(client, &digest).await
-    });
-    assert_eq!(run.code, Some(0), "{run}");
-    assert_eq!(
-        refusal(&unknowing),
-        "nobody can be asked through this client: it declares no `elicitation` in form mode, \
-         which is how the server asks a person. No run was started.",
-        "{run}"
-    );
+    // A client on a revision before the ask, with a person at it.
     let person = Person::who_answers(yes());
     let initialize = ClientLifecycleMode::Initialize;
     let (earlier, run) = project.mcp_as(
@@ -462,6 +451,45 @@ fn an_apply_whose_ask_is_answered_with_a_no_or_not_answered_is_refused_and_no_ru
     );
     assert_eq!(person.asked(), [""; 0], "{run}");
 
+    assert_eq!(
+        applies(&project),
+        [""; 0],
+        "the machine holds no new record"
+    );
+    assert!(!project.target().exists(), "the target is as it was");
+}
+
+/// A client on revision 2026-07-28 that declares no way to ask a person
+/// gets the protocol's error for a missing capability, which the protocol
+/// has as a MUST, and no tool error.
+#[test]
+fn an_apply_from_a_client_that_declares_no_form_is_the_protocol_s_error_for_a_missing_capability_and_no_run_starts()
+ {
+    let project = ScratchProject::new();
+    project.write_plan(&directory_plan(&project.target()));
+    let (refused, run) = project.mcp(&["mcp"], async |client| {
+        let digest = previewed(client).await;
+        let arguments = json!({ "machine": MACHINE, "change_set": digest });
+        let arguments = arguments.as_object().expect("an object").clone();
+        let call = CallToolRequestParams::new("change_set_apply").with_arguments(arguments);
+        client.call_tool(call).await
+    });
+    assert_eq!(run.code, Some(0), "{run}");
+    let Err(ServiceError::McpError(error)) = refused else {
+        panic!("the call is the protocol's error: {refused:?}: {run}");
+    };
+    assert_eq!(error.code, ErrorCode(-32021), "{run}");
+    assert_eq!(
+        error.message,
+        "nobody can be asked through this client: it declares no `elicitation` in form mode, \
+         which is how the server asks a person. No run was started.",
+        "{run}"
+    );
+    assert_eq!(
+        error.data,
+        Some(json!({ "requiredCapabilities": { "elicitation": { "form": {} } } })),
+        "{run}"
+    );
     assert_eq!(
         applies(&project),
         [""; 0],
