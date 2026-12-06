@@ -10,6 +10,7 @@ use std::path::PathBuf;
 
 use lusid_apply_stdio::{RunEnding, RunError, RunErrorKind};
 use lusid_plan::PlanId;
+use lusid_secrets::Redactor;
 use lusid_store::Store;
 use lusid_system::System;
 
@@ -132,9 +133,11 @@ async fn read(options: CheckOptions) -> Result<(PlanRead, Reads), RunError> {
         .map_err(|error| mistake(&error, &root_path, &plan_id))
 }
 
-/// `error` as a failed run's final event would hold it.
+/// `error` as a failed run's final event would hold it. A check decrypts
+/// no secret, so its redactor holds none.
 fn mistake(error: &ApplyError, root_path: &std::path::Path, plan_id: &PlanId) -> RunError {
-    match error_ending(error, root_path, plan_id, read_plan_source) {
+    let redactor = Redactor::empty();
+    match error_ending(error, root_path, plan_id, read_plan_source, &redactor) {
         RunEnding::Failed { error } => error,
         // Reading a plan asks for no approval, so no error of it is an
         // abort or a wait for one.

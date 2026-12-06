@@ -14,7 +14,7 @@
 //! - [`Secrets::load`] - one-shot load from `(secrets_dir, identity_path,
 //!   guest_mode)` into a ready-to-use bundle, returning [`LoadError`].
 //! - [`Redactor`] - substring-scrubs known secret plaintexts out of
-//!   per-operation stdout/stderr.
+//!   per-operation stdout/stderr and out of an error's message.
 //! - [`reencrypt_for_declared_machine`] - host-side re-encryption: scopes
 //!   the bundle by `[files]` for the named machine and re-encrypts each
 //!   file to that machine's own `[machines]` entry. The path of a run

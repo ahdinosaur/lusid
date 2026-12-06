@@ -166,7 +166,10 @@ Callers SFTP the bundle to the guest and run `lusid-apply --guest-mode --identit
 
 ## Redactor
 
-`Secrets::redactor()` builds a `Redactor` that substring-replaces every decrypted plaintext with `<redacted>`. `lusid-apply` wraps every per-operation stdout/stderr line through it before streaming to the TUI.
+`Secrets::redactor()` builds a `Redactor` that substring-replaces every decrypted plaintext with `<redacted>`. `lusid-apply` puts two things through it before they are on the run's stream:
+
+- Every chunk of an operation's stdout and stderr.
+- Every error's message, whole: the final event's, a failed operation's and a failed atom's (`message_for_stream` in `lusid-apply/src/message.rs`). A message can hold the stderr of a command lusid itself ran.
 
 Limitations:
 

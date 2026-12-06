@@ -13,8 +13,9 @@ pub(crate) const REDACT_MIN_LEN: usize = 8;
 pub(crate) const REDACTED: &str = "<redacted>";
 
 /// Substring-replaces secret plaintexts with [`REDACTED`] in arbitrary
-/// strings. Intended for scrubbing `lusid-apply`'s per-operation stdout
-/// and stderr lines before they are streamed to the TUI.
+/// strings. `lusid-apply` scrubs two things with it before they are on a
+/// run's stream: each chunk of an operation's stdout and stderr, and each
+/// error's message.
 ///
 /// Limitations (read before trusting this for anything load-bearing):
 ///

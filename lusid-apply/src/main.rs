@@ -1,7 +1,9 @@
 //! `lusid-apply` CLI entry point. Tracing goes to stderr so stdout stays
 //! clean for the [`AppUpdate`](lusid_apply_stdio::AppUpdate) JSON stream,
 //! whose final event says how the run ended. The error of a failed run is
-//! in that event, and logged here after it.
+//! in that event, and logged here after it, as the message that event
+//! holds: the run's secrets are redacted in both. The rest of the log is
+//! not redacted, and holds a command's text as the plan wrote it.
 //!
 //! Exit codes:
 //! - `0` on a clean run (apply, `--preview` or `--parse-only`). A preview
@@ -467,8 +469,8 @@ async fn run(cli: Cli) -> i32 {
 
     match apply(options).await {
         Ok(()) => 0,
-        Err(RunNotSucceeded { error, ending }) => {
-            error!("{error}");
+        Err(RunNotSucceeded { message, ending }) => {
+            error!("{message}");
             ending.exit_code()
         }
     }

@@ -359,8 +359,9 @@ Outline:
    is emitted, followed by one `ResourceApplyFailed { atom, error }` per
    atom attributed to that op (single atom for change-phase ops; the
    triggering atoms of the branch for on-change handlers), and the apply
-   halts. Atoms not attributed to the failed op keep whatever state their
-   prior events established.
+   halts. Each `error` is the failure's message, with the run's secrets
+   redacted as in an op's output. Atoms not attributed to the failed op
+   keep whatever state their prior events established.
 
    Under `--preview` each epoch is (a) to (c) alone: no confirm and no
    operation run, so every atom is probed before any change is made. After the
@@ -386,7 +387,8 @@ Outline:
    - `{"RunEnded":{"Failed":{"error":{"kind":"Secrets","message":"..."}}}}` -
      the run stopped on an error, at any step above, the first included: a
      plan that does not load ends the stream with this event, straight
-     after `RunStarted`.
+     after `RunStarted`. The `message` is the error's, with the run's
+     secrets redacted as in an op's output.
      `lusid-apply` exits 2 for the kinds `Environment`, `Selection` and
      `ApplyInFlight`, 3
      for the kinds `ChangeSet` and `NotAsApproved`, and 1 for every other.

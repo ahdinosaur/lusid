@@ -192,6 +192,62 @@ fn json_stream_of_a_failed_command_reports_the_step_failed_and_ends_naming_the_a
     );
 }
 
+/// A failed command's error holds the command's text, so a command that
+/// names a staged secret's plaintext puts it in the error. No run of
+/// lusid's own makes a command it captures print a secret, and this is
+/// the error a plan can put one in.
+#[test]
+fn an_error_s_message_holds_redacted_in_the_place_of_a_staged_secret_on_the_stream_and_in_the_worker_s_log_line_for_the_error()
+ {
+    const SECRET: &str = "Kp3mVx8-token-Tn6bQz4";
+    let project = ScratchProject::new();
+    let identity = project.seal_secrets(&[("token", SECRET)]);
+    project.write_plan(&format!(
+        r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/command"
+    id: "fails"
+    params:
+      status: "install"
+      is_installed: "false"
+      install: "test {SECRET} = other"
+"#
+    ));
+
+    let identity = identity.display().to_string();
+    let run = project.lusid(&["--identity", &identity, "apply", MACHINE, "-y", "--json"]);
+
+    assert_eq!(run.code, Some(1), "{run}");
+    let message = "command failed: sh -c 'test <redacted> = other' (exit status: 1)";
+    // The three events that hold an error's text: an operation's end, an
+    // atom's failure and the final event.
+    let said: Vec<String> = events(&run)
+        .into_iter()
+        .filter_map(|event| match event {
+            AppUpdate::OperationApplyComplete { error, .. } => error,
+            AppUpdate::ResourceApplyFailed { error, .. } => Some(error),
+            AppUpdate::RunEnded(RunEnding::Failed { error }) => Some(error.message),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(said.len(), 3, "{run}");
+    for said in &said {
+        assert!(said.contains(message), "{said:?}: {run}");
+        assert!(!said.contains(SECRET), "{said:?}: {run}");
+    }
+    // The worker's own log line for the error. Its log holds the
+    // command's text elsewhere, as the stream does.
+    let logged = run
+        .stderr
+        .lines()
+        .find(|line| line.contains("ERROR") && line.contains("command failed"))
+        .unwrap_or_else(|| panic!("the worker's own log line for its error: {run}"));
+    assert!(logged.contains(message), "{run}");
+    assert!(!logged.contains(SECRET), "{run}");
+}
+
 #[test]
 fn json_stream_of_a_failed_probe_ends_naming_its_atom_and_folds_to_that_atom_failed() {
     let project = ScratchProject::new();

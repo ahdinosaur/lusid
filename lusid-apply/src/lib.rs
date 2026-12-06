@@ -81,6 +81,7 @@ use crate::answers::{Answered, Answers, Asked, Listener, Road, ask_token};
 use crate::approval::Approved;
 pub use crate::approval::OtherPlan;
 pub use crate::check::{CheckOptions, Reads, Sound, check, reads};
+use crate::message::message_for_stream;
 use crate::output::{OUTPUT_BOUND, Written, read_output};
 pub use crate::read::{Read, ReadError, read_records};
 use crate::record::Record;
@@ -92,6 +93,7 @@ pub use crate::staged::{Staged, StagedError, staged_for};
 mod answers;
 mod approval;
 mod check;
+mod message;
 mod output;
 mod read;
 mod record;
@@ -702,7 +704,8 @@ fn gained_on_change(differences: &[Unapproved]) -> Vec<&PlanPath> {
 /// the run ended: succeeded, failed, aborted, or stopped for an approval
 /// nobody was there to give. Returns `Ok(())` on success (including the
 /// "no changes" case after every epoch is processed, a preview and a
-/// [`Mode::ParseOnly`] run) or the first fatal error. On operation failure, an
+/// [`Mode::ParseOnly`] run) or, for the first fatal error, its message and
+/// the run's ending ([`RunNotSucceeded`]). On operation failure, an
 /// `OperationApplyComplete { error: Some(..) }` is emitted before the error
 /// propagates so the TUI can show which operation failed. A failed probe has
 /// no such event: the final event's error names its atom.
@@ -722,8 +725,15 @@ fn gained_on_change(differences: &[Unapproved]) -> Vec<&PlanPath> {
 /// stdout alone, and reads nothing of the plan. One whose record was begun
 /// writes [`AppUpdate::RunStarted`] second, whatever became of stdout.
 ///
-/// A run that did not succeed returns its error with the ending the final
-/// event said ([`RunNotSucceeded`]), whose code the worker exits with.
+/// An error's message goes on the stream through the run's redactor
+/// ([`message_for_stream`]): the final event's here, and an operation's
+/// end and an atom's failure in the core. The redactor holds nothing
+/// until the run has decrypted its secrets, and an error that ends the run
+/// before then holds no secret: none was read.
+///
+/// A run that did not succeed returns its error's message with the ending
+/// the final event said ([`RunNotSucceeded`]), whose code the worker exits
+/// with.
 pub async fn apply(options: ApplyOptions) -> Result<(), RunNotSucceeded> {
     let root = options.root_path.clone();
     let plan_id = options.plan_id.clone();
@@ -743,6 +753,10 @@ pub async fn apply(options: ApplyOptions) -> Result<(), RunNotSucceeded> {
         }
     };
     let begun = begin(&options).await;
+    // The run's redactor, which the run fills once it has decrypted its
+    // secrets, and which is read here once the run has returned, for the
+    // final event.
+    let mut redactor = Redactor::empty();
     // The version opens the stream, before anything of the plan is read,
     // so a reader knows what it reads however the run goes on.
     let opened = emit(AppUpdate::StreamVersion {
@@ -756,31 +770,37 @@ pub async fn apply(options: ApplyOptions) -> Result<(), RunNotSucceeded> {
             let name = begun.start.run.clone();
             let started = emit(AppUpdate::RunStarted(begun.start)).await;
             match opened.and(started).and(signalled) {
-                Ok(signalled) => run(options, begun.paths, name, begun.change_set, signalled).await,
+                Ok(signalled) => {
+                    let (paths, change_set) = (begun.paths, begun.change_set);
+                    run(options, paths, name, change_set, signalled, &mut redactor).await
+                }
                 Err(error) => Err(error),
             }
         }
         Err(error) => opened.and(Err(error)),
     };
-    let ending = run_ending(&result, &root, &plan_id, read_plan_source);
+    let ending = run_ending(&result, &root, &plan_id, read_plan_source, &redactor);
     let written = emit(AppUpdate::RunEnded(ending.clone())).await;
     match (result, written) {
         (Ok(_), Ok(())) => Ok(()),
         // The run's own error is the one to return, ahead of a final event
         // that could not be written. A run that broke on its stdout fails
         // there again.
-        (Err(error), _) => Err(RunNotSucceeded { error, ending }),
+        (Err(error), _) => Err(RunNotSucceeded {
+            message: message_for_stream(&error, &redactor),
+            ending,
+        }),
         // The run succeeded, and nothing that reads its stdout or its
         // record was told so: it ends as the write's own error ends a run.
         (Ok(_), Err(error)) => Err(RunNotSucceeded {
-            ending: error_ending(&error, &root, &plan_id, read_plan_source),
-            error,
+            message: message_for_stream(&error, &redactor),
+            ending: error_ending(&error, &root, &plan_id, read_plan_source, &redactor),
         }),
     }
 }
 
-/// A run that did not succeed: the error it ended on, and how it is said
-/// to have ended, which is what the final event holds.
+/// A run that did not succeed: the message of the error it ended on, and
+/// how it is said to have ended, which is what the final event holds.
 ///
 /// The worker exits with [`RunEnding::exit_code`] of `ending`, the code a
 /// reader of the run's record gives the final event, so one table gives a
@@ -789,8 +809,11 @@ pub async fn apply(options: ApplyOptions) -> Result<(), RunNotSucceeded> {
 /// one the error of that write makes, which no line holds.
 #[derive(Debug)]
 pub struct RunNotSucceeded {
-    /// The error the run ended on, which the worker logs.
-    pub error: ApplyError,
+    /// The message of the error the run ended on, as the stream holds
+    /// one: the run's secrets are redacted in it. The worker logs it, so
+    /// its log's line for the error holds what the final event does. The
+    /// error itself is not handed on: its own text is not redacted.
+    pub message: String,
 
     /// How the run is said to have ended, which the worker's exit code is
     /// read from.
@@ -862,17 +885,21 @@ async fn begin(options: &ApplyOptions) -> Result<Begun, ApplyError> {
 /// `plan_id` is the plan the run was given, and `read_source` returns the
 /// text of the plan file at a location, which turns a span's offsets into
 /// lines and columns.
+///
+/// A failed run's message goes through `redactor`, the run's
+/// ([`message_for_stream`]).
 fn run_ending(
     result: &Result<bool, ApplyError>,
     root: &Path,
     plan_id: &PlanId,
     read_source: impl Fn(&str) -> Option<String>,
+    redactor: &Redactor,
 ) -> RunEnding {
     match result {
         Ok(had_changes) => RunEnding::Succeeded {
             had_changes: *had_changes,
         },
-        Err(error) => error_ending(error, root, plan_id, read_source),
+        Err(error) => error_ending(error, root, plan_id, read_source, redactor),
     }
 }
 
@@ -883,6 +910,7 @@ fn error_ending(
     root: &Path,
     plan_id: &PlanId,
     read_source: impl Fn(&str) -> Option<String>,
+    redactor: &Redactor,
 ) -> RunEnding {
     let kind = match error {
         ApplyError::Aborted {
@@ -963,7 +991,7 @@ fn error_ending(
     RunEnding::Failed {
         error: RunError {
             kind,
-            message: error.to_string(),
+            message: message_for_stream(error, redactor),
         },
     }
 }
@@ -1075,12 +1103,17 @@ fn source_position(source: &str, offset: usize) -> SourcePosition {
 /// do. `paths` and `change_set` are what [`begin`] found, `name` is the
 /// run's name, and `signalled` says once a signal has told the worker to
 /// stop ([`stop_signalled`]), for a run that steps its epochs.
+///
+/// `redactor` is the caller's, to make the final event with: it is filled
+/// here once the run's secrets are decrypted, so it holds them however the
+/// run then ends.
 async fn run(
     options: ApplyOptions,
     paths: Paths,
     name: RunName,
     change_set: Option<Result<ChangeSet, ChangeSetRefusal>>,
     signalled: Option<watch::Receiver<bool>>,
+    redactor: &mut Redactor,
 ) -> Result<bool, ApplyError> {
     info!("starting");
     let ApplyOptions {
@@ -1131,11 +1164,12 @@ async fn run(
     let secrets_dir = secrets_dir.unwrap_or_else(|| root_path.join("secrets"));
     let secrets_dir_for_mark =
         secrets_dir_for_mark(&secrets_dir).map_err(ApplyError::SecretsDir)?;
-    // Built alongside `Secrets` so it can be cloned into per-operation
-    // stdout/stderr scrubbing below. Holds `Arc` clones of the plaintexts,
-    // so constructing it here and then moving `secrets` into `ctx` is safe.
+    // The redactor is built alongside `Secrets`, for an operation's output
+    // and every error's message from here on. It holds `Arc` clones of the
+    // plaintexts, so moving `secrets` into `ctx` after is safe.
     let secrets = Secrets::load(&secrets_dir, identity_path.as_deref(), guest_mode).await?;
-    let redactor: Redactor = secrets.redactor();
+    *redactor = secrets.redactor();
+    let redactor: &Redactor = redactor;
     ctx.set_secrets(secrets);
 
     let PlanRead {
@@ -1201,7 +1235,14 @@ async fn run(
 
     // From here the core decides and the driver does. The plan is loaded
     // and planned, so nothing below reads a plan file.
-    let (run, opening) = Run::start(atoms, atom_epochs, requires, cover, writes);
+    let (run, opening) = Run::start(
+        atoms,
+        atom_epochs,
+        requires,
+        cover,
+        writes,
+        redactor.clone(),
+    );
     // A run that only parses has returned above, and every other run was
     // given both as it began.
     let listener = listener.expect("a run that steps its epochs listens on its road");
@@ -1210,7 +1251,7 @@ async fn run(
         listener: &listener,
         signalled,
     };
-    let ending = drive(run, opening, epochs_count, &mut ctx, &redactor, stops).await?;
+    let ending = drive(run, opening, epochs_count, &mut ctx, redactor, stops).await?;
     // The road is removed before the final event is written.
     drop(listener);
 
@@ -2074,6 +2115,8 @@ mod tests {
     use lusid_resource::file::FileResource;
     use lusid_system::{Arch, Hostname, Linux, Os, User};
 
+    use crate::message::redactor_of;
+
     /// An operation that fails at once still has the rest of its output
     /// streamed, so the line a failing command ends on reaches the stream.
     #[tokio::test]
@@ -2108,7 +2151,8 @@ mod tests {
     }
 
     /// Each kind of error a run can end on maps to its kind in the final
-    /// event, with the error's own message. An abort, a run that needs
+    /// event, with the error's own message: none holds a secret of the
+    /// run, so each is as the error wrote it. An abort, a run that needs
     /// approval and a clean end are no failure.
     #[test]
     fn run_ending_gives_each_error_its_kind() {
@@ -2121,6 +2165,7 @@ mod tests {
         let io_error = || std::io::Error::other("pipe closed");
         let root = Path::new("/project");
         let plan_id = PlanId::Path(PathBuf::from("plan.lusid"));
+        let redactor = &redactor_of(&["hunter2hunter2"]);
         let not_as_approved = vec![
             unapproved("/b", Difference::Change { predicted: false }),
             unapproved("/a", Difference::WasUnknown {}),
@@ -2305,7 +2350,7 @@ mod tests {
         for (error, kind) in cases {
             let message = error.to_string();
             assert!(!message.is_empty());
-            let ending = run_ending(&Err(error), root, &plan_id, no_source);
+            let ending = run_ending(&Err(error), root, &plan_id, no_source, redactor);
             assert_eq!(
                 ending,
                 RunEnding::Failed {
@@ -2325,6 +2370,7 @@ mod tests {
                 root,
                 &plan_id,
                 no_source,
+                redactor,
             ),
             RunEnding::Aborted {
                 resource_epoch: 1,
@@ -2347,6 +2393,7 @@ mod tests {
                 root,
                 &plan_id,
                 no_source,
+                redactor,
             ),
             RunEnding::NeedsApproval {
                 resource_epoch: 1,
@@ -2355,12 +2402,50 @@ mod tests {
             },
         );
         assert_eq!(
-            run_ending(&Ok(true), root, &plan_id, no_source),
+            run_ending(&Ok(true), root, &plan_id, no_source, redactor),
             RunEnding::Succeeded { had_changes: true },
         );
         assert_eq!(
-            run_ending(&Ok(false), root, &plan_id, no_source),
+            run_ending(&Ok(false), root, &plan_id, no_source, redactor),
             RunEnding::Succeeded { had_changes: false },
+        );
+    }
+
+    /// A probe that fails by a command it captured holds the whole of what
+    /// that command wrote on its stderr.
+    #[test]
+    fn the_final_event_s_message_holds_redacted_in_the_place_of_a_staged_secret_in_a_failed_probe_s_stderr()
+     {
+        use lusid_resource::file::FileStateError;
+
+        let failure = lusid_cmd::CommandError::Failure {
+            command: "sudo -n stat /etc/motd".to_owned(),
+            stderr: "sudo: unable to read /run/hunter2hunter2\n".to_owned(),
+        };
+        let atom = AtomKey::new("file", "/etc/motd");
+        let error = ApplyError::ResourceState {
+            error: ResourceStateError::File(FileStateError::Probe(failure.into())),
+            atom: atom.clone(),
+        };
+
+        let ending = run_ending(
+            &Err(error),
+            Path::new("/project"),
+            &PlanId::Path(PathBuf::from("plan.lusid")),
+            no_source,
+            &redactor_of(&["hunter2hunter2"]),
+        );
+
+        let message = "file state error: command failed: sudo -n stat /etc/motd\n\
+                       sudo: unable to read /run/<redacted>\n";
+        assert_eq!(
+            ending,
+            RunEnding::Failed {
+                error: RunError {
+                    kind: RunErrorKind::Probe { atom },
+                    message: message.to_owned(),
+                },
+            },
         );
     }
 
@@ -2661,6 +2746,7 @@ mod tests {
                 self.dir.path(),
                 &plan_id,
                 read_plan_source,
+                &Redactor::empty(),
             ) {
                 RunEnding::Failed { error } => error.kind,
                 other => panic!("a plan error fails the run, got {other:?}"),

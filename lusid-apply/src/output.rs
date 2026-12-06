@@ -308,13 +308,8 @@ impl Kept {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashMap, sync::Arc};
-
-    use secrecy::SecretBox;
-
-    use lusid_secrets::Secrets;
-
     use super::*;
+    use crate::message::redactor_of;
 
     /// Everything [`read_output`] writes of `input`, in order.
     async fn written(input: &[u8], redactor: &Redactor, bound: OutputBound) -> Vec<Written> {
@@ -330,18 +325,6 @@ mod tests {
 
     fn chunk(text: &str) -> Written {
         Written::Chunk(text.as_bytes().to_vec())
-    }
-
-    fn redactor_of(secrets: &[&str]) -> Redactor {
-        let values: HashMap<_, _> = secrets
-            .iter()
-            .enumerate()
-            .map(|(n, secret)| {
-                let secret = Arc::new(SecretBox::new(Box::new((*secret).to_owned())));
-                (format!("secret-{n}"), secret)
-            })
-            .collect();
-        Secrets::from_values(values).redactor()
     }
 
     /// A bound under which a chunk of two bytes counts 130, so the head

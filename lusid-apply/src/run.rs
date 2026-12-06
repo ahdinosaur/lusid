@@ -39,6 +39,8 @@
 //!   fires once. An atom that several items declare is an atom of each of
 //!   them, so a change to it fires the handlers of each, once each.
 //! - **A failure.** The first probe or operation that fails ends the run.
+//!   The text of an operation's failure goes into its events through the
+//!   run's redactor ([`message_for_stream`]).
 //!
 //! A run held to a change set stops before the first operation of an epoch
 //! that is not as approved ([`Ending::NotAsApproved`]): an atom would change
@@ -110,9 +112,11 @@ use lusid_plan::{
     SubItemScope, map_plan_subitems,
 };
 use lusid_resource::{AtomKey, Resource, ResourceChangeTrait, ResourceState, ResourceStateError};
+use lusid_secrets::Redactor;
 use lusid_tree::Tree;
 
 use crate::approval::Approved;
+use crate::message::message_for_stream;
 
 /// Whether a run makes the changes it finds, and what approves them.
 #[derive(Debug)]
@@ -138,8 +142,8 @@ pub(crate) enum Writes {
 ///
 /// `F` is the driver's account of why an operation failed, which may be
 /// the operation's own error or a fault in carrying its output. The core
-/// reads no more of it than its message, and hands it back in
-/// [`Ending::OperationFailed`].
+/// reads no more of it than its message, which it redacts for its events,
+/// and hands it back as it was in [`Ending::OperationFailed`].
 #[derive(Debug)]
 pub(crate) enum Input<F> {
     /// What a probe found: the atom's state, or why it could not be read.
@@ -346,6 +350,8 @@ pub(crate) struct Run {
     answers: Vec<AtomAnswer>,
     /// How many operation epochs the run has sent, which numbers the next.
     operation_epochs_sent: usize,
+    /// What an error's text goes through before it is in an event.
+    redactor: Redactor,
     stage: Stage,
 }
 
@@ -407,15 +413,18 @@ impl Run {
     /// ordered by. `cover` is the part of the plan the run covers, and
     /// `None` for the whole plan: an atom it leaves out is dropped from
     /// its epoch, which keeps its number. `writes` says whether it is an
-    /// apply or a preview. Returns the run at its start and the effects
-    /// that open it: what the run covers, where that is a part of the
-    /// plan, then the first epoch's probes.
+    /// apply or a preview. `redactor` is the run's, which the text of an
+    /// operation's failure goes through before it is in an event. Returns
+    /// the run at its start and the effects that open it: what the run
+    /// covers, where that is a part of the plan, then the first epoch's
+    /// probes.
     pub(crate) fn start<F>(
         tree: PlanTree<Atom>,
         mut epochs: Vec<Vec<(usize, Resource)>>,
         requires: HashMap<usize, BTreeSet<usize>>,
         cover: Option<Selected>,
         writes: Writes,
+        redactor: Redactor,
     ) -> (Self, Vec<Effect<F>>) {
         let tree: PlanFlatTree<Atom> = tree.into();
         debug_assert!(
@@ -456,6 +465,7 @@ impl Run {
             writes,
             answers: Vec::new(),
             operation_epochs_sent: 0,
+            redactor,
             stage: Stage::Ended,
         };
         let mut effects = Vec::new();
@@ -573,7 +583,7 @@ impl Run {
             }
 
             (Stage::Operating { index, atoms, .. }, Input::OperationDone(Err(failure))) => {
-                let error = failure.to_string();
+                let error = message_for_stream(&failure, &self.redactor);
                 effects.push(Effect::Emit(AppUpdate::OperationApplyComplete {
                     index,
                     error: Some(error.clone()),
@@ -1389,9 +1399,21 @@ mod tests {
     use lusid_resource::file::{Content, FileResource, FileState, FileStateError};
 
     use super::*;
+    use crate::message::redactor_of;
 
     /// Why an operation failed, as a test's driver says it: a message alone.
     type Failure = &'static str;
+
+    /// [`Run::start`], for a run with no secret to redact.
+    fn started(
+        tree: PlanTree<Atom>,
+        epochs: Vec<Vec<(usize, Resource)>>,
+        requires: HashMap<usize, BTreeSet<usize>>,
+        cover: Option<Selected>,
+        writes: Writes,
+    ) -> (Run, Vec<Effect<Failure>>) {
+        Run::start(tree, epochs, requires, cover, writes, Redactor::empty())
+    }
 
     /// An atom that wants the file at `path` to be there. Probed as
     /// absent it changes, by one operation, and probed as present it
@@ -1460,6 +1482,11 @@ mod tests {
 
     /// [`two_epochs`], as an apply or as a preview.
     fn two_epochs_with(writes: Writes) -> (Run, Vec<Effect<Failure>>) {
+        two_epochs_redacting(writes, Redactor::empty())
+    }
+
+    /// [`two_epochs_with`], as a run whose redactor is `redactor`.
+    fn two_epochs_redacting(writes: Writes, redactor: Redactor) -> (Run, Vec<Effect<Failure>>) {
         let tree = plain_branch(vec![
             item("a", vec![], &["/a"]),
             item("b", vec![], &["/b"]),
@@ -1469,7 +1496,14 @@ mod tests {
             vec![(2, file("/a")), (4, file("/b"))],
             vec![(6, file("/c"))],
         ];
-        Run::start(atoms(tree), epochs, requires(&[(6, 2)]), None, writes)
+        Run::start(
+            atoms(tree),
+            epochs,
+            requires(&[(6, 2)]),
+            None,
+            writes,
+            redactor,
+        )
     }
 
     /// One line for each effect: an event by its name on the wire and what
@@ -1890,7 +1924,7 @@ mod tests {
             vec![(6, file("/c"))],
         ];
         let requires = requires(&[(4, 2), (6, 4)]);
-        Run::start::<Failure>(atoms(tree), epochs, requires, None, Writes::Off).0
+        started(atoms(tree), epochs, requires, None, Writes::Off).0
     }
 
     /// What an atom requires reaches as far back as the chain does: `/c`
@@ -1982,6 +2016,30 @@ mod tests {
                 "ResourceApplyFailed file:/a: disk full",
                 "ResourceApplyFailed file:/b: disk full",
                 "-> end: an operation failed for file:/a, file:/b: disk full",
+            ],
+        );
+    }
+
+    /// The ending hands the failure back as it was: the driver makes the
+    /// final event's message of it, through the same function.
+    #[test]
+    fn a_failed_operation_s_text_is_redacted_in_the_operation_s_end_and_in_each_atom_s_failure() {
+        let redactor = redactor_of(&["hunter2hunter2"]);
+        let (mut run, _) = two_epochs_redacting(Writes::Asked, redactor);
+        step(&mut run, probed(2, absent()));
+        step(&mut run, probed(4, absent()));
+        step(&mut run, Input::Approved);
+
+        assert_eq!(
+            step(
+                &mut run,
+                Input::OperationDone(Err("login ci:hunter2hunter2 refused")),
+            ),
+            [
+                "OperationApplyComplete 0.0: login ci:<redacted> refused",
+                "ResourceApplyFailed file:/a: login ci:<redacted> refused",
+                "ResourceApplyFailed file:/b: login ci:<redacted> refused",
+                "-> end: an operation failed for file:/a, file:/b: login ci:hunter2hunter2 refused",
             ],
         );
     }
@@ -2127,7 +2185,7 @@ mod tests {
     fn item_with_a_handler_with(writes: Writes) -> (Run, Vec<Effect<Failure>>) {
         let tree = plain_branch(vec![item("conf", vec![handler_op()], &["/a", "/b"])]);
         let epochs = vec![vec![(2, file("/a"))], vec![(3, file("/b"))]];
-        Run::start(atoms(tree), epochs, requires(&[(3, 2)]), None, writes)
+        started(atoms(tree), epochs, requires(&[(3, 2)]), None, writes)
     }
 
     #[test]
@@ -2321,7 +2379,7 @@ mod tests {
             item("again", vec![shell_op("reload again")], &["/a", "/b"]),
         ]);
         let epochs = vec![vec![(2, file("/a"))], vec![(4, file("/b"))]];
-        let (mut run, _) = Run::start::<Failure>(
+        let (mut run, _) = started(
             atoms(tree),
             epochs,
             requires(&[(4, 2)]),
@@ -2395,7 +2453,7 @@ mod tests {
             vec![(2, file("/a")), (4, file("/b"))],
             vec![(6, file("/c"))],
         ];
-        Run::start(handlers_tree(), epochs, requires(&[(6, 2)]), None, writes)
+        started(handlers_tree(), epochs, requires(&[(6, 2)]), None, writes)
     }
 
     fn handlers_tree() -> PlanTree<Atom> {
@@ -2642,7 +2700,7 @@ mod tests {
             atoms(plain_branch(vec![item]))
         };
         let run = |writes| {
-            Run::start(
+            started(
                 tree(),
                 vec![vec![(2, sourced())]],
                 requires(&[]),
@@ -2743,7 +2801,7 @@ mod tests {
             vec![(7, file("/d"))],
         ];
         let requires = requires(&[(4, 2), (5, 2), (7, 5)]);
-        Run::start(tree, epochs, requires, None, writes)
+        started(tree, epochs, requires, None, writes)
     }
 
     fn three_epochs_tree() -> PlanTree<Atom> {
@@ -3085,7 +3143,7 @@ mod tests {
                 vec![(4, file("/b"))],
                 vec![(5, file("/c"))],
             ];
-            Run::start::<Failure>(tree(), epochs, requires(&[(4, 2), (5, 4)]), None, writes)
+            started(tree(), epochs, requires(&[(4, 2), (5, 4)]), None, writes)
         };
         let found = |atom| match atom {
             4 => cannot_probe_yet(4),
@@ -3343,12 +3401,11 @@ mod tests {
             )]))
         };
         let epochs = || vec![vec![(2, file("/a")), (3, file("/b"))]];
-        let preview = Run::start(conf(), epochs(), requires(&[]), None, Writes::Off);
+        let preview = started(conf(), epochs(), requires(&[]), None, Writes::Off);
         let change_set = change_set_of(&stepped_to_its_end(preview, |atom| probed(atom, absent())));
 
         let approved = Approved::of(&change_set, &conf(), None).expect("its atoms");
-        let (mut run, _) =
-            Run::start::<Failure>(conf(), epochs(), requires(&[]), None, held_to(approved));
+        let (mut run, _) = started(conf(), epochs(), requires(&[]), None, held_to(approved));
         step(&mut run, probed(2, present()));
         assert_eq!(
             step(&mut run, probed(3, absent()))
@@ -3479,7 +3536,7 @@ mod tests {
             vec![(5, file("/c")), (7, file("/d"))],
         ];
         let requires = requires(&[(4, 2), (5, 4), (7, 2)]);
-        Run::start(tree, epochs, requires, None, writes)
+        started(tree, epochs, requires, None, writes)
     }
 
     /// The epoch a run stopped at as not as approved, and the differences
@@ -3627,7 +3684,7 @@ mod tests {
     fn a_change_set_of_another_plan_is_refused() {
         let plan = |items: Vec<PlanTree<Resource>>| atoms(plain_branch(items));
         let change_set_of_plan = |tree: PlanTree<Atom>, epochs| {
-            let preview = Run::start(tree, epochs, requires(&[]), None, Writes::Off);
+            let preview = started(tree, epochs, requires(&[]), None, Writes::Off);
             change_set_of(&stepped_to_its_end(preview, |atom| probed(atom, absent())))
         };
         let a = || item("a", vec![handler_op()], &["/a"]);
@@ -3678,7 +3735,7 @@ mod tests {
             vec![(2, file("/a")), (4, file("/b"))],
             vec![(6, file("/c"))],
         ];
-        Run::start(
+        started(
             handlers_tree(),
             epochs,
             requires(&[(6, 2)]),
@@ -3854,8 +3911,7 @@ mod tests {
         let requires = requires(&[(3, 2)]);
         let names = ["file:/first".parse().expect("a key")];
         let cover = select(&tree, &requires, &names).expect("the key names an atom");
-        let (mut run, _) =
-            Run::start::<Failure>(tree, epochs, requires, Some(cover), Writes::Asked);
+        let (mut run, _) = started(tree, epochs, requires, Some(cover), Writes::Asked);
 
         let asked = step(&mut run, probed(2, absent()));
         assert_eq!(
@@ -3878,7 +3934,7 @@ mod tests {
 
     #[test]
     fn a_run_of_no_epochs_ends_at_its_start_with_no_change() {
-        let (_, opening) = Run::start::<Failure>(
+        let (_, opening) = started(
             atoms(plain_branch(vec![])),
             vec![],
             requires(&[]),
