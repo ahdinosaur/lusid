@@ -70,8 +70,9 @@ pub enum ConfigError {
     #[error("the config path cannot be spelled one way: {0}")]
     ConfigPath(#[source] DotDotAfterSymlink),
 
-    /// A machine's `plan` leads outside the project, or through a `..`
-    /// that follows a symlink, so the file has no name in the project.
+    /// A machine's `plan` is absolute, names the project's directory, leads
+    /// outside the project, or leads through a `..` that follows a
+    /// symlink, so the file has no name in the project.
     #[error(
         "machine {machine_id:?}: the plan {plan:?} is no plan file of the project at {project:?}: {source}"
     )]
@@ -289,7 +290,15 @@ impl Config {
     /// alone. A `plan` that leads outside the project names no plan file,
     /// nor does one whose `..` follows a symlink, where the text and the
     /// disk part ways.
+    ///
+    /// An absolute `plan` names none either, though it may lie in the
+    /// project here: it reads in one checkout, and in this one only by the
+    /// spelling of the project's path that `--config` or the working
+    /// directory gave.
     fn plan_name(config_path: &Path, plan: &Path) -> Result<PlanId, PlanNameError> {
+        if plan.is_absolute() {
+            return Err(PlanNameError::Absolute);
+        }
         let root = config_path.parent().unwrap_or(config_path);
         PlanId::within(root, &root.join(plan))
     }
@@ -325,10 +334,6 @@ mod tests {
         assert_eq!(named("./plan.lusid"), Ok("plan.lusid".into()));
         assert_eq!(named("./plans/./web.lusid"), Ok("plans/web.lusid".into()));
         assert_eq!(named("plans/../web.lusid"), Ok("web.lusid".into()));
-        assert_eq!(
-            named("/project/plans/web.lusid"),
-            Ok("plans/web.lusid".into())
-        );
     }
 
     #[test]
@@ -337,8 +342,27 @@ mod tests {
         let named = |plan: &str| Config::plan_name(config, Path::new(plan));
         let outside = Err(PlanNameError::OutsideProject);
         assert_eq!(named("../shared/web.lusid"), outside);
-        assert_eq!(named("/elsewhere/./web.lusid"), outside);
         assert_eq!(named("plans/../../project-2/web.lusid"), outside);
+    }
+
+    #[test]
+    fn an_absolute_plan_has_no_name_wherever_it_leads() {
+        // `lusid.toml` names one checkout by an absolute path, and the
+        // project through a symlink by another spelling of it.
+        let config = Path::new("/project/lusid.toml");
+        let named = |plan: &str| Config::plan_name(config, Path::new(plan));
+        let absolute = Err(PlanNameError::Absolute);
+        assert_eq!(named("/project/plans/web.lusid"), absolute);
+        assert_eq!(named("/elsewhere/./web.lusid"), absolute);
+    }
+
+    #[test]
+    fn a_plan_that_names_the_project_directory_names_no_file() {
+        let config = Path::new("/project/lusid.toml");
+        let named = |plan: &str| Config::plan_name(config, Path::new(plan));
+        let no_file = Err(PlanNameError::ProjectDirectory);
+        assert_eq!(named("."), no_file);
+        assert_eq!(named(""), no_file);
     }
 
     #[test]

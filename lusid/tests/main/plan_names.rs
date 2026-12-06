@@ -365,3 +365,51 @@ fn a_plan_outside_the_project_is_refused_by_name() {
         error.message
     );
 }
+
+/// Have `project`'s machine take the plan `plan`, and hold that a preview
+/// is refused before any worker starts, with the machine named and `why`.
+fn assert_plan_refused(project: &ScratchProject, plan: &str, why: &str) {
+    project.plan_at(plan);
+    let run = project.lusid(&["preview", MACHINE, "--json"]);
+    assert_eq!(run.code, Some(1), "{run}");
+    assert_eq!(run.stdout, "", "{run}");
+    let refusal = format!(
+        r#"machine "scratch": the plan {plan:?} is no plan file of the project at {:?}: {why}"#,
+        project.project_dir()
+    );
+    assert!(run.stderr.contains(&refusal), "{run}");
+}
+
+#[test]
+fn an_absolute_plan_is_refused_by_name_wherever_it_leads() {
+    // A file of the project among them: the project is another directory in
+    // the next checkout, and through a symlink in this one.
+    let project = ScratchProject::new();
+    project.write_plan(&directory_plan(&project.target()));
+    let inside = project.project_dir().join(PLAN_NAME);
+    assert_plan_refused(
+        &project,
+        &inside.to_string_lossy(),
+        "it is an absolute path",
+    );
+
+    let project = ScratchProject::new();
+    project.write_plan(&directory_plan(&project.target()));
+    let outside = project.keep("outside.lusid", &directory_plan(&project.target()));
+    assert_plan_refused(
+        &project,
+        &outside.to_string_lossy(),
+        "it is an absolute path",
+    );
+}
+
+#[test]
+fn a_plan_that_names_the_project_directory_is_refused_as_naming_no_file() {
+    let project = ScratchProject::new();
+    project.write_plan(&directory_plan(&project.target()));
+    assert_plan_refused(
+        &project,
+        ".",
+        "it names the project's own directory, and no file",
+    );
+}

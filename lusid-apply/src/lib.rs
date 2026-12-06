@@ -223,7 +223,8 @@ pub enum PlanInProjectError {
     #[error("the root cannot be spelled one way: {0}")]
     Root(#[source] DotDotAfterSymlink),
 
-    /// The plan is outside the root, or a `..` of it follows a symlink.
+    /// The plan is outside the root or is the root itself, or a `..` of it
+    /// follows a symlink.
     #[error("the plan {plan:?} is no plan file of the project at {root:?}: {source}")]
     Plan {
         plan: PathBuf,

@@ -50,8 +50,11 @@ pub enum PlanNameError {
     /// a ".." in it follows the symlink "{symlink}", so its text and the disk lead to different files
     DotDotAfterSymlink { symlink: String },
 
-    /// it is an absolute path, where a module is written relative to the plan file that calls it
-    AbsoluteModule,
+    /// it names the project's own directory, and no file
+    ProjectDirectory,
+
+    /// it is an absolute path, where a path is written relative to the file that names it
+    Absolute,
 }
 
 impl PlanNameError {
@@ -71,11 +74,12 @@ impl PlanId {
     /// one way here, by its text ([`resolve_by_text`]).
     ///
     /// A location outside the project has no name, and neither has one
-    /// whose `..` follows a symlink.
+    /// whose `..` follows a symlink, nor the project's directory itself.
     pub fn within(root: &Path, location: &Path) -> Result<Self, PlanNameError> {
         let location =
             resolve_by_text(location).map_err(|error| PlanNameError::dot_dot(root, error))?;
         match location.strip_prefix(root) {
+            Ok(name) if name.as_os_str().is_empty() => Err(PlanNameError::ProjectDirectory),
             Ok(name) if name.file_name().is_some() => Ok(PlanId::Path(name.to_path_buf())),
             _ => Err(PlanNameError::OutsideProject),
         }
@@ -92,7 +96,7 @@ impl PlanId {
     /// path would name the file by one way in and nothing by the next.
     pub fn join(&self, root: &Path, module: &str) -> Result<PlanId, PlanNameError> {
         if Path::new(module).is_absolute() {
-            return Err(PlanNameError::AbsoluteModule);
+            return Err(PlanNameError::Absolute);
         }
         match self {
             PlanId::Path(_) => Self::within(root, &relative(&self.location(root), module)),
@@ -261,8 +265,13 @@ mod tests {
         assert_eq!(named("/project", "/elsewhere/plan.lusid"), outside);
         assert_eq!(named("/project", "/project/../shared/plan.lusid"), outside);
         assert_eq!(named("/project", "/projects/plan.lusid"), outside);
-        // The project's directory is no plan file.
-        assert_eq!(named("/project", "/project/plans/.."), outside);
+    }
+
+    #[test]
+    fn the_project_directory_is_no_plan_file() {
+        let no_file = Err(PlanNameError::ProjectDirectory);
+        assert_eq!(named("/project", "/project"), no_file);
+        assert_eq!(named("/project", "/project/plans/.."), no_file);
     }
 
     #[test]
@@ -283,11 +292,11 @@ mod tests {
         // another directory on the next machine.
         assert_eq!(
             joined("/project/shared/tools.lusid"),
-            Err(PlanNameError::AbsoluteModule)
+            Err(PlanNameError::Absolute)
         );
         assert_eq!(
             joined("/elsewhere/tools.lusid"),
-            Err(PlanNameError::AbsoluteModule)
+            Err(PlanNameError::Absolute)
         );
     }
 

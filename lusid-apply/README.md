@@ -151,7 +151,7 @@ The worker names a plan file by its location within `--root`, as `plans/web.lusi
 
 - A nested plan is named the same way: its `module` string resolved against the name of the file that calls it, by its text. `PlanId::join` in `plan/src/id.rs` does it.
 - Each `.` is dropped and each `..` taken out with the part before it, by the text alone (`resolve_by_text` in `params/src/spelling.rs`). A `..` that follows a symlink is refused, since the text and the disk part ways there: a plan error at the `module`.
-- A `module` that leads outside the root is a plan error at the `module` too, and so is one that is an absolute path.
+- A `module` that leads outside the root is a plan error at the `module` too, and so is one that names the root itself, or is an absolute path.
 - The worker sees a symlink only where its machine holds one. A dev or a remote run stages a copy with every symlink left out, so a `..` the local way refuses is taken out by the text there.
 - A relative `host-path` is spelled the same way, against the directory of the plan file that writes it. It may lead outside the root.
 
@@ -340,7 +340,7 @@ An apply asks before each epoch that has something to do, and `--yes` answers ea
 
 `--carry-on` has any run go to its end when stdout stops taking its lines: see [A run outlives its watcher](#a-run-outlives-its-watcher). `--staged` names the directory that was staged for the run alone, which the run removes at its end: see [What was staged for a run](#what-was-staged-for-a-run). A path that is no run's directory in the stage beside the worker is refused, with exit 2 and no stream.
 
-`--root` is the project's directory as this machine holds it, and `--plan` is a plan file in it. A `--plan` that lies outside the root is refused as a command line that does not read: with exit 2 and no stream.
+`--root` is the project's directory as this machine holds it, and `--plan` is a plan file in it. A `--plan` that lies outside the root, or names the root itself, is refused as a command line that does not read: with exit 2 and no stream.
 
 `--list-runs` and `--show-run` read [the records](#the-record) of this machine's runs, and run no plan. Each takes `--log` and no argument that says something of a plan or of a run: one is refused beside either. `--show-run` takes `--from` and `--follow` too, and each of those is refused without it. With `--follow` and no `--from` it takes `--answers`. Stdout is then the listing, or the record's lines, and no stream of the start's own.
 

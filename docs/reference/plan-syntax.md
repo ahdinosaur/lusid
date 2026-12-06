@@ -127,7 +127,7 @@ Every atom has a path, which says where it is declared: the ids of the plan call
 
 A nested plan's path is resolved by its text alone: each `.` is dropped, and each `..` is taken out with the part before it. So `./../shared/tools.lusid`, written in `plans/web.lusid`, is the project's `shared/tools.lusid`, and that is the file's name: what an error and the tree call it, on every machine.
 
-- **A plan file lies in the project**, the directory that holds `lusid.toml`. A `module` that leads outside it is an error at the `module`.
+- **A plan file lies in the project**, the directory that holds `lusid.toml`. A `module` that leads outside it is an error at the `module`, and so is one that names the project's own directory.
 - **A nested plan's path is relative.** An absolute path is an error at the `module`, wherever it leads: the project is another directory on the next machine.
 - **A `..` that follows a symlink is an error at the `module`.** By the text it leads to the symlink's own directory, and on disk to the directory above where the symlink points. Name the file by a path that goes through no symlink before a `..`. A `dev` or a `remote` run copies no symlink to the machine, so there the path is read by its text and nothing is refused.
 - A relative `host-path`, as `source: "./files/motd"`, is resolved the same way against the directory of the plan file that writes it, and refuses the same `..`. It may lead outside the project, where a run in a dev VM or over SSH does not find it: [`check`](./cli.md#check) says what such a run is staged.
