@@ -591,8 +591,9 @@ async fn probe_state(
     Ok(PodmanComposeState::Present { config_hash })
 }
 
-/// Build the operation list for an `Up`. Optionally preceded by a
-/// down + marker-uninstall pair when `after_down_id` is `Some`. Used by
+/// Build the operation list for an `Up`: the up, then the marker install,
+/// which requires it. Where `after_down_id` is `Some`, the up requires that
+/// id too, which an operation the caller adds beside these must carry. Used by
 /// both `Up` and `Recreate` changes so the causality wiring lives in one
 /// place.
 fn up_ops(
@@ -634,10 +635,15 @@ fn up_ops(
     ops
 }
 
+/// The id of a down's teardown, which a recreate's up requires.
+const COMPOSE_DOWN_ID: &str = "compose_down";
+
 /// Build the operation list for a `Down`: marker uninstall, then project
-/// teardown. Causality IDs are scoped per atom by the `SubItemScope` that
-/// `map_plan_subitems` takes (see AGENTS.md), so the same IDs are reused by
-/// `recreate_ops` without collision.
+/// teardown, which requires the uninstall. The teardown carries
+/// [`COMPOSE_DOWN_ID`], which a recreate's up requires. Causality IDs are scoped
+/// per atom by the `SubItemScope` that `map_plan_subitems` takes (see
+/// AGENTS.md), so the same IDs are reused by `recreate_ops` without
+/// collision.
 ///
 /// Marker uninstall runs first so a half-failed down does not leave a
 /// marker pointing at a stale project.
@@ -651,14 +657,20 @@ fn down_ops(project: String, sudo: bool) -> Vec<CausalityTree<Operation>> {
             }),
         ),
         CausalityTree::leaf(
-            CausalityMeta::requires(vec!["compose_marker_uninstall".into()]),
+            CausalityMeta {
+                id: Some(COMPOSE_DOWN_ID.into()),
+                requires: vec!["compose_marker_uninstall".into()],
+                ..CausalityMeta::default()
+            },
             Operation::PodmanCompose(PodmanComposeOperation::Down { project, sudo }),
         ),
     ]
 }
 
-/// Build the operation list for a `Recreate`: tear down, then bring back
-/// up, with causality edges so the scheduler runs them in order.
+/// Build the operation list for a `Recreate`: the operations of a `Down`,
+/// then those of an `Up`, whose up requires the down's [`COMPOSE_DOWN_ID`].
+/// So the scheduler runs them in turn: marker uninstall, down, up, marker
+/// install.
 fn recreate_ops(
     project: String,
     files: Vec<SourceName>,
@@ -675,7 +687,7 @@ fn recreate_ops(
         env_file,
         config_hash,
         sudo,
-        Some("compose_down"),
+        Some(COMPOSE_DOWN_ID),
     );
     ops.extend(up);
     ops
@@ -824,6 +836,7 @@ impl PodmanComposeParams {
 
 #[cfg(test)]
 mod tests {
+    use lusid_causality::compute_epochs;
     use lusid_params::{ParamsContext, ParseParams};
 
     use super::*;
@@ -1240,8 +1253,11 @@ mod tests {
         assert_eq!(ops.len(), 2);
     }
 
+    /// The scheduler, not the list's order, decides what runs when: so the
+    /// operations are scheduled here by `compute_epochs`, as an apply orders
+    /// one atom's operations.
     #[test]
-    fn recreate_change_lowers_to_four_ops_in_order() {
+    fn a_recreate_s_operations_schedule_into_four_epochs_marker_uninstall_down_up_marker_install() {
         let change = PodmanComposeChange::Recreate {
             project: "app".into(),
             files: vec![SourceName::Outside("/c/a.yaml".into())],
@@ -1250,9 +1266,42 @@ mod tests {
             config_hash: "h".into(),
             sudo: false,
         };
-        let ops = PodmanCompose::operations(change);
-        // marker uninstall, down, up, marker install.
-        assert_eq!(ops.len(), 4);
+        let tree = CausalityTree::branch(
+            CausalityMeta::default(),
+            PodmanCompose::operations(change)
+                .into_iter()
+                .map(|op| op.map(Some))
+                .collect::<Vec<_>>(),
+        );
+        let epochs = compute_epochs(tree).expect("a recreate's operations have an order");
+        let names: Vec<Vec<&str>> = epochs
+            .iter()
+            .map(|epoch| {
+                epoch
+                    .iter()
+                    .map(|op| match op {
+                        Operation::PodmanCompose(PodmanComposeOperation::MarkerUninstall {
+                            ..
+                        }) => "marker uninstall",
+                        Operation::PodmanCompose(PodmanComposeOperation::Down { .. }) => "down",
+                        Operation::PodmanCompose(PodmanComposeOperation::Up { .. }) => "up",
+                        Operation::PodmanCompose(PodmanComposeOperation::MarkerInstall {
+                            ..
+                        }) => "marker install",
+                        other => panic!("not an operation of a compose project: {other:?}"),
+                    })
+                    .collect()
+            })
+            .collect();
+        assert_eq!(
+            names,
+            [
+                vec!["marker uninstall"],
+                vec!["down"],
+                vec!["up"],
+                vec!["marker install"],
+            ]
+        );
     }
 
     #[test]
