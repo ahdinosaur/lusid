@@ -13,7 +13,9 @@ use lusid_operation::{
         COMPOSE_CONFIG_HASH_LABEL, PodmanComposeOperation, marker_network_name,
     },
 };
-use lusid_params::{DeclaredParams, Kind, Param, ParseError, Shape, SourceName, StructFields};
+use lusid_params::{
+    DeclaredParams, Kind, Param, ParseError, QuotedValue, Shape, SourceName, StructFields,
+};
 use rimu::{Span, Spanned, Value};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -141,7 +143,7 @@ impl DeclaredParams for PodmanComposeParams {
                     return Err(Spanned::new(
                         ParseError::InvalidValue {
                             reason: "compose `files:` must contain at least one entry",
-                            got: Box::new(Value::List(vec![])),
+                            got: QuotedValue::new(Value::List(vec![])),
                         },
                         project_span,
                     ));
@@ -212,7 +214,7 @@ fn validate_project_name(value: &str, span: &Span) -> Result<(), Spanned<ParseEr
         Err(Spanned::new(
             ParseError::InvalidValue {
                 reason: "compose project name must match ^[a-z0-9][a-z0-9_-]{0,62}$ (lowercase letters, digits, `_`, `-`; ≤63 chars; cannot start with `-` or `_`)",
-                got: Box::new(Value::String(value.to_string())),
+                got: QuotedValue::new(Value::String(value.to_string())),
             },
             span.clone(),
         ))

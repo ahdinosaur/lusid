@@ -12,13 +12,16 @@ mod spelling;
 
 pub use crate::catalog::{DeclaredParams, Kind, Param, Shape, When};
 pub use crate::parse::{
-    Asked, How, ParseError, ParseParams, StructFields, parse_bool, parse_host_path, parse_list,
-    parse_number, parse_string, parse_target_path, parse_u32,
+    Asked, How, ParseError, ParseParams, QuotedValue, StructFields, parse_bool, parse_host_path,
+    parse_list, parse_number, parse_string, parse_target_path, parse_u32,
 };
 pub use crate::source::SourceName;
 pub use crate::spelling::{DotDotAfterSymlink, resolve_by_text};
 
-use std::path::{Path, PathBuf};
+use std::{
+    fmt,
+    path::{Path, PathBuf},
+};
 
 use displaydoc::Display;
 use indexmap::IndexMap;
@@ -151,13 +154,13 @@ pub enum ParamTypeFromRimuError {
     /// List type is missing required "item" property
     ListMissingItem,
 
-    /// Invalid "item" type in list: {0:?}
+    /// Invalid "item" type in list: {0}
     ListItem(Box<Spanned<ParamTypeFromRimuError>>),
 
     /// Object type is missing required "value" property
     ObjectMissingValue,
 
-    /// Invalid "value" type in object: {0:?}
+    /// Invalid "value" type in object: {0}
     ObjectValue(Box<Spanned<ParamTypeFromRimuError>>),
 }
 
@@ -234,7 +237,7 @@ pub enum ParamFieldFromRimuError {
     /// The "optional" property must be a boolean
     OptionalNotABoolean { span: Span },
 
-    /// Invalid field type: {0:?}
+    /// Invalid field type: {0}
     FieldType(#[from] ParamTypeFromRimuError),
 }
 
@@ -279,7 +282,7 @@ pub enum ParamTypesFromRimuError {
     /// Expected an object (struct) or a list (union) for parameter types
     NotAnObjectOrList,
 
-    /// Invalid struct entry for key "{key}": {error:?}
+    /// Invalid struct entry for key "{key}": {error}
     StructEntry {
         key: String,
         error: Box<Spanned<ParamFieldFromRimuError>>,
@@ -288,7 +291,7 @@ pub enum ParamTypesFromRimuError {
     /// Union item at index {index} is not an object
     UnionItemNotAnObject { index: usize, span: Span },
 
-    /// Invalid union item entry for key "{key}" at index {index}: {error:?}
+    /// Invalid union item entry for key "{key}" at index {index}: {error}
     UnionItemEntry {
         index: usize,
         key: String,
@@ -382,14 +385,14 @@ pub enum ValidateValueError {
         got_value: Box<Spanned<Value>>,
     },
 
-    /// Invalid list item at index {index}: {error:?}
+    /// Invalid list item at index {index}: {error}
     ListItem {
         index: usize,
         #[source]
         error: Box<ValidateValueError>,
     },
 
-    /// Invalid object entry for key "{key}": {error:?}
+    /// Invalid object entry for key "{key}": {error}
     ObjectEntry {
         key: String,
         #[source]
@@ -436,7 +439,7 @@ pub enum ParamValidationError {
         value: Box<Spanned<Value>>,
     },
 
-    /// Invalid parameter "{key}": {error:?}
+    /// Invalid parameter "{key}": {error}
     InvalidParam {
         key: String,
         error: Box<ValidateValueError>,
@@ -458,10 +461,22 @@ impl ParamValidationError {
     }
 }
 
-#[derive(Debug, Clone, Error, Display)]
-#[displaydoc("Parameters struct did not match all fields")]
+/// The errors of a struct's fields, each by its own message.
+#[derive(Debug, Clone, Error)]
 pub struct ParamsStructValidationError {
     errors: Vec<ParamValidationError>,
+}
+
+impl fmt::Display for ParamsStructValidationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (index, error) in self.errors.iter().enumerate() {
+            if index > 0 {
+                f.write_str(", ")?;
+            }
+            write!(f, "{error}")?;
+        }
+        Ok(())
+    }
 }
 
 impl ParamsStructValidationError {
@@ -482,10 +497,8 @@ pub enum ParamsValidationError {
     /// Parameter struct did not match all fields: {0}
     Struct(#[from] Box<ParamsStructValidationError>),
 
-    /// Parameter union did not match any case: {case_errors:?}
-    Union {
-        case_errors: Vec<ParamsStructValidationError>,
-    },
+    /// Parameter union did not match any case: {0}
+    Union(UnionCaseErrors),
 
     /// Parameter union type is empty
     EmptyUnion,
@@ -497,11 +510,30 @@ impl ParamsValidationError {
     pub fn span(&self) -> Option<Span> {
         match self {
             Self::Struct(error) => error.span(),
-            Self::Union { case_errors } => case_errors
+            Self::Union(case_errors) => case_errors
+                .0
                 .iter()
                 .find_map(ParamsStructValidationError::span),
             Self::ValuesWithoutTypes | Self::ValuesNotAnObject | Self::EmptyUnion => None,
         }
+    }
+}
+
+/// The errors of each case of a union that matched none, in the order the
+/// cases are declared.
+#[derive(Debug, Clone)]
+pub struct UnionCaseErrors(Vec<ParamsStructValidationError>);
+
+/// Each case by its index, then its errors.
+impl fmt::Display for UnionCaseErrors {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (index, error) in self.0.iter().enumerate() {
+            if index > 0 {
+                f.write_str("; ")?;
+            }
+            write!(f, "case at index {index}: {error}")?;
+        }
+        Ok(())
     }
 }
 
@@ -758,7 +790,7 @@ pub fn validate(
                 }
             }
 
-            Err(ParamsValidationError::Union { case_errors })
+            Err(ParamsValidationError::Union(UnionCaseErrors(case_errors)))
         }
     }
 }

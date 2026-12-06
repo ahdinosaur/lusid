@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use lusid_cmd::{Command, CommandError};
 use lusid_ctx::Context;
-use lusid_params::{ParamsContext, ParseError, ParseParams, SourceName, StructFields};
+use lusid_params::{ParamsContext, ParseError, ParseParams, QuotedValue, SourceName, StructFields};
 use rimu::{Span, Spanned, Value};
 use serde::{Deserialize, Serialize};
 use std::{fmt::Display, path::Path, pin::Pin};
@@ -406,7 +406,7 @@ where
         return Err(Spanned::new(
             ParseError::InvalidValue {
                 reason: "compose `files:` must contain at least one entry",
-                got: Box::new(Value::List(vec![])),
+                got: QuotedValue::new(Value::List(vec![])),
             },
             project_span,
         ));
@@ -435,7 +435,7 @@ fn check_project_name(value: &str, span: &Span) -> Result<(), Spanned<ParseError
         Err(Spanned::new(
             ParseError::InvalidValue {
                 reason: "compose project name must match ^[a-z0-9][a-z0-9_-]{0,62}$ (lowercase letters, digits, `_`, `-`; ≤63 chars; cannot start with `-` or `_`)",
-                got: Box::new(Value::String(value.to_string())),
+                got: QuotedValue::new(Value::String(value.to_string())),
             },
             span.clone(),
         ))

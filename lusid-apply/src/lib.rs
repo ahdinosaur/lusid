@@ -2717,10 +2717,16 @@ mod tests {
             Self { dir }
         }
 
-        /// Plan `plan.lusid` with no parameters, and return the kind of the
-        /// error in the final event of the run that the plan's error ends.
-        /// The system is a fixed one, which no plan here reads.
+        /// The kind of the error in the final event, as [`Self::failed`]
+        /// gives it.
         async fn failed_kind(&self) -> RunErrorKind {
+            self.failed().await.kind
+        }
+
+        /// Plan `plan.lusid` with no parameters, and return the error in the
+        /// final event of the run that the plan's error ends. The system is
+        /// a fixed one, which no plan here reads.
+        async fn failed(&self) -> RunError {
             let plan_id = PlanId::Path(PathBuf::from("plan.lusid"));
             let system = System {
                 hostname: Hostname::from("scratch".to_string()),
@@ -2748,9 +2754,39 @@ mod tests {
                 read_plan_source,
                 &Redactor::empty(),
             ) {
-                RunEnding::Failed { error } => error.kind,
+                RunEnding::Failed { error } => error,
                 other => panic!("a plan error fails the run, got {other:?}"),
             }
+        }
+
+        /// The message of the error the plan ends its run on, held to read
+        /// as sentences on one line: no Rust debug form of a value, an error
+        /// or a span is in it, no location on this machine and no control
+        /// character.
+        async fn failed_message(&self) -> String {
+            let message = self.failed().await.message;
+            assert!(!message.contains(char::is_control), "{message:?}");
+            let dir = self.dir.path().to_str().expect("a scratch path is UTF-8");
+            assert!(!message.contains(dir), "{message}");
+            for debug_form in [
+                "Spanned",
+                "inner:",
+                "span:",
+                "Some(",
+                "Box(",
+                "String(",
+                "Number(",
+                "List [",
+                "Object {",
+                "Compiler(",
+                "Lexer(",
+                "Simple",
+                "Error {",
+                "Error(",
+            ] {
+                assert!(!message.contains(debug_form), "{debug_form}: {message}");
+            }
+            message
         }
     }
 
@@ -2955,6 +2991,129 @@ setup: (params, system) =>
         assert_eq!(source_position(source, 10), position(3, 1));
         assert_eq!(source_position(source, 99), position(3, 2), "past the end");
         assert_eq!(source_position("", 0), position(1, 1));
+    }
+
+    /// A plan file that does not parse is said in rimu's words for it: its
+    /// message, then the sentence of each label, with no debug form of
+    /// rimu's error and no span. Line 4 holds a second `=>`, where rimu
+    /// expects the line's end, which its label writes as a newline.
+    #[tokio::test]
+    async fn a_parse_error_s_message_holds_rimu_s_sentence_for_it() {
+        let plan = r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) => =>
+  - 1
+"#;
+        let plans = ScratchPlans::new(&[("plan.lusid", plan)]);
+        let message = plans.failed_message().await;
+        assert!(
+            message.contains("Compiler: Unexpected token: "),
+            "{message}"
+        );
+        assert!(message.contains(r"found '=>' expected '\n'"), "{message}");
+    }
+
+    /// A params schema whose list type names an unknown item type: the
+    /// error wraps four others, and each is said by its own message.
+    #[tokio::test]
+    async fn a_schema_error_says_each_error_it_wraps_by_its_own_message() {
+        let plan = r#"name: "scratch"
+version: "0.1.0"
+
+params:
+  paths:
+    type: "list"
+    item:
+      type: "nope"
+
+setup: (params, system) => []
+"#;
+        let plans = ScratchPlans::new(&[("plan.lusid", plan)]);
+        let message = plans.failed_message().await;
+        assert!(
+            message.contains(
+                "Invalid plan params: Invalid struct entry for key \"paths\": \
+                 Invalid field type: Invalid \"item\" type in list: \
+                 Unknown parameter type: nope"
+            ),
+            "{message}"
+        );
+    }
+
+    /// A nested plan handed a list whose item is not of the type its schema
+    /// declares: the error wraps two others, each said by its own message.
+    #[tokio::test]
+    async fn a_validation_error_says_each_error_it_wraps_by_its_own_message() {
+        let root = r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "nested.lusid"
+    id: "nested"
+    params:
+      paths: ["/srv", 3]
+"#;
+        let nested = r#"name: "nested"
+version: "0.1.0"
+
+params:
+  paths:
+    type: "list"
+    item:
+      type: "target-path"
+
+setup: (params, system) => []
+"#;
+        let plans = ScratchPlans::new(&[("plan.lusid", root), ("nested.lusid", nested)]);
+        let message = plans.failed_message().await;
+        assert!(
+            message.contains(
+                "Invalid parameter \"paths\": Invalid list item at index 1: \
+                 Value does not match expected type"
+            ),
+            "{message}"
+        );
+    }
+
+    /// A nested plan handed parameters that no case of its union takes:
+    /// the error says each case's errors.
+    #[tokio::test]
+    async fn a_union_that_matches_no_case_says_each_case_s_errors() {
+        let root = r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "nested.lusid"
+    id: "nested"
+    params:
+      package: 3
+"#;
+        let nested = r#"name: "nested"
+version: "0.1.0"
+
+params:
+  - packages:
+      type: "list"
+      item:
+        type: "string"
+  - package:
+      type: "string"
+
+setup: (params, system) => []
+"#;
+        let plans = ScratchPlans::new(&[("plan.lusid", root), ("nested.lusid", nested)]);
+        let message = plans.failed_message().await;
+        assert!(
+            message.contains(
+                "Parameter union did not match any case: \
+                 case at index 0: Missing required parameter \"packages\", \
+                 Unknown parameter \"package\"; \
+                 case at index 1: Invalid parameter \"package\": \
+                 Value does not match expected type"
+            ),
+            "{message}"
+        );
     }
 
     fn file_resource(path: &str) -> Resource {

@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use lusid_cmd::{Command as RunCommand, CommandError as RunCommandError};
 use lusid_ctx::Context;
-use lusid_params::{ParamsContext, ParseError, ParseParams, StructFields};
+use lusid_params::{ParamsContext, ParseError, ParseParams, QuotedValue, StructFields};
 use rimu::{Spanned, Value};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, fmt::Display, pin::Pin, str::FromStr};
@@ -59,7 +59,7 @@ fn parse_executor(value: Spanned<Value>) -> Result<CommandExecutor, Spanned<Pars
         return Err(Spanned::new(
             ParseError::TypeMismatch {
                 expected: "string (\"shell\" or \"direct\")",
-                got: Box::new(inner),
+                got: QuotedValue::new(inner),
             },
             span,
         ));
@@ -70,7 +70,7 @@ fn parse_executor(value: Spanned<Value>) -> Result<CommandExecutor, Spanned<Pars
         _ => Err(Spanned::new(
             ParseError::UnknownDiscriminator {
                 key: "executor",
-                got: Box::new(Value::String(got)),
+                got: QuotedValue::new(Value::String(got)),
                 expected: vec!["shell", "direct"],
             },
             span,

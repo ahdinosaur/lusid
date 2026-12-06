@@ -455,15 +455,15 @@ pub struct Plan {
 pub enum PlanFromRimuError {
     /// Expected an object for plan
     NotAnObject,
-    /// Invalid plan name: {0:?}
+    /// Invalid plan name: {0}
     Name(Spanned<NameFromRimuError>),
-    /// Invalid plan version: {0:?}
+    /// Invalid plan version: {0}
     Version(Spanned<VersionFromRimuError>),
-    /// Invalid plan params: {0:?}
+    /// Invalid plan params: {0}
     Params(Spanned<ParamTypesFromRimuError>),
     /// Missing property: "setup"
     SetupMissing,
-    /// "setup" is not a function: {0:?}
+    /// "setup" is not a function: {0}
     SetupNotAFunction(Spanned<SetupFunctionFromRimuError>),
 }
 

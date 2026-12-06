@@ -13,8 +13,8 @@ use lusid_operation::{
     },
 };
 use lusid_params::{
-    DeclaredParams, Kind, Param, ParseError, Shape, SourceName, StructFields, parse_list,
-    parse_string,
+    DeclaredParams, Kind, Param, ParseError, QuotedValue, Shape, SourceName, StructFields,
+    parse_list, parse_string,
 };
 use rimu::{Span, Spanned, Value};
 use serde::{Deserialize, Serialize};
@@ -99,7 +99,7 @@ fn parse_entry_name(value: Spanned<Value>) -> Result<String, Spanned<ParseError>
         Err(Spanned::new(
             ParseError::InvalidValue {
                 reason: "an entry name must be a single path component: not empty, not `.` or `..`, and with no `/` or NUL byte",
-                got: Box::new(Value::String(name)),
+                got: QuotedValue::new(Value::String(name)),
             },
             span,
         ))

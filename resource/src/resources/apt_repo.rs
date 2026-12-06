@@ -11,7 +11,8 @@ use lusid_operation::{
     operations::{apt_repo::AptRepoOperation, file::FilePath},
 };
 use lusid_params::{
-    DeclaredParams, Kind, Param, ParseError, Shape, StructFields, parse_list, parse_string,
+    DeclaredParams, Kind, Param, ParseError, QuotedValue, Shape, StructFields, parse_list,
+    parse_string,
 };
 use rimu::{Spanned, Value};
 use serde::{Deserialize, Serialize};
@@ -187,7 +188,7 @@ fn parse_components(
         Spanned::new(
             ParseError::InvalidValue {
                 reason,
-                got: Box::new(Value::String(got.inner().join(" "))),
+                got: QuotedValue::new(Value::String(got.inner().join(" "))),
             },
             got.span(),
         )
@@ -233,7 +234,7 @@ fn parse_fingerprint(value: Spanned<Value>) -> Result<Fingerprint, Spanned<Parse
         Spanned::new(
             ParseError::InvalidValue {
                 reason: "a key fingerprint is 40 hex digits, or 64 for a version 6 key, with spaces allowed between groups",
-                got: Box::new(Value::String(text)),
+                got: QuotedValue::new(Value::String(text)),
             },
             span,
         )
@@ -249,7 +250,7 @@ fn parse_fingerprints(value: Spanned<Value>) -> Result<Vec<Fingerprint>, Spanned
         return Err(Spanned::new(
             ParseError::InvalidValue {
                 reason: "`key_fingerprints` needs at least one fingerprint: leave the field out to trust the key as downloaded",
-                got: Box::new(Value::List(Vec::new())),
+                got: QuotedValue::new(Value::List(Vec::new())),
             },
             span,
         ));

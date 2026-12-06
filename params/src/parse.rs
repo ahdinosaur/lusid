@@ -39,7 +39,10 @@
 //! attach the field's span where the field-level error originated, not the
 //! enclosing struct.
 
-use std::path::{Path, PathBuf};
+use std::{
+    fmt,
+    path::{Path, PathBuf},
+};
 
 use displaydoc::Display;
 use indexmap::IndexMap;
@@ -48,13 +51,66 @@ use thiserror::Error;
 
 use crate::{ParamsContext, SourceName, innermost_span, spelling::resolve_by_text};
 
+/// A value an error quotes back, written as a plan writes it: a string or a
+/// path in quotes, a list and an object with their items, and no span.
+#[derive(Debug, Clone)]
+pub struct QuotedValue(Box<Value>);
+
+impl QuotedValue {
+    /// The value, to be quoted back as it is.
+    pub fn new(value: Value) -> Self {
+        Self(Box::new(value))
+    }
+}
+
+impl fmt::Display for QuotedValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write_quoted(&self.0, f)
+    }
+}
+
+fn write_quoted(value: &Value, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match value {
+        Value::String(string) => write!(f, "{string:?}"),
+        // Note(cc): a host path is held as rimu resolved it, under the plan
+        // file's directory on the worker's machine, so this writes that
+        // location and not the source's name in the project.
+        Value::HostPath(path) => write!(f, "{:?}", path.display().to_string()),
+        Value::TargetPath(path) => write!(f, "{:?}", path.as_str()),
+        Value::List(items) => {
+            f.write_str("[")?;
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    f.write_str(", ")?;
+                }
+                write_quoted(item.inner(), f)?;
+            }
+            f.write_str("]")
+        }
+        Value::Object(entries) => {
+            f.write_str("{")?;
+            for (index, (key, item)) in entries.iter().enumerate() {
+                if index > 0 {
+                    f.write_str(", ")?;
+                }
+                write!(f, "{key:?}: ")?;
+                write_quoted(item.inner(), f)?;
+            }
+            f.write_str("}")
+        }
+        Value::Null | Value::Boolean(_) | Value::Number(_) | Value::Function(_) => {
+            write!(f, "{value}")
+        }
+    }
+}
+
 /// Failures while parsing a Rimu value into a typed Rust value.
 #[derive(Debug, Clone, Error, Display)]
 pub enum ParseError {
-    /// Expected {expected}, got value {got:?}
+    /// Expected {expected}, got value {got}
     TypeMismatch {
         expected: &'static str,
-        got: Box<Value>,
+        got: QuotedValue,
     },
 
     /// Number {value} is not a non-negative integer that fits in u32
@@ -96,17 +152,17 @@ pub enum ParseError {
     /// Unknown field "{key}"
     UnknownField { key: String, value: Box<Value> },
 
-    /// Discriminator field "{key}" had unexpected value {got:?}; expected one of: {expected:?}
+    /// Discriminator field "{key}" had unexpected value {got}; expected one of: {expected:?}
     UnknownDiscriminator {
         key: &'static str,
-        got: Box<Value>,
+        got: QuotedValue,
         expected: Vec<&'static str>,
     },
 
-    /// Value {got:?} is invalid: {reason}
+    /// Value {got} is invalid: {reason}
     InvalidValue {
         reason: &'static str,
-        got: Box<Value>,
+        got: QuotedValue,
     },
 }
 
@@ -210,7 +266,7 @@ impl StructFields {
             other => Err(Spanned::new(
                 ParseError::TypeMismatch {
                     expected: "object",
-                    got: Box::new(other),
+                    got: QuotedValue::new(other),
                 },
                 span,
             )),
@@ -316,7 +372,7 @@ impl StructFields {
                 Spanned::new(
                     ParseError::TypeMismatch {
                         expected: "string discriminator",
-                        got: Box::new(inner),
+                        got: QuotedValue::new(inner),
                     },
                     span,
                 ),
@@ -327,7 +383,7 @@ impl StructFields {
             None => Err(Spanned::new(
                 ParseError::UnknownDiscriminator {
                     key,
-                    got: Box::new(Value::String(got)),
+                    got: QuotedValue::new(Value::String(got)),
                     expected: expected.to_vec(),
                 },
                 span,
@@ -473,7 +529,7 @@ pub fn parse_string(value: Spanned<Value>) -> Result<String, Spanned<ParseError>
         other => Err(Spanned::new(
             ParseError::TypeMismatch {
                 expected: "string",
-                got: Box::new(other),
+                got: QuotedValue::new(other),
             },
             span,
         )),
@@ -488,7 +544,7 @@ pub fn parse_bool(value: Spanned<Value>) -> Result<bool, Spanned<ParseError>> {
         other => Err(Spanned::new(
             ParseError::TypeMismatch {
                 expected: "boolean",
-                got: Box::new(other),
+                got: QuotedValue::new(other),
             },
             span,
         )),
@@ -503,7 +559,7 @@ pub fn parse_number(value: Spanned<Value>) -> Result<Number, Spanned<ParseError>
         other => Err(Spanned::new(
             ParseError::TypeMismatch {
                 expected: "number",
-                got: Box::new(other),
+                got: QuotedValue::new(other),
             },
             span,
         )),
@@ -569,7 +625,7 @@ pub fn parse_host_path(value: Spanned<Value>) -> Result<PathBuf, Spanned<ParseEr
             return Err(Spanned::new(
                 ParseError::TypeMismatch {
                     expected: "host-path or relative string",
-                    got: Box::new(other),
+                    got: QuotedValue::new(other),
                 },
                 span,
             ));
@@ -623,7 +679,7 @@ pub fn parse_target_path(value: Spanned<Value>) -> Result<String, Spanned<ParseE
             return Err(Spanned::new(
                 ParseError::TypeMismatch {
                     expected: "target-path or absolute string",
-                    got: Box::new(other),
+                    got: QuotedValue::new(other),
                 },
                 span,
             ));
@@ -671,7 +727,7 @@ where
         return Err(Spanned::new(
             ParseError::TypeMismatch {
                 expected: "list",
-                got: Box::new(value),
+                got: QuotedValue::new(value),
             },
             span,
         ));
@@ -707,6 +763,32 @@ mod tests {
 
     fn empty_span() -> Span {
         Span::new(SourceId::empty(), 0, 0)
+    }
+
+    /// A value an error quotes back is written as a plan writes it, nested
+    /// or not, with no variant's name and no span: its items' spans hold
+    /// the plan file's location on the worker's machine.
+    #[test]
+    fn a_value_an_error_quotes_back_is_written_as_a_plan_writes_it() {
+        let at = |value| Spanned::new(value, span("/root/project/plan.lusid"));
+        let object = rimu::ValueObject::from_iter([
+            ("on".to_string(), at(Value::Boolean(true))),
+            ("to".to_string(), at(Value::Null)),
+        ]);
+        let value = Value::List(vec![
+            at(Value::String("a \"b\"".into())),
+            at(Value::Number(3.into())),
+            at(Value::Object(object)),
+            at(Value::List(vec![])),
+        ]);
+        let error = ParseError::TypeMismatch {
+            expected: "string",
+            got: QuotedValue::new(value),
+        };
+        assert_eq!(
+            error.to_string(),
+            r#"Expected string, got value ["a \"b\"", 3, {"on": true, "to": null}, []]"#,
+        );
     }
 
     #[test]
