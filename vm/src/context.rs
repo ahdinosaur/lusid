@@ -1,14 +1,12 @@
-use lusid_ctx::{Context as BaseContext, ContextError as BaseContextError};
 use thiserror::Error;
 
+use lusid_ctx::{Context as BaseContext, ContextError as BaseContextError};
+use lusid_http::HttpClient;
+
 use crate::paths::{ExecutablePaths, ExecutablePathsError, Paths};
-use lusid_http::{HttpClient, HttpError};
 
 #[derive(Error, Debug)]
 pub enum ContextError {
-    #[error(transparent)]
-    Http(#[from] HttpError),
-
     #[error(transparent)]
     Context(#[from] BaseContextError),
 

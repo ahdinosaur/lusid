@@ -5,6 +5,10 @@ edition = "2024"
 
 [dependencies]
 lusid-fs = { path = "../fs", version = "0.2" }
+# The reader of the machine's CA certificates, and the store that counts the
+# ones it can use, as reqwest's TLS stack uses them on Linux.
+rustls = { version = "0.23.40", default-features = false, features = ["std"] }
+rustls-native-certs = "0.8.3"
 reqwest = { version = "0.13.3", default-features = false, features = ["rustls", "brotli", "gzip", "stream", "http2", "charset"] }
 thiserror.workspace = true
 tokio.workspace = true

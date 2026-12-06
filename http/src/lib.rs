@@ -3,9 +3,14 @@
 //! Wraps `reqwest` with sensible defaults (gzip/brotli, read timeout) and exposes
 //! a streaming `download_file` that writes through a `.tmp` sidecar and renames on
 //! success - so partial downloads never appear as completed files.
+//!
+//! The client is built at its first use, since building it reads the machine's
+//! CA certificates and fails where there are none: a run that fetches nothing
+//! then needs none.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
 use lusid_fs::{self as fs, FsError};
 use reqwest::Client;
@@ -19,6 +24,14 @@ const REQUEST_TIMEOUT_SEC: u64 = 10;
 pub enum HttpError {
     #[error("Failed to build HTTP client: {0}")]
     BuildClient(#[source] reqwest::Error),
+
+    /// The TLS stack found no certificate to trust a server by, so the
+    /// client could not be built. Installing the machine's CA certificates
+    /// mends it.
+    #[error(
+        "Failed to build HTTP client: this machine has no CA certificates. Install them, as the package `ca-certificates` on Debian"
+    )]
+    NoCaCertificates(#[source] reqwest::Error),
 
     #[error("HTTP request error: {0}")]
     Request(#[source] reqwest::Error),
@@ -36,26 +49,31 @@ pub enum HttpError {
     Fs(#[from] FsError),
 }
 
-#[derive(Debug, Clone)]
+/// A client that is built at its first use. Its clones share the one client.
+#[derive(Debug, Clone, Default)]
 pub struct HttpClient {
-    client: Client,
+    client: Arc<OnceLock<Client>>,
 }
 
 impl HttpClient {
-    pub fn new() -> Result<Self, HttpError> {
-        let client = Client::builder()
-            .read_timeout(std::time::Duration::from_secs(REQUEST_TIMEOUT_SEC))
-            .gzip(true)
-            .brotli(true)
-            .build()
-            .map_err(HttpError::BuildClient)?;
-        Ok(HttpClient { client })
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The client, built now if it was not yet.
+    fn client(&self) -> Result<&Client, HttpError> {
+        if let Some(client) = self.client.get() {
+            return Ok(client);
+        }
+        let client = build_client()?;
+        // Two first uses at once each build one, and the first kept wins.
+        Ok(self.client.get_or_init(|| client))
     }
 
     #[allow(dead_code)]
     pub async fn get_file_size(&self, url: &str) -> Result<Option<u64>, HttpError> {
         let resp = self
-            .client
+            .client()?
             .head(url)
             .send()
             .await
@@ -94,7 +112,7 @@ impl HttpClient {
         }
 
         let resp = self
-            .client
+            .client()?
             .get(url)
             .send()
             .await
@@ -125,7 +143,7 @@ impl HttpClient {
 
     #[allow(dead_code)]
     pub async fn download_content(&self, url: &str) -> Result<String, HttpError> {
-        self.client
+        self.client()?
             .get(url)
             .send()
             .await
@@ -134,6 +152,29 @@ impl HttpClient {
             .await
             .map_err(HttpError::Request)
     }
+}
+
+fn build_client() -> Result<Client, HttpError> {
+    Client::builder()
+        .read_timeout(std::time::Duration::from_secs(REQUEST_TIMEOUT_SEC))
+        .gzip(true)
+        .brotli(true)
+        .build()
+        .map_err(|error| match found_no_ca_certificates() {
+            true => HttpError::NoCaCertificates(error),
+            false => HttpError::BuildClient(error),
+        })
+}
+
+/// Whether the machine holds no CA certificate the TLS stack can use, as
+/// rustls-platform-verifier decides it on Linux: the certificates the reader
+/// finds, counted where they parse. reqwest's own message is "builder error",
+/// and the cause beneath it is a message to match on, so the machine is asked
+/// again instead.
+fn found_no_ca_certificates() -> bool {
+    let found = rustls_native_certs::load_native_certs();
+    let (added, _ignored) = rustls::RootCertStore::empty().add_parsable_certificates(found.certs);
+    added == 0
 }
 
 // Produce "<orig_ext>.<added>" if an extension exists, otherwise "added".
@@ -178,7 +219,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("file");
 
-        let client = HttpClient::new().unwrap();
+        let client = HttpClient::new();
         client
             .download_file(&serve_once("200 OK", "the file"), &path)
             .await
@@ -193,7 +234,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("file");
 
-        let client = HttpClient::new().unwrap();
+        let client = HttpClient::new();
         let result = client
             .download_file(
                 &serve_once("404 Not Found", "<html>no such file</html>"),

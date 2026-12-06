@@ -93,6 +93,14 @@ If you want to apply plans inside a local VM, install QEMU and the image-buildin
 
 You don't need these to apply to a real machine you already own, without `--dev`.
 
+## On a target machine
+
+The worker fetches one thing itself, an `apt-repo` item's `key_url`, and needs the machine's CA certificates for it. A plan with no such item runs on a machine with none. Without them, that fetch fails and says the machine has no CA certificates. A program a plan runs, as `git` or `apt`, reads the certificates on its own terms. Install them, as on Debian:
+
+```sh
+sudo apt install ca-certificates
+```
+
 ## Verify
 
 ```sh

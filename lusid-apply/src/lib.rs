@@ -1164,7 +1164,7 @@ async fn run(
     };
     let listener = heard.map(Listener::start).transpose()?;
 
-    let mut ctx = Context::with_paths(&root_path, paths)?;
+    let mut ctx = Context::with_paths(&root_path, paths);
     let mut store = Store::new(ctx.paths().cache_dir());
     let system = System::get().await?;
 

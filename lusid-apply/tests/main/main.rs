@@ -2,6 +2,7 @@
 //! file here is a module of it.
 
 mod approved;
+mod certificates;
 mod final_event;
 mod harness;
 mod held;

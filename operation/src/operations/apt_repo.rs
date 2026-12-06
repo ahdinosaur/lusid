@@ -265,7 +265,7 @@ mod tests {
             dir.join("runtime"),
             dir.join("state"),
         );
-        Context::with_paths(dir, paths).unwrap()
+        Context::with_paths(dir, paths)
     }
 
     #[tokio::test]

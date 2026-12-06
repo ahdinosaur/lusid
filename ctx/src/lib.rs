@@ -9,7 +9,7 @@ mod paths;
 
 use std::path::{Path, PathBuf};
 
-use lusid_http::{HttpClient, HttpError};
+use lusid_http::HttpClient;
 use lusid_secrets::Secrets;
 use thiserror::Error;
 
@@ -19,9 +19,6 @@ pub use crate::paths::{Paths, PathsError};
 pub enum ContextError {
     #[error(transparent)]
     Paths(#[from] PathsError),
-
-    #[error(transparent)]
-    Http(#[from] HttpError),
 }
 
 /// Runtime context for a lusid invocation - plan root, XDG paths, HTTP client,
@@ -36,19 +33,18 @@ pub struct Context {
 
 impl Context {
     pub fn create(root: &Path) -> Result<Self, ContextError> {
-        Self::with_paths(root, Paths::create()?)
+        Ok(Self::with_paths(root, Paths::create()?))
     }
 
     /// A context over directories the caller picks, where the user's own
     /// must stay untouched: a test of an operation that stages a file.
-    pub fn with_paths(root: &Path, paths: Paths) -> Result<Self, ContextError> {
-        let http = HttpClient::new()?;
-        Ok(Self {
+    pub fn with_paths(root: &Path, paths: Paths) -> Self {
+        Self {
             root: root.to_path_buf(),
             paths,
-            http,
+            http: HttpClient::new(),
             secrets: Secrets::empty(),
-        })
+        }
     }
 
     pub fn root(&self) -> &Path {

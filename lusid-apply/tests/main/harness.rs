@@ -834,6 +834,22 @@ pub(crate) fn run_worker_without_user(dir: &Path, plan: &str, args: &[&str]) -> 
     read_run(wait_on(command, &[]))
 }
 
+/// Run the built worker as [`run_worker`] does, on a machine with no CA
+/// certificates, and its stdin closed, to its end. The TLS stack reads its
+/// certificates from the file `SSL_CERT_FILE` names where it is set, and
+/// that is an empty file here. Panics as [`run_worker`] does.
+pub(crate) fn run_worker_with_no_ca_certificates(dir: &Path, plan: &str, args: &[&str]) -> Run {
+    let root = dir.join("project");
+    fs::create_dir_all(&root).expect("create the scratch project");
+    let plan_path = root.join("plan.lusid");
+    fs::write(&plan_path, plan).expect("write the plan file");
+    let certificates = dir.join("no-ca-certificates.pem");
+    fs::write(&certificates, "").expect("write the empty certificates file");
+    let mut command = worker_command(dir, &root, &plan_path, args, Stdio::piped());
+    command.env("SSL_CERT_FILE", &certificates);
+    read_run(wait_on(command, &[]))
+}
+
 /// Run the built worker over the plan file at `plan_path` in the project
 /// at `root`, each as its command line names it, with `args` after them
 /// and its stdin closed, to its end. Panics as [`run_worker`] does.
