@@ -319,10 +319,11 @@ impl Job<'_> {
     /// the arguments that say where the worker's secrets are, which each
     /// way in gives its own. `change_set` is where the way staged the file
     /// of [`change_set_file`](Self::change_set_file), as the worker's
-    /// machine names it. `staged` is the directory the way staged for
-    /// this run alone, which holds all of those, and `None` for a way that
-    /// stages no such directory: the worker is told it as `--staged`, and
-    /// removes it at the run's end, since the way may be gone by then.
+    /// machine names it. `staged` is the name of the directory the way
+    /// staged for this run alone, which holds all of those, and `None` for
+    /// a way that stages no such directory: the worker is told the name as
+    /// `--staged`, builds the path itself, and removes the directory at the
+    /// run's end, since the way may be gone by then.
     ///
     /// An apply held to a change set that the way staged nowhere is
     /// refused: its worker would be started with no approval, and ask.
@@ -560,9 +561,9 @@ pub(crate) trait Way {
 ///
 /// TODO(cc): a `start` that fails gives nothing back, so its session stays
 /// open, and the change set the local way staged stays in lusid's cache,
-/// named for its process. The dev and the remote way remove the directory
-/// they staged for the run themselves where their start fails, since no
-/// worker began that would.
+/// named for its process. The dev and the remote way let the directory
+/// they staged for the run go where their start fails, so that what held
+/// it removes it, since no worker began that would.
 pub(crate) async fn run_worker<W, Out>(
     mut way: W,
     label: &str,
@@ -635,7 +636,7 @@ pub(crate) async fn start_here(command: &WorkerCommand) -> Result<Worker, AppErr
 pub(crate) type Ran = (Option<u32>, String, String);
 
 /// The connection the dev and the remote way reach their machine over.
-/// Every step either takes on its machine is one of these four, so a
+/// Every step either takes on its machine is one of these five, so a
 /// stand-in for the session sees them all.
 pub(crate) trait Session {
     /// Run a short **one-shot** command to its end, where the caller wants
@@ -653,6 +654,15 @@ pub(crate) trait Session {
 
     /// Start the worker, through the machine's shell.
     async fn start(&mut self, command: &WorkerCommand) -> Result<Worker, AppError>;
+
+    /// Start the worker's file as what holds a run's directory for this
+    /// start, through the machine's shell: a process of this session,
+    /// which makes the directory, says so on its stdout
+    /// ([`lusid_apply::held_line`]), and holds the directory until its
+    /// stdin ends. It ends then, and its stdin ends
+    /// when the session closes, whoever closes it. So a start that is
+    /// ended leaves a directory nobody holds, and takes no step for it.
+    async fn hold(&mut self, command: &WorkerCommand) -> Result<Worker, AppError>;
 
     /// Close the session. It cannot fail the run, so it logs what goes
     /// wrong.
@@ -694,6 +704,12 @@ impl Session for Ssh {
         })
     }
 
+    /// Started as the worker is: one more channel of the session, whose
+    /// stdin the server ends when the session goes.
+    async fn hold(&mut self, command: &WorkerCommand) -> Result<Worker, AppError> {
+        self.start(command).await
+    }
+
     async fn close(&mut self) {
         if let Err(err) = self.disconnect().await {
             tracing::debug!(?err, "ssh disconnect failed");
@@ -712,8 +728,9 @@ pub(crate) mod stand_in {
 
     /// What a stand-in session was asked for, in order, each step a line:
     /// `run <command>`, `put <what> at <where>`, `put that failed at
-    /// <where>`, `start <command line>`, `the worker ended` and `close`. A test keeps a handle to it, since
-    /// the session moves into the way under test.
+    /// <where>`, `hold <command line>`, `the holder let go`, `start
+    /// <command line>`, `the worker ended` and `close`. A test keeps a
+    /// handle to it, since the session moves into the way under test.
     #[derive(Debug, Clone, Default)]
     pub(crate) struct Steps(Arc<Mutex<Vec<String>>>);
 
@@ -730,7 +747,10 @@ pub(crate) mod stand_in {
 
     /// A session that records each step it is asked for and reaches no
     /// machine. Its worker writes `stream` on its stdout and ends as `end`
-    /// says.
+    /// says. What holds a run's directory for a start says that it is
+    /// held, and ends once its stdin has ended, which is recorded as `the holder let
+    /// go` where the way waits on that end: a session that closes ends it
+    /// too, with no step of the way's.
     pub(crate) struct StandIn {
         steps: Steps,
         stream: String,
@@ -765,7 +785,9 @@ pub(crate) mod stand_in {
         }
 
         /// The same session, where a short command that holds `text` exits
-        /// 1 and writes `refused` on its stderr. Every other one exits 0.
+        /// 1 and writes `refused` on its stderr, and so does what holds a
+        /// run's directory where its command line holds `text`, with
+        /// nothing on its stdout. Every other one exits 0.
         pub fn refusing(mut self, text: &'static str) -> Self {
             self.refuses = Some(text);
             self
@@ -845,6 +867,37 @@ pub(crate) mod stand_in {
                 ended: Box::pin(async move {
                     steps.push("the worker ended".to_owned());
                     Ok(end)
+                }),
+                process: None,
+            })
+        }
+
+        async fn hold(&mut self, command: &WorkerCommand) -> Result<Worker, AppError> {
+            let line = command.shell_line();
+            self.steps.push(format!("hold {line}"));
+            if self.refuses.is_some_and(|text| line.contains(text)) {
+                return Ok(Worker {
+                    stdin: Box::pin(tokio::io::sink()),
+                    stdout: Box::pin(tokio::io::empty()),
+                    stderr: Box::pin(Cursor::new(b"refused".to_vec())),
+                    ended: Box::pin(async { Ok(WorkerEnd::Channel(Some(1))) }),
+                    process: None,
+                });
+            }
+            // The holder's stdin, and the end the holder reads it from.
+            let (stdin, mut read) = tokio::io::duplex(64);
+            let steps = self.steps.clone();
+            // The name is the word after the flag, the command's last.
+            let name = line.rsplit(' ').next().unwrap_or_default();
+            let held = format!("{}\n", lusid_apply::held_line(name));
+            Ok(Worker {
+                stdin: Box::pin(stdin),
+                stdout: Box::pin(Cursor::new(held.into_bytes())),
+                stderr: Box::pin(tokio::io::empty()),
+                ended: Box::pin(async move {
+                    let _ = tokio::io::copy(&mut read, &mut tokio::io::sink()).await;
+                    steps.push("the holder let go".to_owned());
+                    Ok(WorkerEnd::Channel(Some(0)))
                 }),
                 process: None,
             })

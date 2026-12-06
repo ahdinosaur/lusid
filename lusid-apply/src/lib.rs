@@ -88,7 +88,7 @@ use crate::record::Record;
 pub use crate::record::{RECORDS_KEPT, RecordError};
 use crate::run::{Effect, Ending, Input, Probe, Run, Writes};
 pub use crate::session::{OwnSessionError, own_session};
-pub use crate::staged::{Staged, StagedError, staged_for};
+pub use crate::staged::{Holder, Staged, StagedError, held_line, staged_for};
 
 mod answers;
 mod approval;

@@ -95,9 +95,9 @@ That's it. On apply, lusid decrypts `secrets/api_token.age`, writes the plaintex
 - **On the operator's filesystem:** never (except briefly via `lusid secrets edit`).
 - **On the wire to dev/remote targets:** never. Bundles are re-encrypted to the destination's key alone before being SFTP'd.
 - **Staged on a dev or a remote target:** as ciphertext, for one run. lusid puts the re-encrypted bundles in a directory of that run's own ([the CLI reference](../reference/cli.md#what-a-run-in-a-dev-vm-or-over-ssh-is-staged) says where), and in a dev VM the VM's own key beside them, which reads them.
-  - The run's worker removes that directory at the run's end, however the run ended, with lusid there or not. lusid removes nothing a run's worker began in.
+  - The run's worker removes that directory at the run's end, however the run ended, with lusid there or not. lusid removes nothing of a run's.
   - A run that was killed removes nothing, and the next run to start on the machine removes what was staged for it.
-  - A start that failed before its worker began removes its own directory. Where lusid was ended in the middle of a start, by a signal too, the directory stays, the ciphertext in it, until a person removes it.
+  - A start that failed before its worker began removes its own directory. Where lusid was ended in the middle of a start, by a signal too, the directory is removed once lusid's connection to the machine has closed, the ciphertext with it. Where what held the directory on the machine was killed too, the next run to start there removes it.
 - **On the target:** at the `path` you declared, with the mode you set (default `0o600`).
 - **In RAM during apply:** wrapped in a zeroising container, lifespan = one atomic write.
 - **In the record of a run:** only where the run's stream holds it. The worker keeps every run's stream in a file on the machine it runs on, which only the user it ran as can read ([the CLI reference](../reference/cli.md#the-record-of-a-run) says where). A record is no more redacted than the stream:

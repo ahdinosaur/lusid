@@ -83,7 +83,7 @@ use nix::{
     unistd::Pid,
 };
 use thiserror::Error;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::change_set::ChangeSetFileError;
@@ -93,8 +93,8 @@ use crate::embedded::EmbeddedError;
 use crate::leave::{EXIT_LEFT_RUN, LeftRun, NameTap, Watched, Watching};
 use crate::mcp::McpError;
 use crate::reach::{
-    Approval, CHANGE_SET_FILE, Job, Mode, Session, Way, WayIn, Worker, run_worker, staged_secrets,
-    start_here, way_in,
+    Approval, CHANGE_SET_FILE, Job, Mode, Session, Way, WayIn, Worker, WorkerCommand, run_worker,
+    staged_secrets, start_here, way_in,
 };
 use crate::tui::{
     Canceling, PassedOn, Screen, TuiError, collect, is_tty_stdout, keep, listed_ending,
@@ -540,8 +540,10 @@ pub enum AppError {
     #[error("failed to bootstrap /var/lib/lusid on target (exit {exit:?}): {stderr}")]
     BootstrapRemoteDir { exit: Option<u32>, stderr: String },
 
-    /// The directory a run's files are staged in could not be made on the
-    /// machine, under a name no other run's has. Nothing was staged.
+    /// The directory a run's files are staged in could not be made and
+    /// held on the machine, under a name no other run's has. Nothing was
+    /// staged. `stderr` is the log of the worker's file, which was started
+    /// to hold the directory.
     #[error(
         "failed to make the directory staged for this run, {dir}, on the machine \
          (exit {exit:?}): {stderr}"
@@ -1914,6 +1916,11 @@ const REMOTE_STAGE: &str = "/var/lib/lusid/stage";
 /// from a run in flight, and the run removes the whole directory at its
 /// end.
 struct RunStage {
+    /// The one name of the run's directory in the stage, which names the
+    /// one start. The worker and what holds the directory for the start
+    /// are each told this, and never a path.
+    name: String,
+
     /// The run's directory on the worker's machine.
     dir: String,
 }
@@ -1925,6 +1932,7 @@ impl RunStage {
     fn of(worker: &str, start: &str) -> Self {
         let dir = lusid_apply::staged_for(Path::new(worker), start);
         Self {
+            name: start.to_owned(),
             dir: dir.to_string_lossy().into_owned(),
         }
     }
@@ -1945,49 +1953,109 @@ impl RunStage {
         format!("{}/identity", self.dir)
     }
 
-    /// Make the directory, and refuse one that is there: a name another
-    /// start holds. So what two runs stage never lies under one name.
-    async fn make<S: Session>(&self, session: &mut S) -> Result<(), AppError> {
-        let runs = Path::new(&self.dir)
-            .parent()
-            .expect("a run's directory lies in the stage")
-            .to_string_lossy();
-        let make = format!(
-            "mkdir -p {} && mkdir -m 0700 {}",
-            shell_words::quote(&runs),
-            shell_words::quote(&self.dir)
-        );
-        let (exit, _, stderr) = session.run(&make).await?;
-        if exit != Some(0) {
-            return Err(AppError::MakeRunStage {
+    /// Have the directory made on the machine and held for this start, by
+    /// the worker's file at `worker`, started as the session's own user
+    /// ([`Session::hold`]), and return once it says the directory is made.
+    /// A name that is taken is refused there, so what two runs stage never
+    /// lies under one name.
+    ///
+    /// The lock that process holds is what says the directory is a
+    /// start's: a run that begins on the machine removes each directory
+    /// nobody holds. So nothing is staged before this returns.
+    async fn hold<S: Session>(&self, session: &mut S, worker: &str) -> Result<HeldStage, AppError> {
+        let command =
+            WorkerCommand::new(worker, vec!["--hold-staged".to_owned(), self.name.clone()]);
+        let Worker {
+            mut stdin,
+            stdout,
+            mut stderr,
+            ended,
+            process: _,
+        } = session.hold(&command).await?;
+        let mut said = String::new();
+        let read = BufReader::new(stdout).read_line(&mut said).await;
+        if read.is_ok() && said.trim_end() == lusid_apply::held_line(&self.name) {
+            return Ok(HeldStage {
                 dir: self.dir.clone(),
-                exit,
+                stdin,
                 stderr,
+                ended,
             });
         }
-        Ok(())
+        // The holder made no directory, and says why on its stderr as it
+        // ends. One that has not ended reads the end of its stdin here.
+        let _ = stdin.shutdown().await;
+        let exit = match ended.await {
+            Ok(WorkerEnd::Channel(exit)) => exit,
+            Ok(WorkerEnd::Status(status)) => {
+                status.code().and_then(|code| u32::try_from(code).ok())
+            }
+            Err(err) => {
+                tracing::debug!(
+                    ?err,
+                    "how what holds a run's directory ended cannot be read"
+                );
+                None
+            }
+        };
+        let mut why = String::new();
+        let _ = stderr.read_to_string(&mut why).await;
+        Err(AppError::MakeRunStage {
+            dir: self.dir.clone(),
+            exit,
+            stderr: why.trim_end().to_owned(),
+        })
     }
+}
 
-    /// Remove the directory, after a start that made it and then failed
-    /// before its worker began: no worker is there to give it back, and no
-    /// later run takes a directory no worker began in for a killed run's.
-    /// It cannot fail the run, whose error is the start's, so it logs what
-    /// goes wrong.
-    async fn remove<S: Session>(&self, session: &mut S) {
-        let remove = format!("rm -rf {}", shell_words::quote(&self.dir));
-        match session.run(&remove).await {
-            Ok((Some(0), _, _)) => {}
-            Ok((exit, _, stderr)) => tracing::warn!(
-                ?exit,
-                stderr,
-                dir = self.dir,
-                "what a failed start staged for its run could not be removed"
-            ),
-            Err(err) => tracing::warn!(
+/// A run's directory, held for this start by a process of the way's
+/// session on the run's machine ([`RunStage::hold`]). The process lets the
+/// directory go when its stdin ends: when this start says so
+/// ([`let_go`](Self::let_go)), or when the session closes, however it
+/// closes. It then removes the directory, unless the run's worker has taken
+/// it. So a way keeps this for as long as its session is open, and takes
+/// no step for a start that is ended.
+struct HeldStage {
+    /// The run's directory on the worker's machine.
+    dir: String,
+
+    /// The holder's stdin, whose end tells it to let go.
+    stdin: Pin<Box<dyn AsyncWrite + Send>>,
+
+    /// The holder's log, which says why where it could not remove the
+    /// directory.
+    stderr: Pin<Box<dyn AsyncRead + Send>>,
+
+    /// Resolves once the holder has ended.
+    ended: Pin<Box<dyn Future<Output = Result<WorkerEnd, TuiError>> + Send>>,
+}
+
+impl HeldStage {
+    /// Let the directory go at once, after a start that made it and then
+    /// failed before its worker began: no worker is there to give it back,
+    /// so what held it removes it, and this returns once that has ended.
+    /// It does not wait on the session's close, which a failed start may
+    /// not reach. It cannot fail the run, whose error is the start's, so
+    /// it logs what goes wrong: the next run to begin on the machine then
+    /// removes the directory.
+    async fn let_go(mut self) {
+        if let Err(err) = self.stdin.shutdown().await {
+            tracing::warn!(
                 ?err,
                 dir = self.dir,
-                "what a failed start staged for its run could not be removed"
-            ),
+                "what holds a failed start's directory could not be told to let it go"
+            );
+        }
+        let end = self.ended.await;
+        if !matches!(end, Ok(WorkerEnd::Channel(Some(0)))) {
+            let mut said = String::new();
+            let _ = self.stderr.read_to_string(&mut said).await;
+            tracing::warn!(
+                ?end,
+                said = said.trim_end(),
+                dir = self.dir,
+                "what a failed start staged for its run may not have been removed"
+            );
         }
     }
 }
@@ -2084,6 +2152,7 @@ where
             }
         }),
         tag: start_tag(),
+        held: None,
         watched: watched.clone(),
     };
     watched_over_a_session(way, &label, renderer, reads, follows, &watched).await
@@ -2126,7 +2195,8 @@ where
 /// The worker owns the run: it is started with `--carry-on`, and told
 /// what was staged for it, which it removes at the run's end. So the way
 /// clears nothing, before the run or after it, and a start takes nothing
-/// from a run in flight on the target. It gives back the session.
+/// from a run in flight on the target. It gives back the session, and with
+/// it the hold on the run's directory ([`HeldStage`]).
 ///
 /// For a read of the records it puts the worker and stages nothing else.
 struct RemoteWay<'a, S> {
@@ -2146,6 +2216,10 @@ struct RemoteWay<'a, S> {
     /// What names this one start: the files it puts beside the worker's
     /// path, and the directory it stages for the run ([`start_tag`]).
     tag: String,
+
+    /// The run's directory, held for this start from its making to the
+    /// session's close. `None` until the worker is started.
+    held: Option<HeldStage>,
 
     /// What this process knows of the run it watches.
     watched: Arc<Watched>,
@@ -2207,25 +2281,32 @@ impl<S: Session> Way for RemoteWay<'_, S> {
             return self.session.start(&command).await;
         }
 
-        // 3. Make the directory of this run's own, which every later step
-        //    stages into. No step clears or writes over what another run
-        //    staged: that run may be in flight, and reads it. A start that
-        //    fails from here on removes its own directory, since no worker
-        //    began that would.
-        stage.make(&mut self.session).await?;
+        // 3. Have the directory of this run's own made and held, as the
+        //    SSH user, who stages into it. Every later step stages there.
+        //    No step clears or writes over what another run staged: that
+        //    run may be in flight, and reads it. A start that fails from
+        //    here on lets its directory go, so that what held it removes
+        //    it: no worker began that would.
+        let held = stage.hold(&mut self.session, &guest_apply_path).await?;
         match self.stage_and_start(&stage, &guest_apply_path).await {
-            Ok(worker) => Ok(worker),
+            Ok(worker) => {
+                self.held = Some(held);
+                Ok(worker)
+            }
             Err(error) => {
-                stage.remove(&mut self.session).await;
+                held.let_go().await;
                 Err(error)
             }
         }
     }
 
     /// The session alone: what was staged for the run is the run's to
-    /// give back, and its worker may still be reading it.
+    /// give back, and its worker may still be reading it. The close ends
+    /// what held the run's directory for this start, which removes the
+    /// directory where no worker took it.
     async fn give_back(&mut self) {
         self.session.close().await;
+        self.held = None;
     }
 }
 
@@ -2276,7 +2357,7 @@ impl<S: Session> RemoteWay<'_, S> {
         }
 
         // 7. Build the worker's command. The worker owns the run, and is
-        //    told what was staged for it.
+        //    told what was staged for it, by the directory's name.
         let secrets = if forward_secrets {
             staged_secrets("/etc/ssh/ssh_host_ed25519_key", &guest_secrets_dir)
         } else {
@@ -2289,7 +2370,7 @@ impl<S: Session> RemoteWay<'_, S> {
                 &guest_project,
                 secrets,
                 change_set.as_deref(),
-                Some(&stage.dir),
+                Some(&stage.name),
             )?
             .carrying_on();
         if !remote.is_root() {
@@ -2517,7 +2598,7 @@ async fn wait_for_vm_ready<S: Session>(
 ///
 /// Two starts of one process never share a word. Two processes share one
 /// only with one id, at one nanosecond, and then the second start's
-/// directory is refused as it is made ([`RunStage::make`]).
+/// directory is refused as it is made ([`RunStage::hold`]).
 fn start_tag() -> String {
     static STARTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     // A clock set before 1970 still gives a time: how far before.
@@ -2718,6 +2799,7 @@ where
             &vm_keypair,
         )),
         tag: start_tag(),
+        held: None,
         watched: watched.clone(),
     };
     watched_over_a_session(way, &label, renderer, reads, follows, &watched).await
@@ -2734,8 +2816,9 @@ where
 ///
 /// The worker owns the run, as the remote way's does: it is started with
 /// `--carry-on` and told what was staged for it, which it removes at the
-/// run's end. The way gives back the session. For a read of the records it
-/// puts the worker and stages nothing else.
+/// run's end. The way gives back the session, and with it the hold on the
+/// run's directory ([`HeldStage`]). For a read of the records it puts the
+/// worker and stages nothing else.
 struct DevWay<'a, S> {
     session: S,
 
@@ -2755,6 +2838,10 @@ struct DevWay<'a, S> {
     /// What names this one start: the file it puts beside the worker's
     /// path, and the directory it stages for the run ([`start_tag`]).
     tag: String,
+
+    /// The run's directory, held for this start from its making to the
+    /// session's close. `None` until the worker is started.
+    held: Option<HeldStage>,
 
     /// What this process knows of the run it watches.
     watched: Arc<Watched>,
@@ -2781,14 +2868,18 @@ impl<S: Session> Way for DevWay<'_, S> {
             return self.session.start(&command).await;
         }
 
-        // The directory of this run's own, which every later step stages
-        // into: a run in flight in the VM reads what was staged for it.
-        // A start that fails from here on removes it again.
-        stage.make(&mut self.session).await?;
+        // The directory of this run's own, made and held, which every
+        // later step stages into: a run in flight in the VM reads what was
+        // staged for it. A start that fails from here on lets it go, so
+        // that what held it removes it.
+        let held = stage.hold(&mut self.session, &guest_apply_path).await?;
         match self.stage_and_start(&stage, &guest_apply_path).await {
-            Ok(worker) => Ok(worker),
+            Ok(worker) => {
+                self.held = Some(held);
+                Ok(worker)
+            }
             Err(error) => {
-                stage.remove(&mut self.session).await;
+                held.let_go().await;
                 Err(error)
             }
         }
@@ -2796,9 +2887,11 @@ impl<S: Session> Way for DevWay<'_, S> {
 
     /// The session alone, whether the run failed or not, so a failed run
     /// leaves no session open. What was staged for the run is the run's to
-    /// give back.
+    /// give back. The close ends what held the run's directory for this
+    /// start, which removes the directory where no worker took it.
     async fn give_back(&mut self) {
         self.session.close().await;
+        self.held = None;
     }
 }
 
@@ -2849,7 +2942,8 @@ impl<S: Session> DevWay<'_, S> {
             secrets = staged_secrets(&guest_identity_path, &guest_secrets_dir);
         }
 
-        // The worker owns the run, and is told what was staged for it.
+        // The worker owns the run, and is told what was staged for it, by
+        // the directory's name.
         let command = self
             .job
             .command(
@@ -2857,7 +2951,7 @@ impl<S: Session> DevWay<'_, S> {
                 &guest_project,
                 secrets,
                 change_set.as_deref(),
-                Some(&stage.dir),
+                Some(&stage.name),
             )?
             .carrying_on();
 
@@ -3305,6 +3399,7 @@ mod tests {
             worker: b"worker",
             secrets: Box::pin(async move { Ok(secrets) }),
             tag: "t".to_owned(),
+            held: None,
             watched: Watched::of("web"),
         }
     }
@@ -3320,6 +3415,7 @@ mod tests {
             worker: b"worker",
             secrets: Box::pin(async move { Ok(secrets) }),
             tag: "t".to_owned(),
+            held: None,
             watched: Watched::in_the_dev_vm_of("web"),
         }
     }
@@ -3598,14 +3694,13 @@ mod tests {
     /// The directory the dev way stages for a run of the start `t`.
     const DEV_RUN: &str = "/home/debian/stage/runs/t";
 
-    /// The step the remote way makes the directory of its run by, which
-    /// fails where the name is taken.
-    const REMOTE_MAKES_ITS_RUN: &str =
-        "run mkdir -p /var/lib/lusid/stage/runs && mkdir -m 0700 /var/lib/lusid/stage/runs/t";
+    /// The step the remote way has the directory of its run made and held
+    /// by, as the SSH user and with no `sudo`, which fails where the name
+    /// is taken: the worker's file is told the directory's one name.
+    const REMOTE_HOLDS_ITS_RUN: &str = "hold /var/lib/lusid/lusid-apply --hold-staged t";
 
-    /// The step the dev way makes the directory of its run by.
-    const DEV_MAKES_ITS_RUN: &str =
-        "run mkdir -p /home/debian/stage/runs && mkdir -m 0700 /home/debian/stage/runs/t";
+    /// The step the dev way has the directory of its run made and held by.
+    const DEV_HOLDS_ITS_RUN: &str = "hold /home/debian/lusid-apply --hold-staged t";
 
     /// What a remote run as a user other than root takes first: lusid's
     /// directory root's, and the stage that user's alone. It makes no
@@ -3679,12 +3774,12 @@ mod tests {
                 BOOTSTRAP_AS_DEPLOY.to_owned(),
                 DEPLOY_PUTS_THE_WORKER[0].to_owned(),
                 DEPLOY_PUTS_THE_WORKER[1].to_owned(),
-                REMOTE_MAKES_ITS_RUN.to_owned(),
+                REMOTE_HOLDS_ITS_RUN.to_owned(),
                 format!(r#"put "sealed" at {REMOTE_RUN}/secrets/api_token.age, mode 600"#),
                 format!("put the directory /project/plans at {REMOTE_RUN}/project/plans"),
                 format!("put {json:?} at {REMOTE_RUN}/change-set.json, mode 600"),
                 format!(
-                    r#"start sudo -n /var/lib/lusid/lusid-apply --root {REMOTE_RUN}/project --plan {REMOTE_RUN}/project/plans/web.lusid --log info --guest-mode --identity /etc/ssh/ssh_host_ed25519_key --secrets-dir {REMOTE_RUN}/secrets --change-set {REMOTE_RUN}/change-set.json --change-set-name preview.jsonl --params '{{"greeting":"it'\''s on"}}' --staged {REMOTE_RUN} --carry-on"#
+                    r#"start sudo -n /var/lib/lusid/lusid-apply --root {REMOTE_RUN}/project --plan {REMOTE_RUN}/project/plans/web.lusid --log info --guest-mode --identity /etc/ssh/ssh_host_ed25519_key --secrets-dir {REMOTE_RUN}/secrets --change-set {REMOTE_RUN}/change-set.json --change-set-name preview.jsonl --params '{{"greeting":"it'\''s on"}}' --staged t --carry-on"#
                 ),
                 "the worker ended".to_owned(),
                 "close".to_owned(),
@@ -3711,12 +3806,12 @@ mod tests {
                 BOOTSTRAP_AS_ROOT.to_owned(),
                 ROOT_PUTS_THE_WORKER[0].to_owned(),
                 ROOT_PUTS_THE_WORKER[1].to_owned(),
-                REMOTE_MAKES_ITS_RUN.to_owned(),
+                REMOTE_HOLDS_ITS_RUN.to_owned(),
                 format!("put the directory /project/plans at {REMOTE_RUN}/project/plans"),
                 format!(
                     "start /var/lib/lusid/lusid-apply --root {REMOTE_RUN}/project \
                      --plan {REMOTE_RUN}/project/plans/web.lusid --log info --parse-only \
-                     --staged {REMOTE_RUN} --carry-on"
+                     --staged t --carry-on"
                 ),
                 "the worker ended".to_owned(),
                 "close".to_owned(),
@@ -3743,7 +3838,7 @@ mod tests {
                 "run cloud-init status --wait".to_owned(),
                 DEV_PUTS_THE_WORKER[0].to_owned(),
                 DEV_PUTS_THE_WORKER[1].to_owned(),
-                DEV_MAKES_ITS_RUN.to_owned(),
+                DEV_HOLDS_ITS_RUN.to_owned(),
                 format!("put the directory /project/plans at {DEV_RUN}/project/plans"),
                 format!(r#"put "the vm's key" at {DEV_RUN}/identity, mode 600"#),
                 format!(r#"put "sealed" at {DEV_RUN}/secrets/api_token.age"#),
@@ -3751,7 +3846,7 @@ mod tests {
                     "start /home/debian/lusid-apply --root {DEV_RUN}/project \
                      --plan {DEV_RUN}/project/plans/web.lusid --log info --guest-mode \
                      --identity {DEV_RUN}/identity --secrets-dir {DEV_RUN}/secrets --yes \
-                     --staged {DEV_RUN} --carry-on"
+                     --staged t --carry-on"
                 ),
                 "the worker ended".to_owned(),
                 "close".to_owned(),
@@ -4005,7 +4100,7 @@ setup: (params, system) =>
                 format!(
                     "start /home/debian/lusid-apply --root {DEV_RUN}/project \
                      --plan {DEV_RUN}/project/plans/web.lusid --log info --preview \
-                     --staged {DEV_RUN} --carry-on"
+                     --staged t --carry-on"
                 ),
             ),
             (
@@ -4013,7 +4108,7 @@ setup: (params, system) =>
                 format!(
                     "start /var/lib/lusid/lusid-apply --root {REMOTE_RUN}/project \
                      --plan {REMOTE_RUN}/project/plans/web.lusid --log info --preview \
-                     --staged {REMOTE_RUN} --carry-on"
+                     --staged t --carry-on"
                 ),
             ),
         ];
@@ -4743,13 +4838,18 @@ setup: (params, system) =>
                 let line = steps.iter().find_map(|step| step.strip_prefix("start "));
                 let line = line.unwrap_or_else(|| panic!("{case}: {steps:?}"));
 
+                let holds = steps.iter().filter(|step| step.starts_with("hold "));
                 if reads {
                     assert!(!line.contains("--carry-on"), "{case}: {line}");
                     assert!(!line.contains("--staged"), "{case}: {line}");
                     assert!(!steps.iter().any(|step| step.contains(run)), "{case}");
+                    assert_eq!(holds.count(), 0, "{case}: {steps:?}");
                 } else {
-                    let owned = format!(" --staged {run} --carry-on");
-                    assert!(line.ends_with(&owned), "{case}: {line}");
+                    // The worker is told the directory's name, and reads
+                    // the project under the path that name gives.
+                    assert!(line.ends_with(" --staged t --carry-on"), "{case}: {line}");
+                    assert!(line.contains(&format!(" --root {run}/project ")), "{case}");
+                    assert_eq!(holds.count(), 1, "{case}: {steps:?}");
                 }
             }
         }
@@ -5006,14 +5106,14 @@ setup: (params, system) =>
                 "run cloud-init status --wait".to_owned(),
                 DEV_PUTS_THE_WORKER[0].to_owned(),
                 DEV_PUTS_THE_WORKER[1].to_owned(),
-                DEV_MAKES_ITS_RUN.to_owned(),
+                DEV_HOLDS_ITS_RUN.to_owned(),
                 format!("put the directory /project/plans at {DEV_RUN}/project/plans"),
                 format!("put {json:?} at {DEV_RUN}/change-set.json, mode 600"),
                 format!(
                     "start /home/debian/lusid-apply --root {DEV_RUN}/project \
                      --plan {DEV_RUN}/project/plans/web.lusid --log info \
                      --change-set {DEV_RUN}/change-set.json --change-set-name preview.jsonl \
-                     --staged {DEV_RUN} --carry-on"
+                     --staged t --carry-on"
                 ),
                 "the worker ended".to_owned(),
                 "close".to_owned(),
@@ -5044,14 +5144,14 @@ setup: (params, system) =>
                 BOOTSTRAP_AS_ROOT.to_owned(),
                 ROOT_PUTS_THE_WORKER[0].to_owned(),
                 ROOT_PUTS_THE_WORKER[1].to_owned(),
-                REMOTE_MAKES_ITS_RUN.to_owned(),
+                REMOTE_HOLDS_ITS_RUN.to_owned(),
                 format!("put the directory /project/plans at {REMOTE_RUN}/project/plans"),
                 format!("put {json:?} at {REMOTE_RUN}/change-set.json, mode 600"),
                 format!(
                     "start /var/lib/lusid/lusid-apply --root {REMOTE_RUN}/project \
                      --plan {REMOTE_RUN}/project/plans/web.lusid --log info \
                      --change-set {REMOTE_RUN}/change-set.json --change-set-name preview.jsonl \
-                     --staged {REMOTE_RUN} --carry-on"
+                     --staged t --carry-on"
                 ),
                 "the worker ended".to_owned(),
                 "close".to_owned(),
@@ -5094,12 +5194,12 @@ setup: (params, system) =>
                 "run cloud-init status --wait".to_owned(),
                 DEV_PUTS_THE_WORKER[0].to_owned(),
                 DEV_PUTS_THE_WORKER[1].to_owned(),
-                DEV_MAKES_ITS_RUN.to_owned(),
+                DEV_HOLDS_ITS_RUN.to_owned(),
                 format!("put the directory /my project at {DEV_RUN}/project"),
                 format!(
                     "start /home/debian/lusid-apply --root {DEV_RUN}/project \
                      --plan '{DEV_RUN}/project/web plan.lusid' --log info --yes \
-                     --staged {DEV_RUN} --carry-on"
+                     --staged t --carry-on"
                 ),
                 "the worker ended".to_owned(),
                 "close".to_owned(),
@@ -5108,12 +5208,10 @@ setup: (params, system) =>
     }
 
     /// The steps of `steps` that name `run`, the directory staged for a
-    /// run, and neither make it, put a file into it nor start the worker.
-    fn other_steps_that_name(steps: &[String], run: &str, makes_it: &str) -> Vec<String> {
+    /// run, and neither put a file into it nor start the worker.
+    fn other_steps_that_name(steps: &[String], run: &str) -> Vec<String> {
         let names_it = |step: &&String| step.contains(run);
-        let stages = |step: &&String| {
-            *step == makes_it || step.starts_with("put ") || step.starts_with("start ")
-        };
+        let stages = |step: &&String| step.starts_with("put ") || step.starts_with("start ");
         let others = steps.iter().filter(names_it).filter(|step| !stages(step));
         others.cloned().collect()
     }
@@ -5154,13 +5252,15 @@ setup: (params, system) =>
             let dev_steps = steps.taken();
 
             let ways = [
-                ("remote", remote_steps, REMOTE_RUN, REMOTE_MAKES_ITS_RUN),
-                ("dev", dev_steps, DEV_RUN, DEV_MAKES_ITS_RUN),
+                ("remote", remote_steps, REMOTE_RUN, REMOTE_HOLDS_ITS_RUN),
+                ("dev", dev_steps, DEV_RUN, DEV_HOLDS_ITS_RUN),
             ];
-            for (way, steps, run, makes_it) in ways {
+            for (way, steps, run, holds_it) in ways {
                 // The session is closed once, as the one step the way
-                // takes after it started the worker. A stream that is
-                // refused ends the run before the worker's end is read.
+                // takes after it started the worker: it takes none of its
+                // own to let the run's directory go, which the close
+                // does. A stream that is refused ends the run before the
+                // worker's end is read.
                 let started = steps.iter().position(|step| step.starts_with("start "));
                 let started = started.unwrap_or_else(|| panic!("{way}, {case}: {steps:?}"));
                 let after: Vec<&String> = steps[started + 1..]
@@ -5171,13 +5271,14 @@ setup: (params, system) =>
                 // What was staged for the run is the run's to give back:
                 // no step clears it, or any part of it, before the
                 // worker's end or after.
-                let others = other_steps_that_name(&steps, run, makes_it);
+                let others = other_steps_that_name(&steps, run);
                 assert!(others.is_empty(), "{way}, {case}: {others:?}");
-                // The check has something to read: the directory is made,
-                // the plan's directory, a secret and the change set are
-                // put in it, and the worker is started over it.
+                // The check has something to read: the directory is made
+                // and held, the plan's directory, a secret and the change
+                // set are put in it, and the worker is started over it.
+                assert!(steps.iter().any(|step| step == holds_it), "{way}, {case}");
                 let staged = steps.iter().filter(|step| step.contains(run)).count();
-                assert!(staged >= 5, "{way}, {case}: {steps:?}");
+                assert!(staged >= 4, "{way}, {case}: {steps:?}");
             }
         }
     }
@@ -5244,6 +5345,21 @@ setup: (params, system) =>
         steps.iter().filter_map(put_at).collect()
     }
 
+    /// The directory staged for the run of `steps`, as its worker's
+    /// machine names it: `stage/runs/<name>` beside the worker's own file,
+    /// for the name the worker is told.
+    fn staged_dir(steps: &[String]) -> String {
+        let line = steps.iter().find_map(|step| step.strip_prefix("start "));
+        let words = shell_words::split(line.expect("a worker is started")).unwrap();
+        // The worker's own file is the first word that is a path: `sudo`
+        // and its flag come before it for a user other than root.
+        let worker = words.iter().find(|word| word.starts_with('/'));
+        let name = started_with(steps, "--staged");
+        lusid_apply::staged_for(Path::new(worker.expect("a worker's path")), &name)
+            .to_string_lossy()
+            .into_owned()
+    }
+
     /// The word after `flag` on the line that starts the worker of `steps`.
     fn started_with(steps: &[String], flag: &str) -> String {
         let line = steps.iter().find_map(|step| step.strip_prefix("start "));
@@ -5286,7 +5402,8 @@ setup: (params, system) =>
 
                 // All that the run reads is in the one directory it is
                 // told was staged for it, which is named for its start.
-                let run = started_with(&steps, "--staged");
+                assert_eq!(&started_with(&steps, "--staged"), tag);
+                let run = staged_dir(&steps);
                 assert!(run.ends_with(&format!("/stage/runs/{tag}")), "{run}");
                 let in_its_run = |path: &String| path.starts_with(&format!("{run}/"));
                 for flag in ["--root", "--secrets-dir", "--change-set"] {
@@ -5317,7 +5434,7 @@ setup: (params, system) =>
     {
         let remote = remote_as("root");
         for (label, run) in [("apply web --dev", DEV_RUN), ("apply web", REMOTE_RUN)] {
-            let session = clean_session(Some(0)).refusing("mkdir -m 0700");
+            let session = clean_session(Some(0)).refusing("--hold-staged");
             let steps = session.steps();
 
             let error = if label.ends_with("--dev") {
@@ -5339,47 +5456,82 @@ setup: (params, system) =>
             let steps = steps.taken();
             let after: Vec<&String> = steps
                 .iter()
-                .skip_while(|step| !step.contains("mkdir -m 0700"))
+                .skip_while(|step| !step.starts_with("hold "))
                 .skip(1)
                 .collect();
             assert!(after.is_empty(), "{label}: {after:?}");
         }
     }
 
-    /// A start that fails once its run's directory is made has no worker
-    /// to give the directory back, so the way removes it: the secrets a
-    /// remote start had staged do not stay on the machine.
+    /// A run that begins on the machine removes each directory nobody
+    /// holds, so a start has its directory held before it stages anything
+    /// into it. A start that fails once the directory is held has no
+    /// worker to give it back, so the way lets it go at once, and what
+    /// held it removes it: the secrets a remote start had staged do not
+    /// stay on the machine. A start that goes on takes no step to let go,
+    /// which its session's close does.
     #[tokio::test]
-    async fn a_start_that_fails_after_it_made_its_run_s_directory_removes_that_directory_and_starts_no_worker()
+    async fn the_dev_and_the_remote_way_hold_their_run_s_directory_before_anything_is_staged_into_it_and_a_start_that_fails_lets_it_go()
      {
         let remote = remote_as("deploy");
-        for (label, run) in [("apply web --dev", DEV_RUN), ("apply web", REMOTE_RUN)] {
-            // The upload of the plan's directory fails, after the secrets.
+        let ways = [
+            ("apply web --dev", DEV_RUN, DEV_HOLDS_ITS_RUN),
+            ("apply web", REMOTE_RUN, REMOTE_HOLDS_ITS_RUN),
+        ];
+        for (label, run, holds_it) in ways {
+            let dev = label.ends_with("--dev");
+            let start = async |session: StandIn| {
+                if dev {
+                    let secrets = VmSecrets {
+                        identity: "the vm's key".to_owned(),
+                        secrets: sealed_secret(),
+                    };
+                    run_within_budget(dev_way(session, job(), Some(secrets)), label).await
+                } else {
+                    let way = remote_way(session, job(), &remote, sealed_secret());
+                    run_within_budget(way, label).await
+                }
+            };
+            // The step that holds the directory, and each step after it
+            // that names the directory or anything in it.
+            let held_then = |steps: &[String]| {
+                let held = steps.iter().position(|step| step == holds_it);
+                let held = held.unwrap_or_else(|| panic!("{label}: {steps:?}"));
+                let before = steps[..held].iter().filter(|step| step.contains(run));
+                assert_eq!(before.count(), 0, "{label}: {steps:?}");
+                steps[held + 1..].to_vec()
+            };
+
+            // A start that goes on: the directory is held, then staged
+            // into, then the worker is started over it, and the way takes
+            // no step to let it go.
+            let session = clean_session(Some(0));
+            let steps = session.steps();
+            start(session).await.unwrap();
+            let after = held_then(&steps.taken());
+            let staged = after.iter().filter(|step| step.starts_with("put "));
+            assert!(staged.clone().count() >= 2, "{label}: {after:?}");
+            assert!(staged.clone().all(|step| step.contains(run)), "{label}");
+            let last: Vec<&str> = after.iter().rev().take(3).map(String::as_str).collect();
+            assert!(last[2].starts_with("start "), "{label}: {after:?}");
+            assert_eq!(last[..2], ["close", "the worker ended"], "{label}");
+            assert!(!after.contains(&"the holder let go".to_owned()), "{label}");
+
+            // A start that fails: the upload of the plan's directory
+            // fails, after the secrets of a remote start.
             let session = clean_session(Some(0)).failing_puts_at("/project/plans");
             let steps = session.steps();
-
-            let error = if label.ends_with("--dev") {
-                run_within_budget(dev_way(session, job(), None), label).await
-            } else {
-                let way = remote_way(session, job(), &remote, sealed_secret());
-                run_within_budget(way, label).await
-            }
-            .unwrap_err();
-
+            let error = start(session).await.unwrap_err();
             assert!(matches!(error, AppError::Ssh(_)), "{label}: {error:?}");
-            let steps = steps.taken();
-            let failed = steps
+            let after = held_then(&steps.taken());
+            let failed = after
                 .iter()
                 .position(|step| step.starts_with("put that failed at "));
-            let failed = failed.unwrap_or_else(|| panic!("{label}: {steps:?}"));
-            assert_eq!(
-                steps[failed + 1..],
-                [format!("run rm -rf {run}")],
-                "{label}"
-            );
-            if !label.ends_with("--dev") {
+            let failed = failed.unwrap_or_else(|| panic!("{label}: {after:?}"));
+            assert_eq!(after[failed + 1..], ["the holder let go"], "{label}");
+            if !dev {
                 let secret = format!(r#"put "sealed" at {run}/secrets/api_token.age, mode 600"#);
-                assert!(steps[..failed].contains(&secret), "{label}: {steps:?}");
+                assert!(after[..failed].contains(&secret), "{label}: {after:?}");
             }
         }
     }
@@ -5488,7 +5640,7 @@ setup: (params, system) =>
             // The first run is staged, and stands for a run in flight:
             // its worker has not given back what was staged for it.
             let first = start("first").await;
-            let run = started_with(&first, "--staged");
+            let run = staged_dir(&first);
             let on_disk = disk.path().join(run.trim_start_matches('/'));
             let read_by_the_first = files_under(&on_disk);
             assert_eq!(read_by_the_first.len(), 2, "{read_by_the_first:?}");
@@ -5514,7 +5666,7 @@ setup: (params, system) =>
             assert!(taking.is_empty(), "dev {dev}: {taking:?}");
             assert_eq!(files_under(&on_disk), read_by_the_first, "dev {dev}");
             // The second run reads the project as it stood at its start.
-            let run_of_the_second = started_with(&second, "--staged");
+            let run_of_the_second = staged_dir(&second);
             let its_motd = disk
                 .path()
                 .join(run_of_the_second.trim_start_matches('/'))
@@ -5535,7 +5687,8 @@ setup: (params, system) =>
             assert!(takes_from(step, run), "{step}");
         }
         for step in [
-            "run mkdir -p /var/lib/lusid/stage/runs && mkdir -m 0700 /var/lib/lusid/stage/runs/second",
+            "hold /var/lib/lusid/lusid-apply --hold-staged second",
+            "run mkdir -p /var/lib/lusid/stage/runs/second",
             "run sudo -n chown deploy /var/lib/lusid/stage /var/lib/lusid/stage/runs",
             "put the directory /project/plans at /var/lib/lusid/stage/runs/second/project/plans",
             "run rm -f /var/lib/lusid/stage/lusid-apply.second.upload",

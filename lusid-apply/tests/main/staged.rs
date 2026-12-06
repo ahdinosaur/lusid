@@ -1,12 +1,14 @@
 //! A run that was staged a directory of its own gives it back itself: the
 //! worker removes it at the run's end, however the run ended, and removes
-//! nothing that is not a run's directory in the stage beside it.
+//! nothing that is not a run's directory in the stage beside it. A start
+//! holds the directory from its making, and one nobody holds is removed:
+//! by what held it for the start, or by the next run to begin.
 
 use std::{fs, path::Path};
 
 use serde_json::json;
 
-use crate::harness::{Machine, Scratch};
+use crate::harness::{Machine, Scratch, records_dir};
 use crate::preview::change_set;
 
 /// A plan that holds the directory `made` under `target` present.
@@ -81,42 +83,50 @@ fn a_worker_told_what_was_staged_for_its_run_removes_it_at_the_run_s_end_however
 }
 
 #[test]
-fn a_worker_told_to_remove_a_path_outside_its_staging_directory_refuses_and_removes_nothing() {
+fn a_worker_told_a_name_that_is_not_one_part_of_a_path_refuses_with_no_stream_and_removes_nothing()
+{
     let scratch = Scratch::where_a_program_runs();
     let machine = Machine::in_dir(scratch.dir.path());
     let plan = one_directory_plan(&scratch.target());
     let staged = machine.stage("run", &plan);
-    // A directory that is no run's, with a file in it, and a link in the
-    // stage that leads to it.
+    // A directory that is no run's, with a file in it, and a link that
+    // stands where a run's directory would and leads to it.
     let elsewhere = scratch.dir.path().join("elsewhere");
     fs::create_dir(&elsewhere).expect("make a directory outside the stage");
     fs::write(elsewhere.join("kept"), "kept").expect("write a file there");
     std::os::unix::fs::symlink(&elsewhere, machine.runs().join("link")).expect("make the link");
 
-    let outside = [
-        elsewhere.clone(),
-        scratch.dir.path().to_owned(),
-        scratch.dir.path().join("stage"),
-        machine.runs(),
-        staged.join("project"),
-        staged.join(".."),
-        machine.runs().join("link"),
-        machine.runs().join("no-such-run"),
+    const NOT_A_NAME: &str = "is not the one name of a run's directory in the stage";
+    const NOT_TAKEN: &str = "cannot be taken";
+    let refused = [
+        // A path, the run's own among them.
+        (staged.to_string_lossy().into_owned(), NOT_A_NAME),
+        (elsewhere.to_string_lossy().into_owned(), NOT_A_NAME),
+        ("/".to_owned(), NOT_A_NAME),
+        ("..".to_owned(), NOT_A_NAME),
+        (".".to_owned(), NOT_A_NAME),
+        (String::new(), NOT_A_NAME),
+        // A name with a `/` in it.
+        ("run/".to_owned(), NOT_A_NAME),
+        ("run/project".to_owned(), NOT_A_NAME),
+        ("run/..".to_owned(), NOT_A_NAME),
+        ("../runs/run".to_owned(), NOT_A_NAME),
+        // One name, under which a link stands, or nothing.
+        ("link".to_owned(), NOT_TAKEN),
+        ("no-such-run".to_owned(), NOT_TAKEN),
     ];
-    for told in outside {
+    for (told, why) in refused {
         let (code, stdout, stderr) = machine.run_told("run", &told);
 
         // Refused as a command line that does not read: no stream, and no
         // run, so nothing of the plan is made either.
         assert_eq!(code, Some(2), "{told:?}: {stderr}");
         assert_eq!(stdout, "", "{told:?}");
-        assert!(
-            stderr.contains("is no directory of one run in the stage beside this worker"),
-            "{told:?}: {stderr}"
-        );
+        assert!(stderr.contains(why), "{told:?}: {stderr}");
         assert!(scratch.target_holds().is_empty(), "{told:?}");
     }
 
+    assert!(!records_dir(scratch.dir.path()).exists(), "no run began");
     assert_eq!(holds(&elsewhere), ["kept"]);
     assert_eq!(holds(&machine.runs()), ["link", "run"]);
     assert_eq!(holds(&staged), ["project", "secrets"]);
@@ -124,7 +134,7 @@ fn a_worker_told_to_remove_a_path_outside_its_staging_directory_refuses_and_remo
         fs::read_to_string(staged.join("secrets").join("api_token.age")).unwrap(),
         "sealed"
     );
-    // The same run, told its own directory, goes.
+    // The same run, told its own directory by its name, goes.
     let run = machine.run("run", &["--yes"]);
     assert_eq!(run.code, Some(0), "{run}");
     assert_eq!(
@@ -134,16 +144,102 @@ fn a_worker_told_to_remove_a_path_outside_its_staging_directory_refuses_and_remo
     assert!(!staged.exists(), "{run}");
 }
 
+/// A start is ended wherever its session closes: `lusid` killed, a
+/// connection lost, a Ctrl-C in the middle of an upload. What held its
+/// directory sees each as the end of its stdin, and removes the directory.
+/// Where the holder was killed too, nobody holds the directory, and the
+/// next run to begin removes it.
+#[test]
+fn a_directory_whose_start_was_ended_before_any_worker_began_is_removed_by_what_held_it_as_its_stdin_ends_and_by_the_next_run_to_begin_where_that_was_killed()
+ {
+    let scratch = Scratch::where_a_program_runs();
+    let machine = Machine::in_dir(scratch.dir.path());
+    let plan = one_directory_plan(&scratch.target());
+
+    // A start that was ended in the middle of its staging.
+    let holder = machine.hold("ended");
+    let ended = machine.stage("ended", &plan);
+    assert_eq!(holds(&ended), ["project", "secrets"]);
+    assert_eq!(holder.let_go(), Some(0));
+    assert!(!ended.exists(), "what held it removed it");
+
+    // One whose holder was killed outright: nothing removes it then.
+    let holder = machine.hold("killed");
+    let killed = machine.stage("killed", &plan);
+    holder.kill();
+    assert_eq!(holds(&killed), ["project", "secrets"]);
+    // And a start that is still staging, beside the run that begins next.
+    let staging = machine.hold("staging");
+    let still_staged = machine.stage("staging", &plan);
+
+    let holder = machine.hold("next");
+    let next = machine.stage("next", &plan);
+    let run = machine.run("next", &["--yes"]);
+    assert_eq!(run.code, Some(0), "{run}");
+
+    assert!(!killed.exists(), "the next run removed what nobody held");
+    assert_eq!(holds(&still_staged), ["project", "secrets"], "{run}");
+    assert!(!next.exists(), "and the run gave its own back");
+    // The start of the run that ended lets go of nothing that is left.
+    assert_eq!(holder.let_go(), Some(0));
+    assert_eq!(holds(&machine.runs()), ["staging"]);
+    assert_eq!(staging.let_go(), Some(0));
+    assert_eq!(holds(&machine.runs()), Vec::<String>::new());
+}
+
+/// A start that is ended in the instant before its worker has taken the
+/// directory: what held it removes it, and the worker comes second.
+#[test]
+fn a_worker_started_on_a_directory_that_what_held_it_for_the_start_has_removed_is_refused_with_exit_2_and_no_stream()
+ {
+    let scratch = Scratch::where_a_program_runs();
+    let machine = Machine::in_dir(scratch.dir.path());
+    let plan = one_directory_plan(&scratch.target());
+    let holder = machine.hold("run");
+    let staged = machine.stage("run", &plan);
+    assert_eq!(holder.let_go(), Some(0));
+    assert!(!staged.exists());
+
+    let (code, stdout, stderr) = machine.run_told("run", "run");
+
+    assert_eq!(code, Some(2), "{stderr}");
+    assert_eq!(stdout, "");
+    assert!(stderr.contains("cannot be taken"), "{stderr}");
+    assert!(!records_dir(scratch.dir.path()).exists(), "no run began");
+    assert!(scratch.target_holds().is_empty());
+    assert_eq!(holds(&machine.runs()), Vec::<String>::new());
+}
+
+#[test]
+fn what_holds_a_directory_for_a_start_refuses_a_name_that_is_taken_or_is_not_one_with_exit_2_and_nothing_on_stdout()
+ {
+    let scratch = Scratch::where_a_program_runs();
+    let machine = Machine::in_dir(scratch.dir.path());
+    let first = machine.hold("taken");
+    let taken = machine.stage("taken", "no plan at all");
+
+    for told in ["taken", "..", "taken/project", "/", ""] {
+        let (code, stdout, stderr) = machine.hold_refused(told);
+
+        assert_eq!(code, Some(2), "{told:?}: {stderr}");
+        assert_eq!(stdout, "", "{told:?}");
+    }
+
+    // The first start's directory is as it staged it, and still its own.
+    assert_eq!(holds(&machine.runs()), ["taken"]);
+    assert_eq!(holds(&taken), ["project", "secrets"]);
+    assert_eq!(first.let_go(), Some(0));
+    assert_eq!(holds(&machine.runs()), Vec::<String>::new());
+}
+
 #[test]
 fn a_read_of_the_records_is_told_of_nothing_staged() {
     let scratch = Scratch::where_a_program_runs();
     let machine = Machine::in_dir(scratch.dir.path());
     let staged = machine.stage("run", "no plan at all");
 
-    let (code, _, stderr) = crate::harness::read_with(
-        scratch.dir.path(),
-        &["--list-runs", "--staged", &staged.to_string_lossy()],
-    );
+    let (code, _, stderr) =
+        crate::harness::read_with(scratch.dir.path(), &["--list-runs", "--staged", "run"]);
 
     assert_eq!(code, Some(2), "{stderr}");
     assert!(staged.exists(), "{stderr}");

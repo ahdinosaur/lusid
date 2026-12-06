@@ -211,9 +211,10 @@ lusid copies what one run reads onto the run's machine, into a directory of that
 
 - **Where.** `stage/runs/<start>` beside the worker: under `/var/lib/lusid` over SSH, and in the home of the VM's user in a dev VM. `<start>` names the one start, and no two runs share it.
 - **What.** The plan directory and what the plan reads of the project outside it, the plan's secrets where it has any, re-encrypted for the machine, the change set of an apply held to one, and in a dev VM the VM's own key.
-- **Its end.** The run removes the directory once it has ended, however it ended, with lusid there or not. lusid removes nothing a run's worker began in.
+- **Held from its making.** lusid keeps a small process on the machine for as long as its connection is open, which makes the directory and holds it until that connection closes. The run holds it too once it has begun. So the machine knows whose each directory is, and one that nobody holds is removed.
+- **Its end.** The run removes the directory once it has ended, however it ended, with lusid there or not. lusid removes nothing of a run's.
+- **A lusid that is ended before its run began** leaves nothing: Ctrl-C in the middle of an upload, a lost connection, or a lusid that was killed. The directory is removed once the connection has closed, with the secrets that were staged in it. A start that failed removes its directory at once.
 - **A run that was killed** removes nothing. The next run to start on the machine removes what was staged for it.
-- **A start that failed before its worker began** removes its own directory. One whose lusid was ended then, by a signal too, leaves it, and no run removes it. Over SSH it may hold the run's secrets, which only the machine's own key reads. A person may remove it.
 - **A `linked` file or directory** points at its source in that directory, which is gone at the run's end. Use `sourced` in a plan that runs in a dev VM or over SSH.
 - **What a run says of a source** names no such directory. A run names a file or a directory a plan reads by its place in the project, as `files/motd`, so two runs of one project say the same of it. The message of a probe or an operation that failed may still hold the path it read.
 

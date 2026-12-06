@@ -264,14 +264,19 @@ The worker owns its run. Whoever reads its stdout only watches: a watcher may go
 
 The dev and the remote way of `lusid` stage what one run reads in a directory of that run's own: its copy of the project, its secrets and its change set. The run may outlive the `lusid` that staged them, so the worker gives the directory back itself (`src/staged.rs`).
 
-- **Being told.** `--staged <dir>` names the directory. The worker takes it before it begins its record or reads anything of the plan.
-- **Held at the take.** The check of the path is made once, as the worker takes the directory. The stage is its owner's to change after that, and over SSH that owner may run the worker as root already.
-- **Which directory.** One of the stage beside the worker's own file: `stage/runs/<one name>` in the directory the worker's file is in, as the system says where that file is, and never as the command line does (`staged_for`). `lusid` builds the path it stages into with the same function.
-- **A path that is not one.** The worker may run as root, and a path on its command line is no reason to trust the path. A `--staged` that is no such directory is refused before anything is removed: exit 2 and no stream, as on a command line that does not read. That is a path outside the stage, the stage itself, a path under a run's directory, one whose last part is `..`, one that is not there, a link, and any path where `stage` or `runs` is itself a link.
+- **Being told.** `--staged <name>` gives the one name of the directory, and never a path. The worker takes the directory before it begins its record or reads anything of the plan.
+- **Which directory.** One of the stage beside the worker's own file: `stage/runs/<name>` in the directory the worker's file is in, as the system says where that file is (`staged_for`). The worker builds the path itself, so no path on its command line says what it removes. `lusid` builds the path it stages into with the same function.
+- **A name that is not one.** The worker may run as root. A `--staged` that is not one part of a path is refused before anything is removed: exit 2 and no stream, as on a command line that does not read. That is a path, `.`, `..`, a name with a `/` in it and the empty name. So is a name under which no directory stands, or a link does, and any stage where `stage` or `runs` is itself a link.
+- **Held at the take.** The name is checked once, as the worker takes the directory. The stage is its owner's to change after that, and over SSH that owner may run the worker as root already.
 - **At the run's end.** The worker removes the directory, with all that is in it, once the final event is written, however the run ended: succeeded, failed, stopped as not as approved, aborted, needing approval, or refused beside an apply in flight. A command line the worker refuses after it took the directory gives it back too. A removal that fails is logged, and changes nothing of how the run ended.
-- **In flight.** The worker holds a lock on the directory, `flock`'s, to the end of its process, and writes a file `begun` in it as it takes the lock: a worker began here. Nothing else marks a run.
-- **A killed run.** A run that is killed outright, or panics, gives nothing back: its directory is left, with `begun` in it and no lock. A run that begins with `--staged` removes each such directory of the stage, before it begins its record (`Staged::clear_left`). It leaves a directory whose lock is held, a run in flight, and one with no `begun`, which a start may still be staging for a worker that has not begun. So a start takes nothing from a run in flight or from one about to begin.
-- **A start that never got to its worker** leaves a directory with no `begun`, which no run removes. `lusid` removes it itself where its start fails. So one is left by a `lusid` that was ended in the middle of a start, and by a worker that was refused before it took the directory, as one told to carry on that cannot leave its terminal.
+- **The lock alone says whose a directory is.** A run's directory is held under `flock`'s lock from its making to its removal, and nothing is written into it to mark it: it holds what was staged, and nothing else.
+  - **A start holds it.** `lusid-apply --hold-staged <name>` makes the directory, for its user alone, and holds its lock (`Holder`). `lusid` starts it as a process of its session, before it stages anything. It writes one line of JSON on its stdout once the directory is made, `{"held":"<name>"}`, and holds the directory until its stdin ends: `lusid` let go, or the session closed, however it closed. A name that is taken is refused, with exit 2 and nothing on stdout.
+  - **The run's worker holds it** from the take to the end of its process (`Staged`). Both hold the lock shared, so the worker takes it while the start still holds it, and no instant has the directory held by nobody.
+  - **A start that lets go** removes the directory where no worker holds it: a start that failed, and one that was ended before its worker began. Where the run's worker holds it, the directory is left to the run. The holder tries the lock for itself alone, on the descriptor it holds it shared with, and removes the directory only where the try is given and the name still leads to the directory it holds.
+  - **A worker that comes second.** A start that is ended in the instant before its worker has taken the directory has it removed first. The worker then finds no directory, and is refused as above: no run begins.
+- **A directory nobody holds is nobody's.** A run that is killed outright, or panics, gives nothing back, and neither does a start whose holder was killed with it. A run that begins with `--staged` removes each directory of the stage whose lock it is given for itself alone, before it begins its record (`Staged::clear_left`). It leaves one a start or a run holds. So a start takes nothing from a run in flight or from one about to begin. What an earlier lusid left under `stage/runs` has no holder, and goes the same way.
+- **One lock of the stage**, on `stage/runs` itself, is held where a directory is made, where a worker takes its own, and where one nobody holds is removed. So no run removes a directory in the instant before its start holds it, and no worker takes one that is being removed. A directory that is removed between a worker's opening it and its locking it would still lock with no error, so the worker also looks, once it holds the lock, that the name still leads to what it holds.
+- **Two workers told one name** both take the directory, since the lock is shared. `lusid` names a directory for one start and starts one worker over it.
 - **Without the flag** the worker removes nothing: a run on the machine `lusid` runs on reads the project where it stands.
 
 ### The hold
@@ -327,23 +332,24 @@ A record is not synced to the disk as it is written.
 
 ```
 lusid-apply --root <path> --plan <path.lusid> [--params '{"k":"v"}'] [--log info]
-             [--carry-on] [--staged <dir>] [--yes | --answers] [--select <name>]...
+             [--carry-on] [--staged <name>] [--yes | --answers] [--select <name>]...
 lusid-apply --root <path> --plan <path.lusid> [--params '{"k":"v"}'] [--log info]
-             [--carry-on] [--staged <dir>] --parse-only
+             [--carry-on] [--staged <name>] --parse-only
 lusid-apply --root <path> --plan <path.lusid> [--params '{"k":"v"}'] [--log info]
-             [--carry-on] [--staged <dir>] --preview [--select <name>]...
+             [--carry-on] [--staged <name>] --preview [--select <name>]...
 lusid-apply --root <path> --plan <path.lusid> [--params '{"k":"v"}'] [--log info]
-             [--carry-on] [--staged <dir>] --change-set <file> [--change-set-name <name>]
+             [--carry-on] [--staged <name>] --change-set <file> [--change-set-name <name>]
              [--answers]
 lusid-apply [--log info] --list-runs
 lusid-apply [--log info] --show-run <run> [--from <seq>] [--follow]
 lusid-apply [--log info] --show-run <run> --follow --answers
 lusid-apply [--log info] --cancel-run <run>
+lusid-apply [--log info] --hold-staged <name>
 ```
 
 An apply asks before each epoch that has something to do, and `--yes` answers each ask itself. `--parse-only` stops once the plan is a tree of atoms in epochs, and probes nothing. `--preview` probes every atom and changes nothing, and is refused beside either of the other two. `--change-set` applies exactly the change set a preview gave, and is refused beside each of the other three. It asks nothing, but for a change the preview could not know. `--answers` says that whoever started the worker answers on its stdin, and is refused beside each flag of a run that asks nothing: see [Who answers an ask](#who-answers-an-ask). `--select` has an apply or a preview cover a part of the plan, and is refused beside `--parse-only` and `--change-set`.
 
-`--carry-on` has any run go to its end when stdout stops taking its lines: see [A run outlives its watcher](#a-run-outlives-its-watcher). `--staged` names the directory that was staged for the run alone, which the run removes at its end: see [What was staged for a run](#what-was-staged-for-a-run). A path that is no run's directory in the stage beside the worker is refused, with exit 2 and no stream.
+`--carry-on` has any run go to its end when stdout stops taking its lines: see [A run outlives its watcher](#a-run-outlives-its-watcher). `--staged` gives the name of the directory that was staged for the run alone, which the run removes at its end: see [What was staged for a run](#what-was-staged-for-a-run). A name that is not one part of a path, or that no directory of the stage beside the worker stands under, is refused, with exit 2 and no stream.
 
 `--root` is the project's directory as this machine holds it, and `--plan` is a plan file in it. A `--plan` that lies outside the root, or names the root itself, is refused as a command line that does not read: with exit 2 and no stream.
 
@@ -351,4 +357,6 @@ An apply asks before each epoch that has something to do, and `--yes` answers ea
 
 `--cancel-run` tells a run in flight to stop, and runs no plan either: see [Canceling a run](#canceling-a-run). It takes `--log` and no other argument, and writes nothing on stdout.
 
-It exits 0 on a run that succeeded, 1 where the plan or what it targets is wrong, 2 where its environment is, its record that cannot be kept among it, or a name of its selection names nothing, 3 where its change set was not applied in full, 4 where a run needs an approval and nobody was there to answer its ask, and 130 where it was aborted, by a no to an ask or by a cancel: the code is read off the ending the worker made for the final event (`RunEnding::exit_code` in `apply-stdio`), so the worker holds no table of its own. It never exits 6, which is `lusid`'s own, for a run it left in flight or stopped following. A read of the records exits 0 once it has written what it read, whatever became of the runs it read of, 5 where `--show-run` names a run with no record, and 2 where the records cannot be read, or where a follow is asked to start past the end of a run that has ended. A cancel exits 0 once it is written to its run, 5 for a run with no record, 7 for a run that is over, and 2 where the records cannot be read or the run's road cannot be written.
+`--hold-staged` makes the directory of a run that is about to be staged, and holds it for the start until its stdin ends, and runs no plan either: see [What was staged for a run](#what-was-staged-for-a-run). It takes `--log` and no other argument. Its stdout is one line of JSON, `{"held":"<name>"}`, and no stream.
+
+It exits 0 on a run that succeeded, 1 where the plan or what it targets is wrong, 2 where its environment is, its record that cannot be kept among it, or a name of its selection names nothing, 3 where its change set was not applied in full, 4 where a run needs an approval and nobody was there to answer its ask, and 130 where it was aborted, by a no to an ask or by a cancel: the code is read off the ending the worker made for the final event (`RunEnding::exit_code` in `apply-stdio`), so the worker holds no table of its own. It never exits 6, which is `lusid`'s own, for a run it left in flight or stopped following. A read of the records exits 0 once it has written what it read, whatever became of the runs it read of, 5 where `--show-run` names a run with no record, and 2 where the records cannot be read, or where a follow is asked to start past the end of a run that has ended. A cancel exits 0 once it is written to its run, 5 for a run with no record, 7 for a run that is over, and 2 where the records cannot be read or the run's road cannot be written. What holds a run's directory exits 0 once it has let the directory go, and 2 where it could not make it.

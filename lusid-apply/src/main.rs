@@ -57,8 +57,15 @@
 //! A run started with `--staged` was staged a directory of its own, which
 //! it removes at its end, however it ended: a way in that stages for a run
 //! may be gone by then. The directory is one of the stage beside this
-//! worker's own file, and a `--staged` that names any other path exits `2`
-//! with no stream, and removes nothing.
+//! worker's own file, and `--staged` takes its one name. A name that is not
+//! one part of a path, or that no directory stands under, exits `2` with
+//! no stream, and removes nothing.
+//!
+//! `--hold-staged` runs no plan: it makes such a directory and holds it for
+//! the start that will stage into it, until its stdin ends. Stdout is one
+//! line of JSON, `{"held":"<name>"}`, once the directory is made. It exits
+//! `0` once it has let the directory go, and `2`, with nothing on stdout,
+//! where it could not make it.
 //!
 //! `--list-runs` and `--show-run` read the records of this machine's runs
 //! and run no plan: stdout is then the listing, or the record's lines, and
@@ -76,12 +83,12 @@
 
 use clap::Parser;
 use lusid_plan::SelectionName;
-use std::path::PathBuf;
+use std::{io::Write, path::PathBuf};
 use tracing::{debug, error};
 use tracing_subscriber::{EnvFilter, fmt};
 
 use lusid_apply::{
-    ApplyOptions, Approval, Hold, Mode, Read, ReadError, RunNotSucceeded, Staged, apply,
+    ApplyOptions, Approval, Hold, Holder, Mode, Read, ReadError, RunNotSucceeded, Staged, apply,
     own_session, plan_in_project, read_records,
 };
 use lusid_apply_stdio::RunName;
@@ -111,7 +118,7 @@ struct Cli {
     /// Absolute or relative path to the project's directory on this
     /// machine: the one that holds `lusid.toml`, or where its plan files
     /// were staged. Every run takes it, and a read of the records does not.
-    #[arg(long = "root", required_unless_present_any = ["list_runs", "show_run", "cancel_run"])]
+    #[arg(long = "root", required_unless_present_any = ["list_runs", "show_run", "cancel_run", "hold_staged"])]
     root_path: Option<PathBuf>,
 
     /// Absolute or relative path to the .lusid plan file, which lies in
@@ -120,7 +127,7 @@ struct Cli {
     /// same way, by its `module` string resolved against the name of the
     /// file that calls it. Every run takes it, and a read of the records
     /// does not.
-    #[arg(long = "plan", required_unless_present_any = ["list_runs", "show_run", "cancel_run"])]
+    #[arg(long = "plan", required_unless_present_any = ["list_runs", "show_run", "cancel_run", "hold_staged"])]
     plan_path: Option<PathBuf>,
 
     /// Parameters as a JSON string (top-level object).
@@ -240,17 +247,33 @@ struct Cli {
     #[arg(long = "carry-on")]
     carry_on: bool,
 
-    /// The directory that was staged for this run alone, on this machine:
-    /// what the run reads of the project, its secrets and its change set.
-    /// The run removes it at its end, however it ended, since whoever
-    /// staged it may be gone by then. As the run begins it also removes
-    /// what was staged for a run that began and is no longer going.
+    /// The name of the directory that was staged for this run alone, on
+    /// this machine: what the run reads of the project, its secrets and its
+    /// change set. The run removes it at its end, however it ended, since
+    /// whoever staged it may be gone by then. As the run begins it also
+    /// removes each directory of the stage that nobody holds: a killed
+    /// run's, and one of a start that was ended.
     ///
-    /// DIR is `stage/runs/<one name>` beside this worker's own file. Any
-    /// other path is refused, before anything is removed: the worker may
-    /// run as root, and removes nothing outside that stage.
-    #[arg(long = "staged", value_name = "DIR")]
-    staged: Option<PathBuf>,
+    /// NAME is one name, and the directory is `stage/runs/<NAME>` beside
+    /// this worker's own file. A path, a `..` or a name with a `/` in it is
+    /// refused, and so is a name no directory stands under, before
+    /// anything is removed: the worker may run as root, and no path on its
+    /// command line says what it removes.
+    #[arg(long = "staged", value_name = "NAME")]
+    staged: Option<String>,
+
+    /// Make the directory `stage/runs/<NAME>` beside this worker's own
+    /// file, for the user this is run as alone, and hold it for the start
+    /// that stages a run into it, and run no plan. Refused where the name
+    /// is taken.
+    ///
+    /// Stdout is one line of JSON, `{"held":"<NAME>"}`, once the directory
+    /// is made. It is held until this start's stdin ends: whoever started
+    /// this has let go, or has gone. The directory is then removed, with all that was
+    /// staged in it, unless the run's worker has taken it by then, which
+    /// removes it at the run's end. Takes `--log` and no other argument.
+    #[arg(long = "hold-staged", value_name = "NAME", conflicts_with_all = OF_A_RUN, conflicts_with_all = ["list_runs", "show_run", "cancel_run", "answers", "follow", "from"])]
+    hold_staged: Option<String>,
 
     /// List the runs this machine keeps a record of, as the user this is
     /// run as, newest first, and run no plan. Stdout is one JSON document
@@ -372,10 +395,18 @@ async fn main() {
         }
         return;
     }
+    // What holds a run's directory for its start is no run either.
+    if let Some(name) = cli.hold_staged.as_deref() {
+        let code = hold_staged(name);
+        if code != 0 {
+            std::process::exit(code);
+        }
+        return;
+    }
     // What was staged for this run is taken before anything of the run is
-    // begun, and given back on every way out from here. A path that is not
-    // the run's to remove ends the start as a command line that does not
-    // read: with no stream.
+    // begun, and given back on every way out from here. A name that is not
+    // a directory of the run's to remove ends the start as a command line
+    // that does not read: with no stream.
     let staged = match cli.staged.as_deref().map(Staged::take) {
         Some(Ok(staged)) => {
             staged.clear_left();
@@ -394,6 +425,38 @@ async fn main() {
     if code != 0 {
         std::process::exit(code);
     }
+}
+
+/// Make the run's directory `name` and hold it until stdin ends, then let
+/// it go, and return the code the worker exits with: `2` where the
+/// directory could not be made, with nothing on stdout.
+///
+/// The read of stdin blocks this thread, which runs nothing else. Its end
+/// is how a start says it lets go, and how the machine says the start's
+/// session has closed: a pipe whose last writer has gone reads as ended.
+fn hold_staged(name: &str) -> i32 {
+    let holder = match Holder::make(name) {
+        Ok(holder) => holder,
+        Err(err) => {
+            error!("{err}");
+            return 2;
+        }
+    };
+    // The start stages nothing before it has read this line. Where nobody
+    // takes it the start has gone, and stdin ends.
+    let held = format!("{}\n", lusid_apply::held_line(name));
+    let mut stdout = std::io::stdout().lock();
+    if let Err(error) = stdout
+        .write_all(held.as_bytes())
+        .and_then(|()| stdout.flush())
+    {
+        debug!(%error, "the start that asked for a held directory does not read");
+    }
+    // A read that fails is a stdin that has ended, as far as a start that
+    // would write to it goes.
+    let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+    holder.let_go();
+    0
 }
 
 /// Run the plan as `cli` says, to the run's end, and return the code the

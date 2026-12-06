@@ -417,8 +417,9 @@ impl Machine {
     }
 
     /// The worker of this machine, over the project staged for the run
-    /// `start` and told that `told` was staged for it, then `args`.
-    fn worker_told(&self, start: &str, told: &Path, args: &[&str]) -> Command {
+    /// `start` and told that the directory `told` names was staged for it,
+    /// then `args`.
+    fn worker_told(&self, start: &str, told: &str, args: &[&str]) -> Command {
         let staged = self.runs().join(start);
         let mut command = Command::new(self.dir.join("lusid-apply"));
         in_scratch(&mut command, &self.dir, Stdio::piped());
@@ -434,10 +435,10 @@ impl Machine {
     }
 
     /// The worker of this machine, over the project staged for the run
-    /// `start` and told that run's directory was staged for it, then
-    /// `args`.
+    /// `start` and told that run's directory was staged for it, by its
+    /// name, then `args`.
     fn worker_of(&self, start: &str, args: &[&str]) -> Command {
-        self.worker_told(start, &self.runs().join(start), args)
+        self.worker_told(start, start, args)
     }
 
     /// Run the worker over what was staged for the run `start`, with
@@ -461,15 +462,88 @@ impl Machine {
     }
 
     /// Run this machine's worker over the plan file of the run `start`,
-    /// told that `told` was staged for it, a path it refuses: its exit
-    /// code and what it wrote to stdout and to stderr.
-    pub(crate) fn run_told(&self, start: &str, told: &Path) -> (Option<i32>, String, String) {
+    /// told that the directory `told` names was staged for it, a name it
+    /// refuses: its exit code and what it wrote to stdout and to stderr.
+    pub(crate) fn run_told(&self, start: &str, told: &str) -> (Option<i32>, String, String) {
         let output = wait_on(self.worker_told(start, told, &["--yes"]), &[]);
         (
             output.status.code(),
             String::from_utf8_lossy(&output.stdout).into_owned(),
             String::from_utf8_lossy(&output.stderr).into_owned(),
         )
+    }
+
+    /// This machine's worker as what holds a run's directory for a start,
+    /// told the name `start`.
+    fn holder_of(&self, start: &str) -> Command {
+        let mut command = Command::new(self.dir.join("lusid-apply"));
+        in_scratch(&mut command, &self.dir, Stdio::piped());
+        command.arg("--hold-staged").arg(start);
+        command
+    }
+
+    /// Have the directory of the run `start` made and held for its start,
+    /// as a way in does through its session: this returns once the holder
+    /// has said that the directory is made. A test then stages into it
+    /// ([`stage`](Self::stage)).
+    pub(crate) fn hold(&self, start: &str) -> StartHold {
+        let mut holder = self
+            .holder_of(start)
+            .into_std()
+            .spawn()
+            .expect("start the lusid-apply binary");
+        let stdout = holder.stdout.take().expect("the holder's stdout is a pipe");
+        let said = within_budget("a run's directory to be held for its start", move || {
+            let mut said = String::new();
+            let _ = std::io::BufRead::read_line(&mut std::io::BufReader::new(stdout), &mut said);
+            said
+        });
+        assert_eq!(
+            said,
+            format!("{}\n", json!({ "held": start })),
+            "the holder says the directory is made"
+        );
+        StartHold { holder }
+    }
+
+    /// Run this machine's worker as what holds the directory `told` names,
+    /// a name it refuses, with its stdin closed: its exit code and what it
+    /// wrote to stdout and to stderr.
+    pub(crate) fn hold_refused(&self, told: &str) -> (Option<i32>, String, String) {
+        let output = wait_on(self.holder_of(told), &[]);
+        (
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    }
+}
+
+/// What holds a run's directory for a start, on a [`Machine`]: the worker
+/// in its holding mode, whose stdin the test holds as a start's session
+/// does. Dropping it ends that stdin.
+pub(crate) struct StartHold {
+    holder: std::process::Child,
+}
+
+impl StartHold {
+    /// End the holder's stdin, as a start that lets go does and as a
+    /// session that closes does, and wait for the holder's end: its exit
+    /// code.
+    pub(crate) fn let_go(mut self) -> Option<i32> {
+        drop(self.holder.stdin.take());
+        within_budget("what held a run's directory to end", move || {
+            self.holder.wait().expect("wait on the holder")
+        })
+        .code()
+    }
+
+    /// Kill the holder outright, where it stands, and wait for its end.
+    pub(crate) fn kill(mut self) {
+        self.holder.kill().expect("kill the holder");
+        within_budget("the killed holder to end", move || {
+            self.holder.wait().expect("wait on the holder")
+        });
     }
 }
 
