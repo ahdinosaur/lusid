@@ -318,6 +318,7 @@ pub(crate) fn digest(update: &AppUpdate, app: &AppView) -> Option<String> {
         AppUpdate::EpochReady {
             resource_epoch,
             summary,
+            ..
         } => Some(format!(
             "[epoch {} ready] {} atom(s), {} changed, {} handler(s) pending",
             resource_epoch + 1,

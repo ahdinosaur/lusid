@@ -1196,8 +1196,21 @@ fn an_apply_held_to_a_change_set_with_a_front_end_attached_that_answers_yes_appl
 
     let mut front_end = project.attach_answering(&run);
     let followed = front_end.stdout.take().expect("the front end's stdout");
-    let (followed, _) = lines_to(BufReader::new(followed), AT_THE_ASK);
-    let yes = format!("{{\"resource_epoch\":{ASKED},\"action\":\"apply\"}}\n");
+    let (followed, read) = lines_to(BufReader::new(followed), AT_THE_ASK);
+    // The answer holds the token of the ask the front end read.
+    let ask: Sequenced =
+        serde_json::from_str(read.last().expect("the ask's line")).expect("a line is an event");
+    let AppUpdate::EpochReady { token, .. } = ask.event else {
+        panic!("the front end read as far as {:?}", ask.event);
+    };
+    let yes = lusid_apply_stdio::AskAnswer {
+        token,
+        action: lusid_apply_stdio::AckAction::Apply,
+    };
+    let yes = format!(
+        "{}\n",
+        serde_json::to_string(&yes).expect("an answer encodes")
+    );
     let stdin = front_end.stdin.as_mut().expect("the front end's stdin");
     stdin.write_all(yes.as_bytes()).expect("write the answer");
     stdin.flush().expect("flush the answer");

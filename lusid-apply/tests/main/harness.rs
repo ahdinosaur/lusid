@@ -53,6 +53,38 @@ impl Run {
     }
 }
 
+/// What a front end under test says at one ask of the worker it started.
+/// A real one reads the ask and copies its token into the answer, and so
+/// does this, but for [`Say::Line`], which is written as it is.
+#[derive(Debug, Clone)]
+pub(crate) enum Say {
+    /// A yes that holds the token of the ask it is said at.
+    Yes,
+
+    /// A no that holds that token.
+    No,
+
+    /// A yes that holds the token of an earlier ask of the run: its
+    /// `nth`, counted from 0.
+    YesToAsk(usize),
+
+    /// This line as it stands, whatever the ask's token is.
+    Line(String),
+}
+
+/// One answer as a front end writes it: the line that holds `token`, as
+/// an ask's `EpochReady` gave it, and `action`, `apply` or `abort`.
+pub(crate) fn answer_line(token: &Value, action: &str) -> String {
+    format!("{}\n", json!({ "token": token, "action": action }))
+}
+
+/// A yes that is whole and holds a token its writer made up: one that no
+/// ask holds, since a run takes each of its own from the system's
+/// randomness.
+pub(crate) fn guessed_yes() -> String {
+    answer_line(&json!("00000000000000000000000000000000"), "apply")
+}
+
 /// A scratch directory, with the directory a plan manages things under:
 /// `target`, there and empty.
 pub(crate) struct Scratch {
@@ -96,13 +128,13 @@ impl Scratch {
 
     /// Run the worker over `plan`, with its stdin closed.
     pub(crate) fn run(&self, plan: &str, args: &[&str]) -> Run {
-        run_worker(self.dir.path(), plan, args, "")
+        run_worker(self.dir.path(), plan, args, &[])
     }
 
     /// Run the worker over `plan`, answered as its starter would answer
-    /// it: each line of `answers` is written to its stdin as the worker
-    /// asks, one line an ask, and the stdin is closed after the last.
-    pub(crate) fn run_answering(&self, plan: &str, args: &[&str], answers: &str) -> Run {
+    /// it: each of `answers` is written to its stdin as the worker asks,
+    /// one an ask, and the stdin is closed after the last.
+    pub(crate) fn run_answering(&self, plan: &str, args: &[&str], answers: &[Say]) -> Run {
         run_worker(self.dir.path(), plan, args, answers)
     }
 
@@ -129,7 +161,7 @@ impl Scratch {
             .arg("--plan")
             .arg(&plan_path)
             .args(args);
-        read_run(wait_on(command, ""))
+        read_run(wait_on(command, &[]))
     }
 
     /// Apply `plan` with every epoch approved. Panics unless it succeeded.
@@ -174,10 +206,10 @@ pub(crate) fn records(dir: &Path) -> Vec<(String, String)> {
 }
 
 /// Run the built worker over `plan` in `dir`, with `args` after the root
-/// and the plan, to its end. `answers` is written to its stdin a line at
+/// and the plan, to its end. `answers` is written to its stdin, one at
 /// each ask ([`wait_on`]), and everything the worker writes stays inside
 /// `dir`, the run's record among it. One `dir` takes any number of runs.
-fn worker_output(dir: &Path, plan: &str, args: &[&str], answers: &str) -> Output {
+fn worker_output(dir: &Path, plan: &str, args: &[&str], answers: &[Say]) -> Output {
     let root = dir.join("project");
     fs::create_dir_all(&root).expect("create the scratch project");
     let plan_path = root.join("plan.lusid");
@@ -186,15 +218,15 @@ fn worker_output(dir: &Path, plan: &str, args: &[&str], answers: &str) -> Output
 }
 
 /// Run the built worker with `root` as its `--root` and `plan_path` as its
-/// `--plan`, then `args`, to its end. `answers` is written to its stdin a
-/// line at each ask ([`wait_on`]), and everything the worker writes stays
+/// `--plan`, then `args`, to its end. `answers` is written to its stdin,
+/// one at each ask ([`wait_on`]), and everything the worker writes stays
 /// inside `dir`.
 fn worker_output_at(
     dir: &Path,
     root: &Path,
     plan_path: &Path,
     args: &[&str],
-    answers: &str,
+    answers: &[Say],
 ) -> Output {
     let command = worker_command(dir, root, plan_path, args, Stdio::piped());
     wait_on(command, answers)
@@ -216,7 +248,7 @@ pub(crate) fn run_with_stdout_unread(
     drop(reader);
 
     let command = worker_command(dir, &root, &plan_path, args, writer.into());
-    let output = wait_on(command, "");
+    let output = wait_on(command, &[]);
     (
         output.status.code(),
         String::from_utf8_lossy(&output.stderr).into_owned(),
@@ -304,7 +336,7 @@ pub(crate) fn run_on_a_terminal(dir: &Path, plan: &str, args: &[&str]) -> (Optio
         .arg(format!("exec {worker}"))
         .arg("/dev/null");
     in_scratch(&mut command, dir, Stdio::piped());
-    let output = wait_on(command, "");
+    let output = wait_on(command, &[]);
     (
         output.status.code(),
         String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -412,7 +444,7 @@ impl Machine {
     /// `args` after it and its stdin closed, to its end. Panics as
     /// [`run_worker`] does.
     pub(crate) fn run(&self, start: &str, args: &[&str]) -> Run {
-        read_run(wait_on(self.worker_of(start, args), ""))
+        read_run(wait_on(self.worker_of(start, args), &[]))
     }
 
     /// Start the worker as [`run`](Self::run) does, with `env` added to
@@ -432,7 +464,7 @@ impl Machine {
     /// told that `told` was staged for it, a path it refuses: its exit
     /// code and what it wrote to stdout and to stderr.
     pub(crate) fn run_told(&self, start: &str, told: &Path) -> (Option<i32>, String, String) {
-        let output = wait_on(self.worker_told(start, told, &["--yes"]), "");
+        let output = wait_on(self.worker_told(start, told, &["--yes"]), &[]);
         (
             output.status.code(),
             String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -591,7 +623,7 @@ pub(crate) fn wait_for(mut worker: std::process::Child) -> (Option<i32>, String,
 pub(crate) fn read_with(dir: &Path, args: &[&str]) -> (Option<i32>, String, String) {
     let mut command = worker_in(dir, Stdio::piped());
     command.args(args);
-    let output = wait_on(command, "");
+    let output = wait_on(command, &[]);
     (
         output.status.code(),
         String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -608,14 +640,15 @@ pub(crate) fn start_read(dir: &Path, args: &[&str]) -> std::process::Child {
 }
 
 /// Start `command` and wait on it to its end, answering it as a front end
-/// that started it would: each line of `answers` is written to its stdin
-/// once the worker has written its next ask, an `EpochReady`, and the
-/// stdin is closed once the last is written. With no answer it is closed
-/// at once.
+/// that started it would: it reads each ask the worker writes, an
+/// `EpochReady`, and then writes the next of `answers` to the worker's
+/// stdin, with that ask's token where the answer is one that holds it.
+/// The stdin is closed once the last is written. With no answer it is
+/// closed at once.
 ///
-/// A worker reads its front ends from its start, and drops what it reads
-/// while no ask stands, so an answer counts only once its ask is written.
-fn wait_on(mut command: Command, answers: &str) -> Output {
+/// An answer names its ask by a token that only the ask holds, so nothing
+/// written before the worker has asked can answer it.
+fn wait_on(mut command: Command, answers: &[Say]) -> Output {
     runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -623,7 +656,7 @@ fn wait_on(mut command: Command, answers: &str) -> Output {
         .block_on(async {
             let mut child = command.spawn().expect("start the lusid-apply binary");
             let mut stdin = child.stdin.take();
-            let mut answers = answers.split_inclusive('\n').peekable();
+            let mut answers = answers.iter().peekable();
             if answers.peek().is_none() {
                 stdin = None;
             }
@@ -631,6 +664,8 @@ fn wait_on(mut command: Command, answers: &str) -> Output {
             let mut stderr = child.stderr.take().expect("the worker's stderr is a pipe");
             let answering = async {
                 let mut written = Vec::new();
+                // The token of each ask the worker has written, in order.
+                let mut tokens: Vec<Value> = Vec::new();
                 // A worker whose stdout is no pipe of this test's writes
                 // its asks where the test cannot see them, and is answered
                 // nothing.
@@ -646,12 +681,21 @@ fn wait_on(mut command: Command, answers: &str) -> Output {
                         return written;
                     }
                     written.extend_from_slice(&line);
-                    let asks = serde_json::from_slice::<Value>(&line)
-                        .is_ok_and(|line| line["event"].get("EpochReady").is_some());
-                    if !asks {
+                    let ask = serde_json::from_slice::<Value>(&line)
+                        .ok()
+                        .and_then(|line| line["event"].get("EpochReady").cloned());
+                    let Some(ask) = ask else {
                         continue;
-                    }
-                    if let (Some(answer), Some(to)) = (answers.next(), stdin.as_mut()) {
+                    };
+                    tokens.push(ask["token"].clone());
+                    if let (Some(say), Some(to)) = (answers.next(), stdin.as_mut()) {
+                        let asked = tokens.last().expect("the ask just read");
+                        let answer = match say {
+                            Say::Yes => answer_line(asked, "apply"),
+                            Say::No => answer_line(asked, "abort"),
+                            Say::YesToAsk(nth) => answer_line(&tokens[*nth], "apply"),
+                            Say::Line(line) => line.clone(),
+                        };
                         // A worker that reads no answer may have ended by
                         // now, and a write to a pipe nobody reads is no
                         // failure of the test.
@@ -686,7 +730,7 @@ fn wait_on(mut command: Command, answers: &str) -> Output {
 /// Run the worker as [`run_worker`] does, with a command line it refuses,
 /// and return its exit code and what it wrote to stdout.
 pub(crate) fn run_refused(dir: &Path, plan: &str, args: &[&str]) -> (Option<i32>, String) {
-    let output = worker_output(dir, plan, args, "");
+    let output = worker_output(dir, plan, args, &[]);
     (
         output.status.code(),
         String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -694,12 +738,12 @@ pub(crate) fn run_refused(dir: &Path, plan: &str, args: &[&str]) -> (Option<i32>
 }
 
 /// Run the built worker over `plan` in `dir`, with `args` after the root
-/// and the plan, answered with `answers` a line at each ask, to its end.
+/// and the plan, answered with `answers`, one at each ask, to its end.
 ///
 /// Panics unless stdout is a stream as every run writes it: each line an
 /// event in its envelope, the first the version, and the sequence numbers
 /// counting the lines from 0. So each test here holds that for its ending.
-pub(crate) fn run_worker(dir: &Path, plan: &str, args: &[&str], answers: &str) -> Run {
+pub(crate) fn run_worker(dir: &Path, plan: &str, args: &[&str], answers: &[Say]) -> Run {
     read_run(worker_output(dir, plan, args, answers))
 }
 
@@ -707,7 +751,7 @@ pub(crate) fn run_worker(dir: &Path, plan: &str, args: &[&str], answers: &str) -
 /// at `root`, each as its command line names it, with `args` after them
 /// and its stdin closed, to its end. Panics as [`run_worker`] does.
 pub(crate) fn run_worker_at(dir: &Path, root: &Path, plan_path: &Path, args: &[&str]) -> Run {
-    read_run(worker_output_at(dir, root, plan_path, args, ""))
+    read_run(worker_output_at(dir, root, plan_path, args, &[]))
 }
 
 /// As [`run_worker_at`], with a command line the worker refuses: its exit
@@ -718,7 +762,7 @@ pub(crate) fn run_refused_at(
     plan_path: &Path,
     args: &[&str],
 ) -> (Option<i32>, String, String) {
-    let output = worker_output_at(dir, root, plan_path, args, "");
+    let output = worker_output_at(dir, root, plan_path, args, &[]);
     (
         output.status.code(),
         String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -729,35 +773,46 @@ pub(crate) fn run_refused_at(
 /// What a worker that ended with `output` wrote, as a [`Run`]. Panics
 /// unless its stdout is a stream as every run writes it.
 fn read_run(output: Output) -> Run {
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-    let events: Vec<Value> = stdout
-        .lines()
-        .enumerate()
-        .map(|(number, line)| {
-            let mut line: Value =
-                serde_json::from_str(line).expect("each line of stdout is one JSON value");
-            assert_eq!(
-                line["seq"],
-                json!(number),
-                "line {number} carries its number:\n{stdout}"
-            );
-            assert!(
-                line["at"].is_string(),
-                "line {number} says when it was written:\n{stdout}"
-            );
-            line["event"].take()
-        })
-        .collect();
-    assert_eq!(
-        events.first(),
-        Some(&json!({ "StreamVersion": { "version": STREAM_VERSION } })),
-        "the stream opens with the version:\n{stdout}\n{stderr}"
-    );
-    Run {
-        code: output.status.code(),
-        events,
-        stdout,
-        stderr,
+    Run::of(
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+impl Run {
+    /// The run of a worker that exited with `code` and wrote `stdout` and
+    /// `stderr`, as [`wait_for`] returns them. Panics unless its stdout is
+    /// a stream as every run writes it.
+    pub(crate) fn of(code: Option<i32>, stdout: String, stderr: String) -> Self {
+        let events: Vec<Value> = stdout
+            .lines()
+            .enumerate()
+            .map(|(number, line)| {
+                let mut line: Value =
+                    serde_json::from_str(line).expect("each line of stdout is one JSON value");
+                assert_eq!(
+                    line["seq"],
+                    json!(number),
+                    "line {number} carries its number:\n{stdout}"
+                );
+                assert!(
+                    line["at"].is_string(),
+                    "line {number} says when it was written:\n{stdout}"
+                );
+                line["event"].take()
+            })
+            .collect();
+        assert_eq!(
+            events.first(),
+            Some(&json!({ "StreamVersion": { "version": STREAM_VERSION } })),
+            "the stream opens with the version:\n{stdout}\n{stderr}"
+        );
+        Self {
+            code,
+            events,
+            stdout,
+            stderr,
+        }
     }
 }

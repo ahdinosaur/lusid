@@ -157,13 +157,13 @@ where
             continue;
         };
         let asked = match &sequenced.event {
-            AppUpdate::EpochReady { resource_epoch, .. } => Some(*resource_epoch),
+            AppUpdate::EpochReady { token, .. } => Some(token.clone()),
             _ => None,
         };
         events.extend([sequenced.event]);
-        if let Some(resource_epoch) = asked {
+        if let Some(token) = asked {
             let no = AskAnswer {
-                resource_epoch,
+                token,
                 action: AckAction::Abort,
             };
             write_answer(&mut stdin, no).await?;
@@ -176,7 +176,7 @@ mod tests {
     use std::time::Duration;
 
     use lusid_apply_stdio::{
-        AbortedAt, AbortedBy, EpochSummary, RunEnding, STREAM_VERSION, Sequenced,
+        AbortedAt, AbortedBy, AskToken, EpochSummary, RunEnding, STREAM_VERSION, Sequenced,
     };
 
     use super::*;
@@ -285,6 +285,7 @@ mod tests {
     async fn an_epoch_that_asks_to_be_applied_is_told_no() {
         let ready = AppUpdate::EpochReady {
             resource_epoch: 0,
+            token: AskToken::of([0x5e; AskToken::BYTES]),
             summary: EpochSummary {
                 ask: lusid_apply_stdio::EpochAsk::Epoch,
                 atoms_total: 1,
@@ -322,7 +323,7 @@ mod tests {
 
         assert_eq!(
             String::from_utf8_lossy(&asked),
-            "{\"resource_epoch\":0,\"action\":\"abort\"}\n",
+            "{\"token\":\"5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e\",\"action\":\"abort\"}\n",
             "one answer, to the one epoch that asked"
         );
         assert!(

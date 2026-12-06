@@ -184,8 +184,9 @@ struct Cli {
     /// Whoever started this worker is a front end that answers: it reads
     /// what this start writes from the first line, can show an ask, and
     /// writes its answer on this start's stdin, one line of JSON for an
-    /// ask, as `{"resource_epoch":3,"action":"apply"}` or `"abort"`. It is
-    /// there until that stdin closes.
+    /// ask, which holds the `token` that ask's `EpochReady` gave, as
+    /// `{"token":"9f86d081884c7d659a2feaa0c55ad015","action":"apply"}` or
+    /// `"abort"`. It is there until that stdin closes.
     ///
     /// On a run that asks, an apply with no `--yes`, the answers are to
     /// this run's asks. With `--show-run` and `--follow` they are to the

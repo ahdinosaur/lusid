@@ -123,7 +123,7 @@ pub use unapproved::{Difference, Unapproved};
 /// renamed, removed or given another meaning, or a kind of a failed run's
 /// error added. A [`StreamReader`] refuses an event it does not know, and
 /// so a kind of error it does not know, and skips a field it does not know.
-pub const STREAM_VERSION: u32 = 24;
+pub const STREAM_VERSION: u32 = 25;
 
 /// One line of the stream: an event, its place in the run's stream, and
 /// when it was written.
@@ -393,7 +393,9 @@ pub enum AppUpdate {
     /// least one atom change or one handler queued (empty epochs skip
     /// emission to avoid prompt fatigue). The producer runs no op of the
     /// epoch until the ask is answered, by a front end that is attached as
-    /// one that answers: it writes one [`AskAnswer`] that names this epoch.
+    /// one that answers: it writes one [`AskAnswer`] that holds this ask's
+    /// `token`, which the producer made up at random as it asked. So an
+    /// answer is written only by what has read the ask.
     /// Where none is attached once this event is written, or each that was
     /// leaves before it answers, the run ends as
     /// [`RunEnding::NeedsApproval`]. With `--yes` the producer still writes
@@ -410,6 +412,7 @@ pub enum AppUpdate {
     /// epoch's atoms, as ever. A yes approves both.
     EpochReady {
         resource_epoch: usize,
+        token: AskToken,
         summary: EpochSummary,
     },
 
@@ -671,19 +674,46 @@ pub enum AckAction {
     Abort,
 }
 
+/// The name of one ask: what the run makes up as it asks, at random, and
+/// writes in that ask's [`AppUpdate::EpochReady`]. Nothing holds it before
+/// the ask is written, and no two asks hold the same one, in one run or in
+/// two.
+///
+/// A front end copies it from the ask into its answer, and reads nothing
+/// out of it. It is no secret from the run's user, who can read the run's
+/// record, and it is no guard against another user: it keeps a line that
+/// was written unseen from counting as an answer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct AskToken(String);
+
+impl AskToken {
+    /// How many bytes of the system's randomness a token is made of.
+    pub const BYTES: usize = 16;
+
+    /// The token of `bytes`, which its maker took from the system's
+    /// randomness: lowercase hex, two characters a byte.
+    pub fn of(bytes: [u8; Self::BYTES]) -> Self {
+        Self(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+    }
+}
+
 /// One answer to an ask: the one line a front end writes for an
 /// [`AppUpdate::EpochReady`] it showed, on the stdin of a worker it started
-/// with `--answers`. On the wire: `{"resource_epoch":3,"action":"apply"}`,
-/// or `"abort"`.
+/// with `--answers`. On the wire:
+/// `{"token":"9f86d081884c7d659a2feaa0c55ad015","action":"apply"}`, or
+/// `"abort"`.
 ///
-/// It names the ask it answers, by the epoch of that `EpochReady`: a run
-/// asks once in an epoch at most. So an answer that comes late, after
+/// It names the ask it answers by that ask's token, and by nothing else: it
+/// holds no epoch. So nothing written before an ask answers it, since
+/// nothing held its token then, and an answer that comes late, after
 /// another front end has answered the same ask, approves nothing of a later
-/// one: the worker drops an answer that does not name the ask it stands at.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// one. The worker drops an answer that does not hold the token of the ask
+/// it stands at, and reads a line that holds no token as no answer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AskAnswer {
-    /// The `resource_epoch` of the `EpochReady` this answers.
-    pub resource_epoch: usize,
+    /// The `token` of the `EpochReady` this answers.
+    pub token: AskToken,
     #[serde(flatten)]
     pub action: AckAction,
 }
@@ -3585,6 +3615,7 @@ mod tests {
             (
                 AppUpdate::EpochReady {
                     resource_epoch: 0,
+                    token: AskToken::of([0xa5; AskToken::BYTES]),
                     summary: EpochSummary {
                         ask: EpochAsk::Epoch,
                         atoms_total: 1,
@@ -3594,7 +3625,7 @@ mod tests {
                         truncated_count: 0,
                     },
                 },
-                r#"{"EpochReady":{"resource_epoch":0,"summary":{"ask":"Epoch","atoms_total":1,"atoms_changed":1,"handlers":[],"change_labels":[{"atom":"file:/a","kind":"Modified","summary":"change /a"}],"truncated_count":0}}}"#,
+                r#"{"EpochReady":{"resource_epoch":0,"token":"a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5","summary":{"ask":"Epoch","atoms_total":1,"atoms_changed":1,"handlers":[],"change_labels":[{"atom":"file:/a","kind":"Modified","summary":"change /a"}],"truncated_count":0}}}"#,
             ),
         ];
         for (event, line) in cases {
@@ -3655,29 +3686,53 @@ mod tests {
         }
     }
 
-    /// An answer's line names its ask and says yes or no, and a line that
-    /// names no ask is no answer.
+    /// A token is its sixteen bytes as lowercase hex, and is written as a
+    /// plain string.
     #[test]
-    fn an_answer_s_line_names_the_epoch_it_answers_and_reads_back() {
+    fn a_token_is_its_bytes_as_32_characters_of_lowercase_hex() {
+        let mut bytes = [0; AskToken::BYTES];
+        bytes[0] = 0x9f;
+        bytes[15] = 0x0a;
+        let token = AskToken::of(bytes);
+        assert_eq!(
+            serde_json::to_string(&token).unwrap(),
+            r#""9f00000000000000000000000000000a""#
+        );
+    }
+
+    /// An answer's line names its ask by the ask's token and says yes or
+    /// no. A line that holds no token is no answer, one that names an
+    /// epoch in its place among them.
+    #[test]
+    fn an_answer_s_line_holds_the_token_of_the_ask_it_answers_and_reads_back() {
+        let token = AskToken::of([0x3c; AskToken::BYTES]);
         let yes = AskAnswer {
-            resource_epoch: 3,
+            token: token.clone(),
             action: AckAction::Apply,
         };
         let no = AskAnswer {
-            resource_epoch: 0,
+            token,
             action: AckAction::Abort,
         };
         let yes_line = serde_json::to_string(&yes).unwrap();
-        assert_eq!(yes_line, r#"{"resource_epoch":3,"action":"apply"}"#);
+        assert_eq!(
+            yes_line,
+            r#"{"token":"3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c","action":"apply"}"#
+        );
         let no_line = serde_json::to_string(&no).unwrap();
-        assert_eq!(no_line, r#"{"resource_epoch":0,"action":"abort"}"#);
+        assert_eq!(
+            no_line,
+            r#"{"token":"3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c","action":"abort"}"#
+        );
 
         assert_eq!(serde_json::from_str::<AskAnswer>(&yes_line).unwrap(), yes);
         assert_eq!(serde_json::from_str::<AskAnswer>(&no_line).unwrap(), no);
         for no_answer in [
             r#"{"action":"apply"}"#,
-            r#"{"resource_epoch":3}"#,
-            r#"{"resource_epoch":3,"action":"maybe"}"#,
+            r#"{"resource_epoch":3,"action":"apply"}"#,
+            r#"{"token":3,"action":"apply"}"#,
+            r#"{"token":"3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c"}"#,
+            r#"{"token":"3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c","action":"maybe"}"#,
         ] {
             assert!(
                 serde_json::from_str::<AskAnswer>(no_answer).is_err(),
@@ -3705,8 +3760,8 @@ mod tests {
         );
         assert!(serde_json::from_str::<AskAnswer>(CancelRun::LINE).is_err());
         for no_cancel in [
-            r#"{"resource_epoch":3,"action":"abort"}"#,
-            r#"{"resource_epoch":3,"action":"cancel"}"#,
+            r#"{"token":"3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c","action":"abort"}"#,
+            r#"{"token":"3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c","action":"cancel"}"#,
             r#"{"action":"abort"}"#,
             r#"{}"#,
         ] {
@@ -4057,7 +4112,10 @@ mod tests {
                 .expect("an event")
                 .event
         };
-        read(line(0, r#"{"StreamVersion":{"version":24}}"#));
+        read(line(
+            0,
+            &format!(r#"{{"StreamVersion":{{"version":{STREAM_VERSION}}}}}"#),
+        ));
         let cut = read(line(
             1,
             r#"{"OperationApplyOutputCut":{"index":[0,0],"stream":"Stdout"}}"#,

@@ -7,8 +7,7 @@ use std::path::Path;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use crate::approved::no;
-use crate::harness::run_worker;
+use crate::harness::{Say, run_worker};
 
 /// A plan that holds the directory at `target` present, with `on_change`
 /// appended to the item as it is.
@@ -37,7 +36,7 @@ fn an_abort_at_a_confirm_ends_stdout_with_the_final_event_once() {
 
     // No `--yes`, and whoever started the worker answers: the worker asks
     // at the first epoch, and is told no, which is an abort.
-    let run = run_worker(dir.path(), &plan, &["--answers"], &no(0));
+    let run = run_worker(dir.path(), &plan, &["--answers"], &[Say::No]);
 
     assert_eq!(run.code, Some(130), "{run}");
     assert!(!target.exists(), "an aborted run made the target: {run}");
@@ -72,7 +71,7 @@ fn an_operation_that_cannot_start_fails_its_atom_and_the_run() {
     );
     let plan = directory_plan(&target, &on_change);
 
-    let run = run_worker(dir.path(), &plan, &["--yes"], "");
+    let run = run_worker(dir.path(), &plan, &["--yes"], &[]);
 
     assert_eq!(run.code, Some(1), "{run}");
     assert!(target.is_dir(), "the change before the handler: {run}");

@@ -635,9 +635,11 @@ fn event_entry(seq: u64, event: AppUpdate, shortened: &mut Vec<Shortened>) -> Ev
             atom,
             error: shorten("error", &error, shortened),
         },
+        // The entry leaves the ask's token out: no tool answers an ask.
         AppUpdate::EpochReady {
             resource_epoch,
             summary,
+            ..
         } => EventEntry::EpochReady {
             epoch: resource_epoch + 1,
             ask: ask_word(summary.ask),

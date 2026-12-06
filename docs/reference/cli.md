@@ -639,6 +639,7 @@ run needs approval at epoch 4: command:check would change, which the preview cou
 - Every epoch before that one stays applied, and no operation of that epoch or a later one has run.
 - A fresh preview can now probe the atom, since what it requires is applied. Its change set holds the change, and an apply of it carries on from that epoch.
 - Whether someone is there is known when the run asks, not when it starts. lusid tells its worker that it answers, as `lusid-apply --answers`, where it draws the TUI and nowhere else, and is there for as long as its screen is up. [`lusid-apply`](../../lusid-apply/README.md#who-answers-an-ask) has who else may answer, and what an answer travels on.
+- An answer names its ask by a token that the run makes up at random as it asks. Under [`--json`](#--json) the ask's `EpochReady` holds it under `token`. So nothing written before the run asked answers it: an answer comes only from what has read the ask.
 - [`runs <machine> <run>`](#runs-machine) follows a run. Its plain log and its `--json` answer none of the run's asks, and [its TUI](#a-run-on-a-terminal) answers them as the run's own does.
 - An epoch that holds such a change beside an atom that is not as approved stops as [not as approved](#--change-set-file), and asks nothing.
 
@@ -1230,7 +1231,7 @@ Stdout is then the stream of the `lusid-apply` worker: one JSON object per line,
 Four lines of one run's sixteen:
 
 ```json
-{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":24}}}
+{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":25}}}
 {"seq":1,"at":"2026-12-06T02:36:43.123Z","event":{"RunStarted":{"run":"20261206-023643-123-apply","kind":"Apply","plan":"plans/web.lusid","selection":[],"change_set":null}}}
 {"seq":3,"at":"2026-12-06T02:36:43.151Z","event":{"ResourcesStart":{}}}
 {"seq":15,"at":"2026-12-06T02:36:44.902Z","event":{"RunEnded":{"Succeeded":{"had_changes":true}}}}

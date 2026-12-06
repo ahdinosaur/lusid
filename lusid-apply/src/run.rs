@@ -16,15 +16,17 @@
 //! - **The approval.** No operation is asked for that no approval covers.
 //!   An approval is one thing, given in one of two ways. With no change
 //!   set ([`Writes::Asked`]) it is given a step at a time: an epoch in
-//!   which an atom changes, or a handler is due, sends
-//!   [`AppUpdate::EpochReady`] and asks, and a yes approves what that ask
+//!   which an atom changes, or a handler is due, asks
+//!   ([`Effect::AskApproval`], which the driver writes as
+//!   [`AppUpdate::EpochReady`]), and a yes approves what that ask
 //!   showed. An epoch with nothing to do asks nothing. With a change set
 //!   ([`Writes::Approved`]) it was given whole, before the run: the epoch
 //!   asks nothing, and goes on only where what it found is what the
 //!   change set holds for it. One thing such a run still asks about: a
 //!   change the preview could not know, below.
 //! - **An ask nobody answers.** The core does not know who is there to
-//!   answer: it sends the ask and the driver says what came of it. Where
+//!   answer, nor the token an answer names the ask by, which is random:
+//!   it says what to ask and the driver says what came of it. Where
 //!   nobody is there ([`Input::Unanswered`]) the run ends as one that
 //!   needs approval ([`Ending::NeedsApproval`]), before the epoch's first
 //!   operation.
@@ -193,13 +195,18 @@ pub(crate) enum Effect<F> {
         probes: Vec<Probe>,
     },
 
-    /// Ask for an approval of what the [`AppUpdate::EpochReady`] sent just
-    /// before shows: an epoch, or in a run held to a change set the
-    /// changes of an epoch that the preview could not know.
-    /// `resource_epoch` is the epoch of that event, which an answer names.
-    /// Answer with [`Input::Approved`], [`Input::Canceled`] or
+    /// Ask for an approval of what `summary` shows: an epoch, or in a run
+    /// held to a change set the changes of an epoch that the preview could
+    /// not know. The driver writes the ask, [`AppUpdate::EpochReady`], of
+    /// `resource_epoch` and `summary`, with a token it makes up for this
+    /// ask alone, which an answer names the ask by. The core holds no
+    /// token: it is random, and the core's steps are the same from run to
+    /// run. Answer with [`Input::Approved`], [`Input::Canceled`] or
     /// [`Input::Unanswered`].
-    AskApproval { resource_epoch: usize },
+    AskApproval {
+        resource_epoch: usize,
+        summary: EpochSummary,
+    },
 
     /// Run this operation, and answer with [`Input::OperationDone`], or
     /// with [`Input::Canceled`] in its place, the operation not started.
@@ -891,7 +898,7 @@ impl Run {
                         .any(|unapproved| unapproved.atom == label.atom)
                 });
                 unapproved.extend(fires.iter().cloned().flat_map(not_held));
-                effects.push(Effect::Emit(AppUpdate::EpochReady {
+                effects.push(Effect::AskApproval {
                     resource_epoch,
                     summary: build_epoch_summary(
                         EpochAsk::Unknown,
@@ -900,8 +907,7 @@ impl Run {
                         fires,
                         change_labels,
                     ),
-                }));
-                effects.push(Effect::AskApproval { resource_epoch });
+                });
                 self.stage = Stage::Asking {
                     resource_epoch,
                     changes,
@@ -923,7 +929,7 @@ impl Run {
         // An epoch with no change and no handler due changes nothing on the
         // target, so nobody is asked about it.
         if atoms_changed > 0 || !handlers.is_empty() {
-            effects.push(Effect::Emit(AppUpdate::EpochReady {
+            effects.push(Effect::AskApproval {
                 resource_epoch,
                 summary: build_epoch_summary(
                     EpochAsk::Epoch,
@@ -932,8 +938,7 @@ impl Run {
                     handlers,
                     change_labels,
                 ),
-            }));
-            effects.push(Effect::AskApproval { resource_epoch });
+            });
             self.stage = Stage::Asking {
                 resource_epoch,
                 changes,
@@ -1487,9 +1492,17 @@ mod tests {
                         .collect();
                     format!("-> probe, of epoch {resource_epoch}: {}", probes.join(", "))
                 }
-                Effect::AskApproval { resource_epoch } => {
-                    format!("-> ask, of epoch {resource_epoch}")
-                }
+                // Two lines: the ask as the driver writes it, less its
+                // token, and the wait for its answer.
+                Effect::AskApproval {
+                    resource_epoch,
+                    summary,
+                } => format!(
+                    "EpochReady {resource_epoch}: {} of {} atoms change, {} handlers due\n-> ask, of epoch {resource_epoch}",
+                    summary.atoms_changed,
+                    summary.atoms_total,
+                    summary.handlers.len(),
+                ),
                 // Two lines: the start event, which is the effect's own
                 // and written as the operation starts, and the run.
                 Effect::RunOperation {
@@ -1576,15 +1589,6 @@ mod tests {
                 None => format!("ResourceChangesNode {atom}: no change"),
             },
             AppUpdate::OperationsNode { atom, .. } => format!("OperationsNode {atom}"),
-            AppUpdate::EpochReady {
-                resource_epoch,
-                summary,
-            } => format!(
-                "EpochReady {resource_epoch}: {} of {} atoms change, {} handlers due",
-                summary.atoms_changed,
-                summary.atoms_total,
-                summary.handlers.len(),
-            ),
             AppUpdate::OperationsApplyEpochAdded {
                 epoch_index,
                 resource_epoch,
@@ -2259,10 +2263,10 @@ mod tests {
         );
     }
 
-    /// The summary of the one `EpochReady` among `effects`.
+    /// The summary of the one ask among `effects`.
     fn asked(effects: &[Effect<Failure>]) -> &EpochSummary {
         let mut asks = effects.iter().filter_map(|effect| match effect {
-            Effect::Emit(AppUpdate::EpochReady { summary, .. }) => Some(summary),
+            Effect::AskApproval { summary, .. } => Some(summary),
             _ => None,
         });
         let summary = asks.next().expect("the step asks");
@@ -2871,7 +2875,7 @@ mod tests {
         let shown: Vec<String> = asked
             .iter()
             .filter_map(|effect| match effect {
-                Effect::Emit(AppUpdate::EpochReady { summary, .. }) => Some(summary),
+                Effect::AskApproval { summary, .. } => Some(summary),
                 _ => None,
             })
             .flat_map(|summary| &summary.change_labels)
@@ -3518,7 +3522,7 @@ mod tests {
         let asks: Vec<usize> = effects
             .iter()
             .filter_map(|effect| match effect {
-                Effect::AskApproval { resource_epoch } => Some(*resource_epoch),
+                Effect::AskApproval { resource_epoch, .. } => Some(*resource_epoch),
                 _ => None,
             })
             .collect();

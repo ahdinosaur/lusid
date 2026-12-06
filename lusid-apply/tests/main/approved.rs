@@ -10,7 +10,7 @@ use std::{
 
 use serde_json::{Value, json};
 
-use crate::harness::{Run, Scratch, run_refused};
+use crate::harness::{Run, Say, Scratch, guessed_yes, run_refused, start_worker, wait_for};
 use crate::preview::{answer, change_set};
 
 /// A plan of two epochs under `target`: the directory `first`, and the
@@ -42,15 +42,10 @@ setup: (params, system) =>
     )
 }
 
-/// A yes to the ask of the epoch `resource_epoch`, as a front end writes
-/// one: one line.
-pub(crate) fn yes(resource_epoch: usize) -> String {
+/// A line that says yes to the epoch `resource_epoch` and holds no token:
+/// an epoch names no ask, so it is no answer.
+fn yes_that_names_an_epoch(resource_epoch: usize) -> String {
     format!("{{\"resource_epoch\":{resource_epoch},\"action\":\"apply\"}}\n")
-}
-
-/// A no to the ask of the epoch `resource_epoch`.
-pub(crate) fn no(resource_epoch: usize) -> String {
-    format!("{{\"resource_epoch\":{resource_epoch},\"action\":\"abort\"}}\n")
 }
 
 impl Scratch {
@@ -472,8 +467,8 @@ impl ProgramThenCommand {
     }
 
     /// Apply the plan held to the change set, with `args` after it and
-    /// `answers` on the worker's stdin.
-    fn apply(&self, args: &[&str], answers: &str) -> Run {
+    /// `answers` on the worker's stdin, one at each ask.
+    fn apply(&self, args: &[&str], answers: &[Say]) -> Run {
         let args = [&["--change-set", &self.approved], args].concat();
         self.scratch.run_answering(&self.plan, &args, answers)
     }
@@ -503,9 +498,9 @@ fn an_unknown_that_turns_out_to_be_a_change_ends_a_run_with_none_attached_as_nee
  {
     let fixture = ProgramThenCommand::previewed("");
 
-    // A yes stands on the worker's stdin, which a worker that was not
-    // started with `--answers` never reads.
-    let run = fixture.apply(&[], &yes(ProgramThenCommand::ASKED));
+    // A yes to the ask is written on the worker's stdin, which a worker
+    // that was not started with `--answers` never reads.
+    let run = fixture.apply(&[], &[Say::Yes]);
 
     assert_eq!(run.code, Some(4), "{run}");
     let ended = json!({ "RunEnded": { "NeedsApproval": {
@@ -540,7 +535,7 @@ fn an_unknown_that_turns_out_to_be_a_change_ends_a_run_with_none_attached_as_nee
 fn a_run_that_needs_approval_names_the_handler_the_unknown_s_change_fires() {
     let fixture = ProgramThenCommand::previewed(FIRES);
 
-    let run = fixture.apply(&[], "");
+    let run = fixture.apply(&[], &[]);
 
     assert_eq!(run.code, Some(4), "{run}");
     let ended = &run.events.last().expect("a final event")["RunEnded"]["NeedsApproval"];
@@ -558,13 +553,14 @@ fn a_run_that_needs_approval_names_the_handler_the_unknown_s_change_fires() {
 
 /// Whoever started the worker answers: the run asks about the change the
 /// preview could not know, and shows it with the handler it fires and
-/// nothing else of the epoch. A yes on its stdin approves both: the change
-/// is applied, the handler fires, and the run succeeds.
+/// nothing else of the epoch. A yes on its stdin that holds the token of
+/// that ask approves both: the change is applied, the handler fires, and
+/// the run succeeds.
 #[test]
 fn an_apply_whose_starter_answers_yes_applies_the_change_the_preview_could_not_know_and_succeeds() {
     let fixture = ProgramThenCommand::previewed(FIRES);
 
-    let run = fixture.apply(&["--answers"], &yes(ProgramThenCommand::ASKED));
+    let run = fixture.apply(&["--answers"], &[Say::Yes]);
 
     assert_eq!(run.code, Some(0), "{run}");
     let asks = run.events_named("EpochReady");
@@ -588,18 +584,23 @@ fn an_apply_whose_starter_answers_yes_applies_the_change_the_preview_could_not_k
     assert_eq!(run.events.last(), Some(&succeeded), "{run}");
 }
 
-/// A no to that ask ends the run as aborted, with nothing of the epoch
-/// applied. So does a line that is no answer, and the ending says which
-/// of the two it was: nobody said no to the second.
+/// A no that holds the token of that ask ends the run as aborted, with
+/// nothing of the epoch applied. So does a line that is no answer, and the
+/// ending says which of the two it was: nobody said no to the second. A
+/// yes that names the ask's epoch and holds no token is such a line.
 #[test]
 fn a_no_to_the_ask_ends_the_run_as_aborted_with_exit_130_before_the_epoch_s_first_operation() {
     for (answers, by) in [
-        (no(ProgramThenCommand::ASKED), "No"),
-        ("yes please\n".to_owned(), "NotAnAnswer"),
+        (Say::No, "No"),
+        (Say::Line("yes please\n".to_owned()), "NotAnAnswer"),
+        (
+            Say::Line(yes_that_names_an_epoch(ProgramThenCommand::ASKED)),
+            "NotAnAnswer",
+        ),
     ] {
         let fixture = ProgramThenCommand::previewed(FIRES);
 
-        let run = fixture.apply(&["--answers"], &answers);
+        let run = fixture.apply(&["--answers"], std::slice::from_ref(&answers));
 
         assert_eq!(run.code, Some(130), "answered {answers:?}: {run}");
         assert_eq!(run.events_named("EpochReady").len(), 1, "{run}");
@@ -614,26 +615,64 @@ fn a_no_to_the_ask_ends_the_run_as_aborted_with_exit_130_before_the_epoch_s_firs
 }
 
 /// Whoever started the worker was to answer, and has gone by the time the
-/// run asks: its stdin has closed with no answer on it, or with a yes to
-/// another ask alone. That is nobody there, and no "no": the run ends as
-/// one that needs approval, with nothing of the epoch applied.
+/// run asks: its stdin has closed with no answer on it. That is nobody
+/// there, and no "no": the run ends as one that needs approval, with
+/// nothing of the epoch applied.
 #[test]
 fn a_starter_that_left_with_no_answer_to_the_ask_ends_the_run_as_needing_approval_and_exits_4() {
-    for answers in [String::new(), yes(ProgramThenCommand::ASKED - 1)] {
-        let fixture = ProgramThenCommand::previewed(FIRES);
+    let fixture = ProgramThenCommand::previewed(FIRES);
 
-        let run = fixture.apply(&["--answers"], &answers);
+    let run = fixture.apply(&["--answers"], &[]);
 
-        assert_eq!(run.code, Some(4), "answered {answers:?}: {run}");
+    fixture.needed_approval_with_nothing_of_the_epoch_applied(&run);
+}
+
+impl ProgramThenCommand {
+    /// Assert that `run`, an apply held to the change set, ended at its
+    /// ask as one that needs approval, with exit 4, and that every epoch
+    /// before the command's was applied and nothing of the command's.
+    pub(crate) fn needed_approval_with_nothing_of_the_epoch_applied(&self, run: &Run) {
+        assert_eq!(run.code, Some(4), "{run}");
         assert_eq!(run.events_named("EpochReady").len(), 1, "{run}");
         let ended = &run.events.last().expect("a final event")["RunEnded"]["NeedsApproval"];
         assert_eq!(ended["resource_epoch"], 3, "{run}");
         assert_eq!(ended["ask"], "Unknown", "{run}");
-        assert!(fixture.target.join("tool").is_file(), "{run}");
-        assert!(!fixture.target.join("installed").exists(), "{run}");
-        assert!(!fixture.target.join("fired").exists(), "{run}");
-        assert_eq!(applied_epochs(&run), [0, 1, 2], "{run}");
+        assert!(self.target.join("tool").is_file(), "{run}");
+        assert!(!self.target.join("installed").exists(), "{run}");
+        assert!(!self.target.join("fired").exists(), "{run}");
+        assert_eq!(applied_epochs(run), [0, 1, 2], "{run}");
     }
+}
+
+/// A yes written unseen approves nothing. The starter writes one that is
+/// whole and holds a token it made up, and leaves: before the run has
+/// asked, as the worker starts, or once the ask stands, by a writer that
+/// took nothing from it. No token but the ask's own names the ask, and
+/// nothing held that one before the ask was written, so the line is
+/// dropped, and the run finds nobody there: it ends as one that needs
+/// approval, with nothing of the epoch applied.
+#[test]
+fn a_yes_that_holds_a_token_it_guessed_fed_before_the_ask_or_once_it_stands_and_then_a_closed_stdin_ends_the_run_as_needing_approval_and_exits_4()
+ {
+    // As the worker starts.
+    let fixture = ProgramThenCommand::previewed(FIRES);
+    let mut worker = start_worker(
+        fixture.scratch.dir.path(),
+        &fixture.plan,
+        &["--change-set", &fixture.approved, "--answers"],
+        &[],
+    );
+    let mut stdin = worker.stdin.take().expect("the worker's stdin is a pipe");
+    std::io::Write::write_all(&mut stdin, guessed_yes().as_bytes()).expect("write the guess");
+    drop(stdin);
+    let (code, stdout, stderr) = wait_for(worker);
+    let run = Run::of(code, stdout, stderr);
+    fixture.needed_approval_with_nothing_of_the_epoch_applied(&run);
+
+    // Once the ask stands.
+    let fixture = ProgramThenCommand::previewed(FIRES);
+    let run = fixture.apply(&["--answers"], &[Say::Line(guessed_yes())]);
+    fixture.needed_approval_with_nothing_of_the_epoch_applied(&run);
 }
 
 /// `--answers` says who answers a run's asks, so the worker refuses it
@@ -827,8 +866,7 @@ fn an_apply_with_no_change_set_applies_the_epochs_answered_yes_and_stops_at_the_
     let scratch = Scratch::new();
     let plan = chain_plan(&scratch.target());
 
-    let answers = format!("{}{}", yes(0), no(1));
-    let run = scratch.run_answering(&plan, &["--answers"], &answers);
+    let run = scratch.run_answering(&plan, &["--answers"], &[Say::Yes, Say::No]);
 
     assert_eq!(run.code, Some(130), "{run}");
     assert_eq!(run.events_named("EpochReady").len(), 2, "{run}");
@@ -841,7 +879,7 @@ fn an_apply_with_no_change_set_applies_the_epochs_answered_yes_and_stops_at_the_
 
     // Run again, the epoch that was told no asks again. Told yes, it is
     // applied.
-    let run = scratch.run_answering(&plan, &["--answers"], &yes(1));
+    let run = scratch.run_answering(&plan, &["--answers"], &[Say::Yes]);
     assert_eq!(run.code, Some(0), "{run}");
     assert_eq!(
         scratch.target_holds(),
@@ -858,8 +896,9 @@ fn an_apply_with_no_change_set_and_none_attached_ends_at_its_first_ask_as_needin
     let scratch = Scratch::new();
     let plan = chain_plan(&scratch.target());
 
-    // A yes stands on a stdin the worker was not told to read.
-    let run = scratch.run_answering(&plan, &[], &yes(0));
+    // A yes to the ask is written on a stdin the worker was not told to
+    // read.
+    let run = scratch.run_answering(&plan, &[], &[Say::Yes]);
 
     assert_eq!(run.code, Some(4), "{run}");
     assert_eq!(run.events_named("EpochReady").len(), 1, "{run}");
@@ -883,8 +922,9 @@ fn an_apply_under_yes_applies_every_epoch_and_reads_no_answer() {
     let scratch = Scratch::new();
     let plan = chain_plan(&scratch.target());
 
-    // A no stands on the worker's stdin, which `--yes` never reads.
-    let run = scratch.run_answering(&plan, &["--yes"], &no(0));
+    // A no to the first ask is written on the worker's stdin, which
+    // `--yes` never reads.
+    let run = scratch.run_answering(&plan, &["--yes"], &[Say::No]);
 
     assert_eq!(run.code, Some(0), "{run}");
     // Each epoch still says what it is about to apply.
@@ -896,4 +936,59 @@ fn an_apply_under_yes_applies_every_epoch_and_reads_no_answer() {
     );
     let succeeded = json!({ "RunEnded": { "Succeeded": { "had_changes": true } } });
     assert_eq!(run.events.last(), Some(&succeeded), "{run}");
+}
+
+/// The token of each ask `run` wrote, in order.
+fn tokens(run: &Run) -> Vec<String> {
+    let asks = run.events_named("EpochReady");
+    let tokens = asks.iter().map(|ask| ask["token"].as_str());
+    tokens
+        .map(|token| token.expect("an ask holds a token").to_owned())
+        .collect()
+}
+
+/// A yes that holds the token of an earlier ask approves nothing of a
+/// later one. The first epoch's ask is answered yes, and the second's with
+/// that same line again, which is whole and was a yes a moment before. It
+/// is dropped: the starter then leaves, and the run ends as one that needs
+/// approval at the second epoch, with nothing of it applied.
+#[test]
+fn an_answer_that_holds_the_token_of_an_earlier_ask_approves_nothing_of_a_later_one() {
+    let scratch = Scratch::new();
+    let plan = chain_plan(&scratch.target());
+
+    let run = scratch.run_answering(&plan, &["--answers"], &[Say::Yes, Say::YesToAsk(0)]);
+
+    assert_eq!(run.code, Some(4), "{run}");
+    assert_eq!(run.events_named("EpochReady").len(), 2, "{run}");
+    let ended = json!({ "RunEnded": { "NeedsApproval": {
+        "resource_epoch": 1,
+        "ask": "Epoch",
+        "differences": [],
+    } } });
+    assert_eq!(run.events.last(), Some(&ended), "{run}");
+    assert_eq!(scratch.target_holds(), ["first"], "{run}");
+}
+
+/// Each ask holds a token of its own, made at random as the run asks: two
+/// asks of one run hold two, and the same ask in two runs of one plan
+/// holds two. So nothing read from an earlier ask, or from an earlier run
+/// of the plan, names an ask to come.
+#[test]
+fn two_asks_of_one_run_hold_two_tokens_and_the_same_ask_in_two_runs_of_one_plan_holds_two() {
+    let scratch = Scratch::new();
+    let plan = chain_plan(&scratch.target());
+
+    // The first run is told no at its first ask, so nothing is applied,
+    // and the second run meets that ask again.
+    let first = scratch.run_answering(&plan, &["--answers"], &[Say::No]);
+    assert_eq!(first.code, Some(130), "{first}");
+    assert_eq!(scratch.target_holds(), [] as [&str; 0], "{first}");
+    let second = scratch.run_answering(&plan, &["--yes"], &[]);
+    assert_eq!(second.code, Some(0), "{second}");
+
+    let (first, second) = (tokens(&first), tokens(&second));
+    assert_eq!((first.len(), second.len()), (1, 2));
+    assert_ne!(second[0], second[1], "two asks of one run");
+    assert_ne!(first[0], second[0], "the same ask in two runs");
 }

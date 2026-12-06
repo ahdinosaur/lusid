@@ -97,12 +97,17 @@ A run asks by writing `EpochReady`: a layer's ask, in an apply with no change se
   - **The one that started the run** starts the run's own worker with `--answers`. It is there until that stdin closes.
   - **One that attached later** starts a worker in its reading mode, `--show-run <run> --follow --answers`, which opens the run's road and passes each line of its stdin on. It is there until that stdin closes, or that worker ends. `--answers` is refused beside `--from`, and beside `--show-run` with no `--follow`.
   - A worker started without `--answers` reads nothing from its stdin, and whoever reads its stdout is nobody there.
-- **An answer** is one line of JSON that names the ask by its layer, as the `EpochReady` gave it: `{"resource_epoch":3,"action":"apply"}`, or `"abort"` (`AskAnswer` in [`apply-stdio`](../apply-stdio/README.md)). A yes approves what that ask showed. A no ends the run as aborted, exit 130.
+- **An answer** is one line of JSON that names the ask by the ask's token, as the `EpochReady` gave it under `token`: `{"token":"9f86d081884c7d659a2feaa0c55ad015","action":"apply"}`, or `"abort"` (`AskAnswer` in [`apply-stdio`](../apply-stdio/README.md)). A yes approves what that ask showed. A no ends the run as aborted, exit 130.
+  - **The token** is the ask's own. The run makes it up as it asks, from 128 bits of the system's randomness (`ask_token` in `src/answers.rs`), and writes it in the `EpochReady` as 32 characters of lowercase hex. Nothing holds it before the ask is written, and no two asks hold the same one, in one run or in two. So an answer is written only by what has read the ask: a line written before the run asked, or by a writer that took nothing from the ask, approves nothing, however it was timed.
+  - A front end copies the token from the ask and reads nothing out of it. An answer holds no layer: the token alone names the ask.
+  - The token is no secret from the run's user, who can read the record, and it is no guard against another user: the road's modes are that.
+  - A run that cannot be given random bytes cannot ask. It ends as failed, with the kind `Environment`, before the ask is written.
   - A line that is no answer is a no: consent is explicit. So is a line longer than `PIPE_BUF`, 4096 bytes: a reading worker passes such a line on as one that is no answer, and nothing of it. The ending says that nobody said no outright: see [Canceling a run](#canceling-a-run), "How it ends".
   - A line is one once its newline is in. What a stdin ends on with no newline is no answer.
   - A reading worker writes each line onto the road in one write, which reaches it whole, so the lines of front ends that came by one never mix. A FIFO does not tell its writers apart: a process of the run's user that writes the road by hand can write a part of a line, which joins what is written next.
   - An answer counts once its ask stands, which is from just before its `EpochReady` is written. The run reads its front ends from its start to its end, and drops what it reads while no ask stands: an answer, which is kept for no later ask, and a line that is no answer, which stops nothing there. Outside an ask only [a cancel](#canceling-a-run) stops a run.
-  - An answer that names another ask is dropped. So a yes that comes late, after someone else answered, approves nothing of the next ask.
+  - An answer that holds another token than that of the ask the run stands at is dropped. So a yes that comes late, after someone else answered, approves nothing of the next ask, and a yes with a token its writer made up approves nothing at all.
+  - A line that holds no token is no answer, and so a no. One that names a layer in its place, as `{"resource_epoch":3,"action":"apply"}`, is such a line: a layer can be counted ahead, and names no ask.
   - Where two front ends answer one ask, the first answer the worker reads counts: the starter's before one on the road, where both are in.
 - **Nobody there.** Where no front end that answers is attached when the run looks, or each that was has left with no answer, the run ends as one that needs approval, before the layer's first operation: `NeedsApproval`, exit 4. The ending says which ask it was. For a layer's ask its `differences` is empty, since no change set approved anything, and the `EpochReady` before it shows what was asked.
 - **The road** is a FIFO beside the run's record, `<run>.answers`, which the run makes as it starts and removes at its end. Every apply and every preview has one, since [a cancel](#canceling-a-run) travels it too, and a run that only parses has none. A road a killed run left has no reader, so nobody attaches to it, and the next run that makes a road removes it: one whose run holds no lock on its record. The road of a run in flight is left, as a preview's beside an apply.
@@ -189,7 +194,7 @@ Steps 1 to 4 load and plan, and read the project's files. Step 5 is a core and a
 | --- | --- |
 | `Emit` | write this event to the stream |
 | `Probe` | make these probes, an epoch's, together, and write each one's start event as it starts |
-| `AskApproval` | get an answer for what `EpochReady` just showed, from whoever is there: an epoch, or in a run held to a change set the changes of one that the preview could not know |
+| `AskApproval` | write the ask, `EpochReady`, of the epoch and the summary the effect holds, with a token made up for it, and get an answer that holds that token from whoever is there. The ask is of an epoch, or in a run held to a change set of the changes of one that the preview could not know |
 | `RunOperation` | write the event that says this operation has started, which the effect holds, and run the operation, which the effect names the atoms of |
 | `End` | the run has ended, thus |
 
@@ -202,7 +207,7 @@ JSON `AppUpdate`s on stdout; tracing on stderr - nothing else. See [`apply-stdio
 Every line of stdout is one JSON object: an event, in an envelope that numbers it and says when it was written.
 
 ```json
-{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":24}}}
+{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":25}}}
 {"seq":1,"at":"2026-12-06T02:36:43.123Z","event":{"RunStarted":{"run":"20261206-023643-123-apply","kind":"Apply","plan":"plans/web.lusid","selection":[],"change_set":null}}}
 {"seq":3,"at":"2026-12-06T02:36:43.151Z","event":{"ResourcesStart":{}}}
 ```

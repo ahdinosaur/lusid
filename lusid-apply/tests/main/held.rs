@@ -28,10 +28,11 @@ use nix::{
 };
 use serde_json::{Value, json};
 
-use crate::approved::{FIRES, ProgramThenCommand, no, yes};
+use crate::approved::{FIRES, ProgramThenCommand};
 use crate::harness::{
-    Gate, Machine, Scratch, read_with, records, records_dir, run_on_a_terminal, start_read,
-    start_worker, start_worker_under, wait_for, wait_until_over, within_budget,
+    Gate, Machine, Run, Scratch, answer_line, guessed_yes, read_with, records, records_dir,
+    run_on_a_terminal, start_read, start_worker, start_worker_under, wait_for, wait_until_over,
+    within_budget,
 };
 use crate::staged::{holds, one_directory_plan};
 
@@ -590,12 +591,25 @@ fn held_at_its_ask(
 /// A front end attached to the run `run` through the worker's reading
 /// mode, with `flags` after `--show-run <run> --follow`, which has read the
 /// run as far as its ask: so it is attached, where it attaches at all. It
-/// stands in for the terminal UI, which no test has a terminal for.
+/// stands in for the terminal UI, which no test has a terminal for. With
+/// it comes the token of the ask it read, which its answer holds.
 fn attached_at_the_ask(
     scratch: &Scratch,
     run: &str,
     flags: &[&str],
-) -> (Child, BufReader<ChildStdout>) {
+) -> (Child, BufReader<ChildStdout>, Value) {
+    let (front_end, followed, ask) = attached_as_far_as(scratch, run, flags, AT_THE_ASK);
+    (front_end, followed, ask["token"].clone())
+}
+
+/// As [`attached_at_the_ask`], for a front end that has read the run as
+/// far as its first event named `event`, which comes with it.
+fn attached_as_far_as(
+    scratch: &Scratch,
+    run: &str,
+    flags: &[&str],
+    event: &'static str,
+) -> (Child, BufReader<ChildStdout>, Value) {
     let args = [&["--show-run", run, "--follow"], flags].concat();
     let mut front_end = start_read(scratch.dir.path(), &args);
     let followed = BufReader::new(
@@ -604,18 +618,18 @@ fn attached_at_the_ask(
             .take()
             .expect("the follow's stdout is a pipe"),
     );
-    let followed = within_budget("a front end to read the ask", move || {
+    let (followed, read) = within_budget("a front end to read the event", move || {
         let mut followed = followed;
         loop {
             let mut line = String::new();
             let read = followed.read_line(&mut line).expect("read the follow");
-            assert_ne!(read, 0, "the follow ended before it wrote the ask");
-            if events_of(&line)[0].get(AT_THE_ASK).is_some() {
-                return followed;
+            assert_ne!(read, 0, "the follow ended before it wrote {event}");
+            if let Some(read) = events_of(&line)[0].get(event) {
+                return (followed, read.clone());
             }
         }
     });
-    (front_end, followed)
+    (front_end, followed, read)
 }
 
 /// Write `answer` on the stdin of `front_end`, as the terminal UI writes
@@ -648,8 +662,9 @@ fn an_apply_held_to_a_change_set_with_a_front_end_attached_that_answers_yes_appl
     let gate = Gate::new(fixture.scratch.dir.path());
     let (worker, held, run) = held_at_its_ask(&fixture, &gate);
 
-    let (mut front_end, followed) = attached_at_the_ask(&fixture.scratch, &run, &["--answers"]);
-    answer(&mut front_end, &yes(ProgramThenCommand::ASKED));
+    let (mut front_end, followed, token) =
+        attached_at_the_ask(&fixture.scratch, &run, &["--answers"]);
+    answer(&mut front_end, &answer_line(&token, "apply"));
     drop(held);
 
     let (code, stdout, stderr) = wait_for(worker);
@@ -676,8 +691,9 @@ fn a_no_from_an_attached_front_end_ends_the_run_as_aborted_with_exit_130() {
     let gate = Gate::new(fixture.scratch.dir.path());
     let (worker, held, run) = held_at_its_ask(&fixture, &gate);
 
-    let (mut front_end, _followed) = attached_at_the_ask(&fixture.scratch, &run, &["--answers"]);
-    answer(&mut front_end, &no(ProgramThenCommand::ASKED));
+    let (mut front_end, _followed, token) =
+        attached_at_the_ask(&fixture.scratch, &run, &["--answers"]);
+    answer(&mut front_end, &answer_line(&token, "abort"));
     drop(held);
 
     let (code, stdout, stderr) = wait_for(worker);
@@ -702,7 +718,8 @@ fn a_front_end_that_leaves_at_the_ask_with_no_answer_ends_the_run_as_needing_app
         let gate = Gate::new(fixture.scratch.dir.path());
         let (worker, held, run) = held_at_its_ask(&fixture, &gate);
 
-        let (mut front_end, followed) = attached_at_the_ask(&fixture.scratch, &run, &["--answers"]);
+        let (mut front_end, followed, _token) =
+            attached_at_the_ask(&fixture.scratch, &run, &["--answers"]);
         if killed {
             front_end.kill().expect("kill the front end");
             front_end.wait().expect("wait on the front end");
@@ -739,11 +756,50 @@ fn a_front_end_that_leaves_at_the_ask_with_no_answer_ends_the_run_as_needing_app
     }
 }
 
+/// A front end attaches as one that answers, writes onto the road a yes
+/// that is whole and holds a token it made up, and leaves: once before the
+/// run has asked, and once with the ask written, before the run has looked
+/// who is there. The line names no ask: it is dropped, and the run finds
+/// nobody there. It ends as one that needs approval, with nothing of the
+/// epoch applied.
+#[test]
+fn a_yes_that_holds_a_token_it_guessed_written_onto_the_road_before_the_ask_or_once_it_stands_by_a_front_end_that_then_left_ends_the_run_as_needing_approval_and_exits_4()
+ {
+    for held_at in [ONCE_THE_PLAN_IS_READ, AT_THE_ASK] {
+        let fixture = ProgramThenCommand::previewed(FIRES);
+        let gate = Gate::new(fixture.scratch.dir.path());
+        let worker = start_worker(
+            fixture.scratch.dir.path(),
+            &fixture.plan,
+            &["--change-set", &fixture.approved],
+            &[gate.hold_at(held_at)],
+        );
+        let held = gate.held();
+        // The preview's record is there too: the apply's is the newest.
+        let (run, _) = records(fixture.scratch.dir.path())
+            .pop()
+            .expect("the apply keeps a record");
+
+        let (mut front_end, followed, _) =
+            attached_as_far_as(&fixture.scratch, &run, &["--answers"], held_at);
+        answer(&mut front_end, &guessed_yes());
+        drop(front_end.stdin.take());
+        drop(held);
+
+        let (code, stdout, stderr) = wait_for(worker);
+        let run = Run::of(code, stdout, stderr);
+        fixture.needed_approval_with_nothing_of_the_epoch_applied(&run);
+        assert!(the_rest(followed).contains("NeedsApproval"), "{held_at}");
+        let (code, _, stderr) = wait_for(front_end);
+        assert_eq!(code, Some(0), "{held_at}: {stderr}");
+    }
+}
+
 /// Two front ends follow the run from its start and were not started as
 /// ones that answer, and a third follows it from a point. Each has a yes on
-/// its stdin, which is never read. None of them is someone there, so the
-/// run needs approval. A follow from a point is refused `--answers`: it
-/// has not read what a yes would approve.
+/// its stdin that holds the ask's token, which is never read. None of them
+/// is someone there, so the run needs approval. A follow from a point is
+/// refused `--answers`: it has not read what a yes would approve.
 #[test]
 fn an_attached_front_end_that_cannot_answer_does_not_count_as_someone_there_and_nor_does_one_attached_from_a_point()
  {
@@ -752,11 +808,11 @@ fn an_attached_front_end_that_cannot_answer_does_not_count_as_someone_there_and_
     let (worker, held, run) = held_at_its_ask(&fixture, &gate);
     let scratch = &fixture.scratch;
 
-    let (mut reads, followed) = attached_at_the_ask(scratch, &run, &[]);
-    answer(&mut reads, &yes(ProgramThenCommand::ASKED));
-    let (mut from_a_point, followed_from_a_point) =
+    let (mut reads, followed, token) = attached_at_the_ask(scratch, &run, &[]);
+    answer(&mut reads, &answer_line(&token, "apply"));
+    let (mut from_a_point, followed_from_a_point, token) =
         attached_at_the_ask(scratch, &run, &["--from", "5"]);
-    answer(&mut from_a_point, &yes(ProgramThenCommand::ASKED));
+    answer(&mut from_a_point, &answer_line(&token, "apply"));
 
     let (code, stdout, stderr) = read_with(
         scratch.dir.path(),

@@ -15,10 +15,14 @@
 //!   each line of its own stdin on ([`attach`]). It is there until that
 //!   worker's stdin closes, or the worker ends.
 //!
-//! An answer is one line, an [`AskAnswer`], which names the ask it answers.
-//! The first that names the ask the run stands at counts. One that names
-//! another is dropped, so an answer that comes late approves nothing of a
-//! later ask. A line that is no answer is a no.
+//! An answer is one line, an [`AskAnswer`], which names the ask it answers
+//! by that ask's token: what the run made up at random as it asked
+//! ([`ask_token`]), and wrote in the `EpochReady`. So an answer is written
+//! only by what has read the ask. The first that holds the token of the
+//! ask the run stands at counts. One that holds another is dropped, so a
+//! line written unseen approves nothing, and nor does an answer that comes
+//! late, of a later ask. A line that is no answer is a no, and a line that
+//! holds no token is no answer.
 //!
 //! A cancel is one line too, a [`CancelRun`], which names no ask
 //! ([`cancel`]). The run reads both doors from its start to its end, on a
@@ -67,7 +71,7 @@ use thiserror::Error;
 use tokio::sync::oneshot;
 use tracing::{debug, info, warn};
 
-use lusid_apply_stdio::{AckAction, AskAnswer, CancelRun, RunName};
+use lusid_apply_stdio::{AckAction, AskAnswer, AskToken, CancelRun, RunName};
 
 use crate::record::{in_flight, record_path};
 
@@ -87,10 +91,14 @@ pub(crate) fn road_path(dir: &Path, run: &RunName) -> PathBuf {
     dir.join(format!("{run}{ROAD_SUFFIX}"))
 }
 
-/// Why a run's road could not be made, or cannot be listened on. The run
-/// does not go on without it: a front end that attached later could not
-/// answer, nobody could cancel the run, and neither would know. Each names
-/// the directory or the file, and nothing of the plan was read.
+/// Why a run cannot be answered: its road could not be made or cannot be
+/// listened on, or an ask of it could not be given a token.
+///
+/// The run does not go on without its road: a front end that attached
+/// later could not answer, nobody could cancel the run, and neither would
+/// know. Each error of the road names the directory or the file, and
+/// comes before anything of the plan is read. [`AnswersError::Token`]
+/// comes later, at an ask.
 #[derive(Error, Debug)]
 pub enum AnswersError {
     /// The records' directory cannot be listed for the roads that runs
@@ -139,6 +147,21 @@ pub enum AnswersError {
     /// files. Run again once it has some to give.
     #[error("the run cannot listen on its road: {0}")]
     Listen(#[source] io::Error),
+
+    /// The system gave no random bytes for an ask's token, so the run
+    /// cannot ask: an answer would have nothing to name the ask by. The
+    /// ask was not written, and nothing of its epoch was applied. Run
+    /// again once the system has randomness to give.
+    #[error("the run cannot ask, for want of a token for the ask: {0}")]
+    Token(#[source] getrandom::Error),
+}
+
+/// A token for one ask, which nothing that has not read the ask could
+/// hold: 128 bits from the system's randomness.
+pub(crate) fn ask_token() -> Result<AskToken, AnswersError> {
+    let mut bytes = [0; AskToken::BYTES];
+    getrandom::fill(&mut bytes).map_err(AnswersError::Token)?;
+    Ok(AskToken::of(bytes))
 }
 
 /// What became of an ask.
@@ -215,18 +238,18 @@ impl Answers {
     }
 
     /// Read the front ends until something ends the wait. `asked` is the
-    /// epoch of the ask that stands, which the run has just written, and
+    /// token of the ask that stands, which the run has just written, and
     /// `None` between asks.
     ///
     /// - A cancel ends it, with or without an ask.
-    /// - With an ask: an answer that names it, a line that is no answer,
-    ///   or nobody there to answer.
+    /// - With an ask: an answer that holds its token, a line that is no
+    ///   answer, or nobody there to answer.
     /// - `wake` becoming readable, or closing, ends it too.
     ///
     /// With no ask, every line that is no cancel is dropped, and kept for
     /// no later ask. The wait blocks, so it is made off the runtime's own
     /// threads.
-    pub(crate) fn attend(&mut self, asked: Option<usize>, wake: &PipeReader) -> Heard {
+    pub(crate) fn attend(&mut self, asked: Option<&AskToken>, wake: &PipeReader) -> Heard {
         if self.yes && asked.is_some() {
             return match self.hear(None) {
                 Took::Cancel => Heard::Cancel,
@@ -262,7 +285,7 @@ impl Answers {
     /// One look at both doors, with no wait: read what is there now, and
     /// say what it gave. [`Took::Open`] where nothing was said and someone
     /// is there, and [`Took::Closed`] where nobody is.
-    fn hear(&mut self, asked: Option<usize>) -> Took {
+    fn hear(&mut self, asked: Option<&AskToken>) -> Took {
         let mut there = false;
         if let Some(stdin) = &mut self.stdin {
             match stdin.take(asked) {
@@ -368,8 +391,8 @@ impl Front {
     }
 
     /// Read what is there now, with no wait, and say what it gave: of the
-    /// ask of the epoch `asked`, or with no ask standing.
-    fn take(&mut self, asked: Option<usize>) -> Took {
+    /// ask whose token is `asked`, or with no ask standing.
+    fn take(&mut self, asked: Option<&AskToken>) -> Took {
         loop {
             if let Some(said) = said_in(&mut self.buffered, &mut self.overlong, asked) {
                 return said;
@@ -416,11 +439,11 @@ impl Front {
 
 /// Take the whole lines out of `buffered`, in order, as far as the first
 /// that says something to the run, and return what it said: a cancel, or
-/// an answer to the ask of the epoch `asked`. `None` where no line that is
-/// in says anything. Never [`Took::Open`] or [`Took::Closed`].
+/// an answer to the ask whose token is `asked`. `None` where no line that
+/// is in says anything. Never [`Took::Open`] or [`Took::Closed`].
 ///
 /// - A cancel is one whether or not an ask stands.
-/// - An answer that names another ask than `asked` is dropped, and so is
+/// - An answer that holds another token than `asked` is dropped, and so is
 ///   every answer while no ask stands: none is kept for a later ask.
 /// - A line that is neither is a no where an ask stands: consent is
 ///   explicit, and anything else is not consent. With no ask it is
@@ -429,7 +452,7 @@ impl Front {
 ///   yet or not, so that what a line is read as never turns on how many
 ///   reads it came in. `overlong` holds that such a line's newline is
 ///   still to come, so the rest of it is read as no line of its own.
-fn said_in(buffered: &mut Vec<u8>, overlong: &mut bool, asked: Option<usize>) -> Option<Took> {
+fn said_in(buffered: &mut Vec<u8>, overlong: &mut bool, asked: Option<&AskToken>) -> Option<Took> {
     loop {
         let line = match buffered.iter().position(|byte| *byte == b'\n') {
             Some(newline) => {
@@ -466,16 +489,16 @@ fn said_in(buffered: &mut Vec<u8>, overlong: &mut bool, asked: Option<usize>) ->
             return Some(Took::Cancel);
         }
         match (serde_json::from_slice::<AskAnswer>(&line), asked) {
-            (Ok(answer), Some(asked)) if answer.resource_epoch == asked => {
+            (Ok(answer), Some(asked)) if answer.token == *asked => {
                 return Some(Took::Answer(match answer.action {
                     AckAction::Apply => Answered::Yes,
                     AckAction::Abort => Answered::No,
                 }));
             }
             (Ok(answer), asked) => debug!(
-                answers = answer.resource_epoch,
+                holds = ?answer.token,
                 ?asked,
-                "dropped an answer to another ask than the one the run stands at, or to none"
+                "dropped an answer that does not hold the token of the ask the run stands at, or that came while none stands"
             ),
             (Err(error), Some(_)) => {
                 let line = String::from_utf8_lossy(&line);
@@ -526,7 +549,7 @@ impl Road {
     /// does not return at once for the ones that have gone (poll(2): a
     /// FIFO's read end keeps `POLLHUP` once its last writer has closed).
     /// `Err` is a road that could not be opened again.
-    fn take(&mut self, asked: Option<usize>) -> io::Result<Took> {
+    fn take(&mut self, asked: Option<&AskToken>) -> io::Result<Took> {
         let took = self.front.take(asked);
         if let Took::Closed = took {
             // What was read with no newline before every front end was
@@ -662,8 +685,8 @@ enum Told {
     /// that an answer written from here on is still there for it.
     Stand(oneshot::Sender<()>),
 
-    /// The ask of this epoch is written: say what becomes of it.
-    Ask(usize, oneshot::Sender<Asked>),
+    /// The ask that holds this token is written: say what becomes of it.
+    Ask(AskToken, oneshot::Sender<Asked>),
 }
 
 /// What became of an ask, as the listener says it.
@@ -737,13 +760,13 @@ impl Listener {
         }
     }
 
-    /// What becomes of the ask of `resource_epoch`, which is written. It
+    /// What becomes of the ask that holds `token`, which is written. It
     /// waits for as long as someone is there and has not answered. With no
     /// listener the ask has nobody to answer it, and never a yes.
-    pub(crate) async fn ask(&self, resource_epoch: usize) -> Asked {
+    pub(crate) async fn ask(&self, token: AskToken) -> Asked {
         let nobody = Asked::Answered(Answered::Nobody);
         let (reply, answered) = oneshot::channel();
-        if !self.tell(Told::Ask(resource_epoch, reply)) {
+        if !self.tell(Told::Ask(token, reply)) {
             return nobody;
         }
         answered.await.unwrap_or(nobody)
@@ -809,12 +832,12 @@ fn listen(mut answers: Answers, tells: &mpsc::Receiver<Told>, mut wake: PipeRead
                 standing = true;
                 let _ = reply.send(());
             }
-            Told::Ask(resource_epoch, reply) => {
+            Told::Ask(token, reply) => {
                 standing = false;
                 let asked = if canceled {
                     Asked::Cancel
                 } else {
-                    match answers.attend(Some(resource_epoch), &wake) {
+                    match answers.attend(Some(&token), &wake) {
                         Heard::Answered(answered) => Asked::Answered(answered),
                         Heard::Cancel => {
                             canceled = true;
@@ -942,8 +965,9 @@ mod tests {
             }
         }
 
-        /// What ends the wait at the ask of `resource_epoch`.
-        fn heard_at(&mut self, resource_epoch: usize) -> Heard {
+        /// What ends the wait at the ask a test calls `ask`, which holds
+        /// [`token`] of that number.
+        fn heard_at(&mut self, ask: u8) -> Heard {
             let mut answers = self
                 .answers
                 .take()
@@ -951,7 +975,7 @@ mod tests {
             let wake = self.wake.take().expect("the last ask handed the pipe back");
             let (done, waited) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
-                let heard = answers.attend(Some(resource_epoch), &wake.0);
+                let heard = answers.attend(Some(&token(ask)), &wake.0);
                 let _ = done.send((answers, wake, heard));
             });
             let (answers, wake, heard) = waited
@@ -962,10 +986,9 @@ mod tests {
             heard
         }
 
-        /// What becomes of the ask of `resource_epoch`, which no cancel
-        /// ends.
-        fn next(&mut self, resource_epoch: usize) -> Answered {
-            match self.heard_at(resource_epoch) {
+        /// What becomes of the ask `ask`, which no cancel ends.
+        fn next(&mut self, ask: u8) -> Answered {
+            match self.heard_at(ask) {
                 Heard::Answered(answered) => answered,
                 other => panic!("the ask was ended by {other:?}"),
             }
@@ -991,8 +1014,38 @@ mod tests {
         }
     }
 
-    const YES: &str = "{\"resource_epoch\":1,\"action\":\"apply\"}\n";
-    const NO: &str = "{\"resource_epoch\":1,\"action\":\"abort\"}\n";
+    /// The token of the ask a test calls `ask`: each of its bytes is that
+    /// number. A run's own is random, and a test names the asks it stands
+    /// at, so that a line can hold the token of this ask or of another.
+    fn token(ask: u8) -> AskToken {
+        AskToken::of([ask; AskToken::BYTES])
+    }
+
+    /// A yes to the ask `ask`, as a front end that read it writes one.
+    fn yes(ask: u8) -> String {
+        answer(ask, AckAction::Apply)
+    }
+
+    /// A no to the ask `ask`.
+    fn no(ask: u8) -> String {
+        answer(ask, AckAction::Abort)
+    }
+
+    fn answer(ask: u8, action: AckAction) -> String {
+        let answer = AskAnswer {
+            token: token(ask),
+            action,
+        };
+        format!("{}\n", serde_json::to_string(&answer).unwrap())
+    }
+
+    /// A yes and a no to the ask 1.
+    const YES: &str = "{\"token\":\"01010101010101010101010101010101\",\"action\":\"apply\"}\n";
+    const NO: &str = "{\"token\":\"01010101010101010101010101010101\",\"action\":\"abort\"}\n";
+
+    /// A line that says yes to an epoch and holds no token. An epoch names
+    /// no ask: anyone could count it ahead.
+    const NAMES_AN_EPOCH: &str = "{\"resource_epoch\":1,\"action\":\"apply\"}\n";
 
     fn run_name() -> RunName {
         let began: Timestamp = "2026-12-06T02:36:43.123Z".parse().unwrap();
@@ -1025,14 +1078,13 @@ mod tests {
     }
 
     #[test]
-    fn a_yes_and_a_no_on_the_starter_s_stdin_each_answer_the_ask_they_name() {
+    fn a_yes_and_a_no_on_the_starter_s_stdin_each_answer_the_ask_whose_token_they_hold() {
+        assert_eq!((YES, NO), (yes(1).as_str(), no(1).as_str()));
         let (mut answers, mut starter) = answered_by_its_starter();
         starter.write_all(YES.as_bytes()).unwrap();
         assert_eq!(answers.next(1), Answered::Yes);
 
-        starter
-            .write_all(b"{\"resource_epoch\":2,\"action\":\"abort\"}\n")
-            .unwrap();
+        starter.write_all(no(2).as_bytes()).unwrap();
         assert_eq!(answers.next(2), Answered::No);
     }
 
@@ -1056,14 +1108,12 @@ mod tests {
         assert_eq!(answers.next(1), Answered::Yes);
     }
 
-    /// A yes that names an earlier ask approves nothing of this one: it is
-    /// dropped, and the ask waits on.
+    /// A yes that holds the token of an earlier ask approves nothing of
+    /// this one: it is dropped, and the ask waits on.
     #[test]
-    fn an_answer_to_another_ask_is_dropped_and_approves_nothing() {
+    fn an_answer_that_holds_another_ask_s_token_is_dropped_and_approves_nothing() {
         let (mut answers, mut starter) = answered_by_its_starter();
-        starter
-            .write_all(b"{\"resource_epoch\":0,\"action\":\"apply\"}\n")
-            .unwrap();
+        starter.write_all(yes(0).as_bytes()).unwrap();
         drop(starter);
         assert_eq!(answers.next(1), Answered::Nobody);
     }
@@ -1073,8 +1123,10 @@ mod tests {
         for line in [
             "yes\n",
             "{\"action\":\"apply\"}\n",
-            "{\"resource_epoch\":1}\n",
-            "{\"resource_epoch\":1,\"action\":\"cancel\"}\n",
+            // A yes to an epoch holds no token, so it is no answer.
+            NAMES_AN_EPOCH,
+            "{\"token\":\"01010101010101010101010101010101\"}\n",
+            "{\"token\":\"01010101010101010101010101010101\",\"action\":\"cancel\"}\n",
             "\n",
         ] {
             let (mut answers, mut starter) = answered_by_its_starter();
@@ -1105,13 +1157,13 @@ mod tests {
         let mut overlong = false;
         let mut buffered = padded.as_bytes()[..100].to_vec();
         assert_eq!(
-            said_in(&mut buffered, &mut overlong, Some(1)),
+            said_in(&mut buffered, &mut overlong, Some(&token(1))),
             None,
             "no newline is in yet"
         );
         buffered.extend_from_slice(&padded.as_bytes()[100..]);
         assert_eq!(
-            said_in(&mut buffered, &mut overlong, Some(1)),
+            said_in(&mut buffered, &mut overlong, Some(&token(1))),
             Some(Took::Answer(Answered::NotAnAnswer))
         );
 
@@ -1120,7 +1172,7 @@ mod tests {
             format!("{:<width$}\n", YES.trim_end(), width = LINE_MAX - 1).into_bytes();
         assert_eq!(longest.len(), LINE_MAX);
         assert_eq!(
-            said_in(&mut longest, &mut overlong, Some(1)),
+            said_in(&mut longest, &mut overlong, Some(&token(1))),
             Some(Took::Answer(Answered::Yes))
         );
     }
@@ -1182,14 +1234,13 @@ mod tests {
         let mut second = attach(dir.path(), &run)
             .unwrap()
             .expect("a road to attach to");
-        second
-            .write_all(b"{\"resource_epoch\":3,\"action\":\"abort\"}\n")
-            .unwrap();
+        second.write_all(no(3).as_bytes()).unwrap();
         assert_eq!(answers.next(3), Answered::No);
     }
 
     /// Two front ends that answer: the first answer read counts, and the
-    /// other's, which names the same ask, approves nothing of the next.
+    /// other's, which holds the same ask's token, approves nothing of the
+    /// next.
     #[test]
     fn of_two_front_ends_the_first_answer_counts_and_the_late_one_is_dropped() {
         let (dir, run, road) = a_road();
@@ -1293,9 +1344,7 @@ mod tests {
             .unwrap()
             .expect("a road to attach to");
 
-        let stdin = "{\"resource_epoch\":0,\"action\":\"apply\"}\n\
-                     {\"resource_epoch\":1,\"action\":\"apply\"}\n\
-                     {\"resource_epoch\":2,\"action\":\"apply\"}";
+        let stdin = format!("{}{}{}", yes(0), yes(1), yes(2).trim_end());
         pass_on(stdin.as_bytes(), front_end);
 
         assert_eq!(answers.next(1), Answered::Yes);
@@ -1317,7 +1366,8 @@ mod tests {
 
         assert_eq!(answers.next(1), Answered::Yes);
         // Nothing of the first line is left over as a line of its own: the
-        // next line read is the no, which names another ask than 2.
+        // next line read is the no, which holds another ask's token than
+        // that of 2.
         assert_eq!(answers.next(2), Answered::Nobody);
     }
 
@@ -1335,7 +1385,7 @@ mod tests {
                 .unwrap()
                 .expect("a road to attach to");
             let padded = format!("{:<long$}junk\n", YES.trim_end());
-            let next = "{\"resource_epoch\":2,\"action\":\"apply\"}\n";
+            let next = yes(2);
             pass_on(format!("{padded}{next}").as_bytes(), front_end);
 
             assert_eq!(
@@ -1449,8 +1499,9 @@ mod tests {
     }
 
     /// What is read while no ask stands is dropped, and kept for no later
-    /// ask: a yes that names the next ask, and a line that is no answer,
-    /// which stops nothing outside an ask.
+    /// ask: a yes that holds the next ask's token, which no front end can
+    /// hold yet, and a line that is no answer, which stops nothing outside
+    /// an ask.
     #[test]
     fn what_is_read_while_no_ask_stands_is_dropped_and_answers_no_later_ask() {
         let (mut answers, mut starter) = answered_by_its_starter();
@@ -1474,12 +1525,12 @@ mod tests {
             assert!(overlong, "the line's newline is still to come");
 
             buffered.extend_from_slice(tail.as_bytes());
-            assert_eq!(said_in(&mut buffered, &mut overlong, Some(1)), None);
+            assert_eq!(said_in(&mut buffered, &mut overlong, Some(&token(1))), None);
             assert!(!overlong);
 
             // The line after it is read as itself.
             buffered.extend_from_slice(tail.as_bytes());
-            assert!(said_in(&mut buffered, &mut overlong, Some(1)).is_some());
+            assert!(said_in(&mut buffered, &mut overlong, Some(&token(1))).is_some());
         }
     }
 
@@ -1501,6 +1552,14 @@ mod tests {
         );
     }
 
+    /// What a test asks of a [`Listener`], bounded: a look or an ask that
+    /// hangs fails its test within [`BUDGET`], and does not hang the suite.
+    async fn within_budget(asked: impl Future<Output = ()>) {
+        tokio::time::timeout(BUDGET, asked)
+            .await
+            .unwrap_or_else(|_| panic!("the listener had not said after {BUDGET:?}"));
+    }
+
     /// The listener reads from the run's start to its end: a cancel that
     /// was written before the run looks is seen by that look, with no wait
     /// on the listener's own thread.
@@ -1508,14 +1567,18 @@ mod tests {
     async fn a_cancel_written_before_the_run_looks_is_seen_by_that_look() {
         let (dir, run, road) = a_road();
         let listener = Listener::start(Answers::of(None, Some(road))).unwrap();
-        assert!(!listener.canceled().await);
+        let looks = async {
+            assert!(!listener.canceled().await);
 
-        assert!(cancel(dir.path(), &run).unwrap(), "a road to cancel by");
-        assert!(listener.canceled().await);
-        // It stands: every later look says so, and an ask is ended by it.
-        assert!(listener.canceled().await);
-        listener.stand().await;
-        assert_eq!(listener.ask(1).await, Asked::Cancel);
+            assert!(cancel(dir.path(), &run).unwrap(), "a road to cancel by");
+            assert!(listener.canceled().await);
+            // It stands: every later look says so, and an ask is ended by
+            // it.
+            assert!(listener.canceled().await);
+            listener.stand().await;
+            assert_eq!(listener.ask(token(1)).await, Asked::Cancel);
+        };
+        within_budget(looks).await;
 
         drop(listener);
         assert!(
@@ -1535,18 +1598,77 @@ mod tests {
             .unwrap()
             .expect("a road to attach to");
 
-        front_end.write_all(YES.as_bytes()).unwrap();
-        // The look reads the yes, with no ask standing.
-        assert!(!listener.canceled().await);
-        listener.stand().await;
-        front_end
-            .write_all(b"{\"resource_epoch\":1,\"action\":\"abort\"}\n")
-            .unwrap();
-        assert_eq!(listener.ask(1).await, Asked::Answered(Answered::No));
+        let asks = async {
+            front_end.write_all(YES.as_bytes()).unwrap();
+            // The look reads the yes, with no ask standing.
+            assert!(!listener.canceled().await);
+            listener.stand().await;
+            front_end.write_all(NO.as_bytes()).unwrap();
+            assert_eq!(listener.ask(token(1)).await, Asked::Answered(Answered::No));
 
-        listener.stand().await;
-        drop(front_end);
-        assert_eq!(listener.ask(2).await, Asked::Answered(Answered::Nobody));
+            listener.stand().await;
+            drop(front_end);
+            assert_eq!(
+                listener.ask(token(2)).await,
+                Asked::Answered(Answered::Nobody)
+            );
+        };
+        within_budget(asks).await;
+    }
+
+    /// A line written unseen approves nothing, though it is whole: a
+    /// front end writes a yes onto the road with a token it made up, and
+    /// leaves, before the ask stands. Then, once the ask stands, another
+    /// writes one for each of four asks, and leaves, and so does the
+    /// starter on the worker's stdin. Each ask then has nobody to answer
+    /// it. One line more says yes to an epoch, which anyone could count
+    /// ahead: it holds no token, so it is a no, and never a yes.
+    #[tokio::test]
+    async fn a_yes_written_unseen_before_the_ask_or_once_it_stands_holds_no_token_of_the_ask_and_approves_nothing()
+     {
+        let (dir, run, road) = a_road();
+        let (stdin, mut starter) = starter();
+        let listener = Listener::start(Answers::of(Some(stdin), Some(road))).unwrap();
+
+        // Before the ask stands. Whenever the run reads the line, with no
+        // ask standing or at the ask, it holds no token of that ask.
+        let mut early = attach(dir.path(), &run)
+            .unwrap()
+            .expect("a road to attach to");
+        early.write_all(yes(1).as_bytes()).unwrap();
+        drop(early);
+
+        // Once it stands.
+        let mut front_end = attach(dir.path(), &run)
+            .unwrap()
+            .expect("a road to attach to");
+        let asks = async {
+            listener.stand().await;
+            for guessed in 1..=4 {
+                front_end.write_all(yes(guessed).as_bytes()).unwrap();
+                starter.write_all(yes(guessed).as_bytes()).unwrap();
+            }
+            drop(front_end);
+            drop(starter);
+            // The run's asks hold tokens that nothing above could.
+            for asked in 11..=14 {
+                assert_eq!(
+                    listener.ask(token(asked)).await,
+                    Asked::Answered(Answered::Nobody)
+                );
+                listener.stand().await;
+            }
+
+            let front_end = attach(dir.path(), &run)
+                .unwrap()
+                .expect("a road to attach to");
+            pass_on(NAMES_AN_EPOCH.as_bytes(), front_end);
+            assert_eq!(
+                listener.ask(token(15)).await,
+                Asked::Answered(Answered::NotAnAnswer)
+            );
+        };
+        within_budget(asks).await;
     }
 
     /// A listener whose run waits on an ask no more is ended with the
@@ -1562,7 +1684,7 @@ mod tests {
         // The ask is told, and its answer is never waited for: so is an
         // ask a signal ends.
         let (reply, _unread) = oneshot::channel();
-        assert!(listener.tell(Told::Ask(1, reply)));
+        assert!(listener.tell(Told::Ask(token(1), reply)));
 
         let ended = tokio::task::spawn_blocking(move || drop(listener));
         tokio::time::timeout(BUDGET, ended)

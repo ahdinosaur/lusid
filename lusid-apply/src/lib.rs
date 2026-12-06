@@ -77,7 +77,7 @@ use tokio::sync::{Mutex, watch};
 use tracing::{debug, info, warn};
 
 pub use crate::answers::AnswersError;
-use crate::answers::{Answered, Answers, Asked, Listener, Road};
+use crate::answers::{Answered, Answers, Asked, Listener, Road, ask_token};
 use crate::approval::Approved;
 pub use crate::approval::OtherPlan;
 pub use crate::check::{CheckOptions, Reads, Sound, check, reads};
@@ -515,9 +515,10 @@ pub enum ApplyError {
         differences: Vec<Unapproved>,
     },
 
-    /// The road an answer to this run travels could not be made, so the
-    /// run did not go on: a front end that attached to it later could not
-    /// answer its ask.
+    /// The run cannot be answered, so it did not go on: the road an answer
+    /// travels could not be made, as the run began, and a front end that
+    /// attached later could not answer its ask. Or an ask could not be
+    /// given a token, at that ask, and no answer could name it.
     #[error("the run cannot be answered: {0}")]
     Answers(#[from] AnswersError),
 }
@@ -1595,20 +1596,22 @@ fn stop_signalled() -> std::io::Result<watch::Receiver<bool>> {
 /// The driver of a run. It does each effect the core asks for, in order,
 /// and feeds the core what came of it, until the run ends. `Ok` holds how
 /// the core ended the run. `Err` is an event that could not be written,
-/// which is the driver's own failure and ends the run at once.
+/// or an ask whose token could not be made, which is the driver's own
+/// failure and ends the run at once.
 ///
 /// What it does for each effect:
 ///
-/// - An event is written through [`emit`]. Before an ask's
-///   [`AppUpdate::EpochReady`] is written the listener is told to stand,
-///   so an answer written from then on is kept for that ask.
+/// - An event is written through [`emit`].
 /// - An epoch's probes are made together, through `Resource::state`, each
 ///   after its start event is written.
-/// - An ask is answered by whoever is there once the ask is written: a
-///   yes is an approval, and a no, or a line that is no answer, is a
-///   cancel. Where nobody is there, or everyone who was leaves with no
-///   answer, the ask is unanswered, which the core ends as a run that
-///   needs approval.
+/// - An ask is written as [`AppUpdate::EpochReady`], with a token made up
+///   for it alone ([`ask_token`]), which nothing held before. The listener
+///   is told to stand first, so an answer written from then on is kept
+///   for that ask. It is answered by whoever is there once it is written,
+///   with a line that holds its token: a yes is an approval, and a no, or
+///   a line that is no answer, is a cancel. Where nobody is there, or
+///   everyone who was leaves with no answer, the ask is unanswered, which
+///   the core ends as a run that needs approval.
 /// - An operation is run to its end, its output streamed as it comes,
 ///   after its start event is written.
 ///
@@ -1635,12 +1638,7 @@ async fn drive(
             .pop_front()
             .expect("a run that has not ended has asked for something");
         match effect {
-            Effect::Emit(update) => {
-                if matches!(update, AppUpdate::EpochReady { .. }) {
-                    stops.listener.stand().await;
-                }
-                emit(update).await?;
-            }
+            Effect::Emit(update) => emit(update).await?,
 
             Effect::Probe {
                 resource_epoch,
@@ -1660,14 +1658,27 @@ async fn drive(
                 }
             }
 
-            Effect::AskApproval { resource_epoch } => {
+            Effect::AskApproval {
+                resource_epoch,
+                summary,
+            } => {
+                let token = ask_token()?;
+                // The ask stands before it is written, so that no answer
+                // of a front end that read it is dropped.
+                stops.listener.stand().await;
+                emit(AppUpdate::EpochReady {
+                    resource_epoch,
+                    token: token.clone(),
+                    summary,
+                })
+                .await?;
                 // A signal that was taken, or comes while the ask waits,
                 // ends the wait: a run at an ask that nobody answers is
                 // stopped by one too.
                 let asked = tokio::select! {
                     biased;
                     Ok(_) = stops.signalled.wait_for(|signalled| *signalled) => None,
-                    asked = stops.listener.ask(resource_epoch) => Some(asked),
+                    asked = stops.listener.ask(token) => Some(asked),
                 };
                 let input = match asked {
                     None => Input::Canceled {

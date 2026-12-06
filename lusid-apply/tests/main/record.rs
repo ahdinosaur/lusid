@@ -190,7 +190,7 @@ fn a_record_directory_the_worker_cannot_write_fails_the_run_before_any_probe_and
     fs::write(dir.path().join("state").join("lusid"), "").expect("write the file in the way");
     let plan = two_item_plan(&target);
 
-    let run = run_worker(dir.path(), &plan, &["--yes"], "");
+    let run = run_worker(dir.path(), &plan, &["--yes"], &[]);
 
     assert_eq!(run.code, Some(2), "{run}");
     assert!(!target.exists(), "a run with no record made the target");

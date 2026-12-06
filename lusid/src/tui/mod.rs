@@ -70,10 +70,10 @@ use std::sync::atomic::Ordering;
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use lusid_apply_stdio::{
-    AckAction, Answer, AppUpdate, AppView, AppViewError, AskAnswer, AtomAnswer, ChangeSet,
-    ChangeSetDiff, Differs, EpochAsk, EpochSummary, FiredHandler, LeafState, OperationView,
-    OutputStream, Phase, ResourcesNode, RunEnding, RunError, RunErrorKind, RunKind, StreamError,
-    StreamReader, Unapproved,
+    AckAction, Answer, AppUpdate, AppView, AppViewError, AskAnswer, AskToken, AtomAnswer,
+    ChangeSet, ChangeSetDiff, Differs, EpochAsk, EpochSummary, FiredHandler, LeafState,
+    OperationView, OutputStream, Phase, ResourcesNode, RunEnding, RunError, RunErrorKind, RunKind,
+    StreamError, StreamReader, Unapproved,
 };
 use lusid_cmd::CommandError;
 use lusid_plan::{PlanMeta, PlanNodeId, PlanPath, SelectionName};
@@ -911,7 +911,7 @@ struct TuiApp {
     last_detail_width: u16,
 
     /// Set by `handle_event` when the operator answers an ask: the answer,
-    /// which names the epoch of the ask that was on screen. The main loop
+    /// which holds the token of the ask that was on screen. The main loop
     /// drains it into the worker's stdin after each event so the keypress
     /// and the wire write stay in lockstep.
     pending_answer: Option<AskAnswer>,
@@ -926,11 +926,12 @@ struct TuiApp {
     /// Any navigation key disables it so the operator stays in control.
     follow: bool,
 
-    /// The epoch the worker asks to apply, with what it would do. Set on
-    /// each `EpochReady`, and cleared when that epoch makes progress (its
-    /// next `OperationsApplyEpochAdded`), when the run ends, or when the
+    /// The epoch the worker asks to apply, with the ask's token, which the
+    /// answer holds, and what the epoch would do. Set on each
+    /// `EpochReady`, and cleared when that epoch makes progress (its next
+    /// `OperationsApplyEpochAdded`), when the run ends, or when the
     /// operator answers. The confirm prompt shows while it is set.
-    pending_epoch: Option<(usize, EpochSummary)>,
+    pending_epoch: Option<(usize, AskToken, EpochSummary)>,
 
     /// The leaf arena index of the atom the worker last moved to `Probing`,
     /// `Probed`, `Changed` (its change, then its operations), `Failed` or
@@ -1203,6 +1204,7 @@ impl TuiApp {
             }
             AppUpdate::EpochReady {
                 resource_epoch,
+                token,
                 summary,
             } => {
                 // The worker asks at most once per resource epoch, and only
@@ -1211,15 +1213,15 @@ impl TuiApp {
                 debug_assert!(
                     self.pending_epoch.is_none(),
                     "EpochReady for epoch {resource_epoch} arrived while {pending:?} was pending",
-                    pending = self.pending_epoch.as_ref().map(|(e, _)| e),
+                    pending = self.pending_epoch.as_ref().map(|(e, _, _)| e),
                 );
-                self.pending_epoch = Some((*resource_epoch, summary.clone()));
+                self.pending_epoch = Some((*resource_epoch, token.clone(), summary.clone()));
             }
             AppUpdate::OperationsApplyEpochAdded { resource_epoch, .. } => {
                 // The epoch asked about is running, so the footer goes back
                 // to the status. An op epoch of another resource epoch
                 // leaves the ask up.
-                if let Some((pending, _)) = &self.pending_epoch
+                if let Some((pending, _, _)) = &self.pending_epoch
                     && pending == resource_epoch
                 {
                     self.pending_epoch = None;
@@ -1455,20 +1457,19 @@ impl TuiApp {
         // filter, and its Enter and Esc end the prompt.
         // Follow-mode is preserved across the ack so the cursor can track
         // the apply phase's ops as they stream in.
-        if let Some((resource_epoch, _)) = self.pending_epoch
-            && !self.edits_filter()
-        {
+        if self.pending_epoch.is_some() && !self.edits_filter() {
             let action = match code {
                 KeyCode::Char('y') | KeyCode::Enter => Some(AckAction::Apply),
                 KeyCode::Esc => Some(AckAction::Abort),
                 _ => None,
             };
-            if let Some(action) = action {
-                self.pending_answer = Some(AskAnswer {
-                    resource_epoch,
-                    action,
-                });
-                self.pending_epoch = None;
+            if let Some(action) = action
+                && let Some((_, token, _)) = self.pending_epoch.take()
+            {
+                // The answer holds the token of the ask on screen, which
+                // this screen read from the stream: the worker takes no
+                // other for it.
+                self.pending_answer = Some(AskAnswer { token, action });
                 return Ok(false);
             }
         }
@@ -2070,7 +2071,7 @@ fn draw_ui(frame: &mut ratatui::Frame, app: &mut TuiApp, outcome: Option<&Result
             let text = stop.text(total, inner_width, half.saturating_sub(2));
             Some((stop.title(), text, half))
         }
-        (None, Some((epoch, summary)), _) => {
+        (None, Some((epoch, _, summary)), _) => {
             let text = ask_text(*epoch, summary, total, inner_width, half.saturating_sub(2));
             Some((ask_title(summary), text, half))
         }
@@ -2685,7 +2686,7 @@ fn draw_header(
 /// an epoch stays where it was.
 fn epoch_label(
     view: &AppView,
-    pending_epoch: Option<&(usize, EpochSummary)>,
+    pending_epoch: Option<&(usize, AskToken, EpochSummary)>,
     last_named_epoch: Option<usize>,
 ) -> String {
     let Some(total) = view.resource_epochs_total() else {
@@ -2700,7 +2701,7 @@ fn epoch_label(
     ) = &view.ending
     {
         resource_epoch + 1
-    } else if let Some((pending_epoch, _)) = pending_epoch {
+    } else if let Some((pending_epoch, _, _)) = pending_epoch {
         pending_epoch + 1
     } else if let Some(last) = view.operation_epoch_meta.last() {
         last.resource_epoch + 1
@@ -2809,7 +2810,7 @@ fn status_summary(app: &TuiApp, outcome: Option<&Result<(), TuiError>>) -> (Stri
         )
     } else if app.stream_ended {
         (format!("failed: {}", StreamError::NoFinalEvent), failed)
-    } else if let Some((_, summary)) = &app.pending_epoch {
+    } else if let Some((_, _, summary)) = &app.pending_epoch {
         let status = match summary.ask {
             EpochAsk::Epoch => "awaiting confirm",
             EpochAsk::Unknown => "awaiting confirm of a change the preview could not know",
@@ -2872,7 +2873,7 @@ fn draw_footer(frame: &mut ratatui::Frame, area: Rect, app: &TuiApp) {
     } else if app.offered() {
         // The pane above the page says why the run stopped.
         ask_line("Preview again?", "preview", "leave")
-    } else if let Some((epoch, summary)) = app.pending_epoch.as_ref() {
+    } else if let Some((epoch, _, summary)) = app.pending_epoch.as_ref() {
         let total = app
             .app_view
             .resource_epochs_total()
@@ -3807,7 +3808,7 @@ struct EpochsRow {
 /// the operator is asked to confirm, shows what it would do under its header.
 fn build_epochs_rows(
     view: &AppView,
-    pending_epoch: Option<&(usize, EpochSummary)>,
+    pending_epoch: Option<&(usize, AskToken, EpochSummary)>,
     state: &EpochsPageState,
 ) -> Vec<EpochsRow> {
     let mut rows = Vec::new();
@@ -3875,7 +3876,7 @@ fn build_epochs_rows(
         // Pending preview - surfaces EpochSummary counts under the awaiting
         // epoch so the handler-count forecast doesn't vanish along with the
         // suppressed on-change-phase header.
-        if let Some((pending_epoch, summary)) = pending_epoch
+        if let Some((pending_epoch, _, summary)) = pending_epoch
             && *pending_epoch == epoch
         {
             rows.push(EpochsRow {
@@ -5638,7 +5639,7 @@ mod tests {
     #[test]
     fn epochs_rows_show_pending_preview_under_awaiting_epoch() {
         let view = epochs_view();
-        let pending = (1, empty_summary(3, 2));
+        let pending = (1, token_of(1), empty_summary(3, 2));
         let rows = build_epochs_rows(&view, Some(&pending), &EpochsPageState::default());
 
         let preview_pos = rows
@@ -5678,6 +5679,7 @@ mod tests {
         app.app_view = epochs_view();
         app.apply_update(AppUpdate::EpochReady {
             resource_epoch: 0,
+            token: token_of(0),
             summary: empty_summary(1, 0),
         })
         .unwrap();
@@ -5709,6 +5711,7 @@ mod tests {
         app.app_view = epochs_view();
         app.apply_update(AppUpdate::EpochReady {
             resource_epoch: 0,
+            token: token_of(0),
             summary: empty_summary(1, 0),
         })
         .unwrap();
@@ -6316,12 +6319,12 @@ mod tests {
             truncated_count: 0,
         };
         let mut app = TuiApp::new("test".into());
-        app.pending_epoch = Some((0, summary));
+        app.pending_epoch = Some((0, token_of(0), summary));
         app.show_help = true;
 
         app.handle_event(key_event(KeyCode::Esc)).unwrap();
         assert_eq!(
-            app.pending_answer.map(|answer| answer.action),
+            app.pending_answer.as_ref().map(|answer| answer.action),
             Some(AckAction::Abort)
         );
         assert!(app.show_help, "overlay stays open after confirm answer");
@@ -6330,6 +6333,7 @@ mod tests {
         app.pending_answer = None;
         app.pending_epoch = Some((
             0,
+            token_of(0),
             lusid_apply_stdio::EpochSummary {
                 ask: lusid_apply_stdio::EpochAsk::Epoch,
                 atoms_total: 1,
@@ -6341,41 +6345,39 @@ mod tests {
         ));
         app.handle_event(key_event(KeyCode::Enter)).unwrap();
         assert_eq!(
-            app.pending_answer.map(|answer| answer.action),
+            app.pending_answer.as_ref().map(|answer| answer.action),
             Some(AckAction::Apply)
         );
         assert!(app.show_help);
     }
 
-    /// An answer names the ask it answers, by the epoch of the ask that
-    /// was on screen: the worker drops one that names another.
+    /// An answer holds the token of the ask that was on screen, as that
+    /// ask's `EpochReady` gave it, and names its ask by nothing else: the
+    /// worker drops an answer that holds another. Two asks of one run hold
+    /// two tokens, and each answer holds its own ask's.
     #[test]
-    fn an_answer_names_the_epoch_of_the_ask_on_screen() {
+    fn an_answer_holds_the_token_of_the_ask_on_screen() {
         for (key, action) in [
             (KeyCode::Char('y'), AckAction::Apply),
             (KeyCode::Esc, AckAction::Abort),
         ] {
             let mut app = TuiApp::new("test".into());
-            app.pending_epoch = Some((
-                3,
-                lusid_apply_stdio::EpochSummary {
-                    ask: lusid_apply_stdio::EpochAsk::Unknown,
-                    atoms_total: 2,
-                    atoms_changed: 1,
-                    handlers: Vec::new(),
-                    change_labels: vec![],
-                    truncated_count: 0,
-                },
-            ));
-            app.handle_event(key_event(key)).unwrap();
-            assert_eq!(
-                app.pending_answer,
-                Some(AskAnswer {
-                    resource_epoch: 3,
-                    action
+            app.app_view = epochs_view();
+            for (resource_epoch, token) in [(0, token_of(0xa1)), (1, token_of(0xb2))] {
+                app.apply_update(AppUpdate::EpochReady {
+                    resource_epoch,
+                    token: token.clone(),
+                    summary: summary_of(1),
                 })
-            );
-            assert!(app.pending_epoch.is_none(), "the ask is answered");
+                .unwrap();
+                app.handle_event(key_event(key)).unwrap();
+                assert_eq!(
+                    app.pending_answer.take(),
+                    Some(AskAnswer { token, action }),
+                    "the ask of epoch {resource_epoch}"
+                );
+                assert!(app.pending_epoch.is_none(), "the ask is answered");
+            }
         }
     }
 
@@ -6601,6 +6603,12 @@ mod tests {
         row_text(terminal.backend().buffer(), 0)
     }
 
+    /// A token a test gives an ask: each of its bytes is `byte`. A run's
+    /// own is random.
+    fn token_of(byte: u8) -> AskToken {
+        AskToken::of([byte; AskToken::BYTES])
+    }
+
     fn summary_of(atoms_changed: usize) -> lusid_apply_stdio::EpochSummary {
         lusid_apply_stdio::EpochSummary {
             ask: lusid_apply_stdio::EpochAsk::Epoch,
@@ -6622,6 +6630,7 @@ mod tests {
 
         app.apply_update(AppUpdate::EpochReady {
             resource_epoch: 0,
+            token: token_of(0),
             summary: summary_of(1),
         })
         .unwrap();
@@ -6649,6 +6658,7 @@ mod tests {
         app.app_view = epochs_view();
         app.apply_update(AppUpdate::EpochReady {
             resource_epoch: 1,
+            token: token_of(1),
             summary: summary_of(1),
         })
         .unwrap();
@@ -6659,7 +6669,10 @@ mod tests {
             operations: vec![command_op("op")],
         })
         .unwrap();
-        assert_eq!(app.pending_epoch.as_ref().map(|(epoch, _)| *epoch), Some(1));
+        assert_eq!(
+            app.pending_epoch.as_ref().map(|(epoch, _, _)| *epoch),
+            Some(1)
+        );
         assert!(render_footer(120, &app).contains("Epoch 2/2"));
     }
 
@@ -6670,6 +6683,7 @@ mod tests {
         app.app_view = epochs_view();
         app.apply_update(AppUpdate::EpochReady {
             resource_epoch: 0,
+            token: token_of(0),
             summary: summary_of(1),
         })
         .unwrap();
@@ -7196,6 +7210,7 @@ mod tests {
             app.follow = true;
             app.pending_epoch = Some((
                 0,
+                token_of(0),
                 lusid_apply_stdio::EpochSummary {
                     ask: lusid_apply_stdio::EpochAsk::Epoch,
                     atoms_total: 1,
@@ -7208,7 +7223,7 @@ mod tests {
             app.handle_event(key_event(key)).unwrap();
             assert!(app.follow, "follow must survive {key:?} at confirm");
             assert_eq!(
-                app.pending_answer.map(|answer| answer.action),
+                app.pending_answer.as_ref().map(|answer| answer.action),
                 Some(expected_ack)
             );
         }
@@ -7224,6 +7239,7 @@ mod tests {
         app.app_view = view_with_one_change();
         app.pending_epoch = Some((
             0,
+            token_of(0),
             lusid_apply_stdio::EpochSummary {
                 ask: lusid_apply_stdio::EpochAsk::Epoch,
                 atoms_total: 1,
@@ -7456,6 +7472,7 @@ mod tests {
         .unwrap();
         app.apply_update(AppUpdate::EpochReady {
             resource_epoch: 1,
+            token: token_of(1),
             summary: lusid_apply_stdio::EpochSummary {
                 ask: lusid_apply_stdio::EpochAsk::Epoch,
                 atoms_total: 1,
@@ -8337,6 +8354,7 @@ mod tests {
         events.extend(probed("/c", Some(write_of("/c"))));
         events.push(AppUpdate::EpochReady {
             resource_epoch: 1,
+            token: token_of(1),
             summary: lusid_apply_stdio::EpochSummary {
                 ask,
                 atoms_total: 1,
@@ -9071,6 +9089,7 @@ mod tests {
                 events.extend(probed("/b", Some(write_of("/b"))));
                 events.push(AppUpdate::EpochReady {
                     resource_epoch: 1,
+                    token: token_of(1),
                     summary: summary_of(1),
                 });
                 let asks = events.len() + 1;
@@ -9083,7 +9102,11 @@ mod tests {
                 asked = Some(draw_screen(&mut screen.app));
                 assert!(!press(screen, KeyCode::Char('y')), "the run goes on");
                 assert_eq!(
-                    screen.app.pending_answer.map(|answer| answer.action),
+                    screen
+                        .app
+                        .pending_answer
+                        .as_ref()
+                        .map(|answer| answer.action),
                     Some(AckAction::Apply)
                 );
                 read(screen, "apply web", &lines[asks..]);
@@ -9119,7 +9142,7 @@ mod tests {
         read(&mut preview, "preview web", &web_preview(&change_set));
         worker_ends(&mut preview);
         let mut epoch = Screen::new();
-        epoch.app.pending_epoch = Some((0, summary_of(1)));
+        epoch.app.pending_epoch = Some((0, token_of(0), summary_of(1)));
 
         for screen in [&mut preview, &mut epoch] {
             for code in [KeyCode::Char('/'), KeyCode::Char('y'), KeyCode::Enter] {
@@ -9140,7 +9163,11 @@ mod tests {
         assert_eq!(preview.app.answer, Some(false));
         assert!(!press(&mut epoch, KeyCode::Char('y')));
         assert_eq!(
-            epoch.app.pending_answer.map(|answer| answer.action),
+            epoch
+                .app
+                .pending_answer
+                .as_ref()
+                .map(|answer| answer.action),
             Some(AckAction::Apply)
         );
     }
@@ -9928,6 +9955,7 @@ mod tests {
             events.extend(probed("/b", Some(write_of("/b"))));
             events.push(AppUpdate::EpochReady {
                 resource_epoch: 1,
+                token: token_of(1),
                 summary: summary_of(1),
             });
             let mut back = came_back();
@@ -9951,8 +9979,9 @@ mod tests {
             assert!(!shown.contains(CANCEL_NOT_SENT), "the ask:\n{shown}");
 
             assert!(!press(&mut back, key), "{key:?} leaves no screen");
+            // The answer holds the token the record's ask gave.
             let answer = AskAnswer {
-                resource_epoch: 1,
+                token: token_of(1),
                 action,
             };
             assert_eq!(back.app.pending_answer, Some(answer), "{key:?}");

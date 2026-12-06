@@ -17,6 +17,7 @@ lusid-system = { path = "../system", version = "0.2" }
 lusid-tree = { path = "../tree", version = "0.2" }
 clap.workspace = true
 futures-util = "0.3.32"
+getrandom = "0.4.2"
 jiff.workspace = true
 nix.workspace = true
 rimu.workspace = true
