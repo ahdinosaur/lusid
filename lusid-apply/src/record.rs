@@ -9,15 +9,24 @@
 //! hold two.
 
 use std::{
-    fs::TryLockError,
+    fs::{Metadata, TryLockError},
     io,
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    os::{
+        fd::{AsFd, BorrowedFd},
+        unix::fs::{MetadataExt, OpenOptionsExt},
+    },
     path::{Path, PathBuf},
 };
 
 use jiff::Timestamp;
 use lusid_apply_stdio::{NoLaterName, RunKind, RunName};
 use lusid_ctx::Paths;
+use nix::{
+    errno::Errno,
+    fcntl::{OFlag, openat},
+    libc,
+    sys::stat::Mode,
+};
 use thiserror::Error;
 use tokio::{
     fs::{DirBuilder, File, OpenOptions},
@@ -52,7 +61,12 @@ pub(crate) fn records_dir(paths: &Paths) -> PathBuf {
 /// built from a [`RunName`] alone, never from a text that was not read as
 /// one, so it is a file of `dir` itself.
 pub(crate) fn record_path(dir: &Path, name: &RunName) -> PathBuf {
-    dir.join(format!("{name}{RECORD_SUFFIX}"))
+    dir.join(record_name(name))
+}
+
+/// The name of the file the record of the run `name` is kept in.
+fn record_name(name: &RunName) -> String {
+    format!("{name}{RECORD_SUFFIX}")
 }
 
 /// Why a run's record could not be kept. Each names the directory, or the
@@ -369,11 +383,15 @@ impl Record {
 ///
 /// Three system calls, none of which waits.
 pub(crate) fn in_flight(path: &Path) -> io::Result<bool> {
-    let record = match std::fs::File::open(path) {
-        Ok(record) => record,
-        Err(source) if source.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(source) => return Err(source),
-    };
+    match std::fs::File::open(path) {
+        Ok(record) => locked_by_its_run(&record),
+        Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(source) => Err(source),
+    }
+}
+
+/// Whether a run holds its lock on `record`, which was opened to ask.
+fn locked_by_its_run(record: &std::fs::File) -> io::Result<bool> {
     // A shared lock is refused only where the run holds its own, and is
     // given back as `record` closes.
     match record.try_lock_shared() {
@@ -457,6 +475,12 @@ pub(crate) async fn held_private(dir: &Path) -> Result<(), RecordError> {
             dir: dir.to_owned(),
             source,
         })?;
+    private(dir, &found)
+}
+
+/// Hold that `found`, which was read of what stands or stood at `dir`, is
+/// a directory of this user's with no bit for its group or for others.
+fn private(dir: &Path, found: &Metadata) -> Result<(), RecordError> {
     let uid = nix::unistd::geteuid().as_raw();
     let mode = found.mode() & 0o7777;
     if !found.is_dir() || found.uid() != uid || mode & 0o077 != 0 {
@@ -468,6 +492,76 @@ pub(crate) async fn held_private(dir: &Path) -> Result<(), RecordError> {
         });
     }
     Ok(())
+}
+
+/// The records' directory, held open, and checked as what is held.
+///
+/// [`held_private`] reads what stands at a path, and a later open by that
+/// path may reach another directory: a user who can write a directory
+/// above this one can move it away and put their own in its place. What is
+/// opened through a `Held` is in the directory that was checked, whatever
+/// has become of its path since. A run's road is made, opened and removed
+/// so, and a reading worker attaches to one so
+/// ([`Road`](crate::answers::Road), [`attach`](crate::answers::attach)).
+///
+/// Note(cc): a run's record and the begin lock are still opened by the
+/// path. They move here when a run is to hold its record in the directory
+/// it checked.
+#[derive(Debug)]
+pub(crate) struct Held {
+    dir: std::fs::File,
+
+    /// The path it was opened by, for a message alone: nothing is opened
+    /// by it again.
+    path: PathBuf,
+}
+
+impl Held {
+    /// Open `dir`, and hold that what was opened is a directory of this
+    /// user's alone. A link at `dir` is refused, as [`held_private`]
+    /// refuses one, and so is a `dir` that is not there: each as a
+    /// directory that cannot be read.
+    pub(crate) fn open(dir: &Path) -> Result<Self, RecordError> {
+        let unread = |source| RecordError::ReadDir {
+            dir: dir.to_owned(),
+            source,
+        };
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(dir)
+            .map_err(unread)?;
+        // Of the open directory (fstat(2)), not of the path.
+        let found = held.metadata().map_err(unread)?;
+        private(dir, &found)?;
+        Ok(Self {
+            dir: held,
+            path: dir.to_owned(),
+        })
+    }
+
+    /// The path this directory was opened by, to name it in a message.
+    /// What stands there now may be another.
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// As [`in_flight`], of the record of the run `name` in this
+    /// directory.
+    pub(crate) fn in_flight(&self, name: &RunName) -> io::Result<bool> {
+        let flags = OFlag::O_RDONLY | OFlag::O_CLOEXEC;
+        match openat(self, record_name(name).as_str(), flags, Mode::empty()) {
+            Ok(record) => locked_by_its_run(&record.into()),
+            Err(Errno::ENOENT) => Ok(false),
+            Err(source) => Err(source.into()),
+        }
+    }
+}
+
+impl AsFd for Held {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.dir.as_fd()
+    }
 }
 
 /// The names of the records kept in `dir`, oldest first. A file that is
@@ -513,6 +607,66 @@ mod tests {
             .collect();
         names.sort();
         names
+    }
+
+    /// What is held is checked as it was opened: a directory of this
+    /// user's alone is held, and one a group may read, a link to a private
+    /// directory, a file and nothing at all are each refused.
+    #[test]
+    fn a_directory_is_held_only_where_what_was_opened_is_this_user_s_alone() {
+        let scratch = TempDir::new().unwrap();
+        let private = scratch.path().join("private");
+        std::fs::create_dir(&private).unwrap();
+        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(Held::open(&private).unwrap().path(), private);
+
+        let shared = scratch.path().join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o750)).unwrap();
+        let refusal = Held::open(&shared).unwrap_err();
+        assert!(
+            matches!(&refusal, RecordError::NotPrivate { dir, mode: 0o750, .. } if *dir == shared),
+            "{refusal}"
+        );
+
+        let linked = scratch.path().join("linked");
+        std::os::unix::fs::symlink(&private, &linked).unwrap();
+        let file = scratch.path().join("file");
+        std::fs::write(&file, "").unwrap();
+        let missing = scratch.path().join("missing");
+        for dir in [linked, file, missing] {
+            let refusal = Held::open(&dir).unwrap_err();
+            assert!(
+                matches!(&refusal, RecordError::ReadDir { dir: named, .. } if *named == dir),
+                "{refusal}"
+            );
+        }
+    }
+
+    /// Whether a run is in flight is read in the directory that is held,
+    /// wherever that directory's path leads now.
+    #[test]
+    fn a_held_directory_reads_a_record_s_lock_where_the_directory_went() {
+        let scratch = TempDir::new().unwrap();
+        let dir = scratch.path().join("runs");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let run = RunName::after(None, at("2026-12-06T02:36:43.123Z"), RunKind::Apply).unwrap();
+        let record = std::fs::File::create(record_path(&dir, &run)).unwrap();
+        record.lock().unwrap();
+        let held = Held::open(&dir).unwrap();
+
+        let moved = scratch.path().join("moved");
+        std::fs::rename(&dir, &moved).unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(record_path(&dir, &run), "").unwrap();
+        assert!(!in_flight(&record_path(&dir, &run)).unwrap());
+        assert!(held.in_flight(&run).unwrap());
+
+        drop(record);
+        assert!(!held.in_flight(&run).unwrap());
+        let other = run.later(RunKind::Apply).unwrap();
+        assert!(!held.in_flight(&other).unwrap(), "no record, so no run");
     }
 
     #[tokio::test]

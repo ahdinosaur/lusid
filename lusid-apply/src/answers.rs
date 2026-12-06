@@ -43,16 +43,22 @@
 //!
 //! Whoever can write on the road can approve a change to this machine, and
 //! can stop a run. The road is a FIFO of mode `0600` in the records'
-//! directory, which is the worker's user's alone
-//! ([`held_private`](crate::record::held_private)), so the user the run is
+//! directory, which is the worker's user's alone, so the user the run is
 //! as, and root, can open it and nobody else.
+//!
+//! The run reads only the road it made, in the directory it checked. It
+//! holds that directory open ([`Held`]), and makes, opens and removes the
+//! road through what it holds, never by a path: a user who can write a
+//! directory above the records' can put a directory of their own at the
+//! path, and a road of their own in it, and the run reads nothing of it.
+//! A reading worker attaches the same way ([`attach`]).
 
 use std::{
-    fs::{File, OpenOptions},
+    fs::{File, Metadata},
     io::{self, BufRead, PipeReader, PipeWriter, Read, Write},
     os::{
         fd::{AsFd, BorrowedFd},
-        unix::fs::{FileTypeExt, OpenOptionsExt},
+        unix::fs::{FileTypeExt, MetadataExt},
     },
     path::{Path, PathBuf},
     sync::mpsc,
@@ -60,12 +66,13 @@ use std::{
 };
 
 use nix::{
+    dir::Dir,
     errno::Errno,
-    fcntl::{FcntlArg, OFlag, fcntl},
+    fcntl::{FcntlArg, OFlag, fcntl, openat},
     libc,
     poll::{PollFd, PollFlags, PollTimeout, poll},
     sys::stat::Mode,
-    unistd::mkfifo,
+    unistd::{UnlinkatFlags, geteuid, mkfifoat, unlinkat},
 };
 use thiserror::Error;
 use tokio::sync::oneshot;
@@ -73,7 +80,7 @@ use tracing::{debug, info, warn};
 
 use lusid_apply_stdio::{AckAction, AskAnswer, AskToken, CancelRun, RunName};
 
-use crate::record::{in_flight, record_path};
+use crate::record::{Held, RecordError};
 
 /// What a road's file name ends in, after the run's name.
 const ROAD_SUFFIX: &str = ".answers";
@@ -85,10 +92,11 @@ const ROAD_SUFFIX: &str = ".answers";
 /// read.
 const LINE_MAX: usize = libc::PIPE_BUF;
 
-/// The road of the run `run`, in the records' directory `dir`. The path is
-/// built from a [`RunName`] alone, as a record's is.
-pub(crate) fn road_path(dir: &Path, run: &RunName) -> PathBuf {
-    dir.join(format!("{run}{ROAD_SUFFIX}"))
+/// The name of the road of the run `run`, in the records' directory. It
+/// is built from a [`RunName`] alone, as a record's is, so it names a file
+/// of that directory itself.
+fn road_name(run: &RunName) -> String {
+    format!("{run}{ROAD_SUFFIX}")
 }
 
 /// Why a run cannot be answered: its road could not be made or cannot be
@@ -101,6 +109,15 @@ pub(crate) fn road_path(dir: &Path, run: &RunName) -> PathBuf {
 /// comes later, at an ask.
 #[derive(Error, Debug)]
 pub enum AnswersError {
+    /// The records' directory cannot be opened to make the road in, or
+    /// what was opened is not this user's alone: a road made in it could
+    /// be written on by another user. The run has just made sure of the
+    /// directory by its path, so something changed it since: look at what
+    /// stands at the path the cause names, give it back to this user
+    /// alone, and run again.
+    #[error("the road an answer to this run travels cannot be made in the records' directory: {0}")]
+    Records(#[source] RecordError),
+
     /// The records' directory cannot be listed for the roads that runs
     /// which were killed left in it. The run has just made sure of the
     /// directory, so something changed it since: look at what stands at
@@ -305,7 +322,7 @@ impl Answers {
                 // A road that cannot be waited on again is read no
                 // more: a wait on it would return at once, for good.
                 Err(error) => {
-                    warn!(road = %road.path.display(), %error, "the road cannot be opened again, so no front end answers by it from here on, and no cancel comes by it");
+                    warn!(road = %road.path().display(), %error, "the road cannot be opened again, so no front end answers by it from here on, and no cancel comes by it");
                     self.road = None;
                 }
             }
@@ -518,30 +535,59 @@ fn said_in(buffered: &mut Vec<u8>, overlong: &mut bool, asked: Option<&AskToken>
 /// run holds its read end from its start to its end, and removes the FIFO
 /// as this is dropped.
 pub(crate) struct Road {
-    path: PathBuf,
+    /// The records' directory the road was made in, held open since it
+    /// was checked. The road is opened again and removed through this.
+    dir: Held,
+
+    /// The road's name in `dir`.
+    name: String,
+
+    /// The device and the inode of the FIFO this run made, which every
+    /// later open of the road is held to.
+    made: (u64, u64),
+
     front: Front,
 }
 
 impl Road {
     /// Make the road of the run `run` in the records' directory `dir`,
-    /// which the run has made sure is its user's alone, and open it to
-    /// read.
+    /// and open it to read.
     ///
-    /// First every road in `dir` whose run is not in flight is removed:
-    /// it was left by a run that was killed.
+    /// `dir` is opened once, and held: what was opened is checked to be
+    /// this user's alone, the road is made in it, and what the road's
+    /// name then opens is checked to be a road ([`held_as_a_road`]).
+    ///
+    /// First every road in the directory whose run is not in flight is
+    /// removed: it was left by a run that was killed.
     pub(crate) fn open(dir: &Path, run: &RunName) -> Result<Self, AnswersError> {
-        clear_left(dir)?;
-        let path = road_path(dir, run);
-        let made = mkfifo(&path, Mode::S_IRUSR | Mode::S_IWUSR)
+        let dir = Held::open(dir).map_err(AnswersError::Records)?;
+        clear_left(&dir)?;
+        let name = road_name(run);
+        let made = mkfifoat(&dir, name.as_str(), Mode::S_IRUSR | Mode::S_IWUSR)
             .map_err(io::Error::from)
-            .and_then(|()| open_to_read(&path));
+            .and_then(|()| open_to_read(&dir, &name))
+            .and_then(|file| {
+                let found = held_as_a_road(&file, &dir, &name)?;
+                Ok((file, (found.dev(), found.ino())))
+            });
         match made {
-            Ok(file) => Ok(Self {
-                path,
+            Ok((file, made)) => Ok(Self {
+                dir,
+                name,
+                made,
                 front: Front::unwaited(file),
             }),
-            Err(source) => Err(AnswersError::Make { path, source }),
+            Err(source) => Err(AnswersError::Make {
+                path: dir.path().join(name),
+                source,
+            }),
         }
+    }
+
+    /// Where the road was made, to name it in a message. What stands
+    /// there now may be another: the run opens nothing by this.
+    fn path(&self) -> PathBuf {
+        self.dir.path().join(&self.name)
     }
 
     /// As [`Front::take`]. A road that every front end has left is opened
@@ -562,52 +608,102 @@ impl Road {
             // The new read end is opened before the old one is closed, so
             // the FIFO is never without a reader, and what a front end
             // wrote meanwhile is still there to read.
-            self.front.file = open_to_read(&self.path)?;
+            self.front.file = self.opened_again()?;
         }
         Ok(took)
+    }
+
+    /// Open the road once more to read, through the directory this run
+    /// holds, and hold that what was opened is the FIFO this run made.
+    ///
+    /// The read end in hand keeps that FIFO's inode from being given to
+    /// another file, so one device and one inode are one file. A road
+    /// that was taken out of the directory is not opened again.
+    fn opened_again(&self) -> io::Result<File> {
+        let file = open_to_read(&self.dir, &self.name)?;
+        let found = file.metadata()?;
+        if (found.dev(), found.ino()) != self.made {
+            return Err(io::Error::other(
+                "what stands under the road's name in the records' directory is not the road this run made",
+            ));
+        }
+        Ok(file)
     }
 }
 
 impl Drop for Road {
     fn drop(&mut self) {
-        if let Err(error) = std::fs::remove_file(&self.path) {
-            debug!(road = %self.path.display(), %error, "the run's road was not removed");
+        // Only the road this run made is removed: what else stands under
+        // its name is not the run's to take away.
+        let removed = self.opened_again().and_then(|_road| {
+            unlinkat(&self.dir, self.name.as_str(), UnlinkatFlags::NoRemoveDir)?;
+            Ok(())
+        });
+        if let Err(error) = removed {
+            debug!(road = %self.path().display(), %error, "the run's road was not removed");
         }
     }
 }
 
-/// Open the FIFO at `path` to read, with reads that never wait. The open
-/// does not wait for a front end either.
-fn open_to_read(path: &Path) -> io::Result<File> {
-    OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
-        .open(path)
+/// Open the FIFO under `name` in `dir` to read, with reads that never
+/// wait. The open does not wait for a front end either.
+fn open_to_read(dir: &Held, name: &str) -> io::Result<File> {
+    let flags = OFlag::O_RDONLY | OFlag::O_NONBLOCK | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    Ok(openat(dir, name, flags, Mode::empty())?.into())
+}
+
+/// Hold that `road`, which was opened under `name` in `dir`, is a road
+/// only this user and root can write on: a FIFO, this user's, with mode
+/// `0600`. The open file is read (fstat(2)), not what stands under its
+/// name. Returns what was read of it.
+fn held_as_a_road(road: &File, dir: &Held, name: &str) -> io::Result<Metadata> {
+    let found = road.metadata()?;
+    let uid = geteuid().as_raw();
+    let mode = found.mode() & 0o7777;
+    if !found.file_type().is_fifo() || found.uid() != uid || mode != 0o600 {
+        let fifo = match found.file_type().is_fifo() {
+            true => "a FIFO",
+            false => "no FIFO",
+        };
+        return Err(io::Error::other(format!(
+            "{} is no FIFO of this user's (uid {uid}) with mode 600, so it is no run's road: it is {fifo}, its owner is uid {} and its mode is {mode:o}",
+            dir.path().join(name).display(),
+            found.uid()
+        )));
+    }
+    Ok(found)
 }
 
 /// Remove every road in `dir` whose run is not in flight: one a run that
 /// was killed left. A run holds the lock on its record from before it
-/// makes its road to the end of its process
-/// ([`in_flight`](crate::record::in_flight)), so the road of a run in
-/// flight, which a preview beside an apply may be, is never taken from
-/// under it.
-fn clear_left(dir: &Path) -> Result<(), AnswersError> {
-    let unread = |source| AnswersError::ReadDir {
-        dir: dir.to_owned(),
-        source,
+/// makes its road to the end of its process ([`Held::in_flight`]), so the
+/// road of a run in flight, which a preview beside an apply may be, is
+/// never taken from under it.
+///
+/// The directory is listed, each record's lock is read and each road is
+/// removed through `dir` as it is held.
+fn clear_left(dir: &Held) -> Result<(), AnswersError> {
+    let unread = |source: Errno| AnswersError::ReadDir {
+        dir: dir.path().to_owned(),
+        source: source.into(),
     };
-    for entry in std::fs::read_dir(dir).map_err(unread)? {
+    // A listing takes a descriptor of its own, since it reads a place in
+    // the directory: `.` through the one that is held is that directory.
+    let flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC;
+    let mut listing = Dir::openat(dir, ".", flags, Mode::empty()).map_err(unread)?;
+    for entry in listing.iter() {
         let entry = entry.map_err(unread)?;
-        let run = entry
-            .file_name()
-            .to_str()
-            .and_then(|name| name.strip_suffix(ROAD_SUFFIX))
+        let Ok(name) = entry.file_name().to_str() else {
+            continue;
+        };
+        let run = name
+            .strip_suffix(ROAD_SUFFIX)
             .and_then(|name| name.parse::<RunName>().ok());
         let Some(run) = run else {
             continue;
         };
-        let path = entry.path();
-        match in_flight(&record_path(dir, &run)) {
+        let path = dir.path().join(name);
+        match dir.in_flight(&run) {
             Ok(false) => {}
             Ok(true) => continue,
             Err(error) => {
@@ -615,10 +711,15 @@ fn clear_left(dir: &Path) -> Result<(), AnswersError> {
                 continue;
             }
         }
-        match std::fs::remove_file(&path) {
+        match unlinkat(dir, name, UnlinkatFlags::NoRemoveDir) {
             Ok(()) => debug!(road = %path.display(), "removed the road a run that was killed left"),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(source) => return Err(AnswersError::Clear { path, source }),
+            Err(Errno::ENOENT) => {}
+            Err(source) => {
+                return Err(AnswersError::Clear {
+                    path,
+                    source: source.into(),
+                });
+            }
         }
     }
     Ok(())
@@ -629,31 +730,32 @@ fn clear_left(dir: &Path) -> Result<(), AnswersError> {
 /// where the run has no road, or no run reads it: a run that reads no
 /// plan's epochs, one that is over, or one that has not made its road yet.
 ///
-/// The caller has made sure that `dir` is this user's alone.
+/// What is attached to is a road, in a directory of this user's alone:
+/// `dir` is opened and checked as what was opened, the road is opened
+/// through it, and what was opened is checked to be a road
+/// ([`held_as_a_road`]). `Err` is a directory or a road that is not so,
+/// and nothing is attached to: whoever answers by this start is told an
+/// ask by the run's record, and their yes goes nowhere another user could
+/// have put in the road's place.
 pub(crate) fn attach(dir: &Path, run: &RunName) -> io::Result<Option<File>> {
-    let path = road_path(dir, run);
-    // The open does not wait for a reader: with none it is refused, as a
-    // road whose run has gone (`ENXIO`, fifo(7)).
-    let opened = OpenOptions::new()
-        .write(true)
-        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
-        .open(&path);
-    let road = match opened {
-        Ok(road) => road,
-        Err(error)
-            if error.kind() == io::ErrorKind::NotFound
-                || error.raw_os_error() == Some(libc::ENXIO) =>
-        {
+    let dir = match Held::open(dir) {
+        Ok(dir) => dir,
+        // No directory, so no road.
+        Err(RecordError::ReadDir { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
             return Ok(None);
         }
-        Err(error) => return Err(error),
+        Err(error) => return Err(io::Error::other(error)),
     };
-    if !road.metadata()?.file_type().is_fifo() {
-        return Err(io::Error::other(format!(
-            "{} is no FIFO, so it is no run's road",
-            path.display()
-        )));
-    }
+    let name = road_name(run);
+    // The open does not wait for a reader: with none it is refused, as a
+    // road whose run has gone (`ENXIO`, fifo(7)).
+    let flags = OFlag::O_WRONLY | OFlag::O_NONBLOCK | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    let road: File = match openat(&dir, name.as_str(), flags, Mode::empty()) {
+        Ok(road) => road.into(),
+        Err(Errno::ENOENT | Errno::ENXIO) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    held_as_a_road(&road, &dir, &name)?;
     // A write waits for the run to read, where the road is full: an
     // answer is never dropped on the way.
     fcntl(&road, FcntlArg::F_SETFL(OFlag::empty()))?;
@@ -665,8 +767,8 @@ pub(crate) fn attach(dir: &Path, run: &RunName) -> io::Result<Option<File>> {
 /// open, as [`attach`] says.
 ///
 /// Whoever cancels is there for the instant it holds the road open, which
-/// changes nothing of the run: the cancel ends it. The caller has made
-/// sure that `dir` is this user's alone.
+/// changes nothing of the run: the cancel ends it. The road is opened as
+/// [`attach`] opens it, and refused where that refuses it.
 pub(crate) fn cancel(dir: &Path, run: &RunName) -> io::Result<bool> {
     let Some(mut road) = attach(dir, run)? else {
         return Ok(false);
@@ -926,9 +1028,15 @@ fn read_line(from: &mut impl BufRead, line: &mut Vec<u8>) -> io::Result<Line> {
 
 #[cfg(test)]
 mod tests {
-    use std::{io::PipeWriter, os::unix::fs::MetadataExt, time::Duration};
+    use std::{
+        fs::{DirBuilder, OpenOptions},
+        io::PipeWriter,
+        os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+        time::Duration,
+    };
 
     use jiff::Timestamp;
+    use nix::unistd::mkfifo;
     use tempfile::TempDir;
 
     use lusid_apply_stdio::RunKind;
@@ -1004,6 +1112,17 @@ mod tests {
             matches!(answers.hear(None), Took::Cancel)
         }
 
+        /// One look at what the front ends have written for the ask
+        /// `ask`, with no wait: what the run does each time its wait at
+        /// that ask ends.
+        fn looks_at(&mut self, ask: u8) -> Took {
+            let answers = self
+                .answers
+                .as_mut()
+                .expect("the last ask handed the answers back");
+            answers.hear(Some(&token(ask)))
+        }
+
         /// Whether the run still reads its road.
         fn reads_its_road(&self) -> bool {
             let answers = self
@@ -1046,6 +1165,12 @@ mod tests {
     /// A line that says yes to an epoch and holds no token. An epoch names
     /// no ask: anyone could count it ahead.
     const NAMES_AN_EPOCH: &str = "{\"resource_epoch\":1,\"action\":\"apply\"}\n";
+
+    /// Where the road of the run `run` stands in the records' directory
+    /// `dir`, for a test to look at it or to put something in its place.
+    fn road_path(dir: &Path, run: &RunName) -> PathBuf {
+        dir.join(road_name(run))
+    }
 
     fn run_name() -> RunName {
         let began: Timestamp = "2026-12-06T02:36:43.123Z".parse().unwrap();
@@ -1200,9 +1325,35 @@ mod tests {
         assert_eq!(answers.next(1), Answered::NotAnAnswer);
     }
 
+    /// A records' directory as a run finds it, this user's alone, in a
+    /// scratch directory of the test's: what stands above it is the test's
+    /// to write, so a test can play a user who can write there.
+    struct Records {
+        scratch: TempDir,
+        dir: PathBuf,
+    }
+
+    impl Records {
+        fn new() -> Self {
+            let scratch = TempDir::new().unwrap();
+            let dir = scratch.path().join("runs");
+            private_dir(&dir);
+            Self { scratch, dir }
+        }
+
+        fn path(&self) -> &Path {
+            &self.dir
+        }
+    }
+
+    /// Make `dir`, with no bit for group or other.
+    fn private_dir(dir: &Path) {
+        DirBuilder::new().mode(0o700).create(dir).unwrap();
+    }
+
     /// A run with a road and nobody on it: no front end has attached.
-    fn a_road() -> (TempDir, RunName, Road) {
-        let dir = TempDir::new().unwrap();
+    fn a_road() -> (Records, RunName, Road) {
+        let dir = Records::new();
         let run = run_name();
         let road = Road::open(dir.path(), &run).unwrap();
         (dir, run, road)
@@ -1313,11 +1464,24 @@ mod tests {
         assert!(attach(dir.path(), &run).unwrap().is_none());
     }
 
+    /// A run that ends removes the road it made, and nothing else that
+    /// stands under the road's name by then.
+    #[test]
+    fn a_run_that_ends_leaves_what_stands_under_its_road_s_name_and_is_not_the_road_it_made() {
+        let (dir, run, road) = a_road();
+        let path = road_path(dir.path(), &run);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, "").unwrap();
+
+        drop(road);
+        assert!(path.exists());
+    }
+
     /// A road a killed run left has no reader, so nobody attaches to it,
     /// and the next apply's road takes its place.
     #[test]
     fn a_road_left_by_a_killed_run_takes_no_front_end_and_is_removed_as_the_next_road_is_made() {
-        let dir = TempDir::new().unwrap();
+        let dir = Records::new();
         let killed = run_name();
         let left = road_path(dir.path(), &killed);
         mkfifo(&left, Mode::S_IRUSR | Mode::S_IWUSR).unwrap();
@@ -1445,6 +1609,191 @@ mod tests {
         assert_eq!(answers.next(2), Answered::Nobody);
     }
 
+    /// What stands at the records' path once another user has swapped it.
+    #[derive(Debug, Clone, Copy)]
+    enum Swap {
+        /// A directory of theirs.
+        Directory,
+
+        /// A link to a directory of theirs.
+        Link,
+    }
+
+    /// Play a user who can write the directory above the records', once
+    /// the run `run` has made its road: move the records' directory away,
+    /// and put at its path a directory, or a link to one, that holds a FIFO
+    /// under the road's name with a yes to each of the asks 1 to 3 in it.
+    ///
+    /// The directory is one a check of the path would pass, and the FIFO
+    /// one a check of it would: a test runs as one user. Returns what
+    /// holds that FIFO open, so that the lines stay in it, and where the
+    /// run's own directory went.
+    fn swapped(records: &Records, run: &RunName, swap: Swap) -> (File, PathBuf) {
+        let moved = records.scratch.path().join("moved");
+        std::fs::rename(records.path(), &moved).unwrap();
+        let theirs = match swap {
+            Swap::Directory => records.path().to_owned(),
+            Swap::Link => {
+                let theirs = records.scratch.path().join("theirs");
+                std::os::unix::fs::symlink(&theirs, records.path()).unwrap();
+                theirs
+            }
+        };
+        private_dir(&theirs);
+        let planted = road_path(&theirs, run);
+        mkfifo(&planted, Mode::S_IRUSR | Mode::S_IWUSR).unwrap();
+        let mut held = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(road_path(records.path(), run))
+            .unwrap();
+        for ask in 1..=3 {
+            held.write_all(yes(ask).as_bytes()).unwrap();
+        }
+        (held, moved)
+    }
+
+    /// The run reads answers only from the road it made, in the directory
+    /// it checked. Its starter is there and says nothing, so the ask
+    /// waits, and each time the wait ends the run looks again: the first
+    /// look finds the road it made with nobody on it, and opens it again.
+    /// No look reads the yes that waits at the road's path, and once the
+    /// starter leaves the ask has nobody.
+    fn reads_no_yes_once_its_records_directory_is_swapped_for(swap: Swap) {
+        let (records, run, road) = a_road();
+        let (stdin, starter) = starter();
+        let mut answers = Bounded::of(Some(stdin), Some(road));
+        let _theirs = swapped(&records, &run, swap);
+
+        for look in 1..=3 {
+            assert_eq!(answers.looks_at(1), Took::Open, "look {look}");
+        }
+        let leaving = std::thread::spawn(move || drop(starter));
+        assert_eq!(answers.next(1), Answered::Nobody);
+        leaving.join().unwrap();
+        assert!(answers.reads_its_road(), "the road it made is still read");
+    }
+
+    #[test]
+    fn a_run_whose_records_directory_is_renamed_away_reads_no_yes_from_a_road_in_the_directory_put_at_its_path()
+     {
+        reads_no_yes_once_its_records_directory_is_swapped_for(Swap::Directory);
+    }
+
+    #[test]
+    fn a_run_whose_records_directory_gives_way_to_a_link_reads_no_yes_from_a_road_in_the_directory_it_leads_to()
+     {
+        reads_no_yes_once_its_records_directory_is_swapped_for(Swap::Link);
+    }
+
+    /// A front end that attached before the swap holds the road the run
+    /// made, and still answers. Once it leaves, the run opens that road
+    /// again, through the directory it holds: the next ask has nobody,
+    /// whatever waits at the path, and a front end that finds the road
+    /// where the directory went answers the one after.
+    #[test]
+    fn a_front_end_that_attached_before_the_records_directory_was_swapped_still_answers_the_run() {
+        for swap in [Swap::Directory, Swap::Link] {
+            let (records, run, road) = a_road();
+            let mut answers = Bounded::of(None, Some(road));
+            let mut front_end = attach(records.path(), &run)
+                .unwrap()
+                .expect("a road to attach to");
+            let (_theirs, moved) = swapped(&records, &run, swap);
+
+            front_end.write_all(yes(1).as_bytes()).unwrap();
+            assert_eq!(answers.next(1), Answered::Yes, "{swap:?}");
+
+            drop(front_end);
+            // The first of these opens the road again, and the second
+            // reads what was opened.
+            assert_eq!(answers.next(2), Answered::Nobody, "{swap:?}");
+            assert_eq!(answers.next(2), Answered::Nobody, "{swap:?}");
+            assert!(answers.reads_its_road(), "{swap:?}");
+
+            let mut found = attach(&moved, &run)
+                .unwrap()
+                .expect("the road the run made, where its directory went");
+            found.write_all(yes(3).as_bytes()).unwrap();
+            assert_eq!(answers.next(3), Answered::Yes, "{swap:?}");
+        }
+    }
+
+    /// A FIFO made at `path` with the permission bits `mode`, held open to
+    /// read as a run holds its road.
+    fn a_fifo_read_at(path: &Path, mode: u32) -> File {
+        mkfifo(path, Mode::S_IRUSR | Mode::S_IWUSR).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)
+            .unwrap()
+    }
+
+    /// Whether some process holds the FIFO behind `reader` open to write:
+    /// a read of it finds nothing and no end.
+    fn has_a_writer(mut reader: &File) -> bool {
+        match reader.read(&mut [0]) {
+            Ok(0) => false,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => true,
+            read => panic!("the FIFO holds a line nobody wrote: {read:?}"),
+        }
+    }
+
+    /// A reading worker passes a person's answers on, so it attaches to
+    /// nothing but a road only this user and root can write on, in a
+    /// directory of this user's alone. Each thing here is read by a
+    /// reader, as a run reads its road, so an open of it to write is not
+    /// refused for want of one.
+    #[test]
+    fn a_reading_worker_refuses_a_road_that_is_no_fifo_of_its_user_s_with_mode_0600_and_attaches_to_none()
+     {
+        let run = run_name();
+
+        // A FIFO that more than its owner may open, or that is not as a
+        // run makes its road.
+        for mode in [0o660, 0o620, 0o606, 0o602, 0o640, 0o604, 0o700] {
+            let records = Records::new();
+            let reader = a_fifo_read_at(&road_path(records.path(), &run), mode);
+            let refused = attach(records.path(), &run);
+            assert!(refused.is_err(), "mode {mode:o}: {refused:?}");
+            assert!(!has_a_writer(&reader), "mode {mode:o}");
+        }
+
+        // A file that is no FIFO.
+        let records = Records::new();
+        std::fs::write(road_path(records.path(), &run), "").unwrap();
+        let refused = attach(records.path(), &run);
+        assert!(refused.is_err(), "a file: {refused:?}");
+
+        // A link to a road, which is not the road.
+        let records = Records::new();
+        let elsewhere = records.scratch.path().join("elsewhere");
+        let reader = a_fifo_read_at(&elsewhere, 0o600);
+        std::os::unix::fs::symlink(&elsewhere, road_path(records.path(), &run)).unwrap();
+        let refused = attach(records.path(), &run);
+        assert!(refused.is_err(), "a link: {refused:?}");
+        assert!(!has_a_writer(&reader), "a link");
+
+        // A road in a directory that is not this user's alone.
+        let records = Records::new();
+        let reader = a_fifo_read_at(&road_path(records.path(), &run), 0o600);
+        std::fs::set_permissions(records.path(), std::fs::Permissions::from_mode(0o750)).unwrap();
+        let refused = attach(records.path(), &run);
+        assert!(
+            refused.is_err(),
+            "a directory a group may read: {refused:?}"
+        );
+        assert!(!has_a_writer(&reader), "a directory a group may read");
+
+        // And the road a run makes takes one.
+        let (records, run, _road) = a_road();
+        let attached = attach(records.path(), &run).unwrap();
+        assert!(attached.is_some());
+    }
+
     /// A cancel is heard while an ask stands, by either door, ahead of
     /// nothing that was written before it: the lines are read in order.
     #[test]
@@ -1473,9 +1822,7 @@ mod tests {
     /// nothing, by its road.
     #[test]
     fn a_cancel_is_heard_by_a_run_under_yes_at_its_ask_and_between_asks() {
-        let dir = TempDir::new().unwrap();
-        let run = run_name();
-        let road = Road::open(dir.path(), &run).unwrap();
+        let (dir, run, road) = a_road();
         let mut answers = Bounded::over(Answers::yes(Some(road)));
         assert_eq!(answers.next(0), Answered::Yes);
         assert!(!answers.canceled_between_asks());
@@ -1540,7 +1887,7 @@ mod tests {
     #[test]
     fn the_road_of_a_run_in_flight_is_left_as_another_run_makes_its_own() {
         let (dir, run, _road) = a_road();
-        let record = File::create(record_path(dir.path(), &run)).unwrap();
+        let record = File::create(crate::record::record_path(dir.path(), &run)).unwrap();
         record.lock().unwrap();
 
         let beside = run.later(RunKind::Preview).unwrap();
