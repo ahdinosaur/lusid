@@ -166,7 +166,7 @@ The worker keeps every run's stream on the machine it runs on: each line it writ
 - **A record that cannot be kept.** No run goes on with no record. Where the record cannot be begun, the worker writes its version and a final event that names the directory, the record in the way or the variable of the environment at fault to stdout alone, reads nothing of the plan, and exits 2. That run leaves no record, and so does one that cannot drop an older record to hold the bound. Where a line cannot be written later, the run ends there the same way, and its final event still goes to stdout. After a write to the record fails, nothing more is written to it: the record ends where that write failed, so a torn line is its last, and the record holds no final event, as a killed run's does not. A line that cannot be written to stdout still goes to the record, the final event among them.
 - **In a test.** A test hands the worker a state directory inside its temp dir, as `XDG_STATE_HOME`, so no test writes a record anywhere else. The harness of the worker's tests does it (`tests/main/harness.rs`), and so does that of the `lusid` binary's.
 
-A record is not synced to the disk as it is written. On a remote machine whose SSH user is not root, `lusid` gives `/var/lib/lusid` to that user to stage its files in, so that user can move the `runs` directory away, though not read it or write into it. That user can already become root with no password, which the remote way needs.
+A record is not synced to the disk as it is written.
 
 ## CLI
 

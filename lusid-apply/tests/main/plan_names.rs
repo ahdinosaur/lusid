@@ -29,7 +29,11 @@ setup: (params, system) =>
 #[test]
 fn a_worker_started_as_each_way_in_starts_it_names_a_plan_error_s_file_by_its_place_in_the_project()
 {
-    for project in ["project", "var/lib/lusid/project", "home/debian/project"] {
+    for project in [
+        "project",
+        "var/lib/lusid/stage/project",
+        "home/debian/project",
+    ] {
         let dir = TempDir::new().expect("create the temp dir");
         let root = dir.path().join(project);
         let plan_path = root.join("plans/web.lusid");

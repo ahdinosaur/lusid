@@ -459,7 +459,7 @@ pub enum AppError {
     )]
     LoadOperatorKeyEncrypted { path: PathBuf },
 
-    #[error("failed to bootstrap /var/lib/lusid on target (sudo -n exit {exit:?}): {stderr}")]
+    #[error("failed to bootstrap /var/lib/lusid on target (exit {exit:?}): {stderr}")]
     BootstrapRemoteDir { exit: Option<u32>, stderr: String },
 
     #[error("failed to install lusid-apply on target (sudo -n exit {exit:?}): {stderr}")]
@@ -1153,11 +1153,17 @@ where
     }
 }
 
-/// Working directory on the target of a run over SSH. Persistent across
-/// applies. Holds the uploaded `lusid-apply` binary, the plan's directory
-/// at its place in the project under `project`, and (transiently) the
-/// per-apply re-encrypted secrets ciphertexts.
+/// Lusid's directory on the target of a run over SSH, root's. Holds the
+/// worker, root's, the records of its runs under `runs`, which the worker
+/// makes, and the [`REMOTE_STAGE`].
 const REMOTE_ROOT: &str = "/var/lib/lusid";
+
+/// The directory a run over SSH stages into, the SSH user's alone. Holds
+/// the plan's directory at its place in the project under `project`, the
+/// re-encrypted secrets under `secrets` while a run holds them, the change
+/// set of an apply held to one, and for a user other than root the worker
+/// before root installs it.
+const REMOTE_STAGE: &str = "/var/lib/lusid/stage";
 
 /// The project's secrets as one run forwards them: a future that
 /// re-encrypts them for the run's machine. The way awaits it where it
@@ -1252,10 +1258,11 @@ where
 }
 
 /// The `remote` way in: the worker runs on the target itself, over SSH. It
-/// stages under [`REMOTE_ROOT`] the secrets re-encrypted for the target,
-/// the plan's directory at its place in a project directory there, the
-/// change set of an apply held to one, and the worker. It gives back those
-/// secrets, that change set and the session.
+/// stages under [`REMOTE_STAGE`] the secrets re-encrypted for the target,
+/// the plan's directory at its place in a project directory there and the
+/// change set of an apply held to one, and puts the worker in
+/// [`REMOTE_ROOT`]. It gives back those secrets, that change set and the
+/// session.
 struct RemoteWay<'a, S> {
     session: S,
 
@@ -1285,14 +1292,13 @@ struct RemoteWay<'a, S> {
 impl<S: Session> Way for RemoteWay<'_, S> {
     async fn start(&mut self) -> Result<Worker, AppError> {
         let remote = self.remote;
-        let guest_secrets_dir = format!("{REMOTE_ROOT}/secrets");
-        let guest_project = format!("{REMOTE_ROOT}/project");
+        let guest_secrets_dir = format!("{REMOTE_STAGE}/secrets");
+        let guest_project = format!("{REMOTE_STAGE}/project");
         let guest_apply_path = format!("{REMOTE_ROOT}/lusid-apply");
 
-        // 1. Bootstrap (non-root only): create dirs and chown them so SFTP can write.
-        if !remote.is_root() {
-            bootstrap_remote_dirs(&mut self.session, remote.user(), REMOTE_ROOT).await?;
-        }
+        // 1. Bootstrap: make lusid's directory root's and the stage the SSH
+        //    user's alone, so SFTP can write into the stage and nowhere else.
+        bootstrap_remote_dirs(&mut self.session, remote.user(), remote.is_root()).await?;
 
         // 2. Pre-cleanup: drop any leftover ciphertexts from a previous run.
         //    Best-effort - never fail the apply over this. We log either way so a
@@ -1337,8 +1343,9 @@ impl<S: Session> Way for RemoteWay<'_, S> {
             })
             .await?;
 
-        // 5. Upload binary. For non-root, install root-owned via sudo to defend
-        //    against between-SFTP-and-exec swaps.
+        // 5. Upload binary. For non-root, upload it to the stage, then
+        //    install it root-owned via sudo into lusid's directory, which
+        //    only root can change: what root starts is what was installed.
         let apply_bytes = Cow::Borrowed(self.worker);
         if remote.is_root() {
             self.session
@@ -1349,7 +1356,7 @@ impl<S: Session> Way for RemoteWay<'_, S> {
                 })
                 .await?;
         } else {
-            let upload_path = format!("{REMOTE_ROOT}/lusid-apply.upload");
+            let upload_path = format!("{REMOTE_STAGE}/lusid-apply.upload");
             self.session
                 .put(SshVolume::FileBytes {
                     local: apply_bytes,
@@ -1376,7 +1383,7 @@ impl<S: Session> Way for RemoteWay<'_, S> {
         if let Some(bytes) = self.job.change_set_file()? {
             let staged = self
                 .staged_change_set
-                .insert(format!("{REMOTE_ROOT}/{CHANGE_SET_FILE}"));
+                .insert(format!("{REMOTE_STAGE}/{CHANGE_SET_FILE}"));
             self.session
                 .put(SshVolume::FileBytes {
                     local: Cow::Owned(bytes),
@@ -1411,7 +1418,7 @@ impl<S: Session> Way for RemoteWay<'_, S> {
         if self.secrets_staged
             && let Err(err) = clear_remote_secrets_dir(
                 &mut self.session,
-                &format!("{REMOTE_ROOT}/secrets"),
+                &format!("{REMOTE_STAGE}/secrets"),
                 self.remote.is_root(),
             )
             .await
@@ -1646,22 +1653,32 @@ async fn wait_for_vm_ready<S: Session>(
     Ok(())
 }
 
-/// Create `/var/lib/lusid` and its `project` / `secrets` subdirs on the target
-/// and chown them to the SSH user. Idempotent. Only called when `user` is
-/// non-root; root SFTP can mkdir directly via `sftp_mkdirs`.
+/// Make [`REMOTE_ROOT`] root's with mode `0755`, and [`REMOTE_STAGE`] and
+/// its `project` and `secrets` the SSH user's, the stage with mode `0700`,
+/// under `sudo -n` for a user other than root. Idempotent, and run on every
+/// start, so whoever owns these directories and whatever their modes, the
+/// worker starts in this layout: the SSH user can enter lusid's directory,
+/// and of the worker, the records and the stage can change only the stage.
+/// The two `chmod`s give five digits, which clears a setgid bit an earlier
+/// owner left. It makes no `runs`: the worker makes that, and refuses one
+/// that is not its user's alone.
 ///
 /// `user` is expected to be validated by `validate_ssh_user`; we still apply
 /// `shell_words::quote` as defense in depth so the shell command remains safe
-/// if the validator is ever relaxed.
+/// if the validator is ever relaxed. The paths are constants with no
+/// character the shell reads.
 async fn bootstrap_remote_dirs<S: Session>(
     session: &mut S,
     user: &str,
-    root: &str,
+    is_root: bool,
 ) -> Result<(), AppError> {
+    let sudo = if is_root { "" } else { "sudo -n " };
+    let (root, stage) = (REMOTE_ROOT, REMOTE_STAGE);
     let cmd = format!(
-        "sudo -n mkdir -p {root} {root}/project {root}/secrets \
-         && sudo -n chown {user} {root} {root}/project {root}/secrets",
-        root = shell_words::quote(root),
+        "{sudo}mkdir -p {root} {stage} {stage}/project {stage}/secrets \
+         && {sudo}chown root:root {root} && {sudo}chmod 00755 {root} \
+         && {sudo}chown {user} {stage} {stage}/project {stage}/secrets \
+         && {sudo}chmod 00700 {stage}",
         user = shell_words::quote(user),
     );
     let (exit, _stdout, stderr) = session.run(&cmd).await?;
@@ -2544,47 +2561,69 @@ mod tests {
 
     /// What a remote run as a user who is not root clears of its secrets,
     /// before it stages any and after its worker has ended.
-    const CLEAR_AS_DEPLOY: &str = "run sudo -n rm -rf /var/lib/lusid/secrets \
-        && sudo -n mkdir -p /var/lib/lusid/secrets \
-        && sudo -n chown $(id -un) /var/lib/lusid/secrets";
+    const CLEAR_AS_DEPLOY: &str = "run sudo -n rm -rf /var/lib/lusid/stage/secrets \
+        && sudo -n mkdir -p /var/lib/lusid/stage/secrets \
+        && sudo -n chown $(id -un) /var/lib/lusid/stage/secrets";
+
+    /// What a remote run as root takes first: the layout a user other than
+    /// root gets, with no `sudo`.
+    const BOOTSTRAP_AS_ROOT: &str = "run mkdir -p /var/lib/lusid /var/lib/lusid/stage \
+        /var/lib/lusid/stage/project /var/lib/lusid/stage/secrets \
+        && chown root:root /var/lib/lusid && chmod 00755 /var/lib/lusid \
+        && chown root /var/lib/lusid/stage /var/lib/lusid/stage/project /var/lib/lusid/stage/secrets \
+        && chmod 00700 /var/lib/lusid/stage";
 
     #[tokio::test]
-    async fn the_remote_way_stages_in_order_then_starts_the_worker_and_gives_back_its_secrets_and_session()
+    async fn the_remote_way_as_a_user_other_than_root_keeps_lusids_directory_roots_and_stages_in_order_under_the_stage_then_gives_back_what_it_staged()
      {
         let session = clean_session(Some(0));
         let steps = session.steps();
         let remote = remote_as("deploy");
         // A value the target's shell would split, and would end a quote in.
         let params: toml::Value = toml::from_str(r#"greeting = "it's on""#).unwrap();
+        let change_set = ChangeSet::new(Vec::new(), Vec::new());
+        let json = serde_json::to_string(&change_set).unwrap();
         let job = Job {
             params: Some(&params),
-            ..job()
+            ..held_to(&change_set)
         };
 
         let way = remote_way(session, job, &remote, sealed_secret());
         run_within_budget(way, "apply web").await.unwrap();
 
+        // The first step sets lusid's directory root's and the stage that
+        // user's alone, before anything is put. It makes no `runs`: the
+        // worker makes that, as root.
         assert_eq!(
             steps.taken(),
             [
-                "run sudo -n mkdir -p /var/lib/lusid /var/lib/lusid/project /var/lib/lusid/secrets \
-                 && sudo -n chown deploy /var/lib/lusid /var/lib/lusid/project /var/lib/lusid/secrets",
-                CLEAR_AS_DEPLOY,
-                r#"put "sealed" at /var/lib/lusid/secrets/api_token.age, mode 600"#,
-                "put the directory /project/plans at /var/lib/lusid/project/plans",
-                r#"put "worker" at /var/lib/lusid/lusid-apply.upload, mode 755"#,
-                "run sudo -n install -m 0755 -o root -g root /var/lib/lusid/lusid-apply.upload \
-                 /var/lib/lusid/lusid-apply && rm -f /var/lib/lusid/lusid-apply.upload",
-                r#"start sudo -n /var/lib/lusid/lusid-apply --root /var/lib/lusid/project --plan /var/lib/lusid/project/plans/web.lusid --log info --guest-mode --identity /etc/ssh/ssh_host_ed25519_key --secrets-dir /var/lib/lusid/secrets --yes --params '{"greeting":"it'\''s on"}'"#,
-                "the worker ended",
-                CLEAR_AS_DEPLOY,
-                "close",
+                "run sudo -n mkdir -p /var/lib/lusid /var/lib/lusid/stage \
+                 /var/lib/lusid/stage/project /var/lib/lusid/stage/secrets \
+                 && sudo -n chown root:root /var/lib/lusid && sudo -n chmod 00755 /var/lib/lusid \
+                 && sudo -n chown deploy /var/lib/lusid/stage /var/lib/lusid/stage/project \
+                 /var/lib/lusid/stage/secrets \
+                 && sudo -n chmod 00700 /var/lib/lusid/stage"
+                    .to_owned(),
+                CLEAR_AS_DEPLOY.to_owned(),
+                r#"put "sealed" at /var/lib/lusid/stage/secrets/api_token.age, mode 600"#.to_owned(),
+                "put the directory /project/plans at /var/lib/lusid/stage/project/plans".to_owned(),
+                r#"put "worker" at /var/lib/lusid/stage/lusid-apply.upload, mode 755"#.to_owned(),
+                "run sudo -n install -m 0755 -o root -g root /var/lib/lusid/stage/lusid-apply.upload \
+                 /var/lib/lusid/lusid-apply && rm -f /var/lib/lusid/stage/lusid-apply.upload"
+                    .to_owned(),
+                format!("put {json:?} at /var/lib/lusid/stage/change-set.json, mode 600"),
+                r#"start sudo -n /var/lib/lusid/lusid-apply --root /var/lib/lusid/stage/project --plan /var/lib/lusid/stage/project/plans/web.lusid --log info --guest-mode --identity /etc/ssh/ssh_host_ed25519_key --secrets-dir /var/lib/lusid/stage/secrets --change-set /var/lib/lusid/stage/change-set.json --change-set-name preview.jsonl --params '{"greeting":"it'\''s on"}'"#.to_owned(),
+                "the worker ended".to_owned(),
+                CLEAR_AS_DEPLOY.to_owned(),
+                "run rm -f /var/lib/lusid/stage/change-set.json".to_owned(),
+                "close".to_owned(),
             ]
         );
     }
 
     #[tokio::test]
-    async fn the_remote_way_as_root_needs_no_sudo_and_with_no_secrets_clears_none_after() {
+    async fn the_remote_way_as_root_stages_under_the_stage_too_with_no_sudo_and_with_no_secrets_clears_none_after()
+     {
         let session = clean_session(Some(0));
         let steps = session.steps();
         let remote = remote_as("root");
@@ -2599,11 +2638,12 @@ mod tests {
         assert_eq!(
             steps.taken(),
             [
-                "run rm -rf /var/lib/lusid/secrets && mkdir -p /var/lib/lusid/secrets",
-                "put the directory /project/plans at /var/lib/lusid/project/plans",
+                BOOTSTRAP_AS_ROOT,
+                "run rm -rf /var/lib/lusid/stage/secrets && mkdir -p /var/lib/lusid/stage/secrets",
+                "put the directory /project/plans at /var/lib/lusid/stage/project/plans",
                 r#"put "worker" at /var/lib/lusid/lusid-apply, mode 755"#,
-                "start /var/lib/lusid/lusid-apply --root /var/lib/lusid/project \
-                 --plan /var/lib/lusid/project/plans/web.lusid --log info --parse-only",
+                "start /var/lib/lusid/lusid-apply --root /var/lib/lusid/stage/project \
+                 --plan /var/lib/lusid/stage/project/plans/web.lusid --log info --parse-only",
                 "the worker ended",
                 "close",
             ]
@@ -2678,8 +2718,8 @@ mod tests {
             ),
             (
                 "preview web",
-                "start /var/lib/lusid/lusid-apply --root /var/lib/lusid/project \
-                 --plan /var/lib/lusid/project/plans/web.lusid --log info --preview",
+                "start /var/lib/lusid/lusid-apply --root /var/lib/lusid/stage/project \
+                 --plan /var/lib/lusid/stage/project/plans/web.lusid --log info --preview",
             ),
         ];
         for (label, start) in starts {
@@ -2737,7 +2777,7 @@ mod tests {
         // worker that directory: the plan file has the same name there.
         let staged = [
             ("parse web --dev", "/home/debian/project"),
-            ("parse web", "/var/lib/lusid/project"),
+            ("parse web", "/var/lib/lusid/stage/project"),
         ];
         for (label, project) in staged {
             let session = clean_session(Some(0));
@@ -2976,16 +3016,18 @@ mod tests {
         assert_eq!(
             steps.taken(),
             [
-                "run rm -rf /var/lib/lusid/secrets && mkdir -p /var/lib/lusid/secrets".to_owned(),
-                "put the directory /project/plans at /var/lib/lusid/project/plans".to_owned(),
+                BOOTSTRAP_AS_ROOT.to_owned(),
+                "run rm -rf /var/lib/lusid/stage/secrets && mkdir -p /var/lib/lusid/stage/secrets"
+                    .to_owned(),
+                "put the directory /project/plans at /var/lib/lusid/stage/project/plans".to_owned(),
                 r#"put "worker" at /var/lib/lusid/lusid-apply, mode 755"#.to_owned(),
-                format!("put {json:?} at /var/lib/lusid/change-set.json, mode 600"),
-                "start /var/lib/lusid/lusid-apply --root /var/lib/lusid/project \
-                 --plan /var/lib/lusid/project/plans/web.lusid --log info \
-                 --change-set /var/lib/lusid/change-set.json --change-set-name preview.jsonl"
+                format!("put {json:?} at /var/lib/lusid/stage/change-set.json, mode 600"),
+                "start /var/lib/lusid/lusid-apply --root /var/lib/lusid/stage/project \
+                 --plan /var/lib/lusid/stage/project/plans/web.lusid --log info \
+                 --change-set /var/lib/lusid/stage/change-set.json --change-set-name preview.jsonl"
                     .to_owned(),
                 "the worker ended".to_owned(),
-                "run rm -f /var/lib/lusid/change-set.json".to_owned(),
+                "run rm -f /var/lib/lusid/stage/change-set.json".to_owned(),
                 "close".to_owned(),
             ]
         );

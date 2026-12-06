@@ -250,8 +250,8 @@ mod tests {
         );
         let id = PlanId::Path(PathBuf::from("plans/web.lusid"));
         assert_eq!(
-            id.location(Path::new("/var/lib/lusid/project")),
-            PathBuf::from("/var/lib/lusid/project/plans/web.lusid")
+            id.location(Path::new("/var/lib/lusid/stage/project")),
+            PathBuf::from("/var/lib/lusid/stage/project/plans/web.lusid")
         );
     }
 
@@ -293,10 +293,13 @@ mod tests {
 
     #[test]
     fn a_source_id_is_the_location_and_reads_back_as_the_name() {
-        let root = Path::new("/var/lib/lusid/project");
+        let root = Path::new("/var/lib/lusid/stage/project");
         let id = PlanId::Path(PathBuf::from("plans/web.lusid"));
         let source = id.source_id(root);
-        assert_eq!(source.as_str(), "/var/lib/lusid/project/plans/web.lusid");
+        assert_eq!(
+            source.as_str(),
+            "/var/lib/lusid/stage/project/plans/web.lusid"
+        );
         assert_eq!(PlanId::of_source(root, &source), Ok(id));
     }
 
