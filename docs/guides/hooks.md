@@ -13,7 +13,7 @@ When a resource changes, you often want something else to happen - reload a serv
     state: "sourced"
   on_change:
     - module: "@operation/systemd"
-      params: { name: "nginx", action: "reload" }
+      params: { name: "nginx.service", action: "reload" }
 ```
 
 Read it as: "ensure the config file matches my source; when the config actually changes, reload nginx."
@@ -53,14 +53,14 @@ If ten resources in the same epoch each declare `on_change: reload nginx`, all t
   params: { path: "/etc/nginx/conf.d/site-a.conf", source: "./a.conf", state: "sourced" }
   on_change:
     - module: "@operation/systemd"
-      params: { name: "nginx", action: "reload" }
+      params: { name: "nginx.service", action: "reload" }
 
 - module: "@resource/file"
   id: "site-b"
   params: { path: "/etc/nginx/conf.d/site-b.conf", source: "./b.conf", state: "sourced" }
   on_change:
     - module: "@operation/systemd"
-      params: { name: "nginx", action: "reload" }
+      params: { name: "nginx.service", action: "reload" }
 ```
 
 Two file edits, one reload.

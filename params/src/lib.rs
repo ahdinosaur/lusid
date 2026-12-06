@@ -409,6 +409,12 @@ pub enum ValidateValueError {
         error: Box<ValidateValueError>,
     },
 
+    /// {error}
+    TargetPath {
+        expected_type: Box<Spanned<ParamType>>,
+        error: Box<Spanned<ParseError>>,
+    },
+
     /// Relative host-path {value:?} supplied via --params is not allowed for guest applies (operator-side paths don't exist on the target); pass an absolute path or anchor host-paths in the plan source
     HostPathRelativeFromCli { value: String },
 }
@@ -423,6 +429,10 @@ impl ValidateValueError {
                 expected_type,
                 got_value,
             } => Some(in_a_file(got_value.span()).unwrap_or_else(|| expected_type.span())),
+            Self::TargetPath {
+                expected_type,
+                error,
+            } => Some(in_a_file(error.span()).unwrap_or_else(|| expected_type.span())),
             Self::ListItem { error, .. } | Self::ObjectEntry { error, .. } => error.span(),
             Self::HostPathRelativeFromCli { .. } => None,
         }
@@ -589,14 +599,23 @@ fn coerce_type(
             Ok(Spanned::new(Value::HostPath(origin.join(path)), span))
         }
 
-        // TargetPath: typed → pass-through; absolute string → wrap as typed.
-        // No resolution needed - target paths live on the managed host.
-        (ParamType::TargetPath, val @ Value::TargetPath(_)) => Ok(Spanned::new(val, span)),
-        (ParamType::TargetPath, Value::String(s)) => {
-            if !Path::new(&s).is_absolute() {
-                return Err(mismatch(param_type, &Spanned::new(Value::String(s), span)));
-            }
-            Ok(Spanned::new(Value::TargetPath(s.into()), span))
+        // TargetPath: typed or a string, held to the rule a resource holds its
+        // own target paths to, so the error stands at the value the caller
+        // wrote. A string is re-emitted typed. No resolution: target paths
+        // live on the managed host.
+        (ParamType::TargetPath, val @ (Value::TargetPath(_) | Value::String(_))) => {
+            let path =
+                parse_target_path(Spanned::new(val.clone(), span.clone())).map_err(|error| {
+                    ValidateValueError::TargetPath {
+                        expected_type: Box::new(param_type.clone()),
+                        error: Box::new(error),
+                    }
+                })?;
+            let typed = match val {
+                Value::String(_) => Value::TargetPath(path.into()),
+                typed => typed,
+            };
+            Ok(Spanned::new(typed, span))
         }
 
         (ParamType::List { item }, Value::List(items)) => {
@@ -1052,12 +1071,55 @@ mod tests {
         }
     }
 
-    #[test]
-    fn rejects_relative_string_for_target_path() {
+    /// The target-path error `value` gets as the `path` param, written at
+    /// `written`, and where it points.
+    fn target_path_refused(value: Value, written: Span) -> (ParseError, Option<Span>) {
         let schema = struct_schema(vec![("path", ParamType::TargetPath, false)]);
-        let value = obj(vec![("path", Value::String("rel".into()))], empty_span());
-        let err = validate(Some(&schema), Some(value), &ctx()).unwrap_err();
-        assert!(matches!(err, ParamsValidationError::Struct(_)));
+        let error = validate(
+            Some(&schema),
+            Some(obj(vec![("path", value)], written)),
+            &ctx(),
+        )
+        .expect_err("the target path is refused");
+        let span = error.span();
+        let ParamsValidationError::Struct(boxed) = error else {
+            panic!("expected Struct error, got {error:?}");
+        };
+        match boxed.errors.as_slice() {
+            [ParamValidationError::InvalidParam { error, .. }] => match error.as_ref() {
+                ValidateValueError::TargetPath { error, .. } => (error.inner().clone(), span),
+                error => panic!("expected TargetPath, got {error:?}"),
+            },
+            errors => panic!("expected one InvalidParam, got {errors:?}"),
+        }
+    }
+
+    #[test]
+    fn a_relative_target_path_param_is_refused_typed_or_a_string() {
+        for value in [Value::String("rel".into()), Value::TargetPath("rel".into())] {
+            let (error, _) = target_path_refused(value, empty_span());
+            assert!(
+                matches!(&error, ParseError::TargetPathNotAbsolute { value } if value == "rel"),
+                "{error:?}"
+            );
+        }
+    }
+
+    /// A plan's own `target-path` param is spelled one way by the rule a
+    /// resource's is, and is refused at the value the caller wrote.
+    #[test]
+    fn a_target_path_param_spelled_another_way_is_refused_at_the_value_written() {
+        let written = Span::new(SourceId::from("/plans/caller.lusid".to_string()), 21, 34);
+        for other in ["/srv/a/../b", "/srv/./b", "/srv//b", "/srv/b/"] {
+            for value in [Value::String(other.into()), Value::TargetPath(other.into())] {
+                let (error, span) = target_path_refused(value.clone(), written.clone());
+                assert!(
+                    matches!(&error, ParseError::TargetPathNotOneSpelling { value } if value == other),
+                    "{value:?}: {error:?}"
+                );
+                assert_eq!(span, Some(written.clone()), "{value:?}");
+            }
+        }
     }
 
     #[test]

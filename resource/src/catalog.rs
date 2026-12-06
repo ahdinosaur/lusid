@@ -118,6 +118,7 @@ mod tests {
             ("apt-repo", "key_fingerprints") => {
                 strings(&["0218 2e60 104f cdc2 6eae  1b85 97a5 d4cb 8793 f200"])
             }
+            ("systemd", "name") => Value::String("x.service".into()),
             _ => match param.kind {
                 Kind::String => Value::String("x".into()),
                 Kind::Number => Value::Number(Number::from(1u32)),

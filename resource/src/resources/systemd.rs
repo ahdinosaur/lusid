@@ -4,7 +4,10 @@ use async_trait::async_trait;
 use lusid_causality::{CausalityMeta, CausalityTree};
 use lusid_cmd::{Command, CommandError};
 use lusid_ctx::Context;
-use lusid_operation::{Operation, operations::systemd::SystemdOperation};
+use lusid_operation::{
+    Operation,
+    operations::systemd::{SystemdOperation, parse_unit_name},
+};
 use lusid_params::{DeclaredParams, Kind, Param, ParseError, Shape, StructFields};
 use rimu::Spanned;
 use serde::{Deserialize, Serialize};
@@ -29,7 +32,7 @@ impl DeclaredParams for SystemdParams {
         &[Param::new(
             "name",
             Kind::String,
-            "The unit, as `nginx` or `nginx.service`.",
+            "The unit's whole name, with its type's suffix, as `nginx.service`.",
         )],
         &[
             Param::new(
@@ -51,7 +54,7 @@ impl DeclaredParams for SystemdParams {
     )];
 
     fn parse_fields(fields: &mut StructFields) -> Result<Self, Spanned<ParseError>> {
-        let name = fields.required_string("name")?;
+        let name = fields.required("name", parse_unit_name)?;
         let enabled = fields.optional_bool("enabled")?;
         let active = fields.optional_bool("active")?;
         let user = fields.optional_bool("user")?;
@@ -402,10 +405,6 @@ mod key_tests {
         assert_eq!(
             written_keys::<Systemd>(unit("syncthing.service", Some(true))),
             ["systemd@user:syncthing.service"]
-        );
-        assert_eq!(
-            written_keys::<Systemd>(unit("nginx", None)),
-            ["systemd:nginx"]
         );
     }
 

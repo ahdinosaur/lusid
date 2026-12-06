@@ -65,6 +65,6 @@ setup: (params) =>
       - "install-desktop"
       - "set-login-password"
     params:
-      name: "lightdm"
+      name: "lightdm.service"
       enabled: true
       active: true

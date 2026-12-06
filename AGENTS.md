@@ -70,7 +70,7 @@ In `params`:
 - `HostPath` expects a **relative** string; it is resolved relative to the source file directory using span source info, and spelled one way by its text (`resolve_by_text` in `params/src/spelling.rs`): no `.` and no `..`, with a `..` that follows a symlink refused.
 - `TargetPath` expects an **absolute** path string.
 
-A `TargetPath` a resource takes is also spelled one way: `parse_target_path` (`params/src/parse.rs`) refuses a `.` or `..` part, an empty part and a `/` at the end, at the path's place, and rewrites nothing. One location then has one spelling, which the key of what is there rests on.
+A `TargetPath` a resource takes, or a plan declares as a param, is also spelled one way: `parse_target_path` (`params/src/parse.rs`) refuses a `.` or `..` part, an empty part and a `/` at the end, at the path's place, and rewrites nothing. One location then has one spelling, which the key of what is there rests on. A unit is named one way too: a `systemd` item's and operation's `name` ends in a unit type's suffix (`parse_unit_name` in `operation/src/operations/systemd.rs`), and a short name is refused, never completed.
 
 If you add new path-like types, follow this pattern and be explicit about absolute/relative requirements.
 
@@ -231,7 +231,7 @@ A resource may declare a list of operations to run when it changes. Hooks fire o
   params: { path: "/etc/nginx/nginx.conf", source: "./nginx.conf", state: "sourced" }
   on_change:
     - module: "@operation/systemd"
-      params: { name: "nginx", action: "reload" }
+      params: { name: "nginx.service", action: "reload" }
 ```
 
 A plan item's `id` registers its hooks too: a `requires: [<id>]` dependent waits for both the resource and its hooks. The dependent's atoms are in a strictly-later resource epoch than the plan item's atoms, and hooks fire in the on-change phase of the latest of those epochs before the next epoch begins, so dependents see the post-hook state.

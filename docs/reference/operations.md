@@ -11,7 +11,7 @@ Operations are imperative actions invoked from a `@resource/*` plan item's `on_c
     state: "sourced"
   on_change:
     - module: "@operation/systemd"
-      params: { name: "nginx", action: "reload" }
+      params: { name: "nginx.service", action: "reload" }
 ```
 
 An operation whose command exits non-zero fails, and the apply stops there. See [Operations](../concepts/operations.md#when-an-operation-fails).
@@ -40,10 +40,12 @@ See the resource counterpart's docs for the shape; the operation form mirrors it
 ```yaml
 - module: "@operation/systemd"
   params:
-    name: "nginx"
-    action: "reload"    # "reload" | "restart" | "start" | "stop"
+    name: "nginx.service"
+    action: "reload"    # "enable" | "disable" | "start" | "stop" | "restart" | "reload"
     user: false         # optional; --user if true
 ```
+
+`name` is the unit's whole name, with its type's suffix, as a [`@resource/systemd`](./resources.md#a-units-whole-name) item's is. A name with none, as `nginx`, is a plan error at the name's place.
 
 ## `@operation/podman`
 

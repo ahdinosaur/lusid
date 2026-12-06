@@ -45,7 +45,7 @@ Each item in `setup`'s output list is an object:
     - "start-nginx"
   on_change:                   # optional; only on @resource/* items
     - module: "@operation/systemd"
-      params: { name: "nginx", action: "reload" }
+      params: { name: "nginx.service", action: "reload" }
 ```
 
 | Field | Where it's allowed |
@@ -146,7 +146,7 @@ The `params:` block declares what params a plan accepts. Each field has a `type:
 | `"list"` | `[a, b, c]` | Requires `item: { type: ... }` for the element type. |
 | `"object"` | `{ k: v }` | Requires `value: { type: ... }` for the value type; keys are always strings. |
 | `"host-path"` | path string | Path on the operator's machine. Relative strings are resolved against the plan's source dir. |
-| `"target-path"` | absolute path string | Path on the managed host. Must be absolute. A resource takes one only when it is [spelled one way](./resources.md#target-paths). |
+| `"target-path"` | absolute path string | Path on the managed host. Must be absolute and [spelled one way](./resources.md#target-paths), typed or a string, as a resource's is. |
 
 ### Examples
 
@@ -173,7 +173,7 @@ params:
     type: "host-path"   # e.g. "./configs/" - resolved relative to this plan file, by its text
 
   install_path:
-    type: "target-path" # must be absolute, e.g. "/etc/myapp"
+    type: "target-path" # absolute and spelled one way, e.g. "/etc/myapp"
 ```
 
 ### Union schemas

@@ -553,14 +553,14 @@ mod tests {
 
     #[test]
     fn an_on_change_entry_with_a_field_lusid_does_not_know_is_an_error_naming_it() {
-        let code = "module: \"@resource/file\"\nid: \"conf\"\non_change:\n  - module: \"@operation/systemd\"\n    parms: { name: \"nginx\" }\n";
+        let code = "module: \"@resource/file\"\nid: \"conf\"\non_change:\n  - module: \"@operation/systemd\"\n    parms: { name: \"nginx.service\" }\n";
         let error = PlanItem::from_rimu(item_value(code).into_inner())
             .expect_err("`parms` is no field of an on_change entry");
         let IntoPlanItemError::OnChangeItemUnknownField { field, span } = &error else {
             panic!("expected OnChangeItemUnknownField, got {error:?}");
         };
         assert_eq!(field, "parms");
-        assert_eq!(&code[span.range()], "{ name: \"nginx\" }");
+        assert_eq!(&code[span.range()], "{ name: \"nginx.service\" }");
         assert_eq!(error.span(), Some(span.clone()));
         assert!(error.to_string().contains("\"parms\""), "{error}");
     }
@@ -749,7 +749,7 @@ requires: ["firewall"]
 required_by: ["nginx"]
 on_change:
   - module: "@operation/systemd"
-    params: { name: "nginx", action: "reload" }
+    params: { name: "nginx.service", action: "reload" }
 "#;
         let item = PlanItem::from_rimu(item_value(code).into_inner())
             .expect("every field here is one lusid knows");

@@ -15,6 +15,7 @@ A `target-path` a resource takes is absolute and spelled one way: with no `.` or
 - One location then has one spelling in every plan, so the thing there has one [key](#keys).
 - Another spelling is refused, never rewritten. Taking a `..` out by the text would name another file where the part before it is a symlink, and a `/` at the end asks that the path be a directory.
 - The rule goes by the text alone. No symlink is followed, so two paths that pass may still reach one file.
+- A `target-path` param a plan [declares](./plan-syntax.md#param-schema) is held to the same rule, typed or a string, so another spelling is an error at the value its caller wrote, even where no resource reads it as a path.
 
 ---
 
@@ -55,7 +56,7 @@ The type and the aspect hold only the letters `a` to `z` and `-`, so the head en
 | `podman` | `podman@user:<name>`, or `podman:<name>` with `sudo: true`, which picks root's containers. |
 | `podman-compose` | `podman-compose@user:<project>`, or `podman-compose:<project>` with `sudo: true`. |
 | `secret` | A file's keys: `file:<path>` and `file.mode:<path>`, then `file.user:<path>` and `file.group:<path>` where the item sets them. |
-| `systemd` | `systemd:<name>`, or `systemd@user:<name>` with `user: true`. |
+| `systemd` | `systemd:<name>`, or `systemd@user:<name>` with `user: true`. The name is the unit's whole name, as `nginx.service`, so one unit has one key. |
 | `user` | `user:<name>`. |
 
 What a key leaves out:
@@ -68,7 +69,7 @@ Two items whose atoms have one key manage one thing, and [must agree on it](#two
 A key goes by the plan's text and its type, so it does not tell that two keys are one thing in these cases:
 
 - Two types that manage one thing: a `file` and a `directory` at one location, a `pacman` and an `aur` item for one package, an `apt-repo` and a `file` at its sources file.
-- A name the machine reads two ways: `nginx` and `nginx.service` for one unit.
+- A name the machine reads two ways: a unit's alias, as `sshd.service` for `ssh.service` on Debian 13, and a package with its architecture, as `curl:amd64` for `curl`.
 - A run as root, where the user's own containers are root's.
 - Two locations that reach one file through a symlink.
 
@@ -609,7 +610,7 @@ Enable / start / stop a systemd unit.
 - module: "@resource/systemd"
   id: "nginx"
   params:
-    name: "nginx"
+    name: "nginx.service"
     enabled: true
     active: true
     user: false         # optional; --user if true
@@ -617,10 +618,18 @@ Enable / start / stop a systemd unit.
 
 | Field | Type | Required | What |
 | --- | --- | --- | --- |
-| `name` | string | yes | Unit name (`.service` may be omitted). |
+| `name` | string | yes | The unit's whole name, as `nginx.service`. See [A unit's whole name](#a-units-whole-name). |
 | `enabled` | boolean | optional | Default `true`. `true` enables on boot; `false` disables. |
 | `active` | boolean | optional | Default `true`. `true` starts now; `false` stops. |
 | `user` | boolean | optional | Default `false`. `true` operates on `systemctl --user`. |
+
+### A unit's whole name
+
+`name` ends in one of the eleven unit type suffixes of systemd.unit(5): `.service`, `.socket`, `.device`, `.mount`, `.automount`, `.swap`, `.target`, `.path`, `.timer`, `.slice` or `.scope`. A name that ends in none is an error at the name's place. For a short name such as `nginx`, the error names the service `systemctl` would read it as: `nginx.service`. Lusid appends nothing.
+
+- `systemctl` completes a short name with a suffix that depends on the command, so `nginx` is a second spelling of a unit. Refused, it cannot become a second [key](#keys) for one unit.
+- The rule goes by the suffix alone. What stands before it is systemd's to refuse.
+- The same rule holds the `name` of [`@operation/systemd`](./operations.md#operationsystemd).
 
 ---
 

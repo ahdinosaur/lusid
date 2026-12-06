@@ -7,7 +7,7 @@ Operations live in the `@operation/<id>` namespace.
 ```yaml
 - module: "@operation/systemd"
   params:
-    name: "nginx"
+    name: "nginx.service"
     action: "reload"
 ```
 
@@ -26,7 +26,7 @@ Operations can only appear inside an [`on_change` block](./dependencies.md#on_ch
     state: "sourced"
   on_change:
     - module: "@operation/systemd"      # only valid here, never at top level
-      params: { name: "nginx", action: "reload" }
+      params: { name: "nginx.service", action: "reload" }
 ```
 
 Operations *cannot* be top-level items in `setup`. Putting one there is a hard error. The principle: top-level plan items should be idempotent declarations; imperative actions only run when prompted by a state change.

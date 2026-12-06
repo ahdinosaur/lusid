@@ -972,7 +972,7 @@ mod tests {
     fn digest_change_set_gives_the_digest_then_each_change_with_its_kind_and_each_handler() {
         let delete = ResourceChange::Group(GroupChange::Delete { name: "web".into() });
         let reload = Operation::Systemd(SystemdOperation::Reload {
-            name: "nginx".into(),
+            name: "nginx.service".into(),
             user: false,
         });
         let change_set = ChangeSet::new(
@@ -1004,7 +1004,7 @@ mod tests {
                 .as_str(),
                 "[would change] file:/a FilePresent(/a): added: Apt::Install(nginx)",
                 "[would change] file:/c FilePresent(/c): removed, follows a change: Group::Delete(name = web)",
-                "[would fire] web/conf: Systemd::Reload(nginx), on a change of file:/a FilePresent(/a), file:/c FilePresent(/c)",
+                "[would fire] web/conf: Systemd::Reload(nginx.service), on a change of file:/a FilePresent(/a), file:/c FilePresent(/c)",
             ]
         );
     }

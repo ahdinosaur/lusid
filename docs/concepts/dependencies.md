@@ -25,7 +25,7 @@ setup: (params, system) =>
   - module: "@resource/systemd"
     id: "start-nginx"
     params:
-      name: "nginx"
+      name: "nginx.service"
       enabled: true
       active: true
     requires:
@@ -64,7 +64,7 @@ When a `requires:` references the id of a nested plan (a `module: "./other.lusid
 
 - module: "@resource/systemd"
   id: "monitor"
-  params: { name: "monitor", enabled: true, active: true }
+  params: { name: "monitor.service", enabled: true, active: true }
   requires: ["web"]    # waits for every resource in web-stack.lusid
 ```
 
@@ -117,7 +117,7 @@ An apply or a preview may be told to cover a part of the plan, with [`--select`]
 
 - module: "@resource/systemd"
   id: "start-nginx"
-  params: { name: "nginx", enabled: true, active: true }
+  params: { name: "nginx.service", enabled: true, active: true }
   requires: ["write-config"]
 ```
 
@@ -149,7 +149,7 @@ A resource can declare operations to run when it changes. The classic case: edit
     state: "sourced"
   on_change:
     - module: "@operation/systemd"
-      params: { name: "nginx", action: "reload" }
+      params: { name: "nginx.service", action: "reload" }
 ```
 
 Hooks fire when the resource has *any* non-empty change - new contents, different mode, different owner. They run in a strictly-later epoch than the resource's own operations.
@@ -168,7 +168,7 @@ A `requires: [resource-id]` waits for both the resource's own operations *and* i
   params: { path: "/etc/nginx/nginx.conf", source: "./nginx.conf", state: "sourced" }
   on_change:
     - module: "@operation/systemd"
-      params: { name: "nginx", action: "reload" }
+      params: { name: "nginx.service", action: "reload" }
 
 - module: "@resource/command"
   id: "check"

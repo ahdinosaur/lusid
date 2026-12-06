@@ -38,7 +38,7 @@ setup: (params, system) =>
     on_change:
       - module: "@operation/systemd"
         params:
-          name: "nginx"
+          name: "nginx.service"
           action: "reload"
 
   # 3. Make sure nginx is enabled at boot and currently running. The reload-
@@ -50,6 +50,6 @@ setup: (params, system) =>
     requires:
       - "install-nginx"
     params:
-      name: "nginx"
+      name: "nginx.service"
       enabled: true
       active: true

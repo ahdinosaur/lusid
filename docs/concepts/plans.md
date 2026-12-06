@@ -108,7 +108,7 @@ Every item in the `setup` list declares a `module` and an `id`, and can carry th
     - "start-nginx"
   on_change:                    # operations to run when this resource changes
     - module: "@operation/systemd"
-      params: { name: "nginx", action: "reload" }
+      params: { name: "nginx.service", action: "reload" }
 ```
 
 An item with no `id` is a plan error that names the plan file and the item's place. `requires` / `required_by` shape the [dependency graph](./dependencies.md). An entry of `requires` may also name an atom of another plan file, [by its key](./dependencies.md#requiring-a-key). `on_change` declares [hooks](./dependencies.md#on_change-hooks).

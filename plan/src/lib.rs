@@ -199,7 +199,7 @@ pub enum PlanItemToResourceError {
     /// Failed to parse parameters for resource: {0}
     Parse(Spanned<ParseError>),
 
-    /// unknown @resource/ module: \"{id}\"
+    /// unknown @resource/ module: "{id}"
     UnsupportedResourceModuleId { id: String, span: Span },
 
     /// operations cannot appear at the top level - `@operation/{id}` is only valid inside `on_change`. To run an action when a resource changes, attach it via `on_change` on the relevant `@resource/*`. For idempotent imperative actions at the top level, see `@resource/command`.
@@ -953,6 +953,100 @@ setup: (params, system) =>
         let span = error.span().expect("the error is placed in the plan file");
         assert_eq!(&source[span.range()], "\"/etc/a/../b\"");
         assert!(error.to_string().contains("spelled one way"), "{error}");
+    }
+
+    /// A unit is named whole, in an item and in an operation, so one unit
+    /// has one name in every plan.
+    #[tokio::test]
+    async fn a_unit_name_with_no_unit_type_is_a_plan_error_at_the_name_s_place() {
+        let item = |name: &str| {
+            format!(
+                r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/systemd"
+    id: "web"
+    params:
+      name: "{name}"
+"#
+            )
+        };
+        let operation = |name: &str| {
+            format!(
+                r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/file"
+    id: "conf"
+    params:
+      state: "present"
+      path: "/etc/nginx/nginx.conf"
+    on_change:
+      - module: "@operation/systemd"
+        params: {{ action: "reload", name: "{name}" }}
+"#
+            )
+        };
+        for name in ["nginx", "nginx.conf"] {
+            for source in [item(name), operation(name)] {
+                let error = planned(&[("plan.lusid", &source)], None)
+                    .await
+                    .expect_err("a unit's short name is refused");
+
+                let span = error.span().expect("the error is placed in the plan file");
+                assert_eq!(&source[span.range()], format!("\"{name}\""));
+                assert!(
+                    error
+                        .to_string()
+                        .contains(&format!(r#"as "{name}.service""#)),
+                    "{error}"
+                );
+            }
+        }
+        for source in [item("nginx.service"), operation("nginx.service")] {
+            planned(&[("plan.lusid", &source)], None)
+                .await
+                .expect("a unit's whole name passes");
+        }
+    }
+
+    /// A plan's own `target-path` param is spelled one way, typed or a
+    /// string, and another spelling is refused where its caller wrote it.
+    /// The called plan reads it into no resource's path, as it would into a
+    /// container's volume, so the param's own type is what refuses it.
+    #[tokio::test]
+    async fn a_target_path_param_spelled_another_way_is_a_plan_error_where_its_caller_wrote_it() {
+        const CALLED: &str = r#"name: "site"
+version: "0.1.0"
+
+params:
+  root:
+    type: "target-path"
+
+setup: (params, system) => []
+"#;
+        for written in [r#""/srv/www/""#, r#"target_path("/srv/./www")"#] {
+            let source = format!(
+                r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "./site.lusid"
+    id: "site"
+    params:
+      root: {written}
+"#
+            );
+            let error = planned(&[("plan.lusid", &source), ("site.lusid", CALLED)], None)
+                .await
+                .expect_err("another spelling of `/srv/www` is refused");
+
+            let span = error.span().expect("the error is placed in the plan file");
+            assert_eq!(&source[span.range()], written);
+            assert!(span.source().as_str().ends_with("/plan.lusid"), "{span:?}");
+        }
     }
 
     #[tokio::test]

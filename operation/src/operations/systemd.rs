@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use lusid_cmd::{Command, CommandError};
 use lusid_ctx::Context;
-use lusid_params::{ParseError, ParseParams, StructFields};
+use lusid_params::{ParseError, ParseParams, StructFields, parse_string};
 use rimu::{Spanned, Value};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, fmt::Display, pin::Pin};
@@ -37,6 +37,41 @@ impl Display for SystemdOperation {
     }
 }
 
+/// The suffix of each unit type, as systemd.unit(5) of systemd 257 lists
+/// them. A unit's whole name ends in one.
+const UNIT_TYPES: [&str; 11] = [
+    ".service",
+    ".socket",
+    ".device",
+    ".mount",
+    ".automount",
+    ".swap",
+    ".target",
+    ".path",
+    ".timer",
+    ".slice",
+    ".scope",
+];
+
+/// Parse a unit's name, which must be its whole name: one that ends in a
+/// unit type's suffix, as `nginx.service`.
+///
+/// `systemctl` completes a name with no suffix, with one that depends on the
+/// command, so `nginx` is a second spelling of a unit and is refused, never
+/// completed. The rule goes by the suffix alone: what stands before it is
+/// systemd's to refuse.
+pub fn parse_unit_name(value: Spanned<Value>) -> Result<String, Spanned<ParseError>> {
+    let span = value.span();
+    let name = parse_string(value)?;
+    if !UNIT_TYPES.iter().any(|suffix| name.ends_with(suffix)) {
+        return Err(Spanned::new(
+            ParseError::UnitNameWithoutType { value: name },
+            span,
+        ));
+    }
+    Ok(name)
+}
+
 impl ParseParams for SystemdOperation {
     fn parse_params(value: Spanned<Value>) -> Result<Self, Spanned<ParseError>> {
         let mut fields = StructFields::new(value)?;
@@ -44,7 +79,7 @@ impl ParseParams for SystemdOperation {
             "action",
             &["enable", "disable", "start", "stop", "restart", "reload"],
         )?;
-        let name = fields.required_string("name")?;
+        let name = fields.required("name", parse_unit_name)?;
         let user = fields.optional_bool("user")?.unwrap_or(false);
         fields.finish()?;
         Ok(match action {
@@ -133,12 +168,51 @@ impl OperationType for Systemd {
 
 #[cfg(test)]
 mod tests {
+    use rimu::{SourceId, Span};
+
     use super::*;
+
+    fn parsed_unit_name(name: &str) -> Result<String, Spanned<ParseError>> {
+        let span = Span::new(SourceId::from("plan.lusid".to_string()), 3, 9);
+        parse_unit_name(Spanned::new(Value::String(name.into()), span))
+    }
+
+    #[test]
+    fn a_unit_s_whole_name_of_each_type_passes() {
+        for name in [
+            "nginx.service",
+            "getty@tty1.service",
+            "sshd.socket",
+            "dev-sda1.device",
+            "home.mount",
+            "proc-sys-fs-binfmt_misc.automount",
+            "dev-zram0.swap",
+            "multi-user.target",
+            "cups.path",
+            "fstrim.timer",
+            "user-1000.slice",
+            "session-2.scope",
+        ] {
+            assert_eq!(parsed_unit_name(name).ok().as_deref(), Some(name));
+        }
+    }
+
+    #[test]
+    fn a_unit_name_that_ends_in_no_unit_type_is_refused_at_its_place() {
+        for name in ["nginx", "nginx.conf", "getty@tty1", "nginx.service.d", ""] {
+            let error = parsed_unit_name(name).expect_err("no unit type ends the name");
+            assert_eq!(error.span().range(), 3..9, "{name}");
+            match error.inner() {
+                ParseError::UnitNameWithoutType { value } => assert_eq!(value, name),
+                error => panic!("expected UnitNameWithoutType, got {error:?}"),
+            }
+        }
+    }
 
     #[test]
     fn merge_dedups_identical_restarts() {
         let op = SystemdOperation::Restart {
-            name: "nginx".to_string(),
+            name: "nginx.service".to_string(),
             user: false,
         };
         let out = Systemd::merge(vec![op.clone(), op.clone(), op]);
@@ -148,18 +222,22 @@ mod tests {
     #[test]
     fn merge_preserves_distinct_units() {
         let nginx = SystemdOperation::Restart {
-            name: "nginx".to_string(),
+            name: "nginx.service".to_string(),
             user: false,
         };
         let php = SystemdOperation::Restart {
-            name: "php-fpm".to_string(),
+            name: "php-fpm.service".to_string(),
             user: false,
         };
         let out = Systemd::merge(vec![nginx.clone(), php.clone(), nginx]);
         assert_eq!(out.len(), 2);
         // First-seen order preserved.
-        assert!(matches!(&out[0], SystemdOperation::Restart { name, .. } if name == "nginx"));
-        assert!(matches!(&out[1], SystemdOperation::Restart { name, .. } if name == "php-fpm"));
+        assert!(
+            matches!(&out[0], SystemdOperation::Restart { name, .. } if name == "nginx.service")
+        );
+        assert!(
+            matches!(&out[1], SystemdOperation::Restart { name, .. } if name == "php-fpm.service")
+        );
     }
 
     #[test]
@@ -167,11 +245,11 @@ mod tests {
         // Same name+verb but different `user` flag must NOT be deduped - they
         // target different systemd buses.
         let system = SystemdOperation::Start {
-            name: "foo".to_string(),
+            name: "foo.service".to_string(),
             user: false,
         };
         let user = SystemdOperation::Start {
-            name: "foo".to_string(),
+            name: "foo.service".to_string(),
             user: true,
         };
         assert_eq!(Systemd::merge(vec![system, user]).len(), 2);
@@ -182,11 +260,11 @@ mod tests {
         // A `restart` and `reload` of the same unit are different ops; both
         // must survive (semantically distinct actions).
         let restart = SystemdOperation::Restart {
-            name: "nginx".to_string(),
+            name: "nginx.service".to_string(),
             user: false,
         };
         let reload = SystemdOperation::Reload {
-            name: "nginx".to_string(),
+            name: "nginx.service".to_string(),
             user: false,
         };
         assert_eq!(Systemd::merge(vec![restart, reload]).len(), 2);

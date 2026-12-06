@@ -60,20 +60,23 @@ pub enum ParseError {
     /// Number {value} is not a non-negative integer that fits in u32
     NumberOutOfRangeU32 { value: Number },
 
-    /// Host-path string \"{value}\" must be relative
+    /// Host-path string "{value}" must be relative
     HostPathNotRelative { value: String },
 
-    /// Cannot resolve relative host-path \"{value}\": its value-span source ({source_id:?}) has no parent directory to anchor against. This usually means the value came from CLI `--params` JSON (empty source) or a synthesised string. Declare the field as `host-path` in the plan's params schema so [`crate::validate`] coerces it once at the plan boundary against `ctx.root_path`.
+    /// Cannot resolve relative host-path "{value}": its value-span source ({source_id:?}) has no parent directory to anchor against. This usually means the value came from CLI `--params` JSON (empty source) or a synthesised string. Declare the field as `host-path` in the plan's params schema so [`crate::validate`] coerces it once at the plan boundary against `ctx.root_path`.
     HostPathNoSourceDir { value: String, source_id: String },
 
     /// Host-path "{value}" cannot be spelled one way: a ".." in it follows the symlink "{symlink}", so its text and the disk lead to different files
     HostPathDotDotAfterSymlink { value: String, symlink: String },
 
-    /// Target-path string \"{value}\" must be absolute
+    /// Target-path string "{value}" must be absolute
     TargetPathNotAbsolute { value: String },
 
-    /// Target-path string \"{value}\" must be spelled one way: with no \".\" or \"..\" part, no empty part and no \"/\" at its end
+    /// Target-path string "{value}" must be spelled one way: with no "." or ".." part, no empty part and no "/" at its end
     TargetPathNotOneSpelling { value: String },
+
+    /// Unit name "{value}" ends in no unit type's suffix, as ".service" or ".timer": write the unit's whole name, as "{value}.service" for a service
+    UnitNameWithoutType { value: String },
 
     /// Failed to parse list at index {index}: {error}
     ListItem {
@@ -81,19 +84,19 @@ pub enum ParseError {
         error: Box<Spanned<ParseError>>,
     },
 
-    /// Failed to parse field \"{key}\": {error}
+    /// Failed to parse field "{key}": {error}
     Field {
         key: String,
         error: Box<Spanned<ParseError>>,
     },
 
-    /// Missing required field \"{key}\"
+    /// Missing required field "{key}"
     MissingField { key: String },
 
-    /// Unknown field \"{key}\"
+    /// Unknown field "{key}"
     UnknownField { key: String, value: Box<Value> },
 
-    /// Discriminator field \"{key}\" had unexpected value {got:?}; expected one of: {expected:?}
+    /// Discriminator field "{key}" had unexpected value {got:?}; expected one of: {expected:?}
     UnknownDiscriminator {
         key: &'static str,
         got: Box<Value>,
@@ -122,6 +125,7 @@ impl ParseError {
             | Self::HostPathDotDotAfterSymlink { .. }
             | Self::TargetPathNotAbsolute { .. }
             | Self::TargetPathNotOneSpelling { .. }
+            | Self::UnitNameWithoutType { .. }
             | Self::MissingField { .. }
             | Self::UnknownField { .. }
             | Self::UnknownDiscriminator { .. }
