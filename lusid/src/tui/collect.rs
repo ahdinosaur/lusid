@@ -151,7 +151,7 @@ mod tests {
     use lusid_apply_stdio::{EpochSummary, RunEnding, STREAM_VERSION, Sequenced};
 
     use super::*;
-    use crate::test_stream::{SUCCEEDED_LINE, version_line};
+    use crate::test_stream::{succeeded_line, version_line};
     use crate::worker::WorkerFailure;
 
     /// How long a read may take. Each ends at once, so only one that hangs
@@ -209,9 +209,10 @@ mod tests {
     #[tokio::test]
     async fn a_failed_workers_events_are_kept_for_the_caller_and_its_stderr_passed_on() {
         let stream = format!(
-            "{}\n{}\n{SUCCEEDED_LINE}\n",
+            "{}\n{}\n{}\n",
             version_line(STREAM_VERSION),
             line(1, AppUpdate::ResourcesStart {}),
+            succeeded_line(2),
         );
         let mut events = Vec::new();
         let mut asked = Vec::new();

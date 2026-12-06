@@ -139,6 +139,7 @@ An apply is approved in one of four ways, and the [CLI reference](../reference/c
 | Seeing what an apply would change, before it | `preview <machine>`, with `--dev` for the dev VM |
 | Configuring a real server (cloud, homelab, SBC) | `apply <machine>`, an entry with a `remote` |
 | Seeing what an earlier run did, and how it ended | `runs <machine>`, then `runs <machine> <run>`, with `--dev` for the dev VM |
+| Coming back to a run that is still going | `runs <machine> <run>`, which follows it to its end and exits as it ended |
 | Quick shell on the target | `ssh <machine>`, with `--dev` for the dev VM |
 | One-off CI run that applies to a fresh ephemeral box | `apply <machine>`, an entry with a `remote` |
 | Applying exactly what was reviewed, with no terminal | `preview --json`, then `apply --change-set` |

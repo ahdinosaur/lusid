@@ -141,7 +141,9 @@ pub(crate) enum Mode {
     ///
     /// For a listing the worker's stdout is one JSON document, and no
     /// stream. For one run it is the record's lines, which read as the
-    /// run's stream did.
+    /// run's stream did: from a point where the read names one, and where
+    /// it follows the run, with each line the run writes meanwhile, to the
+    /// run's end.
     Runs(Read),
 }
 
@@ -326,9 +328,16 @@ impl Job<'_> {
             let mut args = vec!["--log".to_owned(), self.log.to_owned()];
             match read {
                 Read::List => args.push("--list-runs".to_owned()),
-                Read::Show(run) => {
+                Read::Show { run, from, follow } => {
                     args.push("--show-run".to_owned());
                     args.push(run.to_string());
+                    if *follow {
+                        args.push("--follow".to_owned());
+                    }
+                    if *from > 0 {
+                        args.push("--from".to_owned());
+                        args.push(from.to_string());
+                    }
                 }
             }
             return Ok(WorkerCommand::new(worker, args));

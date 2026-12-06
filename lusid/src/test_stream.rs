@@ -14,6 +14,12 @@ pub fn version_line(version: u32) -> String {
 /// stream.
 pub const SUCCEEDED_LINE: &str = r#"{"seq":1,"at":"2026-12-06T02:36:43Z","event":{"RunEnded":{"Succeeded":{"had_changes":false}}}}"#;
 
+/// The final event of [`SUCCEEDED_LINE`], as the line of a stream that
+/// carries the number `seq`.
+pub fn succeeded_line(seq: u64) -> String {
+    SUCCEEDED_LINE.replace(r#""seq":1"#, &format!(r#""seq":{seq}"#))
+}
+
 /// A whole stream of the version `lusid` knows, as a worker writes it for
 /// a run that changed nothing: the version, then the final event.
 pub fn clean_stream() -> String {

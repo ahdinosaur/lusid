@@ -433,6 +433,45 @@ pub enum RunEnding {
     },
 }
 
+impl RunEnding {
+    /// The code the worker exits with for a run that ended so, which is
+    /// what a front end exits with for a run it did not start: it has the
+    /// run's record, and no worker's exit to read.
+    ///
+    /// `0` for a run that succeeded, `130` for one aborted at a confirm,
+    /// `4` for one that needs approval, and for a failed run the code of
+    /// its error's kind: `1` where the plan or what it targets is wrong,
+    /// `2` where the environment is, or a selection names nothing, and `3`
+    /// where the run's change set was not applied in full.
+    ///
+    /// The worker's own code is a reading of the error this ending was
+    /// made from. In `lusid-apply` a test holds the two equal for each
+    /// error it can build, and every run of a debug build asserts it of
+    /// the error it ended on. An exhaustive `match`, so that a new ending
+    /// or a new kind is given its code here.
+    pub fn exit_code(&self) -> i32 {
+        match self {
+            RunEnding::Succeeded { .. } => 0,
+            RunEnding::Aborted { .. } => 130,
+            RunEnding::NeedsApproval { .. } => 4,
+            RunEnding::Failed { error } => match error.kind {
+                RunErrorKind::Plan { .. }
+                | RunErrorKind::KeyConflict { .. }
+                | RunErrorKind::Dependencies
+                | RunErrorKind::Secrets
+                | RunErrorKind::HostPath
+                | RunErrorKind::ResourcePrepare
+                | RunErrorKind::Probe { .. }
+                | RunErrorKind::Operation { .. } => 1,
+
+                RunErrorKind::Selection { .. } | RunErrorKind::Environment => 2,
+
+                RunErrorKind::ChangeSet | RunErrorKind::NotAsApproved { .. } => 3,
+            },
+        }
+    }
+}
+
 /// The error a failed run ended on: what kind it is, and its message. On
 /// the wire the kind's tag and fields sit beside `message`, e.g.
 /// `{"kind":"Operation","atoms":["apt:curl"],"message":"..."}`.

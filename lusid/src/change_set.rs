@@ -63,6 +63,13 @@ fn change_set_of(stream: &[u8]) -> Result<ChangeSet, ChangeSetFileError> {
     let mut reader = StreamReader::new();
     let mut change_set = None;
     for line in stream.split(|byte| *byte == b'\n') {
+        // A line after a final event opens another stream, as the second
+        // of two previews written into one file. It is read as one, from
+        // its version, so that a file of two change sets is refused as
+        // that.
+        if reader.ending().is_some() && !line.iter().all(u8::is_ascii_whitespace) {
+            reader = StreamReader::new();
+        }
         let event = reader.read(line).map_err(ChangeSetFileError::Stream)?;
         if let Some(AppUpdate::ChangeSet(read)) = event.map(|sequenced| sequenced.event)
             && change_set.replace(read).is_some()

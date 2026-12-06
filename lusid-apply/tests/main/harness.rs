@@ -421,6 +421,14 @@ pub(crate) fn read_with(dir: &Path, args: &[&str]) -> (Option<i32>, String, Stri
     )
 }
 
+/// A worker started in `dir` with `args` alone, as a read of the records is
+/// started, and not waited on: its three streams are pipes the test holds.
+pub(crate) fn start_read(dir: &Path, args: &[&str]) -> std::process::Child {
+    let mut command = worker_in(dir, Stdio::piped()).into_std();
+    command.args(args);
+    command.spawn().expect("start the lusid-apply binary")
+}
+
 /// Start `command`, write `answers` to its stdin and close it, and wait on
 /// it to its end.
 fn wait_on(mut command: Command, answers: &str) -> Output {

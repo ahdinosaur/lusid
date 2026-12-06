@@ -1,7 +1,10 @@
 //! `lusid runs <machine>` lists the runs a machine keeps a record of, and
-//! `lusid runs <machine> <run>` shows one of them from its record. The
-//! scratch project's machine is this one, so its records are in the
-//! project's temp dir.
+//! `lusid runs <machine> <run>` shows one of them from its record, to its
+//! end, and exits as that run ended. The scratch project's machine is this
+//! one, so its records are in the project's temp dir.
+//!
+//! Every run here is over when it is shown. The tests of a run that is
+//! followed while it is in flight hold one, and are in `held.rs`.
 
 use std::fs;
 
@@ -122,7 +125,8 @@ fn runs_under_json_is_one_document_that_holds_each_run_s_name_what_it_was_when_i
 }
 
 #[test]
-fn runs_of_one_run_under_json_writes_the_lines_the_live_run_wrote_byte_for_byte() {
+fn runs_of_one_run_under_json_writes_the_lines_the_live_run_wrote_byte_for_byte_and_exits_as_that_run_did()
+ {
     let project = ScratchProject::new();
     project.write_plan(&directory_plan(&project.target()));
     let apply = project.lusid(&["apply", MACHINE, "--yes", "--json"]);
@@ -137,9 +141,9 @@ fn runs_of_one_run_under_json_writes_the_lines_the_live_run_wrote_byte_for_byte(
     for (run, live) in [(&applied, &apply), (&failed, &preview)] {
         let shown = project.lusid(&["runs", MACHINE, run, "--json"]);
 
-        // The read is what succeeded or failed: it exits 0 for a run that
-        // failed, whose final event says so.
-        assert_eq!(shown.code, Some(0), "{shown}");
+        // It exits as the run ended, which is as the run's own `lusid`
+        // did: 1 for the run that failed, whose final event says so.
+        assert_eq!(shown.code, live.code, "{shown}");
         assert_eq!(shown.stdout, live.stdout, "{shown}");
     }
     assert_eq!(project.records().len(), 2, "a read kept a record");
@@ -160,16 +164,27 @@ fn runs_of_one_run_ends_with_the_line_the_live_run_s_plain_log_ended_with() {
     for (run, live) in [(&applied, &apply), (&failed, &preview)] {
         let shown = project.lusid(&["runs", MACHINE, run]);
 
-        assert_eq!(shown.code, Some(0), "{shown}");
+        assert_eq!(shown.code, live.code, "{shown}");
         assert_eq!(final_line(&shown), final_line(live), "{shown}");
-        assert_eq!(
-            shown.stderr.lines().last(),
-            Some(final_line(live)),
-            "{shown}"
-        );
         // The plain log is on stderr, as a live run's is.
         assert_eq!(shown.stdout, "", "{shown}");
     }
+    // The plain log of a run that succeeded ends with that line. After the
+    // line of one that did not, lusid says why it exits as it does.
+    let shown = project.lusid(&["runs", MACHINE, &applied]);
+    assert_eq!(
+        shown.stderr.lines().last(),
+        Some(final_line(&apply)),
+        "{shown}"
+    );
+    let shown = project.lusid(&["runs", MACHINE, &failed]);
+    let last = shown.stderr.lines().last().expect("a line");
+    assert!(
+        last.contains(&format!(
+            "the run {failed} of machine \"{MACHINE}\" did not succeed"
+        )),
+        "{shown}"
+    );
     assert_eq!(final_line(&apply), "run succeeded: 1 change(s)", "{apply}");
     assert!(
         final_line(&preview).starts_with("run failed (probe): "),
@@ -227,7 +242,7 @@ fn a_text_that_is_no_run_s_name_is_refused_before_any_worker_starts() {
 }
 
 #[test]
-fn a_record_with_no_final_event_that_no_worker_holds_is_listed_as_a_run_that_did_not_end_and_shown_as_far_as_it_goes()
+fn following_a_record_with_no_final_event_whose_run_is_not_going_returns_and_says_the_run_did_not_end()
  {
     let project = ScratchProject::new();
     project.write_plan(&directory_plan(&project.target()));
@@ -256,17 +271,58 @@ fn a_record_with_no_final_event_that_no_worker_holds_is_listed_as_a_run_that_did
         "{listing}"
     );
 
-    // It is shown as far as its last whole line, and says it has not
-    // ended, and the read succeeded.
+    // Following it returns, since no worker holds the record: it is shown
+    // as far as its last whole line, and is said not to have ended, by the
+    // plain log and by lusid as it exits.
+    let did_not_end = format!(
+        "the run {killed} of machine \"{MACHINE}\" did not end: its record holds no final \
+         event, and no worker holds it"
+    );
     let shown = project.lusid(&["runs", MACHINE, killed]);
 
-    assert_eq!(shown.code, Some(0), "{shown}");
+    assert_eq!(shown.code, Some(1), "{shown}");
     assert_eq!(
         final_line(&shown),
-        "run not ended: its record holds no final event",
+        "run did not end: its record holds no final event",
         "{shown}"
     );
+    assert!(shown.stderr.contains(&did_not_end), "{shown}");
     let shown = project.lusid(&["runs", MACHINE, killed, "--json"]);
-    assert_eq!(shown.code, Some(0), "{shown}");
+    assert_eq!(shown.code, Some(1), "{shown}");
     assert_eq!(shown.stdout, format!("{whole}\n"), "{shown}");
+    assert!(shown.stderr.contains(&did_not_end), "{shown}");
+}
+
+#[test]
+fn a_point_past_the_final_event_of_a_run_that_ended_is_refused_by_the_line_the_run_ended_at() {
+    let project = ScratchProject::new();
+    project.write_plan(&directory_plan(&project.target()));
+    let apply = project.lusid(&["apply", MACHINE, "--yes", "--json"]);
+    assert_eq!(apply.code, Some(0), "{apply}");
+    let applied = only_run(&project);
+    let ended_at = lines(&apply).len() - 1;
+
+    // From its final event, the run is shown as that one line, with the
+    // version ahead of it.
+    let from_the_end = ended_at.to_string();
+    let shown = project.lusid(&["runs", MACHINE, &applied, "--json", "--from", &from_the_end]);
+    assert_eq!(shown.code, Some(0), "{shown}");
+    let apply_lines: Vec<&str> = apply.stdout.split_inclusive('\n').collect();
+    assert_eq!(
+        shown.stdout,
+        format!("{}{}", apply_lines[0], apply_lines[ended_at]),
+        "{shown}"
+    );
+
+    // Past it there is no line, and no ending to come to.
+    let past = (ended_at + 1).to_string();
+    let shown = project.lusid(&["runs", MACHINE, &applied, "--json", "--from", &past]);
+    assert_eq!(shown.code, Some(2), "{shown}");
+    assert_eq!(shown.stdout, "", "{shown}");
+    assert!(
+        shown.stderr.contains(&format!(
+            "the run {applied} ended at line {ended_at}, and its record holds no line {past}"
+        )),
+        "{shown}"
+    );
 }

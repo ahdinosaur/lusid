@@ -32,15 +32,21 @@
 //! The worker never exits `6`: that is `lusid`'s own, for a run it left in
 //! flight.
 //!
+//! The code of a run is [`exit_code`]'s reading of its error, which is the
+//! code a reader of the run's record gives its final event.
+//!
 //! A run started with `--carry-on` goes to its end when stdout stops taking
 //! its lines, and exits as it ended. Its log has no reader then, and what
 //! it would have written there is lost.
 //!
 //! `--list-runs` and `--show-run` read the records of this machine's runs
 //! and run no plan: stdout is then the listing, or the record's lines, and
-//! no stream of the start's own. Each exits `0` once it has written what it
-//! read, whatever became of the runs it read of, `5` as above, and `2`
-//! where the records cannot be read.
+//! no stream of the start's own. `--show-run` takes `--from`, the line to
+//! start at, and `--follow`, which goes on with a run in flight to its
+//! end. Each exits `0` once it has written what it read, whatever became
+//! of the runs it read of, `5` as above, and `2` where the records cannot
+//! be read, or where a follow is to start past the end of a run that has
+//! ended.
 
 use clap::Parser;
 use lusid_plan::SelectionName;
@@ -49,7 +55,7 @@ use tracing::{debug, error};
 use tracing_subscriber::{EnvFilter, fmt};
 
 use lusid_apply::{
-    ApplyError, ApplyOptions, Approval, Hold, Mode, Read, ReadError, apply, plan_in_project,
+    ApplyOptions, Approval, Hold, Mode, Read, ReadError, apply, exit_code, plan_in_project,
     read_records,
 };
 use lusid_apply_stdio::RunName;
@@ -215,10 +221,31 @@ struct Cli {
     /// `20261206-023643-123-apply`, and no other text: one that holds a
     /// `/` or a `..` is refused before any path is built from it. A run
     /// this machine keeps no record of is refused by its name, with exit
-    /// code 5. This is no run, and keeps no record. Takes `--log` and no
-    /// other argument.
+    /// code 5. This is no run, and keeps no record. Takes `--log`, `--from`
+    /// and `--follow`, and no other argument.
     #[arg(long = "show-run", value_name = "RUN", conflicts_with_all = OF_A_RUN)]
     show_run: Option<RunName>,
+
+    /// With `--show-run`, go on once the record's lines are written, and
+    /// write each line the run writes after them as it comes, until the
+    /// run is over: its final event is written, or its worker has gone.
+    /// For a run that is over this changes nothing. A run that is over
+    /// with no final event did not end: it was killed, or could not write
+    /// its record to the end.
+    // `main` refuses it without `--show-run`, as it does `--watched`
+    // without `--change-set`: clap drops a `requires` where `--list-runs`
+    // is given, which conflicts with the required flag.
+    #[arg(long = "follow")]
+    follow: bool,
+
+    /// With `--show-run`, write the record from the line whose sequence
+    /// number is SEQ, for a reader that has the lines before it. The
+    /// record's first line, the version, is written ahead of it, so the
+    /// reader is given the version of what it reads. With `--follow`, a
+    /// SEQ past the final event of a run that has ended is refused.
+    // `main` refuses it without `--show-run`, as it does `--follow`.
+    #[arg(long = "from", value_name = "SEQ")]
+    from: Option<u64>,
 
     /// Log level (e.g., trace, debug, info, warn, error). Default: info.
     #[arg(long = "log", default_value = "info")]
@@ -231,10 +258,21 @@ async fn main() {
     install_tracing(&cli.log);
     debug!(cli = ?cli, "parsed cli");
 
+    // `--follow` and `--from` say how one run's record is read, and
+    // nothing of any other start. Without `--show-run` each is a command
+    // line the worker cannot use.
+    if (cli.follow || cli.from.is_some()) && cli.show_run.is_none() {
+        error!("--follow or --from is given without --show-run, which each takes");
+        std::process::exit(2);
+    }
     // A read of the records is no run: it takes nothing of a plan, and
     // writes no stream of its own.
     let read = match cli.show_run {
-        Some(run) => Some(Read::Show(run)),
+        Some(run) => Some(Read::Show {
+            run,
+            from: cli.from.unwrap_or(0),
+            follow: cli.follow,
+        }),
         None if cli.list_runs => Some(Read::List),
         None => None,
     };
@@ -324,50 +362,6 @@ async fn main() {
     }
 }
 
-/// Map [`ApplyError`] to a process exit code. `1` means the plan or its
-/// declared targets are wrong (validation, key conflicts, cycles, missing
-/// secrets, bad host-paths, probe / apply failures); `2` means the operator's
-/// environment is wrong (IO, context, system inspection, JSON parameters),
-/// or what the run was told to select names nothing in the plan;
-/// `3` means the run's change set was not applied in full (it was refused,
-/// or an epoch is not as it approved), which a fresh preview mends; `4`
-/// means the run needs an approval that nobody was there to give, with
-/// nothing wrong; `130` means the operator aborted a confirm prompt
-/// (mirrors the SIGINT convention). Kept as an exhaustive `match` so new
-/// error variants force a deliberate classification.
-fn exit_code(error: &ApplyError) -> i32 {
-    match error {
-        ApplyError::Context(_)
-        | ApplyError::GetSystem(_)
-        | ApplyError::JsonParameters(_)
-        | ApplyError::SecretsDir(_)
-        | ApplyError::RimuParameters(_)
-        | ApplyError::JsonOutput(_)
-        | ApplyError::ReadOperationStdio(_)
-        | ApplyError::WriteStdout(_)
-        | ApplyError::FlushStdout(_)
-        | ApplyError::Hold { .. }
-        | ApplyError::Record(_)
-        | ApplyError::Selection(_) => 2,
-
-        ApplyError::Plan(_)
-        | ApplyError::KeyConflict(_)
-        | ApplyError::MergeCycle(_)
-        | ApplyError::Epoch(_)
-        | ApplyError::ResourceState { .. }
-        | ApplyError::OperationApply { .. }
-        | ApplyError::Secrets(_)
-        | ApplyError::HostPathValidation(_)
-        | ApplyError::ResourcePrepare(_) => 1,
-
-        ApplyError::ChangeSet { .. } | ApplyError::NotAsApproved { .. } => 3,
-
-        ApplyError::NeedsApproval { .. } => 4,
-
-        ApplyError::AbortedByUser { .. } => 130,
-    }
-}
-
 /// Map [`ReadError`] to a process exit code: `5` for a run this machine
 /// keeps no record of, which a caller tells from a read that broke, and
 /// `2` for every other, as the environment's faults of a run have.
@@ -378,6 +372,7 @@ fn read_exit_code(error: &ReadError) -> i32 {
         ReadError::Paths(_)
         | ReadError::Records(_)
         | ReadError::Read { .. }
+        | ReadError::EndedBeforePoint { .. }
         | ReadError::Json(_)
         | ReadError::WriteStdout(_) => 2,
     }

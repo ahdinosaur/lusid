@@ -6,15 +6,19 @@
 use std::{
     io::{self, SeekFrom},
     path::{Path, PathBuf},
+    time::Duration,
 };
 
+use serde::{Deserialize, de::IgnoredAny};
 use thiserror::Error;
 use tokio::{
     fs::File,
     io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt, BufReader},
 };
 
-use lusid_apply_stdio::{AppUpdate, Ended, ListedRun, RunName, Runs, StreamError, StreamReader};
+use lusid_apply_stdio::{
+    AppUpdate, Ended, ListedRun, RunName, Runs, Sequenced, StreamError, StreamReader,
+};
 use lusid_ctx::{Paths, PathsError};
 
 use crate::record::{
@@ -34,7 +38,22 @@ pub enum Read {
     /// The run is named by a [`RunName`], which a text is only by the form
     /// the worker itself gives a run. So no text that holds a `/` or a `..`
     /// gets as far as a path.
-    Show(RunName),
+    Show {
+        run: RunName,
+
+        /// The point the lines are written from: the sequence number of
+        /// the first, for a reader that has the lines before it. The
+        /// record's first line, the version, is written ahead of it
+        /// always, so that every reader is given the version of what it
+        /// reads. 0 is the record from its start.
+        from: u64,
+
+        /// Go on once the record's lines are written, with each line the
+        /// run writes after them, until the run is over: its final event
+        /// is written, or its worker has gone. So the read of a run that
+        /// is over is the same with it and without.
+        follow: bool,
+    },
 }
 
 /// Why the records could not be read.
@@ -70,6 +89,18 @@ pub enum ReadError {
         source: io::Error,
     },
 
+    /// A follow was asked to start past the final event of a run that has
+    /// ended, so it has no line to write and no ending to come to.
+    #[error("the run {run} ended at line {ended_at}, and its record holds no line {point}")]
+    EndedBeforePoint {
+        /// The run that was asked for.
+        run: RunName,
+        /// The point the follow was to start from.
+        point: u64,
+        /// The sequence number of the run's final event.
+        ended_at: u64,
+    },
+
     /// The listing could not be written as JSON.
     #[error("the listing of the runs cannot be written as JSON: {0}")]
     Json(#[source] serde_json::Error),
@@ -94,7 +125,7 @@ pub async fn read_records(read: Read) -> Result<(), ReadError> {
                 .await
                 .map_err(ReadError::WriteStdout)?;
         }
-        Read::Show(run) => show(&dir, &run, &mut stdout).await?,
+        Read::Show { run, from, follow } => show(&dir, &run, from, follow, &mut stdout).await?,
     }
     stdout.flush().await.map_err(ReadError::WriteStdout)
 }
@@ -173,15 +204,16 @@ async fn listed(path: &Path, run: RunName) -> io::Result<ListedRun> {
             Some(AppUpdate::RunStarted(start)) => Some(start),
             _ => None,
         };
-        let ended = match reader.read(&last)? {
-            Some(line) => match line.event {
-                AppUpdate::RunEnded(ending) => Some(Ended {
-                    at: line.at,
-                    ending,
-                }),
-                _ => None,
-            },
-            None => None,
+        // The last line is read with no word of its number: the reader
+        // holds a stream to its numbers, and the lines between the second
+        // and the last are not read here.
+        let ended = match event_of(&last)? {
+            Some(Sequenced {
+                at,
+                event: AppUpdate::RunEnded(ending),
+                ..
+            }) => Some(Ended { at, ending }),
+            _ => None,
         };
         Ok(ListedRun {
             run: run.clone(),
@@ -202,12 +234,77 @@ async fn listed(path: &Path, run: RunName) -> io::Result<ListedRun> {
     }))
 }
 
+/// The event `line` holds, read alone: a line of a record of this version,
+/// whatever its number. `None` for a blank line.
+fn event_of(line: &[u8]) -> Result<Option<Sequenced>, StreamError> {
+    if line.iter().all(u8::is_ascii_whitespace) {
+        return Ok(None);
+    }
+    serde_json::from_slice(line)
+        .map(Some)
+        .map_err(StreamError::NotAnEvent)
+}
+
+/// How long a follow waits before it looks at the record again, where the
+/// run is in flight and has written no new line.
+///
+/// Note(cc): the record is polled. A notification of the file system
+/// would show a line sooner and cost nothing while the run is quiet, and
+/// needs nix's `inotify` feature and a second road for a file system that
+/// sends none. Trigger: a front end that must show a line sooner than
+/// this, or enough followers at once that the polls are seen.
+const FOLLOW_POLL: Duration = Duration::from_millis(100);
+
+/// A record's line that is the final event, read for its number alone,
+/// and not as an event of this version: a follow of a record that another
+/// version wrote still ends at its final event, and its reader refuses the
+/// record by its first line.
+#[derive(Deserialize)]
+struct FinalLine {
+    seq: u64,
+    #[serde(rename = "event")]
+    _event: FinalEvent,
+}
+
+#[derive(Deserialize)]
+enum FinalEvent {
+    RunEnded(IgnoredAny),
+}
+
+/// The sequence number of the final event, where the last line of the
+/// first `whole` bytes of `file` is one, and `None` for any other line and
+/// for a record with no whole line.
+async fn final_event_at(file: &mut File, whole: u64) -> io::Result<Option<u64>> {
+    let last = last_whole_line(file, whole).await?;
+    Ok(serde_json::from_slice::<FinalLine>(&last)
+        .ok()
+        .map(|line| line.seq))
+}
+
 /// Write the record of `run` in `dir` to `out`, as its lines were written,
 /// as far as its last whole line: a run in flight may be part way through
 /// its next, and a run that was killed may have torn its last.
+///
+/// The lines are written from the one whose number is `from`, with the
+/// record's first line, the version, ahead of it. The lines are counted,
+/// and not read: a record's line carries the number of its place.
+///
+/// With `follow`, each line the run writes after those is written as it
+/// comes, until the run is over: the record's last line is the final
+/// event, or no worker holds the record. A follow of a run that ended
+/// before `from` is refused, since it has no ending to come to: with
+/// nothing written where the run had ended as the follow began, and with
+/// the version line written where the run ended while the follow waited
+/// for the point.
+///
+/// Note(cc): a follow whose reader has gone learns of it at its next
+/// write, so it stays until the run writes a line or is over. Trigger: a
+/// run that stands still for long with followers that have gone.
 async fn show(
     dir: &Path,
     run: &RunName,
+    from: u64,
+    follow: bool,
     out: &mut (impl AsyncWrite + Unpin),
 ) -> Result<(), ReadError> {
     let path = record_path(dir, run);
@@ -222,27 +319,108 @@ async fn show(
     if !is_there(dir).await? {
         return Err(no_record());
     }
-    let mut file = match File::open(&path).await {
-        Ok(file) => file,
-        Err(source) if source.kind() == io::ErrorKind::NotFound => return Err(no_record()),
-        Err(source) => return Err(unread(source)),
+    let open = async || match File::open(&path).await {
+        Ok(file) => Ok(file),
+        Err(source) if source.kind() == io::ErrorKind::NotFound => Err(no_record()),
+        Err(source) => Err(unread(source)),
     };
-    let len = file.metadata().await.map_err(unread)?.len();
-    let whole = whole_lines_end(&mut file, len).await.map_err(unread)?;
-    file.seek(SeekFrom::Start(0)).await.map_err(unread)?;
+    // Whether the run is going is first read while no run begins, so a
+    // record that is there is its run's from its first moment: one that no
+    // worker holds is a run that is over.
+    let (mut file, mut going) = if follow {
+        let _no_run_begins = listing_lock(dir).await.map_err(ReadError::Records)?;
+        (open().await?, in_flight(&path).map_err(unread)?)
+    } else {
+        (open().await?, false)
+    };
 
-    // Copied by hand, so that a record that cannot be read is told from a
-    // stdout that cannot be written.
-    let mut lines = file.take(whole);
-    let mut chunk = vec![0; SCAN_CHUNK];
+    let mut written = Written { bytes: 0, lines: 0 };
     loop {
-        let read = lines.read(&mut chunk).await.map_err(unread)?;
-        if read == 0 {
+        // `going` was read before the lines are: a worker writes its final
+        // event before it lets go, so a record that is seen let go holds
+        // every line it will.
+        let len = file.metadata().await.map_err(unread)?.len();
+        let whole = whole_lines_end(&mut file, len).await.map_err(unread)?;
+        let mut ended_at = None;
+        if whole > written.bytes {
+            ended_at = final_event_at(&mut file, whole).await.map_err(unread)?;
+            if let Some(ended_at) = ended_at
+                && follow
+                && ended_at < from
+            {
+                return Err(ReadError::EndedBeforePoint {
+                    run: run.clone(),
+                    point: from,
+                    ended_at,
+                });
+            }
+            written
+                .write_to(&mut file, whole, from, out, &unread)
+                .await?;
+            // A reader of a run in flight waits on no buffer of ours.
+            out.flush().await.map_err(ReadError::WriteStdout)?;
+        }
+        if !going || ended_at.is_some() {
             return Ok(());
         }
-        out.write_all(&chunk[..read])
+        tokio::time::sleep(FOLLOW_POLL).await;
+        going = in_flight(&path).map_err(unread)?;
+    }
+}
+
+/// How far a record has been written out: the bytes passed, which are whole
+/// lines, and how many lines they are.
+struct Written {
+    bytes: u64,
+    lines: u64,
+}
+
+impl Written {
+    /// Write the lines of `file` from where this stands as far as `whole`,
+    /// its bytes that are whole lines: the first line, and each line whose
+    /// number is `from` or more. A line's number is its place in the file.
+    ///
+    /// Copied by hand, so that a record that cannot be read is told from
+    /// an `out` that cannot be written.
+    async fn write_to(
+        &mut self,
+        file: &mut File,
+        whole: u64,
+        from: u64,
+        out: &mut (impl AsyncWrite + Unpin),
+        unread: &impl Fn(io::Error) -> ReadError,
+    ) -> Result<(), ReadError> {
+        file.seek(SeekFrom::Start(self.bytes))
             .await
-            .map_err(ReadError::WriteStdout)?;
+            .map_err(unread)?;
+        let mut lines = file.take(whole - self.bytes);
+        let mut chunk = vec![0; SCAN_CHUNK];
+        loop {
+            let read = lines.read(&mut chunk).await.map_err(unread)?;
+            if read == 0 {
+                return Ok(());
+            }
+            let mut rest = &chunk[..read];
+            while !rest.is_empty() {
+                // Past the first line and the point, every line is written.
+                if self.lines >= from.max(1) {
+                    out.write_all(rest).await.map_err(ReadError::WriteStdout)?;
+                    break;
+                }
+                let (line, after) = match rest.iter().position(|byte| *byte == b'\n') {
+                    Some(newline) => rest.split_at(newline + 1),
+                    None => (rest, &[][..]),
+                };
+                if self.lines == 0 {
+                    out.write_all(line).await.map_err(ReadError::WriteStdout)?;
+                }
+                if line.ends_with(b"\n") {
+                    self.lines += 1;
+                }
+                rest = after;
+            }
+            self.bytes += read as u64;
+        }
     }
 }
 
@@ -345,7 +523,7 @@ mod tests {
 
     async fn shown(dir: &Path, run: &str) -> String {
         let mut out = Vec::new();
-        show(dir, &name(run), &mut out).await.unwrap();
+        show(dir, &name(run), 0, false, &mut out).await.unwrap();
         String::from_utf8(out).unwrap()
     }
 
@@ -517,7 +695,7 @@ mod tests {
             let mut out = Vec::new();
             let refusals = [
                 list(dir).await.map(drop).unwrap_err(),
-                show(dir, &name(RUN), &mut out).await.unwrap_err(),
+                show(dir, &name(RUN), 0, false, &mut out).await.unwrap_err(),
             ];
 
             for refusal in refusals {
@@ -545,7 +723,9 @@ mod tests {
         let other = name("20261206-023643-999-preview");
         let mut out = Vec::new();
 
-        let refusal = show(dir.path(), &other, &mut out).await.unwrap_err();
+        let refusal = show(dir.path(), &other, 0, false, &mut out)
+            .await
+            .unwrap_err();
 
         assert!(
             matches!(&refusal, ReadError::NoRecord { run, dir: named } if *run == other && named == dir.path()),
@@ -556,5 +736,272 @@ mod tests {
             "{refusal}"
         );
         assert!(out.is_empty());
+    }
+
+    /// The line of `ResourcesStart` that carries the number `seq`.
+    fn middle_line(seq: u64) -> String {
+        format!(
+            "{{\"seq\":{seq},\"at\":\"2026-12-06T02:36:43.500Z\",\"event\":{{\"ResourcesStart\":{{}}}}}}\n"
+        )
+    }
+
+    /// The final event as the line that carries the number `seq`.
+    fn ended_line(seq: u64) -> String {
+        ENDED_LINE.replace("\"seq\":2", &format!("\"seq\":{seq}"))
+    }
+
+    /// A record of six lines, the last the final event, as its lines.
+    fn six_lines() -> Vec<String> {
+        vec![
+            version_line(STREAM_VERSION),
+            started_line(RUN),
+            middle_line(2),
+            middle_line(3),
+            middle_line(4),
+            ended_line(5),
+        ]
+    }
+
+    #[tokio::test]
+    async fn a_record_is_shown_from_a_point_with_its_version_ahead_and_every_line_from_the_point_on()
+     {
+        let lines = six_lines();
+        let dir = kept(RUN, &lines.concat());
+
+        // From its start, by either number that means it.
+        for from in [0, 1] {
+            for follow in [false, true] {
+                let mut out = Vec::new();
+                show(dir.path(), &name(RUN), from, follow, &mut out)
+                    .await
+                    .unwrap();
+                assert_eq!(String::from_utf8(out).unwrap(), lines.concat(), "{from}");
+            }
+        }
+        // From a point: the version, then each line from the point on.
+        for from in [2, 4, 5] {
+            for follow in [false, true] {
+                let mut out = Vec::new();
+                show(dir.path(), &name(RUN), from, follow, &mut out)
+                    .await
+                    .unwrap();
+                let expected = format!("{}{}", lines[0], lines[from as usize..].concat());
+                assert_eq!(String::from_utf8(out).unwrap(), expected, "{from}");
+            }
+        }
+        // Past the last line the record holds no line to show, and the
+        // reader is still given the version.
+        let mut out = Vec::new();
+        show(dir.path(), &name(RUN), 6, false, &mut out)
+            .await
+            .unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), lines[0]);
+    }
+
+    #[tokio::test]
+    async fn a_line_longer_than_one_read_is_left_out_whole_before_a_point_and_written_whole_from_it()
+     {
+        let long = format!(
+            "{{\"seq\":2,\"at\":\"2026-12-06T02:36:43.500Z\",\"event\":{{\"ResourcesStart\":{{}}}},\"pad\":\"{}\"}}\n",
+            "x".repeat(SCAN_CHUNK * 2 + 17)
+        );
+        let lines = [
+            version_line(STREAM_VERSION),
+            started_line(RUN),
+            long,
+            ended_line(3),
+        ];
+        let dir = kept(RUN, &lines.concat());
+
+        for from in [2, 3] {
+            let mut out = Vec::new();
+            show(dir.path(), &name(RUN), from, false, &mut out)
+                .await
+                .unwrap();
+            let expected = format!("{}{}", lines[0], lines[from as usize..].concat());
+            assert_eq!(String::from_utf8(out).unwrap(), expected, "{from}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_follow_of_a_run_that_ended_before_the_point_is_refused_and_writes_nothing() {
+        let lines = six_lines();
+        let dir = kept(RUN, &lines.concat());
+        let mut out = Vec::new();
+
+        let refusal = show(dir.path(), &name(RUN), 6, true, &mut out)
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(
+                &refusal,
+                ReadError::EndedBeforePoint { run, point: 6, ended_at: 5 } if *run == name(RUN)
+            ),
+            "{refusal:?}"
+        );
+        assert_eq!(
+            refusal.to_string(),
+            format!("the run {RUN} ended at line 5, and its record holds no line 6")
+        );
+        assert!(out.is_empty(), "{out:?}");
+    }
+
+    #[tokio::test]
+    async fn a_follow_of_a_record_with_no_final_event_that_no_worker_holds_returns_with_its_whole_lines()
+     {
+        // A run that was killed as it wrote its fifth line.
+        let lines = six_lines();
+        let whole = lines[..4].concat();
+        let dir = kept(RUN, &format!("{whole}{}", lines[4].trim_end()));
+
+        let mut out = Vec::new();
+        show(dir.path(), &name(RUN), 0, true, &mut out)
+            .await
+            .unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), whole);
+
+        // From a point past its last whole line it has nothing to write
+        // but the version, and is no refusal: the run did not end.
+        let mut out = Vec::new();
+        show(dir.path(), &name(RUN), 4, true, &mut out)
+            .await
+            .unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), lines[0]);
+    }
+
+    /// A record a run in flight holds, as a worker holds its own: under
+    /// `flock`'s lock, to which the test appends the run's next lines.
+    struct InFlight {
+        dir: TempDir,
+        record: std::fs::File,
+    }
+
+    impl InFlight {
+        fn holding(text: &str) -> Self {
+            let dir = kept(RUN, text);
+            let record = std::fs::OpenOptions::new()
+                .append(true)
+                .open(dir.path().join(format!("{RUN}.jsonl")))
+                .unwrap();
+            record.lock().unwrap();
+            Self { dir, record }
+        }
+
+        fn write(&mut self, text: &str) {
+            use std::io::Write;
+            self.record.write_all(text.as_bytes()).unwrap();
+        }
+    }
+
+    /// How long a follow may take to pass a line on. It takes one poll, so
+    /// only a follow that hangs meets it.
+    const BUDGET: Duration = Duration::from_secs(300);
+
+    /// The next line a follow wrote on the other end of `followed`.
+    async fn next_line(
+        followed: &mut tokio::io::Lines<BufReader<tokio::io::DuplexStream>>,
+    ) -> Option<String> {
+        tokio::time::timeout(BUDGET, followed.next_line())
+            .await
+            .expect("the follow wrote a line or ended")
+            .unwrap()
+            .map(|line| line + "\n")
+    }
+
+    #[tokio::test]
+    async fn a_follow_of_a_run_in_flight_writes_each_line_as_it_comes_and_ends_with_the_final_event()
+     {
+        let lines = six_lines();
+        // The run has written three lines, and part of its fourth.
+        let mut run = InFlight::holding(&format!("{}{}", lines[..3].concat(), &lines[3][..9]));
+        let dir = run.dir.path().to_owned();
+        let (mut out, followed) = tokio::io::duplex(64 * 1024);
+        let mut followed = BufReader::new(followed).lines();
+
+        let follow = tokio::spawn(async move { show(&dir, &name(RUN), 2, true, &mut out).await });
+
+        // What the record holds from the point: the version ahead of it.
+        assert_eq!(next_line(&mut followed).await.as_ref(), Some(&lines[0]));
+        assert_eq!(next_line(&mut followed).await.as_ref(), Some(&lines[2]));
+        // Then each line as the run writes it, whole.
+        run.write(&lines[3][9..]);
+        assert_eq!(next_line(&mut followed).await.as_ref(), Some(&lines[3]));
+        run.write(&lines[4]);
+        assert_eq!(next_line(&mut followed).await.as_ref(), Some(&lines[4]));
+        // The final event ends the follow, while the worker still holds
+        // the record.
+        run.write(&lines[5]);
+        assert_eq!(next_line(&mut followed).await.as_ref(), Some(&lines[5]));
+        tokio::time::timeout(BUDGET, follow)
+            .await
+            .expect("the follow ended at the final event")
+            .unwrap()
+            .unwrap();
+        assert_eq!(next_line(&mut followed).await, None);
+    }
+
+    #[tokio::test]
+    async fn a_follow_that_waits_for_a_point_the_run_ends_before_is_refused_with_the_version_written()
+     {
+        let lines = six_lines();
+        let mut run = InFlight::holding(&lines[..3].concat());
+        let dir = run.dir.path().to_owned();
+        let (mut out, followed) = tokio::io::duplex(64 * 1024);
+        let mut followed = BufReader::new(followed).lines();
+
+        let follow = tokio::spawn(async move { show(&dir, &name(RUN), 7, true, &mut out).await });
+        // The run has not reached the point: the reader is given the
+        // version, and the follow waits.
+        assert_eq!(next_line(&mut followed).await.as_ref(), Some(&lines[0]));
+
+        // The run ends at its line 5.
+        run.write(&lines[3..].concat());
+
+        let refusal = tokio::time::timeout(BUDGET, follow)
+            .await
+            .expect("the follow ended")
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            matches!(
+                refusal,
+                ReadError::EndedBeforePoint {
+                    point: 7,
+                    ended_at: 5,
+                    ..
+                }
+            ),
+            "{refusal:?}"
+        );
+        // No line before the point was written after the version.
+        assert_eq!(next_line(&mut followed).await, None);
+    }
+
+    #[tokio::test]
+    async fn a_follow_of_a_run_that_is_killed_returns_once_no_worker_holds_the_record() {
+        let lines = six_lines();
+        let mut run = InFlight::holding(&lines[..2].concat());
+        let dir = run.dir.path().to_owned();
+        let (mut out, followed) = tokio::io::duplex(64 * 1024);
+        let mut followed = BufReader::new(followed).lines();
+
+        let follow = tokio::spawn(async move { show(&dir, &name(RUN), 0, true, &mut out).await });
+        assert_eq!(next_line(&mut followed).await.as_ref(), Some(&lines[0]));
+        assert_eq!(next_line(&mut followed).await.as_ref(), Some(&lines[1]));
+
+        // The run writes a line more and part of the next, and is killed:
+        // its process ends, and the lock on its record with it.
+        run.write(&format!("{}{}", lines[2], &lines[3][..9]));
+        drop(run.record);
+
+        assert_eq!(next_line(&mut followed).await.as_ref(), Some(&lines[2]));
+        tokio::time::timeout(BUDGET, follow)
+            .await
+            .expect("the follow returned")
+            .unwrap()
+            .unwrap();
+        // The torn line is not written.
+        assert_eq!(next_line(&mut followed).await, None);
     }
 }

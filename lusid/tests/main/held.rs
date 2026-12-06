@@ -5,10 +5,15 @@
 //! there, lets the run go and waits for its end, with no wait on a clock:
 //! the gate says when the run is held, and the lock a worker keeps on its
 //! record says when the run is over.
+//!
+//! A front end attaches to such a run with `lusid runs <machine> <run>`:
+//! the tests of that hold a run the same way, and read what a front end
+//! writes while the run is held, and once it is let go.
 
 use std::{
     fs,
-    io::{BufRead, BufReader},
+    io::{BufRead, BufReader, Read},
+    path::Path,
     process::{Child, ChildStdout},
 };
 
@@ -261,7 +266,7 @@ fn a_lusid_that_leaves_a_run_in_flight_prints_the_run_s_name_and_its_worker_s_pr
         .find(|line| line.contains("left the run"))
         .unwrap_or_else(|| panic!("lusid says it left a run: {lusid}"));
     assert!(said.contains(&format!("left the run {run} of {MACHINE} in flight")));
-    assert!(said.contains(&format!("`lusid runs {MACHINE} {run}` shows it")));
+    assert!(said.contains(&format!("`lusid runs {MACHINE} {run}` follows it")));
     // The process it names is the worker's: the one that holds the record.
     let process: u32 = said
         .split("as process ")
@@ -351,4 +356,305 @@ fn a_run_an_mcp_tool_starts_is_held_at_an_event_and_let_go_gives_its_result() {
     let change_set = value(&result);
     assert!(change_set["digest"].is_string(), "{change_set}: {run}");
     assert!(!project.target().exists(), "a preview makes nothing");
+}
+
+/// The lines of the record at `record`, each as its text, with its newline.
+fn text_lines_of(record: &Path) -> Vec<String> {
+    fs::read_to_string(record)
+        .expect("read the record")
+        .split_inclusive('\n')
+        .map(str::to_owned)
+        .collect()
+}
+
+/// A front end attached to the run `run` of `project`, under `--json` and
+/// with `flags` after it: the `lusid` that follows the run, and the reader
+/// of what it writes on stdout.
+fn attach(project: &ScratchProject, run: &str, flags: &[&str]) -> (Child, BufReader<ChildStdout>) {
+    let args = [&["runs", MACHINE, run, "--json"], flags].concat();
+    let mut front_end = project.start(&args, &[]);
+    let stdout = front_end.stdout.take().expect("lusid's stdout is a pipe");
+    (front_end, BufReader::new(stdout))
+}
+
+/// Read what a front end writes as far as its first event named `event`,
+/// and return the reader with the lines read, that event's among them. So
+/// the front end is known to be attached, and to have got that far.
+fn lines_to(
+    mut stdout: BufReader<ChildStdout>,
+    event: &'static str,
+) -> (BufReader<ChildStdout>, Vec<String>) {
+    within_budget("a front end to write the event", move || {
+        let mut lines = Vec::new();
+        loop {
+            let mut line = String::new();
+            let read = stdout.read_line(&mut line).expect("read lusid's stdout");
+            assert_ne!(read, 0, "the stream ended before {event}: {lines:?}");
+            let read: Value = serde_json::from_str(&line).expect("a line is JSON");
+            lines.push(line);
+            if read["event"].get(event).is_some() {
+                return (stdout, lines);
+            }
+        }
+    })
+}
+
+/// The lines a front end writes from here to the end of its stdout.
+fn lines_to_the_end(mut stdout: BufReader<ChildStdout>) -> Vec<String> {
+    within_budget("a front end to end", move || {
+        let mut rest = String::new();
+        stdout
+            .read_to_string(&mut rest)
+            .expect("read lusid's stdout");
+        rest.split_inclusive('\n').map(str::to_owned).collect()
+    })
+}
+
+/// Whether `line` is the final event's.
+fn is_final(line: &str) -> bool {
+    let line: Value = serde_json::from_str(line).expect("a line is JSON");
+    line["event"].get("RunEnded").is_some()
+}
+
+/// A plan whose one command is not installed, and whose install fails: an
+/// apply of it starts its one operation, and ends as failed there.
+const FAILING_INSTALL_PLAN: &str = r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/command"
+    id: "fails"
+    params:
+      status: "install"
+      is_installed: "false"
+      install: "false"
+"#;
+
+#[test]
+fn a_front_end_attached_from_a_point_under_json_writes_every_event_from_it_on_and_exits_as_the_run_ended()
+ {
+    const POINT: usize = 4;
+    // A run that succeeds, and one that fails once it is let go.
+    for (fails, code) in [(false, 0), (true, 1)] {
+        let project = ScratchProject::new();
+        if fails {
+            project.write_plan(FAILING_INSTALL_PLAN);
+        } else {
+            project.write_plan(&directory_plan(&project.target()));
+        }
+        let gate = project.gate();
+        let mut lusid = project.start(
+            &["apply", MACHINE, "--yes", "--json"],
+            &[gate.hold_at(BEFORE_THE_CHANGE)],
+        );
+        let held = gate.held();
+        let (watched, run) = read_to(&mut lusid, BEFORE_THE_CHANGE);
+        let record = project.only_record_file();
+        let at_the_hold = text_lines_of(&record);
+        assert!(at_the_hold.len() > POINT, "the run is past the point");
+
+        let (front_end, stdout) = attach(&project, &run, &["--from", "4"]);
+
+        // While the run is held, the front end has what the record holds
+        // from the point on, with the version ahead of it.
+        let (stdout, mut seen) = lines_to(stdout, BEFORE_THE_CHANGE);
+        assert_eq!(seen[0], at_the_hold[0], "fails: {fails}");
+        assert_eq!(seen[1..], at_the_hold[POINT..], "fails: {fails}");
+
+        drop(held);
+        seen.extend(lines_to_the_end(stdout));
+        let front_end = wait_for(front_end);
+        wait_until_over(&record);
+
+        // Every line from the point on, in order, none missing and none
+        // twice, to the final event.
+        let whole = text_lines_of(&record);
+        assert_eq!(seen[0], whole[0], "{front_end}");
+        assert_eq!(seen[1..], whole[POINT..], "{front_end}");
+        assert!(is_final(seen.last().expect("a line")), "{front_end}");
+        // It exits as the run ended: as the lusid that started the run
+        // does, which read the worker's own exit.
+        assert_eq!(front_end.code, Some(code), "{front_end}");
+        drop(lines_to_the_end(watched));
+        let lusid = wait_for(lusid);
+        assert_eq!(lusid.code, Some(code), "{lusid}");
+    }
+}
+
+#[test]
+fn a_front_end_attached_from_the_start_writes_the_whole_stream_equal_to_the_record() {
+    let project = one_directory_project();
+    let gate = project.gate();
+    let mut lusid = project.start(
+        &["apply", MACHINE, "--yes", "--json"],
+        &[gate.hold_at(BEFORE_THE_CHANGE)],
+    );
+    let held = gate.held();
+    let (watched, run) = read_to(&mut lusid, BEFORE_THE_CHANGE);
+    let record = project.only_record_file();
+
+    // One front end under `--json`, and one that prints the plain log.
+    let (json, stdout) = attach(&project, &run, &[]);
+    let (stdout, mut seen) = lines_to(stdout, BEFORE_THE_CHANGE);
+    let plain = project.start(&["runs", MACHINE, &run], &[]);
+    assert_eq!(seen, text_lines_of(&record), "what the record holds so far");
+
+    drop(held);
+    seen.extend(lines_to_the_end(stdout));
+    let json = wait_for(json);
+    let plain = wait_for(plain);
+    wait_until_over(&record);
+
+    assert_eq!(json.code, Some(0), "{json}");
+    assert_eq!(
+        seen.concat(),
+        fs::read_to_string(&record).expect("read the record"),
+        "{json}"
+    );
+    // The plain log of the followed run ends as the run's own would.
+    assert_eq!(plain.code, Some(0), "{plain}");
+    assert_eq!(plain.stdout, "", "{plain}");
+    assert_eq!(
+        crate::harness::final_line(&plain),
+        "run succeeded: 1 change(s)",
+        "{plain}"
+    );
+    assert_finished(&project);
+    drop(lines_to_the_end(watched));
+    assert_eq!(wait_for(lusid).code, Some(0));
+}
+
+#[test]
+fn a_front_end_that_leaves_at_the_hold_and_one_that_attaches_after_it_each_see_their_events_and_the_run_finishes()
+ {
+    let project = ScratchProject::new();
+    let command_gate = project.command_gate();
+    project.write_plan(&waiting_command_plan(&command_gate, &project.target()));
+    let gate = project.gate();
+    let mut lusid = project.start(
+        &["apply", MACHINE, "--yes", "--json"],
+        &[gate.hold_at(BEFORE_THE_PROBES)],
+    );
+    let held = gate.held();
+    let (watched, run) = read_to(&mut lusid, BEFORE_THE_PROBES);
+    let record = project.only_record_file();
+
+    // The first front end reads as far as the run has got, and leaves: it
+    // is killed where it stands.
+    let (mut first, stdout) = attach(&project, &run, &[]);
+    let (stdout, first_saw) = lines_to(stdout, BEFORE_THE_PROBES);
+    first.kill().expect("kill the front end");
+    first.wait().expect("wait on the front end");
+    drop(stdout);
+
+    // The run is let go, and goes on to its command, where it waits.
+    drop(held);
+    let at_its_command = command_gate.held();
+    assert!(!project.target().exists(), "the change is not made yet");
+
+    // The second attaches from the line after the first's last.
+    let point = first_saw.len().to_string();
+    let (second, stdout) = attach(&project, &run, &["--from", &point]);
+    let (stdout, mut second_saw) = lines_to(stdout, BEFORE_THE_CHANGE);
+    drop(at_its_command);
+    second_saw.extend(lines_to_the_end(stdout));
+    let second = wait_for(second);
+    wait_until_over(&record);
+
+    // Between them they saw the whole stream: the first to its last line,
+    // the second the version and then every line after that one.
+    assert_eq!(second.code, Some(0), "{second}");
+    let whole = text_lines_of(&record);
+    assert_eq!(first_saw, whole[..first_saw.len()]);
+    assert_eq!(second_saw[0], whole[0], "{second}");
+    assert_eq!(second_saw[1..], whole[first_saw.len()..], "{second}");
+    assert!(is_final(second_saw.last().expect("a line")), "{second}");
+    assert_finished(&project);
+    drop(lines_to_the_end(watched));
+    assert_eq!(wait_for(lusid).code, Some(0));
+}
+
+#[test]
+fn two_front_ends_attached_at_once_each_write_the_whole_stream() {
+    let project = one_directory_project();
+    let gate = project.gate();
+    let mut lusid = project.start(
+        &["apply", MACHINE, "--yes", "--json"],
+        &[gate.hold_at(BEFORE_THE_CHANGE)],
+    );
+    let held = gate.held();
+    let (watched, run) = read_to(&mut lusid, BEFORE_THE_CHANGE);
+    let record = project.only_record_file();
+
+    // Both are attached while the run is held.
+    let (one, one_out) = attach(&project, &run, &[]);
+    let (other, other_out) = attach(&project, &run, &[]);
+    let (one_out, mut one_saw) = lines_to(one_out, BEFORE_THE_CHANGE);
+    let (other_out, mut other_saw) = lines_to(other_out, BEFORE_THE_CHANGE);
+
+    drop(held);
+    one_saw.extend(lines_to_the_end(one_out));
+    other_saw.extend(lines_to_the_end(other_out));
+    let (one, other) = (wait_for(one), wait_for(other));
+    wait_until_over(&record);
+
+    let whole = fs::read_to_string(&record).expect("read the record");
+    for (front_end, saw) in [(one, one_saw), (other, other_saw)] {
+        assert_eq!(front_end.code, Some(0), "{front_end}");
+        assert_eq!(saw.concat(), whole, "{front_end}");
+    }
+    // Neither changed the run.
+    assert_finished(&project);
+    drop(lines_to_the_end(watched));
+    assert_eq!(wait_for(lusid).code, Some(0));
+}
+
+#[test]
+fn a_lusid_that_leaves_a_run_in_flight_prints_the_command_that_follows_it() {
+    let project = one_directory_project();
+    let gate = project.gate();
+    let mut lusid = project.start(
+        &["apply", MACHINE, "--yes", "--json"],
+        &[gate.hold_at(BEFORE_THE_CHANGE)],
+    );
+    let held = gate.held();
+    let (_stdout, run) = read_to(&mut lusid, BEFORE_THE_CHANGE);
+    let pid = Pid::from_raw(lusid.id().try_into().expect("a process id"));
+    nix::sys::signal::kill(pid, Signal::SIGTERM).expect("signal lusid");
+    let lusid = wait_for(lusid);
+    assert_eq!(lusid.code, Some(6), "{lusid}");
+
+    // The line names the run, and beside it the command to see it again.
+    let said = lusid
+        .stderr
+        .lines()
+        .find(|line| line.contains(&format!("left the run {run}")))
+        .unwrap_or_else(|| panic!("lusid says it left the run: {lusid}"));
+    let command = said
+        .split('`')
+        .nth(1)
+        .unwrap_or_else(|| panic!("the line holds a command: {said}"));
+    assert_eq!(command, format!("lusid runs {MACHINE} {run}"));
+
+    // The command as printed, given to the `lusid` under test, follows the
+    // run: it shows what the run has written while the run is held, and
+    // goes on to the run's end. `--json` is added for the test to read it.
+    let words: Vec<&str> = command.split(' ').skip(1).chain(["--json"]).collect();
+    let mut front_end = project.start(&words, &[]);
+    let stdout = BufReader::new(front_end.stdout.take().expect("lusid's stdout is a pipe"));
+    let (stdout, mut seen) = lines_to(stdout, BEFORE_THE_CHANGE);
+    assert_eq!(front_end.try_wait().expect("ask after lusid"), None);
+    let record = project.only_record_file();
+
+    drop(held);
+    seen.extend(lines_to_the_end(stdout));
+    let front_end = wait_for(front_end);
+    wait_until_over(&record);
+
+    assert_eq!(front_end.code, Some(0), "{front_end}");
+    assert_eq!(
+        seen.concat(),
+        fs::read_to_string(&record).expect("read the record")
+    );
+    assert_finished(&project);
 }

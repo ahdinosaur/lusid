@@ -136,7 +136,7 @@ impl fmt::Display for LeftRun {
             None => write!(f, ": it goes on with nobody watching")?,
         }
         match run {
-            Some(run) => write!(f, ". `lusid runs {machine_id} {run}` shows it."),
+            Some(run) => write!(f, ". `lusid runs {machine_id} {run}` follows it."),
             None => write!(f, ". `lusid runs {machine_id}` lists it."),
         }
     }
@@ -419,7 +419,7 @@ mod tests {
             format!(
                 "left the run {RUN} of web in flight (the terminal UI was left): it goes on with \
                  nobody watching, as process 4242, and a signal to that process stops it. `lusid \
-                 runs web {RUN}` shows it."
+                 runs web {RUN}` follows it."
             )
         );
         assert_eq!(

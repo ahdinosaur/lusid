@@ -4,15 +4,22 @@
 //!
 //! What they hold with it: a run that was told to carry on goes to its end
 //! once nobody reads its stdout, a listing tells a run in flight from one
-//! that was killed with no worker's exit to read, and an apply does not
-//! begin while an apply is in flight.
+//! that was killed with no worker's exit to read, an apply does not begin
+//! while an apply is in flight, and a read that follows a run in flight
+//! writes each line as the run writes it, to the run's end.
 
-use std::{fs, path::Path};
+use std::{
+    fs,
+    io::{BufRead, BufReader, Read},
+    path::Path,
+    process::ChildStdout,
+};
 
 use serde_json::{Value, json};
 
 use crate::harness::{
-    Gate, Scratch, read_with, records, records_dir, start_worker, wait_for, wait_until_over,
+    Gate, Scratch, read_with, records, records_dir, start_read, start_worker, wait_for,
+    wait_until_over, within_budget,
 };
 
 /// The event the tests here hold a run at: an apply has found its change
@@ -273,4 +280,117 @@ fn a_hold_that_does_not_read_starts_no_run() {
         !records_dir(scratch.dir.path()).exists(),
         "no record is kept"
     );
+}
+
+/// Read `count` lines of what a follow writes, and return them with the
+/// reader. Panics where the follow ends before it has written them.
+fn next_lines(
+    mut followed: BufReader<ChildStdout>,
+    count: usize,
+) -> (BufReader<ChildStdout>, Vec<String>) {
+    within_budget("a follow to write its lines", move || {
+        let lines = (0..count)
+            .map(|_| {
+                let mut line = String::new();
+                let read = followed.read_line(&mut line).expect("read the follow");
+                assert_ne!(read, 0, "the follow ended before its line {count}");
+                line
+            })
+            .collect();
+        (followed, lines)
+    })
+}
+
+/// What a follow writes from here to its end.
+fn the_rest(mut followed: BufReader<ChildStdout>) -> String {
+    within_budget("a follow to end", move || {
+        let mut rest = String::new();
+        followed.read_to_string(&mut rest).expect("read the follow");
+        rest
+    })
+}
+
+#[test]
+fn a_follow_of_a_held_run_from_a_point_writes_the_version_then_each_line_from_the_point_as_it_comes_and_ends_with_the_final_event()
+ {
+    const POINT: usize = 3;
+    let scratch = Scratch::new();
+    let gate = Gate::new(scratch.dir.path());
+    let plan = one_directory_plan(&scratch.target());
+    let worker = start_worker(
+        scratch.dir.path(),
+        &plan,
+        &["--yes"],
+        &[gate.hold_at(BEFORE_THE_CHANGE)],
+    );
+    let held = gate.held();
+    let (name, at_the_hold) = records(scratch.dir.path()).remove(0);
+    let at_the_hold: Vec<&str> = at_the_hold.split_inclusive('\n').collect();
+    assert!(at_the_hold.len() > POINT, "the run is past the point");
+
+    let mut follow = start_read(
+        scratch.dir.path(),
+        &["--show-run", &name, "--follow", "--from", "3"],
+    );
+    let followed = BufReader::new(follow.stdout.take().expect("the follow's stdout is a pipe"));
+
+    // While the run is held, the follow has written what the record holds
+    // from the point, with the version ahead of it, and has not ended.
+    let (followed, seen) = next_lines(followed, 1 + at_the_hold.len() - POINT);
+    assert_eq!(seen[0], at_the_hold[0]);
+    assert_eq!(seen[1..], at_the_hold[POINT..]);
+    assert_eq!(follow.try_wait().expect("ask after the follow"), None);
+
+    drop(held);
+    let rest = the_rest(followed);
+    let (code, _, stderr) = wait_for(follow);
+    assert_eq!(code, Some(0), "{stderr}");
+    let (code, stdout, stderr) = wait_for(worker);
+    assert_eq!(code, Some(0), "{stdout}\n{stderr}");
+
+    // Every line from the point on, none missing and none twice, to the
+    // final event.
+    let (_, record) = records(scratch.dir.path()).remove(0);
+    let record: Vec<&str> = record.split_inclusive('\n').collect();
+    assert_eq!(
+        format!("{}{rest}", seen.concat()),
+        format!("{}{}", record[0], record[POINT..].concat())
+    );
+    assert_eq!(
+        events_of(&rest).pop(),
+        Some(json!({ "RunEnded": { "Succeeded": { "had_changes": true } } }))
+    );
+}
+
+#[test]
+fn a_follow_of_a_run_that_is_killed_where_it_is_held_returns_with_the_lines_the_record_holds() {
+    let scratch = Scratch::new();
+    let gate = Gate::new(scratch.dir.path());
+    let plan = one_directory_plan(&scratch.target());
+    let mut worker = start_worker(
+        scratch.dir.path(),
+        &plan,
+        &["--yes"],
+        &[gate.hold_at(BEFORE_THE_CHANGE)],
+    );
+    let held = gate.held();
+    let (name, at_the_hold) = records(scratch.dir.path()).remove(0);
+    let mut follow = start_read(scratch.dir.path(), &["--show-run", &name, "--follow"]);
+    let followed = BufReader::new(follow.stdout.take().expect("the follow's stdout is a pipe"));
+    let (followed, seen) = next_lines(followed, at_the_hold.lines().count());
+
+    // The run is killed outright, where it stands.
+    worker.kill().expect("kill the worker");
+    worker.wait().expect("wait on the worker");
+    drop(held);
+
+    // The follow returns: the run is over, and its record holds no more.
+    let rest = the_rest(followed);
+    let (code, _, stderr) = wait_for(follow);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(format!("{}{rest}", seen.concat()), at_the_hold);
+    let last = events_of(&at_the_hold)
+        .pop()
+        .expect("the record holds a line");
+    assert_eq!(last, json!({ BEFORE_THE_CHANGE: { "index": [0, 0] } }));
 }

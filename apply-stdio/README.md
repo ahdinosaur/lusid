@@ -65,10 +65,47 @@ it. It refuses, with a [`StreamError`](src/reader.rs):
 | `UnknownVersion` | Opens with a version other than `STREAM_VERSION`. The error names both. |
 | `NoVersion` | Has a first line that is not a version. |
 | `NotAnEvent` | Has a line that is not an event of this version, its first line's envelope included. |
+| `OutOfSequence` | Has a line whose `seq` is not the next: a line is missing before it, or it came twice. The error names the number that comes next and the number the line carries. |
 | `NoFinalEvent` | Ended before `RunEnded`. An empty stream is one of these. |
 
-A blank line is skipped. The reader does not check the sequence numbers:
-what a consumer does about a missing number is not decided.
+A blank line is skipped. A refused line moves nothing: the reader still
+waits for the line it named.
+
+Once it has read the final event, `ending` gives how the run ended. A
+front end that did not start the worker exits with
+[`RunEnding::exit_code`](src/lib.rs) of it, the code the worker itself
+exits with for that ending. `lusid-apply` holds the two equal: by a test,
+for each error the test can build, and by an assertion in every run of a
+debug build.
+
+### From a point
+
+A consumer that has the lines before some line reads on from that one,
+with `StreamReader::from_point(seq)`. The stream it is handed is the
+record's first line, the version, and then the line whose `seq` is the
+point and every line after it:
+
+```json
+{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":18}}}
+{"seq":7,"at":"2026-12-06T02:36:43.151Z","event":{"ResourceStatesNodeStart":{"atom":"apt:curl"}}}
+{"seq":8,"at":"2026-12-06T02:36:43.160Z","event":{"ResourceStatesNodeComplete":{"atom":"apt:curl","state":"..."}}}
+```
+
+- The version is always given, and is always line 0. So a reader at a
+  point checks the version before it reads on, as one from the start
+  does, and refuses a version it does not know. Records outlive an
+  upgrade of lusid, so the version of a record is not known until its
+  first line is read.
+- After the version the reader waits for the line at the point, and
+  refuses any other as `OutOfSequence`. From there it holds the numbers
+  as it does from the start.
+- The points 0 and 1 are the stream from its start.
+- [`AppView`](#appview) is folded from the start of a stream. A consumer
+  that draws a view reads from the start, and a point is for one that
+  keeps the events it has read.
+
+`lusid-apply --show-run <run> --from <seq>` writes such a stream, and
+`lusid runs <machine> <run> --json --from <seq>` passes it on.
 
 ## The listing of runs
 

@@ -62,7 +62,7 @@ use std::{
 use clap::{Args, Parser, Subcommand};
 use comfy_table::Table;
 use lusid_apply::Read;
-use lusid_apply_stdio::{AppUpdate, ChangeSet, ListedRun, RunName, Runs, StreamError};
+use lusid_apply_stdio::{AppUpdate, ChangeSet, ListedRun, RunEnding, RunName, Runs};
 use lusid_cmd::CommandError;
 use lusid_ctx::{Context, ContextError};
 use lusid_machine::Remote;
@@ -92,8 +92,8 @@ use crate::reach::{
     staged_secrets, start_here, way_in,
 };
 use crate::tui::{
-    Screen, TuiError, collect, is_tty_stdout, keep, listed_ending, pass_through, plain,
-    plain_of_record, preview_then_apply, tui,
+    Screen, TuiError, collect, is_tty_stdout, keep, listed_ending, pass_record_through,
+    pass_through, plain, plain_of_record, preview_then_apply, tui,
 };
 use crate::worker::WorkerFailure;
 
@@ -328,7 +328,8 @@ pub enum Cmd {
         #[command(flatten)]
         output: OutputArgs,
     },
-    /// List the runs a machine keeps a record of, or show one of them.
+    /// List the runs a machine keeps a record of, or follow one of them
+    /// to its end.
     ///
     /// The machine is reached as its entry in `lusid.toml` says. With
     /// --dev the records are those of its dev VM. Reaching either stages
@@ -338,16 +339,22 @@ pub enum Cmd {
     /// With no RUN, every run a record is kept of is listed on stdout,
     /// newest first: its name, what it was, when it began and how it
     /// ended. A run whose record holds no final event has not ended: the
-    /// listing says whether it is in flight, or did not end. With a RUN,
-    /// that run is shown from its record as its live run was: the plain
-    /// log on stderr, or under --json the record's lines on stdout. Exits
-    /// 0 once what was asked for is read, whatever became of the run that
-    /// is shown.
+    /// listing says whether it is in flight, or did not end. Exits 0 once
+    /// the listing is printed.
+    ///
+    /// With a RUN, that run is shown from its record as its live run was:
+    /// the plain log on stderr, or under --json the record's lines on
+    /// stdout. A run in flight is followed: what its record holds is
+    /// shown, then each event as the run writes it, to the final event.
+    /// Any number of these may follow one run, and none changes it. Exits
+    /// as the run ended, with the code its worker exited with, which an
+    /// `apply` or a `preview` that stays to the end gives too, and 1 for a
+    /// run that is over with no final event.
     Runs {
         #[command(flatten)]
         machine: MachineArgs,
 
-        /// The run to show, by its name, as the listing gives it:
+        /// The run to follow, by its name, as the listing gives it:
         /// `20261206-023643-123-apply`. No other text is a name.
         #[arg(value_name = "RUN")]
         run: Option<RunName>,
@@ -357,6 +364,16 @@ pub enum Cmd {
         /// wrote them, and nothing else there.
         #[arg(long = "json")]
         json: bool,
+
+        /// Start at the line whose sequence number is SEQ, for a reader
+        /// that has the lines before it: every line from that one on is
+        /// written, none missing and none twice.
+        ///
+        /// The stream's first line, the version, is written ahead of it,
+        /// so a reader checks the version before it reads on. Takes a RUN
+        /// and --json: the plain log is made of the stream from its start.
+        #[arg(long = "from", value_name = "SEQ", requires = "run", requires = "json")]
+        from: Option<u64>,
     },
     /// Open a shell on a machine.
     ///
@@ -514,6 +531,28 @@ pub enum AppError {
     #[error("machine {machine_id:?} keeps no record of the run {run}")]
     NoRecord { machine_id: String, run: RunName },
 
+    /// `runs` followed a run to its final event, which says the run did
+    /// not succeed. `code` is what a worker exits with for that ending,
+    /// and so what `lusid` exits with: the read itself went well.
+    #[error(
+        "the run {run} of machine {machine_id:?} did not succeed, so lusid exits as that \
+         run's worker did, with {code}"
+    )]
+    RunDidNotSucceed {
+        machine_id: String,
+        run: RunName,
+        code: i32,
+    },
+
+    /// `runs` followed a run to the end of its record, which holds no
+    /// final event, and no worker holds the record: the run was killed, or
+    /// could not write its record to the end.
+    #[error(
+        "the run {run} of machine {machine_id:?} did not end: its record holds no final \
+         event, and no worker holds it"
+    )]
+    RunDidNotEnd { machine_id: String, run: RunName },
+
     /// What the worker wrote for `runs` is no listing of this version:
     /// the worker and this `lusid` are of two builds.
     #[error("what the worker wrote is no listing of the machine's runs: {0}")]
@@ -623,9 +662,11 @@ impl AppError {
     /// `WorkerFailure::exit_code`, a file that was read and holds no change
     /// set an apply can take gives the worker's code for a change set it
     /// refused, a preview that got no yes gives the worker's code for an
-    /// abort, a run left in flight gives a code no worker exits with, and
-    /// every other error gives 1. A file that could not be read is one of
-    /// those: no fresh preview mends a path that names nothing.
+    /// abort, a run left in flight gives a code no worker exits with, a
+    /// run that was followed to an ending that is no success gives the
+    /// worker's code for that ending, and every other error gives 1. A
+    /// file that could not be read is one of those: no fresh preview mends
+    /// a path that names nothing.
     pub fn exit_code(&self) -> i32 {
         match self {
             AppError::Tui(TuiError::Worker(failure)) => failure.exit_code(),
@@ -638,6 +679,7 @@ impl AppError {
             } => EXIT_CHANGE_SET_NOT_APPLIED,
             AppError::NotApproved => EXIT_NOT_APPROVED,
             AppError::LeftRun(_) => EXIT_LEFT_RUN,
+            AppError::RunDidNotSucceed { code, .. } => *code,
             _ => 1,
         }
     }
@@ -668,14 +710,26 @@ enum Renderer<'events, Out> {
     /// Print a digest on stderr, a line per event.
     Plain,
 
-    /// Print the digest of a run's record, read back: as `Plain` does, but
-    /// that a record with no final event is no failed run. Its run has not
-    /// ended, and the digest's last line says so.
-    PlainOfRecord,
+    /// Print the digest of a run's record, read back, and of each line
+    /// its run writes meanwhile where the worker follows it: as `Plain`
+    /// does, but that a record with no final event is no failed read. Its
+    /// run did not end, and the digest's last line says so. How the run
+    /// ended is handed back: the final event's word, or `None`.
+    PlainOfRecord(&'events mut Option<RunEnding>),
 
     /// Pass the stream on as it is to `Out`: stdout, or a test's stand-in
     /// for it.
     Json(Out),
+
+    /// Pass the lines of a run's record on to `out`, as `Json` does a live
+    /// stream, from the line that carries the number `from`, with the
+    /// version ahead of it. A record with no final event is no failed
+    /// read, and how the run ended is handed back as `PlainOfRecord` does.
+    JsonOfRecord {
+        out: Out,
+        from: u64,
+        ended: &'events mut Option<RunEnding>,
+    },
 
     /// Hand each event to a caller that reads the run itself, as an MCP
     /// tool does, and say no to an epoch that asks to be applied. Nothing
@@ -786,9 +840,24 @@ pub async fn run(cli: Cli, config: Config) -> Result<(), AppError> {
                 }
             }
         }
-        Cmd::Runs { machine, run, json } => {
+        Cmd::Runs {
+            machine,
+            run,
+            json,
+            from,
+        } => {
             let way = machine.way_in(&config)?;
-            cmd_runs(way, config, machine.machine_id, secrets_dir, run, json).await
+            let from = from.unwrap_or(0);
+            cmd_runs(
+                way,
+                config,
+                machine.machine_id,
+                secrets_dir,
+                run,
+                json,
+                from,
+            )
+            .await
         }
         Cmd::Ssh { machine } => {
             let way = machine.way_in(&config)?;
@@ -1049,12 +1118,15 @@ async fn cmd_secrets(
 
 /// `runs <machine>`, and `runs <machine> <run>`: start the worker of the
 /// machine `machine_id` names in its reading mode, by `way`, and print the
-/// listing of its runs, or show the run `run` from its record.
+/// listing of its runs, or follow the run `run` through its record, to its
+/// end: from the line that carries the number `from`, which is 0 but under
+/// `--json`.
 ///
-/// The read is what succeeds or fails here: a run that failed is listed
-/// and shown as one, and a record with no final event is a run that has
-/// not ended, with exit code 0 for each. A run the machine keeps no record
-/// of is refused by its name.
+/// A listing succeeds or fails by the read. A run that is followed is
+/// another thing: the command exits as that run ended
+/// ([`as_the_run_ended`]), so that coming back to a run says what staying
+/// with it would have. A run the machine keeps no record of is refused by
+/// its name.
 async fn cmd_runs(
     way: WayIn,
     config: Config,
@@ -1062,6 +1134,7 @@ async fn cmd_runs(
     secrets_dir: PathBuf,
     run: Option<RunName>,
     json: bool,
+    from: u64,
 ) -> Result<(), AppError> {
     match run {
         None => {
@@ -1078,28 +1151,57 @@ async fn cmd_runs(
             write_stdout_line(&out)
         }
         Some(run) => {
+            let mut ended = None;
             let renderer = if json {
-                Renderer::Json(tokio::io::stdout())
+                Renderer::JsonOfRecord {
+                    out: tokio::io::stdout(),
+                    from,
+                    ended: &mut ended,
+                }
             } else {
-                Renderer::PlainOfRecord
+                Renderer::PlainOfRecord(&mut ended)
             };
-            let mode = Mode::Runs(Read::Show(run.clone()));
+            let mode = Mode::Runs(Read::Show {
+                run: run.clone(),
+                from,
+                follow: true,
+            });
             let id = machine_id.clone();
-            let shown = cmd_run(way, config, id, secrets_dir, None, mode, renderer).await;
-            match shown {
+            let followed = cmd_run(way, config, id, secrets_dir, None, mode, renderer).await;
+            match followed {
                 Err(AppError::Tui(TuiError::Worker(WorkerFailure::Exited {
                     code: EXIT_NO_RECORD,
                 }))) => Err(AppError::NoRecord { machine_id, run }),
-                // Under `--json` the lines the record holds are on stdout,
-                // and no line is added there: the run has not ended, which
-                // is no failure of the read.
-                Err(AppError::Tui(TuiError::Stream(StreamError::NoFinalEvent))) => {
-                    tracing::info!(%run, "the run has not ended: its record holds no final event");
-                    Ok(())
-                }
-                shown => shown,
+                Err(error) => Err(error),
+                Ok(()) => as_the_run_ended(machine_id, run, ended),
             }
         }
+    }
+}
+
+/// What following the run `run` of `machine_id` to the end of its record
+/// comes to, where `ended` is its final event's word, and `None` for a
+/// record that holds none: `Ok` for a run that succeeded, and else the
+/// error whose exit code is the one that run's worker exited with
+/// ([`RunEnding::exit_code`]). A front end that did not start the worker
+/// has no exit of it to read, and the final event says the same.
+///
+/// A record with no final event, read to its end by a worker that followed
+/// the run, is a run that did not end: the worker returns only once the
+/// run is over.
+fn as_the_run_ended(
+    machine_id: String,
+    run: RunName,
+    ended: Option<RunEnding>,
+) -> Result<(), AppError> {
+    match ended.map(|ending| ending.exit_code()) {
+        Some(0) => Ok(()),
+        Some(code) => Err(AppError::RunDidNotSucceed {
+            machine_id,
+            run,
+            code,
+        }),
+        None => Err(AppError::RunDidNotEnd { machine_id, run }),
     }
 }
 
@@ -1390,9 +1492,17 @@ where
             tui(screen, subcommand, stdin, stdout, stderr, wait).await
         }
         Renderer::Plain => plain(stdin, stdout, stderr, wait).await,
-        Renderer::PlainOfRecord => plain_of_record(stdin, stdout, stderr, wait).await,
+        Renderer::PlainOfRecord(ended) => {
+            *ended = plain_of_record(stdin, stdout, stderr, wait).await?;
+            Ok(())
+        }
         Renderer::Json(out) => {
             pass_through(stdin, stdout, stderr, wait, out, tokio::io::stderr()).await
+        }
+        Renderer::JsonOfRecord { out, from, ended } => {
+            let err = tokio::io::stderr();
+            *ended = pass_record_through(stdin, stdout, stderr, wait, out, err, from).await?;
+            Ok(())
         }
         Renderer::Events(events) => {
             collect(stdin, stdout, stderr, wait, events, tokio::io::stderr()).await
@@ -2472,7 +2582,8 @@ mod tests {
             Renderer::Json(_) => "json",
             // No flag picks these: a caller inside `lusid` asks for each.
             Renderer::Events(_) => "events",
-            Renderer::PlainOfRecord => "plain of a record",
+            Renderer::PlainOfRecord(_) => "plain of a record",
+            Renderer::JsonOfRecord { .. } => "json of a record",
             Renderer::Kept(_) => "kept",
         }
     }
@@ -3511,12 +3622,21 @@ setup: (params, system) =>
             .expect("the test's name is one")
     }
 
-    /// The two reads of a machine's records, each with the worker's
-    /// arguments for it after the log level.
-    fn reads() -> [(Read, String); 2] {
+    /// The reads of a machine's records, each with the worker's arguments
+    /// for it after the log level: the listing, one run's record, that run
+    /// followed, and followed from a point.
+    fn reads() -> [(Read, String); 4] {
+        let show = |from, follow| Read::Show {
+            run: run_name(),
+            from,
+            follow,
+        };
+        let shown = format!("--show-run {}", run_name());
         [
             (Read::List, "--list-runs".to_owned()),
-            (Read::Show(run_name()), format!("--show-run {}", run_name())),
+            (show(0, false), shown.clone()),
+            (show(0, true), format!("{shown} --follow")),
+            (show(7, true), format!("{shown} --follow --from 7")),
         ]
     }
 
@@ -3622,6 +3742,186 @@ setup: (params, system) =>
                 );
                 assert_eq!(kept, LISTING.as_bytes(), "{user}, {reading}");
             }
+        }
+    }
+
+    /// The lines a worker that follows a run from the line 3 writes: the
+    /// version, then that line and each after it, to the final event.
+    fn followed_from_3() -> String {
+        format!(
+            "{}\n\
+             {{\"seq\":3,\"at\":\"2026-12-06T02:36:43Z\",\"event\":{{\"ResourcesStart\":{{}}}}}}\n\
+             {{\"seq\":4,\"at\":\"2026-12-06T02:36:43Z\",\"event\":{{\"RunEnded\":{{\"Aborted\":{{\"resource_epoch\":0}}}}}}}}\n",
+            version_line(STREAM_VERSION)
+        )
+    }
+
+    /// Follow a run by `way` under `--json` from the line 3, and return
+    /// what was passed on and how the run is said to have ended. Fails the
+    /// test where the follow hangs.
+    async fn followed_by<W: Way>(way: W, label: &str) -> (String, Option<RunEnding>) {
+        let mut written = Vec::new();
+        let mut ended = None;
+        let renderer = Renderer::JsonOfRecord {
+            out: &mut written,
+            from: 3,
+            ended: &mut ended,
+        };
+        tokio::time::timeout(STAND_IN_BUDGET, run_worker(way, label, renderer))
+            .await
+            .expect("the stand-in worker ended")
+            .expect("the stand-in worker ended cleanly");
+        (String::from_utf8(written).unwrap(), ended)
+    }
+
+    #[tokio::test]
+    async fn the_dev_and_the_remote_way_follow_a_run_through_the_worker_s_reading_mode_and_stage_no_plan_directory_and_no_secrets()
+     {
+        let followed = followed_from_3();
+        let aborted = Some(RunEnding::Aborted { resource_epoch: 0 });
+        let job = Job {
+            mode: Mode::Runs(Read::Show {
+                run: run_name(),
+                from: 3,
+                follow: true,
+            }),
+            ..job()
+        };
+        let reading = format!("--log info --show-run {} --follow --from 3", run_name());
+
+        // The dev way puts the worker and starts it in its reading mode,
+        // and puts no plan directory, no key and no secrets.
+        let session = StandIn::new(&followed, WorkerEnd::Channel(Some(0)));
+        let steps = session.steps();
+        let way = DevWay {
+            secrets: no_secrets_are_asked_for(),
+            ..dev_way(session, job.clone(), None)
+        };
+        let (written, ended) = followed_by(way, "runs web --dev").await;
+        assert_eq!(
+            steps.taken(),
+            [
+                "run cloud-init status --wait".to_owned(),
+                DEV_PUTS_THE_WORKER[0].to_owned(),
+                DEV_PUTS_THE_WORKER[1].to_owned(),
+                format!("start /home/debian/lusid-apply {reading}"),
+                "the worker ended".to_owned(),
+                "close".to_owned(),
+            ]
+        );
+        // Every line the worker wrote is passed on, and the final event
+        // says how the run ended.
+        assert_eq!(written, followed);
+        assert_eq!(ended, aborted);
+
+        // So does the remote way, which clears no secrets directory, before
+        // the start or after it.
+        let session = StandIn::new(&followed, WorkerEnd::Channel(Some(0)));
+        let steps = session.steps();
+        let remote = remote_as("root");
+        let way = RemoteWay {
+            identity_given: true,
+            secrets: no_secrets_are_asked_for(),
+            ..remote_way(session, job, &remote, Vec::new())
+        };
+        let (written, ended) = followed_by(way, "runs web").await;
+        assert_eq!(
+            steps.taken(),
+            [
+                BOOTSTRAP_AS_ROOT.to_owned(),
+                ROOT_PUTS_THE_WORKER[0].to_owned(),
+                ROOT_PUTS_THE_WORKER[1].to_owned(),
+                format!("start /var/lib/lusid/lusid-apply {reading}"),
+                "the worker ended".to_owned(),
+                "close".to_owned(),
+            ]
+        );
+        assert_eq!(written, followed);
+        assert_eq!(ended, aborted);
+    }
+
+    #[test]
+    fn a_run_that_is_followed_exits_as_it_ended_and_one_with_no_final_event_exits_1_as_a_run_that_did_not_end()
+     {
+        let followed = |ended| as_the_run_ended("web".to_owned(), run_name(), ended);
+        let failed = |kind| RunEnding::Failed {
+            error: lusid_apply_stdio::RunError {
+                kind,
+                message: "it broke".to_owned(),
+            },
+        };
+
+        for had_changes in [true, false] {
+            assert!(followed(Some(RunEnding::Succeeded { had_changes })).is_ok());
+        }
+        // Each ending that is no success exits as its worker did.
+        let cases = [
+            (failed(lusid_apply_stdio::RunErrorKind::Dependencies), 1),
+            (failed(lusid_apply_stdio::RunErrorKind::Environment), 2),
+            (failed(lusid_apply_stdio::RunErrorKind::ChangeSet), 3),
+            (
+                RunEnding::NeedsApproval {
+                    resource_epoch: 0,
+                    differences: Vec::new(),
+                },
+                4,
+            ),
+            (RunEnding::Aborted { resource_epoch: 0 }, 130),
+        ];
+        for (ending, code) in cases {
+            let error = followed(Some(ending.clone())).unwrap_err();
+            assert!(
+                matches!(&error, AppError::RunDidNotSucceed { code: said, .. } if *said == code),
+                "{ending:?}: {error:?}"
+            );
+            assert_eq!(error.exit_code(), code, "{ending:?}");
+        }
+
+        let error = followed(None).unwrap_err();
+        assert!(matches!(error, AppError::RunDidNotEnd { .. }), "{error:?}");
+        assert_eq!(error.exit_code(), 1);
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "the run {} of machine \"web\" did not end: its record holds no final event, \
+                 and no worker holds it",
+                run_name()
+            )
+        );
+    }
+
+    #[test]
+    fn runs_takes_a_point_only_with_a_run_and_under_json() {
+        let runs =
+            |words: &[&str]| Cli::try_parse_from([&["lusid", "runs", "web"], words].concat());
+        let run = run_name().to_string();
+
+        let read = runs(&[&run, "--json", "--from", "7"]).expect("the line reads");
+        let Cmd::Runs { from, json, .. } = read.command else {
+            panic!("a runs");
+        };
+        assert_eq!((from, json), (Some(7), true));
+
+        // The plain log is made of the stream from its start, and a
+        // listing has no line to start at.
+        for words in [
+            &[&run, "--from", "7"][..],
+            &["--json", "--from", "7"],
+            &["--from", "7"],
+        ] {
+            let refused = runs(words).expect_err("the line is refused");
+            assert_eq!(
+                refused.kind(),
+                clap::error::ErrorKind::MissingRequiredArgument,
+                "{words:?}"
+            );
+        }
+        // A point is a number, and no other text.
+        for point in ["-1", "seven", ""] {
+            assert!(
+                runs(&[&run, "--json", "--from", point]).is_err(),
+                "{point:?}"
+            );
         }
     }
 

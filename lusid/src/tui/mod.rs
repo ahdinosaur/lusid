@@ -49,7 +49,7 @@ mod pass_through;
 mod plain;
 
 pub use collect::{collect, keep};
-pub use pass_through::pass_through;
+pub use pass_through::{pass_record_through, pass_through};
 pub(crate) use plain::listed_ending;
 pub use plain::{plain, plain_of_record};
 

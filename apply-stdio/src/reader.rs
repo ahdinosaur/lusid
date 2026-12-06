@@ -1,15 +1,20 @@
 //! The consumer's reader of the stream: one line in, one event out. It
-//! holds a stream to two rules: it opens with the version this crate knows,
-//! and it ends with the final event.
+//! holds a stream to three rules: it opens with the version this crate
+//! knows, its lines carry their numbers in order with none missing, and it
+//! ends with the final event.
 //!
 //! Every consumer in `lusid` reads through [`StreamReader`]: the TUI, the
 //! plain log, the pass-through of `--json`, and the reader of a run an MCP
 //! tool starts.
+//!
+//! A reader may start at a point: a sequence number, for one that has the
+//! lines before it ([`StreamReader::from_point`]). It is still given the
+//! version first.
 
 use serde::Deserialize;
 use thiserror::Error;
 
-use crate::{AppUpdate, STREAM_VERSION, Sequenced};
+use crate::{AppUpdate, RunEnding, STREAM_VERSION, Sequenced};
 
 /// How much of a first line that is no version a [`StreamError::NoVersion`]
 /// quotes. A line can hold a whole plan tree.
@@ -38,6 +43,15 @@ pub enum StreamError {
     #[error("a line of the worker's stream is no event: {0}")]
     NotAnEvent(#[source] serde_json::Error),
 
+    /// A line does not carry the number that comes next: one is missing
+    /// before it, or it is a line the reader has had. `expected` is the
+    /// number that comes next, and `read` the one the line carries.
+    #[error(
+        "a line of the worker's stream is out of sequence: it carries the number {read}, where \
+         the number {expected} comes next"
+    )]
+    OutOfSequence { expected: u64, read: u64 },
+
     /// The stream ended before its final event: the worker could not write
     /// one, as when it panics or is killed. An empty stream is one of these.
     #[error("the worker's stream ended with no final event")]
@@ -59,18 +73,50 @@ enum OpeningEvent {
 
 /// Reads one run's stream, a line at a time, in order.
 ///
-/// It does not hold the sequence numbers to their rule: a line is read
-/// whatever its number.
-#[derive(Debug, Default)]
+/// It holds the lines to their sequence numbers: each carries the number
+/// after the one before it, so a reader that has read to a line has every
+/// line up to it, and none twice.
+#[derive(Debug)]
 pub struct StreamReader {
     opened: bool,
-    ended: bool,
+
+    /// The number the line after the version carries: 1 for a stream read
+    /// from its start.
+    after_the_version: u64,
+
+    /// The number the next line carries.
+    next: u64,
+
+    /// How the run ended, once the final event was read.
+    ending: Option<RunEnding>,
+}
+
+impl Default for StreamReader {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl StreamReader {
     /// A reader for one stream, before its first line.
     pub fn new() -> Self {
-        Self::default()
+        Self::from_point(0)
+    }
+
+    /// A reader for one stream from the line that carries the number
+    /// `point` on, for a consumer that has the lines before it.
+    ///
+    /// Such a stream still opens with the version, which is line 0: the
+    /// line a reader checks before it reads any other. The line at `point`
+    /// follows it, and every line after that. So a stream from the point 0
+    /// or 1 is the stream from its start.
+    pub fn from_point(point: u64) -> Self {
+        Self {
+            opened: false,
+            after_the_version: point.max(1),
+            next: 0,
+            ending: None,
+        }
     }
 
     /// Read `line`, with or without its newline. Returns the event it
@@ -100,23 +146,39 @@ impl StreamReader {
                     known: STREAM_VERSION,
                 });
             }
-            self.opened = true;
         }
         let sequenced: Sequenced = serde_json::from_slice(line).map_err(StreamError::NotAnEvent)?;
-        if matches!(sequenced.event, AppUpdate::RunEnded(_)) {
-            self.ended = true;
+        if sequenced.seq != self.next {
+            return Err(StreamError::OutOfSequence {
+                expected: self.next,
+                read: sequenced.seq,
+            });
+        }
+        self.next = if self.opened {
+            sequenced.seq + 1
+        } else {
+            self.after_the_version
+        };
+        self.opened = true;
+        if let AppUpdate::RunEnded(ending) = &sequenced.event {
+            self.ending = Some(ending.clone());
         }
         Ok(Some(sequenced))
+    }
+
+    /// How the run ended, once the final event was read, and `None` until
+    /// then.
+    pub fn ending(&self) -> Option<&RunEnding> {
+        self.ending.as_ref()
     }
 
     /// Call once the stream has ended: `Ok` when the final event was read,
     /// and else the refusal. A stream that ended without one is a failed
     /// run, whatever its worker's exit status says.
     pub fn end(&self) -> Result<(), StreamError> {
-        if self.ended {
-            Ok(())
-        } else {
-            Err(StreamError::NoFinalEvent)
+        match self.ending {
+            Some(_) => Ok(()),
+            None => Err(StreamError::NoFinalEvent),
         }
     }
 }
@@ -138,7 +200,6 @@ fn quoted(line: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::RunEnding;
 
     /// A version line as this crate's worker writes it.
     fn version_line(version: u32) -> String {
@@ -322,6 +383,165 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "the worker's stream ended with no final event"
+        );
+    }
+
+    /// The line of `ResourcesStart` that carries the number `seq`.
+    fn numbered(seq: u64) -> String {
+        format!(r#"{{"seq":{seq},"at":"2026-12-06T02:36:43Z","event":{{"ResourcesStart":{{}}}}}}"#)
+    }
+
+    #[test]
+    fn a_gap_and_a_repeat_are_refused_naming_the_number_expected_and_the_number_read() {
+        // After lines 0 and 1: line 3, with line 2 missing, and line 1
+        // once more.
+        for (read, what) in [(3, "a gap"), (1, "a repeat"), (0, "the first line again")] {
+            let mut reader = StreamReader::new();
+            reader
+                .read(version_line(STREAM_VERSION).as_bytes())
+                .unwrap();
+            reader.read(numbered(1).as_bytes()).unwrap();
+
+            let error = reader.read(numbered(read).as_bytes()).unwrap_err();
+
+            assert!(
+                matches!(
+                    error,
+                    StreamError::OutOfSequence { expected: 2, read: found } if found == read
+                ),
+                "{what}: {error:?}"
+            );
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "a line of the worker's stream is out of sequence: it carries the number \
+                     {read}, where the number 2 comes next"
+                ),
+                "{what}"
+            );
+            // The refused line moved nothing: the line that does come next
+            // is read.
+            assert_eq!(
+                reader.read(SUCCEEDED.as_bytes()).unwrap().unwrap().seq,
+                2,
+                "{what}"
+            );
+            reader.end().expect("the final event was read");
+        }
+
+        // The version itself carries the number 0, and no other.
+        let mut reader = StreamReader::new();
+        let late_version = version_line(STREAM_VERSION).replace(r#""seq":0"#, r#""seq":4"#);
+        let error = reader.read(late_version.as_bytes()).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                StreamError::OutOfSequence {
+                    expected: 0,
+                    read: 4
+                }
+            ),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn a_reader_that_starts_at_a_point_is_given_the_stream_s_version_and_refuses_one_it_does_not_know()
+     {
+        // The stream from line 7: the version, which is line 0, and then
+        // line 7 and each line after it.
+        let mut reader = StreamReader::from_point(7);
+        let version = reader
+            .read(version_line(STREAM_VERSION).as_bytes())
+            .unwrap()
+            .expect("the version is an event");
+        assert!(matches!(
+            version.event,
+            AppUpdate::StreamVersion {
+                version: STREAM_VERSION
+            }
+        ));
+        assert_eq!(reader.read(numbered(7).as_bytes()).unwrap().unwrap().seq, 7);
+        assert_eq!(reader.read(numbered(8).as_bytes()).unwrap().unwrap().seq, 8);
+        // From there on it is held to its numbers as any reader is.
+        let error = reader.read(numbered(10).as_bytes()).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                StreamError::OutOfSequence {
+                    expected: 9,
+                    read: 10
+                }
+            ),
+            "{error:?}"
+        );
+
+        // A version it does not know is refused, as from the start.
+        let other = STREAM_VERSION + 1;
+        let mut reader = StreamReader::from_point(7);
+        let error = reader.read(version_line(other).as_bytes()).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                StreamError::UnknownVersion { read, known }
+                    if read == other && known == STREAM_VERSION
+            ),
+            "{error:?}"
+        );
+
+        // So is a stream that is given no version: its first line is the
+        // one at the point.
+        let mut reader = StreamReader::from_point(7);
+        let error = reader.read(numbered(7).as_bytes()).unwrap_err();
+        assert!(matches!(error, StreamError::NoVersion { .. }), "{error:?}");
+
+        // And one whose line after the version is not the one at the
+        // point: a line before it, or one past it.
+        for read in [1, 6, 8] {
+            let mut reader = StreamReader::from_point(7);
+            reader
+                .read(version_line(STREAM_VERSION).as_bytes())
+                .unwrap();
+            let error = reader.read(numbered(read).as_bytes()).unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    StreamError::OutOfSequence { expected: 7, read: found } if found == read
+                ),
+                "{error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_reader_at_the_point_0_or_1_reads_the_stream_from_its_start() {
+        for point in [0, 1] {
+            let mut reader = StreamReader::from_point(point);
+            reader
+                .read(version_line(STREAM_VERSION).as_bytes())
+                .unwrap();
+            assert_eq!(
+                reader.read(numbered(1).as_bytes()).unwrap().unwrap().seq,
+                1,
+                "from the point {point}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_reader_says_how_the_run_ended_once_it_has_read_the_final_event() {
+        let mut reader = StreamReader::new();
+        reader
+            .read(version_line(STREAM_VERSION).as_bytes())
+            .unwrap();
+        reader.read(numbered(1).as_bytes()).unwrap();
+        assert_eq!(reader.ending(), None);
+
+        reader.read(SUCCEEDED.as_bytes()).unwrap();
+
+        assert_eq!(
+            reader.ending(),
+            Some(&RunEnding::Succeeded { had_changes: false })
         );
     }
 }

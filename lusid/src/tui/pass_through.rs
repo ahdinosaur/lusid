@@ -15,7 +15,7 @@ use std::pin::Pin;
 
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 
-use lusid_apply_stdio::StreamReader;
+use lusid_apply_stdio::{RunEnding, StreamReader};
 
 use super::TuiError;
 
@@ -51,12 +51,52 @@ where
     Err: AsyncWrite + Unpin,
 {
     let streams = async {
-        let (reader, ()) = tokio::try_join!(pass_events(stdout, out), async {
+        let (reader, ()) =
+            tokio::try_join!(pass_events(stdout, out, StreamReader::new()), async {
+                pass_lines(stderr, err).await.map_err(TuiError::PassStderr)
+            })?;
+        Ok(reader)
+    };
+    to_the_end(streams, wait).await
+}
+
+/// As [`pass_through`], over the record of a run, which a worker in its
+/// reading mode writes on `stdout`: from the line that carries the number
+/// `from`, with the version ahead of it, and where the worker follows the
+/// run, each line as the run writes it. Returns how the run ended, which
+/// the final event says.
+///
+/// A record that ends with no final event is no failed read: where the
+/// worker that read it ended cleanly, this returns `None`, and its caller
+/// knows what a run with no final event is. Where that worker failed, its
+/// failure is returned.
+pub async fn pass_record_through<Stdin, Stdout, Stderr, Wait, WaitError, Out, Err>(
+    _stdin: Stdin,
+    stdout: Stdout,
+    stderr: Stderr,
+    wait: Pin<Box<Wait>>,
+    out: Out,
+    err: Err,
+    from: u64,
+) -> Result<Option<RunEnding>, TuiError>
+where
+    Stdin: AsyncWrite + Unpin,
+    Stdout: AsyncRead + Unpin,
+    Stderr: AsyncRead + Unpin,
+    Wait: Future<Output = Result<(), WaitError>>,
+    WaitError: Into<TuiError>,
+    Out: AsyncWrite + Unpin,
+    Err: AsyncWrite + Unpin,
+{
+    let streams = async {
+        let reader = StreamReader::from_point(from);
+        let (reader, ()) = tokio::try_join!(pass_events(stdout, out, reader), async {
             pass_lines(stderr, err).await.map_err(TuiError::PassStderr)
         })?;
         Ok(reader)
     };
-    to_the_end(streams, wait).await
+    let reader = to_the_worker_s_end(streams, wait).await?;
+    Ok(reader.ending().cloned())
 }
 
 /// Drive `streams`, which reads a worker's two streams to their end, and
@@ -67,8 +107,24 @@ where
 /// worker.
 pub(super) async fn to_the_end<Streams, Wait, WaitError>(
     streams: Streams,
-    mut wait: Pin<Box<Wait>>,
+    wait: Pin<Box<Wait>>,
 ) -> Result<(), TuiError>
+where
+    Streams: Future<Output = Result<StreamReader, TuiError>>,
+    Wait: Future<Output = Result<(), WaitError>>,
+    WaitError: Into<TuiError>,
+{
+    to_the_worker_s_end(streams, wait).await?.end()?;
+    Ok(())
+}
+
+/// As [`to_the_end`], but that it returns the reader once the worker has
+/// ended cleanly, whatever the stream's last line was: for a caller that
+/// says itself what a stream with no final event is.
+async fn to_the_worker_s_end<Streams, Wait, WaitError>(
+    streams: Streams,
+    mut wait: Pin<Box<Wait>>,
+) -> Result<StreamReader, TuiError>
 where
     Streams: Future<Output = Result<StreamReader, TuiError>>,
     Wait: Future<Output = Result<(), WaitError>>,
@@ -86,23 +142,25 @@ where
     // The worker's own failure comes first: it holds the exit code, and a
     // worker that failed is why its stream has no final event.
     waited.map_err(Into::into)?;
-    reader.end()?;
-    Ok(())
+    Ok(reader)
 }
 
 /// Pass the worker's stream on from `from` to `to`, a line at a time, to
-/// the end of `from`. Each line is read by a [`StreamReader`] first, and
-/// refused there or written whole, as the bytes it came as, and flushed
-/// before the next is read, so a reader of `to` waits on no buffer of
-/// ours. A blank line holds no event and is not passed on. Returns the
-/// reader, which knows whether the stream ended as it should.
-async fn pass_events<From, To>(from: From, mut to: To) -> Result<StreamReader, TuiError>
+/// the end of `from`. Each line is read by `reader` first, and refused
+/// there or written whole, as the bytes it came as, and flushed before the
+/// next is read, so a reader of `to` waits on no buffer of ours. A blank
+/// line holds no event and is not passed on. Returns the reader, which
+/// knows whether the stream ended as it should.
+async fn pass_events<From, To>(
+    from: From,
+    mut to: To,
+    mut reader: StreamReader,
+) -> Result<StreamReader, TuiError>
 where
     From: AsyncRead + Unpin,
     To: AsyncWrite + Unpin,
 {
     let mut from = BufReader::new(from);
-    let mut reader = StreamReader::new();
     let mut line = Vec::new();
     loop {
         line.clear();
@@ -147,7 +205,7 @@ mod tests {
     use lusid_apply_stdio::{STREAM_VERSION, StreamError};
 
     use super::*;
-    use crate::test_stream::{SUCCEEDED_LINE, version_line};
+    use crate::test_stream::{SUCCEEDED_LINE, succeeded_line, version_line};
     use crate::worker::WorkerFailure;
 
     /// How long a pass may take. Each ends at once, so only one that hangs
@@ -158,8 +216,9 @@ mod tests {
     /// event, whose line has no newline here.
     fn worker_stdout() -> Vec<u8> {
         format!(
-            "{}\n{{\"seq\":1,\"at\":\"2026-12-06T02:36:43Z\",\"event\":{{\"ResourcesStart\":{{}}}}}}\r\n{SUCCEEDED_LINE}",
-            version_line(STREAM_VERSION)
+            "{}\n{{\"seq\":1,\"at\":\"2026-12-06T02:36:43Z\",\"event\":{{\"ResourcesStart\":{{}}}}}}\r\n{}",
+            version_line(STREAM_VERSION),
+            succeeded_line(2)
         )
         .into_bytes()
     }
@@ -331,5 +390,91 @@ mod tests {
             matches!(&result, Err(TuiError::PassStdout(error)) if error.kind() == io::ErrorKind::BrokenPipe),
             "{result:?}"
         );
+    }
+
+    /// The line of `ResourcesStart` that carries the number `seq`.
+    fn numbered(seq: u64) -> String {
+        format!(r#"{{"seq":{seq},"at":"2026-12-06T02:36:43Z","event":{{"ResourcesStart":{{}}}}}}"#)
+    }
+
+    /// Pass `record` through as a worker's read of a record from the line
+    /// `from`, by a worker that ended cleanly: what came of it, and what
+    /// was passed on.
+    async fn passed_from(from: u64, record: &str) -> (Result<Option<RunEnding>, TuiError>, String) {
+        let mut out = Vec::new();
+        let pass = pass_record_through(
+            tokio::io::sink(),
+            record.as_bytes(),
+            tokio::io::empty(),
+            ended(Ok(())),
+            &mut out,
+            tokio::io::sink(),
+            from,
+        );
+        let result = tokio::time::timeout(BUDGET, pass)
+            .await
+            .expect("the pass ended");
+        (result, String::from_utf8(out).unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_record_from_a_point_is_passed_on_with_its_version_and_says_how_its_run_ended() {
+        let record = format!(
+            "{}\n{}\n{}\n{}\n",
+            version_line(STREAM_VERSION),
+            numbered(7),
+            numbered(8),
+            succeeded_line(9)
+        );
+
+        let (result, out) = passed_from(7, &record).await;
+
+        assert_eq!(
+            result.expect("the record reads"),
+            Some(RunEnding::Succeeded { had_changes: false })
+        );
+        assert_eq!(out, record);
+    }
+
+    #[tokio::test]
+    async fn a_record_with_no_final_event_is_passed_on_as_far_as_it_goes_and_says_no_ending() {
+        let record = format!("{}\n{}\n", version_line(STREAM_VERSION), numbered(1));
+
+        let (result, out) = passed_from(0, &record).await;
+
+        assert_eq!(result.expect("the read went well"), None);
+        assert_eq!(out, record);
+    }
+
+    /// A line that is not the next is refused where it is read: a record
+    /// from a point that starts past it, and one with a line missing.
+    #[tokio::test]
+    async fn a_record_whose_lines_are_not_in_sequence_is_refused_at_the_line_that_is_not_the_next()
+    {
+        let version = version_line(STREAM_VERSION);
+        let cases = [
+            (7, format!("{version}\n{}\n", numbered(8)), 7, 8),
+            (
+                0,
+                format!("{version}\n{}\n{}\n", numbered(1), numbered(3)),
+                2,
+                3,
+            ),
+        ];
+        for (from, record, expected, read) in cases {
+            let (result, out) = passed_from(from, &record).await;
+
+            assert!(
+                matches!(
+                    result,
+                    Err(TuiError::Stream(StreamError::OutOfSequence { expected: e, read: r }))
+                        if e == expected && r == read
+                ),
+                "{result:?}"
+            );
+            // The lines before it were passed on, and it was not.
+            assert!(!out.contains(&numbered(read)), "{out}");
+            assert!(out.starts_with(&version), "{out}");
+        }
     }
 }

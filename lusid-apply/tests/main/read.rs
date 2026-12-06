@@ -175,12 +175,19 @@ fn a_read_takes_no_argument_of_a_run() {
     let root = dir.join("project");
     let root = root.to_string_lossy();
 
-    let refused: [&[&str]; 5] = [
+    // A follow and a point are of one run's record, and of nothing else.
+    let plan = format!("{root}/plan.lusid");
+    let refused: [&[&str]; 10] = [
+        &["--root", &root, "--plan", &plan, "--follow"],
         &["--list-runs", "--root", &root],
         &["--list-runs", "--yes"],
         &["--list-runs", "--preview"],
         &["--show-run", "20200101-000000-000-apply", "--parse-only"],
         &["--list-runs", "--show-run", "20200101-000000-000-apply"],
+        &["--list-runs", "--follow"],
+        &["--list-runs", "--from", "3"],
+        &["--follow"],
+        &["--show-run", "20200101-000000-000-apply", "--from", "three"],
     ];
     for args in refused {
         let (code, stdout, stderr) = read_with(dir, args);
@@ -189,4 +196,42 @@ fn a_read_takes_no_argument_of_a_run() {
         assert_eq!(stdout, "", "{args:?}");
     }
     assert!(!records_dir(dir).exists(), "a refused read kept a record");
+}
+
+#[test]
+fn the_worker_shows_a_record_from_a_point_with_its_version_ahead_and_refuses_to_follow_from_past_a_run_s_end()
+ {
+    let scratch = Scratch::new();
+    let dir = scratch.dir.path();
+    let apply = scratch.run(&directory_plan(&scratch.target()), &["--yes"]);
+    assert_eq!(apply.code, Some(0), "{apply}");
+    let (name, record) = records(dir).remove(0);
+    let lines: Vec<&str> = record.split_inclusive('\n').collect();
+    let ended_at = lines.len() - 1;
+
+    // A run that is over is followed as it is shown.
+    for flags in [&["--from", "4"][..], &["--from", "4", "--follow"]] {
+        let (code, stdout, stderr) = read_with(dir, &[&["--show-run", &name], flags].concat());
+
+        assert_eq!(code, Some(0), "{flags:?}: {stderr}");
+        assert_eq!(
+            stdout,
+            format!("{}{}", lines[0], lines[4..].concat()),
+            "{flags:?}"
+        );
+    }
+
+    // A follow from past the final event has no ending to come to.
+    let past = (ended_at + 1).to_string();
+    let (code, stdout, stderr) =
+        read_with(dir, &["--show-run", &name, "--follow", "--from", &past]);
+
+    assert_eq!(code, Some(2), "{stderr}");
+    assert_eq!(stdout, "");
+    assert!(
+        stderr.contains(&format!(
+            "the run {name} ended at line {ended_at}, and its record holds no line {past}"
+        )),
+        "{stderr}"
+    );
 }

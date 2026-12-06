@@ -671,6 +671,11 @@ pub async fn apply(options: ApplyOptions) -> Result<(), ApplyError> {
         Err(error) => opened.and(Err(error)),
     };
     let ending = run_ending(&result, &root, &plan_id, read_plan_source);
+    debug_assert_eq!(
+        ending.exit_code(),
+        result.as_ref().map_or_else(exit_code, |_| 0),
+        "the final event and the exit code say two things of one run"
+    );
     let written = emit(AppUpdate::RunEnded(ending)).await;
     // The run's own error is the one to return, ahead of a final event that
     // could not be written. A run that broke on its stdout fails here again.
@@ -729,10 +734,58 @@ async fn begin(options: &ApplyOptions) -> Result<Begun, ApplyError> {
     })
 }
 
+/// Map [`ApplyError`] to a process exit code. `1` means the plan or its
+/// declared targets are wrong (validation, key conflicts, cycles, missing
+/// secrets, bad host-paths, probe / apply failures); `2` means the operator's
+/// environment is wrong (IO, context, system inspection, JSON parameters),
+/// or what the run was told to select names nothing in the plan;
+/// `3` means the run's change set was not applied in full (it was refused,
+/// or an epoch is not as it approved), which a fresh preview mends; `4`
+/// means the run needs an approval that nobody was there to give, with
+/// nothing wrong; `130` means the operator aborted a confirm prompt
+/// (mirrors the SIGINT convention). Kept as an exhaustive `match` so new
+/// error variants force a deliberate classification.
+///
+/// It says nothing the final event does not: the code is the one
+/// [`RunEnding::exit_code`] gives for the ending [`run_ending`] makes of the
+/// same error, which is what a reader of the run's record exits with.
+pub fn exit_code(error: &ApplyError) -> i32 {
+    match error {
+        ApplyError::Context(_)
+        | ApplyError::GetSystem(_)
+        | ApplyError::JsonParameters(_)
+        | ApplyError::SecretsDir(_)
+        | ApplyError::RimuParameters(_)
+        | ApplyError::JsonOutput(_)
+        | ApplyError::ReadOperationStdio(_)
+        | ApplyError::WriteStdout(_)
+        | ApplyError::FlushStdout(_)
+        | ApplyError::Hold { .. }
+        | ApplyError::Record(_)
+        | ApplyError::Selection(_) => 2,
+
+        ApplyError::Plan(_)
+        | ApplyError::KeyConflict(_)
+        | ApplyError::MergeCycle(_)
+        | ApplyError::Epoch(_)
+        | ApplyError::ResourceState { .. }
+        | ApplyError::OperationApply { .. }
+        | ApplyError::Secrets(_)
+        | ApplyError::HostPathValidation(_)
+        | ApplyError::ResourcePrepare(_) => 1,
+
+        ApplyError::ChangeSet { .. } | ApplyError::NotAsApproved { .. } => 3,
+
+        ApplyError::NeedsApproval { .. } => 4,
+
+        ApplyError::AbortedByUser { .. } => 130,
+    }
+}
+
 /// How a run that returned `result` ended, as the final event says it. An
 /// `Ok` holds whether the run changed anything. Kept as an exhaustive
 /// `match` so a new error variant is given its kind on purpose. The kinds
-/// follow the exit codes (`exit_code` in `main.rs`): `Environment` is every
+/// follow the exit codes ([`exit_code`]): `Environment` is every
 /// error that exits 2 but a selection that names nothing, which has a kind
 /// of its own. An abort is no failure, and neither is a run that needs
 /// approval: each is an ending of its own.
@@ -2103,12 +2156,40 @@ mod tests {
                 ApplyError::JsonParameters(serde_json::from_str::<()>("{").unwrap_err()),
                 RunErrorKind::Environment,
             ),
+            (
+                ApplyError::JsonOutput(serde_json::from_str::<()>("{").unwrap_err()),
+                RunErrorKind::Environment,
+            ),
+            (
+                ApplyError::FlushStdout(io_error()),
+                RunErrorKind::Environment,
+            ),
+            (
+                ApplyError::Hold {
+                    gate: PathBuf::from("/tmp/gate"),
+                    source: io_error(),
+                },
+                RunErrorKind::Environment,
+            ),
+            (
+                RecordError::MakeDir {
+                    dir: PathBuf::from("/var/lib/lusid/runs"),
+                    source: io_error(),
+                }
+                .into(),
+                RunErrorKind::Environment,
+            ),
         ];
         for (error, kind) in cases {
             let message = error.to_string();
             assert!(!message.is_empty());
+            let code = exit_code(&error);
+            let ending = run_ending(&Err(error), root, &plan_id, no_source);
+            // The worker's exit code is the one a reader of the record
+            // gives the final event.
+            assert_eq!(ending.exit_code(), code, "{ending:?}");
             assert_eq!(
-                run_ending(&Err(error), root, &plan_id, no_source),
+                ending,
                 RunEnding::Failed {
                     error: RunError { kind, message }
                 },
@@ -2155,6 +2236,23 @@ mod tests {
             run_ending(&Ok(false), root, &plan_id, no_source),
             RunEnding::Succeeded { had_changes: false },
         );
+
+        // Each ending that is no failure has the worker's exit code too.
+        let aborted = ApplyError::AbortedByUser {
+            resource_epoch: 1,
+            total: 3,
+        };
+        let needs_approval = ApplyError::NeedsApproval {
+            resource_epoch: 1,
+            total: 3,
+            differences: Vec::new(),
+        };
+        for error in [aborted, needs_approval] {
+            let code = exit_code(&error);
+            let ending = run_ending(&Err(error), root, &plan_id, no_source);
+            assert_eq!(ending.exit_code(), code, "{ending:?}");
+        }
+        assert_eq!(RunEnding::Succeeded { had_changes: true }.exit_code(), 0);
     }
 
     fn unapproved(path: &str, difference: Difference) -> Unapproved {

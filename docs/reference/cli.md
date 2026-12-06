@@ -178,10 +178,10 @@ A run on this machine, of an entry with no `remote`, belongs to its worker. lusi
 - **lusid says which run it leaves.** Where it goes before the run has ended, it prints one line on stderr, with the run's name and the worker's process, and exits `6`. Where a signal ended lusid the line is as below, and else it is a line of lusid's log, with the log's time and level before it:
 
   ```
-  left the run 20261206-023643-123-apply of my-laptop in flight (lusid was ended by SIGINT): it goes on with nobody watching, as process 48211, and a signal to that process stops it. `lusid runs my-laptop 20261206-023643-123-apply` shows it.
+  left the run 20261206-023643-123-apply of my-laptop in flight (lusid was ended by SIGINT): it goes on with nobody watching, as process 48211, and a signal to that process stops it. `lusid runs my-laptop 20261206-023643-123-apply` follows it.
   ```
 
-- **Coming back to it.** [`runs <machine>`](#runs-machine) lists the run as `in flight` until it ends, and `runs <machine> <run>` shows it as far as it has got.
+- **Coming back to it.** [`runs <machine>`](#runs-machine) lists the run as `in flight` until it ends. `runs <machine> <run>`, the command lusid's line holds, follows it: it shows what the run has written, then each event as it comes, and exits as the run ends.
 - **Stopping it.** Send a signal to the worker's process, as `kill 48211`. The run ends where it stands, with no final event, and the listing then says `did not end`. Nothing it changed is put back, and an operation it had started may run on to its own end.
 - **Finding the process.** The line lusid printed names it. `pgrep -af lusid-apply` lists every worker with its command line: a run's holds `--carry-on`, and the project's directory after `--root`.
 - **An ask with nobody there is a no.** A run under `--step`, or one that asks about [a change the preview could not know](#a-change-the-preview-could-not-know), ends as aborted at the first ask after lusid has gone.
@@ -216,11 +216,12 @@ Host-key verification is trust-on-first-use against `~/.ssh/known_hosts`. See [a
 
 ## `runs <machine>`
 
-List the runs a machine keeps a record of, or show one of them.
+List the runs a machine keeps a record of, or follow one of them to its end.
 
 ```sh
 lusid --config ./lusid.toml runs my-server
 lusid --config ./lusid.toml runs my-server 20261206-023643-123-apply
+lusid --config ./lusid.toml runs my-server 20261206-023643-123-apply --json --from 7
 ```
 
 The machine is reached as its entry says, as for [`preview` and `apply`](#preview-machine-and-apply-machine), and with `--dev` the records are those of its dev VM, which is made, booted and left running as under [`--dev`](#--dev). Reaching it stages lusid's worker there and nothing else: no plan and no secrets. The worker reads [the records](#the-record-of-a-run) of the user it runs as, and runs no plan. A read is no run: it keeps no record of its own, and it takes nothing from a run in flight on the machine.
@@ -276,12 +277,20 @@ Under `--json` the listing is one JSON object on one line:
 
 With a run named, that run is shown from its record, as its live run was shown: the plain log on stderr, or under `--json` the lines of the record on stdout, byte for byte as the run wrote them.
 
+- **A run in flight is followed.** What its record holds is shown, then each event as the run writes it, up to the final event. A run that is over is shown whole, at once. So one command shows a run whenever it is asked.
+- **Following changes nothing.** The run is its worker's, and a follower only reads its record. Any number may follow one run at once, and each may leave and come back. Leaving is ending the command, as with Ctrl-C.
+- **It exits as the run ended**, with the code the run's worker exited with, which is what the run's own `apply` or `preview` gives where it stays to the end: see [Exit codes](#exit-codes). After the line of a run that did not succeed, lusid's log says why it exits as it does.
+- **A run that did not end.** Its record holds no final event, and no worker holds it. It is shown as far as the last whole line of its record. The plain log then ends with `run did not end: its record holds no final event`, and under `--json` the last line is no final event. lusid exits `1`, and its error says the run did not end.
+- **`--from <seq>`, under `--json`.** Start at the line whose sequence number is `<seq>`, for a reader that has the lines before it. Every line from that one on is written, none missing and none twice. The stream's first line, the version, is written ahead of it, so stdout opens with line `0` and goes on at `<seq>`: check the version before you read on, as [under `--json`](#--json). `--from 0` and `--from 1` are the stream from its start.
+  - A run in flight that has not written line `<seq>` yet is waited on.
+  - A `<seq>` past the final event of a run that has ended is refused, with exit code `2`: the error names the line the run ended at. Where the run was in flight as the command began, and ended before it reached `<seq>`, stdout holds the version line and nothing else.
+  - The plain log takes no `--from`: it is made of the stream from its start.
 - The plain log ends with the line the live run's ended with. No TUI is drawn, on a terminal too.
-- A run that has not ended is shown as far as the last whole line of its record. The plain log then ends with `run not ended: its record holds no final event`, and under `--json` the last line is no final event.
 - A run is named as the listing names it. A text that is no run's name, as one that holds a `/`, is refused before any machine is reached, with exit code `2`.
 - A run the machine keeps no record of is refused by its name, with exit code `1`: none was kept under it, or a later run of its kind dropped it.
+- A follower reads the record of a run in flight ten times a second, so a line is shown a moment after the run wrote it.
 
-`runs` exits `0` once it has read what it was asked for, whatever became of the run it shows. The read is what succeeded: how the run ended is in the last line, or in the final event. See [Exit codes](#exit-codes).
+A listing exits `0` once it is printed, whatever became of the runs it lists.
 
 The records are those of the user the worker runs as: root's over SSH, whatever the SSH user, and on this machine and in the dev VM those of the user who ran the runs. One machine reached two ways has two sets.
 
@@ -832,7 +841,7 @@ The `digest` and the `counts` of `plan_preview` are no part of its list. They ar
 
 ## Output
 
-What an `apply` or a `preview` writes, and where. [`runs <machine> <run>`](#runs-machine) writes a past run the same way, as a plain log or under `--json`, and draws no TUI:
+What an `apply` or a `preview` writes, and where. [`runs <machine> <run>`](#runs-machine) writes a run the same way, one that is over or one in flight, as a plain log or under `--json`, and draws no TUI:
 
 | Mode | When | Stdout | Stderr |
 | --- | --- | --- | --- |
@@ -871,13 +880,13 @@ The worker keeps the stream of every `apply` and `preview`, and of every parse a
 - A run whose record cannot be kept fails before it reads the plan, and exits `2`. The error names the directory, the record whose name stands in the way of the run's, or the variable of the environment at fault.
 - Where a write to a record fails mid-run, the record ends there and holds no final event, and the run ends as one whose record cannot be kept.
 
-[`runs <machine>`](#runs-machine) lists a machine's records and shows one. [`lusid-apply`](../../lusid-apply/README.md#the-record) has the rest.
+[`runs <machine>`](#runs-machine) lists a machine's records, and shows one or follows its run. [`lusid-apply`](../../lusid-apply/README.md#the-record) has the rest.
 
 lusid's own log lines go to stderr in every mode, for every command, at the level `--log` gives. The worker logs at the same level on its own stderr, which the plain log and `--json` pass on. An error that ends lusid is a log line too, so it is on stderr.
 
 ### `--json`
 
-`preview <machine>` and `apply <machine>` take `--json`. [`runs <machine> <run>`](#runs-machine) takes it too, and writes the same stream from the run's record. [`check`](#check), [`machines list`](#machines-list) and [`runs <machine>`](#runs-machine) with no run each have a `--json` of their own, which prints one JSON object or one JSON array, and no other command takes one.
+`preview <machine>` and `apply <machine>` take `--json`. [`runs <machine> <run>`](#runs-machine) takes it too, and writes the same stream from the run's record, from its start or [from a line](#runs-machine) with `--from`. [`check`](#check), [`machines list`](#machines-list) and [`runs <machine>`](#runs-machine) with no run each have a `--json` of their own, which prints one JSON object or one JSON array, and no other command takes one.
 
 ```sh
 lusid --config ./lusid.toml preview my-server --json
@@ -898,7 +907,7 @@ Four lines of one run's sixteen:
 
 For a program that reads it:
 
-- Every line holds one event, under `event`, and its sequence number, under `seq`. The numbers start at `0` on the first line and rise by one, with none missing, so a reader can tell that it has every line up to the one it holds.
+- Every line holds one event, under `event`, and its sequence number, under `seq`. The numbers start at `0` on the first line and rise by one, with none missing, so a reader can tell that it has every line up to the one it holds. lusid holds each stream to that as it reads it. A stream from a line, which `runs <machine> <run> --from <seq>` writes, holds line `0` and then goes on at `<seq>`.
 - Every line holds the time the worker wrote it, under `at`: UTC, to the millisecond, with three digits after the second always, by the clock of the machine the worker runs on. The first line's is when the run began, and the last line's is when it ended.
 - The first line is the version of the stream, the event `StreamVersion`. Check it before you read on: a reader written for one version may misread another.
 - The second line is the event `RunStarted`, which says what the run is: its name, under `run`, which [its record](#the-record-of-a-run) is kept under; its `kind`, `Apply`, `Preview` or `Parse`; its `plan` file; its `selection`, the names `--select` gave, empty for the whole plan; and `change_set`, the digest of the change set an apply is held to, `null` for every other run. A run whose record cannot be begun has no such line: the final event follows the version.
@@ -909,7 +918,7 @@ For a program that reads it:
 - An empty stream with an exit code that is not `0` is a run that failed in lusid itself, before the worker wrote a line: a config that does not load, a machine that is not in it, no worker embedded for the target, a connection that fails. The error is on stderr.
 - An apply needs `--yes` or `--change-set`. With neither lusid exits `1` before it starts a worker, since it can show no preview and passes no answer on to an ask. An apply of a change set asks nothing under `--json`, so its stream holds no `EpochReady`, and where it finds a change the preview could not know it ends as `NeedsApproval`: see [Approving an apply](#approving-an-apply). A preview asks nothing, and takes no `--yes`.
 - A preview's stream holds the change set, the event `ChangeSet`, on the line before the final event: see [`preview`](#preview).
-- The exit code is the worker's, as [Exit codes](#exit-codes) gives it, except over a stream lusid refuses. lusid reads each line before it passes it on, and exits `1` over a stream that opens with a version it does not know or with none, over a line that is no event, and over a stream whose worker exited `0` with no final event. Over a version it does not know, the error on stderr names the version lusid read and the one it knows. A refused line is not passed on, and no line after it is. Where a run on this machine is still in flight as lusid refuses its stream, lusid exits `6` in place of `1`, since that run goes on. lusid embeds its worker, so the two are one version, and none of these happens in a run that works.
+- The exit code is the worker's, as [Exit codes](#exit-codes) gives it, except over a stream lusid refuses. lusid reads each line before it passes it on, and exits `1` over a stream that opens with a version it does not know or with none, over a line that is no event, over a line whose sequence number is not the next, and over a stream whose worker exited `0` with no final event. Over a version it does not know, the error on stderr names the version lusid read and the one it knows. A refused line is not passed on, and no line after it is. Where a run on this machine is still in flight as lusid refuses its stream, lusid exits `6` in place of `1`, since that run goes on. lusid embeds its worker, so the two are one version, and none of these happens in a run that works.
 - A stdout that lusid cannot write to exits `6` for a run on this machine that is still in flight, which [goes on without lusid](#a-run-on-this-machine-goes-on-without-lusid), and `1` for any other. So does a stream that lusid refuses while such a run is in flight.
 - The stream may change between versions of lusid, and the version on its first line changes with it. Nothing more is promised yet.
 
@@ -941,15 +950,18 @@ A dev or a remote worker runs over SSH, where lusid reads the exit status the se
 
 [`check`](#check) starts no worker, and exits `0` or `1`: see there.
 
-[`runs`](#runs-machine) starts a worker that runs no plan, and exits by the read, never by the run it reads of:
+[`runs <machine>`](#runs-machine) starts a worker that runs no plan. A listing exits by the read. With a run named, it exits as that run ended, by its final event, so coming back to a run gives the code that staying with it would have:
 
 | Code | When |
 | --- | --- |
-| `0` | The listing was printed, or the run was shown from its record. A run that failed, and one that has not ended, are each shown with `0`. |
-| `1` | The machine keeps no record of the run that was named. Or the record cannot be read as a stream of this lusid's version, as one another version wrote. |
-| `2` | The worker cannot read the records, as where the state directory cannot be found. Or the run's name is no run's name, which lusid refuses as a command line it cannot read. |
+| `0` | The listing was printed. Or the run that was named succeeded. |
+| `1`, `2`, `3`, `4`, `130` | The run that was named ended so: failed, with the code of its error's kind in the table above, needing approval, or aborted at a confirm. No worker's exit is read for it: the run's final event holds what the code is read from. |
+| `1` | The run that was named did not end: its record holds no final event, and no worker holds it. Or the machine keeps no record of that run. Or the record cannot be read as a stream of this lusid's version, as one another version wrote. |
+| `2` | The worker cannot read the records, as where the state directory cannot be found. Or the run's name is no run's name, or `--from` is given with no run or without `--json`, which lusid refuses as a command line it cannot read. Or `--from` names a line past the final event of a run that has ended. |
 
-Every other failure exits `1`: a config that does not load, a machine `lusid.toml` does not hold, a machine with no `remote` that is not this one, an `ssh` of a machine that is this one, a `--change-set` file that cannot be read, a worker that cannot be started or that ends with no exit status, an SSH connection that fails or is lost, a `secrets` command that fails, an [`mcp`](#mcp) session that ends in any way but its stdin closing. So does a worker's stream that lusid refuses, in the TUI, the plain log and under `--json`: one that opens with a version lusid does not know or with none, one with a line that is no event, and one that ends with no final event though its worker exited `0`. A command line lusid cannot read exits `2`.
+A follower that is ended before the run is, as by Ctrl-C, ends as the signal ends it. It says nothing of the run, which goes on. A shell reads a command that `SIGINT` ended as `130`, the code of a run that was aborted at a confirm too: a follower that reached a run's end has printed the run's last line, or passed on its final event, and one that was interrupted has not.
+
+Every other failure exits `1`: a config that does not load, a machine `lusid.toml` does not hold, a machine with no `remote` that is not this one, an `ssh` of a machine that is this one, a `--change-set` file that cannot be read, a worker that cannot be started or that ends with no exit status, an SSH connection that fails or is lost, a `secrets` command that fails, an [`mcp`](#mcp) session that ends in any way but its stdin closing. So does a worker's stream that lusid refuses, in the TUI, the plain log and under `--json`: one that opens with a version lusid does not know or with none, one with a line that is no event, one with a line whose sequence number is not the next, and one that ends with no final event though its worker exited `0`. A command line lusid cannot read exits `2`.
 
 After a dev or a remote worker fails, lusid still closes its SSH session, and an apply over SSH still clears the secrets and the change set it staged on the target. After a local worker fails, lusid still removes the change set it wrote into its cache.
 
