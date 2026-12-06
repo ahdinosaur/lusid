@@ -3106,9 +3106,11 @@ struct TreeRow {
     badge: Badge,
     label: String,
     dim: bool,
-    /// Latest 0-based resource epoch any descendant atom lands in, when the
-    /// wire's epoch mapping is known. Branches only - leaves leave it `None`
-    /// because the spec reserves the tag for plan-item rows. Rendered as
+    /// Latest 0-based resource epoch of any atom the branch, or an item
+    /// under it, declares, whether the atom stands under it or under an
+    /// earlier item that shares it, when the wire's epoch mapping is known.
+    /// Branches only - leaves leave it `None` because the spec reserves the
+    /// tag for plan-item rows. Rendered as
     /// `(epoch K)` (1-based) at terminal widths >= 80 cols.
     epoch: Option<usize>,
     /// What the run says of the row beside its badge. For an atom, what a
@@ -3144,11 +3146,13 @@ fn build_visible_rows(view: &AppView, state: &TreePageState) -> Vec<TreeRow> {
     } else {
         Some(state.filter.as_str())
     };
-    // Branch -> latest descendant atom epoch. Empty when `PipelineInfo`
+    // Branch -> latest epoch of an atom it declares. Empty when `PipelineInfo`
     // hasn't arrived yet (no atom_epoch entries); branches then render
     // without an epoch tag.
     let parent_of = build_parent_of_resources(resources);
-    let latest_epoch_by_branch = build_latest_epoch_by_branch(resources, view, &parent_of);
+    let item_branch = build_item_branch_index(resources);
+    let latest_epoch_by_branch =
+        build_latest_epoch_by_branch(resources, view, &parent_of, &item_branch);
     let ctx = RowWalkCtx {
         resources,
         change_set: view.change_set.as_ref(),
@@ -3845,8 +3849,9 @@ fn build_epochs_rows(
     let resources = view.resources.as_ref();
     let parent_of = resources.map(build_parent_of_resources).unwrap_or_default();
     let plan_item_index = resources.map(build_plan_item_index).unwrap_or_default();
+    let item_branch = resources.map(build_item_branch_index).unwrap_or_default();
     let latest_epoch_by_branch = resources
-        .map(|r| build_latest_epoch_by_branch(r, view, &parent_of))
+        .map(|r| build_latest_epoch_by_branch(r, view, &parent_of, &item_branch))
         .unwrap_or_default();
 
     for epoch in 0..total {
@@ -3903,6 +3908,7 @@ fn build_epochs_rows(
                 view,
                 *arena_index,
                 &parent_of,
+                &item_branch,
                 &plan_item_index,
                 &latest_epoch_by_branch,
             );
@@ -4478,71 +4484,136 @@ fn build_plan_item_index(
     out
 }
 
-/// `← requires: <id> (epoch K)` annotation for an atom row. Walks up the
-/// ancestor chain until it finds a branch with at least one cross-epoch
-/// requires (resolves to a known branch whose latest atom epoch is strictly
-/// earlier than this atom's epoch, or, for an entry that is a key, to that
-/// key's atom in an earlier epoch). Same-epoch and later edges add noise
-/// without explaining where the row landed, so the walk continues past
-/// ancestors whose entire requires set is non-crossing.
+/// `PlanPath -> branch_arena_index` for every branch a plan item declared.
+/// Lets an atom's `paths` be resolved to the branches of its items.
+fn build_item_branch_index(
+    resources: &lusid_apply_stdio::ResourcesTree,
+) -> HashMap<&PlanPath, usize> {
+    resources
+        .nodes
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, slot)| match slot {
+            Some(ResourcesNode::Branch { meta, .. }) => Some((meta.item_path()?, idx)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The branches an atom's walks up the tree start from, one for each of
+/// its items: its leaf's parent, under the first item, then the branch of
+/// each other item. An atom that several items declare stands under the
+/// first of them alone, so each other item is found by its path, as the
+/// core finds them.
+///
+/// Note(cc): a path that names no branch is skipped where the core's
+/// `build_handler_branches_of` expects one. The leaf's parent stands for
+/// the first item, so a tree built by hand, as a test's whose atoms all
+/// have the path `item`, still has one place.
+fn places_of_atom(
+    resources: &lusid_apply_stdio::ResourcesTree,
+    arena_index: usize,
+    parent_of: &HashMap<usize, usize>,
+    item_branch: &HashMap<&PlanPath, usize>,
+) -> Vec<usize> {
+    let mut places: Vec<usize> = parent_of.get(&arena_index).copied().into_iter().collect();
+    if let Some(Some(ResourcesNode::Leaf { paths, .. })) = resources.nodes.get(arena_index) {
+        for path in paths {
+            if let Some(&branch) = item_branch.get(path)
+                && !places.contains(&branch)
+            {
+                places.push(branch);
+            }
+        }
+    }
+    places
+}
+
+/// `← requires: <id> (epoch K)` annotation for an atom row. From each of
+/// the atom's places, walks up the ancestor chain until it finds a branch
+/// with at least one cross-epoch requires (resolves to a known branch whose
+/// latest atom epoch is strictly earlier than this atom's epoch, or, for an
+/// entry that is a key, to that key's atom in an earlier epoch). Same-epoch
+/// and later edges add noise without explaining where the row landed, so
+/// the walk continues past ancestors whose entire requires set is
+/// non-crossing. An entry two walks find is named once.
 ///
 /// `None` when no ancestor declares any cross-epoch requires.
 fn requires_annotation_for_atom(
     view: &AppView,
     arena_index: usize,
     parent_of: &HashMap<usize, usize>,
+    item_branch: &HashMap<&PlanPath, usize>,
     plan_item_index: &HashMap<PlanNodeId, usize>,
     latest_epoch_by_branch: &HashMap<usize, usize>,
 ) -> Option<String> {
     let resources = view.resources.as_ref()?;
     let atom_epoch = view.epoch_of_atom(arena_index)?;
-    let mut cur = parent_of.get(&arena_index).copied();
-    while let Some(idx) = cur {
-        if let Some(ResourcesNode::Branch {
+    let cross_epoch_requires = |idx: usize| -> Vec<String> {
+        let Some(ResourcesNode::Branch {
             meta: PlanMeta { requires, .. },
             ..
         }) = resources.nodes.get(idx).and_then(Option::as_ref)
-            && !requires.is_empty()
-        {
-            let parts: Vec<String> = requires
-                .iter()
-                .filter_map(|r| {
-                    let dep_epoch = match r {
-                        // A key names its atom, wherever in the tree it stands.
-                        PlanNodeId::Key(key) => view.epoch_of_atom(view.index_of_atom(key)?)?,
-                        item => {
-                            let branch_idx = plan_item_index.get(item)?;
-                            latest_epoch_by_branch.get(branch_idx).copied()?
-                        }
-                    };
-                    if dep_epoch >= atom_epoch {
-                        return None;
+        else {
+            return Vec::new();
+        };
+        requires
+            .iter()
+            .filter_map(|r| {
+                let dep_epoch = match r {
+                    // A key names its atom, wherever in the tree it stands.
+                    PlanNodeId::Key(key) => view.epoch_of_atom(view.index_of_atom(key)?)?,
+                    item => {
+                        let branch_idx = plan_item_index.get(item)?;
+                        latest_epoch_by_branch.get(branch_idx).copied()?
                     }
-                    Some(format!(
-                        "{} (epoch {})",
-                        plan_node_short_label(r),
-                        dep_epoch + 1,
-                    ))
-                })
-                .collect();
-            if !parts.is_empty() {
-                return Some(format!("← requires: {}", parts.join(", ")));
+                };
+                if dep_epoch >= atom_epoch {
+                    return None;
+                }
+                Some(format!(
+                    "{} (epoch {})",
+                    plan_node_short_label(r),
+                    dep_epoch + 1,
+                ))
+            })
+            .collect()
+    };
+    let mut parts: Vec<String> = Vec::new();
+    for place in places_of_atom(resources, arena_index, parent_of, item_branch) {
+        let mut cur = Some(place);
+        while let Some(idx) = cur {
+            let found = cross_epoch_requires(idx);
+            if !found.is_empty() {
+                for part in found {
+                    if !parts.contains(&part) {
+                        parts.push(part);
+                    }
+                }
+                break;
             }
+            cur = parent_of.get(&idx).copied();
         }
-        cur = parent_of.get(&idx).copied();
     }
-    None
+    if parts.is_empty() {
+        None
+    } else {
+        Some(format!("← requires: {}", parts.join(", ")))
+    }
 }
 
-/// `branch_arena_index -> max epoch of any descendant atom`. Bottom-up:
-/// every leaf contributes its own epoch to its chain of ancestors. One pass
-/// over the arena instead of per-row walks; consumed by the requires
-/// annotation to resolve `requires: [<id>]` to the epoch the depended-on
-/// plan item's atoms ran in.
+/// `branch_arena_index -> max epoch of any atom the branch, or an item
+/// under it, declares`: an atom under it, or one an item under it shares
+/// with an earlier item.
+/// Bottom-up: every leaf contributes its own epoch to each of its places
+/// and the ancestors of each. One pass over the arena instead of per-row
+/// walks; consumed by the requires annotation to resolve `requires: [<id>]`
+/// to the epoch the depended-on plan item's atoms ran in.
 fn build_latest_epoch_by_branch(
     resources: &lusid_apply_stdio::ResourcesTree,
     view: &AppView,
     parent_of: &HashMap<usize, usize>,
+    item_branch: &HashMap<&PlanPath, usize>,
 ) -> HashMap<usize, usize> {
     let mut out: HashMap<usize, usize> = HashMap::new();
     for (idx, slot) in resources.nodes.iter().enumerate() {
@@ -4552,12 +4623,14 @@ fn build_latest_epoch_by_branch(
         let Some(epoch) = view.epoch_of_atom(idx) else {
             continue;
         };
-        let mut cur = parent_of.get(&idx).copied();
-        while let Some(branch_idx) = cur {
-            out.entry(branch_idx)
-                .and_modify(|e| *e = (*e).max(epoch))
-                .or_insert(epoch);
-            cur = parent_of.get(&branch_idx).copied();
+        for place in places_of_atom(resources, idx, parent_of, item_branch) {
+            let mut cur = Some(place);
+            while let Some(branch_idx) = cur {
+                out.entry(branch_idx)
+                    .and_modify(|e| *e = (*e).max(epoch))
+                    .or_insert(epoch);
+                cur = parent_of.get(&branch_idx).copied();
+            }
         }
     }
     out
@@ -6106,6 +6179,147 @@ mod tests {
             .find(|r| r.arena_index == 1)
             .expect("mixed branch");
         assert_eq!(mixed.epoch, Some(2));
+    }
+
+    /// The atom of the file at `path` as the items `items` declare it, the
+    /// first of them first, which is where the tree holds it.
+    fn shared_leaf<const N: usize>(path: &str, items: [&str; N]) -> PlanTree<Atom> {
+        let resource = Resource::File(FileResource::Present {
+            path: FilePath::new(path),
+            sudo: false,
+        });
+        let paths: Vec<PlanPath> = items
+            .into_iter()
+            .map(|item| item.parse().expect("the test's path is one"))
+            .collect();
+        PlanTree::Leaf {
+            meta: PlanMeta::default(),
+            node: Atom {
+                key: resource.key(&paths[0]),
+                paths,
+                resource,
+            },
+        }
+    }
+
+    /// The view of `tree` once its epochs are in.
+    fn view_with_epochs(
+        tree: PlanTree<Atom>,
+        total: usize,
+        atom_epoch: BTreeMap<AtomKey, usize>,
+    ) -> AppView {
+        AppView::default()
+            .update(AppUpdate::ResourcesStart {})
+            .unwrap()
+            .update(AppUpdate::ResourcesNode { tree })
+            .unwrap()
+            .update(AppUpdate::PipelineInfo {
+                resource_epochs_total: total,
+                atom_epoch,
+            })
+            .unwrap()
+    }
+
+    /// An item whose only atom another item declared first has an empty
+    /// branch, and still runs in that atom's epoch.
+    #[test]
+    fn tree_branch_epoch_counts_an_atom_another_item_declared_first() {
+        let tree = PlanTree::Branch {
+            meta: PlanMeta::default(),
+            children: vec![
+                item_branch("early", Vec::new(), vec![resource_leaf("/early")]),
+                PlanTree::Branch {
+                    meta: PlanMeta {
+                        id: Some(pi_id("one")),
+                        requires: vec![pi_id("early")],
+                        ..PlanMeta::default()
+                    },
+                    children: vec![shared_leaf("/etc/motd", ["one", "again"])],
+                },
+                item_branch("again", Vec::new(), Vec::new()),
+            ],
+        };
+        // Arena: 0=root, 1=early, 2=/early, 3=one, 4=/etc/motd, 5=again.
+        let view = view_with_epochs(tree, 2, epochs_of([("/early", 0), ("/etc/motd", 1)]));
+        let rows = build_visible_rows(&view, &TreePageState::new());
+        let again = rows
+            .iter()
+            .find(|r| r.arena_index == 5)
+            .expect("again's row");
+        assert_eq!(again.epoch, Some(1), "rows: {rows:?}");
+    }
+
+    /// An atom that requires an item whose only atom another item declared
+    /// first runs after that atom, and its hint says so.
+    #[test]
+    fn epochs_requires_annotation_names_an_item_whose_atom_another_item_declared_first() {
+        let tree = PlanTree::Branch {
+            meta: PlanMeta::default(),
+            children: vec![
+                item_branch(
+                    "one",
+                    Vec::new(),
+                    vec![shared_leaf("/etc/motd", ["one", "again"])],
+                ),
+                item_branch("again", Vec::new(), Vec::new()),
+                PlanTree::Branch {
+                    meta: PlanMeta {
+                        id: Some(pi_id("later")),
+                        requires: vec![pi_id("again")],
+                        ..PlanMeta::default()
+                    },
+                    children: vec![resource_leaf("/later")],
+                },
+            ],
+        };
+        // Arena: 0=root, 1=one, 2=/etc/motd, 3=again, 4=later, 5=/later.
+        let view = view_with_epochs(tree, 2, epochs_of([("/etc/motd", 0), ("/later", 1)]));
+        let rows = build_epochs_rows(&view, None, &EpochsPageState::default());
+        let later = rows
+            .iter()
+            .find(|r| matches!(r.cursor, EpochsCursor::Atom { arena_index: 5 }))
+            .expect("later's atom row");
+        assert_eq!(
+            later.annotation.as_deref(),
+            Some("← requires: again (epoch 1)")
+        );
+    }
+
+    /// An atom two items share runs after what the second requires, though
+    /// it stands under the first, and its hint names what the second
+    /// requires.
+    #[test]
+    fn epochs_requires_annotation_of_a_shared_atom_names_what_its_second_item_requires() {
+        let tree = PlanTree::Branch {
+            meta: PlanMeta::default(),
+            children: vec![
+                item_branch("base", Vec::new(), vec![resource_leaf("/base")]),
+                item_branch(
+                    "one",
+                    Vec::new(),
+                    vec![shared_leaf("/etc/motd", ["one", "again"])],
+                ),
+                PlanTree::Branch {
+                    meta: PlanMeta {
+                        id: Some(pi_id("again")),
+                        requires: vec![pi_id("base")],
+                        ..PlanMeta::default()
+                    },
+                    children: Vec::new(),
+                },
+            ],
+        };
+        // Arena: 0=root, 1=base, 2=/base, 3=one, 4=/etc/motd, 5=again.
+        let view = view_with_epochs(tree, 2, epochs_of([("/base", 0), ("/etc/motd", 1)]));
+        let rows = build_epochs_rows(&view, None, &EpochsPageState::default());
+        let motd = rows
+            .iter()
+            .find(|r| matches!(r.cursor, EpochsCursor::Atom { arena_index: 4 }))
+            .expect("the shared atom's row");
+        assert_eq!(
+            motd.annotation.as_deref(),
+            Some("← requires: base (epoch 1)")
+        );
     }
 
     // ------------------------------------------------------------------
@@ -8015,24 +8229,14 @@ mod tests {
     /// first, and the details pane lists it under each item.
     #[test]
     fn the_details_pane_shows_an_atom_two_items_share_under_each_and_the_tree_holds_it_once() {
-        let motd = Resource::File(FileResource::Present {
-            path: FilePath::new("/etc/motd"),
-            sudo: false,
-        });
-        let one: PlanPath = "one".parse().unwrap();
-        let again: PlanPath = "again".parse().unwrap();
-        let shared = PlanTree::Leaf {
-            meta: PlanMeta::default(),
-            node: Atom {
-                key: motd.key(&one),
-                paths: vec![one, again],
-                resource: motd,
-            },
-        };
         let tree = PlanTree::Branch {
             meta: PlanMeta::default(),
             children: vec![
-                item_branch("one", Vec::new(), vec![shared]),
+                item_branch(
+                    "one",
+                    Vec::new(),
+                    vec![shared_leaf("/etc/motd", ["one", "again"])],
+                ),
                 item_branch("again", Vec::new(), vec![resource_leaf("/etc/issue")]),
             ],
         };
