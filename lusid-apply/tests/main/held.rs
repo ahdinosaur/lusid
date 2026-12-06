@@ -10,15 +10,22 @@
 //! run writes it, to the run's end, a run that begins removes what was
 //! staged for a run that was killed and nothing of a run in flight, and a
 //! run that asks is answered by a front end that attached to it as one that
-//! answers, and needs approval where none is there.
+//! answers, and needs approval where none is there, and a run that is
+//! canceled, by its name or by a signal to its process, starts nothing
+//! more and ends as aborted, with its final event.
 
 use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
     os::unix::fs::{FileTypeExt, MetadataExt},
+    path::Path,
     process::{Child, ChildStdout},
 };
 
+use nix::{
+    sys::signal::{Signal, kill},
+    unistd::Pid,
+};
 use serde_json::{Value, json};
 
 use crate::approved::{FIRES, ProgramThenCommand, no, yes};
@@ -675,7 +682,8 @@ fn a_no_from_an_attached_front_end_ends_the_run_as_aborted_with_exit_130() {
 
     let (code, stdout, stderr) = wait_for(worker);
     assert_eq!(code, Some(130), "{stdout}\n{stderr}");
-    let aborted = json!({ "RunEnded": { "Aborted": { "resource_epoch": 3 } } });
+    let aborted =
+        json!({ "RunEnded": { "Aborted": { "resource_epoch": 3, "at": "Ask", "by": "No" } } });
     assert_eq!(events_of(&stdout).pop(), Some(aborted));
     assert!(!fixture.target.join("installed").exists(), "{stderr}");
     assert_eq!(applied_epochs(&stdout), [0, 1, 2], "{stdout}");
@@ -804,7 +812,7 @@ fn the_road_of_a_run_in_flight_is_a_fifo_of_this_user_s_with_mode_0600_in_the_re
     let found = fs::symlink_metadata(&dir).expect("the records' directory is there");
     assert_eq!(found.mode() & 0o7777, 0o700);
     assert_eq!(found.uid(), uid);
-    // A preview asks nothing, and has no road.
+    // The preview that came before is over, and its road went with it.
     let roads = fs::read_dir(&dir)
         .expect("read the records' directory")
         .filter_map(Result::ok)
@@ -821,4 +829,355 @@ fn the_road_of_a_run_in_flight_is_a_fifo_of_this_user_s_with_mode_0600_in_the_re
     let (code, stdout, stderr) = wait_for(worker);
     assert_eq!(code, Some(4), "{stdout}\n{stderr}");
     assert!(!road.exists(), "the road is removed with its run");
+}
+
+/// A plan of one epoch with three operations, run one after another: the
+/// file `made` under `target`, whose change fires two handlers. The first
+/// runs `first`, then makes the file `one`, and the second makes the file
+/// `two`.
+fn three_operations_plan(target: &Path, first: &str) -> String {
+    let target = target.display();
+    format!(
+        r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/file"
+    id: "made"
+    params:
+      state: "present"
+      path: "{target}/made"
+    on_change:
+      - module: "@operation/command"
+        params:
+          command: "{first} && touch {target}/one"
+      - module: "@operation/command"
+        params:
+          command: "touch {target}/two"
+"#
+    )
+}
+
+/// The event that says an operation has ended. A run held at its first
+/// stands between two operations of an epoch: the file is made, and the
+/// first handler is not started.
+const AFTER_AN_OPERATION: &str = "OperationApplyComplete";
+
+/// An event a run writes once its plan is read, before its first epoch's
+/// probes. A run held there has probed nothing.
+const ONCE_THE_PLAN_IS_READ: &str = "PipelineInfo";
+
+/// The name of the one run `scratch` keeps a record of.
+fn only_run(scratch: &Scratch) -> String {
+    let kept = records(scratch.dir.path());
+    assert_eq!(kept.len(), 1, "one record: {kept:?}");
+    kept[0].0.clone()
+}
+
+/// Ask the run `run` to stop, as `lusid` does: a worker in its reading
+/// mode, which returns once the cancel is written.
+fn cancel(scratch: &Scratch, run: &str) {
+    let (code, stdout, stderr) = read_with(scratch.dir.path(), &["--cancel-run", run]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(stdout, "", "a cancel writes nothing on stdout");
+}
+
+/// The indices of the events named `name` among `events`.
+fn indices(events: &[Value], name: &str) -> Vec<Value> {
+    events
+        .iter()
+        .filter_map(|event| event.get(name))
+        .map(|event| event["index"].clone())
+        .collect()
+}
+
+#[test]
+fn a_run_held_between_two_operations_of_an_epoch_and_canceled_by_its_name_ends_as_aborted_and_the_operation_after_the_hold_never_ran()
+ {
+    let scratch = Scratch::new();
+    let gate = Gate::new(scratch.dir.path());
+    let plan = three_operations_plan(&scratch.target(), "true");
+
+    let worker = start_worker(
+        scratch.dir.path(),
+        &plan,
+        &["--yes"],
+        &[gate.hold_at(AFTER_AN_OPERATION)],
+    );
+    let held = gate.held();
+    assert_eq!(scratch.target_holds(), ["made"], "the first operation ran");
+
+    cancel(&scratch, &only_run(&scratch));
+    drop(held);
+    let (code, stdout, stderr) = wait_for(worker);
+
+    assert_eq!(code, Some(130), "{stdout}\n{stderr}");
+    assert_eq!(scratch.target_holds(), ["made"], "no handler ran: {stderr}");
+    let (_, record) = records(scratch.dir.path()).remove(0);
+    assert_eq!(record, stdout, "the record's lines are stdout's");
+    let events = events_of(&record);
+    // The final event says where the run stood, and what stopped it: the
+    // first handler was next, and did not start.
+    let aborted = json!({ "RunEnded": { "Aborted": {
+        "resource_epoch": 0,
+        "at": { "Operation": { "index": [1, 0] } },
+        "by": "Cancel",
+    } } });
+    assert_eq!(events.last(), Some(&aborted), "{record}");
+    assert_eq!(indices(&events, "OperationApplyStart"), [json!([0, 0])]);
+    assert_eq!(indices(&events, AFTER_AN_OPERATION), [json!([0, 0])]);
+    assert!(
+        stderr.contains(
+            "aborted at resource epoch 1 of 1, before its operation 1.0: it was canceled"
+        ),
+        "{stderr}"
+    );
+    // The run's road went with the run.
+    let roads = fs::read_dir(records_dir(scratch.dir.path()))
+        .expect("read the records' directory")
+        .filter_map(Result::ok)
+        .filter(|entry| entry.path().extension().is_some_and(|e| e == "answers"))
+        .count();
+    assert_eq!(roads, 0);
+}
+
+/// The cancel comes while an operation is out: here the first handler,
+/// whose command waits at a FIFO the test holds. The run lets it run to
+/// its end, so its events are whole and what it does is done, and starts
+/// no operation after it.
+#[test]
+fn a_run_canceled_while_an_operation_is_out_lets_it_run_to_its_end_and_starts_none_after_it() {
+    let scratch = Scratch::new();
+    let gate = Gate::new(scratch.dir.path());
+    let waits = format!(
+        "cat {} > /dev/null",
+        scratch.dir.path().join("gate").display()
+    );
+    let plan = three_operations_plan(&scratch.target(), &waits);
+
+    let worker = start_worker(scratch.dir.path(), &plan, &["--yes"], &[]);
+    // The open returns once the handler's command has opened the other
+    // end: the operation is out.
+    let out = gate.held();
+    assert_eq!(scratch.target_holds(), ["made"]);
+
+    cancel(&scratch, &only_run(&scratch));
+    drop(out);
+    let (code, stdout, stderr) = wait_for(worker);
+
+    assert_eq!(code, Some(130), "{stdout}\n{stderr}");
+    assert_eq!(
+        scratch.target_holds(),
+        ["made", "one"],
+        "the operation that was out ran to its end, and none after it: {stderr}"
+    );
+    let events = events_of(&stdout);
+    let aborted = json!({ "RunEnded": { "Aborted": {
+        "resource_epoch": 0,
+        "at": { "Operation": { "index": [1, 1] } },
+        "by": "Cancel",
+    } } });
+    assert_eq!(events.last(), Some(&aborted), "{stdout}");
+    // Every operation that started has its end, and ended well.
+    let started = indices(&events, "OperationApplyStart");
+    assert_eq!(started, [json!([0, 0]), json!([1, 0])], "{stdout}");
+    assert_eq!(indices(&events, AFTER_AN_OPERATION), started, "{stdout}");
+    let failed = events
+        .iter()
+        .filter_map(|event| event.get(AFTER_AN_OPERATION))
+        .any(|ended| !ended["error"].is_null());
+    assert!(!failed, "{stdout}");
+}
+
+#[test]
+fn sigterm_to_the_process_of_a_held_run_ends_it_as_aborted_with_a_final_event_in_its_record() {
+    let scratch = Scratch::new();
+    let gate = Gate::new(scratch.dir.path());
+    let plan = three_operations_plan(&scratch.target(), "true");
+
+    let mut worker = start_worker(
+        scratch.dir.path(),
+        &plan,
+        &["--yes"],
+        &[gate.hold_at(AFTER_AN_OPERATION)],
+    );
+    let held = gate.held();
+
+    let pid = Pid::from_raw(worker.id().try_into().expect("a process id"));
+    kill(pid, Signal::SIGTERM).expect("signal the worker");
+    // The worker says in its log that it took the signal, which is what
+    // the test waits on: no clock says when a signal has been taken.
+    let log = BufReader::new(worker.stderr.take().expect("the worker's stderr is a pipe"));
+    let logged = within_budget("the worker to take the signal", move || {
+        let mut log = log;
+        let mut logged = String::new();
+        loop {
+            let read = log.read_line(&mut logged).expect("read the worker's log");
+            assert_ne!(read, 0, "the worker ended before it took the signal");
+            if logged.contains("a signal told the worker to stop") {
+                // The rest of the log is read to its end, so the worker
+                // never waits on a pipe that is full.
+                std::thread::spawn(move || std::io::copy(&mut log, &mut std::io::sink()));
+                return logged;
+            }
+        }
+    });
+    assert!(logged.contains("SIGTERM"), "{logged}");
+    // The signal ended nothing by itself: the run is still held.
+    assert_eq!(worker.try_wait().expect("look at the worker"), None);
+
+    drop(held);
+    let (code, stdout, _) = wait_for(worker);
+
+    assert_eq!(code, Some(130), "{stdout}");
+    assert_eq!(scratch.target_holds(), ["made"], "no handler ran");
+    let (_, record) = records(scratch.dir.path()).remove(0);
+    let aborted = json!({ "RunEnded": { "Aborted": {
+        "resource_epoch": 0,
+        "at": { "Operation": { "index": [1, 0] } },
+        "by": "Signal",
+    } } });
+    assert_eq!(events_of(&record).pop(), Some(aborted), "{record}");
+}
+
+/// A cancel of a run that has ended, and of one that was killed, is
+/// refused by the run's name, and changes nothing: the record is as it
+/// was, nothing is left beside it, and the target is as the run left it.
+/// A run with no record is refused as a read of it is.
+#[test]
+fn a_cancel_of_a_run_that_has_ended_is_refused_by_the_run_s_name_and_changes_nothing() {
+    let scratch = Scratch::new();
+    let gate = Gate::new(scratch.dir.path());
+    let plan = one_directory_plan(&scratch.target());
+
+    assert_eq!(scratch.run(&plan, &["--yes"]).code, Some(0));
+    let ended = only_run(&scratch);
+    let before = (
+        holds(&records_dir(scratch.dir.path())),
+        records(scratch.dir.path()),
+    );
+
+    let (code, stdout, stderr) = read_with(scratch.dir.path(), &["--cancel-run", &ended]);
+    assert_eq!(code, Some(7), "{stderr}");
+    assert_eq!(stdout, "");
+    assert!(
+        stderr.contains(&format!("the run {ended} is over, so it takes no cancel")),
+        "{stderr}"
+    );
+    let after = (
+        holds(&records_dir(scratch.dir.path())),
+        records(scratch.dir.path()),
+    );
+    assert_eq!(after, before);
+    assert_eq!(scratch.target_holds(), ["made"]);
+
+    // A run that was killed is over too, though its record holds no
+    // final event.
+    let mut worker = start_worker(
+        scratch.dir.path(),
+        &plan,
+        &["--yes"],
+        &[gate.hold_at(ONCE_THE_PLAN_IS_READ)],
+    );
+    let held = gate.held();
+    worker.kill().expect("kill the worker");
+    worker.wait().expect("wait on the worker");
+    drop(held);
+    let (killed, _) = records(scratch.dir.path())
+        .pop()
+        .expect("the newest record");
+    let (code, _, stderr) = read_with(scratch.dir.path(), &["--cancel-run", &killed]);
+    assert_eq!(code, Some(7), "{stderr}");
+    assert!(stderr.contains(&killed), "{stderr}");
+
+    let (code, _, stderr) = read_with(
+        scratch.dir.path(),
+        &["--cancel-run", "20200101-000000-000-apply"],
+    );
+    assert_eq!(code, Some(5), "{stderr}");
+    assert!(stderr.contains("20200101-000000-000-apply"), "{stderr}");
+}
+
+/// A cancel is the way out of an ask that waits for good: the starter is
+/// there, its stdin open, and says nothing. The run takes the cancel at
+/// the ask, and ends as aborted there, with nothing of the epoch applied.
+/// A signal to the worker ends the wait the same way.
+#[test]
+fn a_cancel_and_a_signal_each_end_a_run_that_stands_at_an_ask_its_front_end_never_answers() {
+    for by in ["Cancel", "Signal"] {
+        let scratch = Scratch::new();
+        let plan = one_directory_plan(&scratch.target());
+
+        let mut worker = start_worker(scratch.dir.path(), &plan, &["--answers"], &[]);
+        let stream = BufReader::new(worker.stdout.take().expect("the worker's stdout is a pipe"));
+        let (mut stream, mut read) = within_budget("the run to ask", move || {
+            let mut stream = stream;
+            let mut read = String::new();
+            loop {
+                let mut line = String::new();
+                let got = stream.read_line(&mut line).expect("read the stream");
+                assert_ne!(got, 0, "the run ended before it asked");
+                read.push_str(&line);
+                if events_of(&line)[0].get(AT_THE_ASK).is_some() {
+                    return (stream, read);
+                }
+            }
+        });
+
+        if by == "Cancel" {
+            cancel(&scratch, &only_run(&scratch));
+        } else {
+            let pid = Pid::from_raw(worker.id().try_into().expect("a process id"));
+            kill(pid, Signal::SIGTERM).expect("signal the worker");
+        }
+        let rest = within_budget("the run to end", move || {
+            let mut rest = String::new();
+            stream.read_to_string(&mut rest).expect("read the stream");
+            rest
+        });
+        read.push_str(&rest);
+        // The starter's stdin was open all along.
+        let status = worker.wait().expect("wait on the worker");
+
+        assert_eq!(status.code(), Some(130), "{by}: {read}");
+        let aborted =
+            json!({ "RunEnded": { "Aborted": { "resource_epoch": 0, "at": "Ask", "by": by } } });
+        assert_eq!(events_of(&read).pop(), Some(aborted), "{read}");
+        assert!(scratch.target_holds().is_empty(), "nothing was made");
+    }
+}
+
+/// A preview takes a cancel too: it has a road, though it asks nothing.
+/// Canceled before its first probe, it ends as aborted and sends no
+/// change set.
+#[test]
+fn a_preview_canceled_before_its_probes_ends_as_aborted_and_sends_no_change_set() {
+    let scratch = Scratch::new();
+    let gate = Gate::new(scratch.dir.path());
+    let plan = one_directory_plan(&scratch.target());
+
+    let worker = start_worker(
+        scratch.dir.path(),
+        &plan,
+        &["--preview"],
+        &[gate.hold_at(ONCE_THE_PLAN_IS_READ)],
+    );
+    let held = gate.held();
+    cancel(&scratch, &only_run(&scratch));
+    drop(held);
+    let (code, stdout, stderr) = wait_for(worker);
+
+    assert_eq!(code, Some(130), "{stdout}\n{stderr}");
+    let events = events_of(&stdout);
+    let aborted = json!({ "RunEnded": { "Aborted": {
+        "resource_epoch": 0,
+        "at": "Probes",
+        "by": "Cancel",
+    } } });
+    assert_eq!(events.last(), Some(&aborted), "{stdout}");
+    assert!(
+        !events.iter().any(|event| event.get("ChangeSet").is_some()
+            || event.get("ResourceStatesNodeStart").is_some()),
+        "{stdout}"
+    );
 }

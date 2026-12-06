@@ -179,20 +179,20 @@ A run belongs to its worker, by every way in: on this machine, in a dev VM and o
 - **lusid says which run it leaves.** Where it goes before the run has ended, it prints one line on stderr, with the run's name, and for a run on this machine the worker's process, and exits `6`. Where a signal ended lusid the line is as below, and else it is a line of lusid's log, with the log's time and level before it:
 
   ```
-  left the run 20261206-023643-123-apply of my-laptop in flight (lusid was ended by SIGINT): it goes on with nobody watching, as process 48211, and a signal to that process stops it. `lusid runs my-laptop 20261206-023643-123-apply` follows it.
+  left the run 20261206-023643-123-apply of my-laptop in flight (lusid was ended by SIGINT): it goes on with nobody watching, as process 48211. `lusid runs my-laptop 20261206-023643-123-apply` follows it, and with `--cancel` stops it.
   ```
 
   For a run in a dev VM or over SSH the line names no process, and its command holds `--dev` for a dev VM:
 
   ```
-  left the run 20261206-023643-123-apply of my-server in flight (the terminal UI was left): it goes on with nobody watching. `lusid runs my-server 20261206-023643-123-apply` follows it.
+  left the run 20261206-023643-123-apply of my-server in flight (the terminal UI was left): it goes on with nobody watching. `lusid runs my-server 20261206-023643-123-apply` follows it, and with `--cancel` stops it.
   ```
 
 - **A connection that goes quiet.** A run goes on once its session has closed. A connection that is cut with no word, as when a laptop sleeps or a network drops, is closed only once the server gives it up. Until then a run that writes more than the session's pipe holds waits there, and goes on after. Read from how a pipe and an SSH server work, and not run.
 - **A session that closes under lusid.** Where the SSH session to a run's machine closes with no exit status of the worker, as a connection that is lost does, lusid has left that run too: it says so, and exits `6`. The run goes on. A signal that ends the worker closes the session the same way, so lusid's line says the run goes on unless a signal ended its worker, and `runs <machine> <run>` says which. The plain log then has no line that starts with `run `, and the TUI's header reads `session closed`: neither calls that run failed.
 - **Coming back to it.** [`runs <machine>`](#runs-machine) lists the run as `in flight` until it ends. `runs <machine> <run>`, the command lusid's line holds, follows it: it shows what the run has written, then each event as it comes, and exits as the run ends. Leaving that command before it has shown the run's end exits `6` too, with a line that says which run it stopped following.
-- **Stopping a run on this machine.** Send a signal to the worker's process, as `kill 48211`. The run ends where it stands, with no final event, and the listing then says `did not end`. Nothing it changed is put back, and an operation it had started may run on to its own end.
-- **Stopping a run in a dev VM or over SSH.** Send the same signal to the worker's process on that machine, from a shell there: [`lusid ssh <machine>`](#ssh-machine) opens one, with `--dev` for the dev VM. Over SSH as a user other than root the worker is root's, so the signal is sent as `sudo kill`. A run that is stopped so leaves what lusid staged for it, which the next run on the machine removes.
+- **Stopping a run.** [`runs <machine> <run> --cancel`](#canceling-a-run) tells the run to stop, by every way in, with `--dev` for a run in a dev VM. The run starts nothing more, and ends as aborted, with a final event that says where it stood. Nothing it changed is put back.
+- **A signal stops it the same way.** `SIGTERM` or `SIGINT` to the worker's own process, as `kill 48211`, is a cancel too: the run ends as aborted, with its final event. A signal that reaches the run's commands as well, as one sent to the worker's whole process group is, ends the command that is out: that operation fails, and the run ends as failed. A second signal to the worker changes nothing. A worker that is killed outright, as by `kill -9`, writes none: the listing then says `did not end`, an operation it had started may run on to its own end, and a run in a dev VM or over SSH leaves what lusid staged for it, which the next run on the machine removes.
 - **Finding the process.** The line lusid printed names it, for a run on this machine. `pgrep -af lusid-apply` lists every worker with its command line: a run's holds `--carry-on`, and the project's directory after `--root`.
 - **An ask with nobody there ends the run as one that needs approval.** A run under `--step`, or one that asks about [a change the preview could not know](#a-change-the-preview-could-not-know), ends so at the first ask after lusid has gone, before that epoch's first operation. It is no abort: nobody said no.
 - **One apply at a time.** An `apply` started while an apply is in flight on the machine, as the same user, is refused before it reads the plan: it exits `2`, and its error has the kind `ApplyInFlight` and names the run in flight. A `preview` runs beside an apply. In a dev VM and over SSH each run reads [files staged for it alone](#what-a-run-in-a-dev-vm-or-over-ssh-is-staged), so a run that starts takes nothing from one in flight.
@@ -242,6 +242,7 @@ List the runs a machine keeps a record of, or follow one of them to its end.
 lusid --config ./lusid.toml runs my-server
 lusid --config ./lusid.toml runs my-server 20261206-023643-123-apply
 lusid --config ./lusid.toml runs my-server 20261206-023643-123-apply --json --from 7
+lusid --config ./lusid.toml runs my-server 20261206-023643-123-apply --cancel
 ```
 
 The machine is reached as its entry says, as for [`preview` and `apply`](#preview-machine-and-apply-machine), and with `--dev` the records are those of its dev VM, which is made, booted and left running as under [`--dev`](#--dev). Reaching it stages lusid's worker there and nothing else: no plan and no secrets. The worker reads [the records](#the-record-of-a-run) of the user it runs as, and runs no plan. A read is no run: it keeps no record of its own, and it takes nothing from a run in flight on the machine.
@@ -274,7 +275,7 @@ What `ended` holds:
 | `succeeded` | A preview or a parse that succeeded. |
 | `succeeded: changes applied`, `succeeded: no changes` | An apply that succeeded, and whether it changed anything. |
 | `failed (<kind>)` | Failed, with the kind of its error, as `failed (plan)`. |
-| `aborted at epoch <n>` | Was told no at an ask. |
+| `aborted at epoch <n>` | Was told no at an ask, or was [canceled](#canceling-a-run). |
 | `needs approval at epoch <n>` | Asked, and nobody was there to answer. |
 | `in flight` | Is still going: its record holds no final event, and its worker still holds the record. |
 | `did not end` | Has no final event in its record, and no worker holds it: the worker was killed, or could not write the record to the end. Nothing more will be written to it. |
@@ -322,6 +323,27 @@ With a run named, that run is shown from its record, as its live run was shown: 
 - A follower reads the record of a run in flight ten times a second, so a line is shown a moment after the run wrote it.
 
 A listing exits `0` once it is printed, whatever became of the runs it lists.
+
+### Canceling a run
+
+`runs <machine> <run> --cancel` tells a run in flight to stop, and then follows it to its end, as the command does without the flag. It is the way a person stops a run: Ctrl-C [reaches lusid, and not the run](#a-run-goes-on-without-lusid).
+
+```
+told the run 20261206-023643-123-apply to stop: it starts nothing more once what it has out has ended
+...
+run aborted at epoch 2, before its operation 3.1: it was canceled
+```
+
+- **Nothing is cut in the middle.** The run takes the cancel wherever it stands. The probes or the operation it has out run to their own end, and the run starts nothing more: no later operation of the epoch, and no later epoch. An operation that is cut may leave a machine worse than either of its ends, as a package manager stopped half way does.
+- **So a cancel waits for what is out.** A command that never ends holds the cancel with it. End that command on the machine, which fails its operation and the run, or kill the worker outright, which leaves a record with no final event.
+- **It ends as aborted**, and the command exits `130`. The final event says where the run stood and what stopped it: before an epoch's probes, at its ask, or before one of its operations, which the last line names by its place in the stream. Every operation the record says started has its end there too.
+- **What it changed stays changed.** Epochs applied before it stay applied, and so do the operations of the epoch that ran. Applying again carries on from there.
+- **A run that ends first ends as it would have.** A cancel that comes after the run's last operation has started changes nothing, and the command shows that ending and exits by it.
+- **At an ask** the cancel ends a run whose front end is there and never answers, which nothing else does.
+- **Nobody is asked.** Whoever runs lusid can already apply to the machine. On the machine, who may cancel a run is who may answer it: the user the run is as, and root. Over SSH the worker that writes the cancel is started under `sudo`, as every worker there is.
+- **A run that is over is refused by its name**, with exit code `1`, and nothing changes: it ended, or its worker was killed. So is a run the machine keeps no record of.
+- **A preview takes a cancel too**, and then sends no change set. A run that only parses takes none: it is over in a moment.
+- `--cancel` takes a run, and goes with `--json` and `--from`. lusid's line that the run was told to stop is on stderr.
 
 The records are those of the user the worker runs as: root's over SSH, whatever the SSH user, and on this machine and in the dev VM those of the user who ran the runs. One machine reached two ways has two sets.
 
@@ -1153,9 +1175,9 @@ For a program that reads it:
 | `2` | The environment is wrong: lusid's own directories or its HTTP client cannot be set up, [the run's record](#the-record-of-a-run) cannot be kept, the system cannot be inspected, the params are not valid, an operation's output cannot be read, or the worker's own output cannot be written. Or the run was asked for what the plan does not hold: a name of `--select` selects no atom. Or an apply is [in flight](#a-run-goes-on-without-lusid) on the machine: the final event's kind is then `ApplyInFlight`, which names that run. |
 | `3` | The change set of an apply's `--change-set` was not applied in full. The worker refused it before any probe, or the run stopped before the first operation of an epoch that is not as the change set holds it, as when the machine or the plan has changed since the preview. Epochs applied before it stay applied. lusid exits `3` itself, before any worker starts, over a file it read and can take no change set from. A fresh preview gives a change set that fits: see [Approving an apply](#approving-an-apply). |
 | `4` | The run needs approval: it asked, and nobody was there to answer. An apply of a change set asks about a change the preview could not know, and an apply under `--step` before each epoch. Nothing failed. Epochs applied before it stay applied, and no operation of that epoch has run. For a change the preview could not know, a fresh preview gives a change set that holds the change: see [A change the preview could not know](#a-change-the-preview-could-not-know). For an epoch of `--step`, apply again and answer. |
-| `130` | The run was aborted at an ask, a per-epoch one or the one about a change the preview could not know: the operator said no. Epochs applied before it stay applied. lusid exits `130` itself where an apply [on a terminal](#on-a-terminal) got no yes to a preview it showed: no apply of that preview was started. |
+| `130` | The run was aborted. At an ask, a per-epoch one or the one about a change the preview could not know, the operator said no. Or the run was [canceled](#canceling-a-run), by `runs <machine> <run> --cancel` or by `SIGTERM` or `SIGINT` to its worker, and stopped before the next thing it would have started. The final event says which, and where the run stood. Epochs applied before it stay applied. lusid exits `130` itself where an apply [on a terminal](#on-a-terminal) got no yes to a preview it showed: no apply of that preview was started. |
 | `6` | lusid left a run before the run had ended, by any way in: a signal ended lusid, the TUI was left, the program that read `--json` or the plain log went away, the SSH session to the run's machine closed with no exit status of the worker, or lusid could not go on watching for any other reason, as over a stream it refuses. Its line says which. The run [goes on without lusid](#a-run-goes-on-without-lusid), and how it ends is in its record. Or lusid followed a run with [`runs <machine> <run>`](#runs-machine), and stopped watching before it had shown how that run ended, in flight or over. No worker exits `6`, and no run ends with it. |
-| `128 + n` | Signal `n` ended a local worker, e.g. `143` for `SIGTERM`. A worker ended by `SIGINT` gives `130` too. Once lusid has started a worker on this machine, a signal that ends lusid itself with no run in flight gives this too, and so does one in a run's first instant that ended the run with lusid. |
+| `128 + n` | Signal `n` ended a local worker, e.g. `137` for `SIGKILL`. The worker of an apply or a preview takes `SIGTERM` and `SIGINT` as a cancel, and exits `130` with its final event written. Once lusid has started a worker on this machine, a signal that ends lusid itself with no run in flight gives this too, and so does one in a run's first instant that ended the run with lusid. |
 | any other | The worker's own code, passed on as it is, e.g. `101` when the worker panicked. |
 
 A front end that drives a preview and then an apply reads three of these to pick its next step:
@@ -1175,8 +1197,8 @@ A dev or a remote worker runs over SSH, where lusid reads the exit status the se
 | Code | When |
 | --- | --- |
 | `0` | The listing was printed. Or the run that was named succeeded. |
-| `1`, `2`, `3`, `4`, `130` | The run that was named ended so: failed, with the code of its error's kind in the table above, needing approval, or aborted at a confirm. No worker's exit is read for it: the run's final event holds what the code is read from. |
-| `1` | The run that was named did not end: its record holds no final event, and no worker holds it. Or the machine keeps no record of that run. Or the record cannot be read as a stream of this lusid's version, as one another version wrote. |
+| `1`, `2`, `3`, `4`, `130` | The run that was named ended so: failed, with the code of its error's kind in the table above, needing approval, or aborted, as one that `--cancel` stopped is. No worker's exit is read for it: the run's final event holds what the code is read from. |
+| `1` | The run that was named did not end: its record holds no final event, and no worker holds it. Or the machine keeps no record of that run. Or `--cancel` named a run that is over. Or the record cannot be read as a stream of this lusid's version, as one another version wrote. |
 | `2` | The worker cannot read the records, as where the state directory cannot be found. Or the run's name is no run's name, or `--from` is given with no run or without `--json`, which lusid refuses as a command line it cannot read. Or `--from` names a line past the final event of a run that has ended. |
 | `6` | lusid stopped following the run that was named before it had shown how the run ended: a signal ended lusid, the program that read its `--json` or its plain log went away, the SSH session to the run's machine was lost, or the worker that read the record ended with no word of its own. Its line says which run, and holds the command that follows it. |
 

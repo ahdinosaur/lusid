@@ -156,9 +156,8 @@ fn how_ended(at: String, ending: &RunEnding) -> HowEnded {
             };
             (None, Some(kind_word(&error.kind)), epoch)
         }
-        RunEnding::Aborted { resource_epoch } | RunEnding::NeedsApproval { resource_epoch, .. } => {
-            (None, None, Some(resource_epoch + 1))
-        }
+        RunEnding::Aborted { resource_epoch, .. }
+        | RunEnding::NeedsApproval { resource_epoch, .. } => (None, None, Some(resource_epoch + 1)),
     };
     HowEnded {
         at,
@@ -866,7 +865,7 @@ impl AsyncWrite for Events {
 
 #[cfg(test)]
 mod tests {
-    use lusid_apply_stdio::{Ended as ListedEnded, RunError, RunStart};
+    use lusid_apply_stdio::{AbortedAt, AbortedBy, Ended as ListedEnded, RunError, RunStart};
 
     use super::*;
 
@@ -1180,7 +1179,11 @@ mod tests {
             ask: EpochAsk::Epoch,
             differences: Vec::new(),
         });
-        let aborted = ended_as(RunEnding::Aborted { resource_epoch: 2 });
+        let aborted = ended_as(RunEnding::Aborted {
+            resource_epoch: 2,
+            at: AbortedAt::Ask,
+            by: AbortedBy::No,
+        });
         let succeeded = ended_as(RunEnding::Succeeded { had_changes: true });
 
         let difference = |name: &str, difference: &str, predicted: Value, item: Value| {

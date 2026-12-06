@@ -15,6 +15,13 @@
 //! (`answers.rs`). Whether one is there is known when the run asks, and
 //! where none is the run ends as one that needs approval.
 //!
+//! A run in flight can be canceled: by a cancel on its road, which names
+//! the run, or by `SIGTERM` or `SIGINT` to its own process. The driver
+//! looks for one before each thing the run would start, and at each ask,
+//! so a cancel cuts nothing in the middle: the probes or the operation
+//! that is out run to their end, and nothing more is started. The run ends
+//! as aborted, with its final event.
+//!
 //! An apply and a preview may be given a selection, a list of names, and
 //! then cover the atoms it names and every atom those require, and probe
 //! and change no other (`lusid_plan::select`).
@@ -40,8 +47,9 @@ use std::sync::LazyLock;
 
 use jiff::Timestamp;
 use lusid_apply_stdio::{
-    AppUpdate, ChangeSet, ConflictPlace, Difference, EpochAsk, RunEnding, RunError, RunErrorKind,
-    RunKind, RunName, RunStart, STREAM_VERSION, Sequenced, SourcePosition, SourceSpan, Unapproved,
+    AbortedAt, AbortedBy, AppUpdate, ChangeSet, ConflictPlace, Difference, EpochAsk, RunEnding,
+    RunError, RunErrorKind, RunKind, RunName, RunStart, STREAM_VERSION, Sequenced, SourcePosition,
+    SourceSpan, Unapproved,
 };
 use lusid_causality::{EpochError, compute_epochs, compute_requirements};
 use lusid_ctx::{Context, ContextError, Paths};
@@ -64,11 +72,12 @@ use rimu::{SourceId, Span};
 use rimu_interop::{ToRimuError, to_rimu};
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::Mutex;
+use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::{Mutex, watch};
 use tracing::{debug, info, warn};
 
 pub use crate::answers::AnswersError;
-use crate::answers::{Answered, Answers, Road};
+use crate::answers::{Answered, Answers, Asked, Listener, Road};
 use crate::approval::Approved;
 pub use crate::approval::OtherPlan;
 pub use crate::check::{CheckOptions, Reads, Sound, check, reads};
@@ -441,16 +450,28 @@ pub enum ApplyError {
     #[error("{0}; nothing was probed")]
     Selection(#[from] NothingNamed),
 
-    /// Operator rejected the per-epoch confirm prompt (sent `{"action": "abort"}`),
-    /// or stdin closed / produced a malformed ack. The producer treats any of
-    /// these as an abort and exits without running the in-progress epoch's ops.
-    /// Earlier epochs that have already run on the target stay applied; the
-    /// message advises a re-run to retry from this epoch.
-    #[error(
-        "{}",
-        format_aborted_by_user(*resource_epoch, *total)
-    )]
-    AbortedByUser { resource_epoch: usize, total: usize },
+    /// The run was stopped at `resource_epoch`: a front end said no to
+    /// its ask or wrote a line that is no answer there, or the run was
+    /// canceled, by its name or by a signal to its process. `at` is where
+    /// in the epoch it stood, and `by` what stopped it. Nothing was cut in
+    /// the middle, and nothing is undone: earlier epochs stay applied, and
+    /// so do the operations of this one that ran. The message advises a
+    /// re-run to retry from this epoch.
+    #[error("{}", format_aborted(*resource_epoch, *total, *at, *by))]
+    Aborted {
+        resource_epoch: usize,
+        total: usize,
+        at: AbortedAt,
+        by: AbortedBy,
+    },
+
+    /// The worker cannot take the signals that stop a run, so the run did
+    /// not go on: a signal would end it with no final event. The system
+    /// refused the worker a signal's handler, which nothing of the plan or
+    /// the project bears on, and nothing of the plan was read: run again,
+    /// and look at the cause where it is refused again.
+    #[error("the worker cannot take the signals that stop a run: {0}")]
+    Signals(#[source] std::io::Error),
 
     /// The change set the run was to apply was refused. Raised once the
     /// tree of atoms is built, before any probe. `name` is what the change
@@ -507,16 +528,26 @@ impl From<MergeError> for ApplyError {
     }
 }
 
-/// Build the operator-facing message for [`ApplyError::AbortedByUser`]. The
+/// Build the operator-facing message for [`ApplyError::Aborted`]: where
+/// the run stood and what stopped it, then what stays applied. The
 /// "earlier epochs ran" suffix is dropped at epoch 0 so the message doesn't
 /// claim work happened when none did; at epoch 1 only one prior epoch ran,
-/// so we singularise to avoid the "epochs 1 through 1" awkwardness.
-fn format_aborted_by_user(resource_epoch: usize, total: usize) -> String {
+/// so we singularize to avoid the "epochs 1 through 1" awkwardness.
+fn format_aborted(resource_epoch: usize, total: usize, at: AbortedAt, by: AbortedBy) -> String {
     let one_based = resource_epoch + 1;
     let prior_summary = prior_epochs_summary(resource_epoch);
+    let of_this_epoch = match at {
+        AbortedAt::Probes | AbortedAt::Ask => "No operation of that epoch was run",
+        AbortedAt::Operation { .. } => {
+            "Each operation of that epoch before it ran to its end and stays applied, and none \
+             after it was started"
+        }
+    };
     format!(
-        "aborted at resource epoch {one_based} of {total}; {prior_summary}. \
-         Re-run to retry from this epoch."
+        "aborted at resource epoch {one_based} of {total}, {}: {}. {of_this_epoch}; \
+         {prior_summary}. Re-run to retry from this epoch.",
+        at.words(),
+        by.words(),
     )
 }
 
@@ -667,7 +698,14 @@ fn gained_on_change(differences: &[Unapproved]) -> Vec<&PlanPath> {
 /// no such event: the final event's error names its atom.
 ///
 /// The final event is written once, on every ending this function returns
-/// from. A panic, or a signal that ends the process, writes none.
+/// from. A panic, or a process that is killed outright, writes none.
+///
+/// From this call on the process of an apply or a preview takes `SIGTERM`
+/// and `SIGINT`, for the rest of its life: each tells the run to stop, as
+/// a cancel on its road does, and the run ends as aborted with its final
+/// event ([`stop_signalled`]). So this is called once in a process, by the
+/// worker's binary, and never by a program that has its own use for those
+/// signals. A run that only parses takes neither.
 ///
 /// The run's record is begun first, so that it holds every line. A run
 /// whose record cannot be begun writes its version and its final event to
@@ -684,6 +722,16 @@ pub async fn apply(options: ApplyOptions) -> Result<(), RunNotSucceeded> {
         stream.carry_on = options.carry_on;
         stream.hold = options.hold.clone();
     }
+    // Taken before the record is begun, so that from the run's first line
+    // a signal ends it with a final event. A run that only parses steps no
+    // epoch, so nothing of it would look for a signal: it takes none, and
+    // a signal ends it as the system does.
+    let signalled = match options.mode {
+        Mode::ParseOnly => Ok(None),
+        Mode::Apply { .. } | Mode::Preview { .. } => {
+            stop_signalled().map(Some).map_err(ApplyError::Signals)
+        }
+    };
     let begun = begin(&options).await;
     // The version opens the stream, before anything of the plan is read,
     // so a reader knows what it reads however the run goes on.
@@ -697,8 +745,8 @@ pub async fn apply(options: ApplyOptions) -> Result<(), RunNotSucceeded> {
         Ok(begun) => {
             let name = begun.start.run.clone();
             let started = emit(AppUpdate::RunStarted(begun.start)).await;
-            match opened.and(started) {
-                Ok(()) => run(options, begun.paths, name, begun.change_set).await,
+            match opened.and(started).and(signalled) {
+                Ok(signalled) => run(options, begun.paths, name, begun.change_set, signalled).await,
                 Err(error) => Err(error),
             }
         }
@@ -827,9 +875,16 @@ fn error_ending(
     read_source: impl Fn(&str) -> Option<String>,
 ) -> RunEnding {
     let kind = match error {
-        ApplyError::AbortedByUser { resource_epoch, .. } => {
+        ApplyError::Aborted {
+            resource_epoch,
+            at,
+            by,
+            ..
+        } => {
             return RunEnding::Aborted {
                 resource_epoch: *resource_epoch,
+                at: *at,
+                by: *by,
             };
         }
         ApplyError::NeedsApproval {
@@ -858,6 +913,7 @@ fn error_ending(
         | ApplyError::WriteStdout(_)
         | ApplyError::FlushStdout(_)
         | ApplyError::Hold { .. }
+        | ApplyError::Signals(_)
         | ApplyError::Answers(_)
         | ApplyError::Record(_) => RunErrorKind::Environment,
 
@@ -1006,13 +1062,15 @@ fn source_position(source: &str, offset: usize) -> SourcePosition {
 
 /// The pipeline itself, without the final event. `Ok` holds whether the run
 /// changed anything, which a preview and a [`Mode::ParseOnly`] run never
-/// do. `paths` and `change_set` are what [`begin`] found, and `name` is
-/// the run's name.
+/// do. `paths` and `change_set` are what [`begin`] found, `name` is the
+/// run's name, and `signalled` says once a signal has told the worker to
+/// stop ([`stop_signalled`]), for a run that steps its epochs.
 async fn run(
     options: ApplyOptions,
     paths: Paths,
     name: RunName,
     change_set: Option<Result<ChangeSet, ChangeSetRefusal>>,
+    signalled: Option<watch::Receiver<bool>>,
 ) -> Result<bool, ApplyError> {
     info!("starting");
     let ApplyOptions {
@@ -1028,14 +1086,19 @@ async fn run(
         hold: _,
     } = options;
 
-    // Who answers this run's asks. The road is made before anything of the
-    // plan is read, so a front end that attaches while the plan is read
-    // finds it. It stands to the end of the run, and is removed with it.
-    let answers = match &mode {
-        Mode::ParseOnly | Mode::Preview { .. } => None,
+    // Who this run hears from: whoever answers its asks, and whoever
+    // cancels it. The road is made before anything of the plan is read, so
+    // a front end that attaches while the plan is read finds it, and a
+    // cancel written then is read as the first epoch begins. It is
+    // listened on to the end of the run, and removed with it. A run that
+    // only parses steps no epoch, and has none.
+    let road = || Road::open(&record::records_dir(&paths), &name);
+    let heard = match &mode {
+        Mode::ParseOnly => None,
+        Mode::Preview { .. } => Some(Answers::of(None, Some(road()?))),
         Mode::Apply {
             approval: Approval::Yes { .. },
-        } => Some(Answers::yes()),
+        } => Some(Answers::yes(Some(road()?))),
         Mode::Apply {
             approval: Approval::Asked { .. } | Approval::ChangeSet { .. },
         } => {
@@ -1043,10 +1106,10 @@ async fn run(
                 true => Some(Answers::stdin()?),
                 false => None,
             };
-            let road = Road::open(&record::records_dir(&paths), &name)?;
-            Some(Answers::of(stdin, Some(road)))
+            Some(Answers::of(stdin, Some(road()?)))
         }
     };
+    let listener = heard.map(Listener::start).transpose()?;
 
     let mut ctx = Context::with_paths(&root_path, paths)?;
     let mut store = Store::new(ctx.paths().cache_dir());
@@ -1129,7 +1192,17 @@ async fn run(
     // From here the core decides and the driver does. The plan is loaded
     // and planned, so nothing below reads a plan file.
     let (run, opening) = Run::start(atoms, atom_epochs, requires, cover, writes);
-    let ending = drive(run, opening, epochs_count, &mut ctx, &redactor, answers).await?;
+    // A run that only parses has returned above, and every other run was
+    // given both as it began.
+    let listener = listener.expect("a run that steps its epochs listens on its road");
+    let signalled = signalled.expect("a run that steps its epochs takes the signals");
+    let stops = Stops {
+        listener: &listener,
+        signalled,
+    };
+    let ending = drive(run, opening, epochs_count, &mut ctx, &redactor, stops).await?;
+    // The road is removed before the final event is written.
+    drop(listener);
 
     match ending {
         Ending::Succeeded { had_changes } => {
@@ -1140,11 +1213,17 @@ async fn run(
             }
             Ok(had_changes)
         }
-        Ending::Aborted { resource_epoch } => {
-            info!(epoch = resource_epoch, "aborted by user");
-            Err(ApplyError::AbortedByUser {
+        Ending::Aborted {
+            resource_epoch,
+            at,
+            by,
+        } => {
+            info!(epoch = resource_epoch, ?at, ?by, "aborted");
+            Err(ApplyError::Aborted {
                 resource_epoch,
                 total: epochs_count,
+                at,
+                by,
             })
         }
         Ending::ProbeFailed { atom, error } => Err(ApplyError::ResourceState { error, atom }),
@@ -1455,6 +1534,55 @@ enum OperationFailure {
     Output(#[source] ApplyError),
 }
 
+/// What can stop a run in flight, as the driver looks for it: a cancel on
+/// the run's road, which its listener reads, and a signal to the worker's
+/// process.
+struct Stops<'run> {
+    listener: &'run Listener,
+    signalled: watch::Receiver<bool>,
+}
+
+impl Stops<'_> {
+    /// What has asked the run to stop, if anything has: a signal that was
+    /// taken, or a cancel that was written before this look.
+    async fn asked(&self) -> Option<AbortedBy> {
+        if *self.signalled.borrow() {
+            return Some(AbortedBy::Signal);
+        }
+        self.listener.canceled().await.then_some(AbortedBy::Cancel)
+    }
+}
+
+/// Take the signals that stop a run, `SIGTERM` and `SIGINT`, for the rest
+/// of the process's life, and return what says once one has come.
+///
+/// The signal ends nothing by itself: the driver reads it where it looks
+/// for a cancel, and the run ends as aborted with its final event. A
+/// worker killed outright, by `SIGKILL`, writes none.
+///
+/// Must be called on the runtime.
+fn stop_signalled() -> std::io::Result<watch::Receiver<bool>> {
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let (says, signalled) = watch::channel(false);
+    tokio::spawn(async move {
+        // The system keeps both taken once the first has come, so a
+        // second ends nothing either.
+        // unbiased: the first signal that comes says the same, whichever
+        // it is.
+        let name = tokio::select! {
+            _ = terminate.recv() => "SIGTERM",
+            _ = interrupt.recv() => "SIGINT",
+        };
+        says.send_replace(true);
+        info!(
+            signal = name,
+            "a signal told the worker to stop: the run stops before the next thing it would start"
+        );
+    });
+    Ok(signalled)
+}
+
 /// The driver of a run. It does each effect the core asks for, in order,
 /// and feeds the core what came of it, until the run ends. `Ok` holds how
 /// the core ended the run. `Err` is an event that could not be written,
@@ -1462,27 +1590,35 @@ enum OperationFailure {
 ///
 /// What it does for each effect:
 ///
-/// - An event is written through [`emit`].
+/// - An event is written through [`emit`]. Before an ask's
+///   [`AppUpdate::EpochReady`] is written the listener is told to stand,
+///   so an answer written from then on is kept for that ask.
 /// - An epoch's probes are made together, through `Resource::state`, each
 ///   after its start event is written.
-/// - An ask is answered from `answers`, by whoever is there once the ask
-///   is written: a yes is an approval, and a no, or a line that is no
-///   answer, is a cancel. Where nobody is there, or everyone who was
-///   leaves with no answer, the ask is unanswered, which the core ends as
-///   a run that needs approval. Nothing else cancels a run, so none is
-///   cancelled in the middle of an epoch.
-/// - An operation is run to its end, its output streamed as it comes.
+/// - An ask is answered by whoever is there once the ask is written: a
+///   yes is an approval, and a no, or a line that is no answer, is a
+///   cancel. Where nobody is there, or everyone who was leaves with no
+///   answer, the ask is unanswered, which the core ends as a run that
+///   needs approval.
+/// - An operation is run to its end, its output streamed as it comes,
+///   after its start event is written.
+///
+/// A cancel is looked for through `stops` before an epoch's probes are
+/// made and before an operation is started, and is fed in place of each.
+/// At an ask it is fed in place of the answer. So a cancel cuts nothing in
+/// the middle: probes and an operation that are out run to their end, the
+/// core is fed that end, and the run stops before the next thing it would
+/// start. A run that ends before it next looks ends as it would have.
 ///
 /// A preview's core asks for no approval and no operation, so its driver
-/// makes probes and writes events, and nothing else, and is handed no
-/// `answers`.
+/// makes probes and writes events, and nothing else.
 async fn drive(
     mut run: Run,
     opening: Vec<Effect<OperationFailure>>,
     epochs_count: usize,
     ctx: &mut Context,
     redactor: &Redactor,
-    mut answers: Option<Answers>,
+    mut stops: Stops<'_>,
 ) -> Result<Ending<OperationFailure>, ApplyError> {
     let mut effects: VecDeque<Effect<OperationFailure>> = opening.into();
     loop {
@@ -1490,12 +1626,21 @@ async fn drive(
             .pop_front()
             .expect("a run that has not ended has asked for something");
         match effect {
-            Effect::Emit(update) => emit(update).await?,
+            Effect::Emit(update) => {
+                if matches!(update, AppUpdate::EpochReady { .. }) {
+                    stops.listener.stand().await;
+                }
+                emit(update).await?;
+            }
 
             Effect::Probe {
                 resource_epoch,
                 probes,
             } => {
+                if let Some(by) = stops.asked().await {
+                    effects.extend(run.step(Input::Canceled { by }));
+                    continue;
+                }
                 info!(
                     epoch = resource_epoch,
                     total = epochs_count,
@@ -1507,22 +1652,27 @@ async fn drive(
             }
 
             Effect::AskApproval { resource_epoch } => {
-                let mut asked = answers
-                    .take()
-                    .expect("a run that asks was handed who answers it");
-                // The wait for an answer is a blocking one, so it is made
-                // off the runtime's own threads.
-                let (asked, answered) = tokio::task::spawn_blocking(move || {
-                    let answered = asked.next(resource_epoch);
-                    (asked, answered)
-                })
-                .await
-                .expect("the wait for an answer does not panic");
-                answers = Some(asked);
-                let input = match answered {
-                    Answered::Yes => Input::Approved,
-                    Answered::No => Input::Cancelled,
-                    Answered::Nobody => Input::Unanswered,
+                // A signal that was taken, or comes while the ask waits,
+                // ends the wait: a run at an ask that nobody answers is
+                // stopped by one too.
+                let asked = tokio::select! {
+                    biased;
+                    Ok(_) = stops.signalled.wait_for(|signalled| *signalled) => None,
+                    asked = stops.listener.ask(resource_epoch) => Some(asked),
+                };
+                let input = match asked {
+                    None => Input::Canceled {
+                        by: AbortedBy::Signal,
+                    },
+                    Some(Asked::Cancel) => Input::Canceled {
+                        by: AbortedBy::Cancel,
+                    },
+                    Some(Asked::Answered(Answered::Yes)) => Input::Approved,
+                    Some(Asked::Answered(Answered::No)) => Input::Canceled { by: AbortedBy::No },
+                    Some(Asked::Answered(Answered::NotAnAnswer)) => Input::Canceled {
+                        by: AbortedBy::NotAnAnswer,
+                    },
+                    Some(Asked::Answered(Answered::Nobody)) => Input::Unanswered,
                 };
                 effects.extend(run.step(input));
             }
@@ -1531,7 +1681,13 @@ async fn drive(
                 index,
                 atoms,
                 operation,
+                started,
             } => {
+                if let Some(by) = stops.asked().await {
+                    effects.extend(run.step(Input::Canceled { by }));
+                    continue;
+                }
+                emit(started).await?;
                 debug!(?index, ?atoms, "running an operation");
                 let done = run_operation(index, &operation, ctx, redactor).await;
                 effects.extend(run.step(Input::OperationDone(done)));
@@ -2173,15 +2329,21 @@ mod tests {
 
         assert_eq!(
             run_ending(
-                &Err(ApplyError::AbortedByUser {
+                &Err(ApplyError::Aborted {
                     resource_epoch: 1,
                     total: 3,
+                    at: AbortedAt::Operation { index: (2, 1) },
+                    by: AbortedBy::Cancel,
                 }),
                 root,
                 &plan_id,
                 no_source,
             ),
-            RunEnding::Aborted { resource_epoch: 1 },
+            RunEnding::Aborted {
+                resource_epoch: 1,
+                at: AbortedAt::Operation { index: (2, 1) },
+                by: AbortedBy::Cancel,
+            },
         );
         let needs_approval = vec![
             unapproved("/a", Difference::WasUnknown {}),
@@ -2740,31 +2902,61 @@ setup: (params, system) =>
     }
 
     #[test]
-    fn format_aborted_by_user_handles_epoch_zero() {
+    fn format_aborted_handles_epoch_zero() {
         // Abort at the first epoch: don't claim earlier work happened.
-        let msg = format_aborted_by_user(0, 3);
+        let msg = format_aborted(0, 3, AbortedAt::Ask, AbortedBy::No);
         assert!(msg.contains("resource epoch 1 of 3"));
         assert!(msg.contains("no earlier epochs ran"));
         assert!(!msg.contains("epochs 1"));
     }
 
     #[test]
-    fn format_aborted_by_user_singularises_single_prior_epoch() {
+    fn format_aborted_singularizes_single_prior_epoch() {
         // Abort at epoch 1 (0-indexed) of 3: exactly one prior epoch ran,
         // so the message is singular rather than "epochs 1 through 1".
-        let msg = format_aborted_by_user(1, 3);
+        let msg = format_aborted(1, 3, AbortedAt::Ask, AbortedBy::No);
         assert!(msg.contains("resource epoch 2 of 3"));
         assert!(msg.contains("epoch 1 has already been applied"));
         assert!(!msg.contains("through"));
     }
 
     #[test]
-    fn format_aborted_by_user_lists_prior_epochs() {
+    fn format_aborted_lists_prior_epochs() {
         // Abort at epoch 2 (0-indexed) of 4: epochs 1 and 2 (one-based)
         // already ran. Use "through" for prose clarity rather than `..`.
-        let msg = format_aborted_by_user(2, 4);
+        let msg = format_aborted(2, 4, AbortedAt::Ask, AbortedBy::No);
         assert!(msg.contains("resource epoch 3 of 4"));
         assert!(msg.contains("epochs 1 through 2"));
+    }
+
+    /// The message says where the run stood and what stopped it, and for
+    /// a stop in the middle of an epoch that the operations before it stay
+    /// applied.
+    #[test]
+    fn format_aborted_says_where_the_run_stood_and_what_stopped_it() {
+        assert_eq!(
+            format_aborted(0, 2, AbortedAt::Ask, AbortedBy::NotAnAnswer),
+            "aborted at resource epoch 1 of 2, at its ask: a front end wrote a line that is no \
+             answer. No operation of that epoch was run; no earlier epochs ran. Re-run to retry \
+             from this epoch."
+        );
+        assert_eq!(
+            format_aborted(
+                1,
+                2,
+                AbortedAt::Operation { index: (3, 1) },
+                AbortedBy::Cancel
+            ),
+            "aborted at resource epoch 2 of 2, before its operation 3.1: it was canceled. Each \
+             operation of that epoch before it ran to its end and stays applied, and none after \
+             it was started; epoch 1 has already been applied to the target. Re-run to retry \
+             from this epoch."
+        );
+        let signalled = format_aborted(1, 2, AbortedAt::Probes, AbortedBy::Signal);
+        assert!(
+            signalled.contains("before its probes: a signal told its worker to stop"),
+            "{signalled}"
+        );
     }
 
     /// Drain `input` through `read_chunk` and return one `Vec<u8>` per

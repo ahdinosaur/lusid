@@ -159,7 +159,9 @@ where
 mod tests {
     use std::time::Duration;
 
-    use lusid_apply_stdio::{EpochSummary, RunEnding, STREAM_VERSION, Sequenced};
+    use lusid_apply_stdio::{
+        AbortedAt, AbortedBy, EpochSummary, RunEnding, STREAM_VERSION, Sequenced,
+    };
 
     use super::*;
     use crate::test_stream::{succeeded_line, version_line};
@@ -276,7 +278,11 @@ mod tests {
                 truncated_count: 0,
             },
         };
-        let aborted = AppUpdate::RunEnded(RunEnding::Aborted { resource_epoch: 0 });
+        let aborted = AppUpdate::RunEnded(RunEnding::Aborted {
+            resource_epoch: 0,
+            at: AbortedAt::Ask,
+            by: AbortedBy::No,
+        });
         let stream = format!(
             "{}\n{}\n{}\n",
             version_line(STREAM_VERSION),
@@ -314,7 +320,8 @@ mod tests {
             matches!(
                 events.last(),
                 Some(AppUpdate::RunEnded(RunEnding::Aborted {
-                    resource_epoch: 0
+                    resource_epoch: 0,
+                    ..
                 }))
             ),
             "{events:?}"

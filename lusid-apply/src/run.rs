@@ -98,8 +98,8 @@ use std::fmt::Display;
 use std::mem::Discriminant;
 
 use lusid_apply_stdio::{
-    AppUpdate, AtomAnswer, ChangeLabel, ChangeSet, Covered, Difference, EpochAsk, EpochSummary,
-    FiredHandler, Phase, Unapproved,
+    AbortedAt, AbortedBy, AppUpdate, AtomAnswer, ChangeLabel, ChangeSet, Covered, Difference,
+    EpochAsk, EpochSummary, FiredHandler, Phase, Unapproved,
 };
 use lusid_causality::{EpochError, compute_epochs};
 use lusid_operation::Operation;
@@ -160,13 +160,18 @@ pub(crate) enum Input<F> {
     /// epoch.
     Unanswered,
 
-    /// Stop the run. A cancel may come at any step. The run ends at once,
-    /// as aborted at the epoch it stands in, and asks for no probe and no
-    /// operation more. Nothing is undone: the operations of that epoch
-    /// that have run stay run. A probe or an operation still out when the
-    /// cancel comes is the driver's to end or to wait for, and what it
-    /// then feeds back is dropped, as every input after the end is.
-    Cancelled,
+    /// Stop the run, which `by` asked for. A cancel may come at any step.
+    /// The run ends at once, as aborted at the epoch it stands in, and
+    /// asks for no probe and no operation more. Nothing is undone: the
+    /// operations of that epoch that have run stay run.
+    ///
+    /// It is fed in place of the answer the run waits on, so the ending
+    /// says where the run stood by what that was
+    /// ([`Ending::Aborted`]). An operation that is out when a cancel
+    /// comes is the driver's to wait for: it feeds that operation's end
+    /// first, and the cancel in place of the next thing the run asks for.
+    /// What is fed after the end is dropped, as every input is.
+    Canceled { by: AbortedBy },
 }
 
 /// What the core asks of the driver. The driver does a step's effects in
@@ -192,18 +197,23 @@ pub(crate) enum Effect<F> {
     /// before shows: an epoch, or in a run held to a change set the
     /// changes of an epoch that the preview could not know.
     /// `resource_epoch` is the epoch of that event, which an answer names.
-    /// Answer with [`Input::Approved`], [`Input::Cancelled`] or
+    /// Answer with [`Input::Approved`], [`Input::Canceled`] or
     /// [`Input::Unanswered`].
     AskApproval { resource_epoch: usize },
 
-    /// Run this operation, and answer with [`Input::OperationDone`].
+    /// Run this operation, and answer with [`Input::OperationDone`], or
+    /// with [`Input::Canceled`] in its place, the operation not started.
     /// `index` is the operation's place in the stream, and `atoms` are the
     /// keys of the atoms it runs for, in the tree's order: each has a
     /// change that an approval covers. One operation is out at a time.
+    /// `started` is the event that says the operation has started, which
+    /// the driver writes as it starts the operation and no sooner, so the
+    /// stream never says of an operation that was not run that it started.
     RunOperation {
         index: (usize, usize),
         atoms: Vec<AtomKey>,
         operation: Operation,
+        started: AppUpdate,
     },
 
     /// The run has ended. It is a step's last effect, and the run's.
@@ -235,9 +245,15 @@ pub(crate) enum Ending<F> {
     /// changed an atom, which a preview never does.
     Succeeded { had_changes: bool },
 
-    /// The run was cancelled in this epoch: at its ask, before any of its
-    /// operations, or at a later step of it.
-    Aborted { resource_epoch: usize },
+    /// The run was canceled in this epoch. `at` is where it stood, read
+    /// off what the run waited on as the cancel was fed: the epoch's
+    /// probes, its ask, or an operation, which the cancel was fed in place
+    /// of. `by` is what asked for the cancel.
+    Aborted {
+        resource_epoch: usize,
+        at: AbortedAt,
+        by: AbortedBy,
+    },
 
     /// The atom of this key could not be probed.
     ProbeFailed {
@@ -459,15 +475,21 @@ impl Run {
         match (std::mem::replace(&mut self.stage, Stage::Ended), input) {
             (Stage::Ended, _) => {}
 
-            (
-                Stage::Probing { resource_epoch, .. }
-                | Stage::Asking { resource_epoch, .. }
-                | Stage::Operating {
-                    queue: OperationQueue { resource_epoch, .. },
-                    ..
-                },
-                Input::Cancelled,
-            ) => effects.push(Effect::End(Ending::Aborted { resource_epoch })),
+            (stage, Input::Canceled { by }) => {
+                let (resource_epoch, at) = match stage {
+                    Stage::Probing { resource_epoch, .. } => (resource_epoch, AbortedAt::Probes),
+                    Stage::Asking { resource_epoch, .. } => (resource_epoch, AbortedAt::Ask),
+                    Stage::Operating { index, queue, .. } => {
+                        (queue.resource_epoch, AbortedAt::Operation { index })
+                    }
+                    Stage::Ended => unreachable!("a run that has ended takes no input"),
+                };
+                effects.push(Effect::End(Ending::Aborted {
+                    resource_epoch,
+                    at,
+                    by,
+                }));
+            }
 
             (
                 Stage::Probing { .. },
@@ -982,13 +1004,13 @@ impl Run {
                 );
                 let index = (queue.operation_epoch, queue.next);
                 queue.next += 1;
-                effects.push(Effect::Emit(AppUpdate::OperationApplyStart { index }));
                 effects.push(Effect::RunOperation {
                     index,
                     // A set of arena indices, so the keys are in the
                     // tree's order.
                     atoms: atoms.iter().map(|&atom| self.key_of(atom)).collect(),
                     operation,
+                    started: AppUpdate::OperationApplyStart { index },
                 });
                 self.stage = Stage::Operating {
                     index,
@@ -1157,7 +1179,7 @@ impl<F> Input<F> {
             Input::OperationDone(_) => "an operation's end",
             Input::Approved => "an approval",
             Input::Unanswered => "an ask nobody answered",
-            Input::Cancelled => "a cancel",
+            Input::Canceled { .. } => "a cancel",
         }
     }
 }
@@ -1465,19 +1487,28 @@ mod tests {
                 Effect::AskApproval { resource_epoch } => {
                     format!("-> ask, of epoch {resource_epoch}")
                 }
+                // Two lines: the start event, which is the effect's own
+                // and written as the operation starts, and the run.
                 Effect::RunOperation {
                     index: (epoch, nth),
+                    started,
                     ..
-                } => format!("-> run {epoch}.{nth}"),
+                } => format!("{}\n-> run {epoch}.{nth}", sent(started)),
                 Effect::End(Ending::Succeeded { had_changes: true }) => {
                     "-> end: succeeded, with changes".to_string()
                 }
                 Effect::End(Ending::Succeeded { had_changes: false }) => {
                     "-> end: succeeded, with no change".to_string()
                 }
-                Effect::End(Ending::Aborted { resource_epoch }) => {
-                    format!("-> end: aborted at epoch {resource_epoch}")
-                }
+                Effect::End(Ending::Aborted {
+                    resource_epoch,
+                    at,
+                    by,
+                }) => format!(
+                    "-> end: aborted at epoch {resource_epoch}, {}: {}",
+                    at.words(),
+                    by.words()
+                ),
                 Effect::End(Ending::ProbeFailed { atom, .. }) => {
                     format!("-> end: the probe of {atom} failed")
                 }
@@ -1513,6 +1544,7 @@ mod tests {
                     differences.len()
                 ),
             })
+            .flat_map(|told| told.lines().map(str::to_owned).collect::<Vec<_>>())
             .collect()
     }
 
@@ -1965,10 +1997,13 @@ mod tests {
         assert_eq!(step(&mut run, probed(2, absent())), [] as [&str; 0]);
     }
 
-    /// The cancel comes while the first of the epoch's two operations is
-    /// out.
+    /// A cancel in the middle of an epoch. The driver lets the operation
+    /// that is out run to its end and feeds that first, then feeds the
+    /// cancel in place of the next operation, which never starts: so
+    /// every operation that started has its end, and the ending says
+    /// which one the run stopped before.
     #[test]
-    fn a_cancel_in_the_middle_of_an_epoch_ends_the_run_as_aborted() {
+    fn a_cancel_between_two_operations_of_an_epoch_ends_the_run_as_aborted_before_the_second() {
         let (mut run, _) = two_epochs();
         step(&mut run, probed(2, absent()));
         step(&mut run, probed(4, absent()));
@@ -1976,48 +2011,103 @@ mod tests {
             step(&mut run, Input::Approved).last().map(String::as_str),
             Some("-> run 0.0"),
         );
+        assert_eq!(
+            step(&mut run, Input::OperationDone(Ok(()))),
+            [
+                "OperationApplyComplete 0.0",
+                "OperationApplyStart 0.1",
+                "-> run 0.1",
+            ],
+        );
 
         assert_eq!(
-            step(&mut run, Input::Cancelled),
-            ["-> end: aborted at epoch 0"],
+            step(
+                &mut run,
+                Input::Canceled {
+                    by: AbortedBy::Cancel
+                }
+            ),
+            ["-> end: aborted at epoch 0, before its operation 0.1: it was canceled"],
         );
-        // The operation that was out ends after the run has: the second
-        // operation is not asked for, nor the probe of epoch 1.
+        // Nothing is asked for after the end, whatever is fed.
         assert_eq!(
             step(&mut run, Input::OperationDone(Ok(()))),
             [] as [&str; 0],
         );
     }
 
+    /// The start of an operation is the effect's own, which the driver
+    /// writes as it starts the operation: a cancel fed in place of the
+    /// operation leaves no start in the stream.
     #[test]
-    fn a_cancel_while_probes_are_out_asks_for_nothing_more() {
+    fn an_operation_s_start_is_written_with_the_operation_and_no_sooner() {
+        let (mut run, _) = two_epochs();
+        step(&mut run, probed(2, absent()));
+        step(&mut run, probed(4, present()));
+        let asked = run.step(Input::<Failure>::Approved);
+        assert!(
+            !asked.iter().any(|effect| matches!(
+                effect,
+                Effect::Emit(AppUpdate::OperationApplyStart { .. })
+            )),
+            "the start is no event of its own",
+        );
+        assert!(matches!(
+            asked.last(),
+            Some(Effect::RunOperation {
+                index: (0, 0),
+                started: AppUpdate::OperationApplyStart { index: (0, 0) },
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn a_cancel_while_probes_are_out_ends_the_run_and_asks_for_nothing_more() {
         let (mut run, _) = two_epochs();
         step(&mut run, probed(2, absent()));
 
         assert_eq!(
-            step(&mut run, Input::Cancelled),
-            ["-> end: aborted at epoch 0"],
+            step(
+                &mut run,
+                Input::Canceled {
+                    by: AbortedBy::Signal
+                }
+            ),
+            ["-> end: aborted at epoch 0, before its probes: a signal told its worker to stop"],
         );
+        // A probe that was still out comes back to a run that has ended:
+        // nothing is diffed, asked or run for it.
         assert_eq!(step(&mut run, probed(4, absent())), [] as [&str; 0]);
     }
 
-    /// A no to the ask, which is the one cancel the worker's binary
-    /// feeds: before any operation of the epoch.
+    /// A no to the ask, and a cancel that comes while the ask stands:
+    /// each ends the run before any operation of the epoch, and the
+    /// ending says which it was.
     #[test]
-    fn a_cancel_at_the_ask_ends_the_run_before_the_epoch_s_operations() {
-        let (mut run, _) = two_epochs();
-        step(&mut run, probed(2, absent()));
-        assert_eq!(
-            step(&mut run, probed(4, present()))
-                .last()
-                .map(String::as_str),
-            Some("-> ask, of epoch 0"),
-        );
+    fn a_cancel_at_the_ask_ends_the_run_before_the_epoch_s_operations_and_says_what_stopped_it() {
+        for (by, said) in [
+            (AbortedBy::No, "a front end said no"),
+            (
+                AbortedBy::NotAnAnswer,
+                "a front end wrote a line that is no answer",
+            ),
+            (AbortedBy::Cancel, "it was canceled"),
+        ] {
+            let (mut run, _) = two_epochs();
+            step(&mut run, probed(2, absent()));
+            assert_eq!(
+                step(&mut run, probed(4, present()))
+                    .last()
+                    .map(String::as_str),
+                Some("-> ask, of epoch 0"),
+            );
 
-        assert_eq!(
-            step(&mut run, Input::Cancelled),
-            ["-> end: aborted at epoch 0"],
-        );
+            assert_eq!(
+                step(&mut run, Input::Canceled { by }),
+                [format!("-> end: aborted at epoch 0, at its ask: {said}")],
+            );
+        }
     }
 
     /// One item with a handler and two atoms, `/a` (2) in epoch 0 and `/b`
@@ -2857,8 +2947,8 @@ mod tests {
         step(&mut run, probed(4, absent()));
         step(&mut run, probed(5, absent()));
         assert_eq!(
-            step(&mut run, Input::Cancelled),
-            ["-> end: aborted at epoch 1"],
+            step(&mut run, Input::Canceled { by: AbortedBy::No }),
+            ["-> end: aborted at epoch 1, at its ask: a front end said no"],
         );
     }
 

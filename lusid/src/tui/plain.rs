@@ -550,9 +550,16 @@ fn ending_line(ending: &RunEnding, app: &AppView) -> String {
                 }
             }
         },
-        RunEnding::Aborted { resource_epoch } => {
-            format!("run aborted at epoch {}", resource_epoch + 1)
-        }
+        RunEnding::Aborted {
+            resource_epoch,
+            at,
+            by,
+        } => format!(
+            "run aborted at epoch {}, {}: {}",
+            resource_epoch + 1,
+            at.words(),
+            by.words()
+        ),
         RunEnding::NeedsApproval {
             resource_epoch,
             ask,
@@ -582,12 +589,14 @@ fn ending_line(ending: &RunEnding, app: &AppView) -> String {
 
 /// How a listing says a run ended, in the words the digest ends a run
 /// with: `succeeded`, `failed (<kind>)`, `aborted at epoch <n>` and `needs
-/// approval at epoch <n>`, each as [`ending_line`] has it after `run `. An
-/// apply that succeeded says whether it changed anything, which a listing
-/// reads from the final event alone, with no count. A record with no final
-/// event is a run `in flight` where its worker still holds the record, and
-/// else one that `did not end`: it was killed, or could not write its
-/// record to the end. A record that does not read says why.
+/// approval at epoch <n>`, each as [`ending_line`] begins it after `run `.
+/// Where in its epoch an aborted run stood, and what stopped it, are the
+/// digest's and the record's to say. An apply that succeeded says whether
+/// it changed anything, which a listing reads from the final event alone,
+/// with no count. A record with no final event is a run `in flight` where
+/// its worker still holds the record, and else one that `did not end`: it
+/// was killed, or could not write its record to the end. A record that
+/// does not read says why.
 pub(crate) fn listed_ending(run: &ListedRun) -> String {
     if let Some(why) = &run.unread {
         return format!("unread: {why}");
@@ -606,7 +615,7 @@ pub(crate) fn listed_ending(run: &ListedRun) -> String {
             (RunKind::Parse | RunKind::Preview, _) => "succeeded".to_owned(),
         },
         RunEnding::Failed { error } => format!("failed ({})", kind_word(&error.kind)),
-        RunEnding::Aborted { resource_epoch } => {
+        RunEnding::Aborted { resource_epoch, .. } => {
             format!("aborted at epoch {}", resource_epoch + 1)
         }
         RunEnding::NeedsApproval { resource_epoch, .. } => {
@@ -723,8 +732,9 @@ fn count_changed_leaves(app: &AppView) -> usize {
 mod tests {
     use super::*;
     use lusid_apply_stdio::{
-        AppUpdate, AtomAnswer, ChangeSet, Covered, Difference, Ended, EpochAsk, FiredHandler,
-        RunError, RunKind, RunName, RunStart, SourcePosition, SourceSpan, Unapproved,
+        AbortedAt, AbortedBy, AppUpdate, AtomAnswer, ChangeSet, Covered, Difference, Ended,
+        EpochAsk, FiredHandler, RunError, RunKind, RunName, RunStart, SourcePosition, SourceSpan,
+        Unapproved,
     };
     use lusid_operation::Operation;
     use lusid_operation::operations::file::FilePath;
@@ -779,7 +789,14 @@ mod tests {
             (listed(parse, succeeded(false)), "succeeded"),
             (listed(apply, Some(failed)), "failed (not-as-approved)"),
             (
-                listed(apply, Some(RunEnding::Aborted { resource_epoch: 1 })),
+                listed(
+                    apply,
+                    Some(RunEnding::Aborted {
+                        resource_epoch: 1,
+                        at: AbortedAt::Ask,
+                        by: AbortedBy::No,
+                    }),
+                ),
                 "aborted at epoch 2",
             ),
             (
@@ -1312,14 +1329,30 @@ mod tests {
         );
     }
 
+    /// The line names the epoch from 1, then where in it the run stood
+    /// and what stopped it.
     #[test]
-    fn digest_aborted_names_the_epoch_one_based() {
-        let line = digest(
-            &ended(RunEnding::Aborted { resource_epoch: 0 }),
-            &AppView::default(),
-        )
-        .unwrap();
-        assert_eq!(line, "run aborted at epoch 1");
+    fn digest_aborted_names_the_epoch_one_based_where_the_run_stood_and_what_stopped_it() {
+        let said = |at, by| {
+            let aborted = RunEnding::Aborted {
+                resource_epoch: 0,
+                at,
+                by,
+            };
+            digest(&ended(aborted), &AppView::default()).unwrap()
+        };
+        assert_eq!(
+            said(AbortedAt::Ask, AbortedBy::No),
+            "run aborted at epoch 1, at its ask: a front end said no"
+        );
+        assert_eq!(
+            said(AbortedAt::Operation { index: (2, 1) }, AbortedBy::Cancel),
+            "run aborted at epoch 1, before its operation 2.1: it was canceled"
+        );
+        assert_eq!(
+            said(AbortedAt::Probes, AbortedBy::Signal),
+            "run aborted at epoch 1, before its probes: a signal told its worker to stop"
+        );
     }
 
     #[test]

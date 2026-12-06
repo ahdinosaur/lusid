@@ -148,7 +148,8 @@ pub(crate) enum Mode {
     /// stream. For one run it is the record's lines, which read as the
     /// run's stream did: from a point where the read names one, and where
     /// it follows the run, with each line the run writes meanwhile, to the
-    /// run's end.
+    /// run's end. For a cancel it is empty: the worker tells the run to
+    /// stop, and returns.
     Runs(Read),
 }
 
@@ -368,6 +369,10 @@ impl Job<'_> {
                     if *answers {
                         args.push("--answers".to_owned());
                     }
+                }
+                Read::Cancel { run } => {
+                    args.push("--cancel-run".to_owned());
+                    args.push(run.to_string());
                 }
             }
             return Ok(WorkerCommand::new(worker, args));

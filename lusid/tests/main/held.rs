@@ -12,6 +12,9 @@
 //!
 //! A run that asks is held at its ask the same way, so that a test knows
 //! who is attached when the run looks for someone to answer.
+//!
+//! A run is canceled with `lusid runs <machine> <run> --cancel`, which a
+//! test gives a held run, and then lets the run go.
 
 use std::{
     fs,
@@ -345,9 +348,10 @@ fn a_lusid_that_leaves_a_run_in_flight_prints_the_run_s_name_and_its_worker_s_pr
     let process: u32 = said
         .split("as process ")
         .nth(1)
-        .and_then(|rest| rest.split(',').next())
+        .and_then(|rest| rest.split('.').next())
         .and_then(|process| process.parse().ok())
         .unwrap_or_else(|| panic!("the line names the worker's process: {said}"));
+    assert!(said.ends_with("and with `--cancel` stops it."), "{said}");
     let command = fs::read_to_string(format!("/proc/{process}/cmdline")).expect("the worker runs");
     assert!(command.contains("lusid-apply"), "{command:?}");
     assert!(command.contains("--carry-on"), "{command:?}");
@@ -1201,4 +1205,80 @@ fn the_plain_log_and_json_attached_from_the_start_or_from_a_point_are_not_someon
         let front_end = wait_for(front_end);
         assert_eq!(front_end.code, Some(4), "{front_end}");
     }
+}
+
+/// A person stops a run with `lusid runs <machine> <run> --cancel`: the
+/// run is told to stop, which lusid says once the cancel is written, and
+/// then followed to its end. Held before its probes, the run makes none
+/// once it is let go, and ends as aborted, as the `lusid` that started it
+/// and the one that canceled it both say. A cancel of the run once it
+/// has ended is refused by its name.
+#[test]
+fn lusid_runs_with_cancel_cancels_a_held_run_which_ends_as_aborted_once_let_go() {
+    let held = held_at(one_directory_project(), BEFORE_THE_PROBES);
+    let (project, run) = (&held.project, &held.run);
+
+    let mut canceler = project.start(&["runs", MACHINE, run, "--cancel"], &[]);
+    let log = BufReader::new(canceler.stderr.take().expect("lusid's stderr is a pipe"));
+    let told = format!("told the run {run} to stop");
+    // lusid says so once its worker has written the cancel: no clock says
+    // when a cancel is written.
+    let mut log = within_budget("lusid to tell the run to stop", move || {
+        let mut log = log;
+        loop {
+            let mut line = String::new();
+            let read = log.read_line(&mut line).expect("read lusid's stderr");
+            assert_ne!(read, 0, "lusid ended before it told the run to stop");
+            if line.contains(&told) {
+                return log;
+            }
+        }
+    });
+    assert!(!project.target().exists(), "nothing is made yet");
+
+    drop(held.held);
+    let lusid = over(project, held.watched, held.lusid);
+    assert_eq!(lusid.code, Some(130), "{lusid}");
+    assert!(!project.target().exists(), "the run made nothing");
+    let last = lines_of(&project.only_record_file())
+        .pop()
+        .expect("the record holds a line");
+    assert_eq!(
+        serde_json::to_value(&last.event).expect("an event is JSON"),
+        json!({ "RunEnded": { "Aborted": {
+            "resource_epoch": 0,
+            "at": "Probes",
+            "by": "Cancel",
+        } } }),
+    );
+
+    // The lusid that canceled followed the run to its end, and exits as
+    // the run ended.
+    let (followed, status) = within_budget("the lusid that canceled to end", move || {
+        let mut followed = String::new();
+        log.read_to_string(&mut followed)
+            .expect("read lusid's stderr");
+        (followed, canceler.wait().expect("wait on lusid"))
+    });
+    assert_eq!(status.code(), Some(130), "{followed}");
+    assert!(
+        followed.contains("run aborted at epoch 1, before its probes: it was canceled"),
+        "{followed}"
+    );
+
+    // The run has ended: a cancel of it is refused by its name, and its
+    // record is as it was.
+    let record = fs::read_to_string(project.only_record_file()).expect("read the record");
+    let again = project.lusid(&["runs", MACHINE, run, "--cancel"]);
+    assert_eq!(again.code, Some(1), "{again}");
+    assert!(
+        again.stderr.contains(&format!(
+            "the run {run} of machine {MACHINE:?} is over, so nothing was canceled"
+        )),
+        "{again}"
+    );
+    assert_eq!(
+        fs::read_to_string(project.only_record_file()).expect("read the record"),
+        record
+    );
 }

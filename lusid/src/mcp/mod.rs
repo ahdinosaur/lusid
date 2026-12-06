@@ -71,7 +71,7 @@ pub enum McpError {
     #[error("the session did not start: {0}")]
     Start(#[source] Box<ServerInitializeError>),
 
-    /// A task that serves the session panicked or was cancelled. The log
+    /// A task that serves the session panicked or was canceled. The log
     /// on stderr holds what it did last.
     #[error("a task of the session did not run to its end: {0}")]
     Task(#[source] tokio::task::JoinError),
@@ -460,8 +460,9 @@ enum NotSucceeded {
         worker: Option<Box<AppError>>,
     },
 
-    /// The final event says the run stopped at an epoch's confirm. The
-    /// epoch is counted from 1, as the plain log's last line counts one.
+    /// The final event says the run was aborted at an epoch: told no at
+    /// its ask, or canceled. The epoch is counted from 1, as the plain
+    /// log's last line counts one.
     #[error("the run was aborted at epoch {epoch} ({})", worker_end(.worker.as_deref()))]
     Aborted {
         epoch: usize,
@@ -531,7 +532,7 @@ fn succeeded(events: &[AppUpdate], result: Result<(), AppError>) -> Result<(), N
             error: Box::new(error.clone()),
             worker: result.err().map(Box::new),
         }),
-        (Some(RunEnding::Aborted { resource_epoch }), result) => Err(NotSucceeded::Aborted {
+        (Some(RunEnding::Aborted { resource_epoch, .. }), result) => Err(NotSucceeded::Aborted {
             epoch: resource_epoch + 1,
             worker: result.err().map(Box::new),
         }),
@@ -1322,7 +1323,9 @@ impl ServerHandler for Server {}
 
 #[cfg(test)]
 mod tests {
-    use lusid_apply_stdio::{Difference, EpochAsk, SourcePosition, SourceSpan, Unapproved};
+    use lusid_apply_stdio::{
+        AbortedAt, AbortedBy, Difference, EpochAsk, SourcePosition, SourceSpan, Unapproved,
+    };
     use lusid_operation::Operation;
     use lusid_operation::operations::file::FilePath;
     use lusid_operation::operations::systemd::SystemdOperation;
@@ -1366,7 +1369,11 @@ mod tests {
                 message: "no such state".to_owned(),
             },
         });
-        let aborted = ended(RunEnding::Aborted { resource_epoch: 2 });
+        let aborted = ended(RunEnding::Aborted {
+            resource_epoch: 2,
+            at: AbortedAt::Ask,
+            by: AbortedBy::No,
+        });
         let needs_approval = ended(RunEnding::NeedsApproval {
             resource_epoch: 2,
             ask: EpochAsk::Unknown,

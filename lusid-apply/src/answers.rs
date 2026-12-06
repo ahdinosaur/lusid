@@ -1,5 +1,6 @@
-//! The road an answer travels: how a yes or a no gets from a front end to
-//! the run that asked. See the crate README, "Who answers an ask".
+//! The road an answer travels, and a cancel: how a yes, a no or a cancel
+//! gets from a front end to the run. See the crate README, "Who answers an
+//! ask" and "Canceling a run".
 //!
 //! A run asks by writing [`AppUpdate::EpochReady`](lusid_apply_stdio::AppUpdate::EpochReady),
 //! and then looks who is there to answer. A front end is there while it
@@ -19,6 +20,13 @@
 //! another is dropped, so an answer that comes late approves nothing of a
 //! later ask. A line that is no answer is a no.
 //!
+//! A cancel is one line too, a [`CancelRun`], which names no ask
+//! ([`cancel`]). The run reads both doors from its start to its end, on a
+//! thread of its own ([`Listener`]), so a cancel is heard wherever the run
+//! stands, and a front end's write never waits on the run. What is read
+//! while no ask stands and is no cancel is dropped, and kept for no later
+//! ask. An ask stands from just before its `EpochReady` is written.
+//!
 //! A FIFO does not tell its writers apart. The reading worker writes each
 //! line in one write of `PIPE_BUF` bytes at most, which reaches the road
 //! whole, so the lines of front ends that came by it never mix. A process
@@ -29,19 +37,22 @@
 //! before an answer came, the ask is unanswered, and the run ends as one
 //! that needs approval.
 //!
-//! Whoever can write on the road can approve a change to this machine. The
-//! road is a FIFO of mode `0600` in the records' directory, which is the
-//! worker's user's alone ([`held_private`](crate::record::held_private)),
-//! so the user the run is as, and root, can open it and nobody else.
+//! Whoever can write on the road can approve a change to this machine, and
+//! can stop a run. The road is a FIFO of mode `0600` in the records'
+//! directory, which is the worker's user's alone
+//! ([`held_private`](crate::record::held_private)), so the user the run is
+//! as, and root, can open it and nobody else.
 
 use std::{
     fs::{File, OpenOptions},
-    io::{self, BufRead, Read, Write},
+    io::{self, BufRead, PipeReader, PipeWriter, Read, Write},
     os::{
-        fd::AsFd,
+        fd::{AsFd, BorrowedFd},
         unix::fs::{FileTypeExt, OpenOptionsExt},
     },
     path::{Path, PathBuf},
+    sync::mpsc,
+    thread::JoinHandle,
 };
 
 use nix::{
@@ -53,9 +64,12 @@ use nix::{
     unistd::mkfifo,
 };
 use thiserror::Error;
+use tokio::sync::oneshot;
 use tracing::{debug, info, warn};
 
-use lusid_apply_stdio::{AckAction, AskAnswer, RunName};
+use lusid_apply_stdio::{AckAction, AskAnswer, CancelRun, RunName};
+
+use crate::record::{in_flight, record_path};
 
 /// What a road's file name ends in, after the run's name.
 const ROAD_SUFFIX: &str = ".answers";
@@ -73,15 +87,16 @@ pub(crate) fn road_path(dir: &Path, run: &RunName) -> PathBuf {
     dir.join(format!("{run}{ROAD_SUFFIX}"))
 }
 
-/// Why a run's road could not be made. The run does not go on without it:
-/// a front end that attached later could not answer, and would not know.
-/// Each names the directory or the file, and nothing of the plan was read.
+/// Why a run's road could not be made, or cannot be listened on. The run
+/// does not go on without it: a front end that attached later could not
+/// answer, nobody could cancel the run, and neither would know. Each names
+/// the directory or the file, and nothing of the plan was read.
 #[derive(Error, Debug)]
 pub enum AnswersError {
     /// The records' directory cannot be listed for the roads that runs
     /// which were killed left in it. The run has just made sure of the
     /// directory, so something changed it since: look at what stands at
-    /// `dir`, and apply again.
+    /// `dir`, and run again.
     #[error("the records' directory {} cannot be read for the roads left in it: {source}", dir.display())]
     ReadDir {
         /// The records' directory.
@@ -91,7 +106,7 @@ pub enum AnswersError {
     },
 
     /// A road that a run which was killed left cannot be removed. Remove
-    /// what stands at `path` by hand, and apply again.
+    /// what stands at `path` by hand, and run again.
     #[error("the road an earlier run left, {}, cannot be removed: {source}", path.display())]
     Clear {
         /// The road that was left.
@@ -118,6 +133,12 @@ pub enum AnswersError {
         #[source]
         source: io::Error,
     },
+
+    /// The thread that reads the road cannot be started, or the pipe that
+    /// wakes it cannot be made: the system is out of threads or of open
+    /// files. Run again once it has some to give.
+    #[error("the run cannot listen on its road: {0}")]
+    Listen(#[source] io::Error),
 }
 
 /// What became of an ask.
@@ -126,15 +147,33 @@ pub(crate) enum Answered {
     /// A front end said yes to it.
     Yes,
 
-    /// A front end said no to it, or wrote a line that is no answer.
+    /// A front end said no to it.
     No,
+
+    /// A front end wrote a line that is no answer and no cancel while the
+    /// ask stood, which is read as a no: consent is explicit.
+    NotAnAnswer,
 
     /// Nobody was there to answer when the run looked, or everyone who
     /// was has left with no answer.
     Nobody,
 }
 
-/// Who answers the asks of one run.
+/// What ended one wait on the front ends ([`Answers::attend`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Heard {
+    /// The ask that stands was answered, or has nobody to answer it.
+    Answered(Answered),
+
+    /// A cancel was read.
+    Cancel,
+
+    /// The wait was woken: whoever holds the other end of the wake pipe
+    /// wrote to it, or closed it.
+    Woken,
+}
+
+/// Who a run hears from: whoever answers its asks, and whoever cancels it.
 pub(crate) struct Answers {
     /// Every ask is answered yes, unseen: `--yes`.
     yes: bool,
@@ -148,17 +187,19 @@ pub(crate) struct Answers {
 }
 
 impl Answers {
-    /// Every ask is answered yes, and nothing is read.
-    pub(crate) fn yes() -> Self {
+    /// Every ask is answered yes, and no answer is read. A cancel is still
+    /// read from `road`.
+    pub(crate) fn yes(road: Option<Road>) -> Self {
         Self {
             yes: true,
             stdin: None,
-            road: None,
+            road,
         }
     }
 
-    /// The answers of a run that asks: on `stdin`, where whoever started
-    /// the worker answers there, and on `road`.
+    /// What a run that answers nothing itself hears: on `stdin`, where
+    /// whoever started the worker answers there, and on `road`. A run that
+    /// asks nothing, as a preview, hears a cancel on its road.
     pub(crate) fn of(stdin: Option<File>, road: Option<Road>) -> Self {
         Self {
             yes: false,
@@ -173,96 +214,132 @@ impl Answers {
         stdin.map(File::from).map_err(AnswersError::Stdin)
     }
 
-    /// The answer to the ask of `resource_epoch`, which the run has just
-    /// written. It waits for as long as someone is there and has not
-    /// answered, so it is called off the runtime's own threads.
-    //
-    // Note(cc): the stdin and the road are read here alone, at an ask. What
-    // a front end writes between asks waits in the pipe, and a write to a
-    // road that is full waits for the next ask. Trigger: a cancel that is
-    // to reach a run in the middle of an epoch, which has the run read its
-    // road all through.
-    pub(crate) fn next(&mut self, resource_epoch: usize) -> Answered {
-        if self.yes {
-            return Answered::Yes;
+    /// Read the front ends until something ends the wait. `asked` is the
+    /// epoch of the ask that stands, which the run has just written, and
+    /// `None` between asks.
+    ///
+    /// - A cancel ends it, with or without an ask.
+    /// - With an ask: an answer that names it, a line that is no answer,
+    ///   or nobody there to answer.
+    /// - `wake` becoming readable, or closing, ends it too.
+    ///
+    /// With no ask, every line that is no cancel is dropped, and kept for
+    /// no later ask. The wait blocks, so it is made off the runtime's own
+    /// threads.
+    pub(crate) fn attend(&mut self, asked: Option<usize>, wake: &PipeReader) -> Heard {
+        if self.yes && asked.is_some() {
+            return match self.hear(None) {
+                Took::Cancel => Heard::Cancel,
+                _ => Heard::Answered(Answered::Yes),
+            };
         }
         loop {
-            let mut there = false;
-            if let Some(stdin) = &mut self.stdin {
-                match stdin.take(resource_epoch) {
-                    Took::Answer(answer) => return answer,
-                    Took::Open => there = true,
-                    Took::Closed => {
-                        info!(
-                            "whoever started this run has closed its stdin, and answers no ask more"
-                        );
-                        self.stdin = None;
-                    }
+            match self.hear(asked) {
+                Took::Answer(answer) => return Heard::Answered(answer),
+                Took::Cancel => return Heard::Cancel,
+                Took::Closed if asked.is_some() => return Heard::Answered(Answered::Nobody),
+                Took::Open | Took::Closed => {}
+            }
+            match self.wait(wake.as_fd()) {
+                Ok(true) => return Heard::Woken,
+                Ok(false) => {}
+                Err(error) if asked.is_some() => {
+                    // Never a yes: a run that cannot wait for its answer
+                    // has nobody it can hear.
+                    warn!(%error, "the wait for an answer failed, which is read as nobody there");
+                    return Heard::Answered(Answered::Nobody);
                 }
-            }
-            if let Some(road) = &mut self.road {
-                match road.take(resource_epoch) {
-                    Ok(Took::Answer(answer)) => return answer,
-                    Ok(Took::Open) => there = true,
-                    Ok(Took::Closed) => {}
-                    // A road that cannot be waited on again is read no
-                    // more: a wait on it would return at once, for good.
-                    Err(error) => {
-                        warn!(road = %road.path.display(), %error, "the road cannot be opened again, so no front end answers by it from here on");
-                        self.road = None;
-                    }
+                // The listener then waits on the wake pipe alone, by its
+                // read of it.
+                Err(error) => {
+                    warn!(%error, "the wait on the run's front ends failed, so nothing is read from them until the run next looks");
+                    return Heard::Woken;
                 }
-            }
-            if !there {
-                return Answered::Nobody;
-            }
-            if let Err(error) = self.wait() {
-                // Never a yes: a run that cannot wait for its answer has
-                // nobody it can hear.
-                warn!(%error, "the wait for an answer failed, which is read as nobody there");
-                return Answered::Nobody;
             }
         }
     }
 
+    /// One look at both doors, with no wait: read what is there now, and
+    /// say what it gave. [`Took::Open`] where nothing was said and someone
+    /// is there, and [`Took::Closed`] where nobody is.
+    fn hear(&mut self, asked: Option<usize>) -> Took {
+        let mut there = false;
+        if let Some(stdin) = &mut self.stdin {
+            match stdin.take(asked) {
+                Took::Open => there = true,
+                Took::Closed => {
+                    info!("whoever started this run has closed its stdin, and answers no ask more");
+                    self.stdin = None;
+                }
+                said => return said,
+            }
+        }
+        if let Some(road) = &mut self.road {
+            match road.take(asked) {
+                Ok(Took::Open) => there = true,
+                Ok(Took::Closed) => {}
+                Ok(said) => return said,
+                // A road that cannot be waited on again is read no
+                // more: a wait on it would return at once, for good.
+                Err(error) => {
+                    warn!(road = %road.path.display(), %error, "the road cannot be opened again, so no front end answers by it from here on, and no cancel comes by it");
+                    self.road = None;
+                }
+            }
+        }
+        if there { Took::Open } else { Took::Closed }
+    }
+
     /// Wait until a front end that is there has written something, or has
-    /// left.
-    fn wait(&self) -> io::Result<()> {
+    /// left, or `wake` is readable or closed, which `true` says.
+    fn wait(&self, wake: BorrowedFd<'_>) -> io::Result<bool> {
         let fronts = [
             self.stdin.as_ref(),
             self.road.as_ref().map(|road| &road.front),
         ];
-        let mut waited: Vec<PollFd> = fronts
-            .iter()
-            .flatten()
-            .map(|front| PollFd::new(front.file.as_fd(), PollFlags::POLLIN))
-            .collect();
+        let mut waited = vec![PollFd::new(wake, PollFlags::POLLIN)];
+        waited.extend(
+            fronts
+                .iter()
+                .flatten()
+                .map(|front| PollFd::new(front.file.as_fd(), PollFlags::POLLIN)),
+        );
         match poll(&mut waited, PollTimeout::NONE) {
-            Ok(_) | Err(Errno::EINTR) => Ok(()),
+            Ok(_) => Ok(waited[0].revents().is_some_and(|woken| !woken.is_empty())),
+            Err(Errno::EINTR) => Ok(false),
             Err(error) => Err(error.into()),
         }
     }
 }
 
 /// What one look at a front end's lines gave.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Took {
-    /// An answer to the ask.
+    /// An answer to the ask that stands.
     Answer(Answered),
 
-    /// No answer yet, and someone holds it open.
+    /// A cancel.
+    Cancel,
+
+    /// Nothing said, and someone holds it open.
     Open,
 
-    /// No answer, and nobody holds it open.
+    /// Nothing said, and nobody holds it open.
     Closed,
 }
 
-/// One file that answers are read from: the worker's stdin, or the read
-/// end of a road.
+/// One file that lines are read from: the worker's stdin, or the read end
+/// of a road.
 struct Front {
     file: File,
 
     /// What was read and is not yet a whole line.
     buffered: Vec<u8>,
+
+    /// Whether the line in hand is longer than a line can be, and its
+    /// newline is not in yet: what is read up to that newline is the rest
+    /// of it, and no line.
+    overlong: bool,
 
     /// Whether a read of `file` waits where nothing is there to read: the
     /// worker's stdin does, and a road's read end does not.
@@ -275,6 +352,7 @@ impl Front {
         Self {
             file,
             buffered: Vec::new(),
+            overlong: false,
             waits: true,
         }
     }
@@ -284,16 +362,17 @@ impl Front {
         Self {
             file,
             buffered: Vec::new(),
+            overlong: false,
             waits: false,
         }
     }
 
-    /// Read what is there now, with no wait, and say what it gave of the
-    /// ask of `resource_epoch`.
-    fn take(&mut self, resource_epoch: usize) -> Took {
+    /// Read what is there now, with no wait, and say what it gave: of the
+    /// ask of the epoch `asked`, or with no ask standing.
+    fn take(&mut self, asked: Option<usize>) -> Took {
         loop {
-            if let Some(answer) = answer_in(&mut self.buffered, resource_epoch) {
-                return Took::Answer(answer);
+            if let Some(said) = said_in(&mut self.buffered, &mut self.overlong, asked) {
+                return said;
             }
             let mut chunk = [0; LINE_MAX];
             match self.read_now(&mut chunk) {
@@ -301,7 +380,7 @@ impl Front {
                 Ok(Some(read)) => self.buffered.extend_from_slice(&chunk[..read]),
                 Ok(None) => return Took::Open,
                 Err(error) => {
-                    warn!(%error, "answers cannot be read, which is read as nobody there");
+                    warn!(%error, "a front end's lines cannot be read, which is read as nobody there");
                     return Took::Closed;
                 }
             }
@@ -336,66 +415,97 @@ impl Front {
 }
 
 /// Take the whole lines out of `buffered`, in order, as far as the first
-/// that answers the ask of `resource_epoch`, and return that answer.
+/// that says something to the run, and return what it said: a cancel, or
+/// an answer to the ask of the epoch `asked`. `None` where no line that is
+/// in says anything. Never [`Took::Open`] or [`Took::Closed`].
 ///
-/// A line that names another ask is dropped. A line that is no answer is a
-/// no: consent is explicit, and anything else is not consent. So is a line
-/// longer than [`LINE_MAX`], whether its newline is in yet or not, so that
-/// what a line is read as never turns on how many reads it came in.
-fn answer_in(buffered: &mut Vec<u8>, resource_epoch: usize) -> Option<Answered> {
-    let too_long = || {
-        warn!("a line a front end wrote is longer than an answer can be, which is read as a no");
-        Some(Answered::No)
-    };
+/// - A cancel is one whether or not an ask stands.
+/// - An answer that names another ask than `asked` is dropped, and so is
+///   every answer while no ask stands: none is kept for a later ask.
+/// - A line that is neither is a no where an ask stands: consent is
+///   explicit, and anything else is not consent. With no ask it is
+///   dropped, since outside an ask only a cancel stops a run.
+/// - A line longer than [`LINE_MAX`] is neither, whether its newline is in
+///   yet or not, so that what a line is read as never turns on how many
+///   reads it came in. `overlong` holds that such a line's newline is
+///   still to come, so the rest of it is read as no line of its own.
+fn said_in(buffered: &mut Vec<u8>, overlong: &mut bool, asked: Option<usize>) -> Option<Took> {
     loop {
-        let Some(newline) = buffered.iter().position(|byte| *byte == b'\n') else {
-            if buffered.len() >= LINE_MAX {
-                buffered.clear();
-                return too_long();
+        let line = match buffered.iter().position(|byte| *byte == b'\n') {
+            Some(newline) => {
+                let line: Vec<u8> = buffered.drain(..=newline).collect();
+                if std::mem::take(overlong) {
+                    continue;
+                }
+                (line.len() <= LINE_MAX).then_some(line)
             }
-            return None;
+            None if *overlong => {
+                buffered.clear();
+                return None;
+            }
+            None if buffered.len() >= LINE_MAX => {
+                buffered.clear();
+                *overlong = true;
+                None
+            }
+            None => return None,
         };
-        let line: Vec<u8> = buffered.drain(..=newline).collect();
-        if line.len() > LINE_MAX {
-            return too_long();
+        let Some(line) = line else {
+            if asked.is_some() {
+                warn!(
+                    "a line a front end wrote is longer than an answer can be, which is read as a no"
+                );
+                return Some(Took::Answer(Answered::NotAnAnswer));
+            }
+            warn!(
+                "dropped a line a front end wrote that is longer than a line can be: no ask stands"
+            );
+            continue;
+        };
+        if serde_json::from_slice::<CancelRun>(&line).is_ok() {
+            return Some(Took::Cancel);
         }
-        match serde_json::from_slice::<AskAnswer>(&line) {
-            Ok(answer) if answer.resource_epoch == resource_epoch => {
-                return Some(match answer.action {
+        match (serde_json::from_slice::<AskAnswer>(&line), asked) {
+            (Ok(answer), Some(asked)) if answer.resource_epoch == asked => {
+                return Some(Took::Answer(match answer.action {
                     AckAction::Apply => Answered::Yes,
                     AckAction::Abort => Answered::No,
-                });
+                }));
             }
-            Ok(answer) => debug!(
+            (Ok(answer), asked) => debug!(
                 answers = answer.resource_epoch,
-                asked = resource_epoch,
-                "dropped an answer to another ask than the one the run stands at"
+                ?asked,
+                "dropped an answer to another ask than the one the run stands at, or to none"
             ),
-            Err(error) => {
+            (Err(error), Some(_)) => {
                 let line = String::from_utf8_lossy(&line);
                 warn!(line = %line.trim(), %error, "a line a front end wrote is no answer, which is read as a no");
-                return Some(Answered::No);
+                return Some(Took::Answer(Answered::NotAnAnswer));
+            }
+            (Err(error), None) => {
+                let line = String::from_utf8_lossy(&line);
+                warn!(line = %line.trim(), %error, "dropped a line a front end wrote that is no answer and no cancel: no ask stands");
             }
         }
     }
 }
 
 /// The road of one run: the FIFO a front end that attached after the
-/// run's start writes its answers into. The run holds its read end from
-/// its start to its end, and removes the FIFO as this is dropped.
+/// run's start writes its answers into, and a cancel is written into. The
+/// run holds its read end from its start to its end, and removes the FIFO
+/// as this is dropped.
 pub(crate) struct Road {
     path: PathBuf,
     front: Front,
 }
 
 impl Road {
-    /// Make the road of the apply `run` in the records' directory `dir`,
+    /// Make the road of the run `run` in the records' directory `dir`,
     /// which the run has made sure is its user's alone, and open it to
     /// read.
     ///
-    /// First every road in `dir` is removed. One apply is in flight at a
-    /// time, and only an apply has a road, so any that is there was left
-    /// by a run that was killed.
+    /// First every road in `dir` whose run is not in flight is removed:
+    /// it was left by a run that was killed.
     pub(crate) fn open(dir: &Path, run: &RunName) -> Result<Self, AnswersError> {
         clear_left(dir)?;
         let path = road_path(dir, run);
@@ -416,8 +526,8 @@ impl Road {
     /// does not return at once for the ones that have gone (poll(2): a
     /// FIFO's read end keeps `POLLHUP` once its last writer has closed).
     /// `Err` is a road that could not be opened again.
-    fn take(&mut self, resource_epoch: usize) -> io::Result<Took> {
-        let took = self.front.take(resource_epoch);
+    fn take(&mut self, asked: Option<usize>) -> io::Result<Took> {
+        let took = self.front.take(asked);
         if let Took::Closed = took {
             // What was read with no newline before every front end was
             // seen gone is no line, and is dropped. It is no rule that two
@@ -425,6 +535,7 @@ impl Road {
             // the pipe when the next writer writes does join that writer's
             // line, since a FIFO does not tell its writers apart.
             self.front.buffered.clear();
+            self.front.overlong = false;
             // The new read end is opened before the old one is closed, so
             // the FIFO is never without a reader, and what a front end
             // wrote meanwhile is still there to read.
@@ -451,7 +562,12 @@ fn open_to_read(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
-/// Remove every road in `dir`.
+/// Remove every road in `dir` whose run is not in flight: one a run that
+/// was killed left. A run holds the lock on its record from before it
+/// makes its road to the end of its process
+/// ([`in_flight`](crate::record::in_flight)), so the road of a run in
+/// flight, which a preview beside an apply may be, is never taken from
+/// under it.
 fn clear_left(dir: &Path) -> Result<(), AnswersError> {
     let unread = |source| AnswersError::ReadDir {
         dir: dir.to_owned(),
@@ -459,15 +575,23 @@ fn clear_left(dir: &Path) -> Result<(), AnswersError> {
     };
     for entry in std::fs::read_dir(dir).map_err(unread)? {
         let entry = entry.map_err(unread)?;
-        let is_road = entry
+        let run = entry
             .file_name()
             .to_str()
             .and_then(|name| name.strip_suffix(ROAD_SUFFIX))
-            .is_some_and(|name| name.parse::<RunName>().is_ok());
-        if !is_road {
+            .and_then(|name| name.parse::<RunName>().ok());
+        let Some(run) = run else {
             continue;
-        }
+        };
         let path = entry.path();
+        match in_flight(&record_path(dir, &run)) {
+            Ok(false) => {}
+            Ok(true) => continue,
+            Err(error) => {
+                debug!(road = %path.display(), %error, "left a road whose run's record cannot be read");
+                continue;
+            }
+        }
         match std::fs::remove_file(&path) {
             Ok(()) => debug!(road = %path.display(), "removed the road a run that was killed left"),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -479,8 +603,8 @@ fn clear_left(dir: &Path) -> Result<(), AnswersError> {
 
 /// Attach to the run `run` as a front end that answers: open its road in
 /// `dir` to write, which is what the run reads as someone there. `None`
-/// where the run has no road, or no run reads it: a run that asks nothing,
-/// one that is over, or one that has not made its road yet.
+/// where the run has no road, or no run reads it: a run that reads no
+/// plan's epochs, one that is over, or one that has not made its road yet.
 ///
 /// The caller has made sure that `dir` is this user's alone.
 pub(crate) fn attach(dir: &Path, run: &RunName) -> io::Result<Option<File>> {
@@ -511,6 +635,200 @@ pub(crate) fn attach(dir: &Path, run: &RunName) -> io::Result<Option<File>> {
     // answer is never dropped on the way.
     fcntl(&road, FcntlArg::F_SETFL(OFlag::empty()))?;
     Ok(Some(road))
+}
+
+/// Ask the run `run` to stop: write a cancel onto its road in `dir`, in
+/// one write, and close the road. `false` where the run has no road to
+/// open, as [`attach`] says.
+///
+/// Whoever cancels is there for the instant it holds the road open, which
+/// changes nothing of the run: the cancel ends it. The caller has made
+/// sure that `dir` is this user's alone.
+pub(crate) fn cancel(dir: &Path, run: &RunName) -> io::Result<bool> {
+    let Some(mut road) = attach(dir, run)? else {
+        return Ok(false);
+    };
+    road.write_all(CancelRun::LINE.as_bytes())?;
+    Ok(true)
+}
+
+/// What the run tells its listener, each with a byte on the wake pipe.
+enum Told {
+    /// Look at what is there now, and say whether a cancel has been read,
+    /// now or before.
+    Look(oneshot::Sender<bool>),
+
+    /// An ask is about to be written: read nothing until it is asked, so
+    /// that an answer written from here on is still there for it.
+    Stand(oneshot::Sender<()>),
+
+    /// The ask of this epoch is written: say what becomes of it.
+    Ask(usize, oneshot::Sender<Asked>),
+}
+
+/// What became of an ask, as the listener says it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Asked {
+    /// It was answered, or has nobody to answer it.
+    Answered(Answered),
+
+    /// A cancel was read, before the ask or while it stood.
+    Cancel,
+}
+
+/// The run's ear: a thread of the process's own that reads the run's
+/// front ends from the run's start to its end ([`Answers::attend`]).
+///
+/// The driver asks it three things: whether a cancel has been read, which
+/// it answers after one more look at what is there now, so a cancel that
+/// was written before the question is seen by it; to stand still for an
+/// ask that is about to be written; and what becomes of that ask.
+///
+/// Dropping it ends the thread and waits for it, which removes the run's
+/// road.
+pub(crate) struct Listener {
+    told: mpsc::Sender<Told>,
+    wake: Option<PipeWriter>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Listener {
+    /// Start listening to `answers`.
+    pub(crate) fn start(answers: Answers) -> Result<Self, AnswersError> {
+        let (woken, wake) = io::pipe().map_err(AnswersError::Listen)?;
+        let (told, tells) = mpsc::channel();
+        let thread = std::thread::Builder::new()
+            .name("lusid-apply-listener".to_owned())
+            .spawn(move || listen(answers, &tells, woken))
+            .map_err(AnswersError::Listen)?;
+        Ok(Self {
+            told,
+            wake: Some(wake),
+            thread: Some(thread),
+        })
+    }
+
+    /// Tell the listener `told`, and wake it. `false` where it is gone.
+    fn tell(&self, told: Told) -> bool {
+        let woken = self.told.send(told).is_ok()
+            && self
+                .wake
+                .as_ref()
+                .is_some_and(|mut wake| wake.write_all(&[0]).is_ok());
+        if !woken {
+            warn!("the run's listener has gone, so the run hears no front end");
+        }
+        woken
+    }
+
+    /// Whether a cancel has been read from a front end, after one more
+    /// look at what is there now.
+    pub(crate) async fn canceled(&self) -> bool {
+        let (reply, heard) = oneshot::channel();
+        self.tell(Told::Look(reply)) && heard.await.unwrap_or(false)
+    }
+
+    /// An ask is about to be written: from when this returns, an answer a
+    /// front end writes is kept for that ask.
+    pub(crate) async fn stand(&self) {
+        let (reply, stood) = oneshot::channel();
+        if self.tell(Told::Stand(reply)) {
+            let _ = stood.await;
+        }
+    }
+
+    /// What becomes of the ask of `resource_epoch`, which is written. It
+    /// waits for as long as someone is there and has not answered. With no
+    /// listener the ask has nobody to answer it, and never a yes.
+    pub(crate) async fn ask(&self, resource_epoch: usize) -> Asked {
+        let nobody = Asked::Answered(Answered::Nobody);
+        let (reply, answered) = oneshot::channel();
+        if !self.tell(Told::Ask(resource_epoch, reply)) {
+            return nobody;
+        }
+        answered.await.unwrap_or(nobody)
+    }
+}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        // Closing the wake pipe ends the listener's wait, whatever it
+        // waits on.
+        drop(self.wake.take());
+        if let Some(thread) = self.thread.take()
+            && thread.join().is_err()
+        {
+            warn!("the run's listener ended by a panic");
+        }
+    }
+}
+
+/// The listener's thread: read `answers` until `wake` closes.
+fn listen(mut answers: Answers, tells: &mpsc::Receiver<Told>, mut wake: PipeReader) {
+    // A cancel that was read stands from then on.
+    let mut canceled = false;
+    // Between `Stand` and `Ask` nothing is read.
+    let mut standing = false;
+    loop {
+        if !standing {
+            match answers.attend(None, &wake) {
+                Heard::Cancel => {
+                    if !canceled {
+                        info!(
+                            "a cancel was read: the run stops before the next thing it would start"
+                        );
+                    }
+                    canceled = true;
+                    continue;
+                }
+                Heard::Woken => {}
+                Heard::Answered(_) => unreachable!("no ask stands"),
+            }
+        }
+        // One byte for each thing told. None is a wake pipe that closed:
+        // the run is over.
+        let mut byte = [0];
+        if !matches!(wake.read(&mut byte), Ok(1)) {
+            return;
+        }
+        let Ok(told) = tells.recv() else {
+            return;
+        };
+        match told {
+            Told::Look(reply) => {
+                // A look reads with no ask standing, so it would drop an
+                // answer that was written for an ask about to be asked.
+                debug_assert!(
+                    !standing,
+                    "the run looks for a cancel between `Stand` and `Ask`"
+                );
+                canceled |= matches!(answers.hear(None), Took::Cancel);
+                let _ = reply.send(canceled);
+            }
+            Told::Stand(reply) => {
+                standing = true;
+                let _ = reply.send(());
+            }
+            Told::Ask(resource_epoch, reply) => {
+                standing = false;
+                let asked = if canceled {
+                    Asked::Cancel
+                } else {
+                    match answers.attend(Some(resource_epoch), &wake) {
+                        Heard::Answered(answered) => Asked::Answered(answered),
+                        Heard::Cancel => {
+                            canceled = true;
+                            Asked::Cancel
+                        }
+                        // The run waits on this ask no more, and what it
+                        // tells next says why.
+                        Heard::Woken => continue,
+                    }
+                };
+                let _ = reply.send(asked);
+            }
+        }
+    }
 }
 
 /// What a line too long to be an answer is passed on as: a line that is no
@@ -601,36 +919,72 @@ mod tests {
     /// The answers of a run under test, with every ask bounded: an ask
     /// that hangs fails its test within [`BUDGET`], and does not hang the
     /// suite. The ask is made on a thread of its own, which hands the
-    /// answers back with what it was given.
-    struct Bounded(Option<Answers>);
+    /// answers back with what it was given. Nothing wakes its wait: the
+    /// other end of the wake pipe is held, and never written.
+    struct Bounded {
+        answers: Option<Answers>,
+        wake: Option<(PipeReader, PipeWriter)>,
+    }
 
     impl Bounded {
         fn yes() -> Self {
-            Self(Some(Answers::yes()))
+            Self::over(Answers::yes(None))
         }
 
         fn of(stdin: Option<File>, road: Option<Road>) -> Self {
-            Self(Some(Answers::of(stdin, road)))
+            Self::over(Answers::of(stdin, road))
         }
 
-        fn next(&mut self, resource_epoch: usize) -> Answered {
-            let mut answers = self.0.take().expect("the last ask handed the answers back");
+        fn over(answers: Answers) -> Self {
+            Self {
+                answers: Some(answers),
+                wake: Some(io::pipe().unwrap()),
+            }
+        }
+
+        /// What ends the wait at the ask of `resource_epoch`.
+        fn heard_at(&mut self, resource_epoch: usize) -> Heard {
+            let mut answers = self
+                .answers
+                .take()
+                .expect("the last ask handed the answers back");
+            let wake = self.wake.take().expect("the last ask handed the pipe back");
             let (done, waited) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
-                let answered = answers.next(resource_epoch);
-                let _ = done.send((answers, answered));
+                let heard = answers.attend(Some(resource_epoch), &wake.0);
+                let _ = done.send((answers, wake, heard));
             });
-            let (answers, answered) = waited
+            let (answers, wake, heard) = waited
                 .recv_timeout(BUDGET)
                 .unwrap_or_else(|_| panic!("the ask had no answer after {BUDGET:?}"));
-            self.0 = Some(answers);
-            answered
+            self.answers = Some(answers);
+            self.wake = Some(wake);
+            heard
+        }
+
+        /// What becomes of the ask of `resource_epoch`, which no cancel
+        /// ends.
+        fn next(&mut self, resource_epoch: usize) -> Answered {
+            match self.heard_at(resource_epoch) {
+                Heard::Answered(answered) => answered,
+                other => panic!("the ask was ended by {other:?}"),
+            }
+        }
+
+        /// One look at what the front ends have written, with no ask
+        /// standing: whether a cancel was among it.
+        fn canceled_between_asks(&mut self) -> bool {
+            let answers = self
+                .answers
+                .as_mut()
+                .expect("the last ask handed the answers back");
+            matches!(answers.hear(None), Took::Cancel)
         }
 
         /// Whether the run still reads its road.
         fn reads_its_road(&self) -> bool {
             let answers = self
-                .0
+                .answers
                 .as_ref()
                 .expect("the last ask handed the answers back");
             answers.road.is_some()
@@ -715,16 +1069,17 @@ mod tests {
     }
 
     #[test]
-    fn a_line_that_is_no_answer_is_a_no() {
+    fn a_line_that_is_no_answer_is_a_no_that_says_so() {
         for line in [
             "yes\n",
             "{\"action\":\"apply\"}\n",
             "{\"resource_epoch\":1}\n",
+            "{\"resource_epoch\":1,\"action\":\"cancel\"}\n",
             "\n",
         ] {
             let (mut answers, mut starter) = answered_by_its_starter();
             starter.write_all(line.as_bytes()).unwrap();
-            assert_eq!(answers.next(1), Answered::No, "{line:?}");
+            assert_eq!(answers.next(1), Answered::NotAnAnswer, "{line:?}");
         }
     }
 
@@ -732,7 +1087,7 @@ mod tests {
     fn what_is_longer_than_a_line_can_be_is_a_no() {
         let (mut answers, mut starter) = answered_by_its_starter();
         starter.write_all(&vec![b' '; LINE_MAX]).unwrap();
-        assert_eq!(answers.next(1), Answered::No);
+        assert_eq!(answers.next(1), Answered::NotAnAnswer);
     }
 
     /// A yes padded past the longest size is a no on the worker's stdin
@@ -745,18 +1100,29 @@ mod tests {
 
         let (mut answers, mut starter) = answered_by_its_starter();
         starter.write_all(padded.as_bytes()).unwrap();
-        assert_eq!(answers.next(1), Answered::No);
+        assert_eq!(answers.next(1), Answered::NotAnAnswer);
 
+        let mut overlong = false;
         let mut buffered = padded.as_bytes()[..100].to_vec();
-        assert_eq!(answer_in(&mut buffered, 1), None, "no newline is in yet");
+        assert_eq!(
+            said_in(&mut buffered, &mut overlong, Some(1)),
+            None,
+            "no newline is in yet"
+        );
         buffered.extend_from_slice(&padded.as_bytes()[100..]);
-        assert_eq!(answer_in(&mut buffered, 1), Some(Answered::No));
+        assert_eq!(
+            said_in(&mut buffered, &mut overlong, Some(1)),
+            Some(Took::Answer(Answered::NotAnAnswer))
+        );
 
         // The longest line that is one is still read.
         let mut longest =
             format!("{:<width$}\n", YES.trim_end(), width = LINE_MAX - 1).into_bytes();
         assert_eq!(longest.len(), LINE_MAX);
-        assert_eq!(answer_in(&mut longest, 1), Some(Answered::Yes));
+        assert_eq!(
+            said_in(&mut longest, &mut overlong, Some(1)),
+            Some(Took::Answer(Answered::Yes))
+        );
     }
 
     /// What was read with no newline before the run saw every front end
@@ -779,7 +1145,7 @@ mod tests {
             .unwrap()
             .expect("a road to attach to");
         next.write_all(b"\n").unwrap();
-        assert_eq!(answers.next(1), Answered::No);
+        assert_eq!(answers.next(1), Answered::NotAnAnswer);
     }
 
     /// A run with a road and nobody on it: no front end has attached.
@@ -972,7 +1338,11 @@ mod tests {
             let next = "{\"resource_epoch\":2,\"action\":\"apply\"}\n";
             pass_on(format!("{padded}{next}").as_bytes(), front_end);
 
-            assert_eq!(answers.next(1), Answered::No, "{long} bytes and more");
+            assert_eq!(
+                answers.next(1),
+                Answered::NotAnAnswer,
+                "{long} bytes and more"
+            );
             assert_eq!(answers.next(2), Answered::Yes, "{long} bytes and more");
         }
     }
@@ -987,7 +1357,7 @@ mod tests {
         let (mut answers, mut starter) = answered_by_its_starter();
         starter.write_all(unended.as_bytes()).unwrap();
         drop(starter);
-        assert_eq!(answers.next(1), Answered::No);
+        assert_eq!(answers.next(1), Answered::NotAnAnswer);
 
         let (dir, run, road) = a_road();
         let mut answers = Bounded::of(None, Some(road));
@@ -995,7 +1365,7 @@ mod tests {
             .unwrap()
             .expect("a road to attach to");
         pass_on(unended.as_bytes(), front_end);
-        assert_eq!(answers.next(1), Answered::No);
+        assert_eq!(answers.next(1), Answered::NotAnAnswer);
     }
 
     /// A front end is there as the ask begins to wait, and leaves from
@@ -1023,5 +1393,181 @@ mod tests {
         assert_eq!(answers.next(1), Answered::Nobody);
         assert!(!answers.reads_its_road());
         assert_eq!(answers.next(2), Answered::Nobody);
+    }
+
+    /// A cancel is heard while an ask stands, by either door, ahead of
+    /// nothing that was written before it: the lines are read in order.
+    #[test]
+    fn a_cancel_ends_an_ask_by_either_door_and_an_answer_written_before_it_still_counts() {
+        let (mut answers, mut starter) = answered_by_its_starter();
+        starter.write_all(CancelRun::LINE.as_bytes()).unwrap();
+        assert_eq!(answers.heard_at(1), Heard::Cancel);
+
+        let (dir, run, road) = a_road();
+        let mut answers = Bounded::of(None, Some(road));
+        assert!(cancel(dir.path(), &run).unwrap(), "a road to cancel by");
+        assert_eq!(answers.heard_at(1), Heard::Cancel);
+
+        let (dir, run, road) = a_road();
+        let mut answers = Bounded::of(None, Some(road));
+        let mut front_end = attach(dir.path(), &run)
+            .unwrap()
+            .expect("a road to attach to");
+        front_end.write_all(YES.as_bytes()).unwrap();
+        assert!(cancel(dir.path(), &run).unwrap(), "a road to cancel by");
+        assert_eq!(answers.next(1), Answered::Yes);
+        assert_eq!(answers.heard_at(2), Heard::Cancel);
+    }
+
+    /// A cancel reaches a run that answers itself, and one that asks
+    /// nothing, by its road.
+    #[test]
+    fn a_cancel_is_heard_by_a_run_under_yes_at_its_ask_and_between_asks() {
+        let dir = TempDir::new().unwrap();
+        let run = run_name();
+        let road = Road::open(dir.path(), &run).unwrap();
+        let mut answers = Bounded::over(Answers::yes(Some(road)));
+        assert_eq!(answers.next(0), Answered::Yes);
+        assert!(!answers.canceled_between_asks());
+
+        assert!(cancel(dir.path(), &run).unwrap(), "a road to cancel by");
+        assert_eq!(answers.heard_at(1), Heard::Cancel);
+
+        assert!(cancel(dir.path(), &run).unwrap(), "a road to cancel by");
+        assert!(answers.canceled_between_asks());
+    }
+
+    /// The cancel that opens the road, writes and closes is there for
+    /// that instant alone: an ask after it finds nobody.
+    #[test]
+    fn whoever_cancels_is_no_front_end_once_the_cancel_is_written() {
+        let (dir, run, road) = a_road();
+        let mut answers = Bounded::of(None, Some(road));
+        assert!(cancel(dir.path(), &run).unwrap(), "a road to cancel by");
+        assert!(answers.canceled_between_asks());
+        assert_eq!(answers.next(1), Answered::Nobody);
+    }
+
+    /// What is read while no ask stands is dropped, and kept for no later
+    /// ask: a yes that names the next ask, and a line that is no answer,
+    /// which stops nothing outside an ask.
+    #[test]
+    fn what_is_read_while_no_ask_stands_is_dropped_and_answers_no_later_ask() {
+        let (mut answers, mut starter) = answered_by_its_starter();
+        starter.write_all(YES.as_bytes()).unwrap();
+        starter.write_all(b"stop it\n").unwrap();
+        assert!(!answers.canceled_between_asks());
+
+        drop(starter);
+        assert_eq!(answers.next(1), Answered::Nobody);
+    }
+
+    /// The rest of a line too long to be one is no line of its own: read
+    /// in two pieces with no ask standing, its end is no cancel and no
+    /// answer to the ask that then stands.
+    #[test]
+    fn the_rest_of_a_line_too_long_is_no_line_of_its_own() {
+        for tail in [CancelRun::LINE, YES] {
+            let mut overlong = false;
+            let mut buffered = vec![b' '; LINE_MAX];
+            assert_eq!(said_in(&mut buffered, &mut overlong, None), None);
+            assert!(overlong, "the line's newline is still to come");
+
+            buffered.extend_from_slice(tail.as_bytes());
+            assert_eq!(said_in(&mut buffered, &mut overlong, Some(1)), None);
+            assert!(!overlong);
+
+            // The line after it is read as itself.
+            buffered.extend_from_slice(tail.as_bytes());
+            assert!(said_in(&mut buffered, &mut overlong, Some(1)).is_some());
+        }
+    }
+
+    /// The road of a run in flight is left as the next road is made: a
+    /// preview begins beside an apply. A run holds its record's lock, so
+    /// here the test holds it.
+    #[test]
+    fn the_road_of_a_run_in_flight_is_left_as_another_run_makes_its_own() {
+        let (dir, run, _road) = a_road();
+        let record = File::create(record_path(dir.path(), &run)).unwrap();
+        record.lock().unwrap();
+
+        let beside = run.later(RunKind::Preview).unwrap();
+        let _preview = Road::open(dir.path(), &beside).unwrap();
+        assert!(road_path(dir.path(), &run).exists());
+        assert!(
+            attach(dir.path(), &run).unwrap().is_some(),
+            "the run in flight still takes a front end"
+        );
+    }
+
+    /// The listener reads from the run's start to its end: a cancel that
+    /// was written before the run looks is seen by that look, with no wait
+    /// on the listener's own thread.
+    #[tokio::test]
+    async fn a_cancel_written_before_the_run_looks_is_seen_by_that_look() {
+        let (dir, run, road) = a_road();
+        let listener = Listener::start(Answers::of(None, Some(road))).unwrap();
+        assert!(!listener.canceled().await);
+
+        assert!(cancel(dir.path(), &run).unwrap(), "a road to cancel by");
+        assert!(listener.canceled().await);
+        // It stands: every later look says so, and an ask is ended by it.
+        assert!(listener.canceled().await);
+        listener.stand().await;
+        assert_eq!(listener.ask(1).await, Asked::Cancel);
+
+        drop(listener);
+        assert!(
+            !road_path(dir.path(), &run).exists(),
+            "the road went with it"
+        );
+    }
+
+    /// An ask stands from before it is written. An answer the listener
+    /// read before that is dropped, and one written once the ask stands
+    /// is kept for it, though the ask itself is asked later.
+    #[tokio::test]
+    async fn an_answer_written_once_the_ask_stands_counts_and_one_read_before_it_is_dropped() {
+        let (dir, run, road) = a_road();
+        let listener = Listener::start(Answers::of(None, Some(road))).unwrap();
+        let mut front_end = attach(dir.path(), &run)
+            .unwrap()
+            .expect("a road to attach to");
+
+        front_end.write_all(YES.as_bytes()).unwrap();
+        // The look reads the yes, with no ask standing.
+        assert!(!listener.canceled().await);
+        listener.stand().await;
+        front_end
+            .write_all(b"{\"resource_epoch\":1,\"action\":\"abort\"}\n")
+            .unwrap();
+        assert_eq!(listener.ask(1).await, Asked::Answered(Answered::No));
+
+        listener.stand().await;
+        drop(front_end);
+        assert_eq!(listener.ask(2).await, Asked::Answered(Answered::Nobody));
+    }
+
+    /// A listener whose run waits on an ask no more is ended with the
+    /// run: dropping it returns, though a front end is there and silent.
+    #[tokio::test]
+    async fn a_listener_at_an_ask_nobody_answers_ends_with_its_run() {
+        let (dir, run, road) = a_road();
+        let listener = Listener::start(Answers::of(None, Some(road))).unwrap();
+        let _silent = attach(dir.path(), &run)
+            .unwrap()
+            .expect("a road to attach to");
+        listener.stand().await;
+        // The ask is told, and its answer is never waited for: so is an
+        // ask a signal ends.
+        let (reply, _unread) = oneshot::channel();
+        assert!(listener.tell(Told::Ask(1, reply)));
+
+        let ended = tokio::task::spawn_blocking(move || drop(listener));
+        tokio::time::timeout(BUDGET, ended)
+            .await
+            .expect("the listener ended with its run")
+            .unwrap();
     }
 }

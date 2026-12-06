@@ -23,13 +23,21 @@
 //!   answer. Nothing failed. Under `--change-set` the ask is about an atom
 //!   the preview could not probe that turns out to change: a fresh preview
 //!   can probe that atom, and its change set holds the change.
-//! - `5` where `--show-run` names a run this machine keeps no record of.
-//! - `130` where a front end said no to an ask (mirrors the SIGINT
-//!   convention so shells / CI can distinguish "operator said no" from
-//!   "something broke").
+//! - `5` where `--show-run` or `--cancel-run` names a run this machine
+//!   keeps no record of.
+//! - `7` where `--cancel-run` names a run that is over.
+//! - `130` where a run was aborted: a front end said no to an ask, or the
+//!   run was canceled, by `--cancel-run` or by `SIGTERM` or `SIGINT` to
+//!   its process (mirrors the SIGINT convention so shells / CI can
+//!   distinguish "the run was stopped" from "something broke").
 //!
 //! The worker never exits `6`: that is `lusid`'s own, for a run it left in
 //! flight.
+//!
+//! An apply and a preview take `SIGTERM` and `SIGINT` as a cancel: the run
+//! stops before the next thing it would start, and ends as aborted with
+//! its final event. A run that only parses takes neither, and a worker
+//! killed outright writes no final event.
 //!
 //! The code of a run is read off the ending its final event says, by
 //! [`RunEnding::exit_code`](lusid_apply_stdio::RunEnding::exit_code): the
@@ -59,6 +67,10 @@
 //! it has written what it read, whatever became of the runs it read of,
 //! `5` as above, and `2` where the records cannot be read, or where a
 //! follow is to start past the end of a run that has ended.
+//!
+//! `--cancel-run` asks a run in flight to stop, and runs no plan either.
+//! It exits `0` once the cancel is written to the run, and does not wait
+//! for the run's end.
 
 use clap::Parser;
 use lusid_plan::SelectionName;
@@ -97,7 +109,7 @@ struct Cli {
     /// Absolute or relative path to the project's directory on this
     /// machine: the one that holds `lusid.toml`, or where its plan files
     /// were staged. Every run takes it, and a read of the records does not.
-    #[arg(long = "root", required_unless_present_any = ["list_runs", "show_run"])]
+    #[arg(long = "root", required_unless_present_any = ["list_runs", "show_run", "cancel_run"])]
     root_path: Option<PathBuf>,
 
     /// Absolute or relative path to the .lusid plan file, which lies in
@@ -106,7 +118,7 @@ struct Cli {
     /// same way, by its `module` string resolved against the name of the
     /// file that calls it. Every run takes it, and a read of the records
     /// does not.
-    #[arg(long = "plan", required_unless_present_any = ["list_runs", "show_run"])]
+    #[arg(long = "plan", required_unless_present_any = ["list_runs", "show_run", "cancel_run"])]
     plan_path: Option<PathBuf>,
 
     /// Parameters as a JSON string (top-level object).
@@ -244,8 +256,25 @@ struct Cli {
     /// event is a run that has not ended: one in flight, or one that was
     /// killed, which `in_flight` tells apart. This is no run, and keeps no
     /// record. Takes `--log` and no other argument.
-    #[arg(long = "list-runs", conflicts_with_all = OF_A_RUN, conflicts_with = "show_run")]
+    #[arg(long = "list-runs", conflicts_with_all = OF_A_RUN, conflicts_with_all = ["show_run", "cancel_run"])]
     list_runs: bool,
+
+    /// Ask the run RUN to stop, and run no plan. Nothing is written on
+    /// stdout.
+    ///
+    /// The run takes the cancel wherever it stands and cuts nothing in the
+    /// middle: the probes or the operation that is out run to their end,
+    /// nothing more is started, and the run ends as aborted, with its
+    /// final event and exit code 130. This start returns once the cancel
+    /// is written, and does not wait for the run to end.
+    ///
+    /// RUN is a run's name, as `--show-run` takes one. A run this machine
+    /// keeps no record of is refused by its name, with exit code 5, and a
+    /// run that is over with exit code 7: nothing is changed. Who may
+    /// cancel is who may answer: the user the run is as, and root. Takes
+    /// `--log` and no other argument.
+    #[arg(long = "cancel-run", value_name = "RUN", conflicts_with_all = OF_A_RUN)]
+    cancel_run: Option<RunName>,
 
     /// Write the record of the run RUN on stdout, as its lines were
     /// written, as far as its last whole line, and run no plan.
@@ -256,7 +285,7 @@ struct Cli {
     /// this machine keeps no record of is refused by its name, with exit
     /// code 5. This is no run, and keeps no record. Takes `--log`, `--from`,
     /// `--follow` and `--answers`, and no other argument.
-    #[arg(long = "show-run", value_name = "RUN", conflicts_with_all = OF_A_RUN)]
+    #[arg(long = "show-run", value_name = "RUN", conflicts_with_all = OF_A_RUN, conflicts_with = "cancel_run")]
     show_run: Option<RunName>,
 
     /// With `--show-run`, go on once the record's lines are written, and
@@ -309,6 +338,11 @@ async fn main() {
         error!("--follow or --from is given without --show-run, which each takes");
         std::process::exit(2);
     }
+    // A cancel reads no answer: whoever sends one is no front end.
+    if cli.answers && cli.cancel_run.is_some() {
+        error!("--answers is given beside --cancel-run, which takes none");
+        std::process::exit(2);
+    }
     // A front end answers the asks of a run it follows, to that run's
     // end: a read that returns at once is there for no ask.
     if cli.answers && cli.show_run.is_some() && !cli.follow {
@@ -317,15 +351,16 @@ async fn main() {
     }
     // A read of the records is no run: it takes nothing of a plan, and
     // writes no stream of its own.
-    let read = match cli.show_run.clone() {
-        Some(run) => Some(Read::Show {
+    let read = match (cli.show_run.clone(), cli.cancel_run.clone()) {
+        (Some(run), _) => Some(Read::Show {
             run,
             from: cli.from.unwrap_or(0),
             follow: cli.follow,
             answers: cli.answers,
         }),
-        None if cli.list_runs => Some(Read::List),
-        None => None,
+        (None, Some(run)) => Some(Read::Cancel { run }),
+        (None, None) if cli.list_runs => Some(Read::List),
+        (None, None) => None,
     };
     if let Some(read) = read {
         if let Err(err) = read_records(read).await {
@@ -439,16 +474,20 @@ async fn run(cli: Cli) -> i32 {
 }
 
 /// Map [`ReadError`] to a process exit code: `5` for a run this machine
-/// keeps no record of, which a caller tells from a read that broke, and
-/// `2` for every other, as the environment's faults of a run have.
+/// keeps no record of and `7` for a cancel of a run that is over, each of
+/// which a caller tells from a read that broke, and `2` for every other,
+/// as the environment's faults of a run have.
 fn read_exit_code(error: &ReadError) -> i32 {
     match error {
         ReadError::NoRecord { .. } => 5,
+
+        ReadError::RunOver { .. } => 7,
 
         ReadError::Paths(_)
         | ReadError::Records(_)
         | ReadError::Read { .. }
         | ReadError::EndedBeforePoint { .. }
+        | ReadError::Cancel { .. }
         | ReadError::Json(_)
         | ReadError::WriteStdout(_) => 2,
     }

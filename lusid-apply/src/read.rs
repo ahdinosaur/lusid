@@ -64,6 +64,12 @@ pub enum Read {
         /// a yes would approve, and is not one that answers.
         answers: bool,
     },
+
+    /// Ask the run `run` to stop: write a cancel onto its road, and write
+    /// nothing on stdout. The run stops before the next thing it would
+    /// start, and ends as aborted. A run that is over is refused by its
+    /// name ([`ReadError::RunOver`]).
+    Cancel { run: RunName },
 }
 
 /// Why the records could not be read.
@@ -109,6 +115,24 @@ pub enum ReadError {
         point: u64,
         /// The sequence number of the run's final event.
         ended_at: u64,
+    },
+
+    /// A cancel was asked of a run that is over: it ended, or its worker
+    /// was killed. Nothing was written to it, and nothing changed.
+    #[error("the run {run} is over, so it takes no cancel")]
+    RunOver {
+        /// The run that was asked for.
+        run: RunName,
+    },
+
+    /// A run in flight could not be told to stop: its road is there and
+    /// cannot be opened or written.
+    #[error("the run {run} could not be told to stop: {source}")]
+    Cancel {
+        /// The run that was asked for.
+        run: RunName,
+        #[source]
+        source: io::Error,
     },
 
     /// The listing could not be written as JSON.
@@ -169,6 +193,7 @@ pub async fn read_records(read: Read) -> Result<(), ReadError> {
             };
             show(&dir, &run, from, follow, attach, &mut stdout).await?
         }
+        Read::Cancel { run } => cancel(&dir, &run).await?,
     }
     stdout.flush().await.map_err(ReadError::WriteStdout)
 }
@@ -413,6 +438,63 @@ async fn show(
         }
         if !going || ended_at.is_some() {
             return Ok(());
+        }
+        tokio::time::sleep(FOLLOW_POLL).await;
+        going = in_flight(&path).map_err(unread)?;
+    }
+}
+
+/// Ask the run `run`, whose record is in `dir`, to stop: write a cancel
+/// onto its road. A run this machine keeps no record of is refused by its
+/// name, and so is a run that is over.
+///
+/// A run in flight that has no road to open is tried again for as long as
+/// it is in flight: it has not made its road yet, or it only parses, which
+/// is over in a moment. Whether the run is going is first read while no run
+/// begins, as a follow's is.
+async fn cancel(dir: &Path, run: &RunName) -> Result<(), ReadError> {
+    let path = record_path(dir, run);
+    let unread = |source| ReadError::Read {
+        path: path.clone(),
+        source,
+    };
+    let no_record = || ReadError::NoRecord {
+        run: run.clone(),
+        dir: dir.to_owned(),
+    };
+    if !is_there(dir).await? {
+        return Err(no_record());
+    }
+    let mut going = {
+        let _no_run_begins = listing_lock(dir).await.map_err(ReadError::Records)?;
+        match tokio::fs::try_exists(&path).await {
+            Ok(true) => in_flight(&path).map_err(unread)?,
+            Ok(false) => return Err(no_record()),
+            Err(source) => return Err(unread(source)),
+        }
+    };
+    let mut waited = false;
+    loop {
+        if !going {
+            return Err(ReadError::RunOver { run: run.clone() });
+        }
+        match answers::cancel(dir, run) {
+            Ok(true) => {
+                info!(%run, "told the run to stop: it stops before the next thing it would start");
+                return Ok(());
+            }
+            Ok(false) => {
+                if !waited {
+                    info!(%run, "the run has no road to take a cancel by: it has not made its road yet, or it only parses. This start tries again for as long as the run is in flight");
+                }
+                waited = true;
+            }
+            Err(source) => {
+                return Err(ReadError::Cancel {
+                    run: run.clone(),
+                    source,
+                });
+            }
         }
         tokio::time::sleep(FOLLOW_POLL).await;
         going = in_flight(&path).map_err(unread)?;

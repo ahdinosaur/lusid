@@ -354,6 +354,9 @@ pub enum Cmd {
     /// as the run ended, with the code its worker exited with, which an
     /// `apply` or a `preview` that stays to the end gives too, and 1 for a
     /// run that is over with no final event.
+    ///
+    /// With a RUN and --cancel, the run is told to stop first, and then
+    /// followed to its end as without the flag.
     Runs {
         #[command(flatten)]
         machine: MachineArgs,
@@ -378,6 +381,17 @@ pub enum Cmd {
         /// and --json: the plain log is made of the stream from its start.
         #[arg(long = "from", value_name = "SEQ", requires = "run", requires = "json")]
         from: Option<u64>,
+
+        /// Tell the run to stop, then follow it to its end.
+        ///
+        /// The run cuts nothing in the middle: the probes or the operation
+        /// that is out run to their end, nothing more is started, and the
+        /// run ends as aborted, which exits 130. What it changed before
+        /// stays changed. Nobody is asked: whoever can run this can apply
+        /// to the machine. A run that is over is refused by its name, and
+        /// nothing changes. Takes a RUN.
+        #[arg(long = "cancel", requires = "run")]
+        cancel: bool,
     },
     /// Open a shell on a machine.
     ///
@@ -547,6 +561,14 @@ pub enum AppError {
     #[error("machine {machine_id:?} keeps no record of the run {run}")]
     NoRecord { machine_id: String, run: RunName },
 
+    /// A cancel named a run that is over: it ended, or its worker was
+    /// killed. Nothing was canceled, and nothing changed.
+    #[error(
+        "the run {run} of machine {machine_id:?} is over, so nothing was canceled; \
+         `lusid runs {machine_id} {run}` shows how it ended"
+    )]
+    RunOver { machine_id: String, run: RunName },
+
     /// `runs` followed a run to its final event, which says the run did
     /// not succeed. `code` is what a worker exits with for that ending,
     /// and so what `lusid` exits with: the read itself went well.
@@ -582,6 +604,11 @@ pub enum AppError {
     /// A line could not be written to stdout, as when its reader has gone.
     #[error("failed to write to stdout: {0}")]
     WriteStdout(#[source] std::io::Error),
+
+    /// A line of `lusid`'s own could not be written to stderr, as when its
+    /// reader has gone.
+    #[error("failed to write to stderr: {0}")]
+    WriteStderr(#[source] std::io::Error),
 
     /// `check` with no machine named was given a project that declares
     /// none, so it would read no plan and say nothing is wrong.
@@ -878,9 +905,21 @@ pub async fn run(cli: Cli, config: Config) -> Result<(), AppError> {
             run,
             json,
             from,
+            cancel,
         } => {
             let way = machine.way_in(&config)?;
             let from = from.unwrap_or(0);
+            if let (true, Some(run)) = (cancel, &run) {
+                let id = machine.machine_id.clone();
+                cancel_run(way, config.clone(), id, secrets_dir.clone(), run.clone()).await?;
+                // On stderr, where the plain log of the run follows: under
+                // `--json` stdout holds the record's lines and nothing else.
+                let told = format!(
+                    "told the run {run} to stop: it starts nothing more once what it has out \
+                     has ended"
+                );
+                write_stderr_line(&told)?;
+            }
             cmd_runs(
                 way,
                 config,
@@ -1077,6 +1116,17 @@ async fn cmd_check(
     }
 }
 
+/// Write `line` and a newline to stderr, as a line of `lusid`'s own that
+/// is no line of its log.
+fn write_stderr_line(line: &str) -> Result<(), AppError> {
+    let mut stderr = std::io::stderr().lock();
+    stderr
+        .write_all(line.as_bytes())
+        .and_then(|()| stderr.write_all(b"\n"))
+        .and_then(|()| stderr.flush())
+        .map_err(AppError::WriteStderr)
+}
+
 /// Write `line` and a newline to stdout, and flush it.
 fn write_stdout_line(line: &str) -> Result<(), AppError> {
     let mut stdout = std::io::stdout().lock();
@@ -1212,6 +1262,41 @@ async fn cmd_runs(
     }
 }
 
+/// Tell the run `run` of the machine `machine_id` to stop: start that
+/// machine's worker in its reading mode, by `way`, which writes a cancel
+/// onto the run's road and returns. The one function that cancels a run:
+/// the `--cancel` of `runs` calls it, and so does any other front end that
+/// stops a run.
+///
+/// `Ok` is a cancel that was written to a run in flight. The run takes it
+/// wherever it stands and cuts nothing in the middle: what it has out runs
+/// to its end, nothing more is started, and the run ends as aborted. This
+/// does not wait for that: a caller reads how the run ended from its
+/// record, as [`cmd_runs`] does. A run that ends before it next looks ends
+/// as it would have.
+///
+/// A run the machine keeps no record of is refused by its name
+/// ([`AppError::NoRecord`]), and so is one that is over
+/// ([`AppError::RunOver`]): nothing is changed. Who may cancel is who may
+/// answer the run: the user it is as on its machine, and root.
+pub(crate) async fn cancel_run(
+    way: WayIn,
+    config: Config,
+    machine_id: String,
+    secrets_dir: PathBuf,
+    run: RunName,
+) -> Result<(), AppError> {
+    let mut written = Vec::new();
+    let renderer = Renderer::<tokio::io::Stdout>::Kept(&mut written);
+    let mode = Mode::Runs(Read::Cancel { run: run.clone() });
+    let id = machine_id.clone();
+    match cmd_run(way, config, id, secrets_dir, None, mode, renderer).await {
+        Err(error) if is_no_record(&error) => Err(AppError::NoRecord { machine_id, run }),
+        Err(error) if is_run_over(&error) => Err(AppError::RunOver { machine_id, run }),
+        told => told,
+    }
+}
+
 /// What following the run `run` of `machine_id` comes to, where `shown`
 /// is its final event's word, once the follow has shown it, and `followed`
 /// is what the follow itself came to.
@@ -1259,6 +1344,21 @@ pub(crate) fn is_no_record(error: &AppError) -> bool {
         error,
         AppError::Tui(TuiError::Worker(WorkerFailure::Exited {
             code: EXIT_NO_RECORD
+        }))
+    )
+}
+
+/// The code the worker exits with where it is asked to cancel a run that
+/// is over (`lusid-apply/src/main.rs`).
+const EXIT_RUN_OVER: i32 = 7;
+
+/// Whether a cancel failed because its run is over: the worker that was
+/// to write it exited with [`EXIT_RUN_OVER`].
+fn is_run_over(error: &AppError) -> bool {
+    matches!(
+        error,
+        AppError::Tui(TuiError::Worker(WorkerFailure::Exited {
+            code: EXIT_RUN_OVER
         }))
     )
 }
@@ -2753,7 +2853,9 @@ async fn ssh_dev(config: Config, machine_id: String) -> Result<(), AppError> {
 mod tests {
     use std::ffi::OsStr;
 
-    use lusid_apply_stdio::{ChangeSet, EpochAsk, STREAM_VERSION, StreamError};
+    use lusid_apply_stdio::{
+        AbortedAt, AbortedBy, ChangeSet, EpochAsk, STREAM_VERSION, StreamError,
+    };
     use lusid_plan::PlanId;
 
     use super::*;
@@ -3963,8 +4065,8 @@ setup: (params, system) =>
     /// The reads of a machine's records, each with the worker's arguments
     /// for it after the log level: the listing, one run's record, that run
     /// followed, followed from a point, and followed by a front end that
-    /// answers its asks.
-    fn reads() -> [(Read, String); 5] {
+    /// answers its asks, and a cancel of that run.
+    fn reads() -> [(Read, String); 6] {
         let show = |from, follow, answers| Read::Show {
             run: run_name(),
             from,
@@ -3978,6 +4080,10 @@ setup: (params, system) =>
             (show(0, true, false), format!("{shown} --follow")),
             (show(7, true, false), format!("{shown} --follow --from 7")),
             (show(0, true, true), format!("{shown} --follow --answers")),
+            (
+                Read::Cancel { run: run_name() },
+                format!("--cancel-run {}", run_name()),
+            ),
         ]
     }
 
@@ -4090,7 +4196,7 @@ setup: (params, system) =>
         format!(
             "{}\n\
              {{\"seq\":3,\"at\":\"2026-12-06T02:36:43Z\",\"event\":{{\"ResourcesStart\":{{}}}}}}\n\
-             {{\"seq\":4,\"at\":\"2026-12-06T02:36:43Z\",\"event\":{{\"RunEnded\":{{\"Aborted\":{{\"resource_epoch\":0}}}}}}}}\n",
+             {{\"seq\":4,\"at\":\"2026-12-06T02:36:43Z\",\"event\":{{\"RunEnded\":{{\"Aborted\":{{\"resource_epoch\":0,\"at\":\"Ask\",\"by\":\"No\"}}}}}}}}\n",
             version_line(STREAM_VERSION)
         )
     }
@@ -4117,7 +4223,11 @@ setup: (params, system) =>
     async fn the_dev_and_the_remote_way_follow_a_run_through_the_worker_s_reading_mode_and_stage_no_plan_directory_and_no_secrets()
      {
         let followed = followed_from_3();
-        let aborted = Some(RunEnding::Aborted { resource_epoch: 0 });
+        let aborted = Some(RunEnding::Aborted {
+            resource_epoch: 0,
+            at: AbortedAt::Ask,
+            by: AbortedBy::No,
+        });
         let job = Job {
             mode: Mode::Runs(Read::Show {
                 run: run_name(),
@@ -4205,7 +4315,14 @@ setup: (params, system) =>
                 },
                 4,
             ),
-            (RunEnding::Aborted { resource_epoch: 0 }, 130),
+            (
+                RunEnding::Aborted {
+                    resource_epoch: 0,
+                    at: AbortedAt::Ask,
+                    by: AbortedBy::No,
+                },
+                130,
+            ),
         ];
         for (ending, code) in cases {
             let error = followed(Some(ending.clone())).unwrap_err();
@@ -4295,7 +4412,11 @@ setup: (params, system) =>
      {
         let watched = Watched::of("web");
         watched.said_its_name(run_name());
-        let aborted = RunEnding::Aborted { resource_epoch: 0 };
+        let aborted = RunEnding::Aborted {
+            resource_epoch: 0,
+            at: AbortedAt::Ask,
+            by: AbortedBy::No,
+        };
 
         for stopped in stops_the_watching() {
             let left = left_following(Err(stopped), &watched);

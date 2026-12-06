@@ -589,17 +589,22 @@ fn an_apply_whose_starter_answers_yes_applies_the_change_the_preview_could_not_k
 }
 
 /// A no to that ask ends the run as aborted, with nothing of the epoch
-/// applied. So does a line that is no answer.
+/// applied. So does a line that is no answer, and the ending says which
+/// of the two it was: nobody said no to the second.
 #[test]
 fn a_no_to_the_ask_ends_the_run_as_aborted_with_exit_130_before_the_epoch_s_first_operation() {
-    for answers in [no(ProgramThenCommand::ASKED), "yes please\n".to_owned()] {
+    for (answers, by) in [
+        (no(ProgramThenCommand::ASKED), "No"),
+        ("yes please\n".to_owned(), "NotAnAnswer"),
+    ] {
         let fixture = ProgramThenCommand::previewed(FIRES);
 
         let run = fixture.apply(&["--answers"], &answers);
 
         assert_eq!(run.code, Some(130), "answered {answers:?}: {run}");
         assert_eq!(run.events_named("EpochReady").len(), 1, "{run}");
-        let aborted = json!({ "RunEnded": { "Aborted": { "resource_epoch": 3 } } });
+        let aborted =
+            json!({ "RunEnded": { "Aborted": { "resource_epoch": 3, "at": "Ask", "by": by } } });
         assert_eq!(run.events.last(), Some(&aborted), "{run}");
         assert!(fixture.target.join("tool").is_file(), "{run}");
         assert!(!fixture.target.join("installed").exists(), "{run}");
@@ -827,7 +832,8 @@ fn an_apply_with_no_change_set_applies_the_epochs_answered_yes_and_stops_at_the_
 
     assert_eq!(run.code, Some(130), "{run}");
     assert_eq!(run.events_named("EpochReady").len(), 2, "{run}");
-    let aborted = json!({ "RunEnded": { "Aborted": { "resource_epoch": 1 } } });
+    let aborted =
+        json!({ "RunEnded": { "Aborted": { "resource_epoch": 1, "at": "Ask", "by": "No" } } });
     assert_eq!(run.events.last(), Some(&aborted), "{run}");
     // The first epoch was answered yes and applied. The second was
     // answered no: neither its change nor its handler was run.

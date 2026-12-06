@@ -123,7 +123,7 @@ pub use unapproved::{Difference, Unapproved};
 /// renamed, removed or given another meaning, or a kind of a failed run's
 /// error added. A [`StreamReader`] refuses an event it does not know, and
 /// so a kind of error it does not know, and skips a field it does not know.
-pub const STREAM_VERSION: u32 = 21;
+pub const STREAM_VERSION: u32 = 22;
 
 /// One line of the stream: an event, its place in the run's stream, and
 /// when it was written.
@@ -415,10 +415,16 @@ pub enum RunEnding {
     /// The run stopped on an error. Epochs applied before it stay applied.
     Failed { error: RunError },
 
-    /// The run stopped at the ask of `resource_epoch`, zero-based, before
-    /// any of that epoch's operations: a front end said no, or wrote a
-    /// line that is no answer. Epochs applied before it stay applied.
-    Aborted { resource_epoch: usize },
+    /// The run was stopped in `resource_epoch`, zero-based: `at` says
+    /// where in the epoch it stood, and `by` what stopped it. Nothing was
+    /// cut in the middle: every probe and every operation the stream says
+    /// started has its end in the stream too. Epochs applied before it
+    /// stay applied, and so do the operations of this epoch that ran.
+    Aborted {
+        resource_epoch: usize,
+        at: AbortedAt,
+        by: AbortedBy,
+    },
 
     /// The run asked at `resource_epoch`, zero-based, and nobody was there
     /// to answer: no front end that answers was attached once the ask was
@@ -452,7 +458,7 @@ impl RunEnding {
     /// what a front end exits with for a run it did not start: it has the
     /// run's record, and no worker's exit to read.
     ///
-    /// `0` for a run that succeeded, `130` for one aborted at a confirm,
+    /// `0` for a run that succeeded, `130` for one that was aborted,
     /// `4` for one that needs approval, and for a failed run the code of
     /// its error's kind: `1` where the plan or what it targets is wrong,
     /// `2` where the environment is, a selection names nothing, or an
@@ -654,6 +660,93 @@ pub struct AskAnswer {
     pub resource_epoch: usize,
     #[serde(flatten)]
     pub action: AckAction,
+}
+
+/// The line that asks a run to stop: a cancel. On the wire:
+/// `{"action":"cancel"}`.
+///
+/// It travels the way an answer does, on the run's road or on the stdin of
+/// a worker started with `--answers`, and names no ask: the run takes it
+/// wherever it stands, and ends as aborted ([`RunEnding::Aborted`], by
+/// [`AbortedBy::Cancel`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CancelRun {
+    pub action: CancelAction,
+}
+
+/// The one thing a [`CancelRun`] says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CancelAction {
+    Cancel,
+}
+
+impl CancelRun {
+    /// The line as it is written, its newline at the end.
+    pub const LINE: &'static str = "{\"action\":\"cancel\"}\n";
+}
+
+/// Where in its epoch a run stood as it was stopped, in
+/// [`RunEnding::Aborted`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AbortedAt {
+    /// At the epoch's probes: nothing of the epoch was asked about or
+    /// changed. The worker takes a cancel there only before it makes the
+    /// probes, so none of them was made.
+    Probes,
+
+    /// At the epoch's ask, which the [`AppUpdate::EpochReady`] before the
+    /// final event shows: no operation of the epoch ran.
+    Ask,
+
+    /// Before the operation at `index`, which did not start. Every
+    /// operation of the epoch before it ran to its end, and none after it
+    /// ran.
+    Operation { index: (usize, usize) },
+}
+
+/// What stopped a run that ended as [`RunEnding::Aborted`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AbortedBy {
+    /// A front end said no to the ask.
+    No,
+
+    /// A front end wrote a line that is no answer while the ask stood,
+    /// which is read as a no: nobody said no outright.
+    NotAnAnswer,
+
+    /// A cancel that named the run: a [`CancelRun`] on its road.
+    Cancel,
+
+    /// A signal to the run's own process, `SIGTERM` or `SIGINT`.
+    Signal,
+}
+
+impl AbortedAt {
+    /// Where the run stood, in the words a reader puts after "aborted at
+    /// epoch N, ".
+    pub fn words(self) -> String {
+        match self {
+            AbortedAt::Probes => "before its probes".to_owned(),
+            AbortedAt::Ask => "at its ask".to_owned(),
+            AbortedAt::Operation {
+                index: (epoch, nth),
+            } => format!("before its operation {epoch}.{nth}"),
+        }
+    }
+}
+
+impl AbortedBy {
+    /// What stopped the run, in words.
+    pub fn words(self) -> &'static str {
+        match self {
+            AbortedBy::No => "a front end said no",
+            AbortedBy::NotAnAnswer => "a front end wrote a line that is no answer",
+            AbortedBy::Cancel => "it was canceled",
+            AbortedBy::Signal => "a signal told its worker to stop",
+        }
+    }
 }
 
 /// One row in [`EpochSummary::change_labels`]: a per-atom one-liner so the
@@ -2505,7 +2598,11 @@ mod tests {
 
     #[test]
     fn an_aborted_ending_is_folded_with_its_epoch() {
-        let ending = RunEnding::Aborted { resource_epoch: 1 };
+        let ending = RunEnding::Aborted {
+            resource_epoch: 1,
+            at: AbortedAt::Ask,
+            by: AbortedBy::No,
+        };
         let v = AppView::default()
             .update(AppUpdate::RunEnded(ending.clone()))
             .unwrap();
@@ -3016,8 +3113,28 @@ mod tests {
                 r#"{"RunEnded":{"Succeeded":{"had_changes":true}}}"#,
             ),
             (
-                RunEnding::Aborted { resource_epoch: 2 },
-                r#"{"RunEnded":{"Aborted":{"resource_epoch":2}}}"#,
+                RunEnding::Aborted {
+                    resource_epoch: 2,
+                    at: AbortedAt::Ask,
+                    by: AbortedBy::No,
+                },
+                r#"{"RunEnded":{"Aborted":{"resource_epoch":2,"at":"Ask","by":"No"}}}"#,
+            ),
+            (
+                RunEnding::Aborted {
+                    resource_epoch: 0,
+                    at: AbortedAt::Probes,
+                    by: AbortedBy::Signal,
+                },
+                r#"{"RunEnded":{"Aborted":{"resource_epoch":0,"at":"Probes","by":"Signal"}}}"#,
+            ),
+            (
+                RunEnding::Aborted {
+                    resource_epoch: 1,
+                    at: AbortedAt::Operation { index: (3, 1) },
+                    by: AbortedBy::Cancel,
+                },
+                r#"{"RunEnded":{"Aborted":{"resource_epoch":1,"at":{"Operation":{"index":[3,1]}},"by":"Cancel"}}}"#,
             ),
             (
                 RunEnding::NeedsApproval {
@@ -3527,6 +3644,59 @@ mod tests {
                 "{no_answer}"
             );
         }
+    }
+
+    /// A cancel's line names no ask, and is told from an answer by its
+    /// text: neither reads as the other, so the worker reads a cancel
+    /// before the rule that makes a line that is no answer a no.
+    #[test]
+    fn a_cancel_s_line_names_no_ask_and_is_no_answer() {
+        assert_eq!(CancelRun::LINE, "{\"action\":\"cancel\"}\n");
+        let cancel = CancelRun {
+            action: CancelAction::Cancel,
+        };
+        assert_eq!(
+            format!("{}\n", serde_json::to_string(&cancel).unwrap()),
+            CancelRun::LINE
+        );
+        assert_eq!(
+            serde_json::from_str::<CancelRun>(CancelRun::LINE).unwrap(),
+            cancel
+        );
+        assert!(serde_json::from_str::<AskAnswer>(CancelRun::LINE).is_err());
+        for no_cancel in [
+            r#"{"resource_epoch":3,"action":"abort"}"#,
+            r#"{"resource_epoch":3,"action":"cancel"}"#,
+            r#"{"action":"abort"}"#,
+            r#"{}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<CancelRun>(no_cancel).is_err(),
+                "{no_cancel}"
+            );
+        }
+    }
+
+    /// Where a run stood and what stopped it, in the words a reader puts
+    /// after "aborted at epoch N, ".
+    #[test]
+    fn an_aborted_ending_says_where_the_run_stood_and_what_stopped_it() {
+        assert_eq!(AbortedAt::Probes.words(), "before its probes");
+        assert_eq!(AbortedAt::Ask.words(), "at its ask");
+        assert_eq!(
+            AbortedAt::Operation { index: (3, 1) }.words(),
+            "before its operation 3.1"
+        );
+        assert_eq!(AbortedBy::No.words(), "a front end said no");
+        assert_eq!(
+            AbortedBy::NotAnAnswer.words(),
+            "a front end wrote a line that is no answer"
+        );
+        assert_eq!(AbortedBy::Cancel.words(), "it was canceled");
+        assert_eq!(
+            AbortedBy::Signal.words(),
+            "a signal told its worker to stop"
+        );
     }
 
     /// A rejected `OperationsApplyEpochAdded` must not advance either

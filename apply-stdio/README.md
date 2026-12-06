@@ -39,7 +39,7 @@ The examples below show the `event` alone.
 The first line of every stream is the version:
 
 ```json
-{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":21}}}
+{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":22}}}
 ```
 
 `version` is [`STREAM_VERSION`](src/lib.rs), a whole number. It goes up by
@@ -87,7 +87,7 @@ record's first line, the version, and then the line whose `seq` is the
 point and every line after it:
 
 ```json
-{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":21}}}
+{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":22}}}
 {"seq":7,"at":"2026-12-06T02:36:43.151Z","event":{"ResourceStatesNodeStart":{"atom":"apt:curl"}}}
 {"seq":8,"at":"2026-12-06T02:36:43.160Z","event":{"ResourceStatesNodeComplete":{"atom":"apt:curl","state":"..."}}}
 ```
@@ -315,7 +315,7 @@ Outline:
       change set holds one: the item's path under `item`, the keys of the
       atoms that fire it under `atoms`, and its `operations`.
 
-      The event is an ask, and the producer runs no op of the epoch until it is answered. A front end that is attached as one that answers writes one line of `AskAnswer` JSON, which names the ask by its epoch: `{"resource_epoch":3,"action":"apply"}`, or `"abort"`. A yes approves what the event showed. A no, or a line that is no answer, ends the run as `Aborted`. An answer that names another epoch is dropped. Where no such front end is attached once the event is written, or each that was leaves with no answer, the run ends as `NeedsApproval` (5). Under `--yes` the event is still written, and the producer answers it itself. [`lusid-apply`](../lusid-apply/README.md#who-answers-an-ask) says who is attached, and what an answer travels on.
+      The event is an ask, and the producer runs no op of the epoch until it is answered. A front end that is attached as one that answers writes one line of `AskAnswer` JSON, which names the ask by its epoch: `{"resource_epoch":3,"action":"apply"}`, or `"abort"`. A yes approves what the event showed. A no, or a line that is no answer, ends the run as `Aborted`. An answer that names another epoch is dropped, and so is one the producer reads while no ask stands: an ask stands from just before this event is written. Where no such front end is attached once the event is written, or each that was leaves with no answer, the run ends as `NeedsApproval` (5). Under `--yes` the event is still written, and the producer answers it itself. [`lusid-apply`](../lusid-apply/README.md#who-answers-an-ask) says who is attached, and what an answer travels on.
 
       A run that applies a change set (`--change-set`) sends no `EpochReady` for an epoch that is as approved, and reads no answer for one: the change set approved its epochs before it began. An epoch found as the change set holds it goes straight on to (e). One that is not ends the run as failed, with the kind `NotAsApproved`, before any of its ops.
 
@@ -354,7 +354,10 @@ Outline:
      whether the run changed anything on the target. A preview changes
      nothing, so it ends with `had_changes` `false` whatever its change set
      holds. `lusid-apply` exits 0.
-   - `{"RunEnded":{"Aborted":{"resource_epoch":0}}}` - a front end said no to the ask (4d) of that epoch, zero-based, or wrote a line that is no answer, and the run stopped before any of the epoch's ops. `lusid-apply` exits 130.
+   - `{"RunEnded":{"Aborted":{"resource_epoch":0,"at":"Ask","by":"No"}}}` - the run was stopped in that epoch, zero-based. `lusid-apply` exits 130. Nothing was cut in the middle: every probe and every op the stream says started has its end in the stream too. Epochs before it stay applied, and so do the ops of this epoch that ran.
+     - `at` is where in the epoch the run stood: `"Probes"`, before the epoch's probes, none of which was made; `"Ask"`, at the ask (4d), before any of the epoch's ops; or `{"Operation":{"index":[3,1]}}`, before the op at that index, which did not start, with each op of the epoch before it run to its end.
+     - `by` is what stopped it: `"No"`, a front end said no to the ask; `"NotAnAnswer"`, a front end wrote a line that is no answer while the ask stood, so nobody said no outright; `"Cancel"`, a cancel that named the run; or `"Signal"`, `SIGTERM` or `SIGINT` to the producer's process.
+     - A cancel is one line, `{"action":"cancel"}` (`CancelRun`), written where an answer is written. It names no ask, and the producer takes it wherever the run stands. [`lusid-apply`](../lusid-apply/README.md#canceling-a-run) says who may send one, and what a run that is canceled does with what it has out.
    - `{"RunEnded":{"NeedsApproval":{"resource_epoch":3,"ask":"Unknown","differences":[{"atom":"command:check","difference":{"WasUnknown":{}}}]}}}` - the run asked at that epoch, zero-based, and nobody was there to answer (4d), so it stopped before any op of the epoch. It is no failure and no abort. `ask` is which ask it was, and the `EpochReady` before this event shows what it asked. For `Unknown`, in a run that applies a change set, `differences` holds each atom the preview could not probe that turns out to change as `WasUnknown`, in the epoch's order, and after them each handler their changes fire as `Handlers`, in the shape a run that is not as approved holds its differences in, below. For `Epoch`, in an apply with no change set, `differences` is empty. Epochs before it stay applied. `lusid-apply` exits 4.
    - `{"RunEnded":{"Failed":{"error":{"kind":"Secrets","message":"..."}}}}` -
      the run stopped on an error, at any step above, the first included: a

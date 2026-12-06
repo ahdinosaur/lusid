@@ -277,10 +277,7 @@ impl fmt::Display for LeftRun {
             )?,
         }
         match process {
-            Some(process) => write!(
-                f,
-                ": it goes on with nobody watching, as process {process}, and a signal to that process stops it"
-            )?,
+            Some(process) => write!(f, ": it goes on with nobody watching, as process {process}")?,
             None if *unseen_end => write!(
                 f,
                 ": it goes on with nobody watching, unless a signal ended its worker"
@@ -292,7 +289,10 @@ impl fmt::Display for LeftRun {
                 f,
                 ". `lusid runs {machine} {run}` follows it, or says that it did not end."
             ),
-            Some(run) => write!(f, ". `lusid runs {machine} {run}` follows it."),
+            Some(run) => write!(
+                f,
+                ". `lusid runs {machine} {run}` follows it, and with `--cancel` stops it."
+            ),
             None => write!(f, ". `lusid runs {machine}` lists it."),
         }
     }
@@ -565,7 +565,7 @@ mod tests {
     async fn a_stream_whose_second_line_names_no_run_gives_no_name() {
         // The stream of a run whose record could not be begun, a stream
         // cut in its second line, and one of one line.
-        let no_record = "{\"seq\":0,\"at\":\"2026-12-06T02:36:43.123Z\",\"event\":{\"StreamVersion\":{\"version\":19}}}\n{\"seq\":1,\"at\":\"2026-12-06T02:36:43.124Z\",\"event\":{\"RunEnded\":{\"Aborted\":{\"resource_epoch\":0}}}}\n";
+        let no_record = "{\"seq\":0,\"at\":\"2026-12-06T02:36:43.123Z\",\"event\":{\"StreamVersion\":{\"version\":19}}}\n{\"seq\":1,\"at\":\"2026-12-06T02:36:43.124Z\",\"event\":{\"RunEnded\":{\"Aborted\":{\"resource_epoch\":0,\"at\":\"Ask\",\"by\":\"No\"}}}}\n";
         let whole = stream();
         let cut = &whole[..whole.len() / 2];
         let one_line = whole.lines().next().unwrap();
@@ -661,8 +661,8 @@ mod tests {
             named.to_string(),
             format!(
                 "left the run {RUN} of web in flight (the terminal UI was left): it goes on with \
-                 nobody watching, as process 4242, and a signal to that process stops it. `lusid \
-                 runs web {RUN}` follows it."
+                 nobody watching, as process 4242. `lusid runs web {RUN}` follows it, and with \
+                 `--cancel` stops it."
             )
         );
         assert_eq!(
@@ -682,7 +682,7 @@ mod tests {
             remote.left("the terminal UI was left").to_string(),
             format!(
                 "left the run {RUN} of web in flight (the terminal UI was left): it goes on with \
-                 nobody watching. `lusid runs web {RUN}` follows it."
+                 nobody watching. `lusid runs web {RUN}` follows it, and with `--cancel` stops it."
             )
         );
 
@@ -694,7 +694,8 @@ mod tests {
             dev.left("the terminal UI was left").to_string(),
             format!(
                 "left the run {RUN} of web --dev in flight (the terminal UI was left): it goes \
-                 on with nobody watching. `lusid runs web --dev {RUN}` follows it."
+                 on with nobody watching. `lusid runs web --dev {RUN}` follows it, and with \
+                 `--cancel` stops it."
             )
         );
         assert_eq!(

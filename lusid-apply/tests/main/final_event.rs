@@ -41,7 +41,8 @@ fn an_abort_at_a_confirm_ends_stdout_with_the_final_event_once() {
 
     assert_eq!(run.code, Some(130), "{run}");
     assert!(!target.exists(), "an aborted run made the target: {run}");
-    let aborted = json!({ "RunEnded": { "Aborted": { "resource_epoch": 0 } } });
+    let aborted =
+        json!({ "RunEnded": { "Aborted": { "resource_epoch": 0, "at": "Ask", "by": "No" } } });
     assert_eq!(run.events.last(), Some(&aborted), "{run}");
     assert_eq!(
         run.events_named("RunEnded").len(),

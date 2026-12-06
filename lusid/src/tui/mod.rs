@@ -2411,7 +2411,7 @@ fn epoch_label(
     } else if let (Some(RunEnding::Failed { .. }), Some(epoch)) = (&view.ending, last_named_epoch) {
         epoch + 1
     } else if let Some(
-        RunEnding::Aborted { resource_epoch } | RunEnding::NeedsApproval { resource_epoch, .. },
+        RunEnding::Aborted { resource_epoch, .. } | RunEnding::NeedsApproval { resource_epoch, .. },
     ) = &view.ending
     {
         resource_epoch + 1
@@ -2447,7 +2447,7 @@ fn status_summary(app: &TuiApp, outcome: Option<&Result<(), TuiError>>) -> (Stri
                 failed,
             );
         }
-        Some(RunEnding::Aborted { resource_epoch }) => {
+        Some(RunEnding::Aborted { resource_epoch, .. }) => {
             return (
                 format!("aborted at epoch {}", resource_epoch + 1),
                 Style::default().fg(Color::Yellow),
@@ -4509,9 +4509,9 @@ mod tests {
     use std::path::PathBuf;
 
     use lusid_apply_stdio::{
-        AppUpdate, AtomAnswer, ChangeSet, ConflictPlace, Difference, FiredHandler, RunError,
-        RunKind, RunName, RunStart, STREAM_VERSION, Sequenced, SourcePosition, SourceSpan,
-        Unapproved,
+        AbortedAt, AbortedBy, AppUpdate, AtomAnswer, ChangeSet, ConflictPlace, Difference,
+        FiredHandler, RunError, RunKind, RunName, RunStart, STREAM_VERSION, Sequenced,
+        SourcePosition, SourceSpan, Unapproved,
     };
     use lusid_operation::operations::file::FilePath;
     use lusid_plan::{Atom, PlanId, PlanMeta, PlanNodeId, PlanTree, SubItemScope};
@@ -6365,6 +6365,8 @@ mod tests {
         .unwrap();
         app.apply_update(AppUpdate::RunEnded(RunEnding::Aborted {
             resource_epoch: 0,
+            at: AbortedAt::Ask,
+            by: AbortedBy::No,
         }))
         .unwrap();
         assert!(app.pending_epoch.is_none());
@@ -7219,7 +7221,11 @@ mod tests {
 
     #[test]
     fn status_shows_an_aborted_run_with_its_epoch() {
-        let app = app_ended(RunEnding::Aborted { resource_epoch: 1 });
+        let app = app_ended(RunEnding::Aborted {
+            resource_epoch: 1,
+            at: AbortedAt::Ask,
+            by: AbortedBy::No,
+        });
         let outcome = Err(TuiError::Worker(WorkerFailure::Exited { code: 130 }));
         let (status, _) = status_summary(&app, Some(&outcome));
         assert_eq!(status, "aborted at epoch 2");
@@ -7371,6 +7377,8 @@ mod tests {
             .clone()
             .update(AppUpdate::RunEnded(RunEnding::Aborted {
                 resource_epoch: 1,
+                at: AbortedAt::Ask,
+                by: AbortedBy::No,
             }))
             .unwrap();
         assert_eq!(epoch_label(&aborted, None, None), "epoch 2/3");
@@ -9038,7 +9046,14 @@ mod tests {
                 message: "the write failed".into(),
             },
         };
-        for ending in [failed, RunEnding::Aborted { resource_epoch: 1 }] {
+        for ending in [
+            failed,
+            RunEnding::Aborted {
+                resource_epoch: 1,
+                at: AbortedAt::Ask,
+                by: AbortedBy::No,
+            },
+        ] {
             let mut other = after(ending.clone());
             assert!(!other.offered(), "{ending:?}");
             let screen = draw_screen(&mut other);
