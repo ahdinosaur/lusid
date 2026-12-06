@@ -70,12 +70,14 @@ pub use crate::read::{Read, ReadError, read_records};
 use crate::record::Record;
 pub use crate::record::{RECORDS_KEPT, RecordError};
 use crate::run::{Effect, Ending, Input, Probe, Run, Writes};
+pub use crate::session::{OwnSessionError, own_session};
 
 mod approval;
 mod check;
 mod read;
 mod record;
 mod run;
+mod session;
 
 /// Inputs for [`apply`]. `root_path` is the project's directory as this
 /// machine holds it, absolute and spelled one way; `plan_id` is the name of
@@ -786,9 +788,10 @@ pub fn exit_code(error: &ApplyError) -> i32 {
 /// `Ok` holds whether the run changed anything. Kept as an exhaustive
 /// `match` so a new error variant is given its kind on purpose. The kinds
 /// follow the exit codes ([`exit_code`]): `Environment` is every
-/// error that exits 2 but a selection that names nothing, which has a kind
-/// of its own. An abort is no failure, and neither is a run that needs
-/// approval: each is an ending of its own.
+/// error that exits 2 but a selection that names nothing and an apply
+/// refused beside one in flight, which each have a kind of their own. An
+/// abort is no failure, and neither is a run that needs approval: each is
+/// an ending of its own.
 ///
 /// A plan error says where it is. `root` is the project's directory,
 /// `plan_id` is the plan the run was given, and `read_source` returns the
@@ -833,6 +836,9 @@ fn error_ending(
             };
         }
 
+        ApplyError::Record(RecordError::ApplyInFlight { run, .. }) => {
+            RunErrorKind::ApplyInFlight { run: run.clone() }
+        }
         ApplyError::Context(_)
         | ApplyError::GetSystem(_)
         | ApplyError::JsonParameters(_)
@@ -2178,6 +2184,16 @@ mod tests {
                 }
                 .into(),
                 RunErrorKind::Environment,
+            ),
+            (
+                RecordError::ApplyInFlight {
+                    run: "20261206-023643-123-apply".parse().expect("a run's name"),
+                    path: PathBuf::from("/var/lib/lusid/runs/20261206-023643-123-apply.jsonl"),
+                }
+                .into(),
+                RunErrorKind::ApplyInFlight {
+                    run: "20261206-023643-123-apply".parse().expect("a run's name"),
+                },
             ),
         ];
         for (error, kind) in cases {

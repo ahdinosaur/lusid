@@ -120,9 +120,10 @@ pub use unapproved::{Difference, Unapproved};
 ///
 /// Raise it by one with any change to the wire that a reader of the version
 /// before would misread or refuse: an event added, or an event or a field
-/// renamed, removed or given another meaning. A [`StreamReader`] refuses an
-/// event it does not know, and skips a field it does not know.
-pub const STREAM_VERSION: u32 = 18;
+/// renamed, removed or given another meaning, or a kind of a failed run's
+/// error added. A [`StreamReader`] refuses an event it does not know, and
+/// so a kind of error it does not know, and skips a field it does not know.
+pub const STREAM_VERSION: u32 = 19;
 
 /// One line of the stream: an event, its place in the run's stream, and
 /// when it was written.
@@ -441,8 +442,9 @@ impl RunEnding {
     /// `0` for a run that succeeded, `130` for one aborted at a confirm,
     /// `4` for one that needs approval, and for a failed run the code of
     /// its error's kind: `1` where the plan or what it targets is wrong,
-    /// `2` where the environment is, or a selection names nothing, and `3`
-    /// where the run's change set was not applied in full.
+    /// `2` where the environment is, a selection names nothing, or an
+    /// apply is in flight, and `3` where the run's change set was not
+    /// applied in full.
     ///
     /// The worker's own code is a reading of the error this ending was
     /// made from. In `lusid-apply` a test holds the two equal for each
@@ -464,7 +466,9 @@ impl RunEnding {
                 | RunErrorKind::Probe { .. }
                 | RunErrorKind::Operation { .. } => 1,
 
-                RunErrorKind::Selection { .. } | RunErrorKind::Environment => 2,
+                RunErrorKind::Selection { .. }
+                | RunErrorKind::Environment
+                | RunErrorKind::ApplyInFlight { .. } => 2,
 
                 RunErrorKind::ChangeSet | RunErrorKind::NotAsApproved { .. } => 3,
             },
@@ -575,6 +579,13 @@ pub enum RunErrorKind {
     /// The worker's own environment is wrong: its directories, the system
     /// it inspects, its parameters, or the pipes it reads and writes.
     Environment,
+
+    /// An apply is in flight on this machine as this user, and `run` is
+    /// its name, so this apply did not begin: two applies do not run at
+    /// once. Nothing of the plan was read, and the refused apply keeps no
+    /// record. The machine is busy and not broken: a caller waits for
+    /// `run` to end, or follows it.
+    ApplyInFlight { run: RunName },
 }
 
 /// One item of a [`RunErrorKind::KeyConflict`]: its path, and the plan
@@ -2788,6 +2799,31 @@ mod tests {
             serde_json::to_value(&rest).unwrap(),
             serde_json::to_value(AppView::default()).unwrap()
         );
+    }
+
+    /// An apply refused beside one in flight ends with a kind that holds
+    /// the name of the run in flight beside the message, so no reader
+    /// parses the message for it. Its line reads back as it was written,
+    /// and the run exits as one the environment ended does.
+    #[test]
+    fn an_apply_refused_beside_one_in_flight_ends_with_a_kind_that_names_that_run() {
+        let run = RunName::new("2026-12-06T02:36:43.123Z".parse().unwrap(), RunKind::Apply);
+        let ending = RunEnding::Failed {
+            error: RunError {
+                kind: RunErrorKind::ApplyInFlight { run },
+                message: "the apply 20261206-023643-123-apply is in flight".into(),
+            },
+        };
+        let line = r#"{"RunEnded":{"Failed":{"error":{"kind":"ApplyInFlight","run":"20261206-023643-123-apply","message":"the apply 20261206-023643-123-apply is in flight"}}}}"#;
+
+        let written = serde_json::to_string(&AppUpdate::RunEnded(ending.clone())).unwrap();
+        assert_eq!(written, line);
+        let read: AppUpdate = serde_json::from_str(line).unwrap();
+        let AppUpdate::RunEnded(read) = read else {
+            panic!("the line is a final event: {read:?}");
+        };
+        assert_eq!(read, ending);
+        assert_eq!(ending.exit_code(), 2);
     }
 
     /// What a run of the part `/a` of [`app_view_with_two_leaves`] says it

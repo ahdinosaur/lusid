@@ -175,15 +175,6 @@ impl Command {
         self
     }
 
-    /// Start the child as the leader of a process group of its own, in
-    /// the session of this process. A signal sent to this process's group,
-    /// as a terminal sends Ctrl-C and a hangup, then does not reach the
-    /// child or anything it starts.
-    pub fn own_process_group(&mut self) -> &mut Command {
-        self.cmd.process_group(0);
-        self
-    }
-
     pub fn get_stdout(&self) -> bool {
         self.stdout
     }

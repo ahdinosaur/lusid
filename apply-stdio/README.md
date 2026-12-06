@@ -39,14 +39,15 @@ The examples below show the `event` alone.
 The first line of every stream is the version:
 
 ```json
-{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":18}}}
+{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":19}}}
 ```
 
 `version` is [`STREAM_VERSION`](src/lib.rs), a whole number. It goes up by
 one with any change to the wire that a reader of the version before would
 misread or refuse: a new event among them, since the reader refuses an
-event it does not know. A new field of an event leaves the version as it
-is, since the reader skips a field it does not know. The stream may still
+event it does not know, and so is a new kind of a failed run's error,
+which the reader refuses too. A new field of an event leaves the version as
+it is, since the reader skips a field it does not know. The stream may still
 change between versions of lusid: the number says which stream this is,
 and promises nothing about the next.
 
@@ -86,7 +87,7 @@ record's first line, the version, and then the line whose `seq` is the
 point and every line after it:
 
 ```json
-{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":18}}}
+{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":19}}}
 {"seq":7,"at":"2026-12-06T02:36:43.151Z","event":{"ResourceStatesNodeStart":{"atom":"apt:curl"}}}
 {"seq":8,"at":"2026-12-06T02:36:43.160Z","event":{"ResourceStatesNodeComplete":{"atom":"apt:curl","state":"..."}}}
 ```
@@ -340,7 +341,8 @@ Outline:
      the run stopped on an error, at any step above, the first included: a
      plan that does not load ends the stream with this event, straight
      after `RunStarted`.
-     `lusid-apply` exits 2 for the kinds `Environment` and `Selection`, 3
+     `lusid-apply` exits 2 for the kinds `Environment`, `Selection` and
+     `ApplyInFlight`, 3
      for the kinds `ChangeSet` and `NotAsApproved`, and 1 for every other.
 
    The error's `kind` is one of:
@@ -359,6 +361,7 @@ Outline:
    | `NotAsApproved` | What the run found at an epoch is not what its change set approved, so it stopped before that epoch's first op. The kind names no cause, since the worker cannot always tell one: see below. `resource_epoch` beside `kind` holds the epoch, zero-based, and `differences` each atom that is not as approved, with how it differs, as in `{"kind":"NotAsApproved","resource_epoch":1,"differences":[{"atom":"file:/etc/motd","difference":{"OtherChange":{"predicted":true}}}],"message":"..."}`. Epochs before it stay applied. |
    | `Selection` | A name of the run's selection names no atom of the plan. `names` beside `kind` holds each such name as it is written, a key or a path, the keys before the paths, as in `{"kind":"Selection","names":["web/ngnix"],"message":"..."}`. Nothing was probed. |
    | `Environment` | The worker's own environment is wrong: its directories, the system, its parameters, or its pipes. |
+   | `ApplyInFlight` | An apply is in flight on the machine as the same user, so this apply did not begin, and nothing of the plan was read. `run` beside `kind` holds the name of the run in flight, as in `{"kind":"ApplyInFlight","run":"20261206-023643-123-apply","message":"..."}`. The machine is busy and not broken: a caller waits for that run, or follows it. |
 
    A plan error says where it is:
 

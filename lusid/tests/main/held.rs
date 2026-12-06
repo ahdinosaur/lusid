@@ -203,6 +203,75 @@ fn a_run_finishes_after_the_reader_of_the_plain_log_goes_away_and_lusid_exits_6(
     assert_finished(&project);
 }
 
+/// The process group, the session and the terminal of the process `pid`,
+/// as the fields `pgrp`, `session` and `tty_nr` of `/proc/<pid>/stat` hold
+/// them: a terminal of 0 is none (Linux man-pages 6.9.1,
+/// `proc_pid_stat(5)`). And its parent, as `ppid`.
+struct Stat {
+    parent: u32,
+    group: u32,
+    session: u32,
+    terminal: u32,
+}
+
+/// What `/proc/<pid>/stat` says of the process `pid`, or `None` where it
+/// has no such file: the process is gone.
+fn stat_of(pid: &str) -> Option<Stat> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // The second field, the command's name, is in parentheses and may hold
+    // a space or a parenthesis, so the fields are counted after its last.
+    let after_name = &stat[stat.rfind(')')? + 1..];
+    let fields: Vec<&str> = after_name.split_whitespace().collect();
+    // The fields after the name: state, ppid, pgrp, session, tty_nr.
+    let field = |index: usize| fields[index].parse().expect("a field is a number");
+    Some(Stat {
+        parent: field(1),
+        group: field(2),
+        session: field(3),
+        terminal: field(4),
+    })
+}
+
+/// The process id of the one child of the process `parent`.
+fn only_child_of(parent: u32) -> u32 {
+    let children: Vec<u32> = fs::read_dir("/proc")
+        .expect("read /proc")
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .filter(|name| name.bytes().all(|byte| byte.is_ascii_digit()))
+        .filter(|pid| stat_of(pid).is_some_and(|stat| stat.parent == parent))
+        .map(|pid| pid.parse().expect("a process id"))
+        .collect();
+    assert_eq!(children.len(), 1, "one child of {parent}: {children:?}");
+    children[0]
+}
+
+/// The worker of a run leads a session of its own, with no terminal, so
+/// no signal a terminal sends to `lusid`'s session reaches the run.
+#[test]
+fn a_held_run_s_worker_leads_a_session_of_its_own_which_is_not_lusid_s_and_has_no_terminal() {
+    let project = one_directory_project();
+    let gate = project.gate();
+    let mut lusid = project.start(
+        &["apply", MACHINE, "--yes", "--json"],
+        &[gate.hold_at(BEFORE_THE_CHANGE)],
+    );
+    let held = gate.held();
+    let (_stdout, _run) = read_to(&mut lusid, BEFORE_THE_CHANGE);
+
+    let worker = only_child_of(lusid.id());
+    let of_worker = stat_of(&worker.to_string()).expect("the worker runs");
+    let of_lusid = stat_of(&lusid.id().to_string()).expect("lusid runs");
+    assert_eq!(of_worker.session, worker, "the worker leads its session");
+    assert_eq!(of_worker.group, worker, "and the group it makes");
+    assert_ne!(of_worker.session, of_lusid.session, "which is not lusid's");
+    assert_eq!(of_worker.terminal, 0, "the worker has no terminal");
+
+    drop(held);
+    let lusid = wait_for(lusid);
+    assert_eq!(lusid.code, Some(0), "{lusid}");
+    assert_finished(&project);
+}
+
 /// A terminal sends Ctrl-C and a hangup to the process group in its
 /// foreground, which is the one `lusid` runs in. Neither reaches the run.
 #[test]

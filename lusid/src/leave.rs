@@ -26,6 +26,7 @@ use serde::Deserialize;
 use tokio::{
     io::{AsyncRead, ReadBuf},
     signal::unix::{Signal, SignalKind, signal},
+    sync::Notify,
 };
 
 use lusid_apply_stdio::RunName;
@@ -46,8 +47,10 @@ pub(crate) struct Watched {
     /// The machine the run is of, by its id in `lusid.toml`.
     pub machine_id: String,
 
-    /// The run's name, once the worker's stream has said it.
-    pub run: OnceLock<RunName>,
+    /// The run's name, once the worker's stream has said it. Set only
+    /// through [`said_its_name`](Self::said_its_name), which wakes a wait
+    /// on it.
+    run: OnceLock<RunName>,
 
     /// The worker's process, once it is started.
     pub process: OnceLock<u32>,
@@ -56,8 +59,12 @@ pub(crate) struct Watched {
     /// reads it before it says its name.
     pub staged_change_set: OnceLock<PathBuf>,
 
-    /// Whether the worker was seen to end.
-    pub worker_ended: AtomicBool,
+    /// Whether the worker was seen to end. Set only through
+    /// [`seen_to_end`](Self::seen_to_end), which wakes a wait on it.
+    worker_ended: AtomicBool,
+
+    /// Woken where the run says its name, or its worker is seen to end.
+    moved: Notify,
 }
 
 impl Watched {
@@ -68,7 +75,45 @@ impl Watched {
             process: OnceLock::new(),
             staged_change_set: OnceLock::new(),
             worker_ended: AtomicBool::new(false),
+            moved: Notify::new(),
         })
+    }
+
+    /// The run said its name, `run`.
+    pub fn said_its_name(&self, run: RunName) {
+        let _ = self.run.set(run);
+        self.moved.notify_waiters();
+    }
+
+    /// The worker was seen to end.
+    pub fn seen_to_end(&self) {
+        self.worker_ended.store(true, Ordering::Relaxed);
+        self.moved.notify_waiters();
+    }
+
+    /// Wait until the run is past the instant before its worker has a
+    /// session of its own: it has said its name, which its worker does
+    /// only after it made the session, or its worker was seen to end.
+    ///
+    /// In that instant the worker is in `lusid`'s process group, so a
+    /// terminal's Ctrl-C or hangup reaches it too, and ends it before it
+    /// has begun anything. Which of the two came is known only once the
+    /// run has said its name or ended. A run whose worker's process is not
+    /// known yet is not waited on.
+    pub async fn past_its_start(&self) {
+        loop {
+            let moved = self.moved.notified();
+            tokio::pin!(moved);
+            // Enabled before the check, so a wake between the two is kept.
+            moved.as_mut().enable();
+            if self.process.get().is_none()
+                || self.run.get().is_some()
+                || self.worker_ended.load(Ordering::Relaxed)
+            {
+                return;
+            }
+            moved.await;
+        }
     }
 
     /// Whether the run is in flight, as far as this process has seen: its
@@ -200,6 +245,14 @@ pub(crate) fn watch(run: Arc<Watched>) -> Watching {
 /// Wait for a signal that ends `lusid`, and end it: say which runs it
 /// leaves in flight and exit with [`EXIT_LEFT_RUN`], or with none in
 /// flight exit as the signal's own ending would read.
+///
+/// A run that has not said its name is waited on first, until it has said
+/// it or its worker has ended ([`Watched::past_its_start`]): a terminal's
+/// signal in the instant before the worker has its session ends the
+/// worker too, and that run, which began nothing, is not one `lusid`
+/// leaves. The wait is on the worker's first two lines, which `lusid`
+/// reads as they come, and a second signal ends it: a run still unnamed
+/// then is said to be left before it said its name.
 async fn leave_on_a_signal(mut interrupt: Signal, mut hangup: Signal, mut terminate: Signal) {
     // unbiased: the first signal ends the process, whichever it is.
     let (name, number) = tokio::select! {
@@ -212,6 +265,18 @@ async fn leave_on_a_signal(mut interrupt: Signal, mut hangup: Signal, mut termin
         Ok(watching) => watching.iter().map(|(_, run)| run.clone()).collect(),
         Err(_) => Vec::new(),
     };
+    let all_past_their_start = async {
+        for run in &watched {
+            run.past_its_start().await;
+        }
+    };
+    // unbiased: a second signal of any kind ends the wait.
+    tokio::select! {
+        () = all_past_their_start => {}
+        _ = interrupt.recv() => {}
+        _ = hangup.recv() => {}
+        _ = terminate.recv() => {}
+    }
     if TERMINAL_TAKEN.load(Ordering::Relaxed) {
         // The terminal may be gone, as after a hangup.
         let _ = ratatui::try_restore();
@@ -292,7 +357,7 @@ impl<R: AsyncRead + Unpin> AsyncRead for NameTap<R> {
                     event: Said::RunStarted { run },
                 }) = serde_json::from_slice(second)
                 {
-                    let _ = this.watched.run.set(run);
+                    this.watched.said_its_name(run);
                 }
                 this.head = None;
             } else if read.is_empty() {
@@ -314,7 +379,7 @@ mod tests {
 
     fn stream() -> String {
         format!(
-            "{{\"seq\":0,\"at\":\"2026-12-06T02:36:43.123Z\",\"event\":{{\"StreamVersion\":{{\"version\":18}}}}}}\n\
+            "{{\"seq\":0,\"at\":\"2026-12-06T02:36:43.123Z\",\"event\":{{\"StreamVersion\":{{\"version\":19}}}}}}\n\
              {{\"seq\":1,\"at\":\"2026-12-06T02:36:43.124Z\",\"event\":{{\"RunStarted\":{{\"run\":\"{RUN}\",\"kind\":\"Apply\",\"plan\":\"plans/web.lusid\",\"selection\":[],\"change_set\":null}}}}}}\n\
              {{\"seq\":2,\"at\":\"2026-12-06T02:36:44.001Z\",\"event\":{{\"RunEnded\":{{\"Succeeded\":{{\"had_changes\":true}}}}}}}}\n"
         )
@@ -354,7 +419,7 @@ mod tests {
     async fn a_stream_whose_second_line_names_no_run_gives_no_name() {
         // The stream of a run whose record could not be begun, a stream
         // cut in its second line, and one of one line.
-        let no_record = "{\"seq\":0,\"at\":\"2026-12-06T02:36:43.123Z\",\"event\":{\"StreamVersion\":{\"version\":18}}}\n{\"seq\":1,\"at\":\"2026-12-06T02:36:43.124Z\",\"event\":{\"RunEnded\":{\"Aborted\":{\"resource_epoch\":0}}}}\n";
+        let no_record = "{\"seq\":0,\"at\":\"2026-12-06T02:36:43.123Z\",\"event\":{\"StreamVersion\":{\"version\":19}}}\n{\"seq\":1,\"at\":\"2026-12-06T02:36:43.124Z\",\"event\":{\"RunEnded\":{\"Aborted\":{\"resource_epoch\":0}}}}\n";
         let whole = stream();
         let cut = &whole[..whole.len() / 2];
         let one_line = whole.lines().next().unwrap();
@@ -404,6 +469,38 @@ mod tests {
 
         watched.worker_ended.store(true, Ordering::Relaxed);
         assert!(!watched.in_flight(), "the worker was seen to end");
+    }
+
+    /// Whether `waiting` has come to its end, polled once more.
+    fn done(waiting: &mut Pin<&mut impl Future<Output = ()>>) -> bool {
+        let mut context = Context::from_waker(std::task::Waker::noop());
+        waiting.as_mut().poll(&mut context).is_ready()
+    }
+
+    #[test]
+    fn a_signal_waits_on_a_started_run_until_it_says_its_name_or_its_worker_is_seen_to_end() {
+        // A run whose worker's process is not known yet is not waited on.
+        let unknown = Watched::of("web");
+        assert!(done(&mut std::pin::pin!(unknown.past_its_start())));
+
+        let started = || {
+            let watched = Watched::of("web");
+            watched.process.set(4242).unwrap();
+            watched
+        };
+
+        let named = started();
+        let mut waiting = std::pin::pin!(named.past_its_start());
+        assert!(!done(&mut waiting), "the run has not said its name");
+        named.said_its_name(RUN.parse().unwrap());
+        assert!(done(&mut waiting), "the run said its name");
+
+        let ended = started();
+        let mut waiting = std::pin::pin!(ended.past_its_start());
+        assert!(!done(&mut waiting));
+        ended.seen_to_end();
+        assert!(done(&mut waiting), "the worker was seen to end");
+        assert!(!ended.in_flight());
     }
 
     #[test]

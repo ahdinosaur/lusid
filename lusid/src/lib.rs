@@ -55,7 +55,7 @@ use std::{
     net::Ipv4Addr,
     path::{Path, PathBuf},
     pin::Pin,
-    sync::{Arc, atomic::Ordering},
+    sync::Arc,
     time::Duration,
 };
 
@@ -88,8 +88,8 @@ use crate::embedded::EmbeddedError;
 use crate::leave::{EXIT_LEFT_RUN, LeftRun, NameTap, Watched, Watching};
 use crate::mcp::McpError;
 use crate::reach::{
-    Approval, CHANGE_SET_FILE, Job, Mode, Session, Tied, Way, WayIn, Worker, run_worker,
-    staged_secrets, start_here, way_in,
+    Approval, CHANGE_SET_FILE, Job, Mode, Session, Way, WayIn, Worker, run_worker, staged_secrets,
+    start_here, way_in,
 };
 use crate::tui::{
     Screen, TuiError, collect, is_tty_stdout, keep, listed_ending, pass_record_through,
@@ -1359,9 +1359,10 @@ fn left_or(ended: Result<(), AppError>, watched: &Watched) -> Result<(), AppErro
 /// gives back the change set's file, which it removes. A read of the
 /// records is handed neither the project nor its secrets.
 ///
-/// The worker of a run is started to own it ([`Tied::ToItsRun`], and
-/// `--carry-on`): the run goes to its end whatever becomes of this
-/// process, which watches it for as long as it lives ([`leave`]).
+/// The worker of a run is started to own it, with `--carry-on`: it makes
+/// itself a session of its own, with no terminal, and the run goes to its
+/// end whatever becomes of this process, which watches it for as long as
+/// it lives ([`leave`]).
 struct LocalWay<'a> {
     job: Job<'a>,
     secrets_dir: &'a Path,
@@ -1428,20 +1429,21 @@ impl Way for LocalWay<'_> {
         let seen_to_end = |worker: Worker| Worker {
             ended: Box::pin(async move {
                 let ended = worker.ended.await;
-                watched.worker_ended.store(true, Ordering::Relaxed);
+                watched.seen_to_end();
                 ended
             }),
             ..worker
         };
         if reads {
-            return Ok(seen_to_end(start_here(&command, Tied::ToLusid).await?));
+            return Ok(seen_to_end(start_here(&command).await?));
         }
 
         // Watched from before the worker starts. A signal that comes
         // before the worker's process is known finds no run in flight,
-        // and ends `lusid` with no line.
+        // and ends `lusid` with no line. One that comes after it, before
+        // the run has said its name, waits on the run to say it or end.
         self.watching = Some(leave::watch(self.watched.clone()));
-        let mut worker = seen_to_end(start_here(&command.carrying_on(), Tied::ToItsRun).await?);
+        let mut worker = seen_to_end(start_here(&command.carrying_on()).await?);
         if let Some(process) = worker.process {
             let _ = self.watched.process.set(process);
         }
@@ -2646,7 +2648,7 @@ mod tests {
     impl Way for Shell {
         async fn start(&mut self) -> Result<Worker, AppError> {
             let script = vec!["-c".to_owned(), self.0.clone()];
-            start_here(&WorkerCommand::new("sh", script), Tied::ToLusid).await
+            start_here(&WorkerCommand::new("sh", script)).await
         }
 
         async fn give_back(&mut self) {}
@@ -2658,10 +2660,7 @@ mod tests {
         let broken = || std::io::Error::from(std::io::ErrorKind::BrokenPipe);
         let watched = Watched::of("web");
         watched.process.set(4242).unwrap();
-        watched
-            .run
-            .set("20261206-023643-123-apply".parse().unwrap())
-            .unwrap();
+        watched.said_its_name("20261206-023643-123-apply".parse().unwrap());
 
         // The terminal UI was left, and the reader of `--json` went away,
         // each with the run in flight.
@@ -2695,7 +2694,7 @@ mod tests {
 
         // An ending after the worker was seen to end is the run's own: its
         // worker's failure, and a stream that could not be passed on then.
-        watched.worker_ended.store(true, Ordering::Relaxed);
+        watched.seen_to_end();
         let failed = AppError::Tui(TuiError::Worker(WorkerFailure::Exited { code: 3 }));
         let ended = left_or(Err(failed), &watched).unwrap_err();
         assert_eq!(ended.exit_code(), 3, "{ended:?}");

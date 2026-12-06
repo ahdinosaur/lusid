@@ -1316,6 +1316,27 @@ mod tests {
         assert_eq!(line, "run failed (secrets): no alias for identity");
     }
 
+    /// An apply refused beside one in flight is said by its own kind, and
+    /// its message names the run in flight.
+    #[test]
+    fn digest_of_an_apply_refused_beside_one_in_flight_names_the_kind() {
+        let message = "the run's record cannot be kept: the apply 20261206-023643-123-apply is \
+                       in flight on this machine as this user";
+        let line = digest(
+            &ended(RunEnding::Failed {
+                error: RunError {
+                    kind: RunErrorKind::ApplyInFlight {
+                        run: "20261206-023643-123-apply".parse().unwrap(),
+                    },
+                    message: message.into(),
+                },
+            }),
+            &AppView::default(),
+        )
+        .unwrap();
+        assert_eq!(line, format!("run failed (apply-in-flight): {message}"));
+    }
+
     /// A plan error's line gives where it is before the message: the file,
     /// then the line and the column where the error has a span.
     #[test]

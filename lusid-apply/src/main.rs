@@ -35,9 +35,12 @@
 //! The code of a run is [`exit_code`]'s reading of its error, which is the
 //! code a reader of the run's record gives its final event.
 //!
-//! A run started with `--carry-on` goes to its end when stdout stops taking
-//! its lines, and exits as it ended. Its log has no reader then, and what
-//! it would have written there is lost.
+//! A run started with `--carry-on` has a session of its own, with no
+//! terminal, which the worker makes as it starts. A worker that leads a
+//! process group and has a terminal cannot, and exits `2` with no stream,
+//! as on a command line that does not read. The run goes to its end when
+//! stdout stops taking its lines, and exits as it ended. Its log has no
+//! reader then, and what it would have written there is lost.
 //!
 //! `--list-runs` and `--show-run` read the records of this machine's runs
 //! and run no plan: stdout is then the listing, or the record's lines, and
@@ -55,8 +58,8 @@ use tracing::{debug, error};
 use tracing_subscriber::{EnvFilter, fmt};
 
 use lusid_apply::{
-    ApplyOptions, Approval, Hold, Mode, Read, ReadError, apply, exit_code, plan_in_project,
-    read_records,
+    ApplyOptions, Approval, Hold, Mode, Read, ReadError, apply, exit_code, own_session,
+    plan_in_project, read_records,
 };
 use lusid_apply_stdio::RunName;
 
@@ -194,10 +197,15 @@ struct Cli {
     #[arg(long = "select", value_name = "NAME", conflicts_with_all = ["parse_only", "change_set"])]
     select: Vec<SelectionName>,
 
-    /// Go to the run's end when stdout stops taking its lines: whoever
-    /// read them has gone, and the run is the worker's own. The lines
-    /// after that go to the run's record alone. Without this flag the run
-    /// ends at the first line stdout does not take.
+    /// The run is the worker's own. Make a session of its own as it
+    /// starts, with no terminal, so no signal a terminal sends reaches the
+    /// run, and a command in it that reads the terminal fails. A worker
+    /// that leads a process group and has a terminal, as a shell's job
+    /// does, cannot, and is refused. And go to the run's end when stdout
+    /// stops taking its lines: whoever read them has gone. The lines after
+    /// that go to the run's record alone. Without this flag the run stays
+    /// in the session it was started in, and ends at the first line stdout
+    /// does not take.
     ///
     /// An ask that nobody is there to answer is still answered with a no:
     /// a stdin that has closed aborts the run at that ask.
@@ -257,6 +265,17 @@ async fn main() {
     let cli = Cli::parse();
     install_tracing(&cli.log);
     debug!(cli = ?cli, "parsed cli");
+
+    // First of all, so that the instant in which a terminal's signal can
+    // still reach the run is as short as it can be. A worker that cannot
+    // leave its terminal ends as a command line that does not read: with
+    // no stream.
+    if cli.carry_on
+        && let Err(err) = own_session()
+    {
+        error!("{err}");
+        std::process::exit(2);
+    }
 
     // `--follow` and `--from` say how one run's record is read, and
     // nothing of any other start. Without `--show-run` each is a command

@@ -538,28 +538,15 @@ where
     Ok(())
 }
 
-/// Whose a worker started on this machine is, once it runs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Tied {
-    /// A worker that runs no plan, as a read of the records: it is this
-    /// process's, in its process group, and ends when this process does.
-    ToLusid,
-
-    /// A worker that runs a plan: the run is its own. It leads a process
-    /// group of its own, so a signal a terminal sends to `lusid`'s group,
-    /// Ctrl-C or a hangup, does not reach it or what it starts. It stays
-    /// in this session, with the terminal it was started on.
-    ToItsRun,
-}
-
 /// Start the worker `command` names as a child of this process, on this
-/// machine, `tied` as it says.
-pub(crate) async fn start_here(command: &WorkerCommand, tied: Tied) -> Result<Worker, AppError> {
+/// machine, in this process's group. A worker that runs a plan is given
+/// `--carry-on`, and makes itself a session of its own as it starts, so a
+/// signal a terminal sends to `lusid`'s group reaches it only in the
+/// instant before that ([`leave`](crate::leave)). A read of the records
+/// stays in the group, and a terminal's Ctrl-C ends it with `lusid`.
+pub(crate) async fn start_here(command: &WorkerCommand) -> Result<Worker, AppError> {
     let mut child = Command::new(&command.program);
     child.args(&command.args);
-    if tied == Tied::ToItsRun {
-        child.own_process_group();
-    }
     let output = child.output().await?;
     let status = output.status;
     Ok(Worker {

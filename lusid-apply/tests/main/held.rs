@@ -3,10 +3,11 @@
 //! as built, so every test here runs the real binary.
 //!
 //! What they hold with it: a run that was told to carry on goes to its end
-//! once nobody reads its stdout, a listing tells a run in flight from one
-//! that was killed with no worker's exit to read, an apply does not begin
-//! while an apply is in flight, and a read that follows a run in flight
-//! writes each line as the run writes it, to the run's end.
+//! once nobody reads its stdout and has a session of its own with no
+//! terminal, a listing tells a run in flight from one that was killed with
+//! no worker's exit to read, an apply does not begin while an apply is in
+//! flight, and a read that follows a run in flight writes each line as the
+//! run writes it, to the run's end.
 
 use std::{
     fs,
@@ -18,8 +19,8 @@ use std::{
 use serde_json::{Value, json};
 
 use crate::harness::{
-    Gate, Scratch, read_with, records, records_dir, start_read, start_worker, wait_for,
-    wait_until_over, within_budget,
+    Gate, Scratch, read_with, records, records_dir, run_on_a_terminal, start_read, start_worker,
+    wait_for, wait_until_over, within_budget,
 };
 
 /// The event the tests here hold a run at: an apply has found its change
@@ -229,11 +230,12 @@ fn an_apply_started_while_an_apply_is_held_is_refused_by_that_run_s_name_and_a_p
     let second = scratch.run(&plan, &["--yes"]);
 
     // The second apply read nothing of the plan, and says which run is in
-    // its way.
+    // its way, by a kind of its own that holds the run's name.
     assert_eq!(second.code, Some(2), "{second}");
     assert_eq!(second.events.len(), 2, "{second}");
     let error = &second.events[1]["RunEnded"]["Failed"]["error"];
-    assert_eq!(error["kind"], json!("Environment"), "{second}");
+    assert_eq!(error["kind"], json!("ApplyInFlight"), "{second}");
+    assert_eq!(error["run"], json!(first), "{second}");
     let message = error["message"].as_str().expect("the error has a message");
     assert!(
         message.contains(&format!("the apply {first} is in flight")),
@@ -255,6 +257,80 @@ fn an_apply_started_while_an_apply_is_held_is_refused_by_that_run_s_name_and_a_p
     assert_eq!(code, Some(0), "{stdout}\n{stderr}");
     // Once the first is over, an apply begins.
     scratch.apply(&plan);
+}
+
+/// The session and the terminal of the process `pid`, as the fields
+/// `session` and `tty_nr` of `/proc/<pid>/stat` hold them: a terminal of 0
+/// is none (Linux man-pages 6.9.1, `proc_pid_stat(5)`).
+fn session_and_terminal(pid: u32) -> (u32, u32) {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).expect("read the process's stat");
+    // The second field, the command's name, is in parentheses and may hold
+    // a space or a parenthesis, so the fields are counted after its last.
+    let after_name = &stat[stat.rfind(')').expect("the stat names its command") + 1..];
+    let fields: Vec<&str> = after_name.split_whitespace().collect();
+    // The fields after the name: state, ppid, pgrp, session, tty_nr.
+    let field = |index: usize| fields[index].parse().expect("a field is a number");
+    (field(3), field(4))
+}
+
+#[test]
+fn a_worker_told_to_carry_on_leads_a_session_of_its_own_with_no_terminal_and_one_not_told_stays_in_the_session_it_was_started_in()
+ {
+    let this_test = session_and_terminal(std::process::id());
+    for carry_on in [true, false] {
+        let scratch = Scratch::new();
+        let gate = Gate::new(scratch.dir.path());
+        let plan = one_directory_plan(&scratch.target());
+        let args: &[&str] = if carry_on {
+            &["--yes", "--carry-on"]
+        } else {
+            &["--yes"]
+        };
+        let worker = start_worker(
+            scratch.dir.path(),
+            &plan,
+            args,
+            &[gate.hold_at(BEFORE_THE_CHANGE)],
+        );
+        let held = gate.held();
+
+        let (session, terminal) = session_and_terminal(worker.id());
+        if carry_on {
+            assert_eq!(session, worker.id(), "the worker leads its session");
+            assert_eq!(terminal, 0, "the worker has no terminal");
+        } else {
+            assert_eq!((session, terminal), this_test, "the test's session");
+        }
+
+        drop(held);
+        let (code, stdout, stderr) = wait_for(worker);
+        assert_eq!(code, Some(0), "carry on {carry_on}: {stdout}\n{stderr}");
+    }
+}
+
+#[test]
+fn a_worker_told_to_carry_on_that_leads_a_process_group_and_has_a_terminal_is_refused_by_name_and_begins_no_record()
+ {
+    let scratch = Scratch::new();
+    let plan = one_directory_plan(&scratch.target());
+
+    let (code, shown) = run_on_a_terminal(scratch.dir.path(), &plan, &["--yes", "--carry-on"]);
+
+    assert_eq!(code, Some(2), "{shown}");
+    assert!(
+        shown.contains("leads a process group and has a terminal"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("start it through `lusid`, or under the program `setsid`"),
+        "the way out is named: {shown}"
+    );
+    assert!(!shown.contains("StreamVersion"), "no stream: {shown}");
+    assert!(
+        !records_dir(scratch.dir.path()).exists(),
+        "no record is begun"
+    );
+    assert!(scratch.target_holds().is_empty(), "nothing is made");
 }
 
 #[test]

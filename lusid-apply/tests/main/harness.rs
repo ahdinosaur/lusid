@@ -246,10 +246,6 @@ fn worker_in(dir: &Path, stdout: Stdio) -> Command {
 /// `sh` sets it and then becomes the worker, since a umask cannot be given
 /// to a process any other way without `unsafe`.
 fn worker_under(dir: &Path, stdout: Stdio, umask: Option<&str>) -> Command {
-    for name in ["home", "cache", "data", "runtime", "state"] {
-        fs::create_dir_all(dir.join(name)).expect("create a scratch directory");
-    }
-
     let worker = env!("CARGO_BIN_EXE_lusid-apply");
     let mut command = match umask {
         None => Command::new(worker),
@@ -262,6 +258,63 @@ fn worker_under(dir: &Path, stdout: Stdio, umask: Option<&str>) -> Command {
             command
         }
     };
+    in_scratch(&mut command, dir, stdout);
+    command
+}
+
+/// Run the built worker over `plan` in `dir`, with `args` after the root
+/// and the plan, on a terminal, to its end: its exit code, and what it
+/// wrote to the terminal, its stdout and its stderr both.
+///
+/// The program `script` gives it the terminal, a pseudo-terminal of its
+/// own, in a session the worker leads: so the worker leads its process
+/// group and has a terminal, as one a shell starts as a job does. No test
+/// can give a process a terminal without `script` or `unsafe`.
+pub(crate) fn run_on_a_terminal(dir: &Path, plan: &str, args: &[&str]) -> (Option<i32>, String) {
+    let root = dir.join("project");
+    fs::create_dir_all(&root).expect("create the scratch project");
+    let plan_path = root.join("plan.lusid");
+    fs::write(&plan_path, plan).expect("write the plan file");
+    let worker = [
+        env!("CARGO_BIN_EXE_lusid-apply"),
+        "--root",
+        &root.to_string_lossy(),
+        "--plan",
+        &plan_path.to_string_lossy(),
+    ]
+    .into_iter()
+    .chain(args.iter().copied())
+    .map(quoted)
+    .collect::<Vec<_>>()
+    .join(" ");
+
+    let mut command = Command::new("script");
+    // Quiet, with the worker's exit code as its own, and no file of what
+    // the terminal showed. The shell becomes the worker.
+    command
+        .args(["--quiet", "--return", "--command"])
+        .arg(format!("exec {worker}"))
+        .arg("/dev/null");
+    in_scratch(&mut command, dir, Stdio::piped());
+    let output = wait_on(command, "");
+    (
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+    )
+}
+
+/// `word` as one word of a shell's command line, whatever it holds.
+fn quoted(word: &str) -> String {
+    format!("'{}'", word.replace('\'', r"'\''"))
+}
+
+/// Give `command` the environment of a worker in `dir`, which keeps
+/// everything it reads and writes of its own inside `dir`, and `stdout` as
+/// its stdout.
+fn in_scratch(command: &mut Command, dir: &Path, stdout: Stdio) {
+    for name in ["home", "cache", "data", "runtime", "state"] {
+        fs::create_dir_all(dir.join(name)).expect("create a scratch directory");
+    }
     command
         .env_clear()
         .env("HOME", dir.join("home"))
@@ -278,7 +331,6 @@ fn worker_under(dir: &Path, stdout: Stdio, umask: Option<&str>) -> Command {
             command.env(name, value);
         }
     }
-    command
 }
 
 /// A gate a held run waits at: a FIFO in a scratch directory. A worker

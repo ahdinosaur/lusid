@@ -107,6 +107,7 @@ pub(crate) fn kind_word(kind: &RunErrorKind) -> &'static str {
         RunErrorKind::NotAsApproved { .. } => "not-as-approved",
         RunErrorKind::Selection { .. } => "selection",
         RunErrorKind::Environment => "environment",
+        RunErrorKind::ApplyInFlight { .. } => "apply-in-flight",
     }
 }
 
