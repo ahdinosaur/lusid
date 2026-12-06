@@ -673,7 +673,10 @@ fn gained_on_change(differences: &[Unapproved]) -> Vec<&PlanPath> {
 /// whose record cannot be begun writes its version and its final event to
 /// stdout alone, and reads nothing of the plan. One whose record was begun
 /// writes [`AppUpdate::RunStarted`] second, whatever became of stdout.
-pub async fn apply(options: ApplyOptions) -> Result<(), ApplyError> {
+///
+/// A run that did not succeed returns its error with the ending the final
+/// event said ([`RunNotSucceeded`]), whose code the worker exits with.
+pub async fn apply(options: ApplyOptions) -> Result<(), RunNotSucceeded> {
     let root = options.root_path.clone();
     let plan_id = options.plan_id.clone();
     {
@@ -702,15 +705,38 @@ pub async fn apply(options: ApplyOptions) -> Result<(), ApplyError> {
         Err(error) => opened.and(Err(error)),
     };
     let ending = run_ending(&result, &root, &plan_id, read_plan_source);
-    debug_assert_eq!(
-        ending.exit_code(),
-        result.as_ref().map_or_else(exit_code, |_| 0),
-        "the final event and the exit code say two things of one run"
-    );
-    let written = emit(AppUpdate::RunEnded(ending)).await;
-    // The run's own error is the one to return, ahead of a final event that
-    // could not be written. A run that broke on its stdout fails here again.
-    result.and(written)
+    let written = emit(AppUpdate::RunEnded(ending.clone())).await;
+    match (result, written) {
+        (Ok(_), Ok(())) => Ok(()),
+        // The run's own error is the one to return, ahead of a final event
+        // that could not be written. A run that broke on its stdout fails
+        // there again.
+        (Err(error), _) => Err(RunNotSucceeded { error, ending }),
+        // The run succeeded, and nothing that reads its stdout or its
+        // record was told so: it ends as the write's own error ends a run.
+        (Ok(_), Err(error)) => Err(RunNotSucceeded {
+            ending: error_ending(&error, &root, &plan_id, read_plan_source),
+            error,
+        }),
+    }
+}
+
+/// A run that did not succeed: the error it ended on, and how it is said
+/// to have ended, which is what the final event holds.
+///
+/// The worker exits with [`RunEnding::exit_code`] of `ending`, the code a
+/// reader of the run's record gives the final event, so one table gives a
+/// run's code to its worker and to every reader. A run that succeeded
+/// whose final event could not be written is one too: its `ending` is the
+/// one the error of that write makes, which no line holds.
+#[derive(Debug)]
+pub struct RunNotSucceeded {
+    /// The error the run ended on, which the worker logs.
+    pub error: ApplyError,
+
+    /// How the run is said to have ended, which the worker's exit code is
+    /// read from.
+    pub ending: RunEnding,
 }
 
 /// What a run has once it has begun: its record is open, and it knows what
@@ -765,63 +791,14 @@ async fn begin(options: &ApplyOptions) -> Result<Begun, ApplyError> {
     })
 }
 
-/// Map [`ApplyError`] to a process exit code. `1` means the plan or its
-/// declared targets are wrong (validation, key conflicts, cycles, missing
-/// secrets, bad host-paths, probe / apply failures); `2` means the operator's
-/// environment is wrong (IO, context, system inspection, JSON parameters),
-/// or what the run was told to select names nothing in the plan;
-/// `3` means the run's change set was not applied in full (it was refused,
-/// or an epoch is not as it approved), which a fresh preview mends; `4`
-/// means the run needs an approval that nobody was there to give, with
-/// nothing wrong; `130` means the operator aborted a confirm prompt
-/// (mirrors the SIGINT convention). Kept as an exhaustive `match` so new
-/// error variants force a deliberate classification.
-///
-/// It says nothing the final event does not: the code is the one
-/// [`RunEnding::exit_code`] gives for the ending [`run_ending`] makes of the
-/// same error, which is what a reader of the run's record exits with.
-pub fn exit_code(error: &ApplyError) -> i32 {
-    match error {
-        ApplyError::Context(_)
-        | ApplyError::GetSystem(_)
-        | ApplyError::JsonParameters(_)
-        | ApplyError::SecretsDir(_)
-        | ApplyError::RimuParameters(_)
-        | ApplyError::JsonOutput(_)
-        | ApplyError::ReadOperationStdio(_)
-        | ApplyError::WriteStdout(_)
-        | ApplyError::FlushStdout(_)
-        | ApplyError::Hold { .. }
-        | ApplyError::Record(_)
-        | ApplyError::Answers(_)
-        | ApplyError::Selection(_) => 2,
-
-        ApplyError::Plan(_)
-        | ApplyError::KeyConflict(_)
-        | ApplyError::MergeCycle(_)
-        | ApplyError::Epoch(_)
-        | ApplyError::ResourceState { .. }
-        | ApplyError::OperationApply { .. }
-        | ApplyError::Secrets(_)
-        | ApplyError::HostPathValidation(_)
-        | ApplyError::ResourcePrepare(_) => 1,
-
-        ApplyError::ChangeSet { .. } | ApplyError::NotAsApproved { .. } => 3,
-
-        ApplyError::NeedsApproval { .. } => 4,
-
-        ApplyError::AbortedByUser { .. } => 130,
-    }
-}
-
 /// How a run that returned `result` ended, as the final event says it. An
 /// `Ok` holds whether the run changed anything. Kept as an exhaustive
-/// `match` so a new error variant is given its kind on purpose. The kinds
-/// follow the exit codes ([`exit_code`]): `Environment` is every
-/// error that exits 2 but a selection that names nothing and an apply
-/// refused beside one in flight, which each have a kind of their own. An
-/// abort is no failure, and neither is a run that needs approval: each is
-/// an ending of its own.
+/// `match` so a new error variant is given its kind on purpose. The kind
+/// is what gives a failed run its exit code ([`RunEnding::exit_code`]):
+/// `Environment` is every error that exits 2 but a selection that names
+/// nothing and an apply refused beside one in flight, which each have a
+/// kind of their own. An abort is no failure, and neither is a run that
+/// needs approval: each is an ending of its own.
 ///
 /// A plan error says where it is. `root` is the project's directory,
 /// `plan_id` is the plan the run was given, and `read_source` returns the
@@ -2185,11 +2162,7 @@ mod tests {
         for (error, kind) in cases {
             let message = error.to_string();
             assert!(!message.is_empty());
-            let code = exit_code(&error);
             let ending = run_ending(&Err(error), root, &plan_id, no_source);
-            // The worker's exit code is the one a reader of the record
-            // gives the final event.
-            assert_eq!(ending.exit_code(), code, "{ending:?}");
             assert_eq!(
                 ending,
                 RunEnding::Failed {
@@ -2240,24 +2213,6 @@ mod tests {
             run_ending(&Ok(false), root, &plan_id, no_source),
             RunEnding::Succeeded { had_changes: false },
         );
-
-        // Each ending that is no failure has the worker's exit code too.
-        let aborted = ApplyError::AbortedByUser {
-            resource_epoch: 1,
-            total: 3,
-        };
-        let needs_approval = ApplyError::NeedsApproval {
-            resource_epoch: 1,
-            total: 3,
-            ask: EpochAsk::Epoch,
-            differences: Vec::new(),
-        };
-        for error in [aborted, needs_approval] {
-            let code = exit_code(&error);
-            let ending = run_ending(&Err(error), root, &plan_id, no_source);
-            assert_eq!(ending.exit_code(), code, "{ending:?}");
-        }
-        assert_eq!(RunEnding::Succeeded { had_changes: true }.exit_code(), 0);
     }
 
     fn unapproved(path: &str, difference: Difference) -> Unapproved {

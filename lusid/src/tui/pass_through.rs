@@ -51,10 +51,12 @@ where
     Err: AsyncWrite + Unpin,
 {
     let streams = async {
-        let (reader, ()) =
-            tokio::try_join!(pass_events(stdout, out, StreamReader::new()), async {
-                pass_lines(stderr, err).await.map_err(TuiError::PassStderr)
-            })?;
+        // The ending of a run that is watched live is not read from here.
+        let mut shown = None;
+        let events = pass_events(stdout, out, StreamReader::new(), &mut shown);
+        let (reader, ()) = tokio::try_join!(events, async {
+            pass_lines(stderr, err).await.map_err(TuiError::PassStderr)
+        })?;
         Ok(reader)
     };
     to_the_end(streams, wait).await
@@ -63,13 +65,18 @@ where
 /// As [`pass_through`], over the record of a run, which a worker in its
 /// reading mode writes on `stdout`: from the line that carries the number
 /// `from`, with the version ahead of it, and where the worker follows the
-/// run, each line as the run writes it. Returns how the run ended, which
-/// the final event says.
+/// run, each line as the run writes it. `shown` is set to how the run
+/// ended, which the final event says, as soon as that event is passed on:
+/// whatever comes after, the reader of `out` was told the run's end.
 ///
 /// A record that ends with no final event is no failed read: where the
-/// worker that read it ended cleanly, this returns `None`, and its caller
-/// knows what a run with no final event is. Where that worker failed, its
-/// failure is returned.
+/// worker that read it ended cleanly, this returns `Ok` with `shown` left
+/// as `None`, and its caller knows what a run with no final event is.
+/// Where that worker failed, its failure is returned.
+// One more than `pass_through` takes: where the run's ending is put as
+// soon as it is shown, for a caller that drops this future before its end,
+// as on a signal.
+#[allow(clippy::too_many_arguments)]
 pub async fn pass_record_through<Stdin, Stdout, Stderr, Wait, WaitError, Out, Err>(
     _stdin: Stdin,
     stdout: Stdout,
@@ -78,7 +85,8 @@ pub async fn pass_record_through<Stdin, Stdout, Stderr, Wait, WaitError, Out, Er
     out: Out,
     err: Err,
     from: u64,
-) -> Result<Option<RunEnding>, TuiError>
+    shown: &mut Option<RunEnding>,
+) -> Result<(), TuiError>
 where
     Stdin: AsyncWrite + Unpin,
     Stdout: AsyncRead + Unpin,
@@ -89,14 +97,14 @@ where
     Err: AsyncWrite + Unpin,
 {
     let streams = async {
-        let reader = StreamReader::from_point(from);
-        let (reader, ()) = tokio::try_join!(pass_events(stdout, out, reader), async {
+        let events = pass_events(stdout, out, StreamReader::from_point(from), shown);
+        let (reader, ()) = tokio::try_join!(events, async {
             pass_lines(stderr, err).await.map_err(TuiError::PassStderr)
         })?;
         Ok(reader)
     };
-    let reader = to_the_worker_s_end(streams, wait).await?;
-    Ok(reader.ending().cloned())
+    to_the_worker_s_end(streams, wait).await?;
+    Ok(())
 }
 
 /// Drive `streams`, which reads a worker's two streams to their end, and
@@ -150,11 +158,13 @@ where
 /// there or written whole, as the bytes it came as, and flushed before the
 /// next is read, so a reader of `to` waits on no buffer of ours. A blank
 /// line holds no event and is not passed on. Returns the reader, which
-/// knows whether the stream ended as it should.
+/// knows whether the stream ended as it should. `shown` is set to how the
+/// run ended once the final event's line is written and flushed.
 async fn pass_events<From, To>(
     from: From,
     mut to: To,
     mut reader: StreamReader,
+    shown: &mut Option<RunEnding>,
 ) -> Result<StreamReader, TuiError>
 where
     From: AsyncRead + Unpin,
@@ -171,6 +181,9 @@ where
         if reader.read(&line)?.is_some() {
             to.write_all(&line).await.map_err(TuiError::PassStdout)?;
             to.flush().await.map_err(TuiError::PassStdout)?;
+            if let Some(ending) = reader.ending() {
+                *shown = Some(ending.clone());
+            }
         }
     }
 }
@@ -402,6 +415,7 @@ mod tests {
     /// was passed on.
     async fn passed_from(from: u64, record: &str) -> (Result<Option<RunEnding>, TuiError>, String) {
         let mut out = Vec::new();
+        let mut shown = None;
         let pass = pass_record_through(
             tokio::io::sink(),
             record.as_bytes(),
@@ -410,11 +424,12 @@ mod tests {
             &mut out,
             tokio::io::sink(),
             from,
+            &mut shown,
         );
         let result = tokio::time::timeout(BUDGET, pass)
             .await
             .expect("the pass ended");
-        (result, String::from_utf8(out).unwrap())
+        (result.map(|()| shown), String::from_utf8(out).unwrap())
     }
 
     #[tokio::test]

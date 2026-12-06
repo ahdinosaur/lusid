@@ -31,8 +31,11 @@
 //! The worker never exits `6`: that is `lusid`'s own, for a run it left in
 //! flight.
 //!
-//! The code of a run is [`exit_code`]'s reading of its error, which is the
-//! code a reader of the run's record gives its final event.
+//! The code of a run is read off the ending its final event says, by
+//! [`RunEnding::exit_code`](lusid_apply_stdio::RunEnding::exit_code): the
+//! one table that gives a run's code to its worker and to every reader of
+//! its record. A run that succeeded whose final event could not be written
+//! exits as the error of that write ends a run, with `2`.
 //!
 //! A run started with `--carry-on` has a session of its own, with no
 //! terminal, which the worker makes as it starts. A worker that leads a
@@ -64,8 +67,8 @@ use tracing::{debug, error};
 use tracing_subscriber::{EnvFilter, fmt};
 
 use lusid_apply::{
-    ApplyOptions, Approval, Hold, Mode, Read, ReadError, Staged, apply, exit_code, own_session,
-    plan_in_project, read_records,
+    ApplyOptions, Approval, Hold, Mode, Read, ReadError, RunNotSucceeded, Staged, apply,
+    own_session, plan_in_project, read_records,
 };
 use lusid_apply_stdio::RunName;
 
@@ -428,9 +431,9 @@ async fn run(cli: Cli) -> i32 {
 
     match apply(options).await {
         Ok(()) => 0,
-        Err(err) => {
-            error!("{err}");
-            exit_code(&err)
+        Err(RunNotSucceeded { error, ending }) => {
+            error!("{error}");
+            ending.exit_code()
         }
     }
 }

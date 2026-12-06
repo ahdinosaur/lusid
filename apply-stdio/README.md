@@ -75,9 +75,9 @@ waits for the line it named.
 Once it has read the final event, `ending` gives how the run ended. A
 front end that did not start the worker exits with
 [`RunEnding::exit_code`](src/lib.rs) of it, the code the worker itself
-exits with for that ending. `lusid-apply` holds the two equal: by a test,
-for each error the test can build, and by an assertion in every run of a
-debug build.
+exits with for that ending.
+
+The worker reads its own exit code off the ending it made for the final event, by the same function, so the table there is the only one.
 
 ### From a point
 
@@ -363,6 +363,8 @@ Outline:
      `lusid-apply` exits 2 for the kinds `Environment`, `Selection` and
      `ApplyInFlight`, 3
      for the kinds `ChangeSet` and `NotAsApproved`, and 1 for every other.
+
+   The code beside each ending is `RunEnding::exit_code` of it, which the worker and every reader of the run's record exit by.
 
    The error's `kind` is one of:
 

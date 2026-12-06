@@ -78,6 +78,10 @@ use lusid_ssh::{
 };
 use lusid_system::{Arch, Hostname};
 use lusid_vm::{Vm, VmError, VmOptions};
+use nix::{
+    sys::signal::{Signal, kill},
+    unistd::Pid,
+};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
@@ -619,7 +623,8 @@ pub enum AppError {
     /// `lusid` left a run before the run had ended: a signal ended
     /// `lusid`, the terminal UI was left, the program that read `--json`
     /// went away, or the session to the run's machine closed. The run is
-    /// its worker's, and goes on.
+    /// its worker's, and goes on. Or `lusid` followed a run through its
+    /// record, and stopped before it had shown how the run ended.
     #[error(transparent)]
     LeftRun(LeftRun),
 
@@ -675,11 +680,11 @@ impl AppError {
     /// `WorkerFailure::exit_code`, a file that was read and holds no change
     /// set an apply can take gives the worker's code for a change set it
     /// refused, a preview that got no yes gives the worker's code for an
-    /// abort, a run left in flight gives a code no worker exits with, a
-    /// run that was followed to an ending that is no success gives the
-    /// worker's code for that ending, and every other error gives 1. A
-    /// file that could not be read is one of those: no fresh preview mends
-    /// a path that names nothing.
+    /// abort, a run left in flight or no longer followed gives a code no
+    /// worker exits with, a run that was followed to an ending that is no
+    /// success gives the worker's code for that ending, and every other
+    /// error gives 1. A file that could not be read is one of those: no
+    /// fresh preview mends a path that names nothing.
     pub fn exit_code(&self) -> i32 {
         match self {
             AppError::Tui(TuiError::Worker(failure)) => failure.exit_code(),
@@ -727,7 +732,8 @@ enum Renderer<'events, Out> {
     /// its run writes meanwhile where the worker follows it: as `Plain`
     /// does, but that a record with no final event is no failed read. Its
     /// run did not end, and the digest's last line says so. How the run
-    /// ended is handed back: the final event's word, or `None`.
+    /// ended is handed back, as soon as the digest has shown it: the final
+    /// event's word, and `None` until then.
     PlainOfRecord(&'events mut Option<RunEnding>),
 
     /// Pass the stream on as it is to `Out`: stdout, or a test's stand-in
@@ -1151,10 +1157,12 @@ async fn cmd_secrets(
 /// `--json`.
 ///
 /// A listing succeeds or fails by the read. A run that is followed is
-/// another thing: the command exits as that run ended
-/// ([`as_the_run_ended`]), so that coming back to a run says what staying
-/// with it would have. A run the machine keeps no record of is refused by
-/// its name.
+/// another thing: once the command has shown how that run ended, it exits
+/// as the run ended ([`as_the_run_ended`]), whatever comes after, so that
+/// coming back to a run says what staying with it would have. Where it
+/// stops watching before that, it says which run it stopped following and
+/// exits 6 ([`follow_or_leave`]). A refusal keeps its own code and words:
+/// a run the machine keeps no record of is refused by its name.
 async fn cmd_runs(
     way: WayIn,
     config: Config,
@@ -1199,40 +1207,47 @@ async fn cmd_runs(
             });
             let id = machine_id.clone();
             let followed = cmd_run(way, config, id, secrets_dir, None, mode, renderer).await;
-            match followed {
-                Err(AppError::Tui(TuiError::Worker(WorkerFailure::Exited {
-                    code: EXIT_NO_RECORD,
-                }))) => Err(AppError::NoRecord { machine_id, run }),
-                Err(error) => Err(error),
-                Ok(()) => as_the_run_ended(machine_id, run, ended),
-            }
+            as_the_run_ended(machine_id, run, ended, followed)
         }
     }
 }
 
-/// What following the run `run` of `machine_id` to the end of its record
-/// comes to, where `ended` is its final event's word, and `None` for a
-/// record that holds none: `Ok` for a run that succeeded, and else the
-/// error whose exit code is the one that run's worker exited with
+/// What following the run `run` of `machine_id` comes to, where `shown`
+/// is its final event's word, once the follow has shown it, and `followed`
+/// is what the follow itself came to.
+///
+/// A run whose ending was shown is said to have ended so, whatever came
+/// after: `Ok` for a run that succeeded, and else the error whose exit
+/// code is the one that run's worker exited with
 /// ([`RunEnding::exit_code`]). A front end that did not start the worker
 /// has no exit of it to read, and the final event says the same.
 ///
-/// A record with no final event, read to its end by a worker that followed
-/// the run, is a run that did not end: the worker returns only once the
-/// run is over.
+/// With no ending shown, a follow that failed keeps its failure: a run
+/// that `lusid` stopped following, or a refusal, of which a run the
+/// machine keeps no record of is named. A record with no final event, read
+/// to its end by a worker that followed the run, is a run that did not
+/// end: the worker returns only once the run is over.
 fn as_the_run_ended(
     machine_id: String,
     run: RunName,
-    ended: Option<RunEnding>,
+    shown: Option<RunEnding>,
+    followed: Result<(), AppError>,
 ) -> Result<(), AppError> {
-    match ended.map(|ending| ending.exit_code()) {
-        Some(0) => Ok(()),
-        Some(code) => Err(AppError::RunDidNotSucceed {
+    match (shown.map(|ending| ending.exit_code()), followed) {
+        (Some(0), _) => Ok(()),
+        (Some(code), _) => Err(AppError::RunDidNotSucceed {
             machine_id,
             run,
             code,
         }),
-        None => Err(AppError::RunDidNotEnd { machine_id, run }),
+        (
+            None,
+            Err(AppError::Tui(TuiError::Worker(WorkerFailure::Exited {
+                code: EXIT_NO_RECORD,
+            }))),
+        ) => Err(AppError::NoRecord { machine_id, run }),
+        (None, Err(error)) => Err(error),
+        (None, Ok(())) => Err(AppError::RunDidNotEnd { machine_id, run }),
     }
 }
 
@@ -1348,6 +1363,7 @@ where
     };
     let label = job.label(&machine_id, false);
     let reads = job.mode.reads_the_records();
+    let follows = job.mode.follows().cloned();
     let watched = Watched::of(&machine_id);
     let way = LocalWay {
         job,
@@ -1356,12 +1372,133 @@ where
         watched: watched.clone(),
         watching: None,
     };
-    let ended = run_worker(way, &label, renderer).await;
     if reads {
-        // A read of the records is no run, and none is left.
-        return ended;
+        return read_by(way, &label, renderer, follows, &watched).await;
     }
-    left_or(ended, &watched)
+    left_or(run_worker(way, &label, renderer, None).await, &watched)
+}
+
+/// Run a worker in its reading mode by `way`, to its end. A read of the
+/// records is no run, and none is left in flight. One that follows the run
+/// `follows` is a front end attached to that run, which may leave it
+/// ([`follow_or_leave`]). A listing follows no run, and ends as any
+/// command does.
+async fn read_by<W, Out>(
+    way: W,
+    label: &str,
+    renderer: Renderer<'_, Out>,
+    follows: Option<RunName>,
+    watched: &Watched,
+) -> Result<(), AppError>
+where
+    W: Way,
+    Out: AsyncWrite + Unpin,
+{
+    let followed = follows.map(|run| {
+        // The run was named to `lusid`, which names it as it leaves.
+        watched.said_its_name(run);
+        watched
+    });
+    run_worker(way, label, renderer, followed).await
+}
+
+/// Follow a run to its end, or leave it: the one way a front end that
+/// follows a run through its record stops watching it. `following` shows
+/// the run as a worker in its reading mode reads it, which has started,
+/// `followed` is what this process knows of that worker, and `giving_back`
+/// gives back what the worker's way took.
+///
+/// From here on `lusid` takes the signals that end it, and one that comes
+/// is a follower that leaves, as each ending [`left_following`] names is.
+/// Until its worker is started `lusid` follows nothing, and a signal ends
+/// it as the system does. By the local way the worker that read the run is
+/// ended as `lusid` leaves, and waited on, so that none is left behind it:
+/// it holds nothing of the run, and would else stay until the run writes a
+/// line or is over. A worker over SSH is not reached, and stays so.
+///
+/// What this returns for a follow that showed how its run ended is not
+/// what the command exits with: its caller reads the ending first.
+pub(crate) async fn follow_or_leave<Following, GivingBack>(
+    following: Following,
+    giving_back: GivingBack,
+    followed: &Watched,
+) -> Result<(), AppError>
+where
+    Following: Future<Output = Result<(), AppError>>,
+    GivingBack: Future<Output = ()>,
+{
+    let signal = leave::a_signal_that_ends_lusid();
+    tokio::pin!(signal);
+    // unbiased: a follow that ends as a signal comes is left either way.
+    let (ended, signaled) = tokio::select! {
+        ended = following => (left_following(ended, followed), false),
+        name = &mut signal => {
+            let why = format!("lusid was ended by {name}");
+            (Err(AppError::LeftRun(followed.stopped_following(why))), true)
+        }
+    };
+    let tidied = async {
+        if let Some(reader) = followed.worker_here() {
+            // The task that waits on the worker tells `followed` of its
+            // end once it has reaped it. So a worker not seen to end is a
+            // child of this process still, but for the instant between
+            // the two, in which the signal goes to a number the system
+            // has just freed. The worker holds nothing of the run, so it
+            // is ended with `SIGKILL`, which no process holds off.
+            let sent = reader
+                .try_into()
+                .map_err(|_| nix::errno::Errno::ESRCH)
+                .and_then(|reader| kill(Pid::from_raw(reader), Signal::SIGKILL));
+            if let Err(error) = sent {
+                tracing::warn!(%error, reader, "the worker that read the run could not be sent a signal: lusid waits for it to end");
+            }
+            followed.its_worker_seen_to_end().await;
+        }
+        giving_back.await;
+    };
+    if signaled {
+        // The wait on the first signal is over, and `lusid` still holds
+        // the signals: a second one ends the wait below.
+        signal.set(leave::a_signal_that_ends_lusid());
+    }
+    // unbiased: the reading worker is waited on and the way gives back,
+    // whatever came of the follow, and only a signal ends that wait, as on
+    // a session that does not close.
+    tokio::select! {
+        () = tidied => {}
+        _ = &mut signal => {}
+    }
+    ended
+}
+
+/// What a follow came to, where `ended` is what reading the run through
+/// its record came to. A follower holds nothing of the run, so whatever
+/// stops the watching, with the record still there to read, is a follower
+/// that leaves, which `lusid` names with why: the program that read its
+/// `--json` or its plain log went away, the session to the run's machine
+/// was lost, or the worker that read the record ended with no word of its
+/// own, as one a signal ended. Coming back reads the run's end after each.
+///
+/// A refusal is none of them, and keeps its code and its words, since
+/// coming back gets the same refusal: a stream `lusid` refuses, a run the
+/// machine keeps no record of, a point past a run's end. The rule turns on
+/// what stopped the watching, never on whether the worker was seen to end
+/// by then, which is where it parts from [`left_or`].
+fn left_following(ended: Result<(), AppError>, followed: &Watched) -> Result<(), AppError> {
+    let why = match &ended {
+        Err(AppError::Tui(gone @ (TuiError::PassStdout(_) | TuiError::PassStderr(_)))) => {
+            gone.to_string()
+        }
+        Err(AppError::Tui(TuiError::Worker(WorkerFailure::NoStatus))) => {
+            "the session to its machine closed with no exit status of the worker that read it"
+                .to_owned()
+        }
+        Err(AppError::Tui(TuiError::Worker(WorkerFailure::Signaled { signal }))) => {
+            format!("the worker that read it was ended by signal {signal}")
+        }
+        _ => return ended,
+    };
+    Err(AppError::LeftRun(followed.stopped_following(why)))
 }
 
 /// What a run came to, where `ended` is what watching it came to. The run
@@ -1467,7 +1604,9 @@ impl Way for LocalWay<'_> {
         )?;
         if reads {
             let worker = start_here(&command).await?;
-            return Ok(seen_to_end(worker, self.watched.clone()));
+            self.watched.started(worker.process);
+            let worker = seen_to_end(worker, self.watched.clone());
+            return Ok(ended_on_a_task_of_its_own(worker));
         }
 
         // Watched from before the worker starts. A signal that comes
@@ -1515,6 +1654,17 @@ fn seen_to_end(worker: Worker, watched: Arc<Watched>) -> Worker {
     }
 }
 
+/// `worker`, with its end waited on by a task of its own, so that it is
+/// seen whatever becomes of whoever reads the worker's streams: a follower
+/// that leaves ends its reading worker, and waits to see it end.
+fn ended_on_a_task_of_its_own(worker: Worker) -> Worker {
+    let ended = tokio::spawn(worker.ended);
+    Worker {
+        ended: Box::pin(async move { ended.await? }),
+        ..worker
+    }
+}
+
 /// `worker`, the worker of a run, which owns it, as `watched` watches it
 /// from its start: the worker is started, its run's name is read off its
 /// stream as it passes, and its end is told once it is seen.
@@ -1550,17 +1700,13 @@ where
             tui(screen, subcommand, stdin, stdout, stderr, wait).await
         }
         Renderer::Plain => plain(stdin, stdout, stderr, wait).await,
-        Renderer::PlainOfRecord(ended) => {
-            *ended = plain_of_record(stdin, stdout, stderr, wait).await?;
-            Ok(())
-        }
+        Renderer::PlainOfRecord(ended) => plain_of_record(stdin, stdout, stderr, wait, ended).await,
         Renderer::Json(out) => {
             pass_through(stdin, stdout, stderr, wait, out, tokio::io::stderr()).await
         }
         Renderer::JsonOfRecord { out, from, ended } => {
             let err = tokio::io::stderr();
-            *ended = pass_record_through(stdin, stdout, stderr, wait, out, err, from).await?;
-            Ok(())
+            pass_record_through(stdin, stdout, stderr, wait, out, err, from, ended).await
         }
         Renderer::Events(events) => {
             collect(stdin, stdout, stderr, wait, events, tokio::io::stderr()).await
@@ -1741,6 +1887,7 @@ where
     };
     let label = job.label(&machine_id, false);
     let reads = job.mode.reads_the_records();
+    let follows = job.mode.follows().cloned();
     let watched = Watched::of(&machine_id);
     let way = RemoteWay {
         session,
@@ -1759,19 +1906,21 @@ where
         tag: start_tag(),
         watched: watched.clone(),
     };
-    watched_over_a_session(way, &label, renderer, reads, &watched).await
+    watched_over_a_session(way, &label, renderer, reads, follows, &watched).await
 }
 
 /// Run a worker by `way`, the dev or the remote way, whose worker owns its
 /// run as the local way's does: the run goes on when this process or its
 /// session goes. So where `lusid` goes before the run has ended it says
 /// which run it leaves ([`left_or`]), on a signal too. A read of the
-/// records is no run, and none is left.
+/// records is no run, and none is left: `follows` is the run it follows,
+/// where it follows one ([`read_by`]).
 async fn watched_over_a_session<W, Out>(
     way: W,
     label: &str,
     renderer: Renderer<'_, Out>,
     reads: bool,
+    follows: Option<RunName>,
     watched: &Arc<Watched>,
 ) -> Result<(), AppError>
 where
@@ -1779,12 +1928,12 @@ where
     Out: AsyncWrite + Unpin,
 {
     if reads {
-        return run_worker(way, label, renderer).await;
+        return read_by(way, label, renderer, follows, watched).await;
     }
     // A signal that comes before the worker is started finds no run in
     // flight, and ends `lusid` with no line.
     let _watching = leave::watch(watched.clone());
-    left_or(run_worker(way, label, renderer).await, watched)
+    left_or(run_worker(way, label, renderer, None).await, watched)
 }
 
 /// The `remote` way in: the worker runs on the target itself, over SSH. It
@@ -2374,6 +2523,7 @@ where
     };
     let label = job.label(&machine_id, true);
     let reads = job.mode.reads_the_records();
+    let follows = job.mode.follows().cloned();
     let watched = Watched::in_the_dev_vm_of(&machine_id);
     let way = DevWay {
         session,
@@ -2390,7 +2540,7 @@ where
         tag: start_tag(),
         watched: watched.clone(),
     };
-    watched_over_a_session(way, &label, renderer, reads, &watched).await
+    watched_over_a_session(way, &label, renderer, reads, follows, &watched).await
 }
 
 /// The `dev` way in, from the point where the machine's VM is up: the
@@ -2878,7 +3028,7 @@ mod tests {
         ];
         for (script, expected) in cases {
             let way = Shell(format!("printf %s '{stream}'; {script}"));
-            let run = run_worker(way, "apply web", PLAIN);
+            let run = run_worker(way, "apply web", PLAIN, None);
             let exit_code = tokio::time::timeout(STAND_IN_BUDGET, run)
                 .await
                 .expect("the stand-in worker ended")
@@ -2964,7 +3114,7 @@ mod tests {
     /// Run a worker through [`run_worker`], and fail the test where the
     /// run hangs.
     async fn run_within_budget<W: Way>(way: W, label: &str) -> Result<(), AppError> {
-        tokio::time::timeout(STAND_IN_BUDGET, run_worker(way, label, PLAIN))
+        tokio::time::timeout(STAND_IN_BUDGET, run_worker(way, label, PLAIN, None))
             .await
             .expect("the stand-in worker ended")
     }
@@ -2993,10 +3143,10 @@ mod tests {
         let job = Job { mode, ..job() };
         let run = async {
             if label.ends_with("--dev") {
-                run_worker(dev_way(session, job, None), label, renderer).await
+                run_worker(dev_way(session, job, None), label, renderer, None).await
             } else {
                 let way = remote_way(session, job, &remote, Vec::new());
-                run_worker(way, label, renderer).await
+                run_worker(way, label, renderer, None).await
             }
         };
         tokio::time::timeout(STAND_IN_BUDGET, run)
@@ -3828,7 +3978,7 @@ setup: (params, system) =>
     async fn kept_of<W: Way>(way: W, label: &str) -> Vec<u8> {
         let mut kept = Vec::new();
         let renderer = Renderer::<tokio::io::Sink>::Kept(&mut kept);
-        tokio::time::timeout(STAND_IN_BUDGET, run_worker(way, label, renderer))
+        tokio::time::timeout(STAND_IN_BUDGET, run_worker(way, label, renderer, None))
             .await
             .expect("the stand-in worker ended")
             .expect("the stand-in worker ended cleanly");
@@ -3942,7 +4092,7 @@ setup: (params, system) =>
             from: 3,
             ended: &mut ended,
         };
-        tokio::time::timeout(STAND_IN_BUDGET, run_worker(way, label, renderer))
+        tokio::time::timeout(STAND_IN_BUDGET, run_worker(way, label, renderer, None))
             .await
             .expect("the stand-in worker ended")
             .expect("the stand-in worker ended cleanly");
@@ -4017,7 +4167,7 @@ setup: (params, system) =>
     #[test]
     fn a_run_that_is_followed_exits_as_it_ended_and_one_with_no_final_event_exits_1_as_a_run_that_did_not_end()
      {
-        let followed = |ended| as_the_run_ended("web".to_owned(), run_name(), ended);
+        let followed = |ended| as_the_run_ended("web".to_owned(), run_name(), ended, Ok(()));
         let failed = |kind| RunEnding::Failed {
             error: lusid_apply_stdio::RunError {
                 kind,
@@ -4063,6 +4213,172 @@ setup: (params, system) =>
                 run_name()
             )
         );
+    }
+
+    /// What stops a follower's watching, with the record still there to
+    /// read, each as the follow's error.
+    fn stops_the_watching() -> [AppError; 4] {
+        let broken = || std::io::Error::from(std::io::ErrorKind::BrokenPipe);
+        [
+            AppError::Tui(TuiError::PassStdout(broken())),
+            AppError::Tui(TuiError::PassStderr(broken())),
+            AppError::Tui(TuiError::Worker(WorkerFailure::NoStatus)),
+            AppError::Tui(TuiError::Worker(WorkerFailure::Signaled { signal: 2 })),
+        ]
+    }
+
+    #[test]
+    fn a_follower_that_stops_watching_exits_6_and_names_the_run_whether_or_not_its_worker_was_seen_to_end_and_a_refusal_keeps_its_code()
+     {
+        let run = run_name();
+        let watched = Watched::of("web");
+        watched.said_its_name(run.clone());
+        watched.started(Some(4242));
+
+        for seen_to_end in [false, true] {
+            if seen_to_end {
+                watched.seen_to_end();
+            }
+            for stopped in stops_the_watching() {
+                let why = stopped.to_string();
+                let left = left_following(Err(stopped), &watched).unwrap_err();
+
+                assert!(matches!(left, AppError::LeftRun(_)), "{why}: {left:?}");
+                assert_eq!(left.exit_code(), 6, "{why}");
+                let said = left.to_string();
+                let names = format!("stopped following the run {run} of web (");
+                assert!(said.starts_with(&names), "{why}: {said}");
+                let command = format!("`lusid runs web {run}` follows it.");
+                assert!(said.ends_with(&command), "{why}: {said}");
+            }
+
+            // A refusal is the command's own failure, with its own code
+            // and words: a stream `lusid` refuses, and what the worker
+            // that read the record refused.
+            let refusals = [
+                (
+                    AppError::Tui(TuiError::Stream(StreamError::NoFinalEvent)),
+                    1,
+                ),
+                (
+                    AppError::Tui(TuiError::Worker(WorkerFailure::Exited { code: 2 })),
+                    2,
+                ),
+            ];
+            for (refusal, code) in refusals {
+                let words = refusal.to_string();
+                let refused = left_following(Err(refusal), &watched).unwrap_err();
+
+                assert_eq!(refused.exit_code(), code, "{refused:?}");
+                assert_eq!(refused.to_string(), words);
+            }
+            assert!(left_following(Ok(()), &watched).is_ok());
+        }
+    }
+
+    #[test]
+    fn a_follower_that_has_shown_how_the_run_ended_exits_as_the_run_ended_whatever_stopped_it_after()
+     {
+        let watched = Watched::of("web");
+        watched.said_its_name(run_name());
+        let aborted = RunEnding::Aborted { resource_epoch: 0 };
+
+        for stopped in stops_the_watching() {
+            let left = left_following(Err(stopped), &watched);
+            let ended = as_the_run_ended("web".to_owned(), run_name(), Some(aborted.clone()), left);
+
+            assert_eq!(ended.unwrap_err().exit_code(), 130);
+        }
+        let succeeded = Some(RunEnding::Succeeded { had_changes: true });
+        let left = Err(AppError::LeftRun(watched.stopped_following("a signal")));
+        assert!(as_the_run_ended("web".to_owned(), run_name(), succeeded, left).is_ok());
+    }
+
+    /// A follow over a session, by the dev way and by the remote: what the
+    /// follow of `stream` came to where its session closed with `exit`,
+    /// and how the run was shown to have ended.
+    async fn followed_over_a_session(
+        dev: bool,
+        stream: &str,
+        exit: Option<u32>,
+    ) -> Result<(), AppError> {
+        let job = Job {
+            mode: Mode::Runs(Read::Show {
+                run: run_name(),
+                from: 3,
+                follow: true,
+                answers: false,
+            }),
+            ..job()
+        };
+        let session = StandIn::new(stream, WorkerEnd::Channel(exit));
+        let remote = remote_as("root");
+        let mut written = Vec::new();
+        let mut shown = None;
+        let renderer = Renderer::JsonOfRecord {
+            out: &mut written,
+            from: 3,
+            ended: &mut shown,
+        };
+        // Joined by hand, as the tests of `left_or` are: `follow_or_leave`
+        // takes the signals that end a process, and this one runs every
+        // other test.
+        let followed = if dev {
+            let way = dev_way(session, job, None);
+            let watched = way.watched.clone();
+            watched.said_its_name(run_name());
+            let followed = run_worker(way, "runs web --dev", renderer, None);
+            let followed = tokio::time::timeout(STAND_IN_BUDGET, followed).await;
+            left_following(followed.expect("the stand-in worker ended"), &watched)
+        } else {
+            let way = remote_way(session, job, &remote, Vec::new());
+            let watched = way.watched.clone();
+            watched.said_its_name(run_name());
+            let followed = run_worker(way, "runs web", renderer, None);
+            let followed = tokio::time::timeout(STAND_IN_BUDGET, followed).await;
+            left_following(followed.expect("the stand-in worker ended"), &watched)
+        };
+        as_the_run_ended("web".to_owned(), run_name(), shown, followed)
+    }
+
+    /// A lost connection closes the session with no exit status of the
+    /// worker that read the record. The run's end can be read by coming
+    /// back, so the follower has left the run, and says so.
+    #[tokio::test]
+    async fn a_follow_whose_session_ends_before_a_final_event_with_no_exit_status_of_its_worker_exits_6_and_one_that_ends_after_it_exits_as_the_run_ended()
+     {
+        let whole = followed_from_3();
+        // The same lines, short of the final event.
+        let cut = whole.rsplitn(3, '\n').nth(2).unwrap().to_owned() + "\n";
+        assert!(!cut.contains("RunEnded") && cut.contains("ResourcesStart"));
+
+        for dev in [false, true] {
+            let left = followed_over_a_session(dev, &cut, None).await.unwrap_err();
+            assert_eq!(left.exit_code(), 6, "dev {dev}: {left:?}");
+            let machine = if dev { "web --dev" } else { "web" };
+            assert_eq!(
+                left.to_string(),
+                format!(
+                    "stopped following the run {run} of {machine} (the session to its machine \
+                     closed with no exit status of the worker that read it): how the run ended \
+                     was not read here. `lusid runs {machine} {run}` follows it.",
+                    run = run_name()
+                )
+            );
+
+            // The final event was passed on before the session closed: the
+            // follower has shown how the run ended, and exits so.
+            let ended = followed_over_a_session(dev, &whole, None).await;
+            assert_eq!(ended.unwrap_err().exit_code(), 130, "dev {dev}");
+            // A read that its worker ended cleanly, with no final event,
+            // is a run that did not end, and no run that was left.
+            let did_not_end = followed_over_a_session(dev, &cut, Some(0)).await;
+            let did_not_end = did_not_end.unwrap_err();
+            assert!(
+                matches!(did_not_end, AppError::RunDidNotEnd { .. }),
+                "dev {dev}: {did_not_end:?}"
+            );
+        }
     }
 
     #[test]

@@ -47,25 +47,25 @@ where
     Wait: Future<Output = Result<(), WaitError>>,
     WaitError: Into<TuiError>,
 {
-    plain_log(stdin, stdout, stderr, wait, StreamOf::LiveRun)
-        .await
-        .map(drop)
+    plain_log(stdin, stdout, stderr, wait, StreamOf::LiveRun, &mut None).await
 }
 
 /// As [`plain`], over the record of a run, which a worker in its reading
 /// mode writes on `stdout`, and where it follows the run, each line as the
-/// run writes it. Returns how the run ended, which the final event says.
+/// run writes it. `shown` is set to how the run ended, which the final
+/// event says, as soon as the digest has printed that event's line.
 ///
 /// A record that ends with no final event is no failed read. Where the
 /// worker that read it ended cleanly, the digest then ends with
-/// [`NOT_ENDED_LINE`] and this returns `None`. Where that worker failed,
-/// nothing says how the run ended, and its failure is returned.
+/// [`NOT_ENDED_LINE`] and `shown` is left as `None`. Where that worker
+/// failed, nothing says how the run ended, and its failure is returned.
 pub async fn plain_of_record<Stdin, Stdout, Stderr, Wait, WaitError>(
     stdin: Stdin,
     stdout: Stdout,
     stderr: Stderr,
     wait: Pin<Box<Wait>>,
-) -> Result<Option<RunEnding>, TuiError>
+    shown: &mut Option<RunEnding>,
+) -> Result<(), TuiError>
 where
     Stdin: AsyncWrite + Unpin,
     Stdout: AsyncRead + Unpin,
@@ -73,7 +73,7 @@ where
     Wait: Future<Output = Result<(), WaitError>>,
     WaitError: Into<TuiError>,
 {
-    plain_log(stdin, stdout, stderr, wait, StreamOf::Record).await
+    plain_log(stdin, stdout, stderr, wait, StreamOf::Record, shown).await
 }
 
 /// Write `line` as the plain log's next line, on stderr. A stderr that
@@ -97,15 +97,17 @@ enum StreamOf {
 /// worker returned, and did not end.
 const NOT_ENDED_LINE: &str = "run did not end: its record holds no final event";
 
-/// Returns how the run ended, as its final event said, and `None` for a
-/// record that holds none.
+/// `shown` is set to how the run ended, as its final event said, once that
+/// event's line is printed, and is left as it was for a stream that holds
+/// none.
 async fn plain_log<Stdin, Stdout, Stderr, Wait, WaitError>(
     _stdin: Stdin,
     stdout: Stdout,
     stderr: Stderr,
     wait: Pin<Box<Wait>>,
     stream_of: StreamOf,
-) -> Result<Option<RunEnding>, TuiError>
+    shown: &mut Option<RunEnding>,
+) -> Result<(), TuiError>
 where
     Stdin: AsyncWrite + Unpin,
     Stdout: AsyncRead + Unpin,
@@ -158,6 +160,9 @@ where
                             if let Some(text) = digest(&update, &app) {
                                 say(text)?;
                             }
+                            if let Some(ending) = reader.ending() {
+                                *shown = Some(ending.clone());
+                            }
                             app = app.update(update)?;
                         }
                     }
@@ -194,18 +199,12 @@ where
     // The worker's own failure comes first: it holds the exit code, and a
     // worker that failed is why its stream has no final event.
     match (outcome, stream_end, stream_of) {
-        (None, _, _) => Ok(None),
+        (None, _, _) => Ok(()),
         (Some(Err(failure)), _, _) => Err(failure),
         // The worker read the record to its run's end, and it holds no
         // final event: the run did not end.
-        (Some(Ok(())), Err(StreamError::NoFinalEvent), StreamOf::Record) => {
-            say(NOT_ENDED_LINE)?;
-            Ok(None)
-        }
-        (Some(Ok(())), stream_end, _) => {
-            stream_end?;
-            Ok(reader.ending().cloned())
-        }
+        (Some(Ok(())), Err(StreamError::NoFinalEvent), StreamOf::Record) => say(NOT_ENDED_LINE),
+        (Some(Ok(())), stream_end, _) => Ok(stream_end?),
     }
 }
 

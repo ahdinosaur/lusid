@@ -8,7 +8,7 @@
 
 use std::fs;
 
-use lusid_apply_stdio::{AppUpdate, RunEnding, RunErrorKind, RunKind, Runs};
+use lusid_apply_stdio::{AppUpdate, RunEnding, RunErrorKind, RunKind, Runs, STREAM_VERSION};
 
 use crate::harness::{
     FAILING_PROBE_PLAN, MACHINE, PLAN_NAME, Run, ScratchProject, directory_plan, ending,
@@ -219,6 +219,49 @@ fn a_run_name_with_no_record_is_refused_by_that_name() {
             !shown.stderr.lines().any(|line| line.starts_with("run ")),
             "{shown}"
         );
+    }
+}
+
+/// A refusal is no follower that leaves: coming back gets the same
+/// refusal, so each keeps its own code, and no line names a run that
+/// `lusid` stopped following.
+#[test]
+fn a_refusal_keeps_its_code_and_prints_no_line_of_a_run_that_lusid_stopped_following() {
+    let project = ScratchProject::new();
+    project.write_plan(&directory_plan(&project.target()));
+    let apply = project.lusid(&["apply", MACHINE, "--yes", "--json"]);
+    assert_eq!(apply.code, Some(0), "{apply}");
+    let applied = only_run(&project);
+    // A record another version of the stream wrote: the apply's, with
+    // another number in its version line.
+    let other_version = "20991231-235959-000-apply";
+    let this = format!("\"version\":{STREAM_VERSION}");
+    let other = format!("\"version\":{}", STREAM_VERSION + 1);
+    assert!(apply.stdout.contains(&this), "{apply}");
+    project.write_record(other_version, &apply.stdout.replacen(&this, &other, 1));
+    let no_record = "20200101-000000-000-apply";
+    let past_the_end = lines(&apply).len().to_string();
+
+    let refusals = [
+        (vec![other_version], 1, "the worker's stream is version"),
+        (
+            vec![other_version, "--json"],
+            1,
+            "the worker's stream is version",
+        ),
+        (vec![no_record], 1, "keeps no record of the run"),
+        (
+            vec![&applied, "--json", "--from", &past_the_end],
+            2,
+            "and its record holds no line",
+        ),
+    ];
+    for (run, code, words) in refusals {
+        let refused = project.lusid(&[vec!["runs", MACHINE], run].concat());
+
+        assert_eq!(refused.code, Some(code), "{refused}");
+        assert!(refused.stderr.contains(words), "{refused}");
+        assert!(!refused.stderr.contains("stopped following"), "{refused}");
     }
 }
 

@@ -20,7 +20,7 @@ use std::{
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 
 use lusid_apply::Read;
-use lusid_apply_stdio::ChangeSet;
+use lusid_apply_stdio::{ChangeSet, RunName};
 use lusid_cmd::Command;
 use lusid_machine::Machine;
 use lusid_plan::{PlanId, SelectionName};
@@ -28,6 +28,7 @@ use lusid_ssh::{Ssh, SshVolume};
 use lusid_system::Hostname;
 
 use crate::config::ConfigError;
+use crate::leave::Watched;
 use crate::tui::TuiError;
 use crate::worker::{WorkerEnd, WorkerFailure};
 use crate::{AppError, Renderer, render};
@@ -172,6 +173,17 @@ impl Mode {
     /// that a way stages nothing of a run for it.
     pub fn reads_the_records(&self) -> bool {
         matches!(self, Mode::Runs(_))
+    }
+
+    /// The run the worker follows through its record, to the run's end,
+    /// for a read that follows one.
+    pub fn follows(&self) -> Option<&RunName> {
+        match self {
+            Mode::Runs(Read::Show {
+                run, follow: true, ..
+            }) => Some(run),
+            _ => None,
+        }
     }
 }
 
@@ -533,6 +545,12 @@ pub(crate) trait Way {
 /// cleanly, or with the refusal of a stream its reader would not take
 /// ([`TuiError::Stream`]).
 ///
+/// A worker in its reading mode that follows a run is the worker of a
+/// front end, which may leave that run: `follows` is what `lusid` knows of
+/// it, the run's name set, and its stream is then rendered until `lusid`
+/// stops watching ([`follow_or_leave`](crate::follow_or_leave)). Every
+/// other worker is handed `None`.
+///
 /// Every command and every MCP tool that runs a worker starts it here.
 ///
 /// TODO(cc): a `start` that fails gives nothing back, so its session stays
@@ -544,9 +562,30 @@ pub(crate) async fn run_worker<W, Out>(
     mut way: W,
     label: &str,
     renderer: Renderer<'_, Out>,
+    follows: Option<&Watched>,
 ) -> Result<(), AppError>
 where
     W: Way,
+    Out: AsyncWrite + Unpin,
+{
+    let worker = way.start().await?;
+    let rendering = rendered(worker, label, renderer);
+    let Some(followed) = follows else {
+        let result = rendering.await;
+        way.give_back().await;
+        return result;
+    };
+    crate::follow_or_leave(rendering, way.give_back(), followed).await
+}
+
+/// Render the stream of `worker`, which has started, to its end with
+/// `renderer`. Fails as [`run_worker`] does.
+async fn rendered<Out>(
+    worker: Worker,
+    label: &str,
+    renderer: Renderer<'_, Out>,
+) -> Result<(), AppError>
+where
     Out: AsyncWrite + Unpin,
 {
     let Worker {
@@ -555,17 +594,12 @@ where
         stderr,
         ended,
         process: _,
-    } = way.start().await?;
-
+    } = worker;
     let wait = Box::pin(async move {
         WorkerFailure::from_end(ended.await?)?;
         Ok::<_, TuiError>(())
     });
-    let result = render(label, renderer, stdin, stdout, stderr, wait).await;
-
-    way.give_back().await;
-
-    result?;
+    render(label, renderer, stdin, stdout, stderr, wait).await?;
     Ok(())
 }
 
@@ -574,7 +608,8 @@ where
 /// `--carry-on`, and makes itself a session of its own as it starts, so a
 /// signal a terminal sends to `lusid`'s group reaches it only in the
 /// instant before that ([`leave`](crate::leave)). A read of the records
-/// stays in the group, and a terminal's Ctrl-C ends it with `lusid`.
+/// stays in the group, so a terminal's Ctrl-C reaches it as it reaches
+/// `lusid`.
 pub(crate) async fn start_here(command: &WorkerCommand) -> Result<Worker, AppError> {
     let mut child = Command::new(&command.program);
     child.args(&command.args);

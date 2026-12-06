@@ -23,6 +23,7 @@ comfy-table = "7.2.2"
 clap.workspace = true
 crossterm = "0.29"
 displaydoc.workspace = true
+nix.workspace = true
 # `unstable-rendered-line-info` gives `Paragraph::line_count`, which the
 # TUI sizes a pane by, so that the pane holds its whole text.
 ratatui = { version = "0.30", features = ["unstable-rendered-line-info"] }
@@ -42,6 +43,5 @@ vt100.workspace = true
 
 [dev-dependencies]
 lusid-operation = { path = "../operation", version = "0.2" }
-nix.workspace = true
 rmcp = { version = "3.12.1", default-features = false, features = ["client"] }
 tempfile = "3"

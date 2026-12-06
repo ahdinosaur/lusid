@@ -29,7 +29,7 @@ use serde_json::{Value, json};
 use lusid_apply_stdio::{AppUpdate, RunEnding, Sequenced};
 
 use crate::harness::{
-    Gate, MACHINE, ScratchProject, directory_plan, wait_for, wait_until_over, within_budget,
+    Gate, MACHINE, Run, ScratchProject, directory_plan, wait_for, wait_until_over, within_budget,
 };
 use crate::mcp::{plan_preview, value};
 use crate::preview::program_then_command;
@@ -730,6 +730,216 @@ fn a_lusid_that_leaves_a_run_in_flight_prints_the_command_that_follows_it() {
         fs::read_to_string(&record).expect("read the record")
     );
     assert_finished(&project);
+}
+
+/// A run of `project` held at an event, with the `lusid` that started it
+/// under `--json`: a run in flight for a follower to attach to.
+struct HeldRun {
+    project: ScratchProject,
+    /// The `lusid` that started the run.
+    lusid: Child,
+    /// The rest of that `lusid`'s stdout, after the held event.
+    watched: BufReader<ChildStdout>,
+    /// The run's name.
+    run: String,
+    /// What holds the run. Dropping it lets the run go.
+    held: crate::harness::Held,
+    _gate: Gate,
+}
+
+fn held_at(project: ScratchProject, event: &'static str) -> HeldRun {
+    let gate = project.gate();
+    let mut lusid = project.start(
+        &["apply", MACHINE, "--yes", "--json"],
+        &[gate.hold_at(event)],
+    );
+    let held = gate.held();
+    let (watched, run) = read_to(&mut lusid, event);
+    HeldRun {
+        project,
+        lusid,
+        watched,
+        run,
+        held,
+        _gate: gate,
+    }
+}
+
+/// A follower of the run `run` attached under `--json`, which has read as
+/// far as `event`, with the reader of the rest of what it writes.
+fn follower_at(
+    project: &ScratchProject,
+    run: &str,
+    event: &'static str,
+) -> (Child, BufReader<ChildStdout>) {
+    let (follower, stdout) = attach(project, run, &[]);
+    let (stdout, _) = lines_to(stdout, event);
+    (follower, stdout)
+}
+
+/// Wait until the one run of `project` is over, which the caller has let
+/// go, and return how the `lusid` that started it ended.
+fn over(project: &ScratchProject, watched: BufReader<ChildStdout>, lusid: Child) -> Run {
+    wait_until_over(&project.only_record_file());
+    drop(lines_to_the_end(watched));
+    wait_for(lusid)
+}
+
+/// The one line `follower` printed as it stopped following the run `run`.
+fn stopped_following<'run>(follower: &'run Run, run: &str) -> &'run str {
+    let said = format!("stopped following the run {run} of {MACHINE}");
+    let lines: Vec<&str> = follower
+        .stderr
+        .lines()
+        .filter(|line| line.contains(&said))
+        .collect();
+    assert_eq!(lines.len(), 1, "one line names the run: {follower}");
+    lines[0]
+}
+
+/// Send `signal` to the process group `lusid` leads, as a terminal does.
+fn signal_the_group_of(lusid: &Child, signal: Signal) {
+    let group = Pid::from_raw(lusid.id().try_into().expect("a process id"));
+    killpg(group, signal).expect("signal lusid's process group");
+}
+
+/// A terminal's Ctrl-C goes to the process group in its foreground: to
+/// the follower, and to the worker that reads the run's record for it.
+#[test]
+fn a_follower_sent_sigint_in_its_process_group_exits_6_and_says_which_run_it_stopped_following_and_the_run_finishes()
+ {
+    let held = held_at(one_directory_project(), BEFORE_THE_CHANGE);
+    let (project, run) = (&held.project, &held.run);
+    let (follower, _stdout) = follower_at(project, run, BEFORE_THE_CHANGE);
+
+    signal_the_group_of(&follower, Signal::SIGINT);
+
+    let follower = wait_for(follower);
+    assert_eq!(follower.code, Some(6), "{follower}");
+    let said = stopped_following(&follower, run);
+    // Whichever the follower saw first: the signal, or its reading worker
+    // ended by it.
+    assert!(
+        said.contains("SIGINT") || said.contains("signal 2"),
+        "{said}"
+    );
+    let command = format!("`lusid runs {MACHINE} {run}`");
+    assert!(said.contains(&command), "{said}");
+    assert!(!project.target().exists(), "nothing is made yet");
+
+    // The run was never the follower's, and finishes once it is let go.
+    drop(held.held);
+    let lusid = over(project, held.watched, held.lusid);
+    assert_eq!(lusid.code, Some(0), "{lusid}");
+    assert_finished(project);
+}
+
+/// A signal to the follower alone does not reach the worker that reads
+/// the record for it, which the follower ends as it leaves.
+#[test]
+fn a_follower_sent_sigterm_alone_exits_6_and_its_reading_worker_is_gone_by_the_time_it_has_exited()
+{
+    let held = held_at(one_directory_project(), BEFORE_THE_CHANGE);
+    let (project, run) = (&held.project, &held.run);
+    let (follower, _stdout) = follower_at(project, run, BEFORE_THE_CHANGE);
+    let reader = only_child_of(follower.id());
+
+    let pid = Pid::from_raw(follower.id().try_into().expect("a process id"));
+    nix::sys::signal::kill(pid, Signal::SIGTERM).expect("signal the follower");
+
+    let follower = wait_for(follower);
+    assert_eq!(follower.code, Some(6), "{follower}");
+    let said = stopped_following(&follower, run);
+    assert!(said.contains("SIGTERM"), "{said}");
+    assert!(said.contains(&format!("`lusid runs {MACHINE} {run}`")));
+    // Read at once, with no wait: the follower waited on it.
+    let reader = stat_of(&reader.to_string());
+    assert!(reader.is_none(), "the reading worker is gone");
+
+    drop(held.held);
+    let lusid = over(project, held.watched, held.lusid);
+    assert_eq!(lusid.code, Some(0), "{lusid}");
+    assert_finished(project);
+}
+
+#[test]
+fn a_follower_under_json_whose_reader_goes_away_exits_6_and_says_which_run_it_stopped_following_and_its_reading_worker_is_gone()
+ {
+    let project = ScratchProject::new();
+    let command_gate = project.command_gate();
+    project.write_plan(&waiting_command_plan(&command_gate, &project.target()));
+    let held = held_at(project, BEFORE_THE_PROBES);
+    let (project, run) = (&held.project, &held.run);
+    let (follower, stdout) = follower_at(project, run, BEFORE_THE_PROBES);
+    let reader = only_child_of(follower.id());
+
+    // The program that read the follower's stream goes away, and the run
+    // goes on to its command, where it waits: it writes lines on the way,
+    // which the follower has nowhere to pass on to.
+    drop(stdout);
+    drop(held.held);
+
+    let follower = wait_for(follower);
+    assert_eq!(follower.code, Some(6), "{follower}");
+    let said = stopped_following(&follower, run);
+    assert!(said.contains(&format!("`lusid runs {MACHINE} {run}`")));
+    let reader = stat_of(&reader.to_string());
+    assert!(reader.is_none(), "the reading worker is gone");
+    assert!(!project.target().exists(), "the change is not made yet");
+
+    drop(command_gate.held());
+    let lusid = over(project, held.watched, held.lusid);
+    assert_eq!(lusid.code, Some(0), "{lusid}");
+    assert_finished(project);
+}
+
+/// The plain log is written on stderr. Where nobody reads it any more the
+/// line has nowhere to go, and the code alone says the follower left.
+#[test]
+fn a_follower_of_the_plain_log_whose_stderr_goes_away_exits_6() {
+    let held = held_at(one_directory_project(), BEFORE_THE_CHANGE);
+    let project = &held.project;
+
+    let mut follower = project.start(&["runs", MACHINE, &held.run], &[]);
+    drop(follower.stderr.take());
+
+    let follower = wait_for(follower);
+    assert_eq!(follower.code, Some(6), "{follower}");
+
+    drop(held.held);
+    let lusid = over(project, held.watched, held.lusid);
+    assert_eq!(lusid.code, Some(0), "{lusid}");
+    assert_finished(project);
+}
+
+#[test]
+fn the_command_a_follower_prints_as_it_leaves_run_once_the_run_is_let_go_exits_as_the_run_ended() {
+    let project = ScratchProject::new();
+    project.write_plan(FAILING_INSTALL_PLAN);
+    let held = held_at(project, BEFORE_THE_CHANGE);
+    let (project, run) = (&held.project, &held.run);
+    let (follower, _stdout) = follower_at(project, run, BEFORE_THE_CHANGE);
+    signal_the_group_of(&follower, Signal::SIGINT);
+    let follower = wait_for(follower);
+    assert_eq!(follower.code, Some(6), "{follower}");
+    let command = stopped_following(&follower, run)
+        .split('`')
+        .nth(1)
+        .unwrap_or_else(|| panic!("the line holds a command: {follower}"));
+
+    // The run fails once it is let go, and the `lusid` that started it
+    // exits 1.
+    drop(held.held);
+    let lusid = over(project, held.watched, held.lusid);
+    assert_eq!(lusid.code, Some(1), "{lusid}");
+
+    // The command as printed, given to the `lusid` under test, reads the
+    // run's end, and exits as the run ended.
+    let words: Vec<&str> = command.split(' ').skip(1).collect();
+    let came_back = project.lusid(&words);
+    assert_eq!(came_back.code, Some(1), "{came_back}");
+    let last = crate::harness::final_line(&came_back);
+    assert!(last.starts_with("run failed (operation)"), "{came_back}");
 }
 
 /// The event a run asks with. A run held there has written its ask, and

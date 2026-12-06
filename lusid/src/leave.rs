@@ -7,6 +7,11 @@
 //! the terminal UI, the program that reads `--json` goes away, or the
 //! session to the run's machine closes with no word of the worker's end.
 //! Each ends in a [`LeftRun`].
+//!
+//! A `lusid` that follows a run through its record holds nothing of the
+//! run, and leaves it too where it stops watching before it has shown how
+//! the run ended. It then says which run it stopped following, and exits
+//! with the same code: how the run ended was not read here.
 
 use std::{
     fmt,
@@ -29,9 +34,11 @@ use tokio::{
 
 use lusid_apply_stdio::RunName;
 
-/// The code `lusid` exits with where it leaves a run in flight. The worker
-/// exits with none of it (`lusid-apply/src/main.rs`), so a caller reads it
-/// as one thing: the run was started, and how it ended is not known here.
+/// The code `lusid` exits with where it leaves a run in flight, or stops
+/// following one before it has shown how the run ended. The worker exits
+/// with none of it (`lusid-apply/src/main.rs`), and no run ends with it, so
+/// a caller reads it as one thing: there is a run, and how it ended is not
+/// known here.
 pub(crate) const EXIT_LEFT_RUN: i32 = 6;
 
 /// Whether the terminal UI holds the terminal, so that what is printed as
@@ -47,14 +54,16 @@ pub(crate) struct Watched {
     /// Whether the run is in the machine's dev VM.
     dev: bool,
 
-    /// The run's name, once the worker's stream has said it. Set only
-    /// through [`said_its_name`](Self::said_its_name), which wakes a wait
-    /// on it.
+    /// The run's name, once the worker's stream has said it, or from the
+    /// first for a run that is followed, which was named to `lusid`. Set
+    /// only through [`said_its_name`](Self::said_its_name), which wakes a
+    /// wait on it.
     run: OnceLock<RunName>,
 
     /// Set once the worker is started, through
     /// [`started`](Self::started): its process on this machine, and `None`
-    /// for a worker on another machine.
+    /// for a worker on another machine. For a run that is followed it is
+    /// the worker that reads the run's record, and not the run's own.
     worker: OnceLock<Option<u32>>,
 
     /// The file this process staged the run's change set as. The worker
@@ -120,19 +129,39 @@ impl Watched {
     /// once the run has said its name or ended. A run whose worker is not
     /// started yet is not waited on.
     pub async fn past_its_start(&self) {
+        self.until(|run| {
+            run.worker.get().is_none()
+                || run.run.get().is_some()
+                || run.worker_ended.load(Ordering::Relaxed)
+        })
+        .await;
+    }
+
+    /// Wait until the worker was seen to end.
+    pub async fn its_worker_seen_to_end(&self) {
+        self.until(|run| run.worker_ended.load(Ordering::Relaxed))
+            .await;
+    }
+
+    /// Wait until `reached` holds of this run, asked again at each wake.
+    async fn until(&self, reached: impl Fn(&Self) -> bool) {
         loop {
             let moved = self.moved.notified();
             tokio::pin!(moved);
             // Enabled before the check, so a wake between the two is kept.
             moved.as_mut().enable();
-            if self.worker.get().is_none()
-                || self.run.get().is_some()
-                || self.worker_ended.load(Ordering::Relaxed)
-            {
+            if reached(self) {
                 return;
             }
             moved.await;
         }
+    }
+
+    /// The worker's process, where it is on this machine and was not seen
+    /// to end.
+    pub fn worker_here(&self) -> Option<u32> {
+        let process = self.worker.get().copied().flatten();
+        process.filter(|_| !self.worker_ended.load(Ordering::Relaxed))
     }
 
     /// Whether the run is in flight, as far as this process has seen: its
@@ -162,6 +191,17 @@ impl Watched {
             process: self.worker.get().copied().flatten(),
             why: why.into(),
             unseen_end: false,
+            followed: false,
+        }
+    }
+
+    /// What `lusid` says of this run where it followed the run through its
+    /// record, and stopped before it had shown how the run ended, for the
+    /// reason `why`.
+    pub fn stopped_following(&self, why: impl Into<String>) -> LeftRun {
+        LeftRun {
+            followed: true,
+            ..self.left(why)
         }
     }
 
@@ -178,7 +218,8 @@ impl Watched {
     }
 }
 
-/// A run `lusid` left in flight: which, why, and how to come back to it.
+/// A run `lusid` left in flight, or stopped following: which, why, and how
+/// to come back to it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LeftRun {
     machine_id: String,
@@ -197,6 +238,11 @@ pub struct LeftRun {
     /// Whether the worker may have ended unseen: its session closed with
     /// no word of it.
     unseen_end: bool,
+
+    /// Whether `lusid` followed the run through its record, and started no
+    /// worker of the run. Such a `lusid` knows nothing of whether the run
+    /// is in flight: only that it has not read the run's end.
+    followed: bool,
 }
 
 impl fmt::Display for LeftRun {
@@ -208,6 +254,7 @@ impl fmt::Display for LeftRun {
             process,
             why,
             unseen_end,
+            followed,
         } = self;
         // The machine as `lusid runs` is handed it.
         let machine = if *dev {
@@ -215,6 +262,13 @@ impl fmt::Display for LeftRun {
         } else {
             machine_id.clone()
         };
+        if let (true, Some(run)) = (followed, run) {
+            return write!(
+                f,
+                "stopped following the run {run} of {machine} ({why}): how the run ended was not \
+                 read here. `lusid runs {machine} {run}` follows it."
+            );
+        }
         match run {
             Some(run) => write!(f, "left the run {run} of {machine} in flight ({why})")?,
             None => write!(
@@ -279,16 +333,7 @@ pub(crate) fn watch(run: Arc<Watched>) -> Watching {
     // The listeners are made here, at the call, so that a signal which
     // comes before the task is first polled is kept for it.
     TAKEN.call_once(|| {
-        let listen = |kind: SignalKind| {
-            signal(kind).inspect_err(|error| {
-                tracing::warn!(%error, "a signal cannot be listened for: one that ends lusid will not say which run it leaves");
-            })
-        };
-        if let (Ok(interrupt), Ok(hangup), Ok(terminate)) = (
-            listen(SignalKind::interrupt()),
-            listen(SignalKind::hangup()),
-            listen(SignalKind::terminate()),
-        ) {
+        if let Some((interrupt, hangup, terminate)) = listeners() {
             tokio::spawn(leave_on_a_signal(interrupt, hangup, terminate));
         }
     });
@@ -297,6 +342,26 @@ pub(crate) fn watch(run: Arc<Watched>) -> Watching {
         watching.push((number, run));
     }
     Watching { number }
+}
+
+/// A listener for each signal that ends `lusid`, the three a terminal and
+/// a service manager end a program with: `SIGINT`, `SIGHUP` and `SIGTERM`,
+/// in that order. `None`, with a warning, where one cannot be listened
+/// for.
+fn listeners() -> Option<(Signal, Signal, Signal)> {
+    let listen = |kind: SignalKind| {
+        signal(kind).inspect_err(|error| {
+            tracing::warn!(%error, "a signal cannot be listened for: one that ends lusid will not say which run it leaves");
+        })
+    };
+    match (
+        listen(SignalKind::interrupt()),
+        listen(SignalKind::hangup()),
+        listen(SignalKind::terminate()),
+    ) {
+        (Ok(interrupt), Ok(hangup), Ok(terminate)) => Some((interrupt, hangup, terminate)),
+        _ => None,
+    }
 }
 
 /// Wait for a signal that ends `lusid`, and end it: say which runs it
@@ -358,6 +423,30 @@ async fn leave_on_a_signal(mut interrupt: Signal, mut hangup: Signal, mut termin
     } else {
         128 + number
     });
+}
+
+/// Take the signals that end `lusid`, and return a wait for the first of
+/// them, which resolves with its name.
+///
+/// The listeners are made here, at the call, so that a signal which comes
+/// before the wait is first polled is kept for it. From the call on, this
+/// process takes those signals for the rest of its life, and none of them
+/// ends it as the system would. So it is called only where `lusid` has
+/// something to say as it goes, and its caller ends the process once the
+/// wait resolves.
+pub(crate) fn a_signal_that_ends_lusid() -> impl Future<Output = &'static str> {
+    let listeners = listeners();
+    async move {
+        let Some((mut interrupt, mut hangup, mut terminate)) = listeners else {
+            return std::future::pending().await;
+        };
+        // unbiased: the first signal is the one that ends the process.
+        tokio::select! {
+            _ = interrupt.recv() => "SIGINT",
+            _ = hangup.recv() => "SIGHUP",
+            _ = terminate.recv() => "SIGTERM",
+        }
+    }
 }
 
 /// A worker's stdout, read through to whoever renders it, with the run's
@@ -612,6 +701,26 @@ mod tests {
             unnamed.to_string(),
             "left a run of web --dev in flight before it said its name (lusid was ended by \
              SIGHUP): it goes on with nobody watching. `lusid runs web --dev` lists it."
+        );
+
+        // A run that was followed, and not started: the line says that its
+        // end was not read, and nothing of whether it is in flight.
+        assert_eq!(
+            remote
+                .stopped_following("lusid was ended by SIGINT")
+                .to_string(),
+            format!(
+                "stopped following the run {RUN} of web (lusid was ended by SIGINT): how the run \
+                 ended was not read here. `lusid runs web {RUN}` follows it."
+            )
+        );
+        assert_eq!(
+            dev.stopped_following("lusid was ended by SIGTERM")
+                .to_string(),
+            format!(
+                "stopped following the run {RUN} of web --dev (lusid was ended by SIGTERM): how \
+                 the run ended was not read here. `lusid runs web --dev {RUN}` follows it."
+            )
         );
 
         // A session that closed with no word of the worker's end: the line

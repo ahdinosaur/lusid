@@ -459,11 +459,10 @@ impl RunEnding {
     /// apply is in flight, and `3` where the run's change set was not
     /// applied in full.
     ///
-    /// The worker's own code is a reading of the error this ending was
-    /// made from. In `lusid-apply` a test holds the two equal for each
-    /// error it can build, and every run of a debug build asserts it of
-    /// the error it ended on. An exhaustive `match`, so that a new ending
-    /// or a new kind is given its code here.
+    /// This is the one table of a run's code: the worker reads its own
+    /// exit code off the ending it made for the final event, here. An
+    /// exhaustive `match`, so that a new ending or a new kind is given its
+    /// code on purpose.
     pub fn exit_code(&self) -> i32 {
         match self {
             RunEnding::Succeeded { .. } => 0,
