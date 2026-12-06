@@ -598,7 +598,7 @@ fn format_needs_approval(
 /// - A difference is on an answer that was no prediction: the run made no
 ///   change before it probed that atom, so the machine or the plan has
 ///   changed since the preview.
-/// - An item's handlers are not held, and no atom that fires them has a
+/// - An item's handlers are listed, and no atom they are listed on has a
 ///   difference of its own: see [`gained_on_change`].
 /// - Neither of the two above: an earlier change of the run did other than
 ///   the preview predicted, or the machine or the plan has changed, and
@@ -650,18 +650,24 @@ fn format_not_as_approved(
 
 /// The items whose handlers a run stopped at can only have been given an
 /// `on_change` after the preview, each once, in the order the differences
-/// give them in. A preview holds the handlers of every item of which an
-/// atom would change, and the change set held to the plan has no other
-/// `on_change` for an item than the plan declares (`Approved::of`). So
-/// where the handlers are not held, and each atom that fires them changed
-/// as approved, the item had no `on_change` at the preview.
+/// give them in.
 ///
-/// It is of the item, never of one atom: an atom of the item whose own
-/// change is not as approved also fires the handlers, so the change set
-/// cannot hold them for any atom of the item. An atom approved to change
-/// that was found not to fires nothing, and leaves the handlers held: they
-/// are held where they fire for some of the atoms the change set holds
-/// them for (`Approved::covers`).
+/// A stop lists an item's handlers on an atom only where no approval
+/// covers that atom's firing of them: the change set does not hold them
+/// for the atom, and no yes to an ask covered the atom's change. A preview
+/// holds the handlers of every item of which an atom would change, for
+/// each such atom, and the change set held to the plan has no other
+/// `on_change` for an item than the plan declares (`Approved::of`). So an
+/// atom listed there that does not differ itself changed as approved, and
+/// its item had no `on_change` at the preview.
+///
+/// It is read of the item, since the message says that every atom on
+/// which the item's handlers are listed changed as approved. Where one of
+/// them differs itself and another does not, the item has gained an
+/// `on_change` all the same, but that sentence would be false, so the
+/// message falls back to the causes it cannot tell apart, which include
+/// an edited plan. An atom approved to change that was found not to fires
+/// nothing, and is listed on no handler.
 fn gained_on_change(differences: &[Unapproved]) -> Vec<&PlanPath> {
     let has_own = |atom: &AtomKey| {
         differences.iter().any(|unapproved| {
@@ -2442,10 +2448,10 @@ mod tests {
         assert!(!message.contains("did other than"), "{message}");
     }
 
-    /// Handlers that no atom with a difference of its own fires come of an
+    /// Handlers listed on no atom with a difference of its own come of an
     /// item that gained an `on_change`, so the plan was edited. Where an
-    /// atom of the item changed and was not approved to, it fires the
-    /// handlers too, and they count with its difference.
+    /// atom they are listed on changed and was not approved to, the
+    /// message does not say that the plan was edited.
     #[test]
     fn format_not_as_approved_says_the_plan_was_edited_only_of_an_item_none_of_whose_atoms_differs()
     {
@@ -2470,10 +2476,28 @@ mod tests {
         );
         assert!(!edited.contains("did other than"), "{edited}");
 
-        // `/a` changed as approved, and `/b`, of the same item, changed
-        // where no change was approved: the change set cannot hold the
-        // handlers for either.
+        // `/b` changed where no change was approved, and `/a`, of the same
+        // item, changed as approved, with the handlers held for it: they
+        // are listed on `/b` alone.
         let one_atom_changed = format_not_as_approved(
+            0,
+            1,
+            &[
+                unapproved("/b", Difference::Change { predicted: true }),
+                unapproved("/b", handlers("web/conf")),
+            ],
+        );
+        assert!(!one_atom_changed.contains("edited"), "{one_atom_changed}");
+        assert!(
+            one_atom_changed.contains("did other than the preview predicted"),
+            "{one_atom_changed}"
+        );
+
+        // The item gained its `on_change`, so the handlers are listed on
+        // `/a` too. Not every atom they are listed on changed as approved,
+        // so the message does not say that every one did, and falls back
+        // to the causes it cannot tell apart.
+        let gained_beside_a_change = format_not_as_approved(
             0,
             1,
             &[
@@ -2482,10 +2506,13 @@ mod tests {
                 unapproved("/b", handlers("web/conf")),
             ],
         );
-        assert!(!one_atom_changed.contains("edited"), "{one_atom_changed}");
         assert!(
-            one_atom_changed.contains("did other than the preview predicted"),
-            "{one_atom_changed}"
+            !gained_beside_a_change.contains("changed as approved"),
+            "{gained_beside_a_change}"
+        );
+        assert!(
+            gained_beside_a_change.contains("or the machine or the plan has changed"),
+            "{gained_beside_a_change}"
         );
     }
 

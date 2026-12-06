@@ -211,8 +211,8 @@ struct DifferenceEntry<'ending> {
     /// prediction. `None` where there is none.
     predicted: Option<bool>,
 
-    /// The item whose handlers the change set does not hold as they would
-    /// fire, for a difference of handlers.
+    /// The item whose handlers the atom fires where no approval covers
+    /// it, for a difference of handlers.
     item: Option<&'ending PlanPath>,
 }
 

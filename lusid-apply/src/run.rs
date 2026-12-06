@@ -847,24 +847,25 @@ impl Run {
                 let mut unheld: Vec<Unapproved> = Vec::new();
                 for (branch, atoms) in self.due_handlers(resource_epoch) {
                     let fired = self.fired_handler(branch, atoms);
-                    if approved.covers(&fired) {
-                        continue;
-                    }
-                    // A change the preview could not know fires handlers
-                    // that no change set holds so. An ask about that
-                    // change covers them, so such a handler is held where
-                    // the change set holds it for its other atoms, or it
-                    // has none.
-                    let others: BTreeSet<usize> = atoms
+                    // An approval covers an atom's firing of the handler
+                    // where the change set holds the handler for that atom,
+                    // or a yes to an ask covered the atom's change. An atom
+                    // of this epoch that the preview could not know has no
+                    // approval yet, and the ask about it covers it. Any
+                    // other atom that no approval covers stops the run.
+                    let uncovered: BTreeSet<usize> = atoms
                         .iter()
                         .copied()
-                        .filter(|atom| !unknown.contains(atom) && !self.asked.contains(atom))
+                        .filter(|&atom| {
+                            !self.asked.contains(&atom)
+                                && !approved.holds_for(&fired, &self.key_of(atom))
+                        })
                         .collect();
-                    let comes_of_an_unknown = others.len() < atoms.len()
-                        && (others.is_empty()
-                            || approved.covers(&self.fired_handler(branch, &others)));
-                    stops |= !comes_of_an_unknown;
-                    unheld.extend(not_held(fired));
+                    if uncovered.is_empty() {
+                        continue;
+                    }
+                    stops |= uncovered.iter().any(|atom| !unknown.contains(atom));
+                    unheld.extend(not_held(self.fired_handler(branch, &uncovered)));
                 }
                 if stops {
                     unapproved.extend(unheld);
@@ -1184,8 +1185,10 @@ impl<F> Input<F> {
     }
 }
 
-/// The differences of a handler that a change set does not hold as it
-/// fires: one for each atom that fires it.
+/// The differences of a handler, one for each atom of `fired`. A caller
+/// gives the atoms whose firing of it no approval covers, and no other:
+/// those the change set does not hold it for, and of which no yes to an
+/// ask covered the change.
 fn not_held(fired: FiredHandler) -> impl Iterator<Item = Unapproved> {
     let FiredHandler { item, atoms, .. } = fired;
     atoms.into_iter().map(move |atom| Unapproved {
@@ -3025,11 +3028,12 @@ mod tests {
         assert_eq!(fired_for, Some(vec![AtomKey::new("file", "/c")]));
     }
 
-    /// An unknown's change covers a handler only where the handler would be
-    /// as approved without it. Here `web` gained its `on_change` after the
-    /// preview: the handler fires for `/b`, which changes as approved, and
-    /// for the unknown `/c`, and the change set holds it for neither. That
-    /// is a plan that changed, so the run stops, and does not ask.
+    /// An ask about an unknown's change covers that atom's firing of a
+    /// handler, and no other atom's. Here `web` gained its `on_change`
+    /// after the preview: the handler fires for `/b`, which changes as
+    /// approved, and for the unknown `/c`, and the change set holds it for
+    /// neither. No approval covers `/b`'s firing of it, so the run stops,
+    /// and does not ask.
     #[test]
     fn an_unknown_that_is_a_change_does_not_cover_a_handler_the_plan_gained() {
         let found = |atom| match atom {
@@ -3320,37 +3324,6 @@ mod tests {
         assert_eq!(runs, 320);
     }
 
-    /// A handler is an entry of the change set, and one that is due fires
-    /// only where the change set holds it. Here the plan gained an
-    /// `on_change` after its preview, on an item whose atom changes as
-    /// approved.
-    #[test]
-    fn a_handler_that_the_change_set_does_not_hold_stops_the_run_before_its_epoch_s_operations() {
-        let conf = |handlers| atoms(plain_branch(vec![item("conf", handlers, &["/a"])]));
-        let epochs = || vec![vec![(2, file("/a"))]];
-        let preview = Run::start(conf(vec![]), epochs(), requires(&[]), None, Writes::Off);
-        let change_set = change_set_of(&stepped_to_its_end(preview, |atom| probed(atom, absent())));
-
-        let approved =
-            Approved::of(&change_set, &conf(vec![handler_op()]), None).expect("its atoms");
-        let (mut run, _) = Run::start::<Failure>(
-            conf(vec![handler_op()]),
-            epochs(),
-            requires(&[]),
-            None,
-            held_to(approved),
-        );
-        assert_eq!(
-            step(&mut run, probed(2, absent()))
-                .last()
-                .map(String::as_str),
-            Some(
-                "-> end: not as approved at epoch 0: file:/a would fire the `on_change` of conf, \
-                 which was not approved as it would fire"
-            ),
-        );
-    }
-
     /// An atom approved to change on an answer that was no prediction,
     /// and found as the plan wants it, stops the run. It fires nothing, so
     /// the handlers of its item fire for `/b` alone, of the two atoms the
@@ -3459,9 +3432,12 @@ mod tests {
     /// The change set holds the handler of `web` for `/b` alone, since the
     /// preview found `/c` as the plan wants it. The apply finds `/c` to
     /// change, so the handler would fire for an atom the change set does
-    /// not hold it for, and the run stops.
+    /// not hold it for, and the run stops. The handler is listed on `/c`,
+    /// whose firing no approval covers, and not on `/b`, which changed as
+    /// approved and which the change set holds it for.
     #[test]
-    fn handlers_fired_by_an_atom_the_change_set_does_not_hold_them_for_stop_the_run() {
+    fn a_handler_is_listed_on_the_atom_no_approval_covers_and_not_on_one_the_change_set_holds_it_for()
+     {
         let found = |atom| match atom {
             5 => probed(5, present()),
             _ => probed(atom, absent()),
@@ -3481,9 +3457,162 @@ mod tests {
                 "-> end: not as approved at epoch 1: \
                  file:/c would change, where no change was approved \
                  (a prediction, made ahead of an earlier change); \
-                 file:/b would fire the `on_change` of web, which was not approved as it would fire; \
                  file:/c would fire the `on_change` of web, which was not approved as it would fire"
             ),
+        );
+    }
+
+    /// An item whose atoms are in two epochs, so that a change in the first
+    /// fires its handlers in the second. `a` is `/a` (2), in epoch 0.
+    /// `web` is `/b` (4), in epoch 1, and `/c` (5), in epoch 2, so its
+    /// handlers are due in epoch 2. `d` is `/d` (7), in epoch 2.
+    /// `/b` requires `/a`, `/c` requires `/b` and `/d` requires `/a`.
+    /// `tree` is [`three_epochs_tree`], or that tree with other handlers.
+    fn web_across_two_epochs(tree: PlanTree<Atom>, writes: Writes) -> (Run, Vec<Effect<Failure>>) {
+        let epochs = vec![
+            vec![(2, file("/a"))],
+            vec![(4, file("/b"))],
+            vec![(5, file("/c")), (7, file("/d"))],
+        ];
+        let requires = requires(&[(4, 2), (5, 4), (7, 2)]);
+        Run::start(tree, epochs, requires, None, writes)
+    }
+
+    /// The epoch a run stopped at as not as approved, and the differences
+    /// it ended on.
+    fn not_as_approved(effects: &[Effect<Failure>]) -> (usize, Vec<Unapproved>) {
+        match effects.last() {
+            Some(Effect::End(Ending::NotAsApproved {
+                resource_epoch,
+                differences,
+            })) => (*resource_epoch, differences.clone()),
+            ending => panic!("the run ended as {ending:?}"),
+        }
+    }
+
+    /// [`web_across_two_epochs`], previewed with `/a` absent, `/b` not yet
+    /// probed, `/c` there or not as `c_there` says, and `/d` there, then
+    /// applied to a machine where `/c` is as the preview found it and `/d`
+    /// is absent, with someone there who answers yes. The yes covers `/b`'s
+    /// change and the handler of `web` it fires. Where `/c` is absent the
+    /// change set holds that handler for `/c`. Returns where the run
+    /// stopped and its differences.
+    fn stopped_after_a_yes(c_there: bool) -> (usize, Vec<Unapproved>) {
+        let c = || if c_there { present() } else { absent() };
+        let previewed = |atom| match atom {
+            4 => cannot_probe_yet(4),
+            5 => probed(5, c()),
+            7 => probed(7, present()),
+            _ => probed(atom, absent()),
+        };
+        let preview = web_across_two_epochs(three_epochs_tree(), Writes::Off);
+        let change_set = change_set_of(&stepped_to_its_end(preview, previewed));
+        let approved = Approved::of(&change_set, &three_epochs_tree(), None)
+            .expect("the change set is of this plan");
+        let applied = |atom| match atom {
+            5 => probed(5, c()),
+            _ => probed(atom, absent()),
+        };
+        let run = web_across_two_epochs(three_epochs_tree(), held_to(approved));
+        let effects = stepped(run, applied, There::Yes);
+        let asks: Vec<usize> = effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::AskApproval { resource_epoch } => Some(*resource_epoch),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(asks, [1], "the run asks about `/b`, and about nothing else");
+        not_as_approved(&effects)
+    }
+
+    /// After a yes, the run stops at epoch 2 on `/d` alone. No handler is
+    /// listed: not on `/b`, whose change the yes covered with the handler
+    /// it fires, and not on `/c`, which the change set holds it for.
+    #[test]
+    fn a_stop_after_a_yes_lists_no_handler_on_the_atom_the_yes_covered_nor_on_one_the_change_set_holds_it_for()
+     {
+        for c_there in [true, false] {
+            assert_eq!(
+                stopped_after_a_yes(c_there),
+                (
+                    2,
+                    vec![Unapproved {
+                        atom: AtomKey::new("file", "/d"),
+                        difference: Difference::Change { predicted: true },
+                    }],
+                ),
+                "/c there: {c_there}",
+            );
+        }
+    }
+
+    /// The message of that stop says that an earlier change of the run
+    /// may have done other than the preview predicted, and not that the
+    /// plan was edited, which nobody did.
+    #[test]
+    fn the_message_of_a_stop_after_a_yes_does_not_say_the_plan_was_edited() {
+        for c_there in [true, false] {
+            let (resource_epoch, differences) = stopped_after_a_yes(c_there);
+            let message = crate::format_not_as_approved(resource_epoch, 3, &differences);
+            assert!(
+                !message.contains("edited"),
+                "/c there: {c_there}: {message}"
+            );
+            assert!(
+                message
+                    .contains("An earlier change of this run did other than the preview predicted"),
+                "/c there: {c_there}: {message}"
+            );
+        }
+    }
+
+    /// The plan gained the `on_change` of `web` after its preview. Its
+    /// atoms change as approved, `/b` in epoch 1 and `/c` in epoch 2, and
+    /// the change set holds no handler for either. `/b`'s change runs, and
+    /// the run stops at epoch 2, where the handler is due, before any
+    /// operation of that epoch. The handler is listed on each atom that
+    /// fires it, and the message says that the plan was edited.
+    #[test]
+    fn a_plan_that_gained_an_on_change_stops_where_its_handlers_are_due_and_lists_each_atom_that_fires_them()
+     {
+        let preview = web_across_two_epochs(three_epochs_tree_with(vec![]), Writes::Off);
+        let change_set = change_set_of(&stepped_to_its_end(preview, |atom| probed(atom, absent())));
+        let approved = Approved::of(&change_set, &three_epochs_tree(), None)
+            .expect("the change set is of this plan's atoms");
+        let run = web_across_two_epochs(three_epochs_tree(), held_to(approved));
+        let effects = stepped_to_its_end(run, |atom| probed(atom, absent()));
+
+        let ran: Vec<AtomKey> = effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::RunOperation { atoms, .. } => Some(atoms.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert_eq!(
+            ran,
+            [AtomKey::new("file", "/a"), AtomKey::new("file", "/b")]
+        );
+        let (resource_epoch, differences) = not_as_approved(&effects);
+        let fires = |path| Unapproved {
+            atom: AtomKey::new("file", path),
+            difference: Difference::Handlers {
+                item: "web".parse().expect("the test's path is one"),
+            },
+        };
+        assert_eq!(
+            (resource_epoch, differences.clone()),
+            (2, vec![fires("/b"), fires("/c")]),
+        );
+        let message = crate::format_not_as_approved(resource_epoch, 3, &differences);
+        assert!(
+            message.contains(
+                "Every atom that fires the `on_change` of web changed as approved, \
+                 so the plan was edited since the preview"
+            ),
+            "{message}"
         );
     }
 

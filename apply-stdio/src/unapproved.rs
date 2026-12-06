@@ -55,11 +55,13 @@ pub enum Difference {
     /// answer was unknown. It has no mark: the preview gave no answer.
     WasUnknown {},
 
-    /// The atom's change fires the handlers of `item`, which the change
-    /// set does not hold as they would fire: it holds no such handlers, or
-    /// holds them with other operations, or not for every atom that fires
-    /// them. The atom's own change may be as approved, and may be of an
-    /// earlier epoch than the one the handlers are due in. It has no mark.
+    /// The atom's change fires the handlers of `item`, and no approval
+    /// covers that: the change set does not hold the handlers for this
+    /// atom with the operations they would fire with, and no yes to an ask
+    /// covered the atom's change. An atom of the item whose firing of them
+    /// is covered is not listed. The atom's own change may be as approved,
+    /// and may be of an earlier epoch than the one the handlers are due
+    /// in. It has no mark.
     Handlers {
         /// The path of the item whose `on_change` would fire.
         item: PlanPath,

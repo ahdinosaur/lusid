@@ -39,7 +39,7 @@ The examples below show the `event` alone.
 The first line of every stream is the version:
 
 ```json
-{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":22}}}
+{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":23}}}
 ```
 
 `version` is [`STREAM_VERSION`](src/lib.rs), a whole number. It goes up by
@@ -87,7 +87,7 @@ record's first line, the version, and then the line whose `seq` is the
 point and every line after it:
 
 ```json
-{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":22}}}
+{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":23}}}
 {"seq":7,"at":"2026-12-06T02:36:43.151Z","event":{"ResourceStatesNodeStart":{"atom":"apt:curl"}}}
 {"seq":8,"at":"2026-12-06T02:36:43.160Z","event":{"ResourceStatesNodeComplete":{"atom":"apt:curl","state":"..."}}}
 ```
@@ -431,9 +431,9 @@ Outline:
      atom's key under `atom` and how it differs under `difference`. First,
      in the epoch's order, the atoms of the epoch whose own change is not
      as approved. After them, the atoms whose changes fire an item's
-     `on_change` that the change set does not hold for those atoms, item by
-     item in the tree's order and by key within an item. An atom is there
-     twice where it differs itself and fires such a handler.
+     `on_change` where no approval covers that atom's firing of it, item
+     by item in the tree's order and by key within an item. An atom is
+     there twice where it differs itself and fires such a handler.
    - `{"Change":{"predicted":...}}`: the atom would change, and no change
      was approved. `{"OtherChange":{"predicted":...}}`: it would change
      another way than was approved.
@@ -449,9 +449,12 @@ Outline:
      machine or the plan has changed since the preview.
    - `{"WasUnknown":{}}`: the atom would change, and the preview could not probe it, so nothing approved the change. It has no mark. It is here only beside another difference: alone in its epoch it is asked about, or ends the run as `NeedsApproval`.
    - `{"Handlers":{"item":"web/conf"}}`: the atom's change fires the
-     `on_change` of that item, which the change set does not hold as it
-     would fire. The atom's own change may be as approved, and may be of an
-     earlier epoch, already applied. It has no mark.
+     `on_change` of that item, and no approval covers that: the change set
+     does not hold the handler for this atom with the operations it would
+     fire with, and no yes to an ask covered the atom's change. An atom of
+     the item whose firing is covered is not listed. The atom's own change
+     may be as approved, and may be of an earlier epoch, already applied.
+     It has no mark.
    - The message names the first eight differences, counts the rest, and
      says what can have caused them, and no cause the worker does not know:
      [`lusid-apply`](../lusid-apply/README.md#an-approved-change-set) has

@@ -3,7 +3,7 @@
 //!
 //! An [`Approved`] is a change set known to be of the run's plan. The core
 //! holds what each epoch finds against it ([`Approved::difference`],
-//! [`Approved::covers`]) before it asks for an operation of that epoch.
+//! [`Approved::holds_for`]) before it asks for an operation of that epoch.
 //! A change approved as a prediction that turns out not to be needed is as
 //! approved, and the item's handlers then fire for the atoms that did
 //! change. Every other way to differ stops the run.
@@ -182,21 +182,21 @@ impl Approved {
     }
 
     /// Whether the change set holds `fired`, an item's handlers as an
-    /// apply is about to fire them: the same operations, for the changes
-    /// of some of the atoms the change set holds them for. An atom the
-    /// change set holds them for and that did not change is one whose
-    /// predicted change was not needed ([`difference`](Self::difference)),
-    /// and the handlers fire for the others with the operations approved.
-    /// An atom the change set does not hold them for is not covered.
-    pub(crate) fn covers(&self, fired: &FiredHandler) -> bool {
+    /// apply is about to fire them, for `atom`, one of the atoms that
+    /// fire them: the same operations, and `atom` among the atoms the
+    /// change set holds them for. An atom the change set holds them for
+    /// and that did not change is one whose predicted change was not
+    /// needed ([`difference`](Self::difference)), and fires nothing: the
+    /// handlers fire for the others with the operations approved.
+    pub(crate) fn holds_for(&self, fired: &FiredHandler, atom: &AtomKey) -> bool {
         debug_assert!(
-            !fired.atoms.is_empty(),
-            "handlers fire for the change of an atom, so for one atom at least",
+            fired.atoms.contains(atom),
+            "{atom} is asked about as an atom that fires the handlers of {}, and does not",
+            fired.item,
         );
         let approved = self.handlers.get(&fired.item);
         approved.is_some_and(|approved| {
-            written_alike(&approved.operations, &fired.operations)
-                && fired.atoms.iter().all(|atom| approved.atoms.contains(atom))
+            written_alike(&approved.operations, &fired.operations) && approved.atoms.contains(atom)
         })
     }
 }

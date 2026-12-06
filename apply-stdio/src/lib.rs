@@ -123,7 +123,7 @@ pub use unapproved::{Difference, Unapproved};
 /// renamed, removed or given another meaning, or a kind of a failed run's
 /// error added. A [`StreamReader`] refuses an event it does not know, and
 /// so a kind of error it does not know, and skips a field it does not know.
-pub const STREAM_VERSION: u32 = 22;
+pub const STREAM_VERSION: u32 = 23;
 
 /// One line of the stream: an event, its place in the run's stream, and
 /// when it was written.

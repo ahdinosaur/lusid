@@ -958,7 +958,7 @@ It sets `readOnlyHint` to `false` and leaves `destructiveHint` unset, as `plan_t
   - `how`, `had_changes`, `kind` and `epoch` are as a row of `runs_list` has them. The epoch is counted from `1`, where the stream's final event counts from `0`.
   - `message` is a failed run's message, with where the error is before it: a plan error's file, line and column, or the key of the atom whose probe failed.
   - `ask` says which ask nobody answered, in a run that needs approval: `epoch`, an epoch's own, or `unknown`, [a change the preview could not know](#a-change-the-preview-could-not-know).
-  - `differences` holds what a run held to a change set found other than was approved, for a run that is [not as approved](#--change-set-file) and for an `unknown` ask. Each has its `atom`, by its key, its `difference`, as the stream names it, `Change`, `NoChange`, `OtherChange`, `WasUnknown` or `Handlers`, and `predicted`, whether the approved answer was a prediction, which is `null` where the difference has no such mark. A `Handlers` difference has the `item` whose `on_change` the change set does not hold as it would fire.
+  - `differences` holds what a run held to a change set found other than was approved, for a run that is [not as approved](#--change-set-file) and for an `unknown` ask. Each has its `atom`, by its key, its `difference`, as the stream names it, `Change`, `NoChange`, `OtherChange`, `WasUnknown` or `Handlers`, and `predicted`, whether the approved answer was a prediction, which is `null` where the difference has no such mark. A `Handlers` difference has the `item` whose `on_change` the atom fires where no approval covers it: the change set does not hold it for that atom as it would fire, and no yes to an ask covered the atom's change.
   - A key is `null`, or an empty list, where it does not apply.
 - **The run has no more events** once `ended` is set and `cut` is `null`. A call from that result's `next` returns no event, and the same `ended`.
 - **An entry** holds its `seq`, `at`, when its line was written, and `event`, the event's name in [the stream](#--json), with what is worth reading of the event:
@@ -1204,7 +1204,7 @@ Stdout is then the stream of the `lusid-apply` worker: one JSON object per line,
 Four lines of one run's sixteen:
 
 ```json
-{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":21}}}
+{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":23}}}
 {"seq":1,"at":"2026-12-06T02:36:43.123Z","event":{"RunStarted":{"run":"20261206-023643-123-apply","kind":"Apply","plan":"plans/web.lusid","selection":[],"change_set":null}}}
 {"seq":3,"at":"2026-12-06T02:36:43.151Z","event":{"ResourcesStart":{}}}
 {"seq":15,"at":"2026-12-06T02:36:44.902Z","event":{"RunEnded":{"Succeeded":{"had_changes":true}}}}

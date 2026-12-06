@@ -1681,7 +1681,8 @@ impl Server {
             prediction, null where the difference has no such mark. \
             A difference on an answer that was no prediction means the machine or the plan \
             changed since the preview. A `Handlers` difference has the `item` whose \
-            `on_change` the change set does not hold as it would fire. \
+            `on_change` the atom fires where no approval covers it: the change set does not \
+            hold it for that atom as it would fire, and no yes to an ask covered the atom's change. \
             Each key of `ended` is null, or an empty list, where it does not apply. \
             The run has no more events once `ended` is set and `cut` is null. \
             An entry of `events` holds its `seq`, its sequence number, `at`, when it was written, \
