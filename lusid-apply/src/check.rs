@@ -154,7 +154,7 @@ fn mistake(error: &ApplyError, root_path: &std::path::Path, plan_id: &PlanId) ->
 
 #[cfg(test)]
 mod tests {
-    use lusid_resource::HostPathValidationError;
+    use lusid_apply_stdio::{SourcePosition, SourceSpan};
     use lusid_system::{Arch, Hostname, Linux, Os};
 
     use super::*;
@@ -343,32 +343,167 @@ setup: (params, system) =>
         let error = check(options(root))
             .await
             .expect_err("the handler's compose file is not there");
-        assert_eq!(error.kind, RunErrorKind::HostPath, "{error:?}");
+
+        // The entry of `files` that names the file, `"./compose/app.yaml"`
+        // on line 16.
+        assert_eq!(
+            error.kind,
+            RunErrorKind::HostPath {
+                file: Some("plan.lusid".into()),
+                span: Some(at(16, 19, 39)),
+            },
+            "{error:?}"
+        );
         assert_eq!(
             error.message,
             "host-path validation failed: compose file compose/app.yaml (entry 0 of `files:`) \
              for @operation/podman-compose was not found"
         );
+    }
 
-        // The error points at the entry of `files` that names the file.
-        let mut store = Store::new(root);
-        let system = options(root).system;
-        let source = PlanSource {
-            root_path: root,
-            plan_id: PlanId::Path(PathBuf::from("plan.lusid")),
-            params_json: None,
-            secrets_dir: &root.join("secrets"),
-            system: &system,
-        };
-        let read = read_plan(source, &mut store, async |_event| Ok(())).await;
-        let Err(ApplyError::HostPathValidation(HostPathValidationError::ComposeFileMissing {
-            span,
-            ..
-        })) = read
-        else {
-            panic!("a compose file that is missing, got {:?}", read.err());
-        };
-        assert_eq!(&plan[span.start()..span.end()], "\"./compose/app.yaml\"");
+    /// The stretch of one line from `start` up to `end`, as columns.
+    fn at(line: usize, start: usize, end: usize) -> SourceSpan {
+        SourceSpan {
+            start: SourcePosition {
+                line,
+                column: start,
+            },
+            end: SourcePosition { line, column: end },
+        }
+    }
+
+    #[tokio::test]
+    async fn an_item_s_source_that_is_not_there_is_a_host_path_error_at_its_place_in_its_plan_file()
+    {
+        let dir = tempfile::TempDir::new().expect("create the scratch project");
+        let root = dir.path();
+        std::fs::create_dir(root.join("plans")).expect("make the plans' directory");
+        let plan = r#"name: "web"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/file"
+    id: "motd"
+    params:
+      state: "sourced"
+      source: "../files/motd"
+      path: "/etc/motd"
+"#;
+        std::fs::write(root.join("plans/web.lusid"), plan).expect("write the plan file");
+
+        let error = check(CheckOptions {
+            plan_id: PlanId::Path(PathBuf::from("plans/web.lusid")),
+            ..options(root)
+        })
+        .await
+        .expect_err("the item's source is not there");
+
+        // The plan file by its name in the project, and the `source`
+        // value, `"../files/motd"` on line 9.
+        assert_eq!(
+            error.kind,
+            RunErrorKind::HostPath {
+                file: Some("plans/web.lusid".into()),
+                span: Some(at(9, 15, 30)),
+            },
+            "{error:?}"
+        );
+        assert_eq!(
+            error.message,
+            "host-path validation failed: source host-path files/motd for @resource/file \
+             resource was not found"
+        );
+    }
+
+    /// A source the params give is placed where the plan reads it, since
+    /// a value read by an expression is placed at that expression.
+    #[tokio::test]
+    async fn a_host_path_given_in_the_params_and_read_by_an_expression_is_placed_at_the_expression()
+    {
+        let dir = tempfile::TempDir::new().expect("create the scratch project");
+        let root = dir.path();
+        let plan = r#"name: "scratch"
+version: "0.1.0"
+
+params:
+  motd:
+    type: "host-path"
+
+setup: (params, system) =>
+  - module: "@resource/file"
+    id: "motd"
+    params:
+      state: "sourced"
+      source: params.motd
+      path: "/etc/motd"
+"#;
+        std::fs::write(root.join("plan.lusid"), plan).expect("write the plan file");
+
+        let error = check(CheckOptions {
+            params_json: Some(r#"{"motd":"./motd"}"#.into()),
+            ..options(root)
+        })
+        .await
+        .expect_err("the source the params give is not there");
+
+        // `params.motd` on line 13.
+        assert_eq!(
+            error.kind,
+            RunErrorKind::HostPath {
+                file: Some("plan.lusid".into()),
+                span: Some(at(13, 15, 26)),
+            },
+            "{error:?}"
+        );
+    }
+
+    /// A value the plan reads by an expression is placed at that
+    /// expression, so a source is placed nowhere where the plan reads it
+    /// within a value the params give, as an entry of a list is.
+    #[tokio::test]
+    async fn a_host_path_given_in_the_params_that_is_not_there_is_a_host_path_error_with_no_place()
+    {
+        let dir = tempfile::TempDir::new().expect("create the scratch project");
+        let root = dir.path();
+        let plan = r#"name: "scratch"
+version: "0.1.0"
+
+params:
+  files:
+    type: "list"
+    item:
+      type: "host-path"
+
+setup: (params, system) =>
+  - module: "@resource/podman-compose"
+    id: "app"
+    params:
+      state: "present"
+      project: "app"
+      files: params.files
+"#;
+        std::fs::write(root.join("plan.lusid"), plan).expect("write the plan file");
+
+        let error = check(CheckOptions {
+            params_json: Some(r#"{"files":["./compose/app.yaml"]}"#.into()),
+            ..options(root)
+        })
+        .await
+        .expect_err("the compose file the params give is not there");
+
+        assert_eq!(
+            error.kind,
+            RunErrorKind::HostPath {
+                file: None,
+                span: None,
+            },
+            "{error:?}"
+        );
+        assert_eq!(
+            error.message,
+            "host-path validation failed: compose file compose/app.yaml (entry 0 of `files:`) \
+             for @resource/podman-compose was not found"
+        );
     }
 
     #[tokio::test]

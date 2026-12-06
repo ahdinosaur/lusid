@@ -39,7 +39,7 @@ The examples below show the `event` alone.
 The first line of every stream is the version:
 
 ```json
-{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":25}}}
+{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":26}}}
 ```
 
 `version` is [`STREAM_VERSION`](src/lib.rs), a whole number. It goes up by
@@ -87,7 +87,7 @@ record's first line, the version, and then the line whose `seq` is the
 point and every line after it:
 
 ```json
-{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":25}}}
+{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":26}}}
 {"seq":7,"at":"2026-12-06T02:36:43.151Z","event":{"ResourceStatesNodeStart":{"atom":"apt:curl"}}}
 {"seq":8,"at":"2026-12-06T02:36:43.160Z","event":{"ResourceStatesNodeComplete":{"atom":"apt:curl","state":"..."}}}
 ```
@@ -403,7 +403,7 @@ Outline:
    | `KeyConflict` | Two or more items declare one thing and want different things for it. `key` and `places` beside `kind` say which, see below. |
    | `Dependencies` | `requires` and `required_by` make no order: a cycle, a duplicate id, or an entry of `requires` or `required_by` that names an id no item beside it has, or a key no atom has. The message names such an entry as the plan writes it and the item that holds it, by its path and its plan file, and for a key whose type no atom has, the types the plan holds. A cycle may come of items that agree on a key being one atom, and the message then names each such key and its items. |
    | `Secrets` | The secrets could not be loaded or decrypted. |
-   | `HostPath` | A host-path source is missing or of the wrong type. |
+   | `HostPath` | A host-path source is missing or of the wrong type. `file` and `span` beside `kind` say where the plan writes the source, see below. |
    | `ResourcePrepare` | A resource could not be prepared for expansion. |
    | `Probe` | An atom's state could not be probed. `atom` beside `kind` holds the key of that atom, as in `{"kind":"Probe","atom":"command:web/migrate","message":"..."}`. It was sent `ResourceStatesNodeStart`, and no event after. |
    | `Operation` | An operation failed. `atoms` beside `kind` holds the keys of the atoms it ran for, in the tree's order, the ones sent `ResourceApplyFailed`. |
@@ -432,6 +432,23 @@ Outline:
      the next line.
    - `span` is `null` for an error that points nowhere in the file, as when
      the file cannot be read. `file` is always there.
+
+   A host-path error says where the plan writes the source, in the same
+   two fields:
+
+   ```json
+   {"kind":"HostPath","file":"plans/web.lusid","span":{"start":{"line":9,"column":15},"end":{"line":9,"column":30}},"message":"..."}
+   ```
+
+   - `file` and `span` are a plan error's: the plan file, by its name, and
+     the stretch of it that writes the source, an item's field or an entry
+     of a compose operation's `files`. `span` is `null` where the file
+     cannot be read again.
+   - Both are `null` for a source written in no file: one the plan reads
+     inside a value the run's parameters give, as an entry of a list. A
+     value the plan reads by an expression, as `params.motd`, is written
+     at that expression, and placed there. Both are `null` too for an
+     error that reached no source, as a failure to read the disk.
 
    A key conflict names the key and every item that declares it:
 

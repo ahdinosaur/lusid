@@ -1514,6 +1514,44 @@ mod tests {
         );
     }
 
+    /// A host-path error is placed as a plan error is where a plan file
+    /// writes its source, and its message stands alone where none does.
+    #[test]
+    fn digest_failed_host_path_gives_the_file_and_the_place_where_it_has_them() {
+        let failed = |file: Option<&str>, span| {
+            let error = RunError {
+                kind: RunErrorKind::HostPath {
+                    file: file.map(Into::into),
+                    span,
+                },
+                message: "source host-path files/motd was not found".into(),
+            };
+            digest(&ended(RunEnding::Failed { error }), &AppView::default()).unwrap()
+        };
+        let span = SourceSpan {
+            start: SourcePosition {
+                line: 9,
+                column: 15,
+            },
+            end: SourcePosition {
+                line: 9,
+                column: 30,
+            },
+        };
+        assert_eq!(
+            failed(Some("plans/web.lusid"), Some(span)),
+            "run failed (host-path): plans/web.lusid:9:15: source host-path files/motd was not found"
+        );
+        assert_eq!(
+            failed(Some("plans/web.lusid"), None),
+            "run failed (host-path): plans/web.lusid: source host-path files/motd was not found"
+        );
+        assert_eq!(
+            failed(None, None),
+            "run failed (host-path): source host-path files/motd was not found"
+        );
+    }
+
     #[test]
     fn digest_failed_operation_names_each_atom() {
         let app = changed_leaf_view();

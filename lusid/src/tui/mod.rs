@@ -108,7 +108,7 @@ pub(crate) fn kind_word(kind: &RunErrorKind) -> &'static str {
         RunErrorKind::KeyConflict { .. } => "key-conflict",
         RunErrorKind::Dependencies => "dependencies",
         RunErrorKind::Secrets => "secrets",
-        RunErrorKind::HostPath => "host-path",
+        RunErrorKind::HostPath { .. } => "host-path",
         RunErrorKind::ResourcePrepare => "resource-prepare",
         RunErrorKind::Probe { .. } => "probe",
         RunErrorKind::Operation { .. } => "operation",
@@ -121,20 +121,26 @@ pub(crate) fn kind_word(kind: &RunErrorKind) -> &'static str {
 }
 
 /// A failed run's `message` with where the error is before it, as the
-/// renderers and an MCP tool's error show it: a plan error's file, then
+/// renderers and an MCP tool's error show it: the plan file of a plan
+/// error, or of a host-path error whose source a plan file writes, then
 /// the line and the column where the error has a span. An error of another
-/// kind has no place, and its message stands alone.
+/// kind, or a host-path error placed in no file, has no place, and its
+/// message stands alone.
 pub(crate) fn placed(kind: &RunErrorKind, message: &str) -> String {
-    match kind {
-        RunErrorKind::Plan {
-            file,
-            span: Some(span),
-        } => format!(
+    let (file, span) = match kind {
+        RunErrorKind::Plan { file, span }
+        | RunErrorKind::HostPath {
+            file: Some(file),
+            span,
+        } => (file, span),
+        _ => return message.to_string(),
+    };
+    match span {
+        Some(span) => format!(
             "{file}:{}:{}: {message}",
             span.start.line, span.start.column
         ),
-        RunErrorKind::Plan { file, span: None } => format!("{file}: {message}"),
-        _ => message.to_string(),
+        None => format!("{file}: {message}"),
     }
 }
 

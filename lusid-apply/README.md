@@ -40,7 +40,7 @@ A preview applies nothing, so a probe must write nothing a plan manages. One pro
 - **It is no run.** It writes no stream, keeps no [record](#the-record) and probes nothing. The binary has no flag for it: `--parse-only` is the run that stops at the same place, on the machine, and keeps its record.
 - **The system is the caller's.** A run reads its `System` off the machine it runs on. A check is handed one. It reads no fact about this machine, and no part of its environment: only the files the plan names, which are the project's, and a `host-path` source wherever its path leads. A system with no user gives the plan no `system.user`, and a read of it is a plan error at the read.
 - **No secret is read.** A file sourced from under the secrets directory is marked as one, as in a run.
-- **What it returns.** For a sound plan, how many atoms it reads to and in how many epochs. For a mistake, the error as a failed run's final event holds it, a plan error with its file's name and its place: the same mapping, `error_ending` in `src/lib.rs`.
+- **What it returns.** For a sound plan, how many atoms it reads to and in how many epochs. For a mistake, the error as a failed run's final event holds it, a plan error with its file's name and its place, and a `host-path` error with the name of the file that writes the source and its place there: the same mapping, `error_ending` in `src/lib.rs`.
 - **One road.** A run and a check read a plan through one function, `read_plan` in `src/lib.rs`. A run hands it `emit`, so each event of the plan goes on the stream, and a check drops them.
 - **What the plan reads.** `lusid_apply::reads` reads a plan as `check` does and returns the files it read: each plan file, the plan's own and every nested one, and each `host-path` source an item or an operation of its `on_change` names, as a file or as a directory. `lusid` calls it before a run in a dev VM or over SSH, to stage those files for the worker. A plan with a mistake gives the mistake a check gives.
 
@@ -157,7 +157,7 @@ A run in flight can be stopped, wherever it stands. It ends as aborted, with its
 
 ## A plan file's name
 
-The worker names a plan file by its location within `--root`, as `plans/web.lusid`, with no `.` and no `..` in it. The name is what a plan error's `file`, a key conflict's places and the `plan_id` in each id of the tree hold. It is the same on every machine and by every way in, since `lusid` hands every worker the project's directory on the worker's own machine: the directory that holds `lusid.toml` on a local run, and on a dev or a remote run the directory it staged the plan's files into, each at its own place in the project. The worker follows no symlink to find the name, and makes neither path canonical.
+The worker names a plan file by its location within `--root`, as `plans/web.lusid`, with no `.` and no `..` in it. The name is what a plan error's `file`, a host-path error's `file`, a key conflict's places and the `plan_id` in each id of the tree hold. It is the same on every machine and by every way in, since `lusid` hands every worker the project's directory on the worker's own machine: the directory that holds `lusid.toml` on a local run, and on a dev or a remote run the directory it staged the plan's files into, each at its own place in the project. The worker follows no symlink to find the name, and makes neither path canonical.
 
 - A nested plan is named the same way: its `module` string resolved against the name of the file that calls it, by its text. `PlanId::join` in `plan/src/id.rs` does it.
 - Each `.` is dropped and each `..` taken out with the part before it, by the text alone (`resolve_by_text` in `params/src/spelling.rs`). A `..` that follows a symlink is refused, since the text and the disk part ways there: a plan error at the `module`.
@@ -165,7 +165,7 @@ The worker names a plan file by its location within `--root`, as `plans/web.lusi
 - The worker sees a symlink only where its machine holds one. A dev or a remote run stages a copy with every symlink left out, so a `..` the local way refuses is taken out by the text there.
 - A relative `host-path` is spelled the same way, against the directory of the plan file that writes it. It may lead outside the root.
 
-The name and the place are two things. A plan file is read at its name under the root (`PlanId::location`), and rimu knows its source by that location, since a relative `host-path` is resolved against it. A span's source is turned back into the name where an error is sent (`plan_error_kind` in `src/lib.rs`).
+The name and the place are two things. A plan file is read at its name under the root (`PlanId::location`), and rimu knows its source by that location, since a relative `host-path` is resolved against it. A span's source is turned back into the name where an error is sent (`place` in `src/lib.rs`), a plan error's and a host-path error's.
 
 ## A source's name
 
@@ -212,7 +212,7 @@ JSON `AppUpdate`s on stdout; tracing on stderr - nothing else. See [`apply-stdio
 Every line of stdout is one JSON object: an event, in an envelope that numbers it and says when it was written.
 
 ```json
-{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":25}}}
+{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":26}}}
 {"seq":1,"at":"2026-12-06T02:36:43.123Z","event":{"RunStarted":{"run":"20261206-023643-123-apply","kind":"Apply","plan":"plans/web.lusid","selection":[],"change_set":null}}}
 {"seq":3,"at":"2026-12-06T02:36:43.151Z","event":{"ResourcesStart":{}}}
 ```

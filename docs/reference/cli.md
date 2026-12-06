@@ -73,7 +73,7 @@ Stdout holds one line for each machine, written as that machine's plan is checke
 ```
 
 - A sound plan's line holds the machine, its plan file by [its name](./lusid-toml.md#where-a-plan-file-lies), and how many atoms it reads to, in how many epochs.
-- A mistake's line holds the machine, the kind of the mistake in a word, as [the plain log](#output) has it after `run failed`, and the error. A plan error says where it is, as `<file>:<line>:<column>`, or its file alone where the error points nowhere in it.
+- A mistake's line holds the machine, the kind of the mistake in a word, as [the plain log](#output) has it after `run failed`, and the error. A plan error says where it is, as `<file>:<line>:<column>`, or its file alone where the error points nowhere in it. A `host-path` error says where the plan writes its source in the same way. It has no place where the plan reads the source inside a value the machine's `params` give, as an entry of a list.
 - It never says `no changes`: a check looks at no machine.
 
 With `--json`, stdout is one JSON object on one line, and nothing else:
@@ -119,7 +119,7 @@ With `--json`, stdout is one JSON object on one line, and nothing else:
 - `machines` holds each machine checked, in the order of their ids. `id` is its `[machines.<id>]`, and `plan` its plan file's name.
 - `system` is what the plan was given as `system`. It has no `user` for an entry that declares none.
 - A sound plan has `atoms` and `epochs`, the counts of its line.
-- A mistake has `error`, in the shape the final event of [a run's stream](#--json) gives a failed run's error: its `kind`, the fields of that kind, and its `message`. A plan error's `file` is the plan file's name and its `span` the place, each line and column counted from 1, with `span` `null` where the error points nowhere in the file.
+- A mistake has `error`, in the shape the final event of [a run's stream](#--json) gives a failed run's error: its `kind`, the fields of that kind, and its `message`. A plan error's `file` is the plan file's name and its `span` the place, each line and column counted from 1, with `span` `null` where the error points nowhere in the file. A `host-path` error has the same two, both `null` where it has no place.
 
 `check` exits `0` where every plan it checked is sound, and `1` where one has a mistake, with the machines named on stderr. It exits `1` with nothing on stdout where it checked nothing: a config that does not load, a machine `lusid.toml` does not hold, a project that declares no machine.
 
@@ -757,7 +757,7 @@ The machine is reached as its entry says, as for [`preview <machine>`](#preview-
 | The dev VM, with `dev` | Boots the machine's VM where it is not running, as [`--dev`](#--dev) does, and makes it first where there is none. The VM is left running. Copies into it the worker, and into a directory of the run's own the plan directory, what the plan reads of the project outside that directory, and the plan's secrets where it has any, with the VM's own key, which reads them. The run removes its directory at its end, and the worker stays. |
 | Over SSH, for an entry with a `remote` | Connects to the machine over SSH and stages lusid's own files under `/var/lib/lusid` there, which is root's, with `sudo -n` for a user other than root: the plan directory, what the plan reads of the project outside that directory, and the plan's secrets where it has any, in a directory of the run's own in `/var/lib/lusid/stage`, the SSH user's alone, and the worker, root's, at `/var/lib/lusid/lusid-apply`. The run removes its directory at its end, and the worker stays. A host key seen for the first time is added to `~/.ssh/known_hosts` here. |
 
-A run that did not succeed is a tool error. The tool reads how the run ended from the stream's final event and from how the worker exited, and returns the tree only where both say the run succeeded. A plan error's text holds the plan file, the line and the column where the error has a place in the file, then the message, then how the worker exited:
+A run that did not succeed is a tool error. The tool reads how the run ended from the stream's final event and from how the worker exited, and returns the tree only where both say the run succeeded. A plan error's text holds the plan file, the line and the column where the error has a place in the file, then the message, then how the worker exited. So does a `host-path` error's, where the plan writes the source:
 
 ```
 the run failed (plan): plans/web.lusid:7:14: <message> (lusid-apply exited with code 1)
@@ -1290,7 +1290,7 @@ Stdout is then the stream of the `lusid-apply` worker: one JSON object per line,
 Four lines of one run's sixteen:
 
 ```json
-{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":25}}}
+{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":26}}}
 {"seq":1,"at":"2026-12-06T02:36:43.123Z","event":{"RunStarted":{"run":"20261206-023643-123-apply","kind":"Apply","plan":"plans/web.lusid","selection":[],"change_set":null}}}
 {"seq":3,"at":"2026-12-06T02:36:43.151Z","event":{"ResourcesStart":{}}}
 {"seq":15,"at":"2026-12-06T02:36:44.902Z","event":{"RunEnded":{"Succeeded":{"had_changes":true}}}}

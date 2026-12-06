@@ -177,7 +177,8 @@ setup: (params, system) =>
     fs::remove_file(project.project_dir().join(&declared)).expect("remove the source");
     let run = project.lusid(&["check"]);
     assert_eq!(run.code, Some(1), "{run}");
-    let missing = format!("[mistake] {ELSEWHERE} (host-path): ");
+    // Placed at the `source` value, on line 9 from column 15.
+    let missing = format!("[mistake] {ELSEWHERE} (host-path): {PLAN_NAME}:9:15: ");
     assert!(run.stdout.starts_with(&missing), "{run}");
     assert!(run.stdout.contains(&declared), "{run}");
 }

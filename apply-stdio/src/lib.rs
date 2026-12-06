@@ -123,7 +123,7 @@ pub use unapproved::{Difference, Unapproved};
 /// renamed, removed or given another meaning, or a kind of a failed run's
 /// error added. A [`StreamReader`] refuses an event it does not know, and
 /// so a kind of error it does not know, and skips a field it does not know.
-pub const STREAM_VERSION: u32 = 25;
+pub const STREAM_VERSION: u32 = 26;
 
 /// One line of the stream: an event, its place in the run's stream, and
 /// when it was written.
@@ -508,7 +508,7 @@ impl RunEnding {
                 | RunErrorKind::KeyConflict { .. }
                 | RunErrorKind::Dependencies
                 | RunErrorKind::Secrets
-                | RunErrorKind::HostPath
+                | RunErrorKind::HostPath { .. }
                 | RunErrorKind::ResourcePrepare
                 | RunErrorKind::Probe { .. }
                 | RunErrorKind::Operation { .. } => 1,
@@ -572,8 +572,19 @@ pub enum RunErrorKind {
     Secrets,
 
     /// A host-path source is missing or is not what its resource or its
-    /// operation takes.
-    HostPath,
+    /// operation takes. `file` and `span` place the source where the plan
+    /// writes it, as [`Self::Plan`] places a plan error: `file` is the
+    /// plan file, by its name, and `span` where in it, `None` where the
+    /// file cannot be read again. Both are `None` for a source written in
+    /// no file, and for an error that reached no source, as a failure to
+    /// read the disk. A value the plan reads by an expression, as
+    /// `params.motd`, is written at that expression, so a source in no
+    /// file is one the plan reads inside a value the run's parameters
+    /// give, as an entry of a list.
+    HostPath {
+        file: Option<String>,
+        span: Option<SourceSpan>,
+    },
 
     /// A resource could not be prepared for expansion.
     ResourcePrepare,

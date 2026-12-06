@@ -14,7 +14,7 @@ use lusid_ctx::Context;
 use lusid_fs::FsError;
 use lusid_operation::Operation;
 use lusid_operation::operations::podman_compose::PodmanComposeOperation;
-use lusid_params::{DeclaredParams, SourceName};
+use lusid_params::{DeclaredParams, SourceName, in_a_file};
 use rimu::Span;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -816,6 +816,30 @@ pub enum HostPathValidationError {
 
     #[error(transparent)]
     Fs(#[from] FsError),
+}
+
+impl HostPathValidationError {
+    /// Where the plan wrote the source: the span of its value, an item's
+    /// field or an entry of a compose operation's `files`. `None` for a
+    /// failure to read the disk, which names no source, and for a source
+    /// written in no file, as an entry of a list the run's parameters
+    /// give.
+    pub fn span(&self) -> Option<Span> {
+        let span = match self {
+            Self::FileSourceMissing { span, .. }
+            | Self::FileSourceNotFile { span, .. }
+            | Self::DirectorySourceMissing { span, .. }
+            | Self::DirectorySourceNotDirectory { span, .. }
+            | Self::ComposeFileMissing { span, .. }
+            | Self::ComposeFileNotFile { span, .. }
+            | Self::ComposeEnvFileMissing { span, .. }
+            | Self::ComposeEnvFileNotFile { span, .. }
+            | Self::ComposeWorkingDirMissing { span, .. }
+            | Self::ComposeWorkingDirNotDirectory { span, .. } => span,
+            Self::Fs(_) => return None,
+        };
+        in_a_file(span.clone())
+    }
 }
 
 /// A `host-path` source a resource reads on the machine its plan is read
