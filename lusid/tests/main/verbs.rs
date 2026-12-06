@@ -7,8 +7,8 @@ use lusid_apply_stdio::{RunEnding, STREAM_VERSION};
 use lusid_system::Hostname;
 
 use crate::harness::{
-    MACHINE, Run, ScratchProject, directory_plan, ending, final_line, lines, opening,
-    version_opening,
+    MACHINE, Run, ScratchProject, directory_plan, ending, final_line, lines, not_this_machine,
+    opening, version_opening,
 };
 use crate::preview::{change_set, would_change};
 
@@ -148,12 +148,11 @@ fn a_machine_lusid_toml_does_not_hold_is_refused_by_its_name_and_no_worker_start
 }
 
 #[test]
-fn a_machine_with_no_remote_and_another_hostname_is_refused_with_both_hostnames_and_no_worker_starts()
+fn a_machine_with_no_remote_and_another_hostname_is_refused_with_why_and_the_roads_out_and_no_worker_starts()
  {
     let project = ScratchProject::new();
     project.write_plan(&directory_plan(&project.target()));
     project.add_machine("elsewhere", ANOTHER_HOSTNAME, "");
-    let this_hostname = Hostname::get().expect("read this machine's hostname");
 
     for args in [
         &["preview", "elsewhere"][..],
@@ -163,10 +162,8 @@ fn a_machine_with_no_remote_and_another_hostname_is_refused_with_both_hostnames_
 
         assert_eq!(run.code, Some(1), "{args:?}: {run}");
         assert!(
-            run.stderr.contains(&format!(
-                "machine \"elsewhere\" is not this machine: its hostname is \
-                 {ANOTHER_HOSTNAME}, and this machine's is {this_hostname}"
-            )),
+            run.stderr
+                .contains(&not_this_machine("elsewhere", ANOTHER_HOSTNAME)),
             "{args:?}: {run}"
         );
         assert!(!started_a_worker(&run), "{args:?}: {run}");
@@ -332,8 +329,6 @@ fn ssh_of_a_machine_takes_the_way_its_entry_gives_and_opens_no_shell_on_this_one
         ANOTHER_HOSTNAME,
         r#"remote = { host = "127.0.0.1", port = 1 }"#,
     );
-    let this_hostname = Hostname::get().expect("read this machine's hostname");
-
     let cases = [
         // An entry with no `remote` and this machine's hostname is this
         // machine, which has no shell to open over SSH.
@@ -347,10 +342,7 @@ fn ssh_of_a_machine_takes_the_way_its_entry_gives_and_opens_no_shell_on_this_one
         // One with another hostname is refused as `preview` refuses it.
         (
             &["ssh", "elsewhere"][..],
-            format!(
-                "machine \"elsewhere\" is not this machine: its hostname is \
-                 {ANOTHER_HOSTNAME}, and this machine's is {this_hostname}"
-            ),
+            not_this_machine("elsewhere", ANOTHER_HOSTNAME),
         ),
         // One with a `remote` is reached over SSH, as far as the key.
         (

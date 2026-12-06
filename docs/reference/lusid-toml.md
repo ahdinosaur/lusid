@@ -61,7 +61,7 @@ An entry says how `lusid preview <id>`, `lusid apply <id>`, `lusid ssh <id>` and
 | The entry | How its machine is reached |
 | --- | --- |
 | Has a `remote` | Over SSH, to `remote.host`, from any machine. The entry's `hostname` is not read, so the machine is reached the same way when the command is run on the machine itself. |
-| Has no `remote` | It is the machine lusid runs on, and the worker runs there with no SSH. The entry's `hostname` must be that machine's: an entry of another hostname is refused, and nothing is reached. |
+| Has no `remote` | It is the machine lusid runs on, and the worker runs there with no SSH. The entry's `hostname` must be that machine's: an entry of another hostname is refused, and nothing is reached. The refusal says to give the entry a `remote`, to use the machine's dev VM, or to set the entry's `hostname` to this machine's. |
 
 - `--dev` on either command rehearses in the machine's dev VM in place of the machine, for an entry of either kind. `vm` shapes that VM.
 - A machine that is applied on itself and from another machine is two entries with one `hostname` and one `plan`: one with a `remote`, and one with none. The two run as different users: the worker of the entry with a `remote` as root, and the other as whoever runs lusid. A plan that reads [`system.user`](./system.md) gives each entry a tree of its own.

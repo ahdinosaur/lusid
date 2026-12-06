@@ -1026,7 +1026,7 @@ os = {{ type = "linux", linux = "debian", debian = 13 }}
     }
 
     #[test]
-    fn an_entry_with_no_remote_and_another_hostname_is_refused_with_both_hostnames() {
+    fn an_entry_with_no_remote_and_another_hostname_is_refused_with_why_and_the_roads_out() {
         let refusal = way(&entry("web-a", false), false).unwrap_err();
 
         let ConfigError::NotThisMachine {
@@ -1040,9 +1040,17 @@ os = {{ type = "linux", linux = "debian", debian = 13 }}
         assert_eq!(machine_id, "web");
         assert_eq!(hostname.to_string(), "web-a");
         assert_eq!(this_hostname.to_string(), THIS_HOSTNAME);
+        // It names the machine and both hostnames, says that the entry
+        // having no `remote` is why the machine was taken to be this one,
+        // and gives the roads out: a `remote`, the dev VM, or this
+        // machine's hostname.
         assert_eq!(
             refusal.to_string(),
-            "machine \"web\" is not this machine: its hostname is web-a, and this machine's is laptop"
+            "machine \"web\" is not this machine: its entry has no `remote`, so lusid \
+             takes it to be the machine lusid runs on, but its hostname is web-a and \
+             this machine's is laptop. Give its entry a `remote` to reach it from here, \
+             use its dev VM in its place, or set its `hostname` to laptop if it is this \
+             machine"
         );
     }
 

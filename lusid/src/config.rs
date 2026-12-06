@@ -32,9 +32,14 @@ pub enum ConfigError {
     MachineIdNotFound { machine_id: String },
 
     /// A run on this machine was asked for a machine that is another one.
+    /// The text serves the command line and the MCP tools alike, so it
+    /// names the dev VM and no flag that only one of them spells.
     #[error(
-        "machine {machine_id:?} is not this machine: \
-         its hostname is {hostname}, and this machine's is {this_hostname}"
+        "machine {machine_id:?} is not this machine: its entry has no `remote`, \
+         so lusid takes it to be the machine lusid runs on, but its hostname is \
+         {hostname} and this machine's is {this_hostname}. Give its entry a \
+         `remote` to reach it from here, use its dev VM in its place, or set \
+         its `hostname` to {this_hostname} if it is this machine"
     )]
     NotThisMachine {
         machine_id: String,

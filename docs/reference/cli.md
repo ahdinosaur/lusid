@@ -150,10 +150,10 @@ How the machine is reached is read from its entry, so the command is the same fo
 | Has a [`remote`](./lusid-toml.md#remote) | Reaches the machine [over SSH](#over-ssh), and [goes on without lusid](#a-run-goes-on-without-lusid) once it has started. |
 | Has no `remote` | Runs on this machine, as a child of lusid, and [goes on without it](#a-run-goes-on-without-lusid). The entry's `hostname` must be this machine's. |
 
-- An entry with no `remote` whose `hostname` is not this machine's is refused, since nothing says how to reach it. Nothing is reached, lusid exits `1`, and the error names both hostnames:
+- An entry with no `remote` whose `hostname` is not this machine's is refused, since nothing says how to reach it. Nothing is reached, and lusid exits `1`. The error names both hostnames, says why lusid took the machine to be this one, and what to do: give the entry a [`remote`](./lusid-toml.md#remote), use the machine's dev VM with `--dev`, or set the entry's `hostname` to this machine's where it is this machine. The text names no flag, since the [MCP tools](#mcp) that reach a machine give it too, in their tool error:
 
   ```
-  machine "my-server" is not this machine: its hostname is my-server, and this machine's is laptop
+  machine "my-server" is not this machine: its entry has no `remote`, so lusid takes it to be the machine lusid runs on, but its hostname is my-server and this machine's is laptop. Give its entry a `remote` to reach it from here, use its dev VM in its place, or set its `hostname` to laptop if it is this machine
   ```
 
 - An entry with a `remote` is reached over SSH from every machine, the one it declares included: its `hostname` is not read. So one entry is reached one way, wherever the command is run.

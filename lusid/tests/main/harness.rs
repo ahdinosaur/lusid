@@ -942,6 +942,20 @@ pub fn final_line(run: &Run) -> &str {
     lines[0]
 }
 
+/// The refusal of the machine `machine_id`, an entry with no `remote` whose
+/// hostname is `hostname`, where the test runs: every front end says it in
+/// these words.
+pub fn not_this_machine(machine_id: &str, hostname: &str) -> String {
+    let this_hostname = Hostname::get().expect("read this machine's hostname");
+    format!(
+        "machine \"{machine_id}\" is not this machine: its entry has no `remote`, so lusid \
+         takes it to be the machine lusid runs on, but its hostname is {hostname} and \
+         this machine's is {this_hostname}. Give its entry a `remote` to reach it from \
+         here, use its dev VM in its place, or set its `hostname` to {this_hostname} if \
+         it is this machine"
+    )
+}
+
 /// A plan that holds the directory at `path` present, and manages nothing
 /// else.
 pub fn directory_plan(path: &Path) -> String {

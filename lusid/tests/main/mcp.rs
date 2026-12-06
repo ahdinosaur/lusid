@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use crate::harness::{
     FAILING_PROBE_PLAN, MACHINE, McpClient, NO_SUCH_PROGRAM, PLAN_NAME, Run, ScratchProject,
-    directory_plan,
+    directory_plan, not_this_machine,
 };
 use crate::preview::{change_set, is_a_digest, program_then_command};
 use crate::selection::{key, parts_project};
@@ -944,12 +944,14 @@ plan = "./plan.lusid"
         format!("{no_run}machine id not found: nowhere"),
         "{run}"
     );
-    let not_here = refusal(&not_here);
-    assert!(
-        not_here.starts_with(&format!(
-            "{no_run}machine \"elsewhere\" is not this machine: "
-        )) && not_here.contains("lusid-test-no-such-host"),
-        "{not_here:?}"
+    // The words the command line gives, which name the dev VM by no flag.
+    assert_eq!(
+        refusal(&not_here),
+        format!(
+            "{no_run}{}",
+            not_this_machine("elsewhere", "lusid-test-no-such-host")
+        ),
+        "{run}"
     );
 }
 
