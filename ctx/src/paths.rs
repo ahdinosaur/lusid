@@ -8,6 +8,7 @@
 
 use std::{
     env::{self, VarError},
+    ffi::OsString,
     path::{Path, PathBuf},
 };
 use thiserror::Error;
@@ -29,10 +30,62 @@ pub struct Paths {
 #[cfg(target_os = "linux")]
 const SYSTEM_STATE_DIR: &str = "/var/lib";
 
+/// Why a directory of lusid's cannot be read from the environment. Each
+/// names the variable it is about.
 #[derive(Error, Debug, Clone)]
 pub enum PathsError {
-    #[error(transparent)]
-    Var(#[from] VarError),
+    /// A variable a directory is read from is not set, and no other gives
+    /// that directory.
+    #[error(
+        "the environment variable {name} is not set, and a directory of lusid's is read from it"
+    )]
+    NotSet {
+        /// The variable.
+        name: &'static str,
+    },
+
+    /// A variable a directory is read from is not unicode.
+    #[error("the environment variable {name} is not unicode: {value:?}")]
+    NotUnicode {
+        /// The variable.
+        name: &'static str,
+        /// What it holds.
+        value: OsString,
+    },
+
+    /// A variable a directory is read from is no absolute path, so the
+    /// directory would be wherever the process was started.
+    #[error("the environment variable {name} is {value:?}, which is no absolute path")]
+    NotAbsolute {
+        /// The variable.
+        name: &'static str,
+        /// What it holds.
+        value: String,
+    },
+}
+
+/// The value of the variable `name`, as `var` reads it, or `None` where it
+/// is not set.
+fn read_var(
+    var: impl Fn(&str) -> Result<String, VarError>,
+    name: &'static str,
+) -> Result<Option<String>, PathsError> {
+    match var(name) {
+        Ok(value) => Ok(Some(value)),
+        Err(VarError::NotPresent) => Ok(None),
+        Err(VarError::NotUnicode(value)) => Err(PathsError::NotUnicode { name, value }),
+    }
+}
+
+/// `value`, the value of the variable `name`, as a directory: refused where
+/// it is no absolute path.
+#[cfg(target_os = "linux")]
+fn absolute(name: &'static str, value: String) -> Result<PathBuf, PathsError> {
+    if Path::new(&value).is_absolute() {
+        Ok(value.into())
+    } else {
+        Err(PathsError::NotAbsolute { name, value })
+    }
 }
 
 impl Paths {
@@ -66,33 +119,51 @@ impl Paths {
     /// its process was started with: what root has done to a machine is
     /// that machine's history, and `sudo` may or may not reset `HOME`. Any
     /// other user's is `$HOME/.local/state`.
+    ///
+    /// An XDG variable that is empty counts as not set, as the XDG Base
+    /// Directory Specification 0.8 has it of the data, cache and state
+    /// variables, and the runtime one is read by the same rule. One that
+    /// is no absolute path is
+    /// refused, where the specification has it ignored: a directory that
+    /// cannot be taken is named, never passed over. `HOME` is read only
+    /// where a directory needs it, and is held to the same rule.
     #[cfg(target_os = "linux")]
     fn linux(
         var: impl Fn(&str) -> Result<String, VarError>,
         uid: u32,
     ) -> Result<Paths, PathsError> {
-        let data_dirs: PathBuf = var("XDG_DATA_HOME")
-            .or_else(|_| var("HOME").map(|home| format!("{home}/.local/share")))
-            .map(From::from)?;
-        let cache_dirs: PathBuf = var("XDG_CACHE_HOME")
-            .or_else(|_| var("HOME").map(|home| format!("{home}/.cache")))
-            .map(From::from)?;
-        let runtime_dirs: PathBuf = match var("XDG_RUNTIME_DIR") {
-            Ok(dir) => dir.into(),
-            Err(VarError::NotPresent) => {
+        let xdg = |name: &'static str| -> Result<Option<PathBuf>, PathsError> {
+            match read_var(&var, name)? {
+                None => Ok(None),
+                Some(value) if value.is_empty() => Ok(None),
+                Some(value) => absolute(name, value).map(Some),
+            }
+        };
+        let home = || -> Result<PathBuf, PathsError> {
+            let value = read_var(&var, "HOME")?.ok_or(PathsError::NotSet { name: "HOME" })?;
+            absolute("HOME", value)
+        };
+
+        let data_dirs = match xdg("XDG_DATA_HOME")? {
+            Some(dir) => dir,
+            None => home()?.join(".local/share"),
+        };
+        let cache_dirs = match xdg("XDG_CACHE_HOME")? {
+            Some(dir) => dir,
+            None => home()?.join(".cache"),
+        };
+        let runtime_dirs = match xdg("XDG_RUNTIME_DIR")? {
+            Some(dir) => dir,
+            None => {
                 let dir = format!("/run/user/{uid}");
                 tracing::debug!(%dir, "XDG_RUNTIME_DIR is not set, so the runtime directory is named from the uid");
                 dir.into()
             }
-            Err(error) => return Err(error.into()),
         };
-        let state_dirs: PathBuf = match var("XDG_STATE_HOME") {
-            Ok(dir) => dir.into(),
-            Err(VarError::NotPresent) if uid == 0 => SYSTEM_STATE_DIR.into(),
-            Err(VarError::NotPresent) => var("HOME")
-                .map(|home| format!("{home}/.local/state"))?
-                .into(),
-            Err(error) => return Err(error.into()),
+        let state_dirs = match xdg("XDG_STATE_HOME")? {
+            Some(dir) => dir,
+            None if uid == 0 => SYSTEM_STATE_DIR.into(),
+            None => home()?.join(".local/state"),
         };
 
         Ok(Paths::new(
@@ -142,8 +213,8 @@ impl Paths {
     }
 
     #[cfg(not(target_os = "linux"))]
-    fn var(var: &str) -> Result<String, PathsError> {
-        env::var(var).map_err(From::from)
+    fn var(name: &'static str) -> Result<String, PathsError> {
+        read_var(|name| env::var(name), name)?.ok_or(PathsError::NotSet { name })
     }
 }
 
@@ -188,9 +259,99 @@ mod tests {
         };
         let error = Paths::linux(var, 0).unwrap_err();
         assert!(
-            matches!(error, PathsError::Var(VarError::NotUnicode(_))),
+            matches!(
+                error,
+                PathsError::NotUnicode {
+                    name: "XDG_RUNTIME_DIR",
+                    ..
+                }
+            ),
             "{error:?}"
         );
+        assert!(error.to_string().contains("XDG_RUNTIME_DIR"), "{error}");
+    }
+
+    /// The directory of a [`Paths`] that one variable gives.
+    type Dir = fn(&Paths) -> &Path;
+
+    /// Each XDG variable, and the directory it gives.
+    const XDG: [(&str, Dir); 4] = [
+        ("XDG_DATA_HOME", Paths::data_dir),
+        ("XDG_CACHE_HOME", Paths::cache_dir),
+        ("XDG_RUNTIME_DIR", Paths::runtime_dir),
+        ("XDG_STATE_HOME", Paths::state_dir),
+    ];
+
+    #[test]
+    fn an_empty_xdg_variable_counts_as_not_set_for_root_and_for_any_other_user() {
+        for uid in [0, 1000] {
+            let unset = Paths::linux(env(&[("HOME", "/home/alice")]), uid).unwrap();
+            for (name, dir) in XDG {
+                let empty = Paths::linux(env(&[("HOME", "/home/alice"), (name, "")]), uid)
+                    .unwrap_or_else(|error| panic!("{name} empty, uid {uid}: {error}"));
+
+                assert_eq!(dir(&empty), dir(&unset), "{name} empty, uid {uid}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_xdg_variable_that_is_no_absolute_path_is_refused_by_its_name() {
+        for (name, _) in XDG {
+            for value in ["lusid", "./state", "~/state"] {
+                let error =
+                    Paths::linux(env(&[("HOME", "/home/alice"), (name, value)]), 1000).unwrap_err();
+
+                assert!(
+                    matches!(&error, PathsError::NotAbsolute { name: named, value: held } if named == &name && held == value),
+                    "{name}={value}: {error:?}"
+                );
+                let message = error.to_string();
+                assert!(
+                    message.contains(name) && message.contains(value),
+                    "{message}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_home_that_is_not_set_where_a_directory_needs_it_is_refused_by_its_name() {
+        // Each directory read from `HOME` where its variable is not set.
+        let set = |except: &str| -> Vec<(&str, &str)> {
+            [
+                ("XDG_DATA_HOME", "/tmp/data"),
+                ("XDG_CACHE_HOME", "/tmp/cache"),
+                ("XDG_STATE_HOME", "/tmp/state"),
+            ]
+            .into_iter()
+            .filter(|(name, _)| *name != except)
+            .collect()
+        };
+        for needs_home in ["XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"] {
+            let error = Paths::linux(env(&set(needs_home)), 1000).unwrap_err();
+
+            assert!(
+                matches!(error, PathsError::NotSet { name: "HOME" }),
+                "{needs_home} not set: {error:?}"
+            );
+            assert!(error.to_string().contains("HOME"), "{error}");
+        }
+
+        // A `HOME` that is empty, or no absolute path, is refused by its
+        // name too: it would put a directory wherever the run was started.
+        for value in ["", "home/alice"] {
+            let error = Paths::linux(env(&[("HOME", value)]), 1000).unwrap_err();
+            assert!(
+                matches!(&error, PathsError::NotAbsolute { name: "HOME", value: held } if held == value),
+                "{error:?}"
+            );
+        }
+
+        // Where no directory needs it, none is refused, and root's state
+        // directory needs none.
+        Paths::linux(env(&set("")), 1000).unwrap();
+        Paths::linux(env(&set("XDG_STATE_HOME")), 0).unwrap();
     }
 
     #[test]

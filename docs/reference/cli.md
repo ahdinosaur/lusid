@@ -758,11 +758,12 @@ The worker keeps the stream of every `apply` and `preview`, and of every parse a
 | Over SSH | `/var/lib/lusid/runs` on the machine, readable by root alone |
 | The dev VM | `~/.local/state/lusid/runs` in the VM |
 
-- A set `XDG_STATE_HOME` moves the first and the last to `$XDG_STATE_HOME/lusid/runs`.
-- A record is named for its run: `20261206-023643-123-apply.jsonl` is an apply that began at 02:36:43 UTC on 6 December 2026. The names sort as the runs began.
+- A set `XDG_STATE_HOME` moves the first and the last to `$XDG_STATE_HOME/lusid/runs`. An empty one counts as not set, and one that is no absolute path fails the run, naming the variable.
+- A record is named for its run: `20261206-023643-123-apply.jsonl` is an apply that began at 02:36:43 UTC on 6 December 2026. The names sort as the runs began. A record named ahead of the machine's clock holds every later name ahead of it until the clock passes it: remove every record named ahead to mend it sooner.
 - The newest 100 applies are kept, the newest 100 previews and the newest 100 parses. A run drops the oldest of its own kind beyond that, so no preview drops an apply's record.
 - Only the user the worker ran as can read a record. It holds each change in full, and what it may hold of a secret is in [the secrets guide](../guides/secrets.md#where-plaintext-lives).
-- A run whose record cannot be kept fails before it reads the plan, and exits `2`. The error names the directory.
+- A run whose record cannot be kept fails before it reads the plan, and exits `2`. The error names the directory, the record whose name stands in the way of the run's, or the variable of the environment at fault.
+- Where a write to a record fails mid-run, the record ends there and holds no final event, and the run ends as one whose record cannot be kept.
 
 [`lusid-apply`](../../lusid-apply/README.md#the-record) has the rest.
 
@@ -784,7 +785,7 @@ Four lines of one run's sixteen:
 
 ```json
 {"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":17}}}
-{"seq":1,"at":"2026-12-06T02:36:43.123Z","event":{"RunStarted":{"run":"20261206-023643-123-apply","kind":"Apply","plan":"plans/web.lusid","selection":[]}}}
+{"seq":1,"at":"2026-12-06T02:36:43.123Z","event":{"RunStarted":{"run":"20261206-023643-123-apply","kind":"Apply","plan":"plans/web.lusid","selection":[],"change_set":null}}}
 {"seq":3,"at":"2026-12-06T02:36:43.151Z","event":{"ResourcesStart":{}}}
 {"seq":15,"at":"2026-12-06T02:36:44.902Z","event":{"RunEnded":{"Succeeded":{"had_changes":true}}}}
 ```
@@ -792,9 +793,9 @@ Four lines of one run's sixteen:
 For a program that reads it:
 
 - Every line holds one event, under `event`, and its sequence number, under `seq`. The numbers start at `0` on the first line and rise by one, with none missing, so a reader can tell that it has every line up to the one it holds.
-- Every line holds the time the worker wrote it, under `at`: UTC, to the millisecond, by the clock of the machine the worker runs on. The first line's is when the run began, and the last line's is when it ended.
+- Every line holds the time the worker wrote it, under `at`: UTC, to the millisecond, with three digits after the second always, by the clock of the machine the worker runs on. The first line's is when the run began, and the last line's is when it ended.
 - The first line is the version of the stream, the event `StreamVersion`. Check it before you read on: a reader written for one version may misread another.
-- The second line is the event `RunStarted`, which says what the run is: its name, under `run`, which [its record](#the-record-of-a-run) is kept under; its `kind`, `Apply`, `Preview` or `Parse`; its `plan` file; and its `selection`, the names `--select` gave, empty for the whole plan. A run whose record cannot be kept has no such line: the final event follows the version.
+- The second line is the event `RunStarted`, which says what the run is: its name, under `run`, which [its record](#the-record-of-a-run) is kept under; its `kind`, `Apply`, `Preview` or `Parse`; its `plan` file; its `selection`, the names `--select` gave, empty for the whole plan; and `change_set`, the digest of the change set an apply is held to, `null` for every other run. A run whose record cannot be begun has no such line: the final event follows the version.
 - An event names an atom by its [key](./resources.md#keys): under `atom`, under `atoms` for a list, and as a key of `atom_epoch` in the event `PipelineInfo`. The tree of atoms, the event `ResourcesNode`, holds each atom's key with its paths. A key is the same on every run of one plan, and no event holds an atom's place in the tree.
 - A run of [a part of the plan](#selecting-a-part-of-a-plan) says which atoms it covers, in the event `RunCovers`, after `PipelineInfo` and before its first probe: under `covered`, each atom's key under `atom`, and `pulled_in`, which is `true` where no name selects the atom and a selected atom requires it. Every other atom of the tree is left out. A run of the whole plan has no such line.
 - The last line is the final event, `RunEnded`, which says how the run ended: succeeded and whether anything changed, failed with the error, aborted, or needing an approval nobody was there to give. A failed operation names its atoms, a failed probe its atom, each by its key, a key conflict its key and the items that declare it, a selection that selects nothing its names, and a plan error its file, and its place there where the error points at one. It carries the highest sequence number.

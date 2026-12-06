@@ -11,7 +11,7 @@ use tempfile::TempDir;
 use lusid_apply::RECORDS_KEPT;
 use lusid_apply_stdio::{AppView, RunEnding, RunKind, RunName, StreamReader};
 
-use crate::harness::{Run, Scratch, records, records_dir, run_worker};
+use crate::harness::{Run, Scratch, records, records_dir, run_with_stdout_unread, run_worker};
 use crate::preview::change_set;
 
 /// A plan that holds the directory `dir` under `target` present, and the
@@ -238,21 +238,30 @@ fn a_record_says_what_its_run_was_its_plan_file_its_selection_and_when_it_began_
     fs::write(&approved, change_set(&preview).to_string()).expect("write the change set");
     let approved = approved.display().to_string();
 
-    let cases: [(&[&str], RunKind, Value); 4] = [
+    let digest = change_set(&preview)["digest"].clone();
+    assert!(digest.is_string(), "{preview}");
+
+    let cases: [(&[&str], RunKind, Value, Value); 4] = [
         (
             &["--preview", "--select", "dir"],
             RunKind::Preview,
             json!(["dir"]),
+            Value::Null,
         ),
-        (&["--change-set", &approved], RunKind::Apply, json!(["dir"])),
-        (&["--parse-only"], RunKind::Parse, json!([])),
-        (&["--yes"], RunKind::Apply, json!([])),
+        (
+            &["--change-set", &approved],
+            RunKind::Apply,
+            json!(["dir"]),
+            digest,
+        ),
+        (&["--parse-only"], RunKind::Parse, json!([]), Value::Null),
+        (&["--yes"], RunKind::Apply, json!([]), Value::Null),
     ];
     // When the run before ended. The test reads no clock of its own: the
     // times are the worker's, and each run begins after the one before
     // it ended, so they are a clock's and not one time written twice.
     let mut ended_before: Option<Timestamp> = None;
-    for (args, kind, selection) in cases {
+    for (args, kind, selection, change_set) in cases {
         let run = scratch.run(&plan, args);
         assert_eq!(run.code, Some(0), "{args:?}: {run}");
 
@@ -268,6 +277,7 @@ fn a_record_says_what_its_run_was_its_plan_file_its_selection_and_when_it_began_
                 "kind": format!("{kind:?}"),
                 "plan": "plan.lusid",
                 "selection": selection,
+                "change_set": change_set,
             } }),
             "{args:?}: {run}"
         );
@@ -296,4 +306,88 @@ fn a_record_says_what_its_run_was_its_plan_file_its_selection_and_when_it_began_
         );
         ended_before = Some(ended);
     }
+}
+
+#[test]
+fn an_apply_whose_change_set_does_not_read_names_no_change_set() {
+    let scratch = Scratch::new();
+    let unread = scratch.dir.path().join("change-set.json");
+    fs::write(&unread, "{\"digest\":\"sha256:0\"}").expect("write the change set");
+
+    let run = scratch.run(
+        &two_item_plan(&scratch.target()),
+        &["--change-set", &unread.display().to_string()],
+    );
+
+    assert_eq!(run.code, Some(3), "{run}");
+    let (name, record) = only_record(&scratch);
+    assert_eq!(
+        lines(&record)[1]["event"],
+        json!({ "RunStarted": {
+            "run": name,
+            "kind": "Apply",
+            "plan": "plan.lusid",
+            "selection": [],
+            "change_set": null,
+        } }),
+        "{run}"
+    );
+}
+
+#[test]
+fn a_run_whose_stdout_has_no_reader_from_its_first_line_leaves_a_record_that_says_what_it_is() {
+    let scratch = Scratch::new();
+
+    let (code, stderr) = run_with_stdout_unread(
+        scratch.dir.path(),
+        &two_item_plan(&scratch.target()),
+        &["--yes"],
+    );
+
+    assert_ne!(code, Some(0), "{stderr}");
+    // The run ends at the line stdout did not take.
+    assert!(scratch.target_holds().is_empty(), "{stderr}");
+    let (name, record) = only_record(&scratch);
+    let record = lines(&record);
+    assert_eq!(record.len(), 3, "{record:?}");
+    assert_eq!(
+        record[1]["event"]["RunStarted"]["run"],
+        json!(name),
+        "{record:?}"
+    );
+    assert!(
+        record[2]["event"]["RunEnded"]["Failed"].is_object(),
+        "{record:?}"
+    );
+}
+
+#[test]
+fn a_run_that_cannot_be_named_after_the_newest_record_exits_2_and_names_that_record() {
+    let scratch = Scratch::new();
+    let dir = records_dir(scratch.dir.path());
+    fs::create_dir_all(&dir).expect("create the records' directory");
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("make it private");
+    // A record named at the last millisecond a timestamp takes.
+    let last = dir.join("99991230-220000-999-apply.jsonl");
+    fs::write(&last, "").expect("write the record in the way");
+
+    let run = scratch.run(&two_item_plan(&scratch.target()), &["--yes"]);
+
+    assert_eq!(run.code, Some(2), "{run}");
+    assert!(scratch.target_holds().is_empty(), "{run}");
+    // The version and a final event that names the record in the way.
+    assert_eq!(run.events.len(), 2, "{run}");
+    let error = &run.events[1]["RunEnded"]["Failed"]["error"];
+    assert_eq!(error["kind"], json!("Environment"), "{run}");
+    let message = error["message"].as_str().expect("an error has a message");
+    assert!(
+        message.contains(&last.display().to_string()),
+        "the error names {}: {run}",
+        last.display()
+    );
+    // The run left no record of its own.
+    assert_eq!(
+        records(scratch.dir.path()),
+        [("99991230-220000-999-apply".to_owned(), String::new())]
+    );
 }

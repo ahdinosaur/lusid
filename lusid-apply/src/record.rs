@@ -9,7 +9,7 @@ use std::{
 };
 
 use jiff::Timestamp;
-use lusid_apply_stdio::{RunKind, RunName};
+use lusid_apply_stdio::{NoLaterName, RunKind, RunName};
 use lusid_ctx::Paths;
 use thiserror::Error;
 use tokio::{
@@ -88,6 +88,16 @@ pub enum RecordError {
         source: io::Error,
     },
 
+    /// No run can be named after a record in the directory, which holds
+    /// the last millisecond a run's name can: a clock or a file put it far
+    /// ahead. The run does not begin. Remove every record named ahead of
+    /// the clock, `path` among them.
+    #[error("no run can be named after the record {}, which is named at the last millisecond a run's name can hold: remove every record named ahead of the clock", path.display())]
+    NoName {
+        /// The record whose name stands in the way.
+        path: PathBuf,
+    },
+
     /// A line cannot be written to the run's record, mid-run: the disk
     /// filled up, or went away. The run ends there.
     #[error("the record of this run, {}, cannot be written: {source}", path.display())]
@@ -96,6 +106,14 @@ pub enum RecordError {
         path: PathBuf,
         #[source]
         source: io::Error,
+    },
+
+    /// A line was not written to the run's record, since a write to it
+    /// failed before: the record ends where that write failed.
+    #[error("the record of this run, {}, ended where a write to it failed, and takes no later line", path.display())]
+    Ended {
+        /// The record's file.
+        path: PathBuf,
     },
 
     /// A record beyond the count kept cannot be removed, so the bound
@@ -115,6 +133,11 @@ pub enum RecordError {
 pub(crate) struct Record {
     path: PathBuf,
     file: File,
+
+    /// Whether a write to the record failed. It then takes no later line,
+    /// so a line torn by that write is its last, and no whole line follows
+    /// it.
+    failed: bool,
 }
 
 impl Record {
@@ -125,7 +148,8 @@ impl Record {
     ///   refused where it is there and is not this user's alone.
     /// - The name is the first that sorts after every record in `dir` and
     ///   that no other run has taken ([`RunName::after`]). The file is
-    ///   created under it, and never opened where one is there.
+    ///   created under it, and never opened where one is there. Where no
+    ///   name sorts after a record's, the run does not begin.
     /// - Then the oldest records of `kind` are dropped, so that `keep` of
     ///   them are left, this one among them. Where one cannot be dropped
     ///   the run does not begin, and its own file is taken away again: a
@@ -139,7 +163,10 @@ impl Record {
         make_private_dir(dir).await?;
         let kept = kept_in(dir).await?;
 
-        let mut name = RunName::after(kept.last(), now, kind);
+        let no_name = |no_later: NoLaterName| RecordError::NoName {
+            path: dir.join(format!("{}{RECORD_SUFFIX}", no_later.newest)),
+        };
+        let mut name = RunName::after(kept.last(), now, kind).map_err(no_name)?;
         let (record, file) = loop {
             let path = dir.join(format!("{name}{RECORD_SUFFIX}"));
             let created = OpenOptions::new()
@@ -152,7 +179,7 @@ impl Record {
                 Ok(file) => break (path, file),
                 // A run that began in the same instant took the name.
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                    name = name.later(kind);
+                    name = name.later(kind).map_err(no_name)?;
                 }
                 Err(source) => return Err(RecordError::Create { path, source }),
             }
@@ -176,21 +203,37 @@ impl Record {
             }
         }
 
-        Ok((name, Record { path: record, file }))
+        Ok((
+            name,
+            Record {
+                path: record,
+                file,
+                failed: false,
+            },
+        ))
     }
 
     /// Write `line`, one whole line of the stream with its newline, as the
-    /// record's next line.
+    /// record's next line. Refused, with nothing written, once a write has
+    /// failed.
     pub(crate) async fn write_line(&mut self, line: &[u8]) -> Result<(), RecordError> {
+        if self.failed {
+            return Err(RecordError::Ended {
+                path: self.path.clone(),
+            });
+        }
         let written = async {
             self.file.write_all(line).await?;
             // A tokio file hands a write to another thread, and the flush
             // waits for it: an error of the write comes back here.
             self.file.flush().await
         };
-        written.await.map_err(|source| RecordError::Write {
-            path: self.path.clone(),
-            source,
+        written.await.map_err(|source| {
+            self.failed = true;
+            RecordError::Write {
+                path: self.path.clone(),
+                source,
+            }
         })
     }
 }
@@ -347,6 +390,67 @@ mod tests {
             "{refusal:?}"
         );
         assert_eq!(files_in(&dir), ["20261206-023643-000-parse.jsonl"]);
+    }
+
+    #[tokio::test]
+    async fn a_run_that_cannot_be_named_after_the_newest_record_is_refused_and_names_it() {
+        let scratch = TempDir::new().unwrap();
+        let dir = scratch.path().join("runs");
+        let now = at("2026-12-06T02:36:43Z");
+        // The newest record holds the last millisecond a timestamp takes.
+        Record::begin(&dir, RunKind::Parse, now, 10).await.unwrap();
+        let last = dir.join("99991230-220000-999-apply.jsonl");
+        std::fs::write(&last, "").unwrap();
+
+        for kind in RunKind::ALL {
+            let refusal = Record::begin(&dir, kind, now, 10).await.unwrap_err();
+
+            assert!(
+                matches!(&refusal, RecordError::NoName { path } if path == &last),
+                "{refusal:?}"
+            );
+            assert!(
+                refusal.to_string().contains(&last.display().to_string()),
+                "{refusal}"
+            );
+        }
+        // No run left a record, and none was dropped.
+        assert_eq!(
+            files_in(&dir),
+            [
+                "20261206-023643-000-parse.jsonl",
+                "99991230-220000-999-apply.jsonl",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn after_a_write_to_the_record_fails_no_later_line_is_written_to_it() {
+        let scratch = TempDir::new().unwrap();
+        let path = scratch.path().join("record.jsonl");
+        std::fs::write(&path, "").unwrap();
+        // A file opened for reading alone refuses a write.
+        let mut record = Record {
+            path: path.clone(),
+            file: File::open(&path).await.unwrap(),
+            failed: false,
+        };
+
+        let refusal = record.write_line(b"{\"seq\":0}\n").await.unwrap_err();
+        assert!(
+            matches!(&refusal, RecordError::Write { path: named, .. } if named == &path),
+            "{refusal:?}"
+        );
+
+        // The file would now take a line: the record writes none to it.
+        record.file = OpenOptions::new().append(true).open(&path).await.unwrap();
+        let refusal = record.write_line(b"{\"seq\":1}\n").await.unwrap_err();
+
+        assert!(
+            matches!(&refusal, RecordError::Ended { path: named } if named == &path),
+            "{refusal:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
     }
 
     #[tokio::test]

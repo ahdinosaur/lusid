@@ -109,7 +109,7 @@ pub use change_set::{
     HandlerDiff, written_alike,
 };
 pub use reader::{StreamError, StreamReader};
-pub use started::{RunKind, RunName, RunNameError, RunStart, RunStartError};
+pub use started::{NoLaterName, RunKind, RunName, RunNameError, RunStart, RunStartError};
 pub use unapproved::{Difference, Unapproved};
 
 /// The version of the stream this crate writes and reads. Every stream
@@ -137,7 +137,9 @@ pub struct Sequenced {
     /// When the line was written, by the clock of the worker's machine, in
     /// UTC and to the millisecond. So the first line's time is when the
     /// run began, and the final event's is when it ended. No event holds a
-    /// time of its own.
+    /// time of its own. It is written with three digits after the second,
+    /// always, and read with any number.
+    #[serde(serialize_with = "to_the_millisecond_always")]
     pub at: Timestamp,
     /// The event the line holds.
     pub event: AppUpdate,
@@ -154,6 +156,15 @@ impl Sequenced {
             event,
         }
     }
+}
+
+/// Write `at` with three digits after the second, as `…:43.000Z` on a
+/// whole second, so every line's time has one width, as a run's name's has.
+fn to_the_millisecond_always<S: Serializer>(
+    at: &Timestamp,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_str(&format_args!("{at:.3}"))
 }
 
 /// Base64 codec for raw operation-output bytes on the JSON wire.
@@ -2640,7 +2651,7 @@ mod tests {
                     at: "2026-12-06T02:36:44Z".parse().unwrap(),
                     event: AppUpdate::ResourcesStart {},
                 },
-                r#"{"seq":7,"at":"2026-12-06T02:36:44Z","event":{"ResourcesStart":{}}}"#
+                r#"{"seq":7,"at":"2026-12-06T02:36:44.000Z","event":{"ResourcesStart":{}}}"#
                     .to_string(),
             ),
         ];
@@ -2668,6 +2679,34 @@ mod tests {
         }
     }
 
+    /// A line's time has three digits after the second, always, as a run's
+    /// name's has: none is left out on a whole second or a tenth.
+    #[test]
+    fn a_line_on_a_whole_second_or_a_tenth_holds_three_digits_after_the_second() {
+        let cases = [
+            ("2026-12-06T02:36:43Z", "2026-12-06T02:36:43.000Z"),
+            ("2026-12-06T02:36:43.1Z", "2026-12-06T02:36:43.100Z"),
+            ("2026-12-06T02:36:43.12Z", "2026-12-06T02:36:43.120Z"),
+        ];
+        for (now, written) in cases {
+            let line = Sequenced::at(3, now.parse().unwrap(), AppUpdate::ResourcesStart {});
+
+            let wire = serde_json::to_value(&line).unwrap();
+
+            assert_eq!(wire["at"], written, "{now}");
+            let read: Sequenced = serde_json::from_value(wire).unwrap();
+            assert_eq!(read.at, now.parse::<Timestamp>().unwrap());
+        }
+        // A reader takes a time with fewer digits, as an older worker
+        // wrote it.
+        let older = r#"{"seq":7,"at":"2026-12-06T02:36:43.12Z","event":{"ResourcesStart":{}}}"#;
+        let read: Sequenced = serde_json::from_str(older).unwrap();
+        assert_eq!(
+            read.at,
+            "2026-12-06T02:36:43.120Z".parse::<Timestamp>().unwrap()
+        );
+    }
+
     /// The version reaches the fold as the first event of a stream, and
     /// again where a consumer folds a stream it did not check. Either way
     /// the view is left as it was.
@@ -2692,7 +2731,7 @@ mod tests {
     fn folding_what_a_run_says_as_it_begins_keeps_it_and_changes_nothing_else() {
         let run = RunName::new("2026-12-06T02:36:43.123Z".parse().unwrap(), RunKind::Parse);
         let start = RunStart::new(run, "plans/web.lusid".to_owned(), Vec::new());
-        let line = r#"{"RunStarted":{"run":"20261206-023643-123-parse","kind":"Parse","plan":"plans/web.lusid","selection":[]}}"#;
+        let line = r#"{"RunStarted":{"run":"20261206-023643-123-parse","kind":"Parse","plan":"plans/web.lusid","selection":[],"change_set":null}}"#;
         let event = AppUpdate::RunStarted(start.clone());
         assert_eq!(serde_json::to_string(&event).unwrap(), line);
 

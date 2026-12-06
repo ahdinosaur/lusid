@@ -10,30 +10,33 @@ use thiserror::Error;
 
 use lusid_plan::SelectionName;
 
-/// What a run does with its plan.
+use crate::ChangeSet;
+
+/// What a run does with its plan. The kinds order as their words do, so
+/// two names of one time sort as their texts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum RunKind {
     /// It probes each epoch and makes the changes that are approved.
     Apply,
 
-    /// It probes every atom and changes nothing.
-    Preview,
-
     /// It reads the plan as far as its tree of atoms in epochs, and probes
     /// nothing.
     Parse,
+
+    /// It probes every atom and changes nothing.
+    Preview,
 }
 
 impl RunKind {
     /// Every kind.
-    pub const ALL: [RunKind; 3] = [RunKind::Apply, RunKind::Preview, RunKind::Parse];
+    pub const ALL: [RunKind; 3] = [RunKind::Apply, RunKind::Parse, RunKind::Preview];
 
     /// The kind as the last word of a run's name.
     pub fn word(self) -> &'static str {
         match self {
             RunKind::Apply => "apply",
-            RunKind::Preview => "preview",
             RunKind::Parse => "parse",
+            RunKind::Preview => "preview",
         }
     }
 }
@@ -75,6 +78,16 @@ pub struct RunNameError {
     pub text: String,
 }
 
+/// Why no run can be named after a name: it holds the last millisecond a
+/// timestamp takes, so no later name is there to give. Only a record named
+/// ahead of the clock, by a bad clock or a stray file, holds one.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("no run can be named after {newest}, which holds the last millisecond a run's name can")]
+pub struct NoLaterName {
+    /// The name no later one can follow.
+    pub newest: RunName,
+}
+
 /// `at`, cut to the millisecond and not rounded: the stream holds no finer
 /// time, in a run's name or on a line.
 pub(crate) fn to_the_millisecond(at: Timestamp) -> Timestamp {
@@ -97,21 +110,31 @@ impl RunName {
     /// the newest record's where `now` is not after it. So a run's name
     /// sorts after that of every record kept as it begins, on a clock that
     /// stands still or was set back too.
-    pub fn after(newest: Option<&RunName>, now: Timestamp, kind: RunKind) -> Self {
+    ///
+    /// Refused where the newest record's name holds the last millisecond a
+    /// timestamp takes: no name sorts after it.
+    pub fn after(
+        newest: Option<&RunName>,
+        now: Timestamp,
+        kind: RunKind,
+    ) -> Result<Self, NoLaterName> {
         let name = Self::new(now, kind);
         match newest {
             Some(newest) if name.at <= newest.at => newest.later(kind),
-            _ => name,
+            _ => Ok(name),
         }
     }
 
-    /// The name of a run of `kind` one millisecond after this one.
-    pub fn later(&self, kind: RunKind) -> Self {
+    /// The name of a run of `kind` one millisecond after this one. Refused
+    /// where this one holds the last millisecond a timestamp takes.
+    pub fn later(&self, kind: RunKind) -> Result<Self, NoLaterName> {
         let at = self
             .at
             .checked_add(SignedDuration::from_millis(1))
-            .expect("no run begins at the last millisecond a timestamp holds");
-        Self { at, kind }
+            .map_err(|_| NoLaterName {
+                newest: self.clone(),
+            })?;
+        Ok(Self { at, kind })
     }
 
     /// What the run is.
@@ -181,10 +204,11 @@ impl From<RunName> for String {
 /// On the wire:
 ///
 /// ```json
-/// {"run":"20261206-023643-123-apply","kind":"Apply","plan":"plans/web.lusid","selection":["web/nginx"]}
+/// {"run":"20261206-023643-123-apply","kind":"Apply","plan":"plans/web.lusid","selection":["web/nginx"],"change_set":"sha256:9f2c..."}
 /// ```
 ///
-/// Make one through [`RunStart::new`], which takes the kind from the name.
+/// Make one through [`RunStart::new`], or [`RunStart::held_to`] for an apply
+/// held to a change set, each of which takes the kind from the name.
 /// One whose kind is not its name's does not deserialize
 /// ([`RunStartError`]), so no reader holds one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -208,17 +232,40 @@ pub struct RunStart {
     /// it names none, and the run ends as one whose change set was
     /// refused.
     pub selection: Vec<SelectionName>,
+
+    /// The digest of the change set an apply is held to, as
+    /// [`ChangeSet::digest`] gives it, so the record says what the apply
+    /// was approved as. `None` for a preview, a parse, an apply held to no
+    /// change set and one whose change set does not read. A line that has
+    /// no such field names none.
+    pub change_set: Option<String>,
 }
 
 impl RunStart {
     /// What the run `run` says as it begins, over the plan file `plan`
-    /// and the part of it `selection` names.
+    /// and the part of it `selection` names, held to no change set.
     pub fn new(run: RunName, plan: String, selection: Vec<SelectionName>) -> Self {
         Self {
             kind: run.kind(),
             run,
             plan,
             selection,
+            change_set: None,
+        }
+    }
+
+    /// What the apply `run` says as it begins, over the plan file `plan`,
+    /// held to `change_set`: it covers that change set's selection, and
+    /// names the change set by its digest.
+    pub fn held_to(run: RunName, plan: String, change_set: &ChangeSet) -> Self {
+        debug_assert_eq!(
+            run.kind(),
+            RunKind::Apply,
+            "only an apply is held to a change set"
+        );
+        Self {
+            change_set: Some(change_set.digest().to_owned()),
+            ..Self::new(run, plan, change_set.selection().to_vec())
         }
     }
 }
@@ -231,6 +278,8 @@ struct RunStartLine {
     kind: RunKind,
     plan: String,
     selection: Vec<SelectionName>,
+    #[serde(default)]
+    change_set: Option<String>,
 }
 
 /// Why what a line says of its run is refused: the kind it gives is not
@@ -255,6 +304,7 @@ impl TryFrom<RunStartLine> for RunStart {
             kind,
             plan,
             selection,
+            change_set,
         } = line;
         if run.kind() != kind {
             return Err(RunStartError { run, kind });
@@ -264,6 +314,7 @@ impl TryFrom<RunStartLine> for RunStart {
             kind,
             plan,
             selection,
+            change_set,
         })
     }
 }
@@ -353,22 +404,73 @@ mod tests {
         // the clock's.
         let now = at("2026-12-06T02:36:44Z");
         assert_eq!(
-            RunName::after(None, now, RunKind::Parse).to_string(),
+            RunName::after(None, now, RunKind::Parse)
+                .unwrap()
+                .to_string(),
             "20261206-023644-000-parse"
         );
         assert_eq!(
-            RunName::after(Some(&newest), now, RunKind::Parse).to_string(),
+            RunName::after(Some(&newest), now, RunKind::Parse)
+                .unwrap()
+                .to_string(),
             "20261206-023644-000-parse"
         );
 
         // Two runs in one millisecond, and a clock that was set back: the
         // name is one millisecond past the newest.
         for now in ["2026-12-06T02:36:43.1235Z", "2020-01-01T00:00:00Z"] {
-            let name = RunName::after(Some(&newest), at(now), RunKind::Preview);
+            let name = RunName::after(Some(&newest), at(now), RunKind::Preview).unwrap();
 
             assert_eq!(name.to_string(), "20261206-023643-124-preview");
             assert!(name > newest);
         }
+    }
+
+    #[test]
+    fn two_names_of_one_millisecond_and_two_kinds_sort_as_their_texts() {
+        let began = at("2026-12-06T02:36:43.123Z");
+
+        for one in RunKind::ALL {
+            for other in RunKind::ALL {
+                let one = RunName::new(began, one);
+                let other = RunName::new(began, other);
+
+                assert_eq!(
+                    one.cmp(&other),
+                    one.to_string().cmp(&other.to_string()),
+                    "{one} and {other}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn no_name_is_given_after_one_that_holds_the_last_millisecond_a_timestamp_takes() {
+        let last: RunName = "99991230-220000-999-apply"
+            .parse()
+            .expect("the last millisecond is a name's");
+
+        for kind in RunKind::ALL {
+            assert_eq!(
+                last.later(kind),
+                Err(NoLaterName {
+                    newest: last.clone()
+                })
+            );
+            // Whatever the clock says: no name sorts after the newest.
+            for now in [last.at(), at("2026-12-06T02:36:43Z")] {
+                let refusal = RunName::after(Some(&last), now, kind).unwrap_err();
+
+                assert_eq!(refusal.newest, last);
+                assert!(
+                    refusal.to_string().contains("99991230-220000-999-apply"),
+                    "{refusal}"
+                );
+            }
+        }
+        // The millisecond before it still has one after it.
+        let before: RunName = "99991230-220000-998-parse".parse().unwrap();
+        assert_eq!(before.later(RunKind::Apply), Ok(last));
     }
 
     #[test]
@@ -379,9 +481,30 @@ mod tests {
         let start = RunStart::new(run, "plans/web.lusid".to_owned(), selection);
 
         assert_eq!(start.kind, RunKind::Preview);
-        let line = r#"{"run":"20261206-023643-123-preview","kind":"Preview","plan":"plans/web.lusid","selection":["web/nginx"]}"#;
+        let line = r#"{"run":"20261206-023643-123-preview","kind":"Preview","plan":"plans/web.lusid","selection":["web/nginx"],"change_set":null}"#;
         assert_eq!(serde_json::to_string(&start).unwrap(), line);
         assert_eq!(serde_json::from_str::<RunStart>(line).unwrap(), start);
+        // A line written before the field names no change set.
+        let older = r#"{"run":"20261206-023643-123-preview","kind":"Preview","plan":"plans/web.lusid","selection":["web/nginx"]}"#;
+        assert_eq!(serde_json::from_str::<RunStart>(older).unwrap(), start);
+    }
+
+    #[test]
+    fn an_apply_held_to_a_change_set_names_its_selection_and_its_digest() {
+        let run = RunName::new(at("2026-12-06T02:36:43.123Z"), RunKind::Apply);
+        let selection: Vec<SelectionName> = vec!["web/nginx".parse().expect("a path is a name")];
+        let change_set = ChangeSet::of_selection(selection.clone(), Vec::new(), Vec::new());
+
+        let start = RunStart::held_to(run, "plans/web.lusid".to_owned(), &change_set);
+
+        assert_eq!(start.selection, selection);
+        assert_eq!(start.change_set.as_deref(), Some(change_set.digest()));
+        let line = serde_json::to_string(&start).unwrap();
+        assert!(
+            line.ends_with(&format!(r#""change_set":"{}"}}"#, change_set.digest())),
+            "{line}"
+        );
+        assert_eq!(serde_json::from_str::<RunStart>(&line).unwrap(), start);
     }
 
     #[test]

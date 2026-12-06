@@ -22,8 +22,10 @@ sequence number and the time it was written.
   on each line after it, in the order they are written, with none missing.
   The final event carries the highest.
 - `at` is when the worker wrote the line, by its machine's clock: a time
-  in UTC as RFC 3339 writes one, to the millisecond. The first line's is
-  when the run began, and the final event's is when it ended. A clock that
+  in UTC as RFC 3339 writes one, to the millisecond, with three digits
+  after the second always, as `…:43.000Z` on a whole second. A reader
+  takes any number of digits, as a record of an older worker holds
+  fewer. The first line's is when the run began, and the final event's is when it ended. A clock that
   is set back mid-run gives a line an earlier time than the line before
   it: `seq` is the order, never `at`.
 - `event` is one JSON object with one key, the event's name, whose value
@@ -43,9 +45,10 @@ The first line of every stream is the version:
 `version` is [`STREAM_VERSION`](src/lib.rs), a whole number. It goes up by
 one with any change to the wire that a reader of the version before would
 misread or refuse: a new event among them, since the reader refuses an
-event it does not know. The stream may still change between versions of
-lusid: the number says which stream this is, and promises nothing about
-the next.
+event it does not know. A new field of an event leaves the version as it
+is, since the reader skips a field it does not know. The stream may still
+change between versions of lusid: the number says which stream this is,
+and promises nothing about the next.
 
 `lusid` embeds its worker, so the two are always one version. A reader of
 another build checks the first line before it trusts the rest.
@@ -80,11 +83,11 @@ Outline:
    is written before the plan is read, so a plan that does not load still
    has it.
 
-   `RunStarted { run, kind, plan, selection }` - what the run is, on the
-   second line, before the plan is read too:
+   `RunStarted { run, kind, plan, selection, change_set }` - what the run
+   is, on the second line, before the plan is read too:
 
    ```json
-   {"RunStarted":{"run":"20261206-023643-123-apply","kind":"Apply","plan":"plans/web.lusid","selection":["web/nginx"]}}
+   {"RunStarted":{"run":"20261206-023643-123-apply","kind":"Apply","plan":"plans/web.lusid","selection":["web/nginx"],"change_set":"sha256:9f2c..."}}
    ```
 
    - `run` is the run's name, a [`RunName`](src/started.rs): when it
@@ -101,10 +104,17 @@ Outline:
    - `selection` holds the names `--select` gave, as a change set holds
      them, and is empty for a run of the whole plan. An apply held to a
      change set holds that change set's selection.
+   - `change_set` is the digest of the change set an apply is held to, as
+     the change set states it, so a record says what its apply was
+     approved as. It is `null` for a preview, a parse, an apply held to
+     none and an apply whose change set does not read. A line with no
+     such field, as an older worker wrote, names none.
 
-   A run whose record cannot be kept sends no `RunStarted`: its stream is
+   A run whose record cannot be begun sends no `RunStarted`: its stream is
    the version and the final event (5), whose error has the kind
-   `Environment`.
+   `Environment`. A run whose record was begun sends it, whatever became
+   of stdout on the first line, so its record holds it, unless the
+   record's own first write failed.
 1. `ResourceParams { resource_params: PlanTree<ResourceParams> }` - the plan
    tree with typed params filled in.
 

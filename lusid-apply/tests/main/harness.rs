@@ -165,6 +165,43 @@ fn worker_output_at(
     args: &[&str],
     answers: &str,
 ) -> Output {
+    let command = worker_command(dir, root, plan_path, args, Stdio::piped());
+    wait_on(command, answers)
+}
+
+/// Run the built worker over `plan` in `dir`, as [`run_worker`] does, with
+/// a stdout that is a pipe nobody reads, from before its first line. Its
+/// exit code and what it wrote to stderr.
+pub(crate) fn run_with_stdout_unread(
+    dir: &Path,
+    plan: &str,
+    args: &[&str],
+) -> (Option<i32>, String) {
+    let root = dir.join("project");
+    fs::create_dir_all(&root).expect("create the scratch project");
+    let plan_path = root.join("plan.lusid");
+    fs::write(&plan_path, plan).expect("write the plan file");
+    let (reader, writer) = std::io::pipe().expect("make a pipe");
+    drop(reader);
+
+    let command = worker_command(dir, &root, &plan_path, args, writer.into());
+    let output = wait_on(command, "");
+    (
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+/// The built worker with `root` as its `--root` and `plan_path` as its
+/// `--plan`, then `args`, with `stdout` as its stdout, and everything it
+/// writes kept inside `dir`.
+fn worker_command(
+    dir: &Path,
+    root: &Path,
+    plan_path: &Path,
+    args: &[&str],
+    stdout: Stdio,
+) -> Command {
     for name in ["home", "cache", "data", "runtime", "state"] {
         fs::create_dir_all(dir.join(name)).expect("create a scratch directory");
     }
@@ -183,7 +220,7 @@ fn worker_output_at(
         .env("XDG_RUNTIME_DIR", dir.join("runtime"))
         .env("XDG_STATE_HOME", dir.join("state"))
         .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
+        .stdout(stdout)
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     for name in ["PATH", "USER"] {
@@ -191,6 +228,12 @@ fn worker_output_at(
             command.env(name, value);
         }
     }
+    command
+}
+
+/// Start `command`, write `answers` to its stdin and close it, and wait on
+/// it to its end.
+fn wait_on(mut command: Command, answers: &str) -> Output {
     runtime::Builder::new_current_thread()
         .enable_all()
         .build()

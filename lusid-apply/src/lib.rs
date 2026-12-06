@@ -567,7 +567,8 @@ fn gained_on_change(differences: &[Unapproved]) -> Vec<&PlanPath> {
 ///
 /// The run's record is begun first, so that it holds every line. A run
 /// whose record cannot be begun writes its version and its final event to
-/// stdout alone, and reads nothing of the plan.
+/// stdout alone, and reads nothing of the plan. One whose record was begun
+/// writes [`AppUpdate::RunStarted`] second, whatever became of stdout.
 pub async fn apply(options: ApplyOptions) -> Result<(), ApplyError> {
     let root = options.root_path.clone();
     let plan_id = options.plan_id.clone();
@@ -578,12 +579,17 @@ pub async fn apply(options: ApplyOptions) -> Result<(), ApplyError> {
         version: STREAM_VERSION,
     })
     .await;
-    let result = match (opened, begun) {
-        (Ok(()), Ok(begun)) => match emit(AppUpdate::RunStarted(begun.start)).await {
-            Ok(()) => run(options, begun.paths, begun.change_set).await,
-            Err(error) => Err(error),
-        },
-        (Err(error), _) | (Ok(()), Err(error)) => Err(error),
+    let result = match begun {
+        // What the run is goes to its record as the second line, whatever
+        // became of stdout on the first, so every record says it.
+        Ok(begun) => {
+            let started = emit(AppUpdate::RunStarted(begun.start)).await;
+            match opened.and(started) {
+                Ok(()) => run(options, begun.paths, begun.change_set).await,
+                Err(error) => Err(error),
+            }
+        }
+        Err(error) => opened.and(Err(error)),
     };
     let ending = run_ending(&result, &root, &plan_id, read_plan_source);
     let written = emit(AppUpdate::RunEnded(ending)).await;
@@ -610,8 +616,8 @@ struct Begun {
 /// work out what the run says of itself. Nothing of the plan is read.
 ///
 /// An apply held to a change set covers the selection of that change set,
-/// so its file is read here. One that does not read fails the run where it
-/// did before, once the tree of atoms is built.
+/// and names the change set by its digest, so its file is read here. One
+/// that does not read fails the run once the tree of atoms is built.
 async fn begin(options: &ApplyOptions) -> Result<Begun, ApplyError> {
     let paths = Paths::create().map_err(ContextError::from)?;
     let dir = record::records_dir(&paths);
@@ -619,26 +625,27 @@ async fn begin(options: &ApplyOptions) -> Result<Begun, ApplyError> {
         Record::begin(&dir, options.mode.kind(), Timestamp::now(), RECORDS_KEPT).await?;
     STREAM.lock().await.record = Some(record);
 
-    let (selection, change_set) = match &options.mode {
+    let plan = options.plan_id.name();
+    let (start, change_set) = match &options.mode {
         Mode::Apply {
             approval: Approval::Asked { selection } | Approval::Yes { selection },
         }
-        | Mode::Preview { selection } => (selection.clone(), None),
+        | Mode::Preview { selection } => (RunStart::new(name, plan, selection.clone()), None),
         Mode::Apply {
             approval: Approval::ChangeSet { path, .. },
         } => {
             let read = read_change_set(path).await;
-            let selection = match &read {
-                Ok(change_set) => change_set.selection().to_vec(),
-                Err(_) => Vec::new(),
+            let start = match &read {
+                Ok(change_set) => RunStart::held_to(name, plan, change_set),
+                Err(_) => RunStart::new(name, plan, Vec::new()),
             };
-            (selection, Some(read))
+            (start, Some(read))
         }
-        Mode::ParseOnly => (Vec::new(), None),
+        Mode::ParseOnly => (RunStart::new(name, plan, Vec::new()), None),
     };
     Ok(Begun {
         paths,
-        start: RunStart::new(name, options.plan_id.name(), selection),
+        start,
         change_set,
     })
 }
@@ -1717,7 +1724,9 @@ static STREAM: LazyLock<Mutex<Stream>> = LazyLock::new(|| {
 ///
 /// Each of the two is written whatever became of the other, so the final
 /// event of a run that failed on one reaches the other. The record's
-/// failure is returned ahead of stdout's.
+/// failure is returned ahead of stdout's. A record whose write failed takes
+/// no later line ([`Record::write_line`]), so the lines after it, the final
+/// event among them, go to stdout alone.
 ///
 /// The flush is load-bearing: the TUI reads line-by-line with
 /// `AsyncBufRead::lines()`, so buffering would make progress updates
