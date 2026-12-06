@@ -14,7 +14,8 @@ use lusid_store::Store;
 use lusid_system::System;
 
 use crate::{
-    ApplyError, PlanSource, error_ending, read_plan, read_plan_source, secrets_dir_for_mark,
+    ApplyError, HostSource, PlanRead, PlanSource, error_ending, read_plan, read_plan_source,
+    secrets_dir_for_mark,
 };
 
 /// Inputs for [`check`]. `root_path` is the project's directory, absolute
@@ -45,6 +46,30 @@ pub struct Sound {
     pub epochs: usize,
 }
 
+/// What reading a plan reads on the machine it is read on, beyond the
+/// plan's params: the files the plan is made of and the files its items
+/// source. Each is where it is on this machine, spelled one way by its
+/// text.
+///
+/// A way in that stages a copy of the project for its worker reads this
+/// to know which files that copy has to hold.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reads {
+    /// Each plan file read, the plan's own first and then each nested
+    /// plan as it was called. A file called twice is there twice. Every
+    /// one lies in the project.
+    pub plans: Vec<PathBuf>,
+
+    /// Each `host-path` source an item reads, in the order of the items,
+    /// once for each item that names it. A source may lie outside the
+    /// project.
+    pub sources: Vec<HostSource>,
+
+    /// The secrets directory as a file's secret mark spells it: a source
+    /// under it is marked as a secret.
+    pub secrets_dir: PathBuf,
+}
+
 /// Say whether a plan is sound: it loads, its params and its `host-path`
 /// sources validate, its items expand to atoms, atoms of one key agree,
 /// and the epochs order. Nothing is probed.
@@ -53,6 +78,23 @@ pub struct Sound {
 /// for a plan error holds the plan file by its name and the place in it,
 /// and its message.
 pub async fn check(options: CheckOptions) -> Result<Sound, RunError> {
+    let (read, _) = read(options).await?;
+    Ok(Sound {
+        atoms: read.atom_epochs.iter().map(Vec::len).sum(),
+        epochs: read.atom_epochs.len(),
+    })
+}
+
+/// Say what a sound plan reads on this machine: [`Reads`]. The plan is
+/// read as [`check`] reads it, and a plan with a mistake gives the mistake
+/// a check gives.
+pub async fn reads(options: CheckOptions) -> Result<Reads, RunError> {
+    let (_, reads) = read(options).await?;
+    Ok(reads)
+}
+
+/// Read the plan `options` names, for [`check`] and [`reads`].
+async fn read(options: CheckOptions) -> Result<(PlanRead, Reads), RunError> {
     let CheckOptions {
         root_path,
         plan_id,
@@ -75,19 +117,19 @@ pub async fn check(options: CheckOptions) -> Result<Sound, RunError> {
             root_path: &root_path,
             plan_id: plan_id.clone(),
             params_json,
-            guest_mode: false,
             secrets_dir: &secrets_dir,
             system: &system,
         };
-        read_plan(source, &mut store, async |_event| Ok(())).await
+        let read = read_plan(source, &mut store, async |_event| Ok(())).await?;
+        let reads = Reads {
+            plans: store.local_files_read().to_vec(),
+            sources: read.sources.clone(),
+            secrets_dir,
+        };
+        Ok((read, reads))
     };
-    match read.await {
-        Ok(read) => Ok(Sound {
-            atoms: read.atom_epochs.iter().map(Vec::len).sum(),
-            epochs: read.atom_epochs.len(),
-        }),
-        Err(error) => Err(mistake(&error, &root_path, &plan_id)),
-    }
+    read.await
+        .map_err(|error| mistake(&error, &root_path, &plan_id))
 }
 
 /// `error` as a failed run's final event would hold it.
@@ -196,5 +238,80 @@ setup: (params, system) =>
         assert_eq!(key.to_string(), "directory:/scratch");
         let paths: Vec<String> = places.iter().map(|place| place.path.to_string()).collect();
         assert_eq!(paths, ["there", "gone"]);
+    }
+
+    /// A plan file in `plans/` that calls a plan beside its directory and
+    /// sources a file and a directory there.
+    const WEB_PLAN: &str = r#"name: "web"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "../shared/tools.lusid"
+    id: "tools"
+  - module: "@resource/file"
+    id: "motd"
+    params:
+      state: "sourced"
+      source: "../files/motd"
+      path: "/etc/motd"
+  - module: "@resource/directory"
+    id: "site"
+    params:
+      state: "sourced"
+      source: "./site"
+      path: "/srv/site"
+"#;
+
+    /// A nested plan with no item: it is read all the same.
+    const TOOLS_PLAN: &str = r#"name: "tools"
+version: "0.1.0"
+
+setup: (params, system) => []
+"#;
+
+    #[tokio::test]
+    async fn the_reads_of_a_plan_are_each_plan_file_and_each_host_path_source_it_names() {
+        let dir = tempfile::TempDir::new().expect("create the scratch project");
+        let root = dir.path();
+        for directory in ["plans/site", "shared", "files"] {
+            std::fs::create_dir_all(root.join(directory)).expect("make the directory");
+        }
+        std::fs::write(root.join("plans/web.lusid"), WEB_PLAN).expect("write the plan file");
+        std::fs::write(root.join("shared/tools.lusid"), TOOLS_PLAN).expect("write the nested plan");
+        std::fs::write(root.join("files/motd"), "hello\n").expect("write the source");
+
+        let read = reads(CheckOptions {
+            plan_id: PlanId::Path(PathBuf::from("plans/web.lusid")),
+            ..options(root)
+        })
+        .await
+        .expect("the plan is sound");
+
+        assert_eq!(
+            read,
+            Reads {
+                plans: vec![
+                    root.join("plans/web.lusid"),
+                    root.join("shared/tools.lusid")
+                ],
+                sources: vec![
+                    HostSource::File(root.join("files/motd")),
+                    HostSource::Directory(root.join("plans/site")),
+                ],
+                secrets_dir: root.join("secrets"),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn the_reads_of_a_plan_with_a_mistake_are_the_mistake_a_check_gives() {
+        let dir = tempfile::TempDir::new().expect("create the scratch plan directory");
+        std::fs::write(dir.path().join("plan.lusid"), "setup: =>").expect("write the plan file");
+
+        let read = reads(options(dir.path())).await;
+        let checked = check(options(dir.path())).await;
+
+        assert!(read.is_err(), "the plan has a mistake");
+        assert_eq!(read.err(), checked.err());
     }
 }

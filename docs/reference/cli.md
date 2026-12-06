@@ -123,7 +123,14 @@ With `--json`, stdout is one JSON object on one line, and nothing else:
 
 `check` exits `0` where every plan it checked is sound, and `1` where one has a mistake, with the machines named on stderr. It exits `1` with nothing on stdout where it checked nothing: a config that does not load, a machine `lusid.toml` does not hold, a project that declares no machine.
 
-A check reads the project where it is. A run in a dev VM or over SSH reads a copy of the plan file's directory alone, so a nested plan or a `host-path` source outside that directory is sound in a check and missing in that run. Such a run of a machine that has secrets also refuses a relative `host-path` among the machine's `params`, which a check takes.
+A check reads the project where it is. A run in a dev VM or over SSH reads a copy of it that lusid stages on the machine, and what the copy holds is read off the plan as a check reads it: the plan file's directory, and every nested plan and `host-path` source of the project outside that directory, each at its place in the project. So such a run finds the files a check found, a relative `host-path` among the machine's `params` included, but for four things that are sound in a check and missing in that run:
+
+- A `host-path` source outside the project. The staged project has no place for it.
+- A `host-path` source under the secrets directory, where no directory that is staged whole holds it. A run that is handed staged secrets is told a secrets directory outside the staged project, so a copy there would not be marked as a secret on the machine, and none is made. A secret reaches a machine through [`@resource/secret`](./resources.md#resourcesecret).
+- A file reached through a symlink inside a directory that is staged whole, the plan file's directory or a directory source. The copy of a directory leaves out every symlink in it.
+- A file the plan reads only on the machine. The copy is worked out for the `system` the machine's entry declares, and the run reads its `system` off the machine. Where the plan picks a nested plan or a source by a fact the two differ on, the run asks for a file that was not staged.
+
+A plan a check calls a mistake is staged as its plan file's directory alone, and its run reads the plan on the machine and says what it finds there.
 
 ## `preview <machine>` and `apply <machine>`
 
@@ -304,7 +311,7 @@ lusid --config ./lusid.toml preview my-server --dev
 
 A preview reaches its machine as an `apply` of it does, and starts the worker there in its preview mode, `lusid-apply --preview`. The worker probes every atom of every epoch and computes each change, or with [`--select`](#selecting-a-part-of-a-plan) every atom of a part of the plan. It asks nothing and runs no operation, so a preview takes no `--yes` and needs no terminal. Its last word is the change set: for every atom whether it would change, or that the preview could not know, each `on_change` handler that would fire, and a digest of what it holds. See [Epochs](../concepts/dependencies.md#epochs) for what a preview predicts.
 
-- Reaching the machine writes lusid's own files, as for an apply. With `--dev` it boots the machine's VM where it is not running. Over SSH it stages the plan directory and the plan's secrets in `/var/lib/lusid/stage`, puts the worker at `/var/lib/lusid/lusid-apply`, and clears the secrets afterwards. The table under [Tools](#tools) has each way in full.
+- Reaching the machine writes lusid's own files, as for an apply. With `--dev` it boots the machine's VM where it is not running. Over SSH it stages the plan directory, what the plan reads of the project outside it and the plan's secrets in `/var/lib/lusid/stage`, puts the worker at `/var/lib/lusid/lusid-apply`, and clears the secrets afterwards. The table under [Tools](#tools) has each way in full.
 - A probe reads the machine, with one exception a preview cannot rule out: the probe of a `@resource/command` atom runs the command its plan gives as `is_installed`. The probe of an atom with `sudo: true` runs under `sudo -n`.
 
 For a person on a terminal, a preview draws the terminal UI. Once the change set is in, the screen holds the whole preview:
@@ -653,8 +660,8 @@ The machine is reached as its entry says, as for [`preview <machine>`](#preview-
 | Way in | What it does |
 | --- | --- |
 | This machine, for an entry with no `remote` | Runs the worker on this machine, and writes the worker into lusid's cache directory here. The machine named must be this one, by its hostname. |
-| The dev VM, with `dev` | Boots the machine's VM where it is not running, as [`--dev`](#--dev) does, and makes it first where there is none. The VM is left running. Copies into it the worker, the plan directory, and the plan's secrets where it has any, with the VM's own key, which reads them. All of these stay there. |
-| Over SSH, for an entry with a `remote` | Connects to the machine over SSH and stages lusid's own files under `/var/lib/lusid` there, which is root's, with `sudo -n` for a user other than root: the plan directory, and the plan's secrets where it has any, in `/var/lib/lusid/stage`, the SSH user's alone, and the worker, root's, at `/var/lib/lusid/lusid-apply`. The secrets are cleared afterwards, and the worker and the plan directory stay. A host key seen for the first time is added to `~/.ssh/known_hosts` here. |
+| The dev VM, with `dev` | Boots the machine's VM where it is not running, as [`--dev`](#--dev) does, and makes it first where there is none. The VM is left running. Copies into it the worker, the plan directory, what the plan reads of the project outside that directory, and the plan's secrets where it has any, with the VM's own key, which reads them. All of these stay there. |
+| Over SSH, for an entry with a `remote` | Connects to the machine over SSH and stages lusid's own files under `/var/lib/lusid` there, which is root's, with `sudo -n` for a user other than root: the plan directory, what the plan reads of the project outside that directory, and the plan's secrets where it has any, in `/var/lib/lusid/stage`, the SSH user's alone, and the worker, root's, at `/var/lib/lusid/lusid-apply`. The secrets are cleared afterwards, and the worker and what was staged of the project stay. A host key seen for the first time is added to `~/.ssh/known_hosts` here. |
 
 A run that did not succeed is a tool error. The tool reads how the run ended from the stream's final event and from how the worker exited, and returns the tree only where both say the run succeeded. A plan error's text holds the plan file, the line and the column where the error has a place in the file, then the message, then how the worker exited:
 

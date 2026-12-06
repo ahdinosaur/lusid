@@ -30,9 +30,12 @@ pub trait SubStore {
 }
 
 /// Multiplexed store: dispatches a [`StoreItemId`] to the right backend.
+/// It keeps which local files it read, so that whoever read a plan through
+/// it can say which files the plan is made of.
 #[derive(Debug, Clone)]
 pub struct Store {
     local_file_store: LocalFileStore,
+    local_files_read: Vec<PathBuf>,
 }
 
 /// Tagged identifier for a store item - picks which backend handles the read.
@@ -51,17 +54,25 @@ impl Store {
     pub fn new(cache_dir: &Path) -> Self {
         Self {
             local_file_store: LocalFileStore::new(cache_dir.join("files")),
+            local_files_read: Vec::new(),
         }
     }
 
     pub async fn read(&mut self, id: &StoreItemId) -> Result<Vec<u8>, StoreError> {
         match id {
-            StoreItemId::LocalFile(id) => self
-                .local_file_store
-                .read(id)
-                .await
-                .map_err(StoreError::from),
+            StoreItemId::LocalFile(id) => {
+                let bytes = self.local_file_store.read(id).await?;
+                self.local_files_read.push(id.clone());
+                Ok(bytes)
+            }
         }
+    }
+
+    /// Each local file this store read, in the order of the reads, as the
+    /// read named it. A file read twice is there twice, and a read that
+    /// failed is not there.
+    pub fn local_files_read(&self) -> &[PathBuf] {
+        &self.local_files_read
     }
 }
 
@@ -79,5 +90,26 @@ impl SubStore for LocalFileStore {
 
     async fn read(&mut self, id: &Self::ItemId) -> Result<Vec<u8>, Self::Error> {
         tokio::fs::read(id).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_store_keeps_each_local_file_it_read_and_none_whose_read_failed() {
+        let dir = tempfile::TempDir::new().expect("create the scratch directory");
+        let there = dir.path().join("there.lusid");
+        let missing = dir.path().join("missing.lusid");
+        std::fs::write(&there, "plan").expect("write the file");
+        let mut store = Store::new(&dir.path().join("cache"));
+
+        let read = store.read(&StoreItemId::LocalFile(there.clone())).await;
+        let failed = store.read(&StoreItemId::LocalFile(missing)).await;
+
+        assert_eq!(read.expect("the file is there"), b"plan");
+        assert!(failed.is_err());
+        assert_eq!(store.local_files_read(), [there]);
     }
 }

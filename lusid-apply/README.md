@@ -42,6 +42,7 @@ A preview applies nothing, so a probe must write nothing a plan manages. One pro
 - **No secret is read.** A file sourced from under the secrets directory is marked as one, as in a run.
 - **What it returns.** For a sound plan, how many atoms it reads to and in how many epochs. For a mistake, the error as a failed run's final event holds it, a plan error with its file's name and its place: the same mapping, `error_ending` in `src/lib.rs`.
 - **One road.** A run and a check read a plan through one function, `read_plan` in `src/lib.rs`. A run hands it `emit`, so each event of the plan goes on the stream, and a check drops them.
+- **What the plan reads.** `lusid_apply::reads` reads a plan as `check` does and returns the files it read: each plan file, the plan's own and every nested one, and each `host-path` source an item names, as a file or as a directory. `lusid` calls it before a run in a dev VM or over SSH, to stage those files for the worker. A plan with a mistake gives the mistake a check gives.
 
 ## A selection
 
@@ -89,7 +90,7 @@ A plan that was edited after its preview and still holds the same atoms is told 
 
 ## A plan file's name
 
-The worker names a plan file by its location within `--root`, as `plans/web.lusid`, with no `.` and no `..` in it. The name is what a plan error's `file`, a key conflict's places and the `plan_id` in each id of the tree hold. It is the same on every machine and by every way in, since `lusid` hands every worker the project's directory on the worker's own machine: the directory that holds `lusid.toml` on a local run, and on a dev or a remote run the directory it staged the plan's directory into, at the plan's own place in the project. The worker follows no symlink to find the name, and makes neither path canonical.
+The worker names a plan file by its location within `--root`, as `plans/web.lusid`, with no `.` and no `..` in it. The name is what a plan error's `file`, a key conflict's places and the `plan_id` in each id of the tree hold. It is the same on every machine and by every way in, since `lusid` hands every worker the project's directory on the worker's own machine: the directory that holds `lusid.toml` on a local run, and on a dev or a remote run the directory it staged the plan's files into, each at its own place in the project. The worker follows no symlink to find the name, and makes neither path canonical.
 
 - A nested plan is named the same way: its `module` string resolved against the name of the file that calls it, by its text. `PlanId::join` in `plan/src/id.rs` does it.
 - Each `.` is dropped and each `..` taken out with the part before it, by the text alone (`resolve_by_text` in `params/src/spelling.rs`). A `..` that follows a symlink is refused, since the text and the disk part ways there: a plan error at the `module`.

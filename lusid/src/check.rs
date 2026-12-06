@@ -35,6 +35,29 @@ pub(crate) fn declared_system(machine: &Machine) -> System {
     }
 }
 
+/// What a read of the plan of `entry` is handed, in the project at `root`
+/// whose secrets are in `secrets_dir`: the entry's plan file and params,
+/// and as `system` what the entry declares. A check reads the plan with
+/// it, and so does the read of what a run stages (`stage::read_beside`).
+pub(crate) fn check_options(
+    root: &Path,
+    entry: &MachineConfig,
+    secrets_dir: &Path,
+) -> Result<CheckOptions, serde_json::Error> {
+    let MachineConfig {
+        machine,
+        plan,
+        params,
+    } = entry;
+    Ok(CheckOptions {
+        root_path: root.to_path_buf(),
+        plan_id: plan.clone(),
+        params_json: params.as_ref().map(serde_json::to_string).transpose()?,
+        secrets_dir: Some(secrets_dir.to_path_buf()),
+        system: declared_system(machine),
+    })
+}
+
 /// One machine's plan, checked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Checked {
@@ -60,25 +83,12 @@ pub(crate) async fn check_machine(
     entry: MachineConfig,
     secrets_dir: &Path,
 ) -> Result<Checked, AppError> {
-    let MachineConfig {
-        machine,
-        plan,
-        params,
-    } = entry;
-    let system = declared_system(&machine);
-    let params_json = params.as_ref().map(serde_json::to_string).transpose()?;
-    let name = plan.name();
-    let result = lusid_apply::check(CheckOptions {
-        root_path: config.root().to_path_buf(),
-        plan_id: plan,
-        params_json,
-        secrets_dir: Some(secrets_dir.to_path_buf()),
-        system: system.clone(),
-    })
-    .await;
+    let options = check_options(config.root(), &entry, secrets_dir)?;
+    let system = options.system.clone();
+    let result = lusid_apply::check(options).await;
     Ok(Checked {
         id,
-        plan: name,
+        plan: entry.plan.name(),
         system,
         result,
     })

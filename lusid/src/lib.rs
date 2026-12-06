@@ -42,6 +42,7 @@ mod embedded;
 mod leave;
 mod mcp;
 mod reach;
+mod stage;
 #[cfg(test)]
 mod test_stream;
 mod tui;
@@ -597,6 +598,12 @@ pub enum AppError {
         #[source]
         source: std::io::Error,
     },
+
+    /// The read of a plan for what its run stages did not come back: the
+    /// thread it ran on panicked. That is a fault of lusid's, and no
+    /// mistake of the plan.
+    #[error("failed to read the plan for what its run stages: {0}")]
+    ReadBeside(#[source] tokio::task::JoinError),
 }
 
 /// The code `lusid` exits with where an apply's change set was not applied
@@ -1200,6 +1207,8 @@ where
     let job = Job {
         root: config.root(),
         plan,
+        // The worker reads the project where it stands.
+        beside: Vec::new(),
         log: &config.log,
         params: params.as_ref(),
         mode,
@@ -1398,10 +1407,11 @@ where
 const REMOTE_ROOT: &str = "/var/lib/lusid";
 
 /// The directory a run over SSH stages into, the SSH user's alone. Holds
-/// the plan's directory at its place in the project under `project`, the
-/// re-encrypted secrets under `secrets` while a run holds them, the change
-/// set of an apply held to one, and for a user other than root the worker
-/// before root installs it.
+/// what the run stages of the project under `project`, each file at its
+/// place in the project ([`Job::staged`]), the re-encrypted secrets under
+/// `secrets` while a run holds them, the change set of an apply held to
+/// one, and for a user other than root the worker before root installs
+/// it.
 const REMOTE_STAGE: &str = "/var/lib/lusid/stage";
 
 /// The project's secrets as one run forwards them: a future that
@@ -1451,11 +1461,13 @@ async fn run_remote<Out>(
 where
     Out: AsyncWrite + Unpin,
 {
+    let entry = config.get_machine(&machine_id)?;
+    let beside = stage::read_beside(config.root(), &entry, &secrets_dir, &mode).await?;
     let MachineConfig {
         plan,
         machine,
         params,
-    } = config.get_machine(&machine_id)?;
+    } = entry;
     let remote = machine
         .remote
         .as_ref()
@@ -1470,6 +1482,7 @@ where
     let job = Job {
         root: config.root(),
         plan,
+        beside,
         log: &config.log,
         params: params.as_ref(),
         mode,
@@ -1514,8 +1527,9 @@ fn ends_with_its_session(ended: Result<(), AppError>) -> Result<(), AppError> {
 
 /// The `remote` way in: the worker runs on the target itself, over SSH. It
 /// stages under [`REMOTE_STAGE`] the secrets re-encrypted for the target,
-/// the plan's directory at its place in a project directory there and the
-/// change set of an apply held to one, and puts the worker in
+/// the plan's directory and what the plan reads of the project beside it,
+/// each at its place in a project directory there ([`Job::staged`]), and
+/// the change set of an apply held to one, and puts the worker in
 /// [`REMOTE_ROOT`]. It gives back those secrets, that change set and the
 /// session.
 ///
@@ -1641,14 +1655,11 @@ impl<S: Session> Way for RemoteWay<'_, S> {
         }
         self.secrets_staged = forward_secrets;
 
-        // 5. Upload plan dir, to its place in the project.
-        let (local, staged) = self.job.staged_plan_dir(&guest_project);
-        self.session
-            .put(SshVolume::DirPath {
-                local,
-                remote: staged,
-            })
-            .await?;
+        // 5. Upload the plan's directory, and what the plan reads of the
+        //    project beside it, each to its place in the project.
+        for volume in self.job.staged(&guest_project) {
+            self.session.put(volume).await?;
+        }
 
         // 6. Upload the change set of an apply held to one, as the last step
         //    that can fail before the worker's start: a run that fails
@@ -2091,13 +2102,15 @@ async fn run_dev<Out>(
 where
     Out: AsyncWrite + Unpin,
 {
+    let root = config.root();
+    let entry = config.get_machine(&machine_id)?;
+    let beside = stage::read_beside(root, &entry, &secrets_dir, &mode).await?;
     let MachineConfig {
         plan,
         machine,
         params,
-    } = config.get_machine(&machine_id)?;
+    } = entry;
 
-    let root = config.root();
     let mut ctx = Context::create(root).map_err(AppError::DevContext)?;
     let worker = embedded::embedded_lusid_apply(machine.arch)?;
 
@@ -2127,6 +2140,7 @@ where
     let job = Job {
         root,
         plan,
+        beside,
         log: &config.log,
         params: params.as_ref(),
         mode,
@@ -2151,12 +2165,13 @@ where
 
 /// The `dev` way in, from the point where the machine's VM is up: the
 /// worker runs in the VM, over SSH. It stages in the home of the VM's user
-/// the worker, the plan's directory at its place in a project directory
-/// there, the change set of an apply held to
-/// one and, where the project has secrets for the machine, the VM's own
-/// key and the secrets re-encrypted for it. It gives back the session
-/// alone: the VM is the operator's own, and keeps what was staged. For a
-/// read of the records it puts the worker and stages nothing else.
+/// the worker, the plan's directory and what the plan reads of the project
+/// beside it, each at its place in a project directory there
+/// ([`Job::staged`]), the change set of an apply held to one and, where
+/// the project has secrets for the machine, the VM's own key and the
+/// secrets re-encrypted for it. It gives back the session alone: the VM is
+/// the operator's own, and keeps what was staged. For a read of the
+/// records it puts the worker and stages nothing else.
 struct DevWay<'a, S> {
     session: S,
 
@@ -2198,8 +2213,7 @@ impl<S: Session> Way for DevWay<'_, S> {
             return self.session.start(&command).await;
         }
 
-        let (local, remote) = self.job.staged_plan_dir(&guest_project);
-        let mut volumes = vec![SshVolume::DirPath { local, remote }];
+        let mut volumes = self.job.staged(&guest_project);
 
         let mut change_set = None;
         if let Some(bytes) = self.job.change_set_file()? {
@@ -2311,8 +2325,8 @@ mod tests {
     use lusid_plan::PlanId;
 
     use super::*;
-    use crate::reach::WorkerCommand;
     use crate::reach::stand_in::StandIn;
+    use crate::reach::{Beside, WorkerCommand};
     use crate::test_stream::{SUCCEEDED_LINE, clean_stream, version_line};
     use crate::worker::{WorkerEnd, WorkerFailure};
 
@@ -2626,6 +2640,7 @@ mod tests {
         Job {
             root: Path::new("/project"),
             plan: PlanId::Path(PathBuf::from("plans/web.lusid")),
+            beside: Vec::new(),
             log: "info",
             params: None,
             mode: Mode::Apply {
@@ -3104,6 +3119,214 @@ mod tests {
                 "close",
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn the_dev_and_the_remote_way_put_what_a_plan_reads_beside_its_directory_at_its_place_after_that_directory()
+     {
+        let staged = |job: Job<'static>| Job {
+            beside: vec![
+                Beside::File(PathBuf::from("shared/tools.lusid")),
+                Beside::Directory(PathBuf::from("site")),
+            ],
+            mode: Mode::Parse,
+            ..job
+        };
+        let puts = |steps: Vec<String>| -> Vec<String> {
+            let of_the_project = |step: &String| step.starts_with("put the ");
+            steps.into_iter().filter(of_the_project).collect()
+        };
+
+        let session = clean_session(Some(0));
+        let steps = session.steps();
+        let remote = remote_as("root");
+        let way = remote_way(session, staged(job()), &remote, Vec::new());
+        run_within_budget(way, "parse web").await.unwrap();
+        assert_eq!(
+            puts(steps.taken()),
+            [
+                "put the directory /project/plans at /var/lib/lusid/stage/project/plans",
+                "put the file /project/shared/tools.lusid \
+                 at /var/lib/lusid/stage/project/shared/tools.lusid",
+                "put the directory /project/site at /var/lib/lusid/stage/project/site",
+            ]
+        );
+
+        let session = clean_session(Some(0));
+        let steps = session.steps();
+        let way = dev_way(session, staged(job()), None);
+        run_within_budget(way, "parse web --dev").await.unwrap();
+        assert_eq!(
+            puts(steps.taken()),
+            [
+                "put the directory /project/plans at /home/debian/project/plans",
+                "put the file /project/shared/tools.lusid \
+                 at /home/debian/project/shared/tools.lusid",
+                "put the directory /project/site at /home/debian/project/site",
+            ]
+        );
+    }
+
+    /// A project on this machine's disk that holds each file of `files`,
+    /// by its place in the project and with its text.
+    fn scratch_project(files: &[(&str, &str)]) -> tempfile::TempDir {
+        let dir = tempfile::TempDir::new().expect("create the scratch project");
+        for (place, text) in files {
+            let path = dir.path().join(place);
+            let parent = path.parent().expect("a file's place has a parent");
+            std::fs::create_dir_all(parent).expect("make the file's directory");
+            std::fs::write(path, text).expect("write the file");
+        }
+        dir
+    }
+
+    /// The entry of a machine that is not this one, reached over SSH,
+    /// whose plan file is `plans/web.lusid` and whose `params` are
+    /// `params`.
+    fn web_entry(params: Option<toml::Value>) -> MachineConfig {
+        let machine = toml::from_str(
+            r#"
+hostname = "web-a"
+arch = "x86-64"
+os = { type = "linux", linux = "debian", debian = 13 }
+remote = { host = "web-a.lan" }
+"#,
+        )
+        .expect("the test's entry is one");
+        MachineConfig {
+            machine,
+            plan: PlanId::Path(PathBuf::from("plans/web.lusid")),
+            params,
+        }
+    }
+
+    /// Hold that the plan of `entry` in `project` is sound in a check, and
+    /// that a run staged by the remote way and one staged by the dev way
+    /// each read it to the same: the copy of the project a way puts on its
+    /// machine reads as the project does here. Each way is handed what the
+    /// plan reads beside its plan file's directory, as [`run_remote`] and
+    /// [`run_dev`] hand it, and its stand-in copies what it puts onto a
+    /// disk of its own.
+    async fn a_staged_run_reads_what_a_check_calls_sound(project: &Path, entry: MachineConfig) {
+        let read_at = async |root: &Path| {
+            let options = check::check_options(root, &entry, &root.join("secrets")).unwrap();
+            lusid_apply::check(options).await
+        };
+        let checked = read_at(project).await;
+        assert!(checked.is_ok(), "a check calls the plan sound: {checked:?}");
+
+        let remote = remote_as("root");
+        let ways = [
+            ("parse web", "var/lib/lusid/stage/project"),
+            ("parse web --dev", "home/debian/project"),
+        ];
+        for (label, staged_project) in ways {
+            let disk = tempfile::TempDir::new().expect("create the stand-in disk");
+            let session = clean_session(Some(0)).onto(disk.path());
+            let beside =
+                stage::read_beside(project, &entry, &project.join("secrets"), &Mode::Parse)
+                    .await
+                    .unwrap();
+            let job = Job {
+                root: project,
+                plan: entry.plan.clone(),
+                beside,
+                params: entry.params.as_ref(),
+                mode: Mode::Parse,
+                ..job()
+            };
+            if label.ends_with("--dev") {
+                run_within_budget(dev_way(session, job, None), label).await
+            } else {
+                run_within_budget(remote_way(session, job, &remote, Vec::new()), label).await
+            }
+            .unwrap();
+
+            let staged = read_at(&disk.path().join(staged_project)).await;
+            assert_eq!(staged, checked, "what a run staged by `{label}` reads");
+        }
+    }
+
+    /// A plan with one item, which a plan file in another directory calls.
+    const TOOLS_PLAN: &str = r#"name: "tools"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/directory"
+    id: "tools"
+    params:
+      state: "present"
+      path: "/opt/tools"
+"#;
+
+    #[tokio::test]
+    async fn a_nested_plan_outside_the_plan_file_s_directory_is_read_by_a_staged_run() {
+        let web = r#"name: "web"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "../shared/tools.lusid"
+    id: "tools"
+"#;
+        let project =
+            scratch_project(&[("plans/web.lusid", web), ("shared/tools.lusid", TOOLS_PLAN)]);
+
+        a_staged_run_reads_what_a_check_calls_sound(project.path(), web_entry(None)).await;
+    }
+
+    #[tokio::test]
+    async fn a_host_path_source_outside_the_plan_file_s_directory_is_read_by_a_staged_run() {
+        let web = r#"name: "web"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/file"
+    id: "motd"
+    params:
+      state: "sourced"
+      source: "../files/motd"
+      path: "/etc/motd"
+  - module: "@resource/directory"
+    id: "site"
+    params:
+      state: "sourced"
+      source: "../site"
+      path: "/srv/site"
+"#;
+        let project = scratch_project(&[
+            ("plans/web.lusid", web),
+            ("files/motd", "hello\n"),
+            ("site/index.html", "<p>hello</p>\n"),
+        ]);
+
+        a_staged_run_reads_what_a_check_calls_sound(project.path(), web_entry(None)).await;
+    }
+
+    /// A relative `host-path` among a machine's `params` is read against
+    /// the project's directory, by a check and by a staged run alike: the
+    /// file is staged at its place in the project.
+    #[tokio::test]
+    async fn a_relative_host_path_among_a_machine_s_params_is_taken_alike_by_a_check_and_by_a_staged_run()
+     {
+        let web = r#"name: "web"
+version: "0.1.0"
+
+params:
+  motd:
+    type: "host-path"
+
+setup: (params, system) =>
+  - module: "@resource/file"
+    id: "motd"
+    params:
+      state: "sourced"
+      source: params.motd
+      path: "/etc/motd"
+"#;
+        let project = scratch_project(&[("plans/web.lusid", web), ("files/motd", "hello\n")]);
+        let params: toml::Value = toml::from_str(r#"motd = "./files/motd""#).unwrap();
+
+        a_staged_run_reads_what_a_check_calls_sound(project.path(), web_entry(Some(params))).await;
     }
 
     #[tokio::test]

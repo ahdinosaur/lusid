@@ -795,9 +795,64 @@ pub enum HostPathValidationError {
     Fs(#[from] FsError),
 }
 
+/// A `host-path` source a resource reads on the machine its plan is read
+/// on: where it is there, spelled one way, and whether it is read as a file
+/// or as a directory.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum HostSource {
+    /// A regular file, or a symlink that leads to one.
+    File(PathBuf),
+
+    /// A directory, read with all that it holds.
+    Directory(PathBuf),
+}
+
+impl HostSource {
+    /// Where the source is.
+    pub fn path(&self) -> &Path {
+        match self {
+            HostSource::File(path) | HostSource::Directory(path) => path,
+        }
+    }
+}
+
 impl ResourceParams {
+    /// Each `host-path` source these params read, in the order
+    /// [`validate_host_paths`](Self::validate_host_paths) checks them, and
+    /// as the kind it checks each as. A way in that stages a copy of the
+    /// project reads this to know which files a plan needs there, so a
+    /// source that is validated and not listed here is one a staged run
+    /// does not find.
+    pub fn host_sources(&self) -> Vec<HostSource> {
+        let file = |path: &FilePath| HostSource::File(path.as_path().to_path_buf());
+        let directory = |path: &FilePath| HostSource::Directory(path.as_path().to_path_buf());
+        match self {
+            ResourceParams::File(FileParams::Sourced { source, .. })
+            | ResourceParams::File(FileParams::Linked { source, .. }) => vec![file(source)],
+            ResourceParams::Directory(DirectoryParams::Sourced { source, .. })
+            | ResourceParams::Directory(DirectoryParams::Linked { source, .. }) => {
+                vec![directory(source)]
+            }
+            ResourceParams::PodmanCompose(PodmanComposeParams::Present {
+                files,
+                working_dir,
+                env_file,
+                ..
+            }) => files
+                .iter()
+                .map(file)
+                .chain([directory(working_dir)])
+                .chain(env_file.iter().map(file))
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
     /// Validate that any `host-path` source referenced by this params variant
     /// exists on the operator's filesystem with the expected type.
+    ///
+    /// A source checked here is listed by [`host_sources`](Self::host_sources):
+    /// a new one goes in both.
     ///
     /// `@resource/file` `state: "sourced"` and `state: "linked"` both require
     /// `source` to be a regular file (or a symlink that resolves to one).
@@ -1468,6 +1523,67 @@ mod tests {
             err,
             HostPathValidationError::ComposeWorkingDirNotDirectory { .. }
         ));
+    }
+
+    // -- host sources ---------------------------------------------------
+
+    /// Each source `validate_host_paths` checks is one `host_sources`
+    /// lists, as the kind it is checked as.
+    #[test]
+    fn the_host_sources_of_params_are_each_source_they_validate_as_a_file_or_a_directory() {
+        let path = |path: &str| FilePath::new(path);
+        let file = |path: &str| HostSource::File(PathBuf::from(path));
+        let directory = |path: &str| HostSource::Directory(PathBuf::from(path));
+
+        assert_eq!(
+            file_sourced(path("/project/motd")).host_sources(),
+            [file("/project/motd")]
+        );
+        assert_eq!(
+            file_linked(path("/project/motd")).host_sources(),
+            [file("/project/motd")]
+        );
+        assert_eq!(
+            directory_sourced(path("/project/site")).host_sources(),
+            [directory("/project/site")]
+        );
+        assert_eq!(
+            directory_linked(path("/project/site")).host_sources(),
+            [directory("/project/site")]
+        );
+        let compose = compose_params(
+            vec![
+                path("/project/app/compose.yaml"),
+                path("/project/extra.yaml"),
+            ],
+            vec![empty_span(), empty_span()],
+            path("/project/app"),
+            Some(path("/project/app.env")),
+            Some(empty_span()),
+        );
+        assert_eq!(
+            compose.host_sources(),
+            [
+                file("/project/app/compose.yaml"),
+                file("/project/extra.yaml"),
+                directory("/project/app"),
+                file("/project/app.env"),
+            ]
+        );
+    }
+
+    #[test]
+    fn params_that_read_no_host_path_have_no_host_source() {
+        let present = ResourceParams::Directory(DirectoryParams::Present {
+            path: FilePath::new("/srv/site"),
+            mode: None,
+            user: None,
+            group: None,
+            keep_only: None,
+            sudo: false,
+        });
+
+        assert_eq!(present.host_sources(), []);
     }
 }
 

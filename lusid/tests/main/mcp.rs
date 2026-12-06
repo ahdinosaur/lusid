@@ -657,6 +657,7 @@ fn each_tool_that_reaches_a_machine_says_what_that_does_each_way() {
             "In the dev VM, it boots the machine's VM where it is not running, \
              as `lusid preview <machine> --dev` does, \
              and copies into it the worker, the plan directory, \
+             what the plan reads of the project outside that directory, \
              and the plan's secrets where it has any, which stay there. \
              The secrets go with the VM's own key, which reads them. \
              A VM that does not exist yet is made first, from a cloud image lusid downloads, \
@@ -664,8 +665,10 @@ fn each_tool_that_reaches_a_machine_says_what_that_does_each_way() {
             // Over SSH.
             "Over SSH, it connects to the machine and stages lusid's own files \
              under /var/lib/lusid there, with sudo for a user other than root: \
-             the worker, the plan directory, and the plan's secrets where it has any. \
-             The secrets are cleared afterwards, and the worker and the plan directory stay.",
+             the worker, the plan directory, what the plan reads of the project \
+             outside that directory, and the plan's secrets where it has any. \
+             The secrets are cleared afterwards, and the worker and what was staged \
+             of the project stay.",
         ];
         for sentence in says {
             assert!(

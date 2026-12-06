@@ -47,8 +47,10 @@ use lusid_plan::{
     PlanNameError, PlanNodeId, PlanPath, PlanTree, Selected, SelectionName, SubItemScope,
     map_plan_subitems, merge_atoms, plan, select,
 };
+pub use lusid_resource::HostSource;
 use lusid_resource::{
-    AtomKey, HostPathValidationError, Resource, ResourcePrepareError, ResourceStateError,
+    AtomKey, HostPathValidationError, Resource, ResourceParams, ResourcePrepareError,
+    ResourceStateError,
 };
 use lusid_secrets::{LoadError, Redactor, Secrets};
 use lusid_store::Store;
@@ -63,7 +65,7 @@ use tracing::{debug, info, warn};
 
 use crate::approval::Approved;
 pub use crate::approval::OtherPlan;
-pub use crate::check::{CheckOptions, Sound, check};
+pub use crate::check::{CheckOptions, Reads, Sound, check, reads};
 pub use crate::read::{Read, ReadError, read_records};
 use crate::record::Record;
 pub use crate::record::{RECORDS_KEPT, RecordError};
@@ -83,8 +85,8 @@ mod run;
 ///
 /// On the operator's machine the project's directory is the one that holds
 /// `lusid.toml`. On a dev or a remote target it is where `lusid` staged the
-/// plan's directory, at its place in the project, so a plan file has the
-/// same name there.
+/// plan's directory and what the plan reads of the project beside it, each
+/// at its place in the project, so a plan file has the same name there.
 ///
 /// Secrets: if `identity_path` is `Some`, `lusid-apply` loads that SSH
 /// identity, reads `lusid-secrets.toml` from `secrets_dir` (defaulting to
@@ -975,12 +977,12 @@ async fn run(
         atoms,
         requires,
         atom_epochs,
+        sources: _,
     } = read_plan(
         PlanSource {
             root_path: &root_path,
             plan_id,
             params_json,
-            guest_mode,
             secrets_dir: &secrets_dir_for_mark,
             system: &system,
         },
@@ -1143,11 +1145,6 @@ struct PlanSource<'a> {
 
     params_json: Option<String>,
 
-    /// Whether the project's directory is a copy staged for this run,
-    /// which holds the plan's directory alone: see `params_ctx` in
-    /// [`read_plan`].
-    guest_mode: bool,
-
     /// The secrets directory, spelled as [`secrets_dir_for_mark`] spells
     /// it. No secret is read: a file sourced from under it is marked.
     secrets_dir: &'a Path,
@@ -1164,6 +1161,10 @@ struct PlanRead {
     atoms: PlanTree<Atom>,
     requires: HashMap<usize, BTreeSet<usize>>,
     atom_epochs: Vec<Vec<(usize, Atom)>>,
+
+    /// Each `host-path` source the plan's items read, in the order of the
+    /// items, once for each item that names it.
+    sources: Vec<HostSource>,
 }
 
 /// Read a plan as far as a parse goes: load and evaluate it, validate its
@@ -1186,7 +1187,6 @@ async fn read_plan(
         root_path,
         plan_id,
         params_json,
-        guest_mode,
         secrets_dir,
         system,
     } = source;
@@ -1211,18 +1211,10 @@ async fn read_plan(
     // Anchoring on the project root means a `--params '{"src": "./foo"}'`
     // invocation resolves "./foo" relative to the directory the user thinks of
     // as their project root, not the CWD lusid-apply happens to run from.
-    //
-    // In guest mode we refuse that fallback: the root on this target holds
-    // the plan's directory alone, staged there, so synthesizing a path
-    // under it would surface as a confusing "host-path not found"
-    // downstream. See
-    // `ParamsContext::forbid_cli_relative_host_paths` for the TODO on
-    // future upload+rewrite support.
-    let params_ctx = if guest_mode {
-        ParamsContext::new(root_path).forbid_cli_relative_host_paths()
-    } else {
-        ParamsContext::new(root_path)
-    };
+    // A run in a dev VM or over SSH resolves it the same way, against the
+    // project's directory as its machine holds it: `lusid` stages the file
+    // there, at its place in the project.
+    let params_ctx = ParamsContext::new(root_path);
 
     // Parse + evaluate to a tree of resource params.
     let resource_params = plan(plan_id, param_values, &params_ctx, store, system).await?;
@@ -1244,6 +1236,10 @@ async fn read_plan(
         .leaves()
         .map(|params| params.validate_host_paths());
     futures_util::future::try_join_all(validations).await?;
+    let sources = resource_params_flat
+        .leaves()
+        .flat_map(ResourceParams::host_sources)
+        .collect();
 
     // Post-validation preparation. Today only `@resource/podman` compose
     // variants do work here (reading the compose files to compute the
@@ -1323,6 +1319,7 @@ async fn read_plan(
         atoms,
         requires,
         atom_epochs,
+        sources,
     })
 }
 

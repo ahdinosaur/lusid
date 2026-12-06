@@ -718,14 +718,17 @@ impl Server {
             In the dev VM, it boots the machine's VM where it is not running, \
             as `lusid preview <machine> --dev` does, \
             and copies into it the worker, the plan directory, \
+            what the plan reads of the project outside that directory, \
             and the plan's secrets where it has any, which stay there. \
             The secrets go with the VM's own key, which reads them. \
             A VM that does not exist yet is made first, from a cloud image lusid downloads, \
             and the VM is left running. \
             Over SSH, it connects to the machine and stages lusid's own files \
             under /var/lib/lusid there, with sudo for a user other than root: \
-            the worker, the plan directory, and the plan's secrets where it has any. \
-            The secrets are cleared afterwards, and the worker and the plan directory stay. \
+            the worker, the plan directory, what the plan reads of the project \
+            outside that directory, and the plan's secrets where it has any. \
+            The secrets are cleared afterwards, and the worker and what was staged \
+            of the project stay. \
             A host key seen for the first time is added to ~/.ssh/known_hosts here. \
             A plan error is a tool error that holds the plan file, the line and the column \
             where the error has a place in the file, and the message. \
@@ -807,14 +810,17 @@ impl Server {
             In the dev VM, it boots the machine's VM where it is not running, \
             as `lusid preview <machine> --dev` does, \
             and copies into it the worker, the plan directory, \
+            what the plan reads of the project outside that directory, \
             and the plan's secrets where it has any, which stay there. \
             The secrets go with the VM's own key, which reads them. \
             A VM that does not exist yet is made first, from a cloud image lusid downloads, \
             and the VM is left running. \
             Over SSH, it connects to the machine and stages lusid's own files \
             under /var/lib/lusid there, with sudo for a user other than root: \
-            the worker, the plan directory, and the plan's secrets where it has any. \
-            The secrets are cleared afterwards, and the worker and the plan directory stay. \
+            the worker, the plan directory, what the plan reads of the project \
+            outside that directory, and the plan's secrets where it has any. \
+            The secrets are cleared afterwards, and the worker and what was staged \
+            of the project stay. \
             A host key seen for the first time is added to ~/.ssh/known_hosts here. \
             A file's diff holds the text the file has on the machine and the text the plan \
             would write. A file whose contents are a secret is shown by its length and its hash. \

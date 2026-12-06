@@ -169,6 +169,25 @@ impl Mode {
     }
 }
 
+/// A file or a directory of the project that a plan reads from outside
+/// the directory of its plan file, by its place in the project: a nested
+/// plan, or a `host-path` source.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Beside {
+    File(PathBuf),
+
+    Directory(PathBuf),
+}
+
+impl Beside {
+    /// Its place in the project.
+    pub fn place(&self) -> &Path {
+        match self {
+            Beside::File(place) | Beside::Directory(place) => place,
+        }
+    }
+}
+
 /// What one run asks of its worker, the same whatever the way in.
 #[derive(Debug, Clone)]
 pub(crate) struct Job<'a> {
@@ -179,9 +198,13 @@ pub(crate) struct Job<'a> {
     /// The machine's plan file, by its name in the project. A way that
     /// stages the plan uploads the directory that holds it, to the same
     /// place in a project directory of the worker's machine
-    /// ([`staged_plan_dir`](Self::staged_plan_dir)), so the file has its
-    /// name there too.
+    /// ([`staged`](Self::staged)), so the file has its name there too.
     pub plan: PlanId,
+
+    /// What the plan reads of the project beside that directory, which a
+    /// way that stages the plan stages too (`stage::read_beside`). A way
+    /// whose worker reads the project where it stands is handed none.
+    pub beside: Vec<Beside>,
 
     pub log: &'a str,
 
@@ -230,7 +253,7 @@ impl Job<'_> {
     /// The directory that holds the plan file on the operator's machine,
     /// and where it goes under `project`, the project's directory on the
     /// worker's machine: the plan's own place in the project.
-    pub fn staged_plan_dir(&self, project: &str) -> (PathBuf, String) {
+    fn staged_plan_dir(&self, project: &str) -> (PathBuf, String) {
         let parent = |location: PathBuf| {
             location
                 .parent()
@@ -240,6 +263,33 @@ impl Job<'_> {
         let local = parent(self.plan.location(self.root));
         let staged = parent(self.plan.location(Path::new(project)));
         (local, staged.to_string_lossy().into_owned())
+    }
+
+    /// What a way that stages the plan puts under `project`, the
+    /// project's directory on the worker's machine, each at its own place
+    /// in the project: the directory that holds the plan file, then each
+    /// file and each directory of [`beside`](Self::beside). So the worker
+    /// finds there every file of the project the plan read here.
+    pub fn staged(&self, project: &str) -> Vec<SshVolume> {
+        let staged_at = |place: &Path| {
+            Path::new(project)
+                .join(place)
+                .to_string_lossy()
+                .into_owned()
+        };
+        let (local, remote) = self.staged_plan_dir(project);
+        let mut volumes = vec![SshVolume::DirPath { local, remote }];
+        volumes.extend(self.beside.iter().map(|beside| match beside {
+            Beside::File(place) => SshVolume::FilePath {
+                local: self.root.join(place),
+                remote: staged_at(place),
+            },
+            Beside::Directory(place) => SshVolume::DirPath {
+                local: self.root.join(place),
+                remote: staged_at(place),
+            },
+        }));
+        volumes
     }
 
     /// The command that starts the worker at `worker` over the project at
@@ -619,6 +669,7 @@ pub(crate) mod stand_in {
         stream: String,
         end: WorkerEnd,
         refuses: Option<&'static str>,
+        disk: Option<PathBuf>,
     }
 
     impl StandIn {
@@ -628,7 +679,20 @@ pub(crate) mod stand_in {
                 stream: stream.to_owned(),
                 end,
                 refuses: None,
+                disk: None,
             }
+        }
+
+        /// The same session, where each file and each directory of this
+        /// machine it is asked to put is also copied under `disk`, at the
+        /// place it is put at: a stand-in for the machine's disk, for a
+        /// test that reads what a way staged. As an upload does, the copy
+        /// reads what is put through a symlink, and leaves out every
+        /// symlink inside a directory. Bytes that are put are recorded
+        /// and not written.
+        pub fn onto(mut self, disk: &Path) -> Self {
+            self.disk = Some(disk.to_path_buf());
+            self
         }
 
         /// The same session, where a short command that holds `text` exits
@@ -655,6 +719,14 @@ pub(crate) mod stand_in {
         }
 
         async fn put(&mut self, volume: SshVolume) -> Result<(), AppError> {
+            if let (
+                Some(disk),
+                SshVolume::DirPath { local, remote } | SshVolume::FilePath { local, remote },
+            ) = (&self.disk, &volume)
+            {
+                copy_as_an_upload(local, &disk.join(remote.trim_start_matches('/')))
+                    .expect("copy what was put onto the stand-in disk");
+            }
             self.steps.push(match volume {
                 SshVolume::DirPath { local, remote } => {
                     format!("put the directory {} at {remote}", local.display())
@@ -696,6 +768,28 @@ pub(crate) mod stand_in {
         async fn close(&mut self) {
             self.steps.push("close".to_owned());
         }
+    }
+
+    /// Copy the file or the directory at `from` to `to`, with every
+    /// directory above `to` made. `from` is read through a symlink, and
+    /// a symlink inside a directory is not copied, which is what an
+    /// upload does (`sftp_upload_dir` in `ssh/src/sync.rs`).
+    fn copy_as_an_upload(from: &Path, to: &Path) -> std::io::Result<()> {
+        if !std::fs::metadata(from)?.is_dir() {
+            if let Some(parent) = to.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::copy(from, to)?;
+            return Ok(());
+        }
+        std::fs::create_dir_all(to)?;
+        for entry in std::fs::read_dir(from)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_symlink() {
+                copy_as_an_upload(&entry.path(), &to.join(entry.file_name()))?;
+            }
+        }
+        Ok(())
     }
 }
 

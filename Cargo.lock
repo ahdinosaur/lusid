@@ -2934,6 +2934,7 @@ version = "0.2.0"
 dependencies = [
  "async-trait",
  "displaydoc",
+ "tempfile",
  "thiserror 2.0.18",
  "tokio",
  "tracing",
