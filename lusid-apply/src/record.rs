@@ -36,6 +36,13 @@ pub(crate) fn records_dir(paths: &Paths) -> PathBuf {
     paths.state_dir().join("runs")
 }
 
+/// The file the record of the run `name` is kept in, in `dir`. The path is
+/// built from a [`RunName`] alone, never from a text that was not read as
+/// one, so it is a file of `dir` itself.
+pub(crate) fn record_path(dir: &Path, name: &RunName) -> PathBuf {
+    dir.join(format!("{name}{RECORD_SUFFIX}"))
+}
+
 /// Why a run's record could not be kept. Each names the directory, or the
 /// file in it.
 #[derive(Error, Debug)]
@@ -164,11 +171,11 @@ impl Record {
         let kept = kept_in(dir).await?;
 
         let no_name = |no_later: NoLaterName| RecordError::NoName {
-            path: dir.join(format!("{}{RECORD_SUFFIX}", no_later.newest)),
+            path: record_path(dir, &no_later.newest),
         };
         let mut name = RunName::after(kept.last(), now, kind).map_err(no_name)?;
         let (record, file) = loop {
-            let path = dir.join(format!("{name}{RECORD_SUFFIX}"));
+            let path = record_path(dir, &name);
             let created = OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -190,7 +197,7 @@ impl Record {
         // One more than those listed is kept now: this run's own.
         let beyond = (of_kind.len() + 1).saturating_sub(keep).min(of_kind.len());
         for oldest in &of_kind[..beyond] {
-            let path = dir.join(format!("{oldest}{RECORD_SUFFIX}"));
+            let path = record_path(dir, oldest);
             match tokio::fs::remove_file(&path).await {
                 Ok(()) => debug!(run = %oldest, "dropped the record of an older run"),
                 // Another run that began meanwhile dropped it.
@@ -250,6 +257,14 @@ async fn make_private_dir(dir: &Path) -> Result<(), RecordError> {
             dir: dir.to_owned(),
             source,
         })?;
+    held_private(dir).await
+}
+
+/// Hold that `dir` is a directory of this user's alone: a record written
+/// into any other could be read, or replaced, by another user, and a
+/// record read out of one may be no record of a run. A `dir` that is not
+/// there is refused as one that cannot be read.
+pub(crate) async fn held_private(dir: &Path) -> Result<(), RecordError> {
     // The link itself is read, not what it leads to: a link another user
     // put in the directory's place is theirs.
     let found = tokio::fs::symlink_metadata(dir)
@@ -273,7 +288,7 @@ async fn make_private_dir(dir: &Path) -> Result<(), RecordError> {
 
 /// The names of the records kept in `dir`, oldest first. A file that is
 /// not named as a record is not one, and is left as it is.
-async fn kept_in(dir: &Path) -> Result<Vec<RunName>, RecordError> {
+pub(crate) async fn kept_in(dir: &Path) -> Result<Vec<RunName>, RecordError> {
     let unread = |source| RecordError::ReadDir {
         dir: dir.to_owned(),
         source,

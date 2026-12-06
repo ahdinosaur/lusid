@@ -19,6 +19,7 @@ use std::{
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 
+use lusid_apply::Read;
 use lusid_apply_stdio::ChangeSet;
 use lusid_cmd::Command;
 use lusid_machine::Machine;
@@ -131,6 +132,17 @@ pub(crate) enum Mode {
     /// stream holds the change set. It asks nothing. `selection` is as an
     /// [`Approval`] has it.
     Preview { selection: Vec<SelectionName> },
+
+    /// Read the records the machine keeps of its runs, and run no plan:
+    /// the worker's reading mode, which the [`Read`] says what to read in.
+    /// It is no run. A way stages the worker for it and nothing else: no
+    /// plan, no secrets and no change set, and it clears nothing a run
+    /// staged.
+    ///
+    /// For a listing the worker's stdout is one JSON document, and no
+    /// stream. For one run it is the record's lines, which read as the
+    /// run's stream did.
+    Runs(Read),
 }
 
 impl Mode {
@@ -145,8 +157,15 @@ impl Mode {
             Mode::Apply {
                 approval: Approval::ChangeSet { .. },
             }
-            | Mode::Parse => &[],
+            | Mode::Parse
+            | Mode::Runs(_) => &[],
         }
+    }
+
+    /// Whether the worker reads the machine's records and runs no plan, so
+    /// that a way stages nothing of a run for it.
+    pub fn reads_the_records(&self) -> bool {
+        matches!(self, Mode::Runs(_))
     }
 }
 
@@ -182,6 +201,7 @@ impl Job<'_> {
             Mode::Apply { .. } => "apply",
             Mode::Parse => "parse",
             Mode::Preview { .. } => "preview",
+            Mode::Runs(_) => "runs",
         };
         let dev = if dev { " --dev" } else { "" };
         format!("{verb} {machine_id}{dev}")
@@ -202,7 +222,8 @@ impl Job<'_> {
                 approval: Approval::Asked { .. } | Approval::Yes { .. },
             }
             | Mode::Parse
-            | Mode::Preview { .. } => Ok(None),
+            | Mode::Preview { .. }
+            | Mode::Runs(_) => Ok(None),
         }
     }
 
@@ -237,6 +258,9 @@ impl Job<'_> {
     /// `--change-set-name`.
     ///
     /// Each name of the run's selection is handed on as `--select <name>`.
+    ///
+    /// A read of the records takes the log level and what to read, and
+    /// nothing of a plan: no project, no secrets and no change set.
     pub fn command(
         &self,
         worker: impl Into<OsString>,
@@ -244,6 +268,21 @@ impl Job<'_> {
         secrets: Vec<String>,
         change_set: Option<&str>,
     ) -> Result<WorkerCommand, AppError> {
+        if let Mode::Runs(read) = &self.mode {
+            debug_assert!(
+                secrets.is_empty() && change_set.is_none(),
+                "a run's files were staged for a read of the records"
+            );
+            let mut args = vec!["--log".to_owned(), self.log.to_owned()];
+            match read {
+                Read::List => args.push("--list-runs".to_owned()),
+                Read::Show(run) => {
+                    args.push("--show-run".to_owned());
+                    args.push(run.to_string());
+                }
+            }
+            return Ok(WorkerCommand::new(worker, args));
+        }
         let mut args = vec![
             "--root".to_owned(),
             project.to_owned(),
@@ -287,6 +326,7 @@ impl Job<'_> {
             }
             Mode::Parse => args.push("--parse-only".to_owned()),
             Mode::Preview { .. } => args.push("--preview".to_owned()),
+            Mode::Runs(_) => unreachable!("a read of the records returned above"),
         }
         // Each name is one word, passed on as it was given.
         for name in self.mode.selection() {

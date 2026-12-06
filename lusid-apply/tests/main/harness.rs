@@ -202,17 +202,26 @@ fn worker_command(
     args: &[&str],
     stdout: Stdio,
 ) -> Command {
+    let mut command = worker_in(dir, stdout);
+    command
+        .arg("--root")
+        .arg(root)
+        .arg("--plan")
+        .arg(plan_path)
+        .args(args);
+    command
+}
+
+/// The built worker with no argument yet and `stdout` as its stdout, with
+/// everything it reads and writes of its own kept inside `dir`: the state
+/// directory its records are in among them.
+fn worker_in(dir: &Path, stdout: Stdio) -> Command {
     for name in ["home", "cache", "data", "runtime", "state"] {
         fs::create_dir_all(dir.join(name)).expect("create a scratch directory");
     }
 
     let mut command = Command::new(env!("CARGO_BIN_EXE_lusid-apply"));
     command
-        .arg("--root")
-        .arg(root)
-        .arg("--plan")
-        .arg(plan_path)
-        .args(args)
         .env_clear()
         .env("HOME", dir.join("home"))
         .env("XDG_CACHE_HOME", dir.join("cache"))
@@ -229,6 +238,20 @@ fn worker_command(
         }
     }
     command
+}
+
+/// Run the built worker in `dir` with `args` alone, with no `--root` and no
+/// `--plan`, as a read of the records is started: its exit code and what it
+/// wrote to stdout and to stderr.
+pub(crate) fn read_with(dir: &Path, args: &[&str]) -> (Option<i32>, String, String) {
+    let mut command = worker_in(dir, Stdio::piped());
+    command.args(args);
+    let output = wait_on(command, "");
+    (
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
 }
 
 /// Start `command`, write `answers` to its stdin and close it, and wait on

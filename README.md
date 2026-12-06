@@ -143,7 +143,7 @@ The apply probes each epoch again, and applies it only where it is as the change
 
 **MCP server.** `lusid mcp` serves the project to an agent over the Model Context Protocol, on stdin and stdout. Its tool `machines_list` returns the project's machines, `plan_tree` returns the tree of atoms a machine's plan makes, from a run that only parses, and `plan_preview` returns the change set of a machine's whole plan with its digest, from a preview, which probes every atom and runs no operation. `resource_types` returns the resource types a plan can declare, each with the params it takes, and reaches no machine. Every tool changes nothing a plan manages and says so, and a result that was cut to fit its bound says that too. See the [CLI reference](docs/reference/cli.md#mcp).
 
-Applying the same plan twice is always safe: lusid reads the current state of every resource and only runs the operations needed to close the gap. A no-op apply after a successful apply ends on `run succeeded: no changes` in plain-log mode, and on "no changes" in the TUI's header. Every run leaves a record on the machine it ran on: see [the record of a run](./docs/reference/cli.md#the-record-of-a-run).
+Applying the same plan twice is always safe: lusid reads the current state of every resource and only runs the operations needed to close the gap. A no-op apply after a successful apply ends on `run succeeded: no changes` in plain-log mode, and on "no changes" in the TUI's header. Every run leaves a record on the machine it ran on, and `lusid runs <machine>` lists them and shows one: see [`runs <machine>`](./docs/reference/cli.md#runs-machine) and [the record of a run](./docs/reference/cli.md#the-record-of-a-run).
 
 ## Concepts
 

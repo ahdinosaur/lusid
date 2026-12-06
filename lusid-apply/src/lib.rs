@@ -60,12 +60,14 @@ use tracing::{debug, info, warn};
 use crate::approval::Approved;
 pub use crate::approval::OtherPlan;
 pub use crate::check::{CheckOptions, Sound, check};
+pub use crate::read::{Read, ReadError, read_records};
 use crate::record::Record;
 pub use crate::record::{RECORDS_KEPT, RecordError};
 use crate::run::{Effect, Ending, Input, Probe, Run, Writes};
 
 mod approval;
 mod check;
+mod read;
 mod record;
 mod run;
 

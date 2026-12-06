@@ -27,9 +27,13 @@
 //!
 //! Every path reaches its machine through one interface, [`reach::Way`],
 //! and starts its worker in one function, [`reach::run_worker`].
-//! `preview`, `apply` and `ssh` name a machine, as do the MCP tools that
-//! reach one, and [`way_in_to`] says which way in its entry in
+//! `preview`, `apply`, `runs` and `ssh` name a machine, as do the MCP
+//! tools that reach one, and [`way_in_to`] says which way in its entry in
 //! `lusid.toml` gives.
+//!
+//! `lusid runs` starts a worker that runs no plan: it reads the records
+//! its machine keeps of its runs ([`cmd_runs`]). The listing is printed on
+//! stdout, and one run's record is shown as its live run was.
 
 mod change_set;
 mod check;
@@ -55,7 +59,8 @@ use std::{
 
 use clap::{Args, Parser, Subcommand};
 use comfy_table::Table;
-use lusid_apply_stdio::{AppUpdate, ChangeSet};
+use lusid_apply::Read;
+use lusid_apply_stdio::{AppUpdate, ChangeSet, ListedRun, RunName, Runs, StreamError};
 use lusid_cmd::CommandError;
 use lusid_ctx::{Context, ContextError};
 use lusid_machine::Remote;
@@ -84,8 +89,10 @@ use crate::reach::{
     start_here, way_in,
 };
 use crate::tui::{
-    Screen, TuiError, collect, is_tty_stdout, pass_through, plain, preview_then_apply, tui,
+    Screen, TuiError, collect, is_tty_stdout, keep, listed_ending, pass_through, plain,
+    plain_of_record, preview_then_apply, tui,
 };
+use crate::worker::WorkerFailure;
 
 /// Parsed CLI. The `lusid-apply` worker is baked into this binary at build
 /// time for each supported target arch (see [`crate::embedded`] /
@@ -189,8 +196,8 @@ pub struct SelectArgs {
     pub select: Vec<SelectionName>,
 }
 
-/// The machine a `preview`, an `apply` or an `ssh` is of, and whether it
-/// is reached in its dev VM.
+/// The machine a `preview`, an `apply`, a `runs` or an `ssh` is of, and
+/// whether it is reached in its dev VM.
 #[derive(Args, Debug, Clone, PartialEq, Eq)]
 pub struct MachineArgs {
     /// The machine, by its id in `lusid.toml`: its `[machines.<id>]`.
@@ -317,6 +324,35 @@ pub enum Cmd {
         select: SelectArgs,
         #[command(flatten)]
         output: OutputArgs,
+    },
+    /// List the runs a machine keeps a record of, or show one of them.
+    ///
+    /// The machine is reached as its entry in `lusid.toml` says. With
+    /// --dev the records are those of its dev VM. Reaching either stages
+    /// lusid's worker there and nothing else, and the worker reads its own
+    /// records and runs no plan: it is no run, and keeps no record.
+    ///
+    /// With no RUN, every run a record is kept of is listed on stdout,
+    /// newest first: its name, what it was, when it began and how it
+    /// ended. A run whose record holds no final event has not ended: it
+    /// is in flight, or was killed. With a RUN, that run is shown from its
+    /// record as its live run was: the plain log on stderr, or under
+    /// --json the record's lines on stdout. Exits 0 once what was asked
+    /// for is read, whatever became of the run that is shown.
+    Runs {
+        #[command(flatten)]
+        machine: MachineArgs,
+
+        /// The run to show, by its name, as the listing gives it:
+        /// `20261206-023643-123-apply`. No other text is a name.
+        #[arg(value_name = "RUN")]
+        run: Option<RunName>,
+
+        /// With no RUN, print the listing as one JSON document on stdout.
+        /// With a RUN, write the lines of its record on stdout, as the run
+        /// wrote them, and nothing else there.
+        #[arg(long = "json")]
+        json: bool,
     },
     /// Open a shell on a machine.
     ///
@@ -462,8 +498,22 @@ pub enum AppError {
     #[error("failed to bootstrap /var/lib/lusid on target (exit {exit:?}): {stderr}")]
     BootstrapRemoteDir { exit: Option<u32>, stderr: String },
 
-    #[error("failed to install lusid-apply on target (sudo -n exit {exit:?}): {stderr}")]
+    /// The worker was put beside its path on the machine, and could not
+    /// be moved into place there, or for a user other than root could not
+    /// be installed as root's.
+    #[error("failed to put lusid-apply in place on the machine (exit {exit:?}): {stderr}")]
     InstallApplyBinary { exit: Option<u32>, stderr: String },
+
+    /// `runs` named a run the machine keeps no record of: none was kept
+    /// under that name by the user the worker runs as there, or a later
+    /// run of its kind has dropped it.
+    #[error("machine {machine_id:?} keeps no record of the run {run}")]
+    NoRecord { machine_id: String, run: RunName },
+
+    /// What the worker wrote for `runs` is no listing of this version:
+    /// the worker and this `lusid` are of two builds.
+    #[error("what the worker wrote is no listing of the machine's runs: {0}")]
+    RunsListing(#[source] serde_json::Error),
 
     /// `machines list --json` could not encode the machines, as when a
     /// plan path is not valid UTF-8, which JSON cannot hold.
@@ -601,6 +651,11 @@ enum Renderer<'events, Out> {
     /// Print a digest on stderr, a line per event.
     Plain,
 
+    /// Print the digest of a run's record, read back: as `Plain` does, but
+    /// that a record with no final event is no failed run. Its run has not
+    /// ended, and the digest's last line says so.
+    PlainOfRecord,
+
     /// Pass the stream on as it is to `Out`: stdout, or a test's stand-in
     /// for it.
     Json(Out),
@@ -609,6 +664,11 @@ enum Renderer<'events, Out> {
     /// tool does, and say no to an epoch that asks to be applied. Nothing
     /// goes to stdout, so `Out` is only a placeholder.
     Events(&'events mut Vec<AppUpdate>),
+
+    /// Keep what the worker wrote on stdout, whole and unread, for a caller
+    /// that reads it itself: a listing of the machine's runs, which is no
+    /// stream. Nothing goes to stdout, so `Out` is only a placeholder.
+    Kept(&'events mut Vec<u8>),
 }
 
 impl Renderer<'static, tokio::io::Stdout> {
@@ -638,8 +698,9 @@ impl<Out> Renderer<'_, Out> {
 pub async fn run(cli: Cli, config: Config) -> Result<(), AppError> {
     let secrets_dir = resolve_secrets_dir(&cli, &config);
     let identity_path = match &cli.command {
-        // A check decrypts no secret, so it looks for no identity.
-        Cmd::Check { .. } => None,
+        // A check decrypts no secret, and neither does a read of a
+        // machine's records, so each looks for no identity.
+        Cmd::Check { .. } | Cmd::Runs { .. } => None,
         _ => resolve_identity_path(cli.identity.as_deref()),
     };
     let no_tui = cli.no_tui;
@@ -707,6 +768,10 @@ pub async fn run(cli: Cli, config: Config) -> Result<(), AppError> {
                     preview_then_apply(selection, run).await
                 }
             }
+        }
+        Cmd::Runs { machine, run, json } => {
+            let way = machine.way_in(&config)?;
+            cmd_runs(way, config, machine.machine_id, secrets_dir, run, json).await
         }
         Cmd::Ssh { machine } => {
             let way = machine.way_in(&config)?;
@@ -912,14 +977,21 @@ async fn cmd_machines_list(config: Config, json: bool) -> Result<(), AppError> {
     write_stdout_line(&out)
 }
 
-/// The machines as a table for a person to read, a row each.
-fn machines_table(machines: &[ListedMachine]) -> Table {
+/// A table with no row yet, drawn as every table `lusid` prints is, whose
+/// columns are headed `header`.
+fn table_headed(header: &[&str]) -> Table {
     let mut table = Table::new();
     table
         .load_preset(comfy_table::presets::UTF8_FULL)
         .apply_modifier(comfy_table::modifiers::UTF8_ROUND_CORNERS)
         .set_content_arrangement(comfy_table::ContentArrangement::Dynamic)
-        .set_header(vec!["id", "plan", "hostname", "arch", "os", "remote"]);
+        .set_header(header.to_vec());
+    table
+}
+
+/// The machines as a table for a person to read, a row each.
+fn machines_table(machines: &[ListedMachine]) -> Table {
+    let mut table = table_headed(&["id", "plan", "hostname", "arch", "os", "remote"]);
     for machine in machines {
         let ListedMachine {
             id,
@@ -956,6 +1028,96 @@ async fn cmd_secrets(
     };
     lusid_secrets::cli::run(command, env).await?;
     Ok(())
+}
+
+/// `runs <machine>`, and `runs <machine> <run>`: start the worker of the
+/// machine `machine_id` names in its reading mode, by `way`, and print the
+/// listing of its runs, or show the run `run` from its record.
+///
+/// The read is what succeeds or fails here: a run that failed is listed
+/// and shown as one, and a record with no final event is a run that has
+/// not ended, with exit code 0 for each. A run the machine keeps no record
+/// of is refused by its name.
+async fn cmd_runs(
+    way: WayIn,
+    config: Config,
+    machine_id: String,
+    secrets_dir: PathBuf,
+    run: Option<RunName>,
+    json: bool,
+) -> Result<(), AppError> {
+    match run {
+        None => {
+            let mut written = Vec::new();
+            let renderer = Renderer::<tokio::io::Stdout>::Kept(&mut written);
+            let mode = Mode::Runs(Read::List);
+            cmd_run(way, config, machine_id, secrets_dir, None, mode, renderer).await?;
+            let listing: Runs = serde_json::from_slice(&written).map_err(AppError::RunsListing)?;
+            let out = if json {
+                String::from_utf8_lossy(&written).trim_end().to_owned()
+            } else {
+                runs_table(&listing.runs).to_string()
+            };
+            write_stdout_line(&out)
+        }
+        Some(run) => {
+            let renderer = if json {
+                Renderer::Json(tokio::io::stdout())
+            } else {
+                Renderer::PlainOfRecord
+            };
+            let mode = Mode::Runs(Read::Show(run.clone()));
+            let id = machine_id.clone();
+            let shown = cmd_run(way, config, id, secrets_dir, None, mode, renderer).await;
+            match shown {
+                Err(AppError::Tui(TuiError::Worker(WorkerFailure::Exited {
+                    code: EXIT_NO_RECORD,
+                }))) => Err(AppError::NoRecord { machine_id, run }),
+                // Under `--json` the lines the record holds are on stdout,
+                // and no line is added there: the run has not ended, which
+                // is no failure of the read.
+                Err(AppError::Tui(TuiError::Stream(StreamError::NoFinalEvent))) => {
+                    tracing::info!(%run, "the run has not ended: its record holds no final event");
+                    Ok(())
+                }
+                shown => shown,
+            }
+        }
+    }
+}
+
+/// The code the worker exits with where it is asked to show a run it keeps
+/// no record of (`lusid-apply/src/main.rs`).
+const EXIT_NO_RECORD: i32 = 5;
+
+/// The runs as a table for a person to read, a row each: the run's name,
+/// what it was, its plan file, the names of its selection, when it began
+/// and how it ended.
+fn runs_table(runs: &[ListedRun]) -> Table {
+    let mut table = table_headed(&["run", "kind", "plan", "selection", "began", "ended"]);
+    for run in runs {
+        let (plan, selection) = match &run.started {
+            Some(start) if !start.selection.is_empty() => {
+                let names: Vec<String> = start.selection.iter().map(ToString::to_string).collect();
+                (start.plan.clone(), names.join(" "))
+            }
+            Some(start) => (start.plan.clone(), "-".to_owned()),
+            None => ("-".to_owned(), "-".to_owned()),
+        };
+        let began = match run.began {
+            Some(began) => format!("{began:.3}"),
+            None => "-".to_owned(),
+        };
+        table.add_row(vec![
+            run.run.to_string(),
+            run.run.kind().word().to_owned(),
+            plan,
+            selection,
+            began,
+            listed_ending(run),
+        ]);
+    }
+    table
 }
 
 /// `preview <machine>` and `apply <machine>`, and the run of an MCP tool:
@@ -1046,7 +1208,8 @@ where
 /// worker, written out of this binary into lusid's cache, and beside it the
 /// change set of an apply held to one. The worker reads the plan and the
 /// project's secrets where they are, in the project's own directory. It
-/// gives back the change set's file, which it removes.
+/// gives back the change set's file, which it removes. A read of the
+/// records is handed neither the project nor its secrets.
 struct LocalWay<'a> {
     job: Job<'a>,
     secrets_dir: &'a Path,
@@ -1073,13 +1236,14 @@ impl Way for LocalWay<'_> {
     async fn start(&mut self) -> Result<Worker, AppError> {
         let worker = embedded::resolve_or_extract_for_arch(Arch::get()).await?;
 
-        let mut secrets = vec![
-            "--secrets-dir".to_owned(),
-            self.secrets_dir.to_string_lossy().into_owned(),
-        ];
-        if let Some(identity_path) = self.identity_path {
-            secrets.push("--identity".to_owned());
-            secrets.push(identity_path.to_string_lossy().into_owned());
+        let mut secrets = Vec::new();
+        if !self.job.mode.reads_the_records() {
+            secrets.push("--secrets-dir".to_owned());
+            secrets.push(self.secrets_dir.to_string_lossy().into_owned());
+            if let Some(identity_path) = self.identity_path {
+                secrets.push("--identity".to_owned());
+                secrets.push(identity_path.to_string_lossy().into_owned());
+            }
         }
         // Two runs at once share the cache, so the file is named for this
         // process.
@@ -1144,12 +1308,14 @@ where
             tui(screen, subcommand, stdin, stdout, stderr, wait).await
         }
         Renderer::Plain => plain(stdin, stdout, stderr, wait).await,
+        Renderer::PlainOfRecord => plain_of_record(stdin, stdout, stderr, wait).await,
         Renderer::Json(out) => {
             pass_through(stdin, stdout, stderr, wait, out, tokio::io::stderr()).await
         }
         Renderer::Events(events) => {
             collect(stdin, stdout, stderr, wait, events, tokio::io::stderr()).await
         }
+        Renderer::Kept(kept) => keep(stdin, stdout, stderr, wait, kept, tokio::io::stderr()).await,
     }
 }
 
@@ -1253,6 +1419,7 @@ where
         }),
         secrets_staged: false,
         staged_change_set: None,
+        tag: start_tag(),
     };
     run_worker(way, &label, renderer).await
 }
@@ -1263,6 +1430,9 @@ where
 /// change set of an apply held to one, and puts the worker in
 /// [`REMOTE_ROOT`]. It gives back those secrets, that change set and the
 /// session.
+///
+/// For a read of the records it puts the worker and stages nothing else,
+/// and clears nothing: a run in flight on the target keeps its secrets.
 struct RemoteWay<'a, S> {
     session: S,
 
@@ -1287,6 +1457,10 @@ struct RemoteWay<'a, S> {
     /// Where this run put a change set on the target, which it then
     /// clears.
     staged_change_set: Option<String>,
+
+    /// What names the files this start puts beside the worker's path
+    /// ([`start_tag`]).
+    tag: String,
 }
 
 impl<S: Session> Way for RemoteWay<'_, S> {
@@ -1295,12 +1469,57 @@ impl<S: Session> Way for RemoteWay<'_, S> {
         let guest_secrets_dir = format!("{REMOTE_STAGE}/secrets");
         let guest_project = format!("{REMOTE_STAGE}/project");
         let guest_apply_path = format!("{REMOTE_ROOT}/lusid-apply");
+        let reads_the_records = self.job.mode.reads_the_records();
 
         // 1. Bootstrap: make lusid's directory root's and the stage the SSH
         //    user's alone, so SFTP can write into the stage and nowhere else.
         bootstrap_remote_dirs(&mut self.session, remote.user(), remote.is_root()).await?;
 
-        // 2. Pre-cleanup: drop any leftover ciphertexts from a previous run.
+        // 2. Put the worker, and never by a write to the path a worker is
+        //    started from: a run in flight runs from the file there. Root
+        //    puts it beside that path and renames it. For any other user it
+        //    is uploaded to the stage, then installed root-owned via sudo
+        //    beside the path in lusid's directory, which only root can
+        //    change, and renamed there: what root starts is what was
+        //    installed.
+        if remote.is_root() {
+            put_worker_beside(&mut self.session, self.worker, &guest_apply_path, &self.tag).await?;
+        } else {
+            let upload_path = format!("{REMOTE_STAGE}/lusid-apply.{}.upload", self.tag);
+            let beside = format!("{guest_apply_path}.{}.new", self.tag);
+            self.session
+                .put(SshVolume::FileBytes {
+                    local: Cow::Borrowed(self.worker),
+                    permissions: Some(0o755),
+                    remote: upload_path.clone(),
+                })
+                .await?;
+            let install_cmd = format!(
+                "sudo -n install -m 0755 -o root -g root {upload} {beside} \
+                 && sudo -n mv -f {beside} {path} && rm -f {upload}",
+                upload = shell_words::quote(&upload_path),
+                beside = shell_words::quote(&beside),
+                path = shell_words::quote(&guest_apply_path),
+            );
+            let (exit, _, stderr) = self.session.run(&install_cmd).await?;
+            if exit != Some(0) {
+                return Err(AppError::InstallApplyBinary { exit, stderr });
+            }
+        }
+
+        // A read of the records stages nothing of a run, and clears
+        // nothing a run in flight reads: its worker is started as it is.
+        if reads_the_records {
+            let mut command =
+                self.job
+                    .command(&guest_apply_path, &guest_project, Vec::new(), None)?;
+            if !remote.is_root() {
+                command = command.under_sudo();
+            }
+            return self.session.start(&command).await;
+        }
+
+        // 3. Pre-cleanup: drop any leftover ciphertexts from a previous run.
         //    Best-effort - never fail the apply over this. We log either way so a
         //    silent failure doesn't strand stale `.age` files alongside whatever
         //    we're about to upload; if we know we're about to forward secrets,
@@ -1320,7 +1539,7 @@ impl<S: Session> Way for RemoteWay<'_, S> {
             }
         }
 
-        // 3. Re-encrypt the secrets for the target, and upload them.
+        // 4. Re-encrypt the secrets for the target, and upload them.
         let secrets = (&mut self.secrets).await?;
         let forward_secrets = !secrets.is_empty();
         for secret in secrets {
@@ -1334,7 +1553,7 @@ impl<S: Session> Way for RemoteWay<'_, S> {
         }
         self.secrets_staged = forward_secrets;
 
-        // 4. Upload plan dir, to its place in the project.
+        // 5. Upload plan dir, to its place in the project.
         let (local, staged) = self.job.staged_plan_dir(&guest_project);
         self.session
             .put(SshVolume::DirPath {
@@ -1342,39 +1561,6 @@ impl<S: Session> Way for RemoteWay<'_, S> {
                 remote: staged,
             })
             .await?;
-
-        // 5. Upload binary. For non-root, upload it to the stage, then
-        //    install it root-owned via sudo into lusid's directory, which
-        //    only root can change: what root starts is what was installed.
-        let apply_bytes = Cow::Borrowed(self.worker);
-        if remote.is_root() {
-            self.session
-                .put(SshVolume::FileBytes {
-                    local: apply_bytes,
-                    permissions: Some(0o755),
-                    remote: guest_apply_path.clone(),
-                })
-                .await?;
-        } else {
-            let upload_path = format!("{REMOTE_STAGE}/lusid-apply.upload");
-            self.session
-                .put(SshVolume::FileBytes {
-                    local: apply_bytes,
-                    permissions: Some(0o755),
-                    remote: upload_path.clone(),
-                })
-                .await?;
-            let install_cmd = format!(
-                "sudo -n install -m 0755 -o root -g root {} {} && rm -f {}",
-                shell_words::quote(&upload_path),
-                shell_words::quote(&guest_apply_path),
-                shell_words::quote(&upload_path),
-            );
-            let (exit, _, stderr) = self.session.run(&install_cmd).await?;
-            if exit != Some(0) {
-                return Err(AppError::InstallApplyBinary { exit, stderr });
-            }
-        }
 
         // 6. Upload the change set of an apply held to one, as the last step
         //    that can fail before the worker's start: a run that fails
@@ -1653,6 +1839,50 @@ async fn wait_for_vm_ready<S: Session>(
     Ok(())
 }
 
+/// A word for the files one start of a worker puts beside the worker's
+/// path, which no other start holds: this process's id and the time. Two
+/// starts on one machine then put two files, and neither writes over what
+/// the other is about to move into place.
+fn start_tag() -> String {
+    // A clock set before 1970 still gives a time: how far before.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_else(|before| before.duration())
+        .as_nanos();
+    format!("{}-{now}", std::process::id())
+}
+
+/// Put `worker` at `path` on the machine of `session`, as the session's
+/// user, and never by a write to `path` itself: the bytes go to a file
+/// beside it, named with `tag`, which is then renamed over it. A worker
+/// that runs from `path` keeps the file it was started from, so a start
+/// takes nothing from a run in flight.
+async fn put_worker_beside<S: Session>(
+    session: &mut S,
+    worker: &'static [u8],
+    path: &str,
+    tag: &str,
+) -> Result<(), AppError> {
+    let beside = format!("{path}.{tag}.new");
+    session
+        .put(SshVolume::FileBytes {
+            local: Cow::Borrowed(worker),
+            permissions: Some(0o755),
+            remote: beside.clone(),
+        })
+        .await?;
+    let rename = format!(
+        "mv -f {} {}",
+        shell_words::quote(&beside),
+        shell_words::quote(path)
+    );
+    let (exit, _, stderr) = session.run(&rename).await?;
+    if exit != Some(0) {
+        return Err(AppError::InstallApplyBinary { exit, stderr });
+    }
+    Ok(())
+}
+
 /// Make [`REMOTE_ROOT`] root's with mode `0755`, and [`REMOTE_STAGE`] and
 /// its `project` and `secrets` the SSH user's, the stage with mode `0700`,
 /// under `sudo -n` for a user other than root. Idempotent, and run on every
@@ -1826,6 +2056,7 @@ where
             &machine_id,
             &vm_keypair,
         )),
+        tag: start_tag(),
     };
     run_worker(way, &label, renderer).await
 }
@@ -1836,7 +2067,8 @@ where
 /// there, the change set of an apply held to
 /// one and, where the project has secrets for the machine, the VM's own
 /// key and the secrets re-encrypted for it. It gives back the session
-/// alone: the VM is the operator's own, and keeps what was staged.
+/// alone: the VM is the operator's own, and keeps what was staged. For a
+/// read of the records it puts the worker and stages nothing else.
 struct DevWay<'a, S> {
     session: S,
 
@@ -1852,6 +2084,10 @@ struct DevWay<'a, S> {
     worker: &'static [u8],
 
     secrets: Forwarding<'a, Option<VmSecrets>>,
+
+    /// What names the file this start puts beside the worker's path
+    /// ([`start_tag`]).
+    tag: String,
 }
 
 impl<S: Session> Way for DevWay<'_, S> {
@@ -1860,16 +2096,22 @@ impl<S: Session> Way for DevWay<'_, S> {
 
         let dev_dir = format!("/home/{}", self.user);
         let guest_project = format!("{dev_dir}/project");
-        let (local, remote) = self.job.staged_plan_dir(&guest_project);
+        let guest_apply_path = format!("{dev_dir}/lusid-apply");
 
-        let mut volumes = vec![
-            SshVolume::FileBytes {
-                local: Cow::Borrowed(self.worker),
-                permissions: Some(0o755),
-                remote: format!("{dev_dir}/lusid-apply"),
-            },
-            SshVolume::DirPath { local, remote },
-        ];
+        // The worker first, and never by a write to the path a worker is
+        // started from: a run in flight in the VM runs from the file there.
+        put_worker_beside(&mut self.session, self.worker, &guest_apply_path, &self.tag).await?;
+
+        // A read of the records stages nothing of a run.
+        if self.job.mode.reads_the_records() {
+            let command = self
+                .job
+                .command(&guest_apply_path, &guest_project, Vec::new(), None)?;
+            return self.session.start(&command).await;
+        }
+
+        let (local, remote) = self.job.staged_plan_dir(&guest_project);
+        let mut volumes = vec![SshVolume::DirPath { local, remote }];
 
         let mut change_set = None;
         if let Some(bytes) = self.job.change_set_file()? {
@@ -1908,7 +2150,7 @@ impl<S: Session> Way for DevWay<'_, S> {
         }
 
         let command = self.job.command(
-            format!("{dev_dir}/lusid-apply"),
+            &guest_apply_path,
             &guest_project,
             secrets,
             change_set.as_deref(),
@@ -2126,8 +2368,10 @@ mod tests {
             Renderer::Tui(_) => "tui",
             Renderer::Plain => "plain",
             Renderer::Json(_) => "json",
-            // No flag picks it: a caller inside `lusid` asks for it.
+            // No flag picks these: a caller inside `lusid` asks for each.
             Renderer::Events(_) => "events",
+            Renderer::PlainOfRecord => "plain of a record",
+            Renderer::Kept(_) => "kept",
         }
     }
 
@@ -2276,6 +2520,7 @@ mod tests {
             secrets: Box::pin(async move { Ok(secrets) }),
             secrets_staged: false,
             staged_change_set: None,
+            tag: "t".to_owned(),
         }
     }
 
@@ -2289,6 +2534,7 @@ mod tests {
             ready_check: Some("cloud-init status --wait"),
             worker: b"worker",
             secrets: Box::pin(async move { Ok(secrets) }),
+            tag: "t".to_owned(),
         }
     }
 
@@ -2565,6 +2811,41 @@ mod tests {
         && sudo -n mkdir -p /var/lib/lusid/stage/secrets \
         && sudo -n chown $(id -un) /var/lib/lusid/stage/secrets";
 
+    /// What a remote run as a user other than root takes first: lusid's
+    /// directory root's, and the stage that user's alone. It makes no
+    /// `runs`: the worker makes that, as root.
+    const BOOTSTRAP_AS_DEPLOY: &str = "run sudo -n mkdir -p /var/lib/lusid /var/lib/lusid/stage \
+        /var/lib/lusid/stage/project /var/lib/lusid/stage/secrets \
+        && sudo -n chown root:root /var/lib/lusid && sudo -n chmod 00755 /var/lib/lusid \
+        && sudo -n chown deploy /var/lib/lusid/stage /var/lib/lusid/stage/project \
+        /var/lib/lusid/stage/secrets \
+        && sudo -n chmod 00700 /var/lib/lusid/stage";
+
+    /// The two steps the dev way puts its worker by: the bytes beside the
+    /// path a worker is started from, named for this start, then a rename
+    /// over that path.
+    const DEV_PUTS_THE_WORKER: [&str; 2] = [
+        r#"put "worker" at /home/debian/lusid-apply.t.new, mode 755"#,
+        "run mv -f /home/debian/lusid-apply.t.new /home/debian/lusid-apply",
+    ];
+
+    /// The two steps the remote way puts its worker by as root.
+    const ROOT_PUTS_THE_WORKER: [&str; 2] = [
+        r#"put "worker" at /var/lib/lusid/lusid-apply.t.new, mode 755"#,
+        "run mv -f /var/lib/lusid/lusid-apply.t.new /var/lib/lusid/lusid-apply",
+    ];
+
+    /// The two steps the remote way puts its worker by as a user other
+    /// than root: the upload into the stage, then root's install beside
+    /// the worker's path and its rename over it.
+    const DEPLOY_PUTS_THE_WORKER: [&str; 2] = [
+        r#"put "worker" at /var/lib/lusid/stage/lusid-apply.t.upload, mode 755"#,
+        "run sudo -n install -m 0755 -o root -g root /var/lib/lusid/stage/lusid-apply.t.upload \
+         /var/lib/lusid/lusid-apply.t.new \
+         && sudo -n mv -f /var/lib/lusid/lusid-apply.t.new /var/lib/lusid/lusid-apply \
+         && rm -f /var/lib/lusid/stage/lusid-apply.t.upload",
+    ];
+
     /// What a remote run as root takes first: the layout a user other than
     /// root gets, with no `sudo`.
     const BOOTSTRAP_AS_ROOT: &str = "run mkdir -p /var/lib/lusid /var/lib/lusid/stage \
@@ -2592,25 +2873,17 @@ mod tests {
         run_within_budget(way, "apply web").await.unwrap();
 
         // The first step sets lusid's directory root's and the stage that
-        // user's alone, before anything is put. It makes no `runs`: the
-        // worker makes that, as root.
+        // user's alone, before anything is put. Then the worker, and then
+        // what this run alone reads.
         assert_eq!(
             steps.taken(),
             [
-                "run sudo -n mkdir -p /var/lib/lusid /var/lib/lusid/stage \
-                 /var/lib/lusid/stage/project /var/lib/lusid/stage/secrets \
-                 && sudo -n chown root:root /var/lib/lusid && sudo -n chmod 00755 /var/lib/lusid \
-                 && sudo -n chown deploy /var/lib/lusid/stage /var/lib/lusid/stage/project \
-                 /var/lib/lusid/stage/secrets \
-                 && sudo -n chmod 00700 /var/lib/lusid/stage"
-                    .to_owned(),
+                BOOTSTRAP_AS_DEPLOY.to_owned(),
+                DEPLOY_PUTS_THE_WORKER[0].to_owned(),
+                DEPLOY_PUTS_THE_WORKER[1].to_owned(),
                 CLEAR_AS_DEPLOY.to_owned(),
                 r#"put "sealed" at /var/lib/lusid/stage/secrets/api_token.age, mode 600"#.to_owned(),
                 "put the directory /project/plans at /var/lib/lusid/stage/project/plans".to_owned(),
-                r#"put "worker" at /var/lib/lusid/stage/lusid-apply.upload, mode 755"#.to_owned(),
-                "run sudo -n install -m 0755 -o root -g root /var/lib/lusid/stage/lusid-apply.upload \
-                 /var/lib/lusid/lusid-apply && rm -f /var/lib/lusid/stage/lusid-apply.upload"
-                    .to_owned(),
                 format!("put {json:?} at /var/lib/lusid/stage/change-set.json, mode 600"),
                 r#"start sudo -n /var/lib/lusid/lusid-apply --root /var/lib/lusid/stage/project --plan /var/lib/lusid/stage/project/plans/web.lusid --log info --guest-mode --identity /etc/ssh/ssh_host_ed25519_key --secrets-dir /var/lib/lusid/stage/secrets --change-set /var/lib/lusid/stage/change-set.json --change-set-name preview.jsonl --params '{"greeting":"it'\''s on"}'"#.to_owned(),
                 "the worker ended".to_owned(),
@@ -2639,9 +2912,10 @@ mod tests {
             steps.taken(),
             [
                 BOOTSTRAP_AS_ROOT,
+                ROOT_PUTS_THE_WORKER[0],
+                ROOT_PUTS_THE_WORKER[1],
                 "run rm -rf /var/lib/lusid/stage/secrets && mkdir -p /var/lib/lusid/stage/secrets",
                 "put the directory /project/plans at /var/lib/lusid/stage/project/plans",
-                r#"put "worker" at /var/lib/lusid/lusid-apply, mode 755"#,
                 "start /var/lib/lusid/lusid-apply --root /var/lib/lusid/stage/project \
                  --plan /var/lib/lusid/stage/project/plans/web.lusid --log info --parse-only",
                 "the worker ended",
@@ -2667,7 +2941,8 @@ mod tests {
             steps.taken(),
             [
                 "run cloud-init status --wait",
-                r#"put "worker" at /home/debian/lusid-apply, mode 755"#,
+                DEV_PUTS_THE_WORKER[0],
+                DEV_PUTS_THE_WORKER[1],
                 "put the directory /project/plans at /home/debian/project/plans",
                 r#"put "the vm's key" at /home/debian/identity, mode 600"#,
                 r#"put "sealed" at /home/debian/secrets/api_token.age"#,
@@ -2855,6 +3130,263 @@ mod tests {
         }
     }
 
+    /// A run's name, as a `runs` is given one.
+    fn run_name() -> RunName {
+        "20261206-023643-123-apply"
+            .parse()
+            .expect("the test's name is one")
+    }
+
+    /// The two reads of a machine's records, each with the worker's
+    /// arguments for it after the log level.
+    fn reads() -> [(Read, String); 2] {
+        [
+            (Read::List, "--list-runs".to_owned()),
+            (Read::Show(run_name()), format!("--show-run {}", run_name())),
+        ]
+    }
+
+    /// The secrets of a way that must forward none: a test that awaits
+    /// them fails.
+    fn no_secrets_are_asked_for<'a, Secrets>() -> Forwarding<'a, Secrets> {
+        Box::pin(async { panic!("the project's secrets were asked for") })
+    }
+
+    /// Start a worker by `way` and keep what it wrote, as the listing of a
+    /// machine's runs is kept. Fails the test where the run hangs.
+    async fn kept_of<W: Way>(way: W, label: &str) -> Vec<u8> {
+        let mut kept = Vec::new();
+        let renderer = Renderer::<tokio::io::Sink>::Kept(&mut kept);
+        tokio::time::timeout(STAND_IN_BUDGET, run_worker(way, label, renderer))
+            .await
+            .expect("the stand-in worker ended")
+            .expect("the stand-in worker ended cleanly");
+        kept
+    }
+
+    #[tokio::test]
+    async fn the_dev_and_the_remote_way_start_the_worker_in_its_reading_mode_stage_no_plan_and_no_secrets_and_clear_nothing()
+     {
+        // What a worker in its reading mode writes is no stream.
+        const LISTING: &str = "{\"runs\":[]}\n";
+        let params: toml::Value = toml::from_str(r#"greeting = "hello""#).unwrap();
+
+        for (read, reading) in reads() {
+            let job = Job {
+                mode: Mode::Runs(read),
+                params: Some(&params),
+                ..job()
+            };
+            assert_eq!(job.label("web", true), "runs web --dev");
+            assert_eq!(job.change_set_file().unwrap(), None);
+
+            // The local way hands the worker nothing of the project.
+            let local = job
+                .command("lusid-apply", "/project", Vec::new(), None)
+                .unwrap();
+            assert_eq!(
+                local.shell_line(),
+                format!("lusid-apply --log info {reading}")
+            );
+
+            // The dev way puts the worker, and stages no plan directory,
+            // no key and no secrets.
+            let session = StandIn::new(LISTING, WorkerEnd::Channel(Some(0)));
+            let steps = session.steps();
+            let way = DevWay {
+                secrets: no_secrets_are_asked_for(),
+                ..dev_way(session, job.clone(), None)
+            };
+            let kept = kept_of(way, "runs web --dev").await;
+            assert_eq!(
+                steps.taken(),
+                [
+                    "run cloud-init status --wait".to_owned(),
+                    DEV_PUTS_THE_WORKER[0].to_owned(),
+                    DEV_PUTS_THE_WORKER[1].to_owned(),
+                    format!("start /home/debian/lusid-apply --log info {reading}"),
+                    "the worker ended".to_owned(),
+                    "close".to_owned(),
+                ],
+                "{reading}"
+            );
+            assert_eq!(kept, LISTING.as_bytes(), "{reading}");
+
+            // The remote way puts the worker, as root and as another user,
+            // and clears nothing: not the secrets directory before the
+            // start, which a run in flight reads, and not after it.
+            let ways = [
+                ("root", BOOTSTRAP_AS_ROOT, ROOT_PUTS_THE_WORKER, ""),
+                (
+                    "deploy",
+                    BOOTSTRAP_AS_DEPLOY,
+                    DEPLOY_PUTS_THE_WORKER,
+                    "sudo -n ",
+                ),
+            ];
+            for (user, bootstrap, puts_the_worker, sudo) in ways {
+                let session = StandIn::new(LISTING, WorkerEnd::Channel(Some(0)));
+                let steps = session.steps();
+                let remote = remote_as(user);
+                let way = RemoteWay {
+                    identity_given: true,
+                    secrets: no_secrets_are_asked_for(),
+                    ..remote_way(session, job.clone(), &remote, Vec::new())
+                };
+                let kept = kept_of(way, "runs web").await;
+                assert_eq!(
+                    steps.taken(),
+                    [
+                        bootstrap.to_owned(),
+                        puts_the_worker[0].to_owned(),
+                        puts_the_worker[1].to_owned(),
+                        format!("start {sudo}/var/lib/lusid/lusid-apply --log info {reading}"),
+                        "the worker ended".to_owned(),
+                        "close".to_owned(),
+                    ],
+                    "{user}, {reading}"
+                );
+                assert_eq!(kept, LISTING.as_bytes(), "{user}, {reading}");
+            }
+        }
+    }
+
+    /// The path the worker of `steps` is started from: the program of its
+    /// one `start` step, past the `sudo -n` a user other than root starts
+    /// it under.
+    fn started_from(steps: &[String]) -> String {
+        let started: Vec<&str> = steps
+            .iter()
+            .filter_map(|step| step.strip_prefix("start "))
+            .collect();
+        assert_eq!(started.len(), 1, "one worker is started: {steps:?}");
+        let words = shell_words::split(started[0]).expect("the line splits into words");
+        let program = match &words[..] {
+            [sudo, n, program, ..] if sudo == "sudo" && n == "-n" => program,
+            [program, ..] => program,
+            [] => panic!("the start names a program: {steps:?}"),
+        };
+        program.clone()
+    }
+
+    /// Whether `step` writes to `path` itself, or over it: a `put` at it
+    /// or at a directory above it, or a command that names it any way but
+    /// as what a file beside it is renamed to.
+    fn writes_in_place(step: &str, path: &str) -> bool {
+        if let Some(put) = step.strip_prefix("put ") {
+            let (_, at) = put.rsplit_once(" at ").expect("a put says where");
+            let at = at
+                .split(", mode ")
+                .next()
+                .expect("a split has a first part");
+            return at == path || path.starts_with(&format!("{at}/"));
+        }
+        let Some(command) = step.strip_prefix("run ") else {
+            return false;
+        };
+        command.split(" && ").any(|clause| {
+            let words = shell_words::split(clause).expect("the clause splits into words");
+            let words: &[String] = match &words[..] {
+                [sudo, n, rest @ ..] if sudo == "sudo" && n == "-n" => rest,
+                words => words,
+            };
+            let renames_onto_it = matches!(
+                words,
+                [mv, f, from, to] if mv == "mv" && f == "-f" && from != path && to == path
+            );
+            words.iter().any(|word| word == path) && !renames_onto_it
+        })
+    }
+
+    #[tokio::test]
+    async fn no_start_of_the_dev_or_the_remote_way_writes_in_place_to_the_path_its_worker_is_started_from()
+     {
+        let modes = || {
+            let mut modes = vec![
+                job().mode,
+                Mode::Parse,
+                Mode::Preview {
+                    selection: Vec::new(),
+                },
+            ];
+            modes.extend(reads().into_iter().map(|(read, _)| Mode::Runs(read)));
+            modes
+        };
+        for user in ["the dev VM's user", "root", "deploy"] {
+            for mode in modes() {
+                let case = format!("{user}, {mode:?}");
+                let job = Job { mode, ..job() };
+                let session = clean_session(Some(0));
+                let steps = session.steps();
+                if user == "the dev VM's user" {
+                    kept_of(dev_way(session, job, None), "web --dev").await;
+                } else {
+                    let remote = remote_as(user);
+                    kept_of(remote_way(session, job, &remote, sealed_secret()), "web").await;
+                }
+                let steps = steps.taken();
+                let path = started_from(&steps);
+
+                let in_place: Vec<&String> = steps
+                    .iter()
+                    .filter(|step| writes_in_place(step, &path))
+                    .collect();
+                assert!(in_place.is_empty(), "{case}: {in_place:?}");
+                // The worker was put all the same: a file beside the path
+                // was renamed over it, before the start.
+                let renamed = steps
+                    .iter()
+                    .position(|step| step.contains(&format!(".t.new {path}")));
+                let started = steps.iter().position(|step| step.starts_with("start "));
+                assert!(renamed.is_some() && renamed < started, "{case}: {steps:?}");
+            }
+        }
+
+        // The check itself: a put at the path and at a directory above it
+        // each write in place. An install onto the path is held to be one
+        // too: GNU's removes what is there first, and the path then holds
+        // no worker, or half of one, until the copy ends.
+        let path = "/var/lib/lusid/lusid-apply";
+        for step in [
+            r#"put "worker" at /var/lib/lusid/lusid-apply, mode 755"#,
+            "put the directory /project at /var/lib/lusid",
+            "run sudo -n install -m 0755 /stage/upload /var/lib/lusid/lusid-apply && rm -f /stage/upload",
+            "run mv -f /var/lib/lusid/lusid-apply /var/lib/lusid/lusid-apply",
+        ] {
+            assert!(writes_in_place(step, path), "{step}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_worker_that_cannot_be_renamed_into_place_fails_the_start_and_no_worker_starts() {
+        let remote = remote_as("root");
+        let ways = ["apply web --dev", "apply web"];
+        for label in ways {
+            let session = clean_session(Some(0)).refusing("mv -f");
+            let steps = session.steps();
+
+            let error = if label.ends_with("--dev") {
+                run_within_budget(dev_way(session, job(), None), label).await
+            } else {
+                run_within_budget(remote_way(session, job(), &remote, Vec::new()), label).await
+            }
+            .unwrap_err();
+
+            assert!(
+                matches!(
+                    &error,
+                    AppError::InstallApplyBinary { exit: Some(1), stderr } if stderr == "refused"
+                ),
+                "{label}: {error:?}"
+            );
+            let steps = steps.taken();
+            assert!(
+                !steps.iter().any(|step| step.starts_with("start ")),
+                "{label}: {steps:?}"
+            );
+        }
+    }
+
     /// The worker cannot tell for itself whether anyone can answer an
     /// ask, so a job held to a change set tells it.
     #[test]
@@ -2983,7 +3515,8 @@ mod tests {
             steps.taken(),
             [
                 "run cloud-init status --wait".to_owned(),
-                r#"put "worker" at /home/debian/lusid-apply, mode 755"#.to_owned(),
+                DEV_PUTS_THE_WORKER[0].to_owned(),
+                DEV_PUTS_THE_WORKER[1].to_owned(),
                 "put the directory /project/plans at /home/debian/project/plans".to_owned(),
                 format!("put {json:?} at /home/debian/change-set.json, mode 600"),
                 "start /home/debian/lusid-apply --root /home/debian/project \
@@ -3017,10 +3550,11 @@ mod tests {
             steps.taken(),
             [
                 BOOTSTRAP_AS_ROOT.to_owned(),
+                ROOT_PUTS_THE_WORKER[0].to_owned(),
+                ROOT_PUTS_THE_WORKER[1].to_owned(),
                 "run rm -rf /var/lib/lusid/stage/secrets && mkdir -p /var/lib/lusid/stage/secrets"
                     .to_owned(),
                 "put the directory /project/plans at /var/lib/lusid/stage/project/plans".to_owned(),
-                r#"put "worker" at /var/lib/lusid/lusid-apply, mode 755"#.to_owned(),
                 format!("put {json:?} at /var/lib/lusid/stage/change-set.json, mode 600"),
                 "start /var/lib/lusid/lusid-apply --root /var/lib/lusid/stage/project \
                  --plan /var/lib/lusid/stage/project/plans/web.lusid --log info \
@@ -3066,7 +3600,8 @@ mod tests {
             steps.taken(),
             [
                 "run cloud-init status --wait",
-                r#"put "worker" at /home/debian/lusid-apply, mode 755"#,
+                DEV_PUTS_THE_WORKER[0],
+                DEV_PUTS_THE_WORKER[1],
                 "put the directory /my project at /home/debian/project",
                 "start /home/debian/lusid-apply --root /home/debian/project \
                  --plan '/home/debian/project/web plan.lusid' --log info --yes",

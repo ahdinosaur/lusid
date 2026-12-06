@@ -11,8 +11,8 @@ use std::future::Future;
 use std::pin::Pin;
 
 use lusid_apply_stdio::{
-    Answer, AppUpdate, AppView, ChangeKind, ChangeSet, Covered, FiredHandler, LeafState, Phase,
-    RunEnding, RunErrorKind, StreamError, StreamReader, Unapproved,
+    Answer, AppUpdate, AppView, ChangeKind, ChangeSet, Covered, FiredHandler, LeafState, ListedRun,
+    Phase, RunEnding, RunErrorKind, RunKind, StreamError, StreamReader, Unapproved,
 };
 use lusid_plan::SelectionName;
 use lusid_render::Render;
@@ -33,10 +33,60 @@ use super::{TuiError, kind_word, placed};
 /// `stdin` mirrors [`super::tui`]'s parameter; plain mode has no interactive
 /// confirm so it never writes acks.
 pub async fn plain<Stdin, Stdout, Stderr, Wait, WaitError>(
+    stdin: Stdin,
+    stdout: Stdout,
+    stderr: Stderr,
+    wait: Pin<Box<Wait>>,
+) -> Result<(), TuiError>
+where
+    Stdin: AsyncWrite + Unpin,
+    Stdout: AsyncRead + Unpin,
+    Stderr: AsyncRead + Unpin,
+    Wait: Future<Output = Result<(), WaitError>>,
+    WaitError: Into<TuiError>,
+{
+    plain_log(stdin, stdout, stderr, wait, StreamOf::LiveRun).await
+}
+
+/// As [`plain`], over the record of a run, which a worker in its reading
+/// mode writes on `stdout`. A record that ends with no final event is no
+/// failed run: its run has not ended, or was killed. Where the worker that
+/// read the record ended cleanly, the digest then ends with
+/// [`NOT_ENDED_LINE`] and this returns `Ok`. Where that worker failed,
+/// nothing says how the run ended, and its failure is returned.
+pub async fn plain_of_record<Stdin, Stdout, Stderr, Wait, WaitError>(
+    stdin: Stdin,
+    stdout: Stdout,
+    stderr: Stderr,
+    wait: Pin<Box<Wait>>,
+) -> Result<(), TuiError>
+where
+    Stdin: AsyncWrite + Unpin,
+    Stdout: AsyncRead + Unpin,
+    Stderr: AsyncRead + Unpin,
+    Wait: Future<Output = Result<(), WaitError>>,
+    WaitError: Into<TuiError>,
+{
+    plain_log(stdin, stdout, stderr, wait, StreamOf::Record).await
+}
+
+/// What the plain log reads: the stream of a run as it runs, or the record
+/// of one, read back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StreamOf {
+    LiveRun,
+    Record,
+}
+
+/// The digest's last line for a record that holds no final event.
+const NOT_ENDED_LINE: &str = "run not ended: its record holds no final event";
+
+async fn plain_log<Stdin, Stdout, Stderr, Wait, WaitError>(
     _stdin: Stdin,
     stdout: Stdout,
     stderr: Stderr,
     wait: Pin<Box<Wait>>,
+    stream_of: StreamOf,
 ) -> Result<(), TuiError>
 where
     Stdin: AsyncWrite + Unpin,
@@ -70,9 +120,14 @@ where
             line = stdout_lines.next_line(), if !stdout_done => {
                 match line {
                     Ok(Some(line)) => {
-                        let read = reader
-                            .read(line.as_bytes())
-                            .inspect_err(|refusal| eprintln!("{}", refusal_line(refusal)))?;
+                        // A record that does not read says nothing of how
+                        // its run ended, so only a live run's refusal is
+                        // a line that says the run failed.
+                        let read = reader.read(line.as_bytes()).inspect_err(|refusal| {
+                            if stream_of == StreamOf::LiveRun {
+                                eprintln!("{}", refusal_line(refusal));
+                            }
+                        })?;
                         if let Some(sequenced) = read {
                             let update = sequenced.event;
                             // The digest is computed against pre-fold state.
@@ -89,7 +144,11 @@ where
                     Ok(None) => {
                         stdout_done = true;
                         stream_end = reader.end();
-                        if let Err(refusal) = &stream_end {
+                        // What a record with no final event means waits on
+                        // how the worker that read it ended, below.
+                        if let Err(refusal) = &stream_end
+                            && stream_of == StreamOf::LiveRun
+                        {
                             eprintln!("{}", refusal_line(refusal));
                         }
                     }
@@ -113,9 +172,16 @@ where
 
     // The worker's own failure comes first: it holds the exit code, and a
     // worker that failed is why its stream has no final event.
-    match outcome {
-        None => Ok(()),
-        Some(result) => result.and(stream_end.map_err(Into::into)),
+    match (outcome, stream_end, stream_of) {
+        (None, _, _) => Ok(()),
+        (Some(Err(failure)), _, _) => Err(failure),
+        // The worker read the record to its end, and it holds no final
+        // event: its run has not ended.
+        (Some(Ok(())), Err(StreamError::NoFinalEvent), StreamOf::Record) => {
+            eprintln!("{NOT_ENDED_LINE}");
+            Ok(())
+        }
+        (Some(Ok(())), stream_end, _) => stream_end.map_err(Into::into),
     }
 }
 
@@ -491,6 +557,36 @@ fn ending_line(ending: &RunEnding, app: &AppView) -> String {
     }
 }
 
+/// How a listing says a run ended, in the words the digest ends a run
+/// with: `succeeded`, `failed (<kind>)`, `aborted at epoch <n>` and `needs
+/// approval at epoch <n>`, each as [`ending_line`] has it after `run `. An
+/// apply that succeeded says whether it changed anything, which a listing
+/// reads from the final event alone, with no count. A record with no final
+/// event is a run that has `not ended`, and one that does not read says
+/// why.
+pub(crate) fn listed_ending(run: &ListedRun) -> String {
+    if let Some(why) = &run.unread {
+        return format!("unread: {why}");
+    }
+    let Some(ended) = &run.ended else {
+        return "not ended".to_owned();
+    };
+    match &ended.ending {
+        RunEnding::Succeeded { had_changes } => match (run.run.kind(), had_changes) {
+            (RunKind::Apply, true) => "succeeded: changes applied".to_owned(),
+            (RunKind::Apply, false) => "succeeded: no changes".to_owned(),
+            (RunKind::Parse | RunKind::Preview, _) => "succeeded".to_owned(),
+        },
+        RunEnding::Failed { error } => format!("failed ({})", kind_word(&error.kind)),
+        RunEnding::Aborted { resource_epoch } => {
+            format!("aborted at epoch {}", resource_epoch + 1)
+        }
+        RunEnding::NeedsApproval { resource_epoch, .. } => {
+            format!("needs approval at epoch {}", resource_epoch + 1)
+        }
+    }
+}
+
 /// The line for a stream the reader refused, at a line or at its end,
 /// which says the run failed. A stream ends with no final event when the
 /// worker could not write one, as when it is killed.
@@ -581,8 +677,8 @@ fn count_changed_leaves(app: &AppView) -> usize {
 mod tests {
     use super::*;
     use lusid_apply_stdio::{
-        AppUpdate, AtomAnswer, ChangeSet, Covered, Difference, FiredHandler, RunError, RunKind,
-        RunName, RunStart, SourcePosition, SourceSpan,
+        AppUpdate, AtomAnswer, ChangeSet, Covered, Difference, Ended, FiredHandler, RunError,
+        RunKind, RunName, RunStart, SourcePosition, SourceSpan,
     };
     use lusid_operation::Operation;
     use lusid_operation::operations::file::FilePath;
@@ -598,6 +694,69 @@ mod tests {
     /// The key of the atom [`resource_leaf`] makes for `path`.
     fn key(path: &str) -> AtomKey {
         AtomKey::new("file", path)
+    }
+
+    #[test]
+    fn a_listing_says_how_each_run_ended_in_the_digest_s_words() {
+        let listed = |run: &str, ending: Option<RunEnding>| ListedRun {
+            run: run.parse().expect("the test's name is one"),
+            began: None,
+            started: None,
+            ended: ending.map(|ending| Ended {
+                at: "2026-12-06T02:36:44Z".parse().expect("a time"),
+                ending,
+            }),
+            unread: None,
+        };
+        let (apply, preview, parse) = (
+            "20261206-023643-123-apply",
+            "20261206-023643-123-preview",
+            "20261206-023643-123-parse",
+        );
+        let succeeded = |had_changes| Some(RunEnding::Succeeded { had_changes });
+        let failed = RunEnding::Failed {
+            error: RunError {
+                kind: RunErrorKind::NotAsApproved {
+                    resource_epoch: 0,
+                    differences: Vec::new(),
+                },
+                message: "not as approved".to_owned(),
+            },
+        };
+        let cases = [
+            (listed(apply, succeeded(true)), "succeeded: changes applied"),
+            (listed(apply, succeeded(false)), "succeeded: no changes"),
+            // A preview changes nothing and a parse probes nothing, so
+            // neither says that nothing changed.
+            (listed(preview, succeeded(false)), "succeeded"),
+            (listed(parse, succeeded(false)), "succeeded"),
+            (listed(apply, Some(failed)), "failed (not-as-approved)"),
+            (
+                listed(apply, Some(RunEnding::Aborted { resource_epoch: 1 })),
+                "aborted at epoch 2",
+            ),
+            (
+                listed(
+                    apply,
+                    Some(RunEnding::NeedsApproval {
+                        resource_epoch: 0,
+                        differences: Vec::new(),
+                    }),
+                ),
+                "needs approval at epoch 1",
+            ),
+            (listed(apply, None), "not ended"),
+            (
+                ListedRun {
+                    unread: Some("another version wrote it".to_owned()),
+                    ..listed(apply, None)
+                },
+                "unread: another version wrote it",
+            ),
+        ];
+        for (run, words) in cases {
+            assert_eq!(listed_ending(&run), words, "{run:?}");
+        }
     }
 
     fn resource_leaf(path: &str) -> PlanTree<Atom> {

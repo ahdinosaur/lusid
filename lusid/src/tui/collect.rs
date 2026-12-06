@@ -8,11 +8,14 @@
 //!
 //! This reader approves nothing: an epoch that asks to be applied is told
 //! no, and the worker ends its run there, before any operation.
+//!
+//! A worker in its reading mode may write what is no stream, as the listing
+//! of its machine's runs. [`keep`] hands a caller all of it, unread.
 
 use std::future::Future;
 use std::pin::Pin;
 
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, BufReader};
 
 use lusid_apply_stdio::{AckAction, AppUpdate, StreamReader};
 
@@ -54,6 +57,59 @@ where
         Ok(reader)
     };
     to_the_end(streams, wait).await
+}
+
+/// Read to their end the streams of a worker whose stdout is no stream of
+/// events, as the listing of a machine's runs is: all of `stdout` onto
+/// `kept`, unread, and each line of `stderr` to `err`, as it arrives.
+/// Returns once both have ended and `wait` has resolved, with the failure
+/// `wait` gave, if any. What `kept` holds of a worker that failed is not
+/// the whole of what it was asked for. A stream that cannot be read or
+/// passed on ends the read at once, without waiting for the worker.
+///
+/// `stdin` is held open to the end and never written.
+pub async fn keep<Stdin, Stdout, Stderr, Wait, WaitError, Err>(
+    _stdin: Stdin,
+    mut stdout: Stdout,
+    stderr: Stderr,
+    wait: Pin<Box<Wait>>,
+    kept: &mut Vec<u8>,
+    err: Err,
+) -> Result<(), TuiError>
+where
+    Stdin: AsyncWrite + Unpin,
+    Stdout: AsyncRead + Unpin,
+    Stderr: AsyncRead + Unpin,
+    Wait: Future<Output = Result<(), WaitError>>,
+    WaitError: Into<TuiError>,
+    Err: AsyncWrite + Unpin,
+{
+    let streams = async {
+        tokio::try_join!(
+            async {
+                let read = stdout.read_to_end(kept).await;
+                read.map(drop).map_err(TuiError::ReadApplyStdout)
+            },
+            async { pass_lines(stderr, err).await.map_err(TuiError::PassStderr) }
+        )
+    };
+    tokio::pin!(streams);
+    let mut wait = wait;
+
+    // unbiased: either order gives the same result. A stream that fails
+    // ends the read in both arms, and otherwise each arm goes on to await
+    // the other future.
+    let waited = tokio::select! {
+        read = &mut streams => {
+            read?;
+            wait.await
+        }
+        waited = &mut wait => {
+            streams.await?;
+            waited
+        }
+    };
+    waited.map_err(Into::into)
 }
 
 /// Read the worker's stream from `from` to its end, each event onto
@@ -114,6 +170,40 @@ mod tests {
             .parse()
             .expect("the test's time is one");
         serde_json::to_string(&Sequenced { seq, at, event }).expect("encode an event")
+    }
+
+    #[tokio::test]
+    async fn what_a_worker_wrote_is_kept_whole_and_unread_and_a_failed_worker_fails_the_read() {
+        // No stream: a line that no reader of events would take.
+        let written = "{\"runs\":[]}\n";
+        for (end, code) in [
+            (Ok(()), None),
+            (Err(WorkerFailure::Exited { code: 5 }), Some(5)),
+        ] {
+            let mut kept = Vec::new();
+            let mut err = Vec::new();
+
+            let read = keep(
+                tokio::io::sink(),
+                written.as_bytes(),
+                &b"a log line\n"[..],
+                ended(end),
+                &mut kept,
+                &mut err,
+            );
+            let result = tokio::time::timeout(BUDGET, read)
+                .await
+                .expect("the read ended");
+
+            let failed = match result {
+                Ok(()) => None,
+                Err(TuiError::Worker(WorkerFailure::Exited { code })) => Some(code),
+                Err(other) => panic!("the read failed with {other:?}"),
+            };
+            assert_eq!(failed, code);
+            assert_eq!(kept, written.as_bytes());
+            assert_eq!(err, b"a log line\n");
+        }
     }
 
     #[tokio::test]

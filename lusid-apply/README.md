@@ -164,6 +164,14 @@ The worker keeps every run's stream on the machine it runs on: each line it writ
 - **Who can read it.** The user the worker runs as, and no other: the directory is made with mode `0700` and a record with `0600`. A record holds each change in full, a file's content among it. The worker refuses a directory that was there and is not its user's alone, or is a link.
 - **What it may hold of a secret.** What the stream holds: a record is no more redacted than the stream. [The secrets guide](../docs/guides/secrets.md#where-plaintext-lives) says what that is.
 - **A record that cannot be kept.** No run goes on with no record. Where the record cannot be begun, the worker writes its version and a final event that names the directory, the record in the way or the variable of the environment at fault to stdout alone, reads nothing of the plan, and exits 2. That run leaves no record, and so does one that cannot drop an older record to hold the bound. Where a line cannot be written later, the run ends there the same way, and its final event still goes to stdout. After a write to the record fails, nothing more is written to it: the record ends where that write failed, so a torn line is its last, and the record holds no final event, as a killed run's does not. A line that cannot be written to stdout still goes to the record, the final event among them.
+- **Reading them.** The worker reads its own records, in its reading mode (`src/read.rs`): `--list-runs` and `--show-run <run>`, each of which runs no plan. It is started as any run is, by the same way in and as the same user, so a remote machine's records are read as root.
+  - Such a start is no run. It keeps no record, and drops none.
+  - It makes no directory, and a machine with none holds no run. A directory that is there and is not its user's alone, or is a link, is refused by name, as a run refuses it.
+  - `--list-runs` writes one JSON document on one line: for each record, newest first, the run's name, when it began, what its second line says of it and how it ended (`Runs` in [`lusid-apply-stdio`](../apply-stdio)). It reads three lines of a record, the first, the second and the last whole one, so its cost does not grow with a record's length.
+  - A record's last line can be torn, so both read as far as the last newline. A record with no final event there is a run that has not ended: nothing tells a run in flight from one that was killed.
+  - A record that does not read as a stream of this worker's version is listed by its name, with why under `unread`. No listing fails over one record.
+  - `--show-run <run>` writes the record's lines as they were written. A run with no record is refused by its name, with exit code 5.
+  - The run is named by a `RunName`, which a text is only by the form the worker gives a run. The command line is read into one before any path is built, and the path is built from it alone (`record_path` in `src/record.rs`). So a text that holds a `/` or a `..` opens no file.
 - **In a test.** A test hands the worker a state directory inside its temp dir, as `XDG_STATE_HOME`, so no test writes a record anywhere else. The harness of the worker's tests does it (`tests/main/harness.rs`), and so does that of the `lusid` binary's.
 
 A record is not synced to the disk as it is written.
@@ -179,10 +187,14 @@ lusid-apply --root <path> --plan <path.lusid> [--params '{"k":"v"}'] [--log info
              --preview [--select <name>]...
 lusid-apply --root <path> --plan <path.lusid> [--params '{"k":"v"}'] [--log info]
              --change-set <file> [--change-set-name <name>] [--watched]
+lusid-apply [--log info] --list-runs
+lusid-apply [--log info] --show-run <run>
 ```
 
 An apply asks before each epoch that has something to do, and `--yes` answers each ask itself. `--parse-only` stops once the plan is a tree of atoms in epochs, and probes nothing. `--preview` probes every atom and changes nothing, and is refused beside either of the other two. `--change-set` applies exactly the change set a preview gave, and is refused beside each of the other three. It asks nothing, but for a change the preview could not know where `--watched` says someone is there to answer. `--select` has an apply or a preview cover a part of the plan, and is refused beside `--parse-only` and `--change-set`.
 
 `--root` is the project's directory as this machine holds it, and `--plan` is a plan file in it. A `--plan` that lies outside the root is refused as a command line that does not read: with exit 2 and no stream.
 
-It exits 0 on a run that succeeded, 1 where the plan or what it targets is wrong, 2 where its environment is, its record that cannot be kept among it, or a name of its selection names nothing, 3 where its change set was not applied in full, 4 where a run held to a change set needs an approval and nobody is watching, and 130 on a no at an ask (`src/main.rs`).
+`--list-runs` and `--show-run` read [the records](#the-record) of this machine's runs, and run no plan. Each takes `--log` and no other argument: one that says something of a plan or of a run is refused beside either. Stdout is then the listing, or the record's lines, and no stream of the start's own.
+
+It exits 0 on a run that succeeded, 1 where the plan or what it targets is wrong, 2 where its environment is, its record that cannot be kept among it, or a name of its selection names nothing, 3 where its change set was not applied in full, 4 where a run held to a change set needs an approval and nobody is watching, and 130 on a no at an ask (`src/main.rs`). A read of the records exits 0 once it has written what it read, whatever became of the runs it read of, 5 where `--show-run` names a run with no record, and 2 where the records cannot be read.

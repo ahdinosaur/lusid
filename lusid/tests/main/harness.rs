@@ -250,6 +250,14 @@ plan = "./{PLAN_NAME}"
         records
     }
 
+    /// Write `text` as the record of the run `name`, where a worker here
+    /// keeps its records: for a record no run of this machine would leave,
+    /// as that of a run that was killed. A run has made the directory.
+    pub fn write_record(&self, name: &str, text: &str) {
+        fs::write(self.records_dir().join(format!("{name}.jsonl")), text)
+            .expect("write the record");
+    }
+
     /// Whether a worker has run here: the first makes the directory its
     /// record is kept in, and nothing else does.
     pub fn has_records_dir(&self) -> bool {

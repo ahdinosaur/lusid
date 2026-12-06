@@ -70,6 +70,26 @@ it. It refuses, with a [`StreamError`](src/reader.rs):
 A blank line is skipped. The reader does not check the sequence numbers:
 what a consumer does about a missing number is not decided.
 
+## The listing of runs
+
+One document of this crate is no stream: [`Runs`](src/runs.rs), the listing of the runs a machine keeps a record of. The worker writes it for `lusid-apply --list-runs`, as one JSON object on one line, and `lusid runs <machine> --json` prints it.
+
+```json
+{"runs":[{"run":"20261206-023643-123-apply","began":"2026-12-06T02:36:43.123Z","started":{"run":"20261206-023643-123-apply","kind":"Apply","plan":"plans/web.lusid","selection":[],"change_set":null},"ended":{"at":"2026-12-06T02:36:44.902Z","ending":{"Succeeded":{"had_changes":true}}},"unread":null}]}
+```
+
+Each entry is what three lines of one record hold, newest run first:
+
+| Field | What |
+| --- | --- |
+| `run` | The run's name, as its record is named. |
+| `began` | The `at` of the record's first line. |
+| `started` | The payload of its second line, `RunStarted`. |
+| `ended` | The `at` of its last whole line, and under `ending` that line's payload, `RunEnded`. `null` where the last whole line is no final event: the run has not ended. |
+| `unread` | Why the record does not read as a stream of this version, and `null` where it does. The three fields above are then `null`. |
+
+A time is written as a line's `at` is, with three digits after the second. The listing has no version of its own: `lusid` embeds its worker, so the two are one build.
+
 ## Events
 
 Variants carry the structured domain types ([`ResourceParams`], [`Atom`],

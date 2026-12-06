@@ -48,9 +48,10 @@ mod palette;
 mod pass_through;
 mod plain;
 
-pub use collect::collect;
+pub use collect::{collect, keep};
 pub use pass_through::pass_through;
-pub use plain::plain;
+pub(crate) use plain::listed_ending;
+pub use plain::{plain, plain_of_record};
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;

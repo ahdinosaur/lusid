@@ -101,6 +101,7 @@ use thiserror::Error;
 
 mod change_set;
 mod reader;
+mod runs;
 mod started;
 mod unapproved;
 
@@ -109,6 +110,7 @@ pub use change_set::{
     HandlerDiff, written_alike,
 };
 pub use reader::{StreamError, StreamReader};
+pub use runs::{Ended, ListedRun, Runs};
 pub use started::{NoLaterName, RunKind, RunName, RunNameError, RunStart, RunStartError};
 pub use unapproved::{Difference, Unapproved};
 

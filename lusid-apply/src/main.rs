@@ -24,9 +24,16 @@
 //!   started as `--watched`, so nobody was there to ask. Nothing failed.
 //!   A fresh preview can probe that atom, and its change set holds the
 //!   change.
+//! - `5` where `--show-run` names a run this machine keeps no record of.
 //! - `130` on user abort at a confirm prompt (mirrors the SIGINT
 //!   convention so shells / CI can distinguish "operator said no" from
 //!   "something broke").
+//!
+//! `--list-runs` and `--show-run` read the records of this machine's runs
+//! and run no plan: stdout is then the listing, or the record's lines, and
+//! no stream of the start's own. Each exits `0` once it has written what it
+//! read, whatever became of the runs it read of, `5` as above, and `2`
+//! where the records cannot be read.
 
 use clap::Parser;
 use lusid_plan::SelectionName;
@@ -34,24 +41,46 @@ use std::path::PathBuf;
 use tracing::{debug, error};
 use tracing_subscriber::{EnvFilter, fmt};
 
-use lusid_apply::{ApplyError, ApplyOptions, Approval, Mode, apply, plan_in_project};
+use lusid_apply::{
+    ApplyError, ApplyOptions, Approval, Mode, Read, ReadError, apply, plan_in_project, read_records,
+};
+use lusid_apply_stdio::RunName;
+
+/// Every argument that says something of a plan or of a run of one, which
+/// a read of the records takes none of.
+const OF_A_RUN: [&str; 13] = [
+    "root_path",
+    "plan_path",
+    "params_json",
+    "identity_path",
+    "secrets_dir",
+    "guest_mode",
+    "parse_only",
+    "preview",
+    "yes",
+    "change_set",
+    "watched",
+    "change_set_name",
+    "select",
+];
 
 #[derive(Parser, Debug)]
 #[command(name = "lusid-apply", about = "Apply a Lusid plan.", version)]
 struct Cli {
     /// Absolute or relative path to the project's directory on this
     /// machine: the one that holds `lusid.toml`, or where its plan files
-    /// were staged.
-    #[arg(long = "root")]
-    root_path: PathBuf,
+    /// were staged. Every run takes it, and a read of the records does not.
+    #[arg(long = "root", required_unless_present_any = ["list_runs", "show_run"])]
+    root_path: Option<PathBuf>,
 
     /// Absolute or relative path to the .lusid plan file, which lies in
     /// the root. Its location relative to the root is its name, which is
     /// what an error and the stream call it. A nested plan is named the
     /// same way, by its `module` string resolved against the name of the
-    /// file that calls it.
-    #[arg(long = "plan")]
-    plan_path: PathBuf,
+    /// file that calls it. Every run takes it, and a read of the records
+    /// does not.
+    #[arg(long = "plan", required_unless_present_any = ["list_runs", "show_run"])]
+    plan_path: Option<PathBuf>,
 
     /// Parameters as a JSON string (top-level object).
     ///
@@ -150,6 +179,27 @@ struct Cli {
     #[arg(long = "select", value_name = "NAME", conflicts_with_all = ["parse_only", "change_set"])]
     select: Vec<SelectionName>,
 
+    /// List the runs this machine keeps a record of, as the user this is
+    /// run as, newest first, and run no plan. Stdout is one JSON document
+    /// on one line: for each record the run's name, when it began, what it
+    /// said of itself as it began and how it ended. A record with no final
+    /// event is a run that has not ended. This is no run, and keeps no
+    /// record. Takes `--log` and no other argument.
+    #[arg(long = "list-runs", conflicts_with_all = OF_A_RUN, conflicts_with = "show_run")]
+    list_runs: bool,
+
+    /// Write the record of the run RUN on stdout, as its lines were
+    /// written, as far as its last whole line, and run no plan.
+    ///
+    /// RUN is a run's name as the worker gives one, as
+    /// `20261206-023643-123-apply`, and no other text: one that holds a
+    /// `/` or a `..` is refused before any path is built from it. A run
+    /// this machine keeps no record of is refused by its name, with exit
+    /// code 5. This is no run, and keeps no record. Takes `--log` and no
+    /// other argument.
+    #[arg(long = "show-run", value_name = "RUN", conflicts_with_all = OF_A_RUN)]
+    show_run: Option<RunName>,
+
     /// Log level (e.g., trace, debug, info, warn, error). Default: info.
     #[arg(long = "log", default_value = "info")]
     log: String,
@@ -160,6 +210,25 @@ async fn main() {
     let cli = Cli::parse();
     install_tracing(&cli.log);
     debug!(cli = ?cli, "parsed cli");
+
+    // A read of the records is no run: it takes nothing of a plan, and
+    // writes no stream of its own.
+    let read = match cli.show_run {
+        Some(run) => Some(Read::Show(run)),
+        None if cli.list_runs => Some(Read::List),
+        None => None,
+    };
+    if let Some(read) = read {
+        if let Err(err) = read_records(read).await {
+            error!("{err}");
+            std::process::exit(read_exit_code(&err));
+        }
+        return;
+    }
+    let (Some(root_path), Some(plan_path)) = (cli.root_path, cli.plan_path) else {
+        error!("--root and --plan are not given, and every run takes both");
+        std::process::exit(2);
+    };
 
     // `--watched` says what a run held to a change set does, and nothing
     // of any other run. Without `--change-set` it is a command line the
@@ -175,7 +244,7 @@ async fn main() {
         std::process::exit(2);
     }
     // So is a `--plan` that lies outside the project at `--root`.
-    let (root_path, plan_id) = match plan_in_project(&cli.root_path, &cli.plan_path) {
+    let (root_path, plan_id) = match plan_in_project(&root_path, &plan_path) {
         Ok(found) => found,
         Err(err) => {
             error!("{err}");
@@ -256,6 +325,21 @@ fn exit_code(error: &ApplyError) -> i32 {
         ApplyError::NeedsApproval { .. } => 4,
 
         ApplyError::AbortedByUser { .. } => 130,
+    }
+}
+
+/// Map [`ReadError`] to a process exit code: `5` for a run this machine
+/// keeps no record of, which a caller tells from a read that broke, and
+/// `2` for every other, as the environment's faults of a run have.
+fn read_exit_code(error: &ReadError) -> i32 {
+    match error {
+        ReadError::NoRecord { .. } => 5,
+
+        ReadError::Paths(_)
+        | ReadError::Records(_)
+        | ReadError::Read { .. }
+        | ReadError::Json(_)
+        | ReadError::WriteStdout(_) => 2,
     }
 }
 
