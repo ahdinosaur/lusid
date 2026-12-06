@@ -532,12 +532,15 @@ pub(crate) struct Worker {
 pub(crate) trait Way {
     /// Put on the machine what the worker needs there, lusid's own files
     /// and no more, and start the worker. A step that fails ends the run
-    /// before any worker starts.
+    /// before any worker starts, and the start lets go of the run's own
+    /// directory, or the local way's change set, where it staged one: no
+    /// worker began that would give it back.
     async fn start(&mut self) -> Result<Worker, AppError>;
 
     /// Give back what the way took for this run and the run does not give
     /// back itself: its session, and for the local way the change set it
-    /// staged. It cannot fail the run, so it logs what goes wrong.
+    /// staged. Called after every start, one that failed included. It
+    /// cannot fail the run, so it logs what goes wrong.
     ///
     /// What the dev and the remote way staged for the run is the run's to
     /// give back: its worker removes it at the run's end, which may come
@@ -549,7 +552,8 @@ pub(crate) trait Way {
 /// with `renderer`, then give back what the way took, however the run
 /// ended. Fails with a [`WorkerFailure`] when the worker ended any way but
 /// cleanly, or with the refusal of a stream its reader would not take
-/// ([`TuiError::Stream`]).
+/// ([`TuiError::Stream`]). A start that fails is given back too, and the
+/// run fails with the start's error.
 ///
 /// A worker in its reading mode that follows a run is the worker of a
 /// front end, which may leave that run: `follows` is what `lusid` knows of
@@ -558,12 +562,6 @@ pub(crate) trait Way {
 /// other worker is handed `None`.
 ///
 /// Every command and every MCP tool that runs a worker starts it here.
-///
-/// TODO(cc): a `start` that fails gives nothing back, so its session stays
-/// open, and the change set the local way staged stays in lusid's cache,
-/// named for its process. The dev and the remote way let the directory
-/// they staged for the run go where their start fails, so that what held
-/// it removes it, since no worker began that would.
 pub(crate) async fn run_worker<W, Out>(
     mut way: W,
     label: &str,
@@ -574,7 +572,13 @@ where
     W: Way,
     Out: AsyncWrite + Unpin,
 {
-    let worker = way.start().await?;
+    let worker = match way.start().await {
+        Ok(worker) => worker,
+        Err(error) => {
+            way.give_back().await;
+            return Err(error);
+        }
+    };
     let rendering = rendered(worker, label, renderer);
     let Some(followed) = follows else {
         let result = rendering.await;

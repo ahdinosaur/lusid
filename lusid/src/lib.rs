@@ -1755,6 +1755,9 @@ impl Way for LocalWay<'_> {
             Some(bytes) => {
                 let path = worker.with_file_name(format!("{}.{CHANGE_SET_FILE}", start_tag()));
                 if let Err(source) = write_private(&path, &bytes).await {
+                    // A write that failed part way leaves a file no run
+                    // reads or removes.
+                    remove_change_set(&path).await;
                     return Err(AppError::StageChangeSet { path, source });
                 }
                 let staged = path.to_string_lossy().into_owned();
@@ -1763,13 +1766,48 @@ impl Way for LocalWay<'_> {
             }
             None => None,
         };
+        let started = self
+            .start_staged(worker, secrets, change_set.as_deref(), reads)
+            .await;
+        // No worker began that would read the change set, so it goes now.
+        if started.is_err()
+            && let Some(path) = self.watched.staged_change_set.get()
+        {
+            remove_change_set(path).await;
+        }
+        started
+    }
+
+    /// Best-effort, and never shadows the run's result.
+    ///
+    /// Where the run was left in flight, the file goes only once the
+    /// worker has read it ([`Watched::change_set_to_remove`]).
+    async fn give_back(&mut self) {
+        if let Some(path) = self.watched.change_set_to_remove() {
+            remove_change_set(path).await;
+        }
+    }
+}
+
+impl LocalWay<'_> {
+    /// Start `worker`, with what was staged for it: `secrets`, the
+    /// arguments that say where they are, and `change_set`, where the
+    /// change set's file was put. `reads` says that the worker reads the
+    /// records and runs no plan.
+    async fn start_staged(
+        &mut self,
+        worker: PathBuf,
+        secrets: Vec<String>,
+        change_set: Option<&str>,
+        reads: bool,
+    ) -> Result<Worker, AppError> {
         // The local way stages no directory for the run: its worker reads
         // the project where it stands.
         let command = self.job.command(
             worker,
             &self.job.root.to_string_lossy(),
             secrets,
-            change_set.as_deref(),
+            change_set,
             None,
         )?;
         if reads {
@@ -1787,22 +1825,20 @@ impl Way for LocalWay<'_> {
         let worker = start_here(&command.carrying_on()).await?;
         Ok(watched_from_its_start(worker, &self.watched))
     }
+}
 
-    /// Best-effort, and never shadows the run's result.
-    ///
-    /// Where the run was left in flight, the file goes only once the
-    /// worker has read it ([`Watched::change_set_to_remove`]).
-    async fn give_back(&mut self) {
-        let Some(path) = self.watched.change_set_to_remove() else {
-            return;
-        };
-        if let Err(err) = tokio::fs::remove_file(path).await {
-            tracing::warn!(
-                ?err,
-                path = %path.display(),
-                "the change set staged for the worker could not be removed"
-            );
-        }
+/// Remove the change set the local way staged at `path`, where it is
+/// there. It cannot fail the run, so it logs what goes wrong.
+async fn remove_change_set(path: &Path) {
+    let removed = tokio::fs::remove_file(path).await;
+    if let Err(err) = removed
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(
+            ?err,
+            path = %path.display(),
+            "the change set staged for the worker could not be removed"
+        );
     }
 }
 
@@ -2034,8 +2070,9 @@ impl HeldStage {
     /// Let the directory go at once, after a start that made it and then
     /// failed before its worker began: no worker is there to give it back,
     /// so what held it removes it, and this returns once that has ended.
-    /// It does not wait on the session's close, which a failed start may
-    /// not reach. It cannot fail the run, whose error is the start's, so
+    /// It does not wait on the session's close, which comes after it
+    /// (`run_worker`), or never where `lusid` is ended first. It cannot
+    /// fail the run, whose error is the start's, so
     /// it logs what goes wrong: the next run to begin on the machine then
     /// removes the directory.
     async fn let_go(mut self) {
@@ -5562,7 +5599,8 @@ setup: (params, system) =>
                 .skip_while(|step| !step.starts_with("hold "))
                 .skip(1)
                 .collect();
-            assert!(after.is_empty(), "{label}: {after:?}");
+            // Nothing is staged, and the session is closed.
+            assert_eq!(after, ["close"], "{label}");
         }
     }
 
@@ -5571,7 +5609,8 @@ setup: (params, system) =>
     /// into it. A start that fails once the directory is held has no
     /// worker to give it back, so the way lets it go at once, and what
     /// held it removes it: the secrets a remote start had staged do not
-    /// stay on the machine. A start that goes on takes no step to let go,
+    /// stay on the machine. It then closes its session, as every start
+    /// that fails does. A start that goes on takes no step to let go,
     /// which its session's close does.
     #[tokio::test]
     async fn the_dev_and_the_remote_way_hold_their_run_s_directory_before_anything_is_staged_into_it_and_a_start_that_fails_lets_it_go()
@@ -5631,11 +5670,62 @@ setup: (params, system) =>
                 .iter()
                 .position(|step| step.starts_with("put that failed at "));
             let failed = failed.unwrap_or_else(|| panic!("{label}: {after:?}"));
-            assert_eq!(after[failed + 1..], ["the holder let go"], "{label}");
+            assert_eq!(
+                after[failed + 1..],
+                ["the holder let go", "close"],
+                "{label}"
+            );
             if !dev {
                 let secret = format!(r#"put "sealed" at {run}/secrets/api_token.age, mode 600"#);
                 assert!(after[..failed].contains(&secret), "{label}: {after:?}");
             }
+        }
+    }
+
+    /// A start that fails starts no worker, and nothing else would close
+    /// its session: so the way closes it, once and as its last step, and
+    /// the run fails with the error of the step that failed. Here a start
+    /// fails before it holds the run's directory. One that fails at the
+    /// hold or after it closes its session too, which
+    /// `a_run_s_directory_whose_name_is_taken_fails_the_start_before_anything_is_staged_there`
+    /// and
+    /// `the_dev_and_the_remote_way_hold_their_run_s_directory_before_anything_is_staged_into_it_and_a_start_that_fails_lets_it_go`
+    /// hold.
+    #[tokio::test]
+    async fn a_start_that_fails_by_the_dev_or_the_remote_way_closes_its_session_and_fails_with_the_step_s_error()
+     {
+        type Failed = fn(&AppError) -> bool;
+        let ssh: Failed = |error| matches!(error, AppError::Ssh(_));
+        let bootstrap: Failed = |error| matches!(error, AppError::BootstrapRemoteDir { .. });
+        let install: Failed = |error| matches!(error, AppError::InstallApplyBinary { .. });
+        let refusing = |text| clean_session(Some(0)).refusing(text);
+        let failing_puts_at = |text| clean_session(Some(0)).failing_puts_at(text);
+        // The start, the session that fails it, and the error the run
+        // fails with.
+        let cases: [(&str, StandIn, Failed); 4] = [
+            ("apply web", refusing("mkdir -p /var/lib/lusid "), bootstrap),
+            ("apply web", failing_puts_at("lusid-apply"), ssh),
+            ("apply web", refusing("install -m 0755"), install),
+            ("apply web --dev", failing_puts_at("lusid-apply"), ssh),
+        ];
+        let remote = remote_as("deploy");
+        for (label, session, failed_with) in cases {
+            let steps = session.steps();
+            let error = if label.ends_with("--dev") {
+                run_within_budget(dev_way(session, job(), None), label).await
+            } else {
+                let way = remote_way(session, job(), &remote, sealed_secret());
+                run_within_budget(way, label).await
+            }
+            .unwrap_err();
+
+            let steps = steps.taken();
+            assert!(failed_with(&error), "{label}: {error:?}, {steps:?}");
+            let started = steps.iter().any(|step| step.starts_with("start "));
+            assert!(!started, "{label}: {steps:?}");
+            let closes = steps.iter().filter(|step| *step == "close").count();
+            assert_eq!(closes, 1, "{label}: {steps:?}");
+            assert_eq!(steps.last().map(String::as_str), Some("close"), "{label}");
         }
     }
 
