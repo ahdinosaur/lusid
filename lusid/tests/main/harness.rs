@@ -238,8 +238,10 @@ plan = "./{PLAN_NAME}"
                     .expect("read an entry of the records' directory")
                     .path()
             })
-            // The lock a run begins under is no record.
+            // The lock a run begins under is no record, and neither is
+            // the road an apply in flight is answered on.
             .filter(|path| path.file_name().is_none_or(|name| name != "begin.lock"))
+            .filter(|path| path.extension().is_none_or(|ends| ends != "answers"))
             .map(|path| {
                 let name = path.file_name().expect("a record's file has a name");
                 let name = name.to_string_lossy();
@@ -444,6 +446,47 @@ plan = "./{PLAN_NAME}"
             .stderr(Stdio::piped())
             .process_group(0);
         command.spawn().expect("start the lusid binary")
+    }
+
+    /// Attach to the run `run` of a local worker here as a front end that
+    /// answers, in place of the terminal UI, which no test has a terminal
+    /// for: start what such a front end's `lusid` starts, the worker
+    /// `lusid` put on this machine, in its reading mode, following the run
+    /// from its start with `--answers`. Its three streams are pipes the
+    /// test holds: it writes an answer on the stdin, as the terminal UI
+    /// does, and leaves by closing it.
+    ///
+    /// A run of `lusid` here has put the worker in the cache by then.
+    pub fn attach_answering(&self, run: &str) -> std::process::Child {
+        let mut command = std::process::Command::new(self.cached_worker());
+        command
+            .args(["--log", "info", "--show-run", run, "--follow", "--answers"])
+            .env_clear()
+            .env("HOME", self.dir.path().join("home"))
+            .env("XDG_STATE_HOME", self.dir.path().join("state"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command.spawn().expect("start the cached worker")
+    }
+
+    /// The worker a local run here started: the one file named
+    /// `lusid-apply` under lusid's cache.
+    fn cached_worker(&self) -> PathBuf {
+        fn find(dir: &Path, found: &mut Vec<PathBuf>) {
+            for entry in fs::read_dir(dir).expect("read lusid's cache") {
+                let path = entry.expect("read an entry of lusid's cache").path();
+                if path.is_dir() {
+                    find(&path, found);
+                } else if path.file_name().is_some_and(|name| name == "lusid-apply") {
+                    found.push(path);
+                }
+            }
+        }
+        let mut found = Vec::new();
+        find(&self.cache(), &mut found);
+        assert_eq!(found.len(), 1, "one worker in lusid's cache: {found:?}");
+        found.remove(0)
     }
 
     /// The file of the one record a worker here has kept.

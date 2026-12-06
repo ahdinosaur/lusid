@@ -5,7 +5,7 @@
 
 use std::{fs, os::unix::fs::PermissionsExt, path::Path};
 
-use lusid_apply_stdio::{AppUpdate, Difference, RunEnding, RunErrorKind, Unapproved};
+use lusid_apply_stdio::{AppUpdate, Difference, EpochAsk, RunEnding, RunErrorKind, Unapproved};
 
 use crate::harness::{MACHINE, ScratchProject, directory_plan, ending, events, final_line};
 use crate::preview::program_then_command;
@@ -210,11 +210,13 @@ fn an_apply_stops_names_the_kind_not_as_approved_and_exits_3_where_the_target_ch
 
 /// The plan writes a program and then probes a command through it, so the
 /// preview answers unknown for the command. The apply finds that the
-/// command would change, which nothing approved. The harness reads the
-/// run through pipes, so nobody watches it, and the run ends as one that
-/// needs approval: no failure and no abort.
+/// command would change, which nothing approved, and asks. The harness
+/// reads the run through pipes, as the plain log, which answers no ask, so
+/// nobody is there, and the run ends as one that needs approval: no
+/// failure and no abort.
 #[test]
-fn an_apply_nobody_watches_ends_as_needing_approval_where_an_unknown_turns_out_to_be_a_change() {
+fn an_apply_with_none_attached_that_answers_ends_as_needing_approval_where_an_unknown_turns_out_to_be_a_change()
+ {
     let project = program_then_command("{tool}");
     let target = project.target();
     let change_set = previewed(&project);
@@ -231,8 +233,9 @@ fn an_apply_nobody_watches_ends_as_needing_approval_where_an_unknown_turns_out_t
          command:check would change, which the preview could not know",
         "{run}"
     );
-    // No epoch asked to be applied.
-    assert!(!run.stderr.contains("ready]"), "{run}");
+    // The one ask is the command's epoch's, and no other epoch asked.
+    assert_eq!(run.stderr.matches("ready]").count(), 1, "{run}");
+    assert!(run.stderr.contains("[epoch 4 ready]"), "{run}");
     // Every epoch before the command's is applied: the directory, the
     // program in it, and the program's mode. No operation of the
     // command's epoch has run: its `install` would make `installed`.
@@ -250,9 +253,9 @@ fn an_apply_nobody_watches_ends_as_needing_approval_where_an_unknown_turns_out_t
 }
 
 /// A program reads the same from the stream: the final event says the
-/// run needs approval, of what and at which epoch, the stream asks
-/// nothing, and it holds the operations of each epoch before that one and
-/// of no other.
+/// run needs approval, of what and at which epoch, the stream holds the
+/// one ask that nobody answered, and it holds the operations of each epoch
+/// before that one and of no other.
 #[test]
 fn under_json_the_final_event_of_a_run_that_needs_approval_says_so_and_no_operation_of_that_epoch_ran()
  {
@@ -266,6 +269,7 @@ fn under_json_the_final_event_of_a_run_that_needs_approval_says_so_and_no_operat
         ending(&run),
         RunEnding::NeedsApproval {
             resource_epoch: 3,
+            ask: EpochAsk::Unknown,
             differences: vec![Unapproved {
                 atom: "command:check".parse().expect("a key"),
                 difference: Difference::WasUnknown {},
@@ -274,12 +278,14 @@ fn under_json_the_final_event_of_a_run_that_needs_approval_says_so_and_no_operat
         "{run}"
     );
     let events = events(&run);
-    assert!(
-        !events
-            .iter()
-            .any(|event| matches!(event, AppUpdate::EpochReady { .. })),
-        "{run}"
-    );
+    let asked: Vec<usize> = events
+        .iter()
+        .filter_map(|event| match event {
+            AppUpdate::EpochReady { resource_epoch, .. } => Some(*resource_epoch),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(asked, [3], "{run}");
     let applied: Vec<usize> = events
         .iter()
         .filter_map(|event| match event {

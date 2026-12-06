@@ -19,13 +19,12 @@
 //!   is not as it approved: the machine or the plan has changed since the
 //!   preview, or an earlier change of the run did other than the preview
 //!   predicted. A fresh preview gives a change set that fits.
-//! - `4` where a run under `--change-set` needs approval: an atom the
-//!   preview could not probe turns out to change, and the run was not
-//!   started as `--watched`, so nobody was there to ask. Nothing failed.
-//!   A fresh preview can probe that atom, and its change set holds the
-//!   change.
+//! - `4` where a run needs approval: it asked, and nobody was there to
+//!   answer. Nothing failed. Under `--change-set` the ask is about an atom
+//!   the preview could not probe that turns out to change: a fresh preview
+//!   can probe that atom, and its change set holds the change.
 //! - `5` where `--show-run` names a run this machine keeps no record of.
-//! - `130` on user abort at a confirm prompt (mirrors the SIGINT
+//! - `130` where a front end said no to an ask (mirrors the SIGINT
 //!   convention so shells / CI can distinguish "operator said no" from
 //!   "something broke").
 //!
@@ -52,10 +51,11 @@
 //! and run no plan: stdout is then the listing, or the record's lines, and
 //! no stream of the start's own. `--show-run` takes `--from`, the line to
 //! start at, and `--follow`, which goes on with a run in flight to its
-//! end. Each exits `0` once it has written what it read, whatever became
-//! of the runs it read of, `5` as above, and `2` where the records cannot
-//! be read, or where a follow is to start past the end of a run that has
-//! ended.
+//! end. A follow from the run's start takes `--answers`: whoever started
+//! it answers that run's asks on this start's stdin. Each exits `0` once
+//! it has written what it read, whatever became of the runs it read of,
+//! `5` as above, and `2` where the records cannot be read, or where a
+//! follow is to start past the end of a run that has ended.
 
 use clap::Parser;
 use lusid_plan::SelectionName;
@@ -71,7 +71,7 @@ use lusid_apply_stdio::RunName;
 
 /// Every argument that says something of a plan or of a run of one, which
 /// a read of the records takes none of.
-const OF_A_RUN: [&str; 15] = [
+const OF_A_RUN: [&str; 14] = [
     "root_path",
     "plan_path",
     "params_json",
@@ -82,7 +82,6 @@ const OF_A_RUN: [&str; 15] = [
     "preview",
     "yes",
     "change_set",
-    "watched",
     "change_set_name",
     "select",
     "carry_on",
@@ -150,10 +149,11 @@ struct Cli {
     #[arg(long = "preview", conflicts_with_all = ["parse_only", "yes"])]
     preview: bool,
 
-    /// Skip the per-epoch confirm prompt; auto-ack every epoch as Apply.
-    /// Without this flag, the apply pauses before each non-empty epoch
-    /// emits `EpochReady` and reads one line of [`AckAction`] JSON from
-    /// stdin to decide whether to proceed.
+    /// Answer every ask of the run yes, unseen. Without this flag, and
+    /// with no change set, the apply emits `EpochReady` before each epoch
+    /// that has something to do, and goes on once a front end that is
+    /// attached as one that answers says yes. Where none is attached, the
+    /// run ends there as one that needs approval, with exit code 4.
     #[arg(long = "yes", short = 'y')]
     yes: bool,
 
@@ -166,21 +166,23 @@ struct Cli {
     #[arg(long = "change-set", conflicts_with_all = ["parse_only", "preview", "yes"])]
     change_set: Option<PathBuf>,
 
-    /// Someone reads this run's stream as it is written, and answers on
-    /// stdin. Takes `--change-set`, and says what the run does where an
-    /// atom the preview could not probe turns out to change. With this
-    /// flag it emits `EpochReady` for that change and reads one line of
-    /// [`AckAction`] JSON from stdin: a yes approves the change, and a
-    /// no, or a stdin that has closed, aborts the run. Without it the run
-    /// reads nothing from stdin and ends there as one that needs
-    /// approval, with exit code 4.
-    // `main` refuses it without `--change-set`. A `requires` here would
-    // not: clap drops a requirement where a flag that conflicts with the
-    // required one is given, as each flag `--change-set` is refused
-    // beside does (clap_builder 4.6.0, `src/parser/validator.rs`,
-    // `is_missing_required_ok`).
-    #[arg(long = "watched")]
-    watched: bool,
+    /// Whoever started this worker is a front end that answers: it reads
+    /// what this start writes from the first line, can show an ask, and
+    /// writes its answer on this start's stdin, one line of JSON for an
+    /// ask, as `{"resource_epoch":3,"action":"apply"}` or `"abort"`. It is
+    /// there until that stdin closes.
+    ///
+    /// On a run that asks, an apply with no `--yes`, the answers are to
+    /// this run's asks. With `--show-run` and `--follow` they are to the
+    /// asks of the run that is followed, which this start passes on to it.
+    /// Refused beside `--from`: a front end that has not read a run from
+    /// its start has not seen what a yes would approve.
+    ///
+    /// A run asks whoever is attached so when it asks. Where nobody is, or
+    /// each who was has left with no answer, the run ends there as one
+    /// that needs approval, with exit code 4. A no ends it as aborted.
+    #[arg(long = "answers", conflicts_with_all = ["parse_only", "preview", "yes", "list_runs", "from"])]
+    answers: bool,
 
     /// What whoever handed the change set over calls it: the file a person
     /// gave `lusid`, which the file at `--change-set` is a copy of, or
@@ -188,7 +190,11 @@ struct Cli {
     /// `--change-set`. A change set that is refused is named by it, since
     /// the copy may be gone once the run has ended. Without it the change
     /// set is named by the file at `--change-set`.
-    // `main` refuses it without `--change-set`, as it does `--watched`.
+    // `main` refuses it without `--change-set`. A `requires` here would
+    // not: clap drops a requirement where a flag that conflicts with the
+    // required one is given, as each flag `--change-set` is refused
+    // beside does (clap_builder 4.6.0, `src/parser/validator.rs`,
+    // `is_missing_required_ok`).
     #[arg(long = "change-set-name", value_name = "NAME")]
     change_set_name: Option<String>,
 
@@ -213,9 +219,6 @@ struct Cli {
     /// that go to the run's record alone. Without this flag the run stays
     /// in the session it was started in, and ends at the first line stdout
     /// does not take.
-    ///
-    /// An ask that nobody is there to answer is still answered with a no:
-    /// a stdin that has closed aborts the run at that ask.
     #[arg(long = "carry-on")]
     carry_on: bool,
 
@@ -248,8 +251,8 @@ struct Cli {
     /// `20261206-023643-123-apply`, and no other text: one that holds a
     /// `/` or a `..` is refused before any path is built from it. A run
     /// this machine keeps no record of is refused by its name, with exit
-    /// code 5. This is no run, and keeps no record. Takes `--log`, `--from`
-    /// and `--follow`, and no other argument.
+    /// code 5. This is no run, and keeps no record. Takes `--log`, `--from`,
+    /// `--follow` and `--answers`, and no other argument.
     #[arg(long = "show-run", value_name = "RUN", conflicts_with_all = OF_A_RUN)]
     show_run: Option<RunName>,
 
@@ -259,9 +262,9 @@ struct Cli {
     /// For a run that is over this changes nothing. A run that is over
     /// with no final event did not end: it was killed, or could not write
     /// its record to the end.
-    // `main` refuses it without `--show-run`, as it does `--watched`
-    // without `--change-set`: clap drops a `requires` where `--list-runs`
-    // is given, which conflicts with the required flag.
+    // `main` refuses it without `--show-run`, as it does
+    // `--change-set-name` without `--change-set`: clap drops a `requires`
+    // where `--list-runs` is given, which conflicts with the required flag.
     #[arg(long = "follow")]
     follow: bool,
 
@@ -303,6 +306,12 @@ async fn main() {
         error!("--follow or --from is given without --show-run, which each takes");
         std::process::exit(2);
     }
+    // A front end answers the asks of a run it follows, to that run's
+    // end: a read that returns at once is there for no ask.
+    if cli.answers && cli.show_run.is_some() && !cli.follow {
+        error!("--answers is given beside --show-run without --follow, which it takes there");
+        std::process::exit(2);
+    }
     // A read of the records is no run: it takes nothing of a plan, and
     // writes no stream of its own.
     let read = match cli.show_run.clone() {
@@ -310,6 +319,7 @@ async fn main() {
             run,
             from: cli.from.unwrap_or(0),
             follow: cli.follow,
+            answers: cli.answers,
         }),
         None if cli.list_runs => Some(Read::List),
         None => None,
@@ -354,15 +364,9 @@ async fn run(cli: Cli) -> i32 {
         return 2;
     };
 
-    // `--watched` says what a run held to a change set does, and nothing
-    // of any other run. Without `--change-set` it is a command line the
-    // worker cannot use, so it ends as one that does not read: with no
-    // stream.
-    if cli.watched && cli.change_set.is_none() {
-        error!("--watched is given without --change-set, which it takes");
-        return 2;
-    }
-    // So does `--change-set-name`, which names that change set.
+    // `--change-set-name` names a change set, and says nothing of a run
+    // held to none. Without `--change-set` it is a command line the worker
+    // cannot use, so it ends as one that does not read: with no stream.
     if cli.change_set_name.is_some() && cli.change_set.is_none() {
         error!("--change-set-name is given without --change-set, which it takes");
         return 2;
@@ -394,6 +398,7 @@ async fn run(cli: Cli) -> i32 {
     };
     let options = ApplyOptions {
         carry_on: cli.carry_on,
+        answers: cli.answers,
         hold,
         root_path,
         plan_id,
@@ -413,7 +418,6 @@ async fn run(cli: Cli) -> i32 {
                 (Some(path), _) => Approval::ChangeSet {
                     path,
                     name: cli.change_set_name,
-                    watched: cli.watched,
                 },
                 (None, true) => Approval::Yes { selection },
                 (None, false) => Approval::Asked { selection },

@@ -39,7 +39,7 @@ The examples below show the `event` alone.
 The first line of every stream is the version:
 
 ```json
-{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":19}}}
+{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":20}}}
 ```
 
 `version` is [`STREAM_VERSION`](src/lib.rs), a whole number. It goes up by
@@ -87,7 +87,7 @@ record's first line, the version, and then the line whose `seq` is the
 point and every line after it:
 
 ```json
-{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":19}}}
+{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":20}}}
 {"seq":7,"at":"2026-12-06T02:36:43.151Z","event":{"ResourceStatesNodeStart":{"atom":"apt:curl"}}}
 {"seq":8,"at":"2026-12-06T02:36:43.160Z","event":{"ResourceStatesNodeComplete":{"atom":"apt:curl","state":"..."}}}
 ```
@@ -290,15 +290,12 @@ Outline:
       `atom`. Its `handlers` hold each handler due in the epoch, as the
       change set holds one: the item's path under `item`, the keys of the
       atoms that fire it under `atoms`, and its `operations`.
-      The producer then blocks reading one line of [`AckAction`] JSON from
-      stdin (`{"action":"apply"}` / `{"action":"abort"}`). Under `--yes` the
-      event is still written, and the producer answers it itself, with no
-      read; EOF or parse error is treated as
-      `Abort` and halts the apply.
+
+      The event is an ask, and the producer runs no op of the epoch until it is answered. A front end that is attached as one that answers writes one line of `AskAnswer` JSON, which names the ask by its epoch: `{"resource_epoch":3,"action":"apply"}`, or `"abort"`. A yes approves what the event showed. A no, or a line that is no answer, ends the run as `Aborted`. An answer that names another epoch is dropped. Where no such front end is attached once the event is written, or each that was leaves with no answer, the run ends as `NeedsApproval` (5). Under `--yes` the event is still written, and the producer answers it itself. [`lusid-apply`](../lusid-apply/README.md#who-answers-an-ask) says who is attached, and what an answer travels on.
 
       A run that applies a change set (`--change-set`) sends no `EpochReady` for an epoch that is as approved, and reads no answer for one: the change set approved its epochs before it began. An epoch found as the change set holds it goes straight on to (e). One that is not ends the run as failed, with the kind `NotAsApproved`, before any of its ops.
 
-      One epoch is neither: all that is not as approved in it is an atom the preview could not probe, answered `Unknown`, that turns out to change. A run started as watched (`--watched`) sends `EpochReady` for it and reads one answer, as above. The summary's `ask` is then `Unknown`, and it holds what is asked and no other change of the epoch: `atoms_changed` and `change_labels` are those atoms, and `handlers` the handlers their changes fire, in this epoch or a later one, each with those atoms alone under `atoms`. `atoms_total` counts the epoch's atoms, as ever. A yes approves both. A run that nobody watches sends no `EpochReady`, reads nothing, and ends as `NeedsApproval` (5), before any of the epoch's ops.
+      One epoch is neither: all that is not as approved in it is an atom the preview could not probe, answered `Unknown`, that turns out to change. The run sends `EpochReady` for it, and is answered as above. The summary's `ask` is then `Unknown`, and it holds what is asked and no other change of the epoch: `atoms_changed` and `change_labels` are those atoms, and `handlers` the handlers their changes fire, in this epoch or a later one, each with those atoms alone under `atoms`. `atoms_total` counts the epoch's atoms, as ever. A yes approves both. With nobody there to answer, the run ends as `NeedsApproval` (5), before any of the epoch's ops.
 
    e. **Change phase**:
       `OperationsApplyEpochAdded { epoch_index, resource_epoch, phase: Change, operations }`
@@ -333,10 +330,8 @@ Outline:
      whether the run changed anything on the target. A preview changes
      nothing, so it ends with `had_changes` `false` whatever its change set
      holds. `lusid-apply` exits 0.
-   - `{"RunEnded":{"Aborted":{"resource_epoch":0}}}` - the run stopped at
-     the confirm (4d) of that epoch, zero-based, before any of its ops.
-     `lusid-apply` exits 130.
-   - `{"RunEnded":{"NeedsApproval":{"resource_epoch":3,"differences":[{"atom":"command:check","difference":{"WasUnknown":{}}}]}}}` - a run that applies a change set stopped before any op of that epoch, zero-based: an atom the preview could not probe turns out to change, and nobody is watching the run to approve that (4d). It is no failure and no abort. `differences` holds each such atom as `WasUnknown`, in the epoch's order, and after them each handler their changes fire as `Handlers`, in the shape a run that is not as approved holds its differences in, below. Epochs before it stay applied. `lusid-apply` exits 4.
+   - `{"RunEnded":{"Aborted":{"resource_epoch":0}}}` - a front end said no to the ask (4d) of that epoch, zero-based, or wrote a line that is no answer, and the run stopped before any of the epoch's ops. `lusid-apply` exits 130.
+   - `{"RunEnded":{"NeedsApproval":{"resource_epoch":3,"ask":"Unknown","differences":[{"atom":"command:check","difference":{"WasUnknown":{}}}]}}}` - the run asked at that epoch, zero-based, and nobody was there to answer (4d), so it stopped before any op of the epoch. It is no failure and no abort. `ask` is which ask it was, and the `EpochReady` before this event shows what it asked. For `Unknown`, in a run that applies a change set, `differences` holds each atom the preview could not probe that turns out to change as `WasUnknown`, in the epoch's order, and after them each handler their changes fire as `Handlers`, in the shape a run that is not as approved holds its differences in, below. For `Epoch`, in an apply with no change set, `differences` is empty. Epochs before it stay applied. `lusid-apply` exits 4.
    - `{"RunEnded":{"Failed":{"error":{"kind":"Secrets","message":"..."}}}}` -
      the run stopped on an error, at any step above, the first included: a
      plan that does not load ends the stream with this event, straight

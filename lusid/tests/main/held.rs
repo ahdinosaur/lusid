@@ -9,10 +9,13 @@
 //! A front end attaches to such a run with `lusid runs <machine> <run>`:
 //! the tests of that hold a run the same way, and read what a front end
 //! writes while the run is held, and once it is let go.
+//!
+//! A run that asks is held at its ask the same way, so that a test knows
+//! who is attached when the run looks for someone to answer.
 
 use std::{
     fs,
-    io::{BufRead, BufReader, Read},
+    io::{BufRead, BufReader, Read, Write},
     path::Path,
     process::{Child, ChildStdout},
 };
@@ -29,6 +32,7 @@ use crate::harness::{
     Gate, MACHINE, ScratchProject, directory_plan, wait_for, wait_until_over, within_budget,
 };
 use crate::mcp::{plan_preview, value};
+use crate::preview::program_then_command;
 
 /// The event the tests here hold an apply at: it has found its change and
 /// approved it, and has not yet made it.
@@ -726,4 +730,187 @@ fn a_lusid_that_leaves_a_run_in_flight_prints_the_command_that_follows_it() {
         fs::read_to_string(&record).expect("read the record")
     );
     assert_finished(&project);
+}
+
+/// The event a run asks with. A run held there has written its ask, and
+/// has not yet looked who is there to answer it.
+const AT_THE_ASK: &str = "EpochReady";
+
+/// The epoch of the command of [`program_then_command`], which an apply
+/// held to a preview's change set asks about: the plan's fourth.
+const ASKED: usize = 3;
+
+/// An apply under `--json`, held to a preview's change set, and held at
+/// its ask about a change that preview could not know. `--json` shows no
+/// ask, so nobody is there to answer by it.
+struct AtItsAsk {
+    /// A project whose plan holds a command the preview cannot probe.
+    project: ScratchProject,
+    /// The `lusid` that started the run.
+    lusid: Child,
+    /// The rest of that `lusid`'s stdout, after the ask.
+    watched: BufReader<ChildStdout>,
+    /// The run's name.
+    run: String,
+    /// What holds the run. Dropping it lets the run go.
+    held: crate::harness::Held,
+    _gate: Gate,
+}
+
+fn held_at_its_ask() -> AtItsAsk {
+    let project = program_then_command("{tool}");
+    let preview = project.lusid(&["preview", MACHINE, "--json"]);
+    assert_eq!(preview.code, Some(0), "{preview}");
+    let change_set = project.keep("preview.jsonl", &preview.stdout);
+    let change_set = change_set.display().to_string();
+
+    let gate = project.gate();
+    let mut lusid = project.start(
+        &["apply", MACHINE, "--change-set", &change_set, "--json"],
+        &[gate.hold_at(AT_THE_ASK)],
+    );
+    let held = gate.held();
+    let (watched, run) = read_to(&mut lusid, AT_THE_ASK);
+    AtItsAsk {
+        project,
+        lusid,
+        watched,
+        run,
+        held,
+        _gate: gate,
+    }
+}
+
+/// The final event among `lines`, the lines of a stream.
+fn final_event(lines: &[String]) -> RunEnding {
+    let last = lines.last().expect("the stream holds a line");
+    let last: Sequenced = serde_json::from_str(last).expect("a line is an event");
+    match last.event {
+        AppUpdate::RunEnded(ending) => ending,
+        other => panic!("the stream ended on {other:?}"),
+    }
+}
+
+/// The terminal UI's stand-in attaches as a front end that answers, reads
+/// the run as far as its ask, and says yes to it. The run applies the
+/// change the preview could not know, and the `lusid` that started the run
+/// under `--json` exits 0.
+#[test]
+fn an_apply_held_to_a_change_set_with_a_front_end_attached_that_answers_yes_applies_the_unknown_s_change_and_succeeds()
+ {
+    let AtItsAsk {
+        project,
+        lusid,
+        watched,
+        run,
+        held,
+        _gate,
+    } = held_at_its_ask();
+
+    let mut front_end = project.attach_answering(&run);
+    let followed = front_end.stdout.take().expect("the front end's stdout");
+    let (followed, _) = lines_to(BufReader::new(followed), AT_THE_ASK);
+    let yes = format!("{{\"resource_epoch\":{ASKED},\"action\":\"apply\"}}\n");
+    let stdin = front_end.stdin.as_mut().expect("the front end's stdin");
+    stdin.write_all(yes.as_bytes()).expect("write the answer");
+    stdin.flush().expect("flush the answer");
+    drop(held);
+
+    let rest = lines_to_the_end(watched);
+    assert_eq!(
+        final_event(&rest),
+        RunEnding::Succeeded { had_changes: true },
+        "{rest:?}"
+    );
+    let lusid = wait_for(lusid);
+    assert_eq!(lusid.code, Some(0), "{lusid}");
+    assert!(
+        project.target().join("installed").is_file(),
+        "the command's change is applied"
+    );
+    // The front end read the same ending through the record.
+    assert_eq!(
+        final_event(&lines_to_the_end(followed)),
+        RunEnding::Succeeded { had_changes: true }
+    );
+    let front_end = wait_for(front_end);
+    assert_eq!(front_end.code, Some(0), "{front_end}");
+}
+
+/// Three front ends follow the run through `lusid`, and none of them can
+/// answer: one under `--json` from the run's start, one under `--json` from
+/// a point, and one that prints the plain log. The `lusid` that started the
+/// run reads it under `--json` too. So nobody is there when the run asks:
+/// it ends as one that needs approval, each `lusid` exits 4, and nothing of
+/// the asked epoch is applied.
+#[test]
+fn the_plain_log_and_json_attached_from_the_start_or_from_a_point_are_not_someone_there_and_the_run_needs_approval_with_exit_4()
+ {
+    let AtItsAsk {
+        project,
+        lusid,
+        watched,
+        run,
+        held,
+        _gate,
+    } = held_at_its_ask();
+
+    let (from_the_start, stdout) = attach(&project, &run, &[]);
+    let (from_the_start_stdout, _) = lines_to(stdout, AT_THE_ASK);
+    let (from_a_point, stdout) = attach(&project, &run, &["--from", "5"]);
+    let (from_a_point_stdout, _) = lines_to(stdout, AT_THE_ASK);
+    // The plain log has the ask on stderr, as its `[epoch N ready]` line.
+    let mut plain = project.start(&["runs", MACHINE, &run], &[]);
+    let log = plain.stderr.take().expect("lusid's stderr is a pipe");
+    let log = within_budget("the plain log to print the ask", move || {
+        let mut log = BufReader::new(log);
+        loop {
+            let mut line = String::new();
+            let read = log.read_line(&mut line).expect("read lusid's stderr");
+            assert_ne!(read, 0, "the plain log ended before the ask");
+            if line.contains("[epoch 4 ready]") {
+                return log;
+            }
+        }
+    });
+    drop(held);
+
+    let rest = lines_to_the_end(watched);
+    let RunEnding::NeedsApproval {
+        resource_epoch,
+        ask,
+        ..
+    } = final_event(&rest)
+    else {
+        panic!("the run ended as {:?}", final_event(&rest));
+    };
+    assert_eq!(resource_epoch, ASKED);
+    assert_eq!(ask, lusid_apply_stdio::EpochAsk::Unknown);
+    let lusid = wait_for(lusid);
+    assert_eq!(lusid.code, Some(4), "{lusid}");
+    assert!(
+        !project.target().join("installed").exists(),
+        "no operation of the asked epoch ran"
+    );
+
+    for stdout in [from_the_start_stdout, from_a_point_stdout] {
+        assert!(matches!(
+            final_event(&lines_to_the_end(stdout)),
+            RunEnding::NeedsApproval { .. }
+        ));
+    }
+    let rest_of_the_log = within_budget("the plain log to end", move || {
+        let mut log = log;
+        let mut rest = String::new();
+        log.read_to_string(&mut rest).expect("read lusid's stderr");
+        rest
+    });
+    assert!(
+        rest_of_the_log.contains("run needs approval at epoch 4"),
+        "{rest_of_the_log}"
+    );
+    for front_end in [from_the_start, from_a_point, plain] {
+        let front_end = wait_for(front_end);
+        assert_eq!(front_end.code, Some(4), "{front_end}");
+    }
 }

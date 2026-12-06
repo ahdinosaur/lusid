@@ -7,20 +7,24 @@
 //! terminal, a listing tells a run in flight from one that was killed with
 //! no worker's exit to read, an apply does not begin while an apply is in
 //! flight, a read that follows a run in flight writes each line as the
-//! run writes it, to the run's end, and a run that begins removes what was
-//! staged for a run that was killed and nothing of a run in flight.
+//! run writes it, to the run's end, a run that begins removes what was
+//! staged for a run that was killed and nothing of a run in flight, and a
+//! run that asks is answered by a front end that attached to it as one that
+//! answers, and needs approval where none is there.
 
 use std::{
     fs,
-    io::{BufRead, BufReader, Read},
-    process::ChildStdout,
+    io::{BufRead, BufReader, Read, Write},
+    os::unix::fs::{FileTypeExt, MetadataExt},
+    process::{Child, ChildStdout},
 };
 
 use serde_json::{Value, json};
 
+use crate::approved::{FIRES, ProgramThenCommand, no, yes};
 use crate::harness::{
     Gate, Machine, Scratch, read_with, records, records_dir, run_on_a_terminal, start_read,
-    start_worker, wait_for, wait_until_over, within_budget,
+    start_worker, start_worker_under, wait_for, wait_until_over, within_budget,
 };
 use crate::staged::{holds, one_directory_plan};
 
@@ -544,4 +548,277 @@ fn an_apply_refused_beside_one_in_flight_gives_back_what_was_staged_for_it_and_t
     let (code, stdout, stderr) = wait_for(going);
     assert_eq!(code, Some(0), "{stdout}\n{stderr}");
     assert_eq!(holds(&machine.runs()), Vec::<String>::new());
+}
+
+/// The event a run asks with. A run held there has written its ask, and
+/// has not yet looked who is there to answer it.
+const AT_THE_ASK: &str = "EpochReady";
+
+/// An apply of the fixture's plan, held to its change set and held at its
+/// ask about the change the preview could not know: the worker, what holds
+/// it, and the run's name. Nobody started it as one who answers.
+fn held_at_its_ask(
+    fixture: &ProgramThenCommand,
+    gate: &Gate,
+) -> (Child, crate::harness::Held, String) {
+    let worker = start_worker(
+        fixture.scratch.dir.path(),
+        &fixture.plan,
+        &["--change-set", &fixture.approved],
+        &[gate.hold_at(AT_THE_ASK)],
+    );
+    let held = gate.held();
+    // The preview's record is there too: the apply's is the newest.
+    let (name, record) = records(fixture.scratch.dir.path())
+        .pop()
+        .expect("the apply keeps a record");
+    let last = events_of(&record).pop().expect("the record holds a line");
+    assert_eq!(
+        last[AT_THE_ASK]["resource_epoch"],
+        ProgramThenCommand::ASKED
+    );
+    (worker, held, name)
+}
+
+/// A front end attached to the run `run` through the worker's reading
+/// mode, with `flags` after `--show-run <run> --follow`, which has read the
+/// run as far as its ask: so it is attached, where it attaches at all. It
+/// stands in for the terminal UI, which no test has a terminal for.
+fn attached_at_the_ask(
+    scratch: &Scratch,
+    run: &str,
+    flags: &[&str],
+) -> (Child, BufReader<ChildStdout>) {
+    let args = [&["--show-run", run, "--follow"], flags].concat();
+    let mut front_end = start_read(scratch.dir.path(), &args);
+    let followed = BufReader::new(
+        front_end
+            .stdout
+            .take()
+            .expect("the follow's stdout is a pipe"),
+    );
+    let followed = within_budget("a front end to read the ask", move || {
+        let mut followed = followed;
+        loop {
+            let mut line = String::new();
+            let read = followed.read_line(&mut line).expect("read the follow");
+            assert_ne!(read, 0, "the follow ended before it wrote the ask");
+            if events_of(&line)[0].get(AT_THE_ASK).is_some() {
+                return followed;
+            }
+        }
+    });
+    (front_end, followed)
+}
+
+/// Write `answer` on the stdin of `front_end`, as the terminal UI writes
+/// its answer on the stdin of the worker it started.
+fn answer(front_end: &mut Child, answer: &str) {
+    let stdin = front_end
+        .stdin
+        .as_mut()
+        .expect("the front end's stdin is a pipe");
+    stdin
+        .write_all(answer.as_bytes())
+        .expect("write the answer");
+    stdin.flush().expect("flush the answer");
+}
+
+/// The epochs of the operations a run whose stream is `stdout` sent to be
+/// applied.
+fn applied_epochs(stdout: &str) -> Vec<u64> {
+    events_of(stdout)
+        .iter()
+        .filter_map(|event| event.get("OperationsApplyEpochAdded"))
+        .map(|epoch| epoch["resource_epoch"].as_u64().expect("an epoch"))
+        .collect()
+}
+
+#[test]
+fn an_apply_held_to_a_change_set_with_a_front_end_attached_that_answers_yes_applies_the_unknown_s_change_and_succeeds()
+ {
+    let fixture = ProgramThenCommand::previewed(FIRES);
+    let gate = Gate::new(fixture.scratch.dir.path());
+    let (worker, held, run) = held_at_its_ask(&fixture, &gate);
+
+    let (mut front_end, followed) = attached_at_the_ask(&fixture.scratch, &run, &["--answers"]);
+    answer(&mut front_end, &yes(ProgramThenCommand::ASKED));
+    drop(held);
+
+    let (code, stdout, stderr) = wait_for(worker);
+    assert_eq!(code, Some(0), "{stdout}\n{stderr}");
+    assert!(fixture.target.join("installed").is_file(), "{stderr}");
+    assert!(fixture.target.join("fired").is_file(), "{stderr}");
+    assert_eq!(applied_epochs(&stdout), [0, 1, 2, 3, 3], "{stdout}");
+    let succeeded = json!({ "RunEnded": { "Succeeded": { "had_changes": true } } });
+    assert_eq!(events_of(&stdout).pop(), Some(succeeded.clone()));
+
+    // The front end read the run to its end, through the record.
+    let rest = the_rest(followed);
+    assert_eq!(events_of(&rest).pop(), Some(succeeded));
+    let (code, _, stderr) = wait_for(front_end);
+    assert_eq!(code, Some(0), "{stderr}");
+    // The run's road went with the run.
+    let road = records_dir(fixture.scratch.dir.path()).join(format!("{run}.answers"));
+    assert!(!road.exists());
+}
+
+#[test]
+fn a_no_from_an_attached_front_end_ends_the_run_as_aborted_with_exit_130() {
+    let fixture = ProgramThenCommand::previewed(FIRES);
+    let gate = Gate::new(fixture.scratch.dir.path());
+    let (worker, held, run) = held_at_its_ask(&fixture, &gate);
+
+    let (mut front_end, _followed) = attached_at_the_ask(&fixture.scratch, &run, &["--answers"]);
+    answer(&mut front_end, &no(ProgramThenCommand::ASKED));
+    drop(held);
+
+    let (code, stdout, stderr) = wait_for(worker);
+    assert_eq!(code, Some(130), "{stdout}\n{stderr}");
+    let aborted = json!({ "RunEnded": { "Aborted": { "resource_epoch": 3 } } });
+    assert_eq!(events_of(&stdout).pop(), Some(aborted));
+    assert!(!fixture.target.join("installed").exists(), "{stderr}");
+    assert_eq!(applied_epochs(&stdout), [0, 1, 2], "{stdout}");
+}
+
+/// The front end is attached as the run asks, and leaves with no answer:
+/// its stdin closes, as when its `lusid` goes away, or its process is
+/// killed. Whichever comes first, the run's look or the leaving, nobody is
+/// left to answer, so the run ends as one that needs approval, and nothing
+/// of the epoch is applied.
+#[test]
+fn a_front_end_that_leaves_at_the_ask_with_no_answer_ends_the_run_as_needing_approval_with_exit_4_and_nothing_of_the_epoch_applied()
+ {
+    for killed in [false, true] {
+        let fixture = ProgramThenCommand::previewed(FIRES);
+        let gate = Gate::new(fixture.scratch.dir.path());
+        let (worker, held, run) = held_at_its_ask(&fixture, &gate);
+
+        let (mut front_end, followed) = attached_at_the_ask(&fixture.scratch, &run, &["--answers"]);
+        if killed {
+            front_end.kill().expect("kill the front end");
+            front_end.wait().expect("wait on the front end");
+        } else {
+            drop(front_end.stdin.take());
+        }
+        drop(held);
+
+        let (code, stdout, stderr) = wait_for(worker);
+        assert_eq!(code, Some(4), "killed: {killed}\n{stdout}\n{stderr}");
+        let ended = events_of(&stdout).pop().expect("a final event");
+        let ended = &ended["RunEnded"]["NeedsApproval"];
+        assert_eq!(ended["resource_epoch"], 3, "{stdout}");
+        assert_eq!(ended["ask"], "Unknown", "{stdout}");
+        assert_eq!(
+            ended["differences"],
+            json!([
+                { "atom": "command:check", "difference": { "WasUnknown": {} } },
+                { "atom": "command:check", "difference": { "Handlers": { "item": "check" } } },
+            ]),
+            "{stdout}"
+        );
+        assert!(fixture.target.join("tool").is_file(), "{stderr}");
+        assert!(!fixture.target.join("installed").exists(), "{stderr}");
+        assert!(!fixture.target.join("fired").exists(), "{stderr}");
+        assert_eq!(applied_epochs(&stdout), [0, 1, 2], "{stdout}");
+        // A front end whose stdin closed still reads the run to its end.
+        if !killed {
+            let rest = the_rest(followed);
+            assert!(rest.contains("NeedsApproval"), "{rest}");
+            let (code, _, stderr) = wait_for(front_end);
+            assert_eq!(code, Some(0), "{stderr}");
+        }
+    }
+}
+
+/// Two front ends follow the run from its start and were not started as
+/// ones that answer, and a third follows it from a point. Each has a yes on
+/// its stdin, which is never read. None of them is someone there, so the
+/// run needs approval. A follow from a point is refused `--answers`: it
+/// has not read what a yes would approve.
+#[test]
+fn an_attached_front_end_that_cannot_answer_does_not_count_as_someone_there_and_nor_does_one_attached_from_a_point()
+ {
+    let fixture = ProgramThenCommand::previewed(FIRES);
+    let gate = Gate::new(fixture.scratch.dir.path());
+    let (worker, held, run) = held_at_its_ask(&fixture, &gate);
+    let scratch = &fixture.scratch;
+
+    let (mut reads, followed) = attached_at_the_ask(scratch, &run, &[]);
+    answer(&mut reads, &yes(ProgramThenCommand::ASKED));
+    let (mut from_a_point, followed_from_a_point) =
+        attached_at_the_ask(scratch, &run, &["--from", "5"]);
+    answer(&mut from_a_point, &yes(ProgramThenCommand::ASKED));
+
+    let (code, stdout, stderr) = read_with(
+        scratch.dir.path(),
+        &["--show-run", &run, "--follow", "--from", "5", "--answers"],
+    );
+    assert_eq!(code, Some(2), "{stderr}");
+    assert_eq!(stdout, "", "nothing is written");
+    let (code, stdout, stderr) = read_with(scratch.dir.path(), &["--show-run", &run, "--answers"]);
+    assert_eq!(code, Some(2), "{stderr}");
+    assert_eq!(stdout, "", "nothing is written");
+
+    drop(held);
+    let (code, stdout, stderr) = wait_for(worker);
+    assert_eq!(code, Some(4), "{stdout}\n{stderr}");
+    assert!(!fixture.target.join("installed").exists(), "{stderr}");
+    assert_eq!(applied_epochs(&stdout), [0, 1, 2], "{stdout}");
+    for (front_end, followed) in [(reads, followed), (from_a_point, followed_from_a_point)] {
+        assert!(the_rest(followed).contains("NeedsApproval"));
+        let (code, _, stderr) = wait_for(front_end);
+        assert_eq!(code, Some(0), "{stderr}");
+    }
+}
+
+/// What a test that runs as one user can read of how the road is closed,
+/// under a umask that takes nothing away: a FIFO beside the run's record,
+/// this user's, which only its owner may open, in a directory only its
+/// owner may enter. That another user is refused takes a second user, which
+/// no test here has.
+#[test]
+fn the_road_of_a_run_in_flight_is_a_fifo_of_this_user_s_with_mode_0600_in_the_records_directory_and_is_gone_at_the_run_s_end()
+ {
+    let fixture = ProgramThenCommand::previewed("");
+    let gate = Gate::new(fixture.scratch.dir.path());
+    let worker = start_worker_under(
+        fixture.scratch.dir.path(),
+        &fixture.plan,
+        &["--change-set", &fixture.approved],
+        &[gate.hold_at(AT_THE_ASK)],
+        Some("000"),
+    );
+    let held = gate.held();
+    let (run, _) = records(fixture.scratch.dir.path())
+        .pop()
+        .expect("the apply keeps a record");
+
+    let dir = records_dir(fixture.scratch.dir.path());
+    let road = dir.join(format!("{run}.answers"));
+    let found = fs::symlink_metadata(&road).expect("the run has a road");
+    let uid = nix::unistd::geteuid().as_raw();
+    assert!(found.file_type().is_fifo());
+    assert_eq!(found.mode() & 0o7777, 0o600);
+    assert_eq!(found.uid(), uid);
+    let found = fs::symlink_metadata(&dir).expect("the records' directory is there");
+    assert_eq!(found.mode() & 0o7777, 0o700);
+    assert_eq!(found.uid(), uid);
+    // A preview asks nothing, and has no road.
+    let roads = fs::read_dir(&dir)
+        .expect("read the records' directory")
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            entry
+                .path()
+                .extension()
+                .is_some_and(|ends| ends == "answers")
+        })
+        .count();
+    assert_eq!(roads, 1);
+
+    drop(held);
+    let (code, stdout, stderr) = wait_for(worker);
+    assert_eq!(code, Some(4), "{stdout}\n{stderr}");
+    assert!(!road.exists(), "the road is removed with its run");
 }

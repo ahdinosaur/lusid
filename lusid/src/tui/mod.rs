@@ -62,9 +62,10 @@ use std::sync::atomic::Ordering;
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use lusid_apply_stdio::{
-    AckAction, Answer, AppUpdate, AppView, AppViewError, AtomAnswer, ChangeSet, ChangeSetDiff,
-    Differs, EpochAsk, EpochSummary, FiredHandler, LeafState, OperationView, Phase, ResourcesNode,
-    RunEnding, RunError, RunErrorKind, RunKind, StreamError, StreamReader, Unapproved,
+    AckAction, Answer, AppUpdate, AppView, AppViewError, AskAnswer, AtomAnswer, ChangeSet,
+    ChangeSetDiff, Differs, EpochAsk, EpochSummary, FiredHandler, LeafState, OperationView, Phase,
+    ResourcesNode, RunEnding, RunError, RunErrorKind, RunKind, StreamError, StreamReader,
+    Unapproved,
 };
 use lusid_cmd::CommandError;
 use lusid_plan::{PlanMeta, PlanNodeId, PlanPath, SelectionName};
@@ -251,8 +252,8 @@ pub(crate) const SHOWN_CHANGE_SET: &str = "the preview shown before this apply";
 /// screen it is handed, until the operator leaves that screen. It is
 /// called for a preview first, and for an apply only on a yes to that
 /// preview: an apply whose approval is the change set of the preview's
-/// screen, watched, so that a change the preview could not know is asked
-/// about there.
+/// screen. This screen answers, so a change the preview could not know is
+/// asked about there.
 ///
 /// - A preview that finds nothing to change asks nothing, and ends the
 ///   command with no apply of it and no error.
@@ -297,7 +298,7 @@ where
         };
         let approval = Approval::ChangeSet {
             change_set: change_set.clone(),
-            watched: true,
+            answers: true,
             name: SHOWN_CHANGE_SET.to_owned(),
         };
         let mut screen = Screen {
@@ -426,8 +427,8 @@ where
             }
         }
 
-        if let Some(ack) = app.pending_ack.take() {
-            write_ack(&mut stdin, ack).await?;
+        if let Some(answer) = app.pending_answer.take() {
+            write_answer(&mut stdin, answer).await?;
         }
 
         if should_quit {
@@ -459,13 +460,16 @@ fn left_as(
     }
 }
 
-/// Serialize an [`AckAction`] as one JSON line and flush. Called at most
-/// once per `EpochReady` after the operator presses an accept/reject key.
-async fn write_ack<W>(stdin: &mut W, ack: AckAction) -> Result<(), TuiError>
+/// Write `answer` as one JSON line on `stdin`, the stdin of a worker that
+/// was started with `--answers`, and flush: how a front end that answers
+/// sends its answer, to the run it started or to one it follows. Called at
+/// most once per `EpochReady`, after the operator presses a key that
+/// answers it.
+async fn write_answer<W>(stdin: &mut W, answer: AskAnswer) -> Result<(), TuiError>
 where
     W: AsyncWrite + Unpin,
 {
-    let mut bytes = serde_json::to_vec(&ack).map_err(TuiError::SerializeAck)?;
+    let mut bytes = serde_json::to_vec(&answer).map_err(TuiError::SerializeAck)?;
     bytes.push(b'\n');
     stdin.write_all(&bytes).await.map_err(TuiError::WriteAck)?;
     stdin.flush().await.map_err(TuiError::WriteAck)?;
@@ -771,10 +775,11 @@ struct TuiApp {
     /// frame draws.
     last_detail_width: u16,
 
-    /// Set by `handle_event` when the operator answers a per-epoch confirm
-    /// prompt. The main loop drains it into the apply child's stdin after
-    /// each event so the keypress and the wire write stay in lockstep.
-    pending_ack: Option<AckAction>,
+    /// Set by `handle_event` when the operator answers an ask: the answer,
+    /// which names the epoch of the ask that was on screen. The main loop
+    /// drains it into the worker's stdin after each event so the keypress
+    /// and the wire write stay in lockstep.
+    pending_answer: Option<AskAnswer>,
 
     /// `?` toggles a modal help overlay listing every key binding. While on,
     /// the page's per-key handler is bypassed (except for the confirm-prompt
@@ -848,7 +853,7 @@ impl TuiApp {
             stderr_view_height: 0,
             side_by_side: false,
             last_detail_width: 0,
-            pending_ack: None,
+            pending_answer: None,
             show_help: false,
             follow: false,
             pending_epoch: None,
@@ -1208,19 +1213,21 @@ impl TuiApp {
         // filter, and its Enter and Esc end the prompt.
         // Follow-mode is preserved across the ack so the cursor can track
         // the apply phase's ops as they stream in.
-        if self.pending_epoch.is_some() && !self.edits_filter() {
-            match code {
-                KeyCode::Char('y') | KeyCode::Enter => {
-                    self.pending_ack = Some(AckAction::Apply);
-                    self.pending_epoch = None;
-                    return Ok(false);
-                }
-                KeyCode::Esc => {
-                    self.pending_ack = Some(AckAction::Abort);
-                    self.pending_epoch = None;
-                    return Ok(false);
-                }
-                _ => {}
+        if let Some((resource_epoch, _)) = self.pending_epoch
+            && !self.edits_filter()
+        {
+            let action = match code {
+                KeyCode::Char('y') | KeyCode::Enter => Some(AckAction::Apply),
+                KeyCode::Esc => Some(AckAction::Abort),
+                _ => None,
+            };
+            if let Some(action) = action {
+                self.pending_answer = Some(AskAnswer {
+                    resource_epoch,
+                    action,
+                });
+                self.pending_epoch = None;
+                return Ok(false);
             }
         }
 
@@ -2023,7 +2030,7 @@ enum Stop<'a> {
     },
 
     /// The epoch holds a change the preview could not know, and nobody
-    /// could be asked.
+    /// was there to answer the ask about it.
     NeedsApproval {
         resource_epoch: usize,
         differences: &'a [Unapproved],
@@ -2050,12 +2057,20 @@ impl<'a> Stop<'a> {
             },
             RunEnding::NeedsApproval {
                 resource_epoch,
+                ask: EpochAsk::Unknown,
                 differences,
             } => Some(Stop::NeedsApproval {
                 resource_epoch: *resource_epoch,
                 differences,
             }),
-            RunEnding::Succeeded { .. } | RunEnding::Aborted { .. } => None,
+            // An epoch's own ask that nobody answered is of an apply held
+            // to no change set, which no fresh preview mends.
+            RunEnding::NeedsApproval {
+                ask: EpochAsk::Epoch,
+                ..
+            }
+            | RunEnding::Succeeded { .. }
+            | RunEnding::Aborted { .. } => None,
         }
     }
 
@@ -2438,9 +2453,9 @@ fn status_summary(app: &TuiApp, outcome: Option<&Result<(), TuiError>>) -> (Stri
                 Style::default().fg(Color::Yellow),
             );
         }
-        // Under this UI a run is watched, so it asks where one that is
-        // not ends this way. The ending is shown all the same, for a
-        // stream that holds it.
+        // This UI answers the asks of a run it started, so such a run
+        // ends this way only once its screen was left. The ending is shown
+        // all the same, for a stream that holds it.
         Some(RunEnding::NeedsApproval { resource_epoch, .. }) => {
             return (
                 format!("needs approval at epoch {}", resource_epoch + 1),
@@ -5995,11 +6010,14 @@ mod tests {
         app.show_help = true;
 
         app.handle_event(key_event(KeyCode::Esc)).unwrap();
-        assert_eq!(app.pending_ack, Some(AckAction::Abort));
+        assert_eq!(
+            app.pending_answer.map(|answer| answer.action),
+            Some(AckAction::Abort)
+        );
         assert!(app.show_help, "overlay stays open after confirm answer");
 
         // Re-stage a pending confirm and try the Apply path.
-        app.pending_ack = None;
+        app.pending_answer = None;
         app.pending_epoch = Some((
             0,
             lusid_apply_stdio::EpochSummary {
@@ -6012,8 +6030,43 @@ mod tests {
             },
         ));
         app.handle_event(key_event(KeyCode::Enter)).unwrap();
-        assert_eq!(app.pending_ack, Some(AckAction::Apply));
+        assert_eq!(
+            app.pending_answer.map(|answer| answer.action),
+            Some(AckAction::Apply)
+        );
         assert!(app.show_help);
+    }
+
+    /// An answer names the ask it answers, by the epoch of the ask that
+    /// was on screen: the worker drops one that names another.
+    #[test]
+    fn an_answer_names_the_epoch_of_the_ask_on_screen() {
+        for (key, action) in [
+            (KeyCode::Char('y'), AckAction::Apply),
+            (KeyCode::Esc, AckAction::Abort),
+        ] {
+            let mut app = TuiApp::new("test".into());
+            app.pending_epoch = Some((
+                3,
+                lusid_apply_stdio::EpochSummary {
+                    ask: lusid_apply_stdio::EpochAsk::Unknown,
+                    atoms_total: 2,
+                    atoms_changed: 1,
+                    handlers: Vec::new(),
+                    change_labels: vec![],
+                    truncated_count: 0,
+                },
+            ));
+            app.handle_event(key_event(key)).unwrap();
+            assert_eq!(
+                app.pending_answer,
+                Some(AskAnswer {
+                    resource_epoch: 3,
+                    action
+                })
+            );
+            assert!(app.pending_epoch.is_none(), "the ask is answered");
+        }
     }
 
     // ------------------------------------------------------------------
@@ -6789,7 +6842,10 @@ mod tests {
             ));
             app.handle_event(key_event(key)).unwrap();
             assert!(app.follow, "follow must survive {key:?} at confirm");
-            assert_eq!(app.pending_ack, Some(expected_ack));
+            assert_eq!(
+                app.pending_answer.map(|answer| answer.action),
+                Some(expected_ack)
+            );
         }
     }
 
@@ -6816,7 +6872,7 @@ mod tests {
 
         app.handle_event(key_event(KeyCode::Char('n'))).unwrap();
 
-        assert_eq!(app.pending_ack, None, "n must not trigger ack");
+        assert_eq!(app.pending_answer, None, "n must not trigger ack");
         assert!(
             app.pending_epoch.is_some(),
             "prompt stays up so the operator can still answer",
@@ -7173,6 +7229,7 @@ mod tests {
     fn status_shows_a_run_that_needs_approval_with_its_epoch() {
         let app = app_ended(RunEnding::NeedsApproval {
             resource_epoch: 3,
+            ask: EpochAsk::Unknown,
             differences: vec![Unapproved {
                 atom: AtomKey::new("command", "check"),
                 difference: Difference::WasUnknown {},
@@ -7321,6 +7378,7 @@ mod tests {
         let needs_approval = view
             .update(AppUpdate::RunEnded(RunEnding::NeedsApproval {
                 resource_epoch: 1,
+                ask: EpochAsk::Unknown,
                 differences: Vec::new(),
             }))
             .unwrap();
@@ -8390,13 +8448,14 @@ mod tests {
     }
 
     /// Whether `mode` is an apply held to the change set whose digest is
-    /// `digest`, watched, and called what the screen showed it as.
+    /// `digest`, whose starter answers, and called what the screen showed
+    /// it as.
     fn is_held_to(mode: &Mode, digest: &str) -> bool {
         let Mode::Apply {
             approval:
                 Approval::ChangeSet {
                     change_set,
-                    watched: true,
+                    answers: true,
                     name,
                 },
         } = mode
@@ -8652,7 +8711,10 @@ mod tests {
                 read(screen, "apply web", &lines[..asks]);
                 asked = Some(draw_screen(&mut screen.app));
                 assert!(!press(screen, KeyCode::Char('y')), "the run goes on");
-                assert_eq!(screen.app.pending_ack, Some(AckAction::Apply));
+                assert_eq!(
+                    screen.app.pending_answer.map(|answer| answer.action),
+                    Some(AckAction::Apply)
+                );
                 read(screen, "apply web", &lines[asks..]);
                 worker_ends(screen);
             }
@@ -8663,7 +8725,8 @@ mod tests {
             .await
             .expect("the apply succeeded");
 
-        // The apply is watched, so its worker asks.
+        // The screen answers the apply's ask about a change the preview
+        // could not know.
         assert!(is_held_to(&started[1], &digest), "{started:?}");
         let shown = asked.expect("the apply was started");
         assert!(shown.contains("apply web"), "the label:\n{shown}");
@@ -8698,14 +8761,17 @@ mod tests {
         }
         assert_eq!(preview.app.answer, None);
         assert!(preview.app.asked().is_some(), "the ask is still up");
-        assert_eq!(epoch.app.pending_ack, None);
+        assert_eq!(epoch.app.pending_answer, None);
         assert!(epoch.app.pending_epoch.is_some(), "the ask is still up");
 
         // With the prompt closed, the same keys answer.
         assert!(press(&mut preview, KeyCode::Esc));
         assert_eq!(preview.app.answer, Some(false));
         assert!(!press(&mut epoch, KeyCode::Char('y')));
-        assert_eq!(epoch.app.pending_ack, Some(AckAction::Apply));
+        assert_eq!(
+            epoch.app.pending_answer.map(|answer| answer.action),
+            Some(AckAction::Apply)
+        );
     }
 
     // ------------------------------------------------------------------
@@ -8950,6 +9016,7 @@ mod tests {
 
         let mut needs = after(RunEnding::NeedsApproval {
             resource_epoch: 1,
+            ask: EpochAsk::Unknown,
             differences: vec![unapproved("/b", Difference::WasUnknown {})],
         });
         assert!(needs.offered());

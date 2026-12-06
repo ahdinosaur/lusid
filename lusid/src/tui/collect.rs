@@ -6,8 +6,11 @@
 //! A line is read through the reader the renderers use, [`StreamReader`],
 //! so a stream of a version this `lusid` does not know is refused.
 //!
-//! This reader approves nothing: an epoch that asks to be applied is told
-//! no, and the worker ends its run there, before any operation.
+//! This reader approves nothing. It is no front end that answers, so the
+//! worker it reads is started without `--answers` and reads no answer: a
+//! run that asked would end as one that needs approval, before any
+//! operation. An epoch that asks is written a no all the same, so that a
+//! worker which did read its stdin would be told no and never yes.
 //!
 //! A worker in its reading mode may write what is no stream, as the listing
 //! of its machine's runs. [`keep`] hands a caller all of it, unread.
@@ -17,10 +20,10 @@ use std::pin::Pin;
 
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, BufReader};
 
-use lusid_apply_stdio::{AckAction, AppUpdate, StreamReader};
+use lusid_apply_stdio::{AckAction, AppUpdate, AskAnswer, StreamReader};
 
 use super::pass_through::{pass_lines, to_the_end};
-use super::{TuiError, write_ack};
+use super::{TuiError, write_answer};
 
 /// Read a worker's streams to their end: each event of `stdout` onto
 /// `events` and each line of `stderr` to `err`, as it arrives. Returns once
@@ -33,7 +36,8 @@ use super::{TuiError, write_ack};
 /// is refused, or that cannot be read, ends the run at once, without
 /// waiting for the worker.
 ///
-/// Each [`AppUpdate::EpochReady`] is answered on `stdin` with an abort.
+/// Each [`AppUpdate::EpochReady`] is written a no on `stdin`, which a
+/// worker started without `--answers` never reads.
 pub async fn collect<Stdin, Stdout, Stderr, Wait, WaitError, Err>(
     stdin: Stdin,
     stdout: Stdout,
@@ -136,10 +140,17 @@ where
         let Some(sequenced) = reader.read(&line)? else {
             continue;
         };
-        let asks = matches!(sequenced.event, AppUpdate::EpochReady { .. });
+        let asked = match &sequenced.event {
+            AppUpdate::EpochReady { resource_epoch, .. } => Some(*resource_epoch),
+            _ => None,
+        };
         events.push(sequenced.event);
-        if asks {
-            write_ack(&mut stdin, AckAction::Abort).await?;
+        if let Some(resource_epoch) = asked {
+            let no = AskAnswer {
+                resource_epoch,
+                action: AckAction::Abort,
+            };
+            write_answer(&mut stdin, no).await?;
         }
     }
 }
@@ -289,7 +300,7 @@ mod tests {
 
         assert_eq!(
             String::from_utf8_lossy(&asked),
-            "{\"action\":\"abort\"}\n",
+            "{\"resource_epoch\":0,\"action\":\"abort\"}\n",
             "one answer, to the one epoch that asked"
         );
         assert!(

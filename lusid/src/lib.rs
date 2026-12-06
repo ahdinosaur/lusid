@@ -773,8 +773,22 @@ impl Renderer<'static, tokio::io::Stdout> {
 }
 
 impl<Out> Renderer<'_, Out> {
-    fn is_tui(&self) -> bool {
-        matches!(self, Renderer::Tui(_))
+    /// Whether this is a front end that answers: it can show a run's ask
+    /// and take the answer, and writes it on the stdin of the worker it
+    /// reads, which is then started with `--answers`. The terminal UI
+    /// alone does. The plain log, `--json`, each reader of a record and
+    /// the reader of an MCP tool's run show no ask a person could answer,
+    /// so a run that none but they read needs approval where it asks.
+    fn answers(&self) -> bool {
+        match self {
+            Renderer::Tui(_) => true,
+            Renderer::Plain
+            | Renderer::PlainOfRecord(_)
+            | Renderer::Json(_)
+            | Renderer::JsonOfRecord { .. }
+            | Renderer::Events(_)
+            | Renderer::Kept(_) => false,
+        }
     }
 }
 
@@ -821,7 +835,7 @@ pub async fn run(cli: Cli, config: Config) -> Result<(), AppError> {
             // is refused as that, whatever else the command line holds.
             let way = machine.way_in(&config)?;
             let renderer = pick(output);
-            match approval.settle(renderer.is_tui(), select.select).await? {
+            match approval.settle(renderer.answers(), select.select).await? {
                 ApplyFlow::Start(approval) => {
                     cmd_run(
                         way,
@@ -958,10 +972,11 @@ enum ApplyFlow {
 /// A change set is the approval, whole, so an apply handed one needs no
 /// terminal, and `yes` adds nothing to it: the command line refuses the
 /// pair, and a caller that makes it approves no more than the change set
-/// holds. Such an apply is watched where the terminal UI is there: its
+/// holds. Such an apply is answered where the terminal UI is there: its
 /// prompt can show a change the preview could not know, and take the
 /// answer. The plain log, `--json` and a pipe have no prompt, so a run
-/// under one of them is watched by nobody.
+/// under one of them has nobody there to answer, unless a front end that
+/// answers attaches to it.
 ///
 /// A change set comes with the file it was read from, as the command
 /// line named it, which is what the worker calls it in a refusal.
@@ -994,7 +1009,7 @@ fn approval(
             );
             Approval::ChangeSet {
                 change_set,
-                watched: use_tui,
+                answers: use_tui,
                 name: file.to_string_lossy().into_owned(),
             }
         }
@@ -1178,6 +1193,9 @@ async fn cmd_runs(
                 run: run.clone(),
                 from,
                 follow: true,
+                // Neither renderer of a record shows an ask a person could
+                // answer.
+                answers: false,
             });
             let id = machine_id.clone();
             let followed = cmd_run(way, config, id, secrets_dir, None, mode, renderer).await;
@@ -2571,7 +2589,7 @@ async fn ssh_dev(config: Config, machine_id: String) -> Result<(), AppError> {
 mod tests {
     use std::ffi::OsStr;
 
-    use lusid_apply_stdio::{ChangeSet, STREAM_VERSION, StreamError};
+    use lusid_apply_stdio::{ChangeSet, EpochAsk, STREAM_VERSION, StreamError};
     use lusid_plan::PlanId;
 
     use super::*;
@@ -3725,9 +3743,11 @@ setup: (params, system) =>
         let apply = |approval| Mode::Apply { approval };
         let whole = Vec::new;
         let cases = [
+            // An apply that is asked before each epoch is answered by
+            // whoever started its worker, so the worker is told so.
             (
                 apply(Approval::Asked { selection: whole() }),
-                "",
+                " --answers",
                 "apply web",
             ),
             (
@@ -3778,19 +3798,22 @@ setup: (params, system) =>
 
     /// The reads of a machine's records, each with the worker's arguments
     /// for it after the log level: the listing, one run's record, that run
-    /// followed, and followed from a point.
-    fn reads() -> [(Read, String); 4] {
-        let show = |from, follow| Read::Show {
+    /// followed, followed from a point, and followed by a front end that
+    /// answers its asks.
+    fn reads() -> [(Read, String); 5] {
+        let show = |from, follow, answers| Read::Show {
             run: run_name(),
             from,
             follow,
+            answers,
         };
         let shown = format!("--show-run {}", run_name());
         [
             (Read::List, "--list-runs".to_owned()),
-            (show(0, false), shown.clone()),
-            (show(0, true), format!("{shown} --follow")),
-            (show(7, true), format!("{shown} --follow --from 7")),
+            (show(0, false, false), shown.clone()),
+            (show(0, true, false), format!("{shown} --follow")),
+            (show(7, true, false), format!("{shown} --follow --from 7")),
+            (show(0, true, true), format!("{shown} --follow --answers")),
         ]
     }
 
@@ -3936,6 +3959,7 @@ setup: (params, system) =>
                 run: run_name(),
                 from: 3,
                 follow: true,
+                answers: false,
             }),
             ..job()
         };
@@ -4012,6 +4036,7 @@ setup: (params, system) =>
             (
                 RunEnding::NeedsApproval {
                     resource_epoch: 0,
+                    ask: EpochAsk::Unknown,
                     differences: Vec::new(),
                 },
                 4,
@@ -4259,21 +4284,59 @@ setup: (params, system) =>
         }
     }
 
-    /// The worker cannot tell for itself whether anyone can answer an
-    /// ask, so a job held to a change set tells it.
+    /// The terminal UI is a front end that answers, and the plain log,
+    /// `--json` and each reader that shows no ask are not: the renderer a
+    /// command line picks says which, and so does each other one.
     #[test]
-    fn a_job_held_to_a_change_set_starts_its_worker_as_watched_only_where_it_is() {
+    fn the_terminal_ui_attaches_as_a_front_end_that_answers_and_the_plain_log_and_json_as_ones_that_do_not()
+     {
+        // (--json, --no-tui, stdout is a terminal), then whether it answers.
+        let cases = [
+            ((false, false, true), "tui", true),
+            ((false, false, false), "plain", false),
+            ((false, true, true), "plain", false),
+            ((true, false, true), "json", false),
+            ((true, false, false), "json", false),
+        ];
+        for ((json, no_tui, stdout_is_tty), name, answers) in cases {
+            let picked = Renderer::pick(json, no_tui, stdout_is_tty);
+            assert_eq!(name_of(&picked), name);
+            assert_eq!(picked.answers(), answers, "{name}");
+        }
+        let mut ended = None;
+        let mut events = Vec::new();
+        let mut kept = Vec::new();
+        let others: [Renderer<tokio::io::Sink>; 4] = [
+            Renderer::PlainOfRecord(&mut ended),
+            Renderer::JsonOfRecord {
+                out: tokio::io::sink(),
+                from: 0,
+                ended: &mut None,
+            },
+            Renderer::Events(&mut events),
+            Renderer::Kept(&mut kept),
+        ];
+        for other in &others {
+            assert!(!other.answers(), "{}", name_of(other));
+        }
+    }
+
+    /// The worker cannot tell for itself whether whoever started it can
+    /// answer an ask, so a job held to a change set tells it.
+    #[test]
+    fn a_job_held_to_a_change_set_starts_its_worker_as_one_whose_starter_answers_only_where_it_does()
+     {
         let change_set = ChangeSet::new(Vec::new(), Vec::new());
         // The worker reads the copy a way staged, and is told the file
         // that was handed over, which is what it names in a refusal.
         let named = " --change-set /staged/change-set.json --change-set-name 'my preview.jsonl'";
-        for (watched, flags) in [
+        for (answers, flags) in [
             (false, named.to_owned()),
-            (true, format!("{named} --watched")),
+            (true, format!("{named} --answers")),
         ] {
             let approval = Approval::ChangeSet {
                 change_set: change_set.clone(),
-                watched,
+                answers,
                 name: "my preview.jsonl".to_owned(),
             };
             let job = Job {
@@ -4289,7 +4352,7 @@ setup: (params, system) =>
                 format!(
                     "lusid-apply --root /project --plan /project/plans/web.lusid --log info{flags}"
                 ),
-                "watched: {watched}"
+                "answers: {answers}"
             );
         }
     }
@@ -4334,7 +4397,7 @@ setup: (params, system) =>
             mode: Mode::Apply {
                 approval: Approval::ChangeSet {
                     change_set: change_set.clone(),
-                    watched: false,
+                    answers: false,
                     name: "preview.jsonl".to_owned(),
                 },
             },
@@ -4996,11 +5059,11 @@ setup: (params, system) =>
             ((None, false, false, false), None),
             ((None, false, true, false), None),
             // A change set's file is the approval, with a terminal UI or
-            // without one, and the run is watched where the terminal UI
-            // is there.
+            // without one, and the run's starter answers where the
+            // terminal UI is there.
             (
                 (change_set(), false, false, true),
-                Some("change set, watched"),
+                Some("change set, answered"),
             ),
             ((change_set(), false, false, false), Some("change set")),
             // The command line refuses each pair of the three flags. A
@@ -5008,12 +5071,12 @@ setup: (params, system) =>
             // more, and `--yes` over `--step`.
             (
                 (change_set(), true, false, true),
-                Some("change set, watched"),
+                Some("change set, answered"),
             ),
             ((change_set(), true, false, false), Some("change set")),
             (
                 (change_set(), false, true, true),
-                Some("change set, watched"),
+                Some("change set, answered"),
             ),
             ((None, true, true, true), Some("yes")),
         ];
@@ -5026,10 +5089,10 @@ setup: (params, system) =>
                 Ok(ApplyFlow::PreviewFirst { .. }) => Some("the preview's answer"),
                 Ok(ApplyFlow::Start(Approval::Asked { .. })) => Some("asked"),
                 Ok(ApplyFlow::Start(Approval::Yes { .. })) => Some("yes"),
-                Ok(ApplyFlow::Start(Approval::ChangeSet { watched, name, .. })) => {
+                Ok(ApplyFlow::Start(Approval::ChangeSet { answers, name, .. })) => {
                     assert_eq!(name, "preview.jsonl", "{case}");
-                    Some(if watched {
-                        "change set, watched"
+                    Some(if answers {
+                        "change set, answered"
                     } else {
                         "change set"
                     })

@@ -123,7 +123,7 @@ pub use unapproved::{Difference, Unapproved};
 /// renamed, removed or given another meaning, or a kind of a failed run's
 /// error added. A [`StreamReader`] refuses an event it does not know, and
 /// so a kind of error it does not know, and skips a field it does not know.
-pub const STREAM_VERSION: u32 = 19;
+pub const STREAM_VERSION: u32 = 20;
 
 /// One line of the stream: an event, its place in the run's stream, and
 /// when it was written.
@@ -362,24 +362,26 @@ pub enum AppUpdate {
         error: String,
     },
 
-    /// Emitted between the `Change` phase's probe/change-computation and the first op
-    /// for a resource epoch, but only when the epoch has at least one atom
-    /// change or one handler queued (empty epochs skip emission to avoid
-    /// prompt fatigue). The producer then blocks reading one line of
-    /// [`AckAction`] JSON from stdin before running any op in this epoch.
-    /// With `--yes` the producer still writes the event, and answers it
-    /// itself, with no read.
+    /// An ask: emitted between the `Change` phase's probe/change-computation
+    /// and the first op for a resource epoch, but only when the epoch has at
+    /// least one atom change or one handler queued (empty epochs skip
+    /// emission to avoid prompt fatigue). The producer runs no op of the
+    /// epoch until the ask is answered, by a front end that is attached as
+    /// one that answers: it writes one [`AskAnswer`] that names this epoch.
+    /// Where none is attached once this event is written, or each that was
+    /// leaves before it answers, the run ends as
+    /// [`RunEnding::NeedsApproval`]. With `--yes` the producer still writes
+    /// the event, and answers it itself.
     ///
     /// A run that applies a change set asks nothing about an epoch that
     /// is as approved: the change set approved its epochs before it began.
-    /// It sends this event for one thing alone, and only where it was
-    /// started as watched: an epoch in which an atom that the preview
-    /// could not probe turns out to change. The summary's `ask` is then
-    /// [`EpochAsk::Unknown`], and it holds what the ask is about and no
-    /// other change of the epoch: `atoms_changed` and `change_labels` are
-    /// those atoms, and `handlers` the handlers their changes fire, in
-    /// this epoch or a later one. `atoms_total` counts the epoch's atoms,
-    /// as ever. A yes approves both.
+    /// It sends this event for one thing alone: an epoch in which an atom
+    /// that the preview could not probe turns out to change. The summary's
+    /// `ask` is then [`EpochAsk::Unknown`], and it holds what the ask is
+    /// about and no other change of the epoch: `atoms_changed` and
+    /// `change_labels` are those atoms, and `handlers` the handlers their
+    /// changes fire, in this epoch or a later one. `atoms_total` counts the
+    /// epoch's atoms, as ever. A yes approves both.
     EpochReady {
         resource_epoch: usize,
         summary: EpochSummary,
@@ -413,23 +415,34 @@ pub enum RunEnding {
     /// The run stopped on an error. Epochs applied before it stay applied.
     Failed { error: RunError },
 
-    /// The run stopped at the confirm of `resource_epoch`, zero-based,
-    /// before any of that epoch's operations: the consumer said no, or the
-    /// worker read no answer. Epochs applied before it stay applied.
+    /// The run stopped at the ask of `resource_epoch`, zero-based, before
+    /// any of that epoch's operations: a front end said no, or wrote a
+    /// line that is no answer. Epochs applied before it stay applied.
     Aborted { resource_epoch: usize },
 
-    /// The run applies a change set, and stopped before the first
-    /// operation of `resource_epoch`, zero-based: an atom of that epoch
-    /// that the preview could not probe turns out to change, and nobody is
-    /// watching the run to approve that. It is no failure and no abort:
-    /// everything else the run found is as approved. `differences` holds
-    /// each such atom as `WasUnknown`, in the epoch's order, and after
-    /// them the handlers their changes fire, as `Handlers`, item by item
-    /// in the tree's order and by key within an item. Epochs applied
-    /// before it stay applied, and a fresh preview and an apply of its
-    /// change set carry on from there.
+    /// The run asked at `resource_epoch`, zero-based, and nobody was there
+    /// to answer: no front end that answers was attached once the ask was
+    /// written, or each that was left before it answered. The run stopped
+    /// before the first operation of that epoch. It is no failure and no
+    /// abort. Epochs applied before it stay applied.
+    ///
+    /// `ask` is which ask it was, and the [`AppUpdate::EpochReady`] just
+    /// before this event shows what it asked.
+    ///
+    /// - [`EpochAsk::Unknown`], in a run that applies a change set: an
+    ///   atom of the epoch that the preview could not probe turns out to
+    ///   change, and everything else the run found is as approved.
+    ///   `differences` holds each such atom as `WasUnknown`, in the
+    ///   epoch's order, and after them the handlers their changes fire, as
+    ///   `Handlers`, item by item in the tree's order and by key within an
+    ///   item. A fresh preview and an apply of its change set carry on
+    ///   from there.
+    /// - [`EpochAsk::Epoch`], in an apply with no change set: the epoch's
+    ///   own ask. `differences` is empty, since the run was held to no
+    ///   change set that anything could differ from.
     NeedsApproval {
         resource_epoch: usize,
+        ask: EpochAsk,
         differences: Vec<Unapproved>,
     },
 }
@@ -617,15 +630,31 @@ pub struct SourcePosition {
     pub column: usize,
 }
 
-/// Reverse-direction ack written one line per [`AppUpdate::EpochReady`] by the
-/// consumer to the producer's stdin. The producer reads it as
-/// `{"action": "apply"}` / `{"action": "abort"}`. EOF, parse error, or
-/// `Abort` halts the apply at this epoch boundary.
+/// What a front end says to an ask: a yes approves what the ask showed,
+/// and a no ends the run as aborted at that epoch. It goes to the worker
+/// inside an [`AskAnswer`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "lowercase")]
 pub enum AckAction {
     Apply,
     Abort,
+}
+
+/// One answer to an ask: the one line a front end writes for an
+/// [`AppUpdate::EpochReady`] it showed, on the stdin of a worker it started
+/// with `--answers`. On the wire: `{"resource_epoch":3,"action":"apply"}`,
+/// or `"abort"`.
+///
+/// It names the ask it answers, by the epoch of that `EpochReady`: a run
+/// asks once in an epoch at most. So an answer that comes late, after
+/// another front end has answered the same ask, approves nothing of a later
+/// one: the worker drops an answer that does not name the ask it stands at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AskAnswer {
+    /// The `resource_epoch` of the `EpochReady` this answers.
+    pub resource_epoch: usize,
+    #[serde(flatten)]
+    pub action: AckAction,
 }
 
 /// One row in [`EpochSummary::change_labels`]: a per-atom one-liner so the
@@ -671,6 +700,20 @@ pub enum EpochAsk {
     /// preview could not know, which nothing approved, and the handlers
     /// they fire. The rest of the epoch is as approved.
     Unknown,
+}
+
+impl EpochAsk {
+    /// What a run that needed approval stopped on, where its ask was this
+    /// one and its ending holds `differences`: the words a reader puts
+    /// after "needs approval at epoch N: ". An unknown's ask names each
+    /// difference, as [`Unapproved::named`] does. An epoch's has none to
+    /// name, and says that nobody answered it.
+    pub fn unanswered(self, differences: &[Unapproved]) -> String {
+        match self {
+            EpochAsk::Unknown => Unapproved::named(differences),
+            EpochAsk::Epoch => "nobody was there to answer the epoch's ask".to_owned(),
+        }
+    }
 }
 
 /// One atom that a run of a part of the plan covers: an entry of
@@ -2479,6 +2522,7 @@ mod tests {
     fn a_needs_approval_ending_is_folded_with_its_epoch_and_what_needs_approval() {
         let ending = RunEnding::NeedsApproval {
             resource_epoch: 1,
+            ask: EpochAsk::Unknown,
             differences: vec![Unapproved {
                 atom: AtomKey::new("command", "check"),
                 difference: Difference::WasUnknown {},
@@ -2979,6 +3023,7 @@ mod tests {
             (
                 RunEnding::NeedsApproval {
                     resource_epoch: 3,
+                    ask: EpochAsk::Unknown,
                     differences: vec![
                         Unapproved {
                             atom: AtomKey::new("command", "check"),
@@ -2992,7 +3037,15 @@ mod tests {
                         },
                     ],
                 },
-                r#"{"RunEnded":{"NeedsApproval":{"resource_epoch":3,"differences":[{"atom":"command:check","difference":{"WasUnknown":{}}},{"atom":"command:check","difference":{"Handlers":{"item":"check"}}}]}}}"#,
+                r#"{"RunEnded":{"NeedsApproval":{"resource_epoch":3,"ask":"Unknown","differences":[{"atom":"command:check","difference":{"WasUnknown":{}}},{"atom":"command:check","difference":{"Handlers":{"item":"check"}}}]}}}"#,
+            ),
+            (
+                RunEnding::NeedsApproval {
+                    resource_epoch: 0,
+                    ask: EpochAsk::Epoch,
+                    differences: Vec::new(),
+                },
+                r#"{"RunEnded":{"NeedsApproval":{"resource_epoch":0,"ask":"Epoch","differences":[]}}}"#,
             ),
             (
                 RunEnding::Failed {
@@ -3446,17 +3499,35 @@ mod tests {
         }
     }
 
+    /// An answer's line names its ask and says yes or no, and a line that
+    /// names no ask is no answer.
     #[test]
-    fn ack_action_round_trips_through_envelope() {
-        let apply_line = serde_json::to_string(&AckAction::Apply).unwrap();
-        assert_eq!(apply_line, r#"{"action":"apply"}"#);
-        let abort_line = serde_json::to_string(&AckAction::Abort).unwrap();
-        assert_eq!(abort_line, r#"{"action":"abort"}"#);
+    fn an_answer_s_line_names_the_epoch_it_answers_and_reads_back() {
+        let yes = AskAnswer {
+            resource_epoch: 3,
+            action: AckAction::Apply,
+        };
+        let no = AskAnswer {
+            resource_epoch: 0,
+            action: AckAction::Abort,
+        };
+        let yes_line = serde_json::to_string(&yes).unwrap();
+        assert_eq!(yes_line, r#"{"resource_epoch":3,"action":"apply"}"#);
+        let no_line = serde_json::to_string(&no).unwrap();
+        assert_eq!(no_line, r#"{"resource_epoch":0,"action":"abort"}"#);
 
-        let back: AckAction = serde_json::from_str(&apply_line).unwrap();
-        assert_eq!(back, AckAction::Apply);
-        let back: AckAction = serde_json::from_str(&abort_line).unwrap();
-        assert_eq!(back, AckAction::Abort);
+        assert_eq!(serde_json::from_str::<AskAnswer>(&yes_line).unwrap(), yes);
+        assert_eq!(serde_json::from_str::<AskAnswer>(&no_line).unwrap(), no);
+        for no_answer in [
+            r#"{"action":"apply"}"#,
+            r#"{"resource_epoch":3}"#,
+            r#"{"resource_epoch":3,"action":"maybe"}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<AskAnswer>(no_answer).is_err(),
+                "{no_answer}"
+            );
+        }
     }
 
     /// A rejected `OperationsApplyEpochAdded` must not advance either

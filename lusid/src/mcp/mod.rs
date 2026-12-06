@@ -14,8 +14,9 @@
 //! [`Server::run`], which returns the run's events, and reads how the run
 //! ended through [`succeeded`]. A run here is a parse or a preview, and
 //! neither asks for an approval or runs an operation. The reader of its
-//! events answers an epoch that asks with an abort all the same, so no tool
-//! can apply one.
+//! events is no front end that answers, so a run that asked would end as
+//! one that needs approval, and that reader writes a no to an epoch that
+//! asks all the same. So no tool can apply one.
 
 mod bound;
 
@@ -38,7 +39,6 @@ use tokio::sync::Mutex;
 
 use lusid_apply_stdio::{
     Answer, AppUpdate, AtomAnswer, ChangeSet, FiredHandler, RunEnding, RunError, RunErrorKind,
-    Unapproved,
 };
 use lusid_plan::{Atom, PlanFlatTree, PlanFlatTreeNode, PlanMeta, PlanPath, PlanTree};
 use lusid_render::{DiffOptions, Render, render_change};
@@ -278,9 +278,10 @@ impl Server {
     /// the run ended.
     ///
     /// Neither extent asks for an approval or runs an operation, and no
-    /// run here is told `--yes`. The reader of the run's events says no to
-    /// an epoch that asks all the same ([`Renderer::Events`]). Nothing here
-    /// can say yes.
+    /// run here is told `--yes` or `--answers`, so one that asked would
+    /// end as one that needs approval. The reader of the run's events
+    /// writes a no to an epoch that asks all the same
+    /// ([`Renderer::Events`]). Nothing here can say yes.
     async fn run(
         &self,
         config: Config,
@@ -442,12 +443,13 @@ fn succeeded(events: &[AppUpdate], result: Result<(), AppError>) -> Result<(), N
         (
             Some(RunEnding::NeedsApproval {
                 resource_epoch,
+                ask,
                 differences,
             }),
             result,
         ) => Err(NotSucceeded::NeedsApproval {
             resource_epoch: *resource_epoch,
-            differences: Unapproved::named(differences),
+            differences: ask.unanswered(differences),
             worker: result.err().map(Box::new),
         }),
         (None, Err(error)) => Err(NotSucceeded::NoFinalEvent(Box::new(error))),
@@ -912,7 +914,7 @@ impl ServerHandler for Server {}
 
 #[cfg(test)]
 mod tests {
-    use lusid_apply_stdio::{Difference, SourcePosition, SourceSpan};
+    use lusid_apply_stdio::{Difference, EpochAsk, SourcePosition, SourceSpan, Unapproved};
     use lusid_operation::Operation;
     use lusid_operation::operations::file::FilePath;
     use lusid_operation::operations::systemd::SystemdOperation;
@@ -959,6 +961,7 @@ mod tests {
         let aborted = ended(RunEnding::Aborted { resource_epoch: 2 });
         let needs_approval = ended(RunEnding::NeedsApproval {
             resource_epoch: 2,
+            ask: EpochAsk::Unknown,
             differences: vec![Unapproved {
                 atom: AtomKey::new("command", "web/migrate"),
                 difference: Difference::WasUnknown {},

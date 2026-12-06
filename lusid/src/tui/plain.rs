@@ -13,7 +13,7 @@ use std::pin::Pin;
 
 use lusid_apply_stdio::{
     Answer, AppUpdate, AppView, ChangeKind, ChangeSet, Covered, FiredHandler, LeafState, ListedRun,
-    Phase, RunEnding, RunErrorKind, RunKind, StreamError, StreamReader, Unapproved,
+    Phase, RunEnding, RunErrorKind, RunKind, StreamError, StreamReader,
 };
 use lusid_plan::SelectionName;
 use lusid_render::Render;
@@ -299,11 +299,10 @@ pub(crate) fn digest(update: &AppUpdate, app: &AppView) -> Option<String> {
         AppUpdate::ResourceApplyFailed { atom, error } => {
             Some(format!("[failed] {}: {error}", atom_name(app, atom)))
         }
-        // Plain mode auto-acks via --yes upstream (the CLI refuses non-TTY
-        // apply without --yes or a change set, and a run held to a change
-        // set asks only where it is watched, which under this log it is
-        // not), so a producer-side `EpochReady` here is strictly
-        // informational; surface it as a one-liner.
+        // This log answers no ask. Under `--yes` the worker answers its
+        // own, and else the run ends at the ask as one that needs approval,
+        // unless a front end that answers has attached to it. So an
+        // `EpochReady` here is surfaced as a one-liner, and nothing more.
         AppUpdate::EpochReady {
             resource_epoch,
             summary,
@@ -557,11 +556,12 @@ fn ending_line(ending: &RunEnding, app: &AppView) -> String {
         }
         RunEnding::NeedsApproval {
             resource_epoch,
+            ask,
             differences,
         } => format!(
             "run needs approval at epoch {}: {}",
             resource_epoch + 1,
-            Unapproved::named(differences)
+            ask.unanswered(differences)
         ),
         RunEnding::Failed { error } => {
             let kind = kind_word(&error.kind);
@@ -724,8 +724,8 @@ fn count_changed_leaves(app: &AppView) -> usize {
 mod tests {
     use super::*;
     use lusid_apply_stdio::{
-        AppUpdate, AtomAnswer, ChangeSet, Covered, Difference, Ended, FiredHandler, RunError,
-        RunKind, RunName, RunStart, SourcePosition, SourceSpan,
+        AppUpdate, AtomAnswer, ChangeSet, Covered, Difference, Ended, EpochAsk, FiredHandler,
+        RunError, RunKind, RunName, RunStart, SourcePosition, SourceSpan, Unapproved,
     };
     use lusid_operation::Operation;
     use lusid_operation::operations::file::FilePath;
@@ -788,6 +788,7 @@ mod tests {
                     apply,
                     Some(RunEnding::NeedsApproval {
                         resource_epoch: 0,
+                        ask: EpochAsk::Epoch,
                         differences: Vec::new(),
                     }),
                 ),
@@ -1297,6 +1298,7 @@ mod tests {
         let line = digest(
             &ended(RunEnding::NeedsApproval {
                 resource_epoch: 3,
+                ask: EpochAsk::Unknown,
                 differences,
             }),
             &AppView::default(),

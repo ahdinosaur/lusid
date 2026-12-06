@@ -7,8 +7,13 @@
 //! `drive`, does what it asks. A preview ([`Mode::Preview`]) goes the same
 //! road with the writes off: the core asks for every probe and for no
 //! operation, and ends by sending the plan's change set. An apply may be
-//! held to such a change set ([`Approval::ChangeSet`]): it then asks
-//! nothing, and does what the change set holds or stops.
+//! held to such a change set ([`Approval::ChangeSet`]): it then does what
+//! the change set holds or stops, and asks about one thing alone, a change
+//! the preview could not know.
+//!
+//! An ask is answered by a front end that is attached as one that answers
+//! (`answers.rs`). Whether one is there is known when the run asks, and
+//! where none is the run ends as one that needs approval.
 //!
 //! An apply and a preview may be given a selection, a list of names, and
 //! then cover the atoms it names and every atom those require, and probe
@@ -35,8 +40,8 @@ use std::sync::LazyLock;
 
 use jiff::Timestamp;
 use lusid_apply_stdio::{
-    AckAction, AppUpdate, ChangeSet, ConflictPlace, Difference, RunEnding, RunError, RunErrorKind,
-    RunKind, RunStart, STREAM_VERSION, Sequenced, SourcePosition, SourceSpan, Unapproved,
+    AppUpdate, ChangeSet, ConflictPlace, Difference, EpochAsk, RunEnding, RunError, RunErrorKind,
+    RunKind, RunName, RunStart, STREAM_VERSION, Sequenced, SourcePosition, SourceSpan, Unapproved,
 };
 use lusid_causality::{EpochError, compute_epochs, compute_requirements};
 use lusid_ctx::{Context, ContextError, Paths};
@@ -63,6 +68,8 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
 
+pub use crate::answers::AnswersError;
+use crate::answers::{Answered, Answers, Road};
 use crate::approval::Approved;
 pub use crate::approval::OtherPlan;
 pub use crate::check::{CheckOptions, Reads, Sound, check, reads};
@@ -73,6 +80,7 @@ use crate::run::{Effect, Ending, Input, Probe, Run, Writes};
 pub use crate::session::{OwnSessionError, own_session};
 pub use crate::staged::{Staged, StagedError, staged_for};
 
+mod answers;
 mod approval;
 mod check;
 mod read;
@@ -118,10 +126,19 @@ pub struct ApplyOptions {
     /// whoever read them, its watcher, has gone. The lines after that go
     /// to the run's record alone. Without it the run ends at the first
     /// line stdout does not take ([`ApplyError::WriteStdout`]).
-    ///
-    /// An ask that nobody is there to answer is still answered with a no:
-    /// a stdin that has closed aborts the run at that ask.
     pub carry_on: bool,
+    /// Whether whoever started the worker is a front end that answers: it
+    /// reads the stream from its first line, can show an ask, and writes
+    /// its answer on the worker's stdin, one line of
+    /// [`AskAnswer`](lusid_apply_stdio::AskAnswer) JSON for an ask. It is
+    /// there until that stdin closes. Without it nothing is read from
+    /// stdin.
+    ///
+    /// A run that asks is answered by a front end that attached later too,
+    /// through the worker's reading mode ([`Read::Show`]). Where nobody is
+    /// there when the run asks, the run ends as one that needs approval
+    /// ([`ApplyError::NeedsApproval`]).
+    pub answers: bool,
     /// Where a test holds the run, and none for every run a person starts.
     pub hold: Option<Hold>,
 }
@@ -270,8 +287,10 @@ impl Mode {
 pub enum Approval {
     /// An answer for each epoch as it comes. The run sends
     /// [`AppUpdate::EpochReady`] before the operations of each epoch that
-    /// has any, and reads one line of [`AckAction`] JSON from stdin: a yes
-    /// approves what that event showed.
+    /// has any, and a front end that is attached as one that answers says
+    /// yes or no: a yes approves what that event showed. Where none is
+    /// attached, the run ends there as one that needs approval
+    /// ([`ApplyError::NeedsApproval`]).
     ///
     /// `selection` is the names of the part of the plan to cover, and
     /// empty for the whole plan. With a name the run covers each atom a
@@ -290,16 +309,11 @@ pub enum Approval {
     /// epoch that it finds as the change set holds it, and stops before
     /// the first operation of one that it does not.
     ///
-    /// `watched` is whether someone reads the stream as it is written and
-    /// can answer on stdin. It says what becomes of an epoch in which an
-    /// atom the preview could not probe turns out to change. A watched
-    /// run sends [`AppUpdate::EpochReady`] for those changes alone and
-    /// reads one line of [`AckAction`] JSON from stdin, as
-    /// [`Asked`](Self::Asked) does for an epoch. A run that nobody watches
-    /// asks nothing, reads nothing from stdin, and ends there
-    /// ([`ApplyError::NeedsApproval`]). The worker cannot find out for
-    /// itself: such a run needs no terminal, and a stdin that is closed
-    /// reads as a no.
+    /// It asks about one thing: an epoch in which an atom the preview
+    /// could not probe turns out to change. The run sends
+    /// [`AppUpdate::EpochReady`] for those changes alone, and is answered
+    /// as [`Asked`](Self::Asked) is for an epoch, or ends there as one
+    /// that needs approval.
     ///
     /// It takes no selection: the run covers what the change set does,
     /// the whole plan or the part the selection of its preview covers in
@@ -309,11 +323,7 @@ pub enum Approval {
     /// the file at `path` is a copy made for this run: a refusal names
     /// the change set by it ([`ApplyError::ChangeSet`]). With none, the
     /// change set is named by `path`.
-    ChangeSet {
-        path: PathBuf,
-        name: Option<String>,
-        watched: bool,
-    },
+    ChangeSet { path: PathBuf, name: Option<String> },
 }
 
 /// Why the change set an apply was given was refused, before any probe.
@@ -467,18 +477,26 @@ pub enum ApplyError {
         differences: Vec<Unapproved>,
     },
 
-    /// At `resource_epoch` an atom the preview could not probe turns out
-    /// to change, and nobody is watching the run to approve that, so it
-    /// stopped before that epoch's first operation. `differences` are
-    /// those atoms and the handlers their changes fire. It is no failure:
-    /// the run is as approved as far as it went. Earlier epochs stay
-    /// applied.
-    #[error("{}", format_needs_approval(*resource_epoch, *total, differences))]
+    /// The run asked at `resource_epoch`, and nobody was there to answer,
+    /// so it stopped before that epoch's first operation. `ask` is which
+    /// ask it was. For an unknown's, `differences` are the atoms the
+    /// preview could not probe that turn out to change, and the handlers
+    /// their changes fire, and for an epoch's there are none. It is no
+    /// failure: nothing is wrong, and nothing was done that was not
+    /// approved. Earlier epochs stay applied.
+    #[error("{}", format_needs_approval(*resource_epoch, *total, *ask, differences))]
     NeedsApproval {
         resource_epoch: usize,
         total: usize,
+        ask: EpochAsk,
         differences: Vec<Unapproved>,
     },
+
+    /// The road an answer to this run travels could not be made, so the
+    /// run did not go on: a front end that attached to it later could not
+    /// answer its ask.
+    #[error("the run cannot be answered: {0}")]
+    Answers(#[from] AnswersError),
 }
 
 impl From<MergeError> for ApplyError {
@@ -516,21 +534,30 @@ fn prior_epochs_summary(resource_epoch: usize) -> String {
 }
 
 /// Build the operator-facing message for [`ApplyError::NeedsApproval`].
-/// It names the differences as [`Unapproved::named`] does, and says that
-/// nothing is wrong: the run stopped for want of someone to ask.
+/// For an unknown's ask it names the differences as [`Unapproved::named`]
+/// does. It says that nothing is wrong: the run stopped for want of
+/// someone to answer.
 fn format_needs_approval(
     resource_epoch: usize,
     total: usize,
+    ask: EpochAsk,
     differences: &[Unapproved],
 ) -> String {
     let one_based = resource_epoch + 1;
-    format!(
-        "resource epoch {one_based} of {total} needs approval: {}. The change set approves no \
-         such change, and nobody is watching this run to ask. No operation of that epoch was \
-         run; {}. Preview again, and apply that change set.",
-        Unapproved::named(differences),
-        prior_epochs_summary(resource_epoch),
-    )
+    let prior = prior_epochs_summary(resource_epoch);
+    match ask {
+        EpochAsk::Unknown => format!(
+            "resource epoch {one_based} of {total} needs approval: {}. The change set approves \
+             no such change, and nobody was there to answer the ask. No operation of that epoch \
+             was run; {prior}. Preview again, and apply that change set.",
+            Unapproved::named(differences),
+        ),
+        EpochAsk::Epoch => format!(
+            "resource epoch {one_based} of {total} needs approval, and nobody was there to \
+             answer the ask. No operation of that epoch was run; {prior}. Apply again where \
+             someone can answer.",
+        ),
+    }
 }
 
 /// Build the operator-facing message for [`ApplyError::NotAsApproved`].
@@ -666,9 +693,10 @@ pub async fn apply(options: ApplyOptions) -> Result<(), ApplyError> {
         // What the run is goes to its record as the second line, whatever
         // became of stdout on the first, so every record says it.
         Ok(begun) => {
+            let name = begun.start.run.clone();
             let started = emit(AppUpdate::RunStarted(begun.start)).await;
             match opened.and(started) {
-                Ok(()) => run(options, begun.paths, begun.change_set).await,
+                Ok(()) => run(options, begun.paths, name, begun.change_set).await,
                 Err(error) => Err(error),
             }
         }
@@ -766,6 +794,7 @@ pub fn exit_code(error: &ApplyError) -> i32 {
         | ApplyError::FlushStdout(_)
         | ApplyError::Hold { .. }
         | ApplyError::Record(_)
+        | ApplyError::Answers(_)
         | ApplyError::Selection(_) => 2,
 
         ApplyError::Plan(_)
@@ -829,11 +858,13 @@ fn error_ending(
         }
         ApplyError::NeedsApproval {
             resource_epoch,
+            ask,
             differences,
             ..
         } => {
             return RunEnding::NeedsApproval {
                 resource_epoch: *resource_epoch,
+                ask: *ask,
                 differences: differences.clone(),
             };
         }
@@ -851,6 +882,7 @@ fn error_ending(
         | ApplyError::WriteStdout(_)
         | ApplyError::FlushStdout(_)
         | ApplyError::Hold { .. }
+        | ApplyError::Answers(_)
         | ApplyError::Record(_) => RunErrorKind::Environment,
 
         ApplyError::Plan(error) => plan_error_kind(error, root, plan_id, read_source),
@@ -998,10 +1030,12 @@ fn source_position(source: &str, offset: usize) -> SourcePosition {
 
 /// The pipeline itself, without the final event. `Ok` holds whether the run
 /// changed anything, which a preview and a [`Mode::ParseOnly`] run never
-/// do. `paths` and `change_set` are what [`begin`] found.
+/// do. `paths` and `change_set` are what [`begin`] found, and `name` is
+/// the run's name.
 async fn run(
     options: ApplyOptions,
     paths: Paths,
+    name: RunName,
     change_set: Option<Result<ChangeSet, ChangeSetRefusal>>,
 ) -> Result<bool, ApplyError> {
     info!("starting");
@@ -1014,8 +1048,29 @@ async fn run(
         guest_mode,
         mode,
         carry_on: _,
+        answers,
         hold: _,
     } = options;
+
+    // Who answers this run's asks. The road is made before anything of the
+    // plan is read, so a front end that attaches while the plan is read
+    // finds it. It stands to the end of the run, and is removed with it.
+    let answers = match &mode {
+        Mode::ParseOnly | Mode::Preview { .. } => None,
+        Mode::Apply {
+            approval: Approval::Yes { .. },
+        } => Some(Answers::yes()),
+        Mode::Apply {
+            approval: Approval::Asked { .. } | Approval::ChangeSet { .. },
+        } => {
+            let stdin = match answers {
+                true => Some(Answers::stdin()?),
+                false => None,
+            };
+            let road = Road::open(&record::records_dir(&paths), &name)?;
+            Some(Answers::of(stdin, Some(road)))
+        }
+    };
 
     let mut ctx = Context::with_paths(&root_path, paths)?;
     let mut store = Store::new(ctx.paths().cache_dir());
@@ -1062,45 +1117,29 @@ async fn run(
         })
         .collect();
 
-    // A preview asks nothing, and an apply held to a change set asks only
-    // where it is watched, so neither reads an answer under `yes`, which
-    // is for an apply with no change set. `cover` is the part of the plan
-    // the run covers: what its selection covers, or its change set's.
-    let (writes, yes, cover) = match mode {
+    // `cover` is the part of the plan the run covers: what its selection
+    // covers, or its change set's.
+    let (writes, cover) = match mode {
         Mode::ParseOnly => {
             info!("parse-only: skipping per-epoch apply loop");
             return Ok(false);
         }
         Mode::Apply {
-            approval: Approval::Asked { selection },
-        } => (
-            Writes::Asked,
-            false,
-            covered(&atoms, &requires, &selection)?,
-        ),
+            approval: Approval::Asked { selection } | Approval::Yes { selection },
+        } => (Writes::Asked, covered(&atoms, &requires, &selection)?),
         Mode::Apply {
-            approval: Approval::Yes { selection },
-        } => (Writes::Asked, true, covered(&atoms, &requires, &selection)?),
-        Mode::Apply {
-            approval:
-                Approval::ChangeSet {
-                    path,
-                    name,
-                    watched,
-                },
+            approval: Approval::ChangeSet { path, name },
         } => {
             let read = change_set.expect("an apply held to a change set read it as it began");
             match read.and_then(|change_set| approved_by(&change_set, &atoms, &requires)) {
-                Ok((approved, cover)) => (Writes::Approved { approved, watched }, false, cover),
+                Ok((approved, cover)) => (Writes::Approved { approved }, cover),
                 Err(reason) => {
                     let name = name.unwrap_or_else(|| path.display().to_string());
                     return Err(ApplyError::ChangeSet { name, reason });
                 }
             }
         }
-        Mode::Preview { selection } => {
-            (Writes::Off, false, covered(&atoms, &requires, &selection)?)
-        }
+        Mode::Preview { selection } => (Writes::Off, covered(&atoms, &requires, &selection)?),
     };
     let previews = matches!(writes, Writes::Off);
     if let Some(cover) = &cover {
@@ -1114,18 +1153,7 @@ async fn run(
     // From here the core decides and the driver does. The plan is loaded
     // and planned, so nothing below reads a plan file.
     let (run, opening) = Run::start(atoms, atom_epochs, requires, cover, writes);
-    // Per-epoch confirm: a reader over stdin that produces one [`AckAction`]
-    // per `EpochReady`. With `yes` no line is read.
-    let mut ack_reader = AckReader::new(yes);
-    let ending = drive(
-        run,
-        opening,
-        epochs_count,
-        &mut ctx,
-        &redactor,
-        &mut ack_reader,
-    )
-    .await?;
+    let ending = drive(run, opening, epochs_count, &mut ctx, &redactor, answers).await?;
 
     match ending {
         Ending::Succeeded { had_changes } => {
@@ -1165,15 +1193,17 @@ async fn run(
         }
         Ending::NeedsApproval {
             resource_epoch,
+            ask,
             differences,
         } => {
             info!(
                 epoch = resource_epoch,
-                "stopped: the epoch needs an approval, and nobody is watching"
+                "stopped: the epoch needs an approval, and nobody was there to answer"
             );
             Err(ApplyError::NeedsApproval {
                 resource_epoch,
                 total: epochs_count,
+                ask,
                 differences,
             })
         }
@@ -1455,27 +1485,25 @@ enum OperationFailure {
 /// - An event is written through [`emit`].
 /// - An epoch's probes are made together, through `Resource::state`, each
 ///   after its start event is written.
-/// - An ask is answered from `acks`: a yes is an approval. A no, a line
-///   that does not parse and an input that has closed or cannot be read
-///   are each a cancel. Nothing else cancels a run, so none is cancelled
-///   in the middle of an epoch.
+/// - An ask is answered from `answers`, by whoever is there once the ask
+///   is written: a yes is an approval, and a no, or a line that is no
+///   answer, is a cancel. Where nobody is there, or everyone who was
+///   leaves with no answer, the ask is unanswered, which the core ends as
+///   a run that needs approval. Nothing else cancels a run, so none is
+///   cancelled in the middle of an epoch.
 /// - An operation is run to its end, its output streamed as it comes.
 ///
 /// A preview's core asks for no approval and no operation, so its driver
-/// makes probes and writes events, and nothing else. The core of an apply
-/// held to a change set asks for an approval only where the run is
-/// watched, so the driver of one that is not reads no answer.
-async fn drive<R>(
+/// makes probes and writes events, and nothing else, and is handed no
+/// `answers`.
+async fn drive(
     mut run: Run,
     opening: Vec<Effect<OperationFailure>>,
     epochs_count: usize,
     ctx: &mut Context,
     redactor: &Redactor,
-    acks: &mut AckReader<R>,
-) -> Result<Ending<OperationFailure>, ApplyError>
-where
-    R: AsyncBufReadExt + Unpin,
-{
+    mut answers: Option<Answers>,
+) -> Result<Ending<OperationFailure>, ApplyError> {
     let mut effects: VecDeque<Effect<OperationFailure>> = opening.into();
     loop {
         let effect = effects
@@ -1498,10 +1526,23 @@ where
                 }
             }
 
-            Effect::AskApproval => {
-                let input = match acks.next_ack().await {
-                    AckAction::Apply => Input::Approved,
-                    AckAction::Abort => Input::Cancelled,
+            Effect::AskApproval { resource_epoch } => {
+                let mut asked = answers
+                    .take()
+                    .expect("a run that asks was handed who answers it");
+                // The wait for an answer is a blocking one, so it is made
+                // off the runtime's own threads.
+                let (asked, answered) = tokio::task::spawn_blocking(move || {
+                    let answered = asked.next(resource_epoch);
+                    (asked, answered)
+                })
+                .await
+                .expect("the wait for an answer does not panic");
+                answers = Some(asked);
+                let input = match answered {
+                    Answered::Yes => Input::Approved,
+                    Answered::No => Input::Cancelled,
+                    Answered::Nobody => Input::Unanswered,
                 };
                 effects.extend(run.step(input));
             }
@@ -1762,67 +1803,6 @@ fn enumerate_atoms<T>(tree: PlanTree<T>) -> PlanTree<(usize, T)> {
         }
     }
     walk(tree, &mut 0)
-}
-
-/// Source of [`AckAction`]s for the per-epoch confirm prompt. `yes` mode
-/// short-circuits every read to `Apply`; otherwise the next line on the
-/// wrapped reader is parsed. EOF, parse failure, or any IO error returns
-/// `Abort` so the producer treats a broken / closed channel as a deliberate
-/// refusal.
-///
-/// Generic over its line source so tests can drive it from in-memory bytes
-/// instead of process-wide [`tokio::io::stdin`]; the production constructor
-/// wraps stdin.
-struct AckReader<R> {
-    yes: bool,
-    lines: tokio::io::Lines<R>,
-}
-
-impl AckReader<BufReader<tokio::io::Stdin>> {
-    fn new(yes: bool) -> Self {
-        AckReader::from_reader(yes, BufReader::new(tokio::io::stdin()))
-    }
-}
-
-impl<R> AckReader<R>
-where
-    R: AsyncBufReadExt + Unpin,
-{
-    fn from_reader(yes: bool, reader: R) -> Self {
-        Self {
-            yes,
-            lines: reader.lines(),
-        }
-    }
-
-    async fn next_ack(&mut self) -> AckAction {
-        if self.yes {
-            return AckAction::Apply;
-        }
-        match self.lines.next_line().await {
-            Ok(Some(line)) => parse_ack(&line),
-            // EOF or read failure: parent closed stdin or the channel
-            // collapsed. Treat as deliberate abort - never assume consent.
-            Ok(None) | Err(_) => AckAction::Abort,
-        }
-    }
-}
-
-/// Parse a single ack line. Malformed JSON or an unknown action becomes
-/// `Abort`; spec is "explicit consent required, anything else is no".
-///
-/// Surfaces the rejection at `warn!` so an operator wondering "why did my
-/// apply abort?" can grep the stderr for the malformed line; without this
-/// the producer would silently treat garbage as a deliberate no.
-fn parse_ack(line: &str) -> AckAction {
-    let trimmed = line.trim();
-    match serde_json::from_str::<AckAction>(trimmed) {
-        Ok(action) => action,
-        Err(err) => {
-            warn!(line = %trimmed, error = %err, "unrecognized ack on stdin, treating as Abort");
-            AckAction::Abort
-        }
-    }
 }
 
 /// Where the run's stream stands: the sequence number of its next line,
@@ -2235,6 +2215,7 @@ mod tests {
                 &Err(ApplyError::NeedsApproval {
                     resource_epoch: 1,
                     total: 3,
+                    ask: EpochAsk::Unknown,
                     differences: needs_approval.clone(),
                 }),
                 root,
@@ -2243,6 +2224,7 @@ mod tests {
             ),
             RunEnding::NeedsApproval {
                 resource_epoch: 1,
+                ask: EpochAsk::Unknown,
                 differences: needs_approval,
             },
         );
@@ -2263,6 +2245,7 @@ mod tests {
         let needs_approval = ApplyError::NeedsApproval {
             resource_epoch: 1,
             total: 3,
+            ask: EpochAsk::Epoch,
             differences: Vec::new(),
         };
         for error in [aborted, needs_approval] {
@@ -2419,14 +2402,26 @@ mod tests {
             unapproved("/b", handlers("web")),
         ];
         assert_eq!(
-            format_needs_approval(1, 2, &differences),
+            format_needs_approval(1, 2, EpochAsk::Unknown, &differences),
             "resource epoch 2 of 2 needs approval: \
              file:/b would change, which the preview could not know; \
              file:/b would fire the `on_change` of web, which was not approved as it would fire. \
-             The change set approves no such change, and nobody is watching this run to ask. \
+             The change set approves no such change, and nobody was there to answer the ask. \
              No operation of that epoch was run; \
              epoch 1 has already been applied to the target. \
              Preview again, and apply that change set.",
+        );
+    }
+
+    /// An epoch's ask that nobody answered names no change set and no
+    /// difference, since the run was held to none.
+    #[test]
+    fn format_needs_approval_of_an_epoch_s_ask_says_nobody_was_there_and_names_no_change_set() {
+        assert_eq!(
+            format_needs_approval(0, 2, EpochAsk::Epoch, &[]),
+            "resource epoch 1 of 2 needs approval, and nobody was there to answer the ask. \
+             No operation of that epoch was run; no earlier epochs ran. \
+             Apply again where someone can answer.",
         );
     }
 
@@ -2783,71 +2778,6 @@ setup: (params, system) =>
     fn build_atom_epoch_map_is_empty_for_no_epochs() {
         let epochs: Vec<Vec<(usize, Atom)>> = vec![];
         assert!(build_atom_epoch_map(&epochs).is_empty());
-    }
-
-    #[test]
-    fn parse_ack_accepts_apply_and_abort() {
-        assert_eq!(parse_ack(r#"{"action":"apply"}"#), AckAction::Apply);
-        assert_eq!(parse_ack(r#"{"action":"abort"}"#), AckAction::Abort);
-        // Trailing whitespace must not break parsing (newline-delimited
-        // protocol leaves a `\n` only if the producer didn't strip it).
-        assert_eq!(parse_ack(r#" {"action":"apply"} "#), AckAction::Apply);
-    }
-
-    #[test]
-    fn parse_ack_treats_malformed_input_as_abort() {
-        // Anything that isn't a recognized ack falls to Abort; the producer
-        // never assumes consent from a garbled line.
-        for bad in &[
-            "",
-            "{}",
-            r#"{"action":"maybe"}"#,
-            "apply",
-            "{not json",
-            r#"{"action":42}"#,
-        ] {
-            assert_eq!(parse_ack(bad), AckAction::Abort, "input: {bad:?}");
-        }
-    }
-
-    #[tokio::test]
-    async fn ack_reader_yes_always_returns_apply() {
-        // With yes=true the reader returns Apply without ever inspecting
-        // its line source - empty buffer here would otherwise EOF to Abort,
-        // so this assertion checks the yes short-circuit is honored.
-        let empty: &[u8] = b"";
-        let mut reader = AckReader::from_reader(true, empty);
-        assert_eq!(reader.next_ack().await, AckAction::Apply);
-        assert_eq!(reader.next_ack().await, AckAction::Apply);
-    }
-
-    #[tokio::test]
-    async fn ack_reader_reads_each_line_in_order() {
-        let input: &[u8] = b"{\"action\":\"apply\"}\n{\"action\":\"abort\"}\n";
-        let mut reader = AckReader::from_reader(false, input);
-        assert_eq!(reader.next_ack().await, AckAction::Apply);
-        assert_eq!(reader.next_ack().await, AckAction::Abort);
-        // Past EOF -> Abort.
-        assert_eq!(reader.next_ack().await, AckAction::Abort);
-    }
-
-    #[tokio::test]
-    async fn ack_reader_eof_returns_abort() {
-        // Parent closed stdin without sending any ack: treat as abort
-        // rather than block forever or assume consent.
-        let empty: &[u8] = b"";
-        let mut reader = AckReader::from_reader(false, empty);
-        assert_eq!(reader.next_ack().await, AckAction::Abort);
-    }
-
-    #[tokio::test]
-    async fn ack_reader_malformed_line_returns_abort_then_continues() {
-        // A garbage line aborts that prompt; the reader stays usable for
-        // subsequent prompts (a follow-up apply ack still parses cleanly).
-        let input: &[u8] = b"garbage\n{\"action\":\"apply\"}\n";
-        let mut reader = AckReader::from_reader(false, input);
-        assert_eq!(reader.next_ack().await, AckAction::Abort);
-        assert_eq!(reader.next_ack().await, AckAction::Apply);
     }
 
     #[test]

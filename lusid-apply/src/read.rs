@@ -15,12 +15,14 @@ use tokio::{
     fs::File,
     io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt, BufReader},
 };
+use tracing::{debug, info, warn};
 
 use lusid_apply_stdio::{
     AppUpdate, Ended, ListedRun, RunName, Runs, Sequenced, StreamError, StreamReader,
 };
 use lusid_ctx::{Paths, PathsError};
 
+use crate::answers;
 use crate::record::{
     RecordError, held_private, in_flight, kept_in, listing_lock, record_path, records_dir,
 };
@@ -53,6 +55,14 @@ pub enum Read {
         /// is written, or its worker has gone. So the read of a run that
         /// is over is the same with it and without.
         follow: bool,
+
+        /// Whoever started this read is a front end that answers the
+        /// run's asks: each line of this start's stdin is passed on to the
+        /// run as an answer, for as long as the run is followed and that
+        /// stdin is open. It takes `follow`, and a `from` of 0: a front
+        /// end that has not read the run from its start has not seen what
+        /// a yes would approve, and is not one that answers.
+        answers: bool,
     },
 }
 
@@ -125,7 +135,40 @@ pub async fn read_records(read: Read) -> Result<(), ReadError> {
                 .await
                 .map_err(ReadError::WriteStdout)?;
         }
-        Read::Show { run, from, follow } => show(&dir, &run, from, follow, &mut stdout).await?,
+        Read::Show {
+            run,
+            from,
+            follow,
+            answers,
+        } => {
+            debug_assert!(
+                !answers || (follow && from == 0),
+                "a read answers only where it follows a run from its start"
+            );
+            // `None` until the first try, then whether this start is
+            // attached. Why it is not is said once, at the first try.
+            let mut attached = None;
+            let attach = || {
+                if answers && attached != Some(true) {
+                    let now = match attach_stdin(&dir, &run) {
+                        Ok(now) => {
+                            if !now && attached.is_none() {
+                                info!(%run, "the run has no road to answer it by: it asks nothing, or has not made its road yet. This start tries again for as long as the run is in flight");
+                            }
+                            now
+                        }
+                        Err(error) => {
+                            if attached.is_none() {
+                                warn!(%run, %error, "the run's road cannot be opened, so this start answers no ask of it. It tries again for as long as the run is in flight");
+                            }
+                            false
+                        }
+                    };
+                    attached = Some(now);
+                }
+            };
+            show(&dir, &run, from, follow, attach, &mut stdout).await?
+        }
     }
     stdout.flush().await.map_err(ReadError::WriteStdout)
 }
@@ -297,6 +340,10 @@ async fn final_event_at(file: &mut File, whole: u64) -> io::Result<Option<u64>> 
 /// the version line written where the run ended while the follow waited
 /// for the point.
 ///
+/// `attach` is called each time the run is seen to be in flight, before the
+/// record is looked at: a read that answers the run's asks attaches there,
+/// so it is attached before it writes the line of an ask.
+///
 /// Note(cc): a follow whose reader has gone learns of it at its next
 /// write, so it stays until the run writes a line or is over. Trigger: a
 /// run that stands still for long with followers that have gone.
@@ -305,6 +352,7 @@ async fn show(
     run: &RunName,
     from: u64,
     follow: bool,
+    mut attach: impl FnMut(),
     out: &mut (impl AsyncWrite + Unpin),
 ) -> Result<(), ReadError> {
     let path = record_path(dir, run);
@@ -336,6 +384,9 @@ async fn show(
 
     let mut written = Written { bytes: 0, lines: 0 };
     loop {
+        if going {
+            attach();
+        }
         // `going` was read before the lines are: a worker writes its final
         // event before it lets go, so a record that is seen let go holds
         // every line it will.
@@ -366,6 +417,27 @@ async fn show(
         tokio::time::sleep(FOLLOW_POLL).await;
         going = in_flight(&path).map_err(unread)?;
     }
+}
+
+/// Attach this start to the run `run` as a front end that answers, and
+/// return whether it is attached: the run's road in `dir` is opened, and a
+/// thread passes each line of this process's stdin on into it, until that
+/// stdin closes. Then the road is closed, which the run reads as this
+/// front end gone, as it does where this process ends.
+///
+/// It is not attached where the run has no road yet, or none at all: the
+/// caller tries again while the run is in flight. `Err` is a road that is
+/// there and cannot be opened.
+///
+/// The thread is the process's own and no task of the runtime, so a stdin
+/// that never closes does not keep this start from ending.
+fn attach_stdin(dir: &Path, run: &RunName) -> io::Result<bool> {
+    let Some(road) = answers::attach(dir, run)? else {
+        return Ok(false);
+    };
+    std::thread::spawn(move || answers::pass_on(io::stdin(), road));
+    debug!(%run, "attached to the run as a front end that answers");
+    Ok(true)
 }
 
 /// How far a record has been written out: the bytes passed, which are whole
@@ -523,7 +595,9 @@ mod tests {
 
     async fn shown(dir: &Path, run: &str) -> String {
         let mut out = Vec::new();
-        show(dir, &name(run), 0, false, &mut out).await.unwrap();
+        show(dir, &name(run), 0, false, || {}, &mut out)
+            .await
+            .unwrap();
         String::from_utf8(out).unwrap()
     }
 
@@ -695,7 +769,9 @@ mod tests {
             let mut out = Vec::new();
             let refusals = [
                 list(dir).await.map(drop).unwrap_err(),
-                show(dir, &name(RUN), 0, false, &mut out).await.unwrap_err(),
+                show(dir, &name(RUN), 0, false, || {}, &mut out)
+                    .await
+                    .unwrap_err(),
             ];
 
             for refusal in refusals {
@@ -723,7 +799,7 @@ mod tests {
         let other = name("20261206-023643-999-preview");
         let mut out = Vec::new();
 
-        let refusal = show(dir.path(), &other, 0, false, &mut out)
+        let refusal = show(dir.path(), &other, 0, false, || {}, &mut out)
             .await
             .unwrap_err();
 
@@ -772,7 +848,7 @@ mod tests {
         for from in [0, 1] {
             for follow in [false, true] {
                 let mut out = Vec::new();
-                show(dir.path(), &name(RUN), from, follow, &mut out)
+                show(dir.path(), &name(RUN), from, follow, || {}, &mut out)
                     .await
                     .unwrap();
                 assert_eq!(String::from_utf8(out).unwrap(), lines.concat(), "{from}");
@@ -782,7 +858,7 @@ mod tests {
         for from in [2, 4, 5] {
             for follow in [false, true] {
                 let mut out = Vec::new();
-                show(dir.path(), &name(RUN), from, follow, &mut out)
+                show(dir.path(), &name(RUN), from, follow, || {}, &mut out)
                     .await
                     .unwrap();
                 let expected = format!("{}{}", lines[0], lines[from as usize..].concat());
@@ -792,7 +868,7 @@ mod tests {
         // Past the last line the record holds no line to show, and the
         // reader is still given the version.
         let mut out = Vec::new();
-        show(dir.path(), &name(RUN), 6, false, &mut out)
+        show(dir.path(), &name(RUN), 6, false, || {}, &mut out)
             .await
             .unwrap();
         assert_eq!(String::from_utf8(out).unwrap(), lines[0]);
@@ -815,7 +891,7 @@ mod tests {
 
         for from in [2, 3] {
             let mut out = Vec::new();
-            show(dir.path(), &name(RUN), from, false, &mut out)
+            show(dir.path(), &name(RUN), from, false, || {}, &mut out)
                 .await
                 .unwrap();
             let expected = format!("{}{}", lines[0], lines[from as usize..].concat());
@@ -829,7 +905,7 @@ mod tests {
         let dir = kept(RUN, &lines.concat());
         let mut out = Vec::new();
 
-        let refusal = show(dir.path(), &name(RUN), 6, true, &mut out)
+        let refusal = show(dir.path(), &name(RUN), 6, true, || {}, &mut out)
             .await
             .unwrap_err();
 
@@ -856,7 +932,7 @@ mod tests {
         let dir = kept(RUN, &format!("{whole}{}", lines[4].trim_end()));
 
         let mut out = Vec::new();
-        show(dir.path(), &name(RUN), 0, true, &mut out)
+        show(dir.path(), &name(RUN), 0, true, || {}, &mut out)
             .await
             .unwrap();
         assert_eq!(String::from_utf8(out).unwrap(), whole);
@@ -864,7 +940,7 @@ mod tests {
         // From a point past its last whole line it has nothing to write
         // but the version, and is no refusal: the run did not end.
         let mut out = Vec::new();
-        show(dir.path(), &name(RUN), 4, true, &mut out)
+        show(dir.path(), &name(RUN), 4, true, || {}, &mut out)
             .await
             .unwrap();
         assert_eq!(String::from_utf8(out).unwrap(), lines[0]);
@@ -919,7 +995,8 @@ mod tests {
         let (mut out, followed) = tokio::io::duplex(64 * 1024);
         let mut followed = BufReader::new(followed).lines();
 
-        let follow = tokio::spawn(async move { show(&dir, &name(RUN), 2, true, &mut out).await });
+        let follow =
+            tokio::spawn(async move { show(&dir, &name(RUN), 2, true, || {}, &mut out).await });
 
         // What the record holds from the point: the version ahead of it.
         assert_eq!(next_line(&mut followed).await.as_ref(), Some(&lines[0]));
@@ -950,7 +1027,8 @@ mod tests {
         let (mut out, followed) = tokio::io::duplex(64 * 1024);
         let mut followed = BufReader::new(followed).lines();
 
-        let follow = tokio::spawn(async move { show(&dir, &name(RUN), 7, true, &mut out).await });
+        let follow =
+            tokio::spawn(async move { show(&dir, &name(RUN), 7, true, || {}, &mut out).await });
         // The run has not reached the point: the reader is given the
         // version, and the follow waits.
         assert_eq!(next_line(&mut followed).await.as_ref(), Some(&lines[0]));
@@ -986,7 +1064,8 @@ mod tests {
         let (mut out, followed) = tokio::io::duplex(64 * 1024);
         let mut followed = BufReader::new(followed).lines();
 
-        let follow = tokio::spawn(async move { show(&dir, &name(RUN), 0, true, &mut out).await });
+        let follow =
+            tokio::spawn(async move { show(&dir, &name(RUN), 0, true, || {}, &mut out).await });
         assert_eq!(next_line(&mut followed).await.as_ref(), Some(&lines[0]));
         assert_eq!(next_line(&mut followed).await.as_ref(), Some(&lines[1]));
 

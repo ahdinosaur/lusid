@@ -149,8 +149,10 @@ pub(crate) fn records(dir: &Path) -> Vec<(String, String)> {
                 .expect("read an entry of the records' directory")
                 .path()
         })
-        // The lock a run begins under is no record.
+        // The lock a run begins under is no record, and neither is the
+        // road an apply in flight is answered on.
         .filter(|path| path.file_name().is_none_or(|name| name != "begin.lock"))
+        .filter(|path| path.extension().is_none_or(|ends| ends != "answers"))
         .map(|path| {
             let name = path.file_name().expect("a record's file has a name");
             let name = name.to_string_lossy();
@@ -533,11 +535,29 @@ pub(crate) fn start_worker(
     args: &[&str],
     env: &[(&str, String)],
 ) -> std::process::Child {
+    start_worker_under(dir, plan, args, env, None)
+}
+
+/// [`start_worker`], under the umask `umask` where one is given, as `000`.
+pub(crate) fn start_worker_under(
+    dir: &Path,
+    plan: &str,
+    args: &[&str],
+    env: &[(&str, String)],
+    umask: Option<&str>,
+) -> std::process::Child {
     let root = dir.join("project");
     fs::create_dir_all(&root).expect("create the scratch project");
     let plan_path = root.join("plan.lusid");
     fs::write(&plan_path, plan).expect("write the plan file");
-    let mut command = worker_command(dir, &root, &plan_path, args, Stdio::piped()).into_std();
+    let mut command = worker_under(dir, Stdio::piped(), umask);
+    command
+        .arg("--root")
+        .arg(&root)
+        .arg("--plan")
+        .arg(&plan_path)
+        .args(args);
+    let mut command = command.into_std();
     command.envs(env.iter().map(|(name, value)| (name, value)));
     command.spawn().expect("start the lusid-apply binary")
 }

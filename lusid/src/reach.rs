@@ -88,7 +88,9 @@ pub(crate) fn way_in(
 #[derive(Debug, Clone)]
 pub(crate) enum Approval {
     /// The worker asks before each epoch that has something to do, and
-    /// whoever reads its stream answers.
+    /// whoever reads its stream answers: the worker is started as
+    /// `--answers`. Only a front end that can show an ask and answer it
+    /// starts such an apply, which the terminal UI alone can.
     Asked { selection: Vec<SelectionName> },
 
     /// The worker answers each ask itself, unseen: `--yes`.
@@ -100,11 +102,13 @@ pub(crate) enum Approval {
     /// selection: the change set holds that of its own preview, and the
     /// run covers the same part.
     ///
-    /// `watched` is whether whoever reads the worker's stream can show an
-    /// ask and answer it, which the terminal UI alone can. The worker is
-    /// started as `--watched` then, and asks about a change the preview
-    /// could not know. A run that nobody watches ends there as one that
-    /// needs approval.
+    /// Such a run asks about one thing, a change the preview could not
+    /// know. `answers` is whether whoever reads the worker's stream can
+    /// show that ask and answer it, which the terminal UI alone can. The
+    /// worker is started as `--answers` then, and reads the answer from
+    /// its stdin. Where it is not, and no front end that answers has
+    /// attached to the run by the time it asks, the run ends there as one
+    /// that needs approval.
     ///
     /// `name` is what whoever handed the change set over calls it: the
     /// file it was read from, as the command line named it, or what the
@@ -113,7 +117,7 @@ pub(crate) enum Approval {
     /// one names what the operator knows it by, and no copy that is gone.
     ChangeSet {
         change_set: ChangeSet,
-        watched: bool,
+        answers: bool,
         name: String,
     },
 }
@@ -315,7 +319,9 @@ impl Job<'_> {
     /// Each name of the run's selection is handed on as `--select <name>`.
     ///
     /// A read of the records takes the log level and what to read, and
-    /// nothing of a plan: no project, no secrets and no change set.
+    /// nothing of a plan: no project, no secrets and no change set. One
+    /// that follows a run as a front end that answers its asks is told so
+    /// as `--answers`, as the worker of a run is.
     pub fn command(
         &self,
         worker: impl Into<OsString>,
@@ -332,7 +338,12 @@ impl Job<'_> {
             let mut args = vec!["--log".to_owned(), self.log.to_owned()];
             match read {
                 Read::List => args.push("--list-runs".to_owned()),
-                Read::Show { run, from, follow } => {
+                Read::Show {
+                    run,
+                    from,
+                    follow,
+                    answers,
+                } => {
                     args.push("--show-run".to_owned());
                     args.push(run.to_string());
                     if *follow {
@@ -341,6 +352,9 @@ impl Job<'_> {
                     if *from > 0 {
                         args.push("--from".to_owned());
                         args.push(from.to_string());
+                    }
+                    if *answers {
+                        args.push("--answers".to_owned());
                     }
                 }
             }
@@ -371,20 +385,20 @@ impl Job<'_> {
         match &self.mode {
             Mode::Apply {
                 approval: Approval::Asked { .. },
-            } => {}
+            } => args.push("--answers".to_owned()),
             Mode::Apply {
                 approval: Approval::Yes { .. },
             } => args.push("--yes".to_owned()),
             Mode::Apply {
-                approval: Approval::ChangeSet { watched, name, .. },
+                approval: Approval::ChangeSet { answers, name, .. },
             } => {
                 let staged = change_set.ok_or(AppError::ChangeSetNotStaged)?;
                 args.push("--change-set".to_owned());
                 args.push(staged.to_owned());
                 args.push("--change-set-name".to_owned());
                 args.push(name.clone());
-                if *watched {
-                    args.push("--watched".to_owned());
+                if *answers {
+                    args.push("--answers".to_owned());
                 }
             }
             Mode::Parse => args.push("--parse-only".to_owned()),
@@ -474,7 +488,10 @@ impl WorkerCommand {
 
 /// A worker that has started: its three streams, and how it ends.
 pub(crate) struct Worker {
-    /// Where an epoch's answer is written. Nothing else goes there.
+    /// Where a front end that answers writes its answer to an ask, for a
+    /// worker that was started with `--answers`. Nothing else goes there,
+    /// and it stays open for as long as the front end is there: the worker
+    /// reads its closing as the front end gone.
     pub stdin: Pin<Box<dyn AsyncWrite + Send>>,
 
     /// The worker's event stream.
