@@ -3153,12 +3153,14 @@ fn build_visible_rows(view: &AppView, state: &TreePageState) -> Vec<TreeRow> {
     let item_branch = build_item_branch_index(resources);
     let latest_epoch_by_branch =
         build_latest_epoch_by_branch(resources, view, &parent_of, &item_branch);
+    let badge_by_branch = build_badge_by_branch(resources, &parent_of, &item_branch);
     let ctx = RowWalkCtx {
         resources,
         change_set: view.change_set.as_ref(),
         state,
         filter,
         latest_epoch_by_branch: &latest_epoch_by_branch,
+        badge_by_branch: &badge_by_branch,
     };
     walk_for_rows(&ctx, ROOT_ARENA_INDEX, 0, &mut out, &mut HashSet::new());
     out
@@ -3172,6 +3174,7 @@ struct RowWalkCtx<'a> {
     state: &'a TreePageState,
     filter: Option<&'a str>,
     latest_epoch_by_branch: &'a HashMap<usize, usize>,
+    badge_by_branch: &'a HashMap<usize, Badge>,
 }
 
 fn walk_for_rows(
@@ -3202,7 +3205,11 @@ fn walk_for_rows(
     match slot {
         ResourcesNode::Branch { meta, children } => {
             let label = plan_meta_short_label(meta);
-            let badge = rollup_for_branch(ctx.resources, arena_index);
+            let badge = ctx
+                .badge_by_branch
+                .get(&arena_index)
+                .copied()
+                .unwrap_or(Badge::Ok);
             let dim = match ctx.filter {
                 Some(f) => !label.to_lowercase().contains(&f.to_lowercase()),
                 None => false,
@@ -4623,17 +4630,33 @@ fn build_latest_epoch_by_branch(
         let Some(epoch) = view.epoch_of_atom(idx) else {
             continue;
         };
-        for place in places_of_atom(resources, idx, parent_of, item_branch) {
-            let mut cur = Some(place);
-            while let Some(branch_idx) = cur {
-                out.entry(branch_idx)
-                    .and_modify(|e| *e = (*e).max(epoch))
-                    .or_insert(epoch);
-                cur = parent_of.get(&branch_idx).copied();
-            }
-        }
+        for_each_branch_counting(resources, idx, parent_of, item_branch, |branch_idx| {
+            out.entry(branch_idx)
+                .and_modify(|e| *e = (*e).max(epoch))
+                .or_insert(epoch);
+        });
     }
     out
+}
+
+/// Visit every branch that counts the atom at `arena_index` as its own:
+/// each of the atom's places and every branch above each. A branch above
+/// two places is visited twice, so `visit` folds by something that does
+/// not mind, as a maximum does.
+fn for_each_branch_counting(
+    resources: &lusid_apply_stdio::ResourcesTree,
+    arena_index: usize,
+    parent_of: &HashMap<usize, usize>,
+    item_branch: &HashMap<&PlanPath, usize>,
+    mut visit: impl FnMut(usize),
+) {
+    for place in places_of_atom(resources, arena_index, parent_of, item_branch) {
+        let mut cur = Some(place);
+        while let Some(branch_idx) = cur {
+            visit(branch_idx);
+            cur = parent_of.get(&branch_idx).copied();
+        }
+    }
 }
 
 /// Resource epoch a cursor sits inside, resolving Atom/Op cursors through
@@ -4822,46 +4845,34 @@ fn is_change_target_epochs(row: &EpochsRow) -> bool {
     matches!(row.badge, Some(Badge::Changed | Badge::Failed))
 }
 
-/// Roll up the badges of every descendant atom under the branch at
-/// `arena_index`. Empty branches (no descendant atoms) report `Ok`; the
-/// rollup precedence in [`palette::rollup`] then composes children.
-fn rollup_for_branch(resources: &lusid_apply_stdio::ResourcesTree, arena_index: usize) -> Badge {
-    let mut acc = Badge::Ok;
-    let mut saw_any = false;
-    let mut visited = HashSet::new();
-    walk_atoms(resources, arena_index, &mut visited, &mut |b| {
-        acc = if saw_any { rollup(acc, b) } else { b };
-        saw_any = true;
-    });
-    if saw_any { acc } else { Badge::Ok }
-}
-
-fn walk_atoms<F: FnMut(Badge)>(
+/// `branch_arena_index -> rollup of the badges of every atom the branch, or
+/// an item under it, declares`: an atom under it, or one an item under it
+/// shares with an earlier item, as [`build_latest_epoch_by_branch`] counts
+/// them. A branch with no such atom is absent, and its row reads `Ok`. The
+/// rollup precedence in [`palette::rollup`] composes the badges. One pass
+/// over the arena per frame instead of a walk per row.
+fn build_badge_by_branch(
     resources: &lusid_apply_stdio::ResourcesTree,
-    arena_index: usize,
-    visited: &mut HashSet<usize>,
-    visit: &mut F,
-) {
-    if !visited.insert(arena_index) {
-        return;
+    parent_of: &HashMap<usize, usize>,
+    item_branch: &HashMap<&PlanPath, usize>,
+) -> HashMap<usize, Badge> {
+    let mut out: HashMap<usize, Badge> = HashMap::new();
+    for (idx, slot) in resources.nodes.iter().enumerate() {
+        let Some(ResourcesNode::Leaf { state, .. }) = slot else {
+            continue;
+        };
+        let badge = badge_for_leaf(state);
+        for_each_branch_counting(resources, idx, parent_of, item_branch, |branch_idx| {
+            out.entry(branch_idx)
+                .and_modify(|b| *b = rollup(*b, badge))
+                .or_insert(badge);
+        });
     }
-    let Some(slot) = resources.nodes.get(arena_index).and_then(Option::as_ref) else {
-        return;
-    };
-    match slot {
-        ResourcesNode::Branch { children, .. } => {
-            for &child in children {
-                walk_atoms(resources, child, visited, visit);
-            }
-        }
-        ResourcesNode::Leaf { state, .. } => visit(badge_for_leaf(state)),
-    }
+    out
 }
 
 /// Visit every descendant leaf under the branch at `arena_index` in arena
-/// order, with its atom's key. Sibling of [`walk_atoms`] - splits at the
-/// visitor type rather than generalizing it so the existing rollup call
-/// site stays terse.
+/// order, with its atom's key.
 fn walk_branch_leaves<F: FnMut(&AtomKey, &LeafState)>(
     resources: &lusid_apply_stdio::ResourcesTree,
     arena_index: usize,
@@ -4937,6 +4948,19 @@ mod tests {
             meta: PlanMeta::default(),
             node: Atom::of(resource, "item".parse().expect("the test's path is one")),
         }
+    }
+
+    /// The badge of the branch at `arena_index`, as its row reads it.
+    fn rollup_for_branch(
+        resources: &lusid_apply_stdio::ResourcesTree,
+        arena_index: usize,
+    ) -> Badge {
+        let parent_of = build_parent_of_resources(resources);
+        let item_branch = build_item_branch_index(resources);
+        build_badge_by_branch(resources, &parent_of, &item_branch)
+            .get(&arena_index)
+            .copied()
+            .unwrap_or(Badge::Ok)
     }
 
     fn view_with_two_branches() -> AppView {
@@ -6247,6 +6271,79 @@ mod tests {
             .find(|r| r.arena_index == 5)
             .expect("again's row");
         assert_eq!(again.epoch, Some(1), "rows: {rows:?}");
+    }
+
+    /// The badge of each item's row, by its label.
+    fn badges_of(view: &AppView) -> HashMap<String, Badge> {
+        build_visible_rows(view, &TreePageState::new())
+            .into_iter()
+            .filter(|row| row.is_branch)
+            .map(|row| (row.label, row.badge))
+            .collect()
+    }
+
+    /// An item whose only atom another item declared first has an empty
+    /// branch, and its badge, and that of the item that encloses it, still
+    /// say that atom failed.
+    #[test]
+    fn tree_branch_badge_counts_an_atom_another_item_declared_first() {
+        let tree = PlanTree::Branch {
+            meta: PlanMeta::default(),
+            children: vec![
+                item_branch(
+                    "one",
+                    Vec::new(),
+                    vec![shared_leaf("/etc/motd", ["one", "outer/again"])],
+                ),
+                item_branch(
+                    "outer",
+                    Vec::new(),
+                    vec![item_branch("outer/again", Vec::new(), Vec::new())],
+                ),
+            ],
+        };
+        let view = view_with_epochs(tree, 1, epochs_of([("/etc/motd", 0)]))
+            .update(AppUpdate::ResourceStatesNodeStart {
+                atom: key("/etc/motd"),
+            })
+            .unwrap()
+            .update(AppUpdate::RunEnded(RunEnding::Failed {
+                error: RunError {
+                    kind: RunErrorKind::Probe {
+                        atom: key("/etc/motd"),
+                    },
+                    message: "no such file".into(),
+                },
+            }))
+            .unwrap();
+        let badges = badges_of(&view);
+        assert_eq!(badges.get("again"), Some(&Badge::Failed), "{badges:?}");
+        assert_eq!(badges.get("outer"), Some(&Badge::Failed), "{badges:?}");
+        assert_eq!(badges.get("one"), Some(&Badge::Failed), "{badges:?}");
+    }
+
+    /// An item's badge rolls up the atoms under it, and an item with no
+    /// atom of its own or shared reads `Ok`.
+    #[test]
+    fn tree_branch_badge_rolls_up_the_atoms_under_it_and_an_item_with_none_reads_ok() {
+        let tree = PlanTree::Branch {
+            meta: PlanMeta::default(),
+            children: vec![
+                item_branch(
+                    "alpha",
+                    Vec::new(),
+                    vec![resource_leaf("/a/1"), resource_leaf("/a/2")],
+                ),
+                item_branch("empty", Vec::new(), Vec::new()),
+            ],
+        };
+        let view = view_with_epochs(tree, 1, epochs_of([("/a/1", 0), ("/a/2", 0)]))
+            .update(AppUpdate::ResourceStatesNodeStart { atom: key("/a/2") })
+            .unwrap();
+        let badges = badges_of(&view);
+        assert_eq!(badges.get("alpha"), Some(&Badge::Running), "{badges:?}");
+        assert_eq!(badges.get("empty"), Some(&Badge::Ok), "{badges:?}");
+        assert_eq!(badges.get("."), Some(&Badge::Running), "{badges:?}");
     }
 
     /// An atom that requires an item whose only atom another item declared
