@@ -5,6 +5,8 @@
 //! passes that line through. The two are told apart by how they start: the
 //! renderer's line starts with `run `, the worker's with its timestamp.
 
+use std::path::Path;
+
 use crate::harness::{
     FAILING_PROBE_PLAN, MACHINE, NO_SUCH_PROGRAM, PLAN_NAME, Run, ScratchProject, directory_plan,
     final_line,
@@ -81,6 +83,43 @@ fn failed_command_fails_the_run_and_the_final_line_names_the_atom() {
         !worker_error_line(&run, message).starts_with("run "),
         "{run}"
     );
+}
+
+/// [`FAILING_COMMAND_PLAN`]'s command, then the directory at `target`,
+/// which requires it. The directory is in the epoch after the command's.
+/// The item is appended to the constant's list, so it is indented as that
+/// list's items are.
+fn failing_command_then_directory_plan(target: &Path) -> String {
+    format!(
+        r#"{FAILING_COMMAND_PLAN}  - module: "@resource/directory"
+    id: "after"
+    params:
+      state: "present"
+      path: "{}"
+    requires: ["fails"]
+"#,
+        target.display()
+    )
+}
+
+#[test]
+fn failed_command_fails_the_run_and_the_item_that_requires_it_is_not_applied() {
+    let project = ScratchProject::new();
+    project.write_plan(&failing_command_then_directory_plan(&project.target()));
+
+    let run = project.lusid(&["--no-tui", "apply", MACHINE, "-y"]);
+
+    assert_eq!(run.code, Some(1), "{run}");
+    // The command's operation failed, then its atom.
+    assert!(run.stderr.contains("[err] op 0.0: "), "{run}");
+    assert!(run.stderr.contains("[failed] command:fails "), "{run}");
+    assert!(
+        final_line(&run).starts_with("run failed (operation): command:fails "),
+        "{run}"
+    );
+    // The directory's operation never started, so it is not on disk.
+    assert!(!run.stderr.contains("[op] 1.0 "), "{run}");
+    assert!(!project.target().exists(), "{run}");
 }
 
 #[test]
