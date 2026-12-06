@@ -1,5 +1,6 @@
 //! `machines list --json` prints the project's machines as one JSON array
-//! on stdout, and nothing else there.
+//! on stdout, and nothing else there. A `lusid.toml` with a machine id that
+//! is not one name lists none.
 
 use std::fs;
 
@@ -7,7 +8,7 @@ use serde_json::{Value, json};
 
 use lusid_system::{Arch, Hostname};
 
-use crate::harness::ScratchProject;
+use crate::harness::{ScratchProject, directory_plan};
 
 #[test]
 fn machines_list_json_prints_the_machines_as_one_array_and_nothing_else() {
@@ -49,6 +50,36 @@ remote = { host = "web-a.lan", port = 2222 }
         },
     ]);
     assert_eq!(machines, expected, "{run}");
+}
+
+#[test]
+fn a_machine_id_that_is_not_one_name_is_refused_by_name_before_any_machine_is_reached() {
+    // An id names its machine's dev VM's directory: `web/../scratch` would
+    // name the VM of `scratch`, and `..` a directory that is not lusid's.
+    let hostname = Hostname::get().expect("read this machine's hostname");
+    for (key, id, why) in [
+        (r#""web/../scratch""#, "web/../scratch", "it holds a `/`"),
+        (r#""..""#, "..", "it is `..`"),
+        (r#""""#, "", "it is empty"),
+    ] {
+        let project = ScratchProject::new();
+        project.write_plan(&directory_plan(&project.target()));
+        project.add_machine(key, hostname.as_ref(), "");
+        let refusal = format!("machine id {id:?} is not one name: {why}");
+
+        let run = project.lusid(&["machines", "list"]);
+        assert_eq!(run.code, Some(1), "{run}");
+        assert_eq!(run.stdout, "", "{run}");
+        assert!(run.stderr.contains(&refusal), "{run}");
+
+        // A verb that would reach the machine stops at the same refusal,
+        // with no worker started on this one.
+        let run = project.lusid(&["preview", id, "--json"]);
+        assert_eq!(run.code, Some(1), "{run}");
+        assert_eq!(run.stdout, "", "{run}");
+        assert!(run.stderr.contains(&refusal), "{run}");
+        assert!(!project.has_records_dir(), "no worker ran: {run}");
+    }
 }
 
 #[test]

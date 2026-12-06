@@ -39,7 +39,7 @@ vm = { cpu_count = 4, memory_size = 4294967296, graphics = true }
 | Key | Type | Default | What |
 | --- | --- | --- | --- |
 | `log` | string | `"error"` | Log level for `lusid` and `lusid-apply`. |
-| `[machines.<id>]` | table | required | One entry per managed machine. The `<id>` is the name `lusid check`, `lusid preview`, `lusid apply` and `lusid ssh` take. |
+| `[machines.<id>]` | table | required | One entry per managed machine. The `<id>` is the name `lusid check`, `lusid preview`, `lusid apply` and `lusid ssh` take, and names the machine's dev VM. It is one name: not empty, not `.` or `..`, and with no `/`. A file with any other `<id>` does not load, and every command over it is refused, naming the id. |
 
 ## `[machines.<id>]` keys
 

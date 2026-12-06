@@ -31,6 +31,20 @@ pub enum ConfigError {
     #[error("machine id not found: {machine_id}")]
     MachineIdNotFound { machine_id: String },
 
+    /// A key of `[machines.<id>]` that is not one name. An id names the
+    /// directory of the machine's dev VM, so such an id could lead to
+    /// another machine's VM, or out of lusid's data directory. The
+    /// operator renames the key to one name.
+    #[error(
+        "machine id {machine_id:?} is not one name: {source}. An id is not \
+         empty, is not `.` or `..`, and holds no `/`"
+    )]
+    MachineIdNotAName {
+        machine_id: String,
+        #[source]
+        source: MachineIdError,
+    },
+
     /// A run on this machine was asked for a machine that is another one.
     /// The text serves the command line and the MCP tools alike, so it
     /// names the dev VM and no flag that only one of them spells.
@@ -88,6 +102,38 @@ pub enum ConfigError {
         #[source]
         source: PlanNameError,
     },
+}
+
+/// Why a key of `[machines.<id>]` is not one name.
+#[derive(Error, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MachineIdError {
+    #[error("it is empty")]
+    Empty,
+
+    #[error("it is `.`")]
+    Dot,
+
+    #[error("it is `..`")]
+    DotDot,
+
+    #[error("it holds a `/`")]
+    Slash,
+}
+
+/// Hold a machine's id to one name, which a Unix path joins as one
+/// component and no more. A Windows path would also split it at a `\`.
+///
+/// Note(cc): the id is a `String` from here to `Paths::instance_dir`, held
+/// to this rule only because `Config` is the one place an id is read. A
+/// second place that reads one makes a `MachineId` type worth having.
+fn check_machine_id(id: &str) -> Result<(), MachineIdError> {
+    match id {
+        "" => Err(MachineIdError::Empty),
+        "." => Err(MachineIdError::Dot),
+        ".." => Err(MachineIdError::DotDot),
+        _ if id.contains('/') => Err(MachineIdError::Slash),
+        _ => Ok(()),
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -266,6 +312,10 @@ impl Config {
         machines
             .into_iter()
             .map(|(name, config)| {
+                check_machine_id(&name).map_err(|source| ConfigError::MachineIdNotAName {
+                    machine_id: name.clone(),
+                    source,
+                })?;
                 let MachineConfigToml {
                     machine,
                     plan,
@@ -311,6 +361,8 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
+    use clap::Parser;
+
     use super::*;
 
     #[test]
@@ -368,6 +420,73 @@ mod tests {
         let no_file = Err(PlanNameError::ProjectDirectory);
         assert_eq!(named("."), no_file);
         assert_eq!(named(""), no_file);
+    }
+
+    /// Load a `lusid.toml` that holds one machine under the key `key`,
+    /// spelled as TOML spells a key, from a scratch directory.
+    async fn load_with_key(key: &str) -> Result<Config, ConfigError> {
+        let dir = tempfile::tempdir().expect("make a scratch directory");
+        let toml = format!(
+            r#"
+[machines.{key}]
+hostname = "web-a"
+arch = "x86-64"
+os = {{ type = "linux", linux = "debian", debian = 13 }}
+plan = "./plan.lusid"
+"#
+        );
+        std::fs::write(dir.path().join("lusid.toml"), toml).expect("write lusid.toml");
+        let cli = Cli::try_parse_from(["lusid", "machines", "list"]).expect("the command reads");
+        Config::load(dir.path(), &cli).await
+    }
+
+    #[tokio::test]
+    async fn a_machine_id_that_is_not_one_name_does_not_load_and_is_named() {
+        // An id names the machine's dev VM's directory, so an id that is
+        // not one name of a directory could name another machine's VM, or
+        // a directory that is not lusid's.
+        let refused = [
+            (r#""""#, "", MachineIdError::Empty),
+            (r#"".""#, ".", MachineIdError::Dot),
+            (r#""..""#, "..", MachineIdError::DotDot),
+            (r#""web/../here""#, "web/../here", MachineIdError::Slash),
+            (
+                r#""../../elsewhere""#,
+                "../../elsewhere",
+                MachineIdError::Slash,
+            ),
+            (r#""/abs""#, "/abs", MachineIdError::Slash),
+            (r#""web/""#, "web/", MachineIdError::Slash),
+        ];
+        for (key, id, why) in refused {
+            let error = load_with_key(key)
+                .await
+                .expect_err(&format!("the id {id:?} is refused"));
+            let ConfigError::MachineIdNotAName { machine_id, source } = &error else {
+                panic!("the id {id:?} is refused for its form, not: {error}");
+            };
+            assert_eq!((machine_id.as_str(), *source), (id, why));
+            assert!(
+                error.to_string().contains(&format!("{id:?}")),
+                "the refusal names the id {id:?}: {error}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_machine_id_that_is_one_name_loads() {
+        for (key, id) in [
+            ("web", "web"),
+            ("web-a", "web-a"),
+            (r#""web.lan""#, "web.lan"),
+            (r#""...""#, "..."),
+            (r#"".web""#, ".web"),
+        ] {
+            let config = load_with_key(key)
+                .await
+                .unwrap_or_else(|error| panic!("the id {id:?} loads: {error}"));
+            assert!(config.machines.contains_key(id), "{id:?}");
+        }
     }
 
     #[test]
