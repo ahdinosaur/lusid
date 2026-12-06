@@ -643,6 +643,39 @@ mod tests {
     }
 
     #[test]
+    fn a_requires_or_required_by_entry_with_a_capital_or_an_underscore_is_refused_at_its_place() {
+        for (entry, refused) in [
+            ("Firewall", ItemIdError::Start { found: 'F' }),
+            ("state_dir", ItemIdError::Character { found: '_' }),
+        ] {
+            for field in ["requires", "required_by"] {
+                let code = format!(
+                    "module: \"@resource/apt\"\nid: \"web\"\n{field}: [\"a\", \"{entry}\"]\n"
+                );
+                let error = PlanItem::from_rimu(item_value(&code).into_inner())
+                    .expect_err("an id holds no capital and no `_`");
+                let span = match &error {
+                    IntoPlanItemError::RequiresItemRefused { error, item_span }
+                        if field == "requires" =>
+                    {
+                        assert_eq!(error, &RequirementError::Id(refused.clone()));
+                        item_span
+                    }
+                    IntoPlanItemError::RequiredByItemRefused { error, item_span }
+                        if field == "required_by" =>
+                    {
+                        assert_eq!(error, &refused);
+                        item_span
+                    }
+                    other => panic!("{field}: expected its own refusal, got {other:?}"),
+                };
+                assert_eq!(&code[span.range()], format!("\"{entry}\""));
+                assert_eq!(error.span(), Some(span.clone()));
+            }
+        }
+    }
+
+    #[test]
     fn a_requires_entry_with_a_colon_reads_as_a_key_and_one_with_none_as_an_id() {
         let code = "module: \"@resource/apt\"\nid: \"web\"\nrequires: [\"firewall\", \"apt:curl\", \"file.mode:/etc/a:b\"]\n";
         let item = PlanItem::from_rimu(item_value(code).into_inner())

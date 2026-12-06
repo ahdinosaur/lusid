@@ -63,9 +63,9 @@ Any other field is an error that names it and points at its value, so `require:`
 
 ### What an `id` may hold
 
-An `id` is one or more of the letters `a` to `z` and `A` to `Z`, digits, `-` and `_`, and it starts with a letter or a digit: `nginx-conf`, `state_dir`, `named-Alice`.
+An `id` is one or more of the letters `a` to `z`, digits and `-`, and it starts with a letter or a digit: `nginx-conf`, `state-dir`, `named-alice`, `2nd-disk`. So no two ids differ by case alone, or by a `_` where the other has a `-`.
 
-Any other `id` is an error at the `id`'s place: an empty one, one that starts with `-` or `_`, and one that holds a space, a `.`, a `/`, a `:` or any other character. An entry of `required_by` names an `id`, so it is held to the same rule, at its own place. So is an entry of `requires` that names one.
+Any other `id` is an error at the `id`'s place: an empty one, one that starts with `-`, and one that holds a capital, a `_`, a space, a `.`, a `/`, a `:` or any other character. Where a character is refused, the error names it: `Web` is refused at its `W`, and `state_dir` at its `_`. An entry of `required_by` names an `id`, so it is held to the same rule, at its own place. So is an entry of `requires` that names one.
 
 ### What `requires` may name
 

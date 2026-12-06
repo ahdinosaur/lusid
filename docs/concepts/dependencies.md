@@ -34,7 +34,7 @@ setup: (params, system) =>
 
 This says: install nginx first, then write the config, then enable + start the service.
 
-`requires: [X]` and `required_by: [X]` are two ways to express the same edge. Use whichever reads more naturally where you are in the plan.
+`requires: [<id>]` and `required_by: [<id>]` are two ways to express the same edge. Use whichever reads more naturally where you are in the plan.
 
 ## Epochs
 
@@ -184,7 +184,7 @@ A `requires: [resource-id]` waits for both the resource's own operations *and* i
 - **Hooks are inline only** - you can't reference a named handler defined elsewhere.
 - **Inline operations can't declare `id`, `requires`, or `required_by`** - they inherit ordering from the resource that owns them.
 - **Triggered on any change** - no add/modify/remove distinction.
-- **Cross-epoch coalescing isn't handled.** If resource A reloads nginx, B also reloads nginx, and B `requires: ["A"]` (so they're in different epochs), nginx reloads twice. Workaround: pull the reload into a single downstream `@resource/command`, or accept the duplicate (most reloads are idempotent).
+- **Cross-epoch coalescing isn't handled.** If resource `a` reloads nginx, `b` also reloads nginx, and `b` `requires: ["a"]` (so they're in different epochs), nginx reloads twice. Workaround: pull the reload into a single downstream `@resource/command`, or accept the duplicate (most reloads are idempotent).
 - **Hook failure leaves you stuck.** If a hook fails, apply aborts. The resource is now in its target state, so a plain re-apply won't re-trigger the hook. Recovery: run the operation manually (`sudo systemctl reload nginx`), or briefly toggle a field on the resource (e.g. change `mode`) and re-apply, then revert.
 
 ## Causality IDs must be unique

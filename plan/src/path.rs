@@ -11,8 +11,8 @@ use thiserror::Error;
 const SEPARATOR: char = '/';
 
 /// A plan item's `id`, as the rule on an `id` allows it: the letters `a` to
-/// `z` and `A` to `Z`, digits, `-` and `_`, one or more, the first a letter
-/// or a digit.
+/// `z`, digits and `-`, one or more, the first a letter or a digit. So no
+/// two ids differ by case alone, or by a `_` where the other has a `-`.
 ///
 /// The rule keeps every other character out of an `id`, and so out of a
 /// written path, but for the `/` that joins a path's ids. A written key can
@@ -27,10 +27,10 @@ pub enum ItemIdError {
     /// an id cannot be empty
     Empty,
 
-    /// an id starts with a letter of a to z or A to Z, or a digit, not {found:?}
+    /// an id starts with a letter of a to z or a digit, not {found:?}
     Start { found: char },
 
-    /// an id holds only the letters a to z and A to Z, digits, "-" and "_", not {found:?}
+    /// an id holds only the letters a to z, digits and "-", not {found:?}
     Character { found: char },
 }
 
@@ -39,12 +39,13 @@ impl ItemId {
     pub fn new(id: impl Into<String>) -> Result<Self, ItemIdError> {
         let id = id.into();
         let first = id.chars().next().ok_or(ItemIdError::Empty)?;
-        if !first.is_ascii_alphanumeric() {
+        if !matches!(first, 'a'..='z' | '0'..='9') {
             return Err(ItemIdError::Start { found: first });
         }
-        match id.chars().find(|character| {
-            !(character.is_ascii_alphanumeric() || matches!(character, '-' | '_'))
-        }) {
+        match id
+            .chars()
+            .find(|character| !matches!(character, 'a'..='z' | '0'..='9' | '-'))
+        {
             Some(found) => Err(ItemIdError::Character { found }),
             None => Ok(Self(id)),
         }
@@ -165,8 +166,8 @@ mod tests {
     }
 
     #[test]
-    fn an_id_holds_letters_digits_hyphens_and_underscores_and_starts_with_a_letter_or_a_digit() {
-        for allowed in ["a", "0", "nginx-conf", "state_dir", "named-Alice_2"] {
+    fn an_id_holds_lowercase_letters_digits_and_hyphens_and_starts_with_a_letter_or_a_digit() {
+        for allowed in ["a", "0", "nginx-conf", "2nd-disk", "conf-", "named-alice-2"] {
             assert_eq!(
                 ItemId::new(allowed).map(String::from).as_deref(),
                 Ok(allowed)
@@ -185,6 +186,32 @@ mod tests {
             ("getty@tty1", ItemIdError::Character { found: '@' }),
         ];
         for (text, error) in refused {
+            assert_eq!(ItemId::new(text), Err(error), "{text:?}");
+        }
+    }
+
+    /// So no two ids differ by case alone, or by a `_` where the other has
+    /// a `-`.
+    #[test]
+    fn an_id_with_a_capital_or_an_underscore_is_refused_by_an_error_that_names_it() {
+        for (text, error, said) in [
+            (
+                "Web",
+                ItemIdError::Start { found: 'W' },
+                "an id starts with a letter of a to z or a digit, not 'W'",
+            ),
+            (
+                "named-Alice",
+                ItemIdError::Character { found: 'A' },
+                "an id holds only the letters a to z, digits and \"-\", not 'A'",
+            ),
+            (
+                "state_dir",
+                ItemIdError::Character { found: '_' },
+                "an id holds only the letters a to z, digits and \"-\", not '_'",
+            ),
+        ] {
+            assert_eq!(error.to_string(), said);
             assert_eq!(ItemId::new(text), Err(error), "{text:?}");
         }
     }
@@ -228,6 +255,21 @@ mod tests {
                 .expect_err("an empty part is no id");
             assert_eq!(error.error, ItemIdError::Empty, "{text:?}");
             assert!(error.to_string().contains(&format!("{text:?}")), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_written_path_with_a_capital_or_an_underscore_in_a_part_is_no_path() {
+        for (text, error) in [
+            ("Web/conf", ItemIdError::Start { found: 'W' }),
+            ("web/Conf", ItemIdError::Start { found: 'C' }),
+            ("web/nginx_conf", ItemIdError::Character { found: '_' }),
+            ("state_dir", ItemIdError::Character { found: '_' }),
+        ] {
+            let refused = text
+                .parse::<PlanPath>()
+                .expect_err("a part with a capital or a `_` is no id");
+            assert_eq!(refused.error, error, "{text:?}");
         }
     }
 

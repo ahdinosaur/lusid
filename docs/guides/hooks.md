@@ -92,7 +92,7 @@ Two file edits, one reload.
 
 ## Gotchas
 
-- **Cross-epoch coalescing isn't handled.** If resource A reloads nginx, B also reloads nginx, and B `requires: ["A"]` (different epoch), nginx reloads **twice**. Workaround: pull the reload into a single downstream `@resource/command`, or accept the duplicate (most reloads are idempotent).
+- **Cross-epoch coalescing isn't handled.** If resource `a` reloads nginx, `b` also reloads nginx, and `b` `requires: ["a"]` (different epoch), nginx reloads **twice**. Workaround: pull the reload into a single downstream `@resource/command`, or accept the duplicate (most reloads are idempotent).
 - **Hook failure leaves you stuck.** If a hook fails, apply aborts. The resource is now in its target state, so a re-apply won't re-trigger the hook. Recovery:
   - Run the operation manually (`sudo systemctl reload nginx`), then re-apply, or
   - Briefly toggle a field on the resource (e.g. change `mode`) and re-apply, then revert.

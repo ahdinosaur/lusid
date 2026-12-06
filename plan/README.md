@@ -27,7 +27,7 @@ Four kinds of [`PlanNodeId`]:
 - **`SubItem { scope, item_id }`** - an id a resource gives one of its own parts (e.g. ordering `chmod` after the initial write). The caller of `map_plan_subitems` hands it the scope ([`SubItemScope`](src/id.rs)): the item's path for the item's atoms, and the atom's key for one atom's operations. So inner ids never collide, and none is random: two runs of one plan give the same tree.
 - **`Key(key)`** - the atom of this key, wherever in the tree it is declared. It is no node's own `id`: an entry of `requires` names an atom by it.
 
-An `id` is an [`ItemId`](src/path.rs): the letters `a` to `z` and `A` to `Z`, digits, `-` and `_`, the first a letter or a digit. An `id` the rule refuses is a plan error at the `id`'s place, and so is such an entry of `requires` or `required_by`.
+An `id` is an [`ItemId`](src/path.rs): the letters `a` to `z`, digits and `-`, the first a letter or a digit. It holds no capital and no `_`. An `id` the rule refuses is a plan error at the `id`'s place, and so is such an entry of `requires` or `required_by`.
 
 An entry of `requires` is a [`Requirement`](src/model.rs): one that holds a `:` is read as a key, and names that key's atom, and any other is read as an `id`, and names the item beside this one that has it. An entry that is neither is a plan error at the entry's place. An entry of `required_by` is an `id` alone.
 

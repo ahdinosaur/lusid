@@ -957,22 +957,30 @@ setup: (params, system) =>
 
     #[tokio::test]
     async fn an_id_the_rule_refuses_is_a_plan_error_at_the_id_s_place() {
-        let source = r#"name: "scratch"
+        for (id, says) in [
+            ("web/data", "not '/'"),
+            ("Web-data", "not 'W'"),
+            ("web_data", "not '_'"),
+        ] {
+            let source = format!(
+                r#"name: "scratch"
 version: "0.1.0"
 
 setup: (params, system) =>
   - module: "@resource/directory"
-    id: "web/data"
+    id: "{id}"
     params:
       state: "present"
       path: "/scratch/data"
-"#;
-        let error = planned(&[("plan.lusid", source)], None)
-            .await
-            .expect_err("an id holds no `/`");
+"#
+            );
+            let error = planned(&[("plan.lusid", &source)], None)
+                .await
+                .expect_err("the rule refuses the id");
 
-        let span = error.span().expect("the error is placed in the plan file");
-        assert_eq!(&source[span.range()], "\"web/data\"");
-        assert!(error.to_string().contains("not '/'"), "{error}");
+            let span = error.span().expect("the error is placed in the plan file");
+            assert_eq!(&source[span.range()], format!("\"{id}\""));
+            assert!(error.to_string().contains(says), "{error}");
+        }
     }
 }

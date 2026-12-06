@@ -375,7 +375,7 @@ fn leaves_on_a_cycle(outgoing: &[Vec<usize>], indegree: &[usize]) -> Vec<usize> 
 }
 
 // Note(cc): branch-level `requires` inflates the edge count - a branch with k leaves
-// whose `requires: [X]` resolves to m leaves produces k * m edges. Fine in practice for
+// whose `requires: [<id>]` resolves to m leaves produces k * m edges. Fine in practice for
 // plan-sized inputs, but worth knowing before scaling this to huge trees.
 
 #[cfg(test)]
