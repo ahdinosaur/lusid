@@ -4,6 +4,9 @@
 //! An [`Approved`] is a change set known to be of the run's plan. The core
 //! holds what each epoch finds against it ([`Approved::difference`],
 //! [`Approved::covers`]) before it asks for an operation of that epoch.
+//! A change approved as a prediction that turns out not to be needed is as
+//! approved, and the item's handlers then fire for the atoms that did
+//! change. Every other way to differ stops the run.
 //!
 //! A change set of a selection approves the part of the plan its names
 //! cover in the plan as it is now, and the run covers that part alone.
@@ -148,8 +151,15 @@ impl Approved {
 
     /// How `found`, the change an apply found for the atom of `key`,
     /// differs from what was approved for it. `None` where it is what was
-    /// approved: the approved change, or no change where none was approved
-    /// or the preview could not know.
+    /// approved: the approved change, no change where none was approved or
+    /// the preview could not know, or no change where the approved change
+    /// was a prediction.
+    ///
+    /// A predicted change that is not needed leaves the atom as the plan
+    /// wants it, and the run does nothing for it: an earlier change of the
+    /// run may have made it so. On an answer that was no prediction the
+    /// run made no change before it probed the atom, so no change where
+    /// one was approved is a machine or a plan that has changed.
     pub(crate) fn difference(
         &self,
         key: &AtomKey,
@@ -162,20 +172,32 @@ impl Approved {
         let predicted = approved.follows_a_change;
         match (&approved.answer, found) {
             (Answer::NoChange {} | Answer::Unknown {}, None) => None,
+            (Answer::Change { .. }, None) if predicted => None,
             (Answer::Change { change, .. }, Some(found)) if written_alike(change, found) => None,
             (Answer::NoChange {}, Some(_)) => Some(Difference::Change { predicted }),
             (Answer::Unknown {}, Some(_)) => Some(Difference::WasUnknown {}),
-            (Answer::Change { .. }, None) => Some(Difference::NoChange { predicted }),
+            (Answer::Change { .. }, None) => Some(Difference::NoChange {}),
             (Answer::Change { .. }, Some(_)) => Some(Difference::OtherChange { predicted }),
         }
     }
 
     /// Whether the change set holds `fired`, an item's handlers as an
     /// apply is about to fire them: the same operations, for the changes
-    /// of the same atoms.
+    /// of some of the atoms the change set holds them for. An atom the
+    /// change set holds them for and that did not change is one whose
+    /// predicted change was not needed ([`difference`](Self::difference)),
+    /// and the handlers fire for the others with the operations approved.
+    /// An atom the change set does not hold them for is not covered.
     pub(crate) fn covers(&self, fired: &FiredHandler) -> bool {
+        debug_assert!(
+            !fired.atoms.is_empty(),
+            "handlers fire for the change of an atom, so for one atom at least",
+        );
         let approved = self.handlers.get(&fired.item);
-        approved.is_some_and(|approved| written_alike(approved, fired))
+        approved.is_some_and(|approved| {
+            written_alike(&approved.operations, &fired.operations)
+                && fired.atoms.iter().all(|atom| approved.atoms.contains(atom))
+        })
     }
 }
 

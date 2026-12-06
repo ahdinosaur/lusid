@@ -314,7 +314,7 @@ mod tests {
 
     fn stream() -> String {
         format!(
-            "{{\"seq\":0,\"at\":\"2026-12-06T02:36:43.123Z\",\"event\":{{\"StreamVersion\":{{\"version\":17}}}}}}\n\
+            "{{\"seq\":0,\"at\":\"2026-12-06T02:36:43.123Z\",\"event\":{{\"StreamVersion\":{{\"version\":18}}}}}}\n\
              {{\"seq\":1,\"at\":\"2026-12-06T02:36:43.124Z\",\"event\":{{\"RunStarted\":{{\"run\":\"{RUN}\",\"kind\":\"Apply\",\"plan\":\"plans/web.lusid\",\"selection\":[],\"change_set\":null}}}}}}\n\
              {{\"seq\":2,\"at\":\"2026-12-06T02:36:44.001Z\",\"event\":{{\"RunEnded\":{{\"Succeeded\":{{\"had_changes\":true}}}}}}}}\n"
         )
@@ -354,7 +354,7 @@ mod tests {
     async fn a_stream_whose_second_line_names_no_run_gives_no_name() {
         // The stream of a run whose record could not be begun, a stream
         // cut in its second line, and one of one line.
-        let no_record = "{\"seq\":0,\"at\":\"2026-12-06T02:36:43.123Z\",\"event\":{\"StreamVersion\":{\"version\":17}}}\n{\"seq\":1,\"at\":\"2026-12-06T02:36:43.124Z\",\"event\":{\"RunEnded\":{\"Aborted\":{\"resource_epoch\":0}}}}\n";
+        let no_record = "{\"seq\":0,\"at\":\"2026-12-06T02:36:43.123Z\",\"event\":{\"StreamVersion\":{\"version\":18}}}\n{\"seq\":1,\"at\":\"2026-12-06T02:36:43.124Z\",\"event\":{\"RunEnded\":{\"Aborted\":{\"resource_epoch\":0}}}}\n";
         let whole = stream();
         let cut = &whole[..whole.len() / 2];
         let one_line = whole.lines().next().unwrap();

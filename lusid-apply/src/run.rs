@@ -35,11 +35,18 @@
 //!
 //! A run held to a change set stops before the first operation of an epoch
 //! that is not as approved ([`Ending::NotAsApproved`]): an atom would change
-//! where no change was approved, would not where one was, or would change
-//! another way, or a handler is due that the change set does not hold so.
-//! The core cannot tell a machine or a plan that changed from a prediction
-//! that missed, so both stop the run, and the ending says which answers
-//! were predictions.
+//! where no change was approved, would change another way, or would not
+//! change where a change was approved on an answer that was no prediction,
+//! or a handler is due that the change set does not hold so. The core
+//! cannot tell a machine or a plan that changed from a prediction that
+//! missed, so both stop the run, and the ending says which answers were
+//! predictions.
+//!
+//! A change approved as a prediction, ahead of an earlier change, that
+//! turns out not to be needed stops nothing: the atom is as the plan wants
+//! it, nothing is done for it, and the epoch goes on. Its item's handlers
+//! fire for those of their approved atoms that did change, with the
+//! operations approved for them, and not at all where none did.
 //!
 //! An atom the preview could not probe is as approved where it turns out
 //! not to change. Where it turns out to change, nothing has approved that
@@ -1310,6 +1317,7 @@ fn build_epoch_summary(
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::path::PathBuf;
 
     use lusid_apply_stdio::ChangeKind;
@@ -2271,8 +2279,20 @@ mod tests {
     /// [`stepped_to_its_end`], for a run that may ask for an approval
     /// where `answers_yes`: each ask is answered yes.
     fn stepped(
+        run: (Run, Vec<Effect<Failure>>),
+        found: impl Fn(usize) -> Input<Failure>,
+        answers_yes: bool,
+    ) -> Vec<Effect<Failure>> {
+        stepped_on(run, found, |_| {}, answers_yes)
+    }
+
+    /// [`stepped`], on a machine that operations change: `ran` is told the
+    /// atoms of each operation as it runs, before the run is told that it
+    /// succeeded, so that `found` may answer a later probe from it.
+    fn stepped_on(
         (mut run, opening): (Run, Vec<Effect<Failure>>),
         found: impl Fn(usize) -> Input<Failure>,
+        mut ran: impl FnMut(&[AtomKey]),
         answers_yes: bool,
     ) -> Vec<Effect<Failure>> {
         let mut asked = Vec::new();
@@ -2284,7 +2304,8 @@ mod tests {
                         effects.extend(run.step(found(probe.atom)));
                     }
                 }
-                Effect::RunOperation { .. } => {
+                Effect::RunOperation { atoms, .. } => {
+                    ran(atoms);
                     effects.extend(run.step(Input::OperationDone(Ok(()))));
                 }
                 Effect::AskApproval if answers_yes => {
@@ -2409,24 +2430,36 @@ mod tests {
     }
 
     /// The change of `/c` was predicted, with the change to `/a` not yet
-    /// made. Found other in the apply, it stops the run as a machine that
-    /// changed does, since the core cannot tell the two apart, and the
-    /// ending says that the answer was a prediction. Epoch 0 was applied
-    /// first.
+    /// made. Found not needed in the apply, it is as approved: nothing is
+    /// run for it, and the run goes on to its end. The change of `/a` was
+    /// no prediction, since the run had changed nothing when it probed
+    /// `/a`. Found not needed, it stops the run before the epoch's first
+    /// operation.
     #[test]
-    fn a_change_that_turns_out_other_than_predicted_stops_the_run_at_its_epoch() {
+    fn a_predicted_change_found_not_needed_goes_on_and_one_that_was_no_prediction_stops_the_run() {
         let (mut run, _) = two_epochs_held_to(&a_and_c_would_change());
         step(&mut run, probed(2, absent()));
         step(&mut run, probed(4, present()));
         step(&mut run, Input::OperationDone(Ok(())));
-
         assert_eq!(
             step(&mut run, probed(6, present())),
             [
                 "ResourceStatesNodeComplete file:/c: Present",
                 "ResourceChangesNode file:/c: no change",
-                "-> end: not as approved at epoch 1: file:/c would not change, where a change was approved \
-                 (a prediction, made ahead of an earlier change)",
+                "-> end: succeeded, with changes",
+            ],
+        );
+
+        let (mut run, _) = two_epochs_held_to(&a_and_c_would_change());
+        step(&mut run, probed(4, present()));
+        assert_eq!(
+            step(&mut run, probed(2, present())),
+            [
+                "ResourceStatesNodeComplete file:/a: Present",
+                "ResourceChangesNode file:/a: no change",
+                "ResourceStatesNodeComplete file:/b: Present",
+                "ResourceChangesNode file:/b: no change",
+                "-> end: not as approved at epoch 0: file:/a would not change, where a change was approved",
             ],
         );
     }
@@ -2737,26 +2770,81 @@ mod tests {
 
     /// An epoch that holds an unknown that turns out to change and an
     /// atom that is not as approved stops the run, watched or not: here
-    /// `/b`, whose predicted change is not needed. The run does not ask.
+    /// `/b`, which the preview predicted to stand and the apply finds to
+    /// change. The run does not ask.
     #[test]
     fn an_unknown_that_is_a_change_beside_a_prediction_that_missed_stops_the_run() {
+        let found = |atom| match atom {
+            4 => probed(4, present()),
+            5 => cannot_probe_yet(5),
+            _ => probed(atom, absent()),
+        };
+        let change_set = change_set_of(&stepped_to_its_end(three_epochs_with(Writes::Off), found));
         for watched in [false, true] {
-            let mut run = three_epochs_with_an_unknown(watched);
-            step(&mut run, probed(4, present()));
+            let approved = Approved::of(&change_set, &three_epochs_tree(), None)
+                .expect("the change set is of this plan");
+            let (mut run, _) = three_epochs_with(Writes::Approved { approved, watched });
+            step(&mut run, probed(2, absent()));
+            step(&mut run, Input::OperationDone(Ok(())));
+            step(&mut run, probed(4, absent()));
             assert_eq!(
                 step(&mut run, probed(5, absent()))
                     .last()
                     .map(String::as_str),
                 Some(
                     "-> end: not as approved at epoch 1: \
-                     file:/b would not change, where a change was approved \
+                     file:/b would change, where no change was approved \
                      (a prediction, made ahead of an earlier change); \
                      file:/c would change, which the preview could not know; \
+                     file:/b would fire the `on_change` of web, which was not approved as it would fire; \
                      file:/c would fire the `on_change` of web, which was not approved as it would fire"
                 ),
                 "watched: {watched}",
             );
         }
+    }
+
+    /// `/b`'s change was predicted, and the change set holds the handler of
+    /// `web` for it. The apply finds `/b` as the plan wants it, which is as
+    /// approved, and the unknown `/c` to change, which fires that handler
+    /// for `/c` alone. Nothing else of the epoch is other than approved, so
+    /// a run nobody watches needs approval, and a run someone watches asks,
+    /// and on a yes runs `/c`'s change and the handler.
+    #[test]
+    fn a_predicted_change_not_needed_beside_an_unknown_that_is_a_change_asks_or_needs_approval() {
+        let mut run = three_epochs_with_an_unknown(false);
+        step(&mut run, probed(4, present()));
+        assert_eq!(
+            step(&mut run, probed(5, absent()))
+                .last()
+                .map(String::as_str),
+            Some(
+                "-> end: needs approval at epoch 1: \
+                 file:/c would change, which the preview could not know; \
+                 file:/c would fire the `on_change` of web, which was not approved as it would fire"
+            ),
+        );
+
+        let mut run = three_epochs_with_an_unknown(true);
+        step(&mut run, probed(4, present()));
+        assert_eq!(
+            step(&mut run, probed(5, absent()))[5..],
+            [
+                "EpochReady 1: 1 of 2 atoms change, 1 handlers due",
+                "-> ask"
+            ],
+        );
+        assert_eq!(
+            step(&mut run, Input::Approved).last().map(String::as_str),
+            Some("-> run 1.0"),
+        );
+        let on_change = run.step(Input::OperationDone(Ok(())));
+        assert_eq!(commands(&on_change), ["reload web"]);
+        let fired_for = on_change.iter().find_map(|effect| match effect {
+            Effect::RunOperation { atoms, .. } => Some(atoms.clone()),
+            _ => None,
+        });
+        assert_eq!(fired_for, Some(vec![AtomKey::new("file", "/c")]));
     }
 
     /// An unknown's change covers a handler only where the handler would be
@@ -2858,23 +2946,28 @@ mod tests {
 
     /// The property an approval rests on, over every pair of machines a
     /// preview and an apply can find for three files, each there or not,
-    /// where the preview may also be unable to probe `/c`, each applied
-    /// with nobody watching and with someone who answers yes: 160 runs. A
-    /// file here changes one way alone, so a change that is another than
-    /// the approved one has a test of its own. The apply is held to the
+    /// where the preview may also be unable to probe `/c`, and on the
+    /// apply's machine the change to `/a` may also make `/c` right, as a
+    /// package writes a file a later item manages. Each is applied with
+    /// nobody watching and with someone who answers yes: 320 runs. A file
+    /// here changes one way alone, so a change that is another than the
+    /// approved one has a test of its own. The apply is held to the
     /// preview's change set, and its probes answer what the apply's
-    /// machine holds, whatever the preview found.
+    /// machine holds when it probes, whatever the preview found.
     ///
     /// - An operation runs only for atoms the change set approves a
     ///   change for, and a handler's only where the change set holds it.
     /// - The run stops at the first epoch that is not as approved, with no
-    ///   operation of that epoch or a later one. Where all that is not as
-    ///   approved is an unknown `/c` that turns out to change, a run
-    ///   nobody watches stops as needing approval. A run someone watches
-    ///   asks once, there and nowhere else, and the yes covers that change
-    ///   and the handler it fires, and nothing more.
+    ///   operation of that epoch or a later one. A change of `/c` that was
+    ///   predicted, ahead of a change in epoch 0, and is found not needed
+    ///   is as approved. Where all that is not as approved is an unknown
+    ///   `/c` that turns out to change, a run nobody watches stops as
+    ///   needing approval. A run someone watches asks once, there and
+    ///   nowhere else, and the yes covers that change and the handler it
+    ///   fires, and nothing more.
     /// - Where every epoch is as approved, or was asked about, it runs
-    ///   every approved change and handler.
+    ///   every approved change and handler but those of a predicted change
+    ///   it found not needed.
     #[test]
     fn no_operation_is_asked_for_outside_the_approved_change_set() {
         // Whether `/a`, `/b` and `/c` are there, and for a preview whether
@@ -2919,24 +3012,48 @@ mod tests {
                 .flat_map(|fired| &fired.operations)
                 .map(|operation| format!("{operation:?}"))
                 .collect();
+            // `/c` is in the epoch after `/a` and `/b`, so its answer is a
+            // prediction where either would change.
+            let c_predicted = !(previewed.0[0] && previewed.0[1]);
 
-            for (applied, watched) in machines(false)
+            for ((applied, watched), a_makes_c_right) in machines(false)
                 .into_iter()
                 .flat_map(|applied| [(applied, false), (applied, true)])
+                .flat_map(|run| [(run, false), (run, true)])
             {
                 runs += 1;
-                let said =
-                    format!("previewed {previewed:?}, applied to {applied:?}, watched: {watched}");
+                let said = format!(
+                    "previewed {previewed:?}, applied to {applied:?}, watched: {watched}, \
+                     the change to /a makes /c right: {a_makes_c_right}"
+                );
                 let approved = Approved::of(&change_set, &handlers_tree(), None).expect(&said);
                 let held = Writes::Approved { approved, watched };
-                let apply = stepped(two_epochs_with_handlers(held), found(applied), watched);
+                // The apply's machine: `/c` is there once an operation for
+                // `/a` has run, where that makes it right.
+                let a_ran = Cell::new(false);
+                let found_now = |atom: usize| {
+                    let there = applied.0[atom / 2 - 1] || (atom == 6 && a_ran.get());
+                    probed(atom, if there { present() } else { absent() })
+                };
+                let ran = |atoms: &[AtomKey]| {
+                    if a_makes_c_right && atoms.contains(&key(2)) {
+                        a_ran.set(true);
+                    }
+                };
+                let apply = stepped_on(two_epochs_with_handlers(held), found_now, ran, watched);
 
+                // Where epoch 0 is as approved, its approved change to `/a`
+                // runs before `/c` is probed.
+                let c_there = applied.0[2] || (a_makes_c_right && !previewed.0[0]);
                 // An atom is as approved where the apply finds it as the
-                // preview did, or finds an unknown `/c` there.
+                // preview did, or finds an unknown `/c` there, or finds a
+                // predicted change to `/c` not needed.
+                let c_not_needed = previewed.1 && c_predicted && !previewed.0[2] && c_there;
                 let as_approved = |atom: usize| {
                     let at = atom / 2 - 1;
                     match (atom, previewed.1) {
-                        (6, false) => applied.0[at],
+                        (6, false) => c_there,
+                        (6, true) => previewed.0[at] == c_there || c_not_needed,
                         _ => previewed.0[at] == applied.0[at],
                     }
                 };
@@ -2965,7 +3082,7 @@ mod tests {
                 }
 
                 let mut ran_for: BTreeSet<AtomKey> = BTreeSet::new();
-                let mut handlers_run = 0;
+                let mut handlers_run = Vec::new();
                 for effect in &apply {
                     let Effect::RunOperation {
                         atoms, operation, ..
@@ -2978,11 +3095,12 @@ mod tests {
                         "{said}: an operation ran for {atoms:?}",
                     );
                     if let Operation::Command(_) = operation {
-                        handlers_run += 1;
+                        let handler = format!("{operation:?}");
                         assert!(
-                            covered_handlers.contains(&format!("{operation:?}")),
+                            covered_handlers.contains(&handler),
                             "{said}: the handler {operation:?} ran",
                         );
+                        handlers_run.push(handler);
                     }
                     ran_for.extend(atoms.iter().cloned());
                 }
@@ -3011,14 +3129,23 @@ mod tests {
                         );
                     }
                     (Some(Effect::End(Ending::Succeeded { .. })), None) => {
+                        // A predicted change found not needed runs nothing,
+                        // and fires no handler.
+                        if c_not_needed {
+                            covered.remove(&key(6));
+                            let reload_c = format!("{:?}", shell_op("reload c"));
+                            covered_handlers.retain(|handler| *handler != reload_c);
+                        }
                         assert_eq!(ran_for, covered, "{said}");
-                        assert_eq!(handlers_run, covered_handlers.len(), "{said}");
+                        handlers_run.sort();
+                        covered_handlers.sort();
+                        assert_eq!(handlers_run, covered_handlers, "{said}");
                     }
                     (ending, _) => panic!("{said}: ended as {ending:?}"),
                 }
             }
         }
-        assert_eq!(runs, 160);
+        assert_eq!(runs, 320);
     }
 
     /// A handler is an entry of the change set, and one that is due fires
@@ -3052,12 +3179,13 @@ mod tests {
         );
     }
 
-    /// An atom approved to change that is found as the plan wants it fires
-    /// nothing, so the handlers of its item fire for fewer atoms than the
-    /// change set holds them for. The atom that still fires them changed
-    /// as approved, and no one edited the plan.
+    /// An atom approved to change on an answer that was no prediction,
+    /// and found as the plan wants it, stops the run. It fires nothing, so
+    /// the handlers of its item fire for `/b` alone, of the two atoms the
+    /// change set holds them for: they are held, and are no difference.
     #[test]
-    fn an_atom_found_not_to_change_leaves_its_item_s_handlers_not_held_for_the_others() {
+    fn an_atom_found_not_to_change_on_an_answer_that_was_no_prediction_stops_the_run_and_its_item_s_handlers_stay_held()
+     {
         let conf = || {
             atoms(plain_branch(vec![item(
                 "conf",
@@ -3079,8 +3207,110 @@ mod tests {
                 .map(String::as_str),
             Some(
                 "-> end: not as approved at epoch 0: \
-                 file:/a would not change, where a change was approved; \
-                 file:/b would fire the `on_change` of conf, which was not approved as it would fire"
+                 file:/a would not change, where a change was approved"
+            ),
+        );
+    }
+
+    /// `web` is the files `/b` and `/c`, each predicted to change ahead of
+    /// the change to `/a`, and the change set holds its handler for both.
+    /// The apply finds `/c` as the plan wants it: nothing runs for it, and
+    /// the handler fires for `/b` alone, with the operations approved.
+    #[test]
+    fn an_item_s_handlers_fire_as_approved_where_one_atom_changed_and_the_other_a_prediction_did_not()
+     {
+        let preview = stepped_to_its_end(three_epochs_with(Writes::Off), |atom| {
+            probed(atom, absent())
+        });
+        let change_set = change_set_of(&preview);
+        let held: Vec<(String, Vec<String>)> = change_set
+            .handlers()
+            .iter()
+            .map(|fired| {
+                let atoms = fired.atoms.iter().map(AtomKey::to_string).collect();
+                (fired.item.to_string(), atoms)
+            })
+            .collect();
+        assert_eq!(
+            held,
+            [(
+                "web".to_string(),
+                vec!["file:/b".to_string(), "file:/c".to_string()]
+            )],
+        );
+        let approved = Approved::of(&change_set, &three_epochs_tree(), None)
+            .expect("the change set is of this plan");
+        let (mut run, _) = three_epochs_with(held_to(approved));
+        step(&mut run, probed(2, absent()));
+        step(&mut run, Input::OperationDone(Ok(())));
+        step(&mut run, probed(4, absent()));
+        assert_eq!(
+            step(&mut run, probed(5, present())),
+            [
+                "ResourceStatesNodeComplete file:/b: Absent",
+                "ResourceChangesNode file:/b: a change",
+                "OperationsNode file:/b",
+                "ResourceStatesNodeComplete file:/c: Present",
+                "ResourceChangesNode file:/c: no change",
+                "OperationsApplyEpochAdded 1: epoch 1, Change, 1 operations",
+                "OperationApplyStart 1.0",
+                "-> run 1.0",
+            ],
+        );
+        let on_change = run.step(Input::OperationDone(Ok(())));
+        assert_eq!(
+            told(&on_change),
+            [
+                "OperationApplyComplete 1.0",
+                "OperationsApplyEpochAdded 2: epoch 1, OnChange, 1 operations",
+                "OperationApplyStart 2.0",
+                "-> run 2.0",
+            ],
+        );
+        assert_eq!(commands(&on_change), ["reload web"]);
+        let fired_for = on_change.iter().find_map(|effect| match effect {
+            Effect::RunOperation { atoms, .. } => Some(atoms.clone()),
+            _ => None,
+        });
+        assert_eq!(fired_for, Some(vec![AtomKey::new("file", "/b")]));
+        step(&mut run, Input::OperationDone(Ok(())));
+        step(&mut run, probed(7, absent()));
+        assert_eq!(
+            step(&mut run, Input::OperationDone(Ok(()))),
+            [
+                "OperationApplyComplete 3.0",
+                "-> end: succeeded, with changes",
+            ],
+        );
+    }
+
+    /// The change set holds the handler of `web` for `/b` alone, since the
+    /// preview found `/c` as the plan wants it. The apply finds `/c` to
+    /// change, so the handler would fire for an atom the change set does
+    /// not hold it for, and the run stops.
+    #[test]
+    fn handlers_fired_by_an_atom_the_change_set_does_not_hold_them_for_stop_the_run() {
+        let found = |atom| match atom {
+            5 => probed(5, present()),
+            _ => probed(atom, absent()),
+        };
+        let change_set = change_set_of(&stepped_to_its_end(three_epochs_with(Writes::Off), found));
+        let approved = Approved::of(&change_set, &three_epochs_tree(), None)
+            .expect("the change set is of this plan");
+        let (mut run, _) = three_epochs_with(held_to(approved));
+        step(&mut run, probed(2, absent()));
+        step(&mut run, Input::OperationDone(Ok(())));
+        step(&mut run, probed(4, absent()));
+        assert_eq!(
+            step(&mut run, probed(5, absent()))
+                .last()
+                .map(String::as_str),
+            Some(
+                "-> end: not as approved at epoch 1: \
+                 file:/c would change, where no change was approved \
+                 (a prediction, made ahead of an earlier change); \
+                 file:/b would fire the `on_change` of web, which was not approved as it would fire; \
+                 file:/c would fire the `on_change` of web, which was not approved as it would fire"
             ),
         );
     }

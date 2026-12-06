@@ -13,7 +13,7 @@ use lusid_resource::AtomKey;
 /// On the wire:
 ///
 /// ```json
-/// {"atom":"file:/etc/motd","difference":{"NoChange":{"predicted":true}}}
+/// {"atom":"file:/etc/motd","difference":{"OtherChange":{"predicted":true}}}
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Unapproved {
@@ -39,11 +39,11 @@ pub enum Difference {
         predicted: bool,
     },
 
-    /// The atom is as the plan wants it, and a change was approved.
-    NoChange {
-        /// See [`Difference`].
-        predicted: bool,
-    },
+    /// The atom is as the plan wants it, and a change was approved. It is
+    /// never of a prediction: a predicted change that turns out not to be
+    /// needed is as approved. So it holds no mark on the wire, and its
+    /// [`predicted`](Difference::predicted) is `false`.
+    NoChange {},
 
     /// The atom would change another way than was approved.
     OtherChange {
@@ -56,8 +56,9 @@ pub enum Difference {
     WasUnknown {},
 
     /// The atom's change fires the handlers of `item`, which the change
-    /// set does not hold as they would fire: for the changes of these
-    /// atoms. The atom's own change may be as approved, and may be of an
+    /// set does not hold as they would fire: it holds no such handlers, or
+    /// holds them with other operations, or not for every atom that fires
+    /// them. The atom's own change may be as approved, and may be of an
     /// earlier epoch than the one the handlers are due in. It has no mark.
     Handlers {
         /// The path of the item whose `on_change` would fire.
@@ -71,9 +72,10 @@ impl Difference {
     /// could not probe and for handlers.
     pub fn predicted(&self) -> Option<bool> {
         match self {
-            Difference::Change { predicted }
-            | Difference::NoChange { predicted }
-            | Difference::OtherChange { predicted } => Some(*predicted),
+            Difference::Change { predicted } | Difference::OtherChange { predicted } => {
+                Some(*predicted)
+            }
+            Difference::NoChange {} => Some(false),
             Difference::WasUnknown {} | Difference::Handlers { .. } => None,
         }
     }
@@ -108,7 +110,7 @@ impl fmt::Display for Unapproved {
             Difference::Change { .. } => {
                 write!(f, "{atom} would change, where no change was approved")?
             }
-            Difference::NoChange { .. } => {
+            Difference::NoChange {} => {
                 write!(f, "{atom} would not change, where a change was approved")?
             }
             Difference::OtherChange { .. } => {

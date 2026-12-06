@@ -595,19 +595,11 @@ fn format_not_as_approved(
 ///
 /// It is of the item, never of one atom: an atom of the item whose own
 /// change is not as approved also fires the handlers, so the change set
-/// cannot hold them for any atom of the item. And an atom approved to
-/// change that was found not to fires nothing, so it leaves its item's
-/// handlers firing for fewer atoms than the change set holds them for,
-/// though it is not among the atoms that fire them. A difference holds no
-/// item of the atom's own, so where any atom was found not to change, no
-/// item is said to have gained an `on_change`.
+/// cannot hold them for any atom of the item. An atom approved to change
+/// that was found not to fires nothing, and leaves the handlers held: they
+/// are held where they fire for some of the atoms the change set holds
+/// them for (`Approved::covers`).
 fn gained_on_change(differences: &[Unapproved]) -> Vec<&PlanPath> {
-    let found_no_change = differences
-        .iter()
-        .any(|unapproved| matches!(unapproved.difference, Difference::NoChange { .. }));
-    if found_no_change {
-        return Vec::new();
-    }
     let has_own = |atom: &AtomKey| {
         differences.iter().any(|unapproved| {
             &unapproved.atom == atom
@@ -2215,15 +2207,15 @@ mod tests {
     fn format_not_as_approved_of_an_answer_that_was_no_prediction_says_the_machine_or_the_plan_changed()
      {
         let differences = [
-            unapproved("/a", Difference::NoChange { predicted: false }),
-            unapproved("/b", Difference::NoChange { predicted: true }),
+            unapproved("/a", Difference::NoChange {}),
+            unapproved("/b", Difference::OtherChange { predicted: true }),
         ];
         let message = format_not_as_approved(0, 2, &differences);
         assert_eq!(
             message,
             "resource epoch 1 of 2 is not as its change set approved: \
              file:/a would not change, where a change was approved; \
-             file:/b would not change, where a change was approved \
+             file:/b would change another way than was approved \
              (a prediction, made ahead of an earlier change). \
              Where an answer was no prediction, the run made no change before it probed \
              that atom, so the machine or the plan has changed since the preview. \
@@ -2277,22 +2269,6 @@ mod tests {
         assert!(
             one_atom_changed.contains("did other than the preview predicted"),
             "{one_atom_changed}"
-        );
-
-        // `/a` was approved to change and was found not to, so the
-        // handlers fire for `/b` alone, which changed as approved.
-        let one_atom_did_not = format_not_as_approved(
-            0,
-            1,
-            &[
-                unapproved("/a", Difference::NoChange { predicted: false }),
-                unapproved("/b", handlers("web/conf")),
-            ],
-        );
-        assert!(!one_atom_did_not.contains("edited"), "{one_atom_did_not}");
-        assert!(
-            one_atom_did_not.contains("the machine or the plan has changed"),
-            "{one_atom_did_not}"
         );
     }
 

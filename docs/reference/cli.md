@@ -522,13 +522,14 @@ The file holds what a [`preview`](#preview) of the same machine wrote on stdout 
 A run that stopped ends as failed with the kind `not-as-approved`, which names no cause, and lusid exits `3`. The final line of the plain log says how each atom differs from what was approved, for the first eight differences, then what can have caused them:
 
 ```
-run failed (not-as-approved): resource epoch 2 of 2 is not as its change set approved: file:/srv/www/motd would not change, where a change was approved (a prediction, made ahead of an earlier change). An earlier change of this run did other than the preview predicted, or the machine or the plan has changed since the preview; lusid cannot tell which. No operation of that epoch was run; epoch 1 has already been applied to the target. Preview again, and apply that change set.
+run failed (not-as-approved): resource epoch 2 of 2 is not as its change set approved: file:/etc/nginx/nginx.conf would change another way than was approved (a prediction, made ahead of an earlier change). An earlier change of this run did other than the preview predicted, or the machine or the plan has changed since the preview; lusid cannot tell which. No operation of that epoch was run; epoch 1 has already been applied to the target. Preview again, and apply that change set.
 ```
 
 - Under [`--json`](#--json) the final event's error has the kind `NotAsApproved`, with the epoch under `resource_epoch`, counted from `0`, and each difference under `differences`: the atom's key, how it differs, and whether its approved answer was a prediction. [`apply-stdio`](../../apply-stdio/README.md) has the shape.
-- `a prediction` marks an atom the preview answered for ahead of an earlier change of the same plan. Where that change did other to the atom than the preview predicted, the run stops as it does for a machine or a plan that changed: lusid cannot tell the two apart, and the message says so.
+- `a prediction` marks an atom the preview answered for ahead of an earlier change of the same plan. Where that change did other to the atom than the preview predicted, the run stops as it does for a machine or a plan that changed: lusid cannot tell the two apart, and the message says so. Above, a package wrote the file before the plan's own write, so the write would replace other bytes than the preview read.
+- A predicted change that turns out not to be needed is no stop. The atom is as the plan wants it, nothing is done for it, and the run goes on: a new file whose write already gives it the `mode` the plan wants needs no change of mode. Its item's `on_change` fires for the item's atoms that did change, and not at all where none did.
 - Where a difference is on an answer that was no prediction, the run had made no change before it probed that atom, and the message says the machine or the plan has changed since the preview.
-- Where an item gained an `on_change` after the preview, its handlers fire for atoms that changed as approved, and the message says the plan was edited. It does not where another atom was found not to change where a change was approved, since that too leaves an item's handlers other than approved.
+- Where an item gained an `on_change` after the preview, its handlers fire for atoms that changed as approved, and the message says the plan was edited.
 - A fresh preview gives a change set that fits what is there now, and an apply of it carries on from the epoch that stopped.
 
 ### A change the preview could not know
@@ -882,7 +883,7 @@ Stdout is then the stream of the `lusid-apply` worker: one JSON object per line,
 Four lines of one run's sixteen:
 
 ```json
-{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":17}}}
+{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":18}}}
 {"seq":1,"at":"2026-12-06T02:36:43.123Z","event":{"RunStarted":{"run":"20261206-023643-123-apply","kind":"Apply","plan":"plans/web.lusid","selection":[],"change_set":null}}}
 {"seq":3,"at":"2026-12-06T02:36:43.151Z","event":{"ResourcesStart":{}}}
 {"seq":15,"at":"2026-12-06T02:36:44.902Z","event":{"RunEnded":{"Succeeded":{"had_changes":true}}}}

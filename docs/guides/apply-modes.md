@@ -117,9 +117,9 @@ lusid --config ./lusid.toml apply my-server --change-set preview.jsonl
 
 The change set in that file is the approval, so this apply needs neither a terminal nor `--yes`. It applies exactly what the preview found, and nothing else.
 
-- The apply probes each epoch again, and applies it only where the machine is as the preview found it.
+- The apply probes each epoch again, and applies it only where it is as the change set holds it.
 - Where it is not, the run stops before that epoch's first operation, says how the epoch differs from what was approved, and exits `3`. Earlier epochs stay applied. Preview again, and apply that change set.
-- A change marked `follows a change` was a prediction, and a prediction that missed stops the run the same way. So a plan whose later epochs rest on earlier ones may take more than one round of preview and apply.
+- A change marked `follows a change` was a prediction, and a prediction that missed stops the run the same way. So a plan whose later epochs rest on earlier ones may take more than one round of preview and apply. A predicted change that turns out not to be needed is no miss: as a new file whose write already gives it the `mode` the plan wants, it is as approved, and the run goes on.
 - An atom the preview lists as `[unknown]` could not be probed until an earlier item is applied. Where the apply finds that it would change, nothing approved it. In the terminal UI the apply asks about it, in its footer. With no terminal UI, as in a pipe or under `--no-tui` or `--json`, nobody can answer, so the run ends before that epoch as one that needs approval, and exits `4`: preview again, and apply that change set.
 - `--yes` beside `--change-set` is refused: it would approve what the change set does not hold.
 

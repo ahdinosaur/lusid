@@ -107,6 +107,25 @@ impl Scratch {
         run
     }
 
+    /// Run the worker over `plan` as [`run`](Self::run) does, under the
+    /// umask `umask`. A test of what a write leaves on disk gives one, so
+    /// that the machine's own umask decides nothing.
+    pub(crate) fn run_under_umask(&self, plan: &str, args: &[&str], umask: &str) -> Run {
+        let dir = self.dir.path();
+        let root = dir.join("project");
+        fs::create_dir_all(&root).expect("create the scratch project");
+        let plan_path = root.join("plan.lusid");
+        fs::write(&plan_path, plan).expect("write the plan file");
+        let mut command = worker_under(dir, Stdio::piped(), Some(umask));
+        command
+            .arg("--root")
+            .arg(&root)
+            .arg("--plan")
+            .arg(&plan_path)
+            .args(args);
+        read_run(wait_on(command, ""))
+    }
+
     /// Apply `plan` with every epoch approved. Panics unless it succeeded.
     pub(crate) fn apply(&self, plan: &str) {
         let run = self.run(plan, &["--yes"]);
@@ -220,11 +239,29 @@ fn worker_command(
 /// everything it reads and writes of its own kept inside `dir`: the state
 /// directory its records are in among them.
 fn worker_in(dir: &Path, stdout: Stdio) -> Command {
+    worker_under(dir, stdout, None)
+}
+
+/// [`worker_in`], under the umask `umask` where one is given, as `022`.
+/// `sh` sets it and then becomes the worker, since a umask cannot be given
+/// to a process any other way without `unsafe`.
+fn worker_under(dir: &Path, stdout: Stdio, umask: Option<&str>) -> Command {
     for name in ["home", "cache", "data", "runtime", "state"] {
         fs::create_dir_all(dir.join(name)).expect("create a scratch directory");
     }
 
-    let mut command = Command::new(env!("CARGO_BIN_EXE_lusid-apply"));
+    let worker = env!("CARGO_BIN_EXE_lusid-apply");
+    let mut command = match umask {
+        None => Command::new(worker),
+        Some(umask) => {
+            let mut command = Command::new("/bin/sh");
+            command
+                .arg("-c")
+                .arg(format!("umask {umask} && exec \"$0\" \"$@\""))
+                .arg(worker);
+            command
+        }
+    };
     command
         .env_clear()
         .env("HOME", dir.join("home"))

@@ -39,7 +39,7 @@ The examples below show the `event` alone.
 The first line of every stream is the version:
 
 ```json
-{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":17}}}
+{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":18}}}
 ```
 
 `version` is [`STREAM_VERSION`](src/lib.rs), a whole number. It goes up by
@@ -319,7 +319,7 @@ Outline:
    | `Probe` | An atom's state could not be probed. `atom` beside `kind` holds the key of that atom, as in `{"kind":"Probe","atom":"command:web/migrate","message":"..."}`. It was sent `ResourceStatesNodeStart`, and no event after. |
    | `Operation` | An operation failed. `atoms` beside `kind` holds the keys of the atoms it ran for, in the tree's order, the ones sent `ResourceApplyFailed`. |
    | `ChangeSet` | The change set the run was to apply cannot be applied: its file cannot be read, it does not read as a change set whose digest is its content's, or it is of another plan. Nothing was probed. The message says which. |
-   | `NotAsApproved` | What the run found at an epoch is not what its change set approved, so it stopped before that epoch's first op. The kind names no cause, since the worker cannot always tell one: see below. `resource_epoch` beside `kind` holds the epoch, zero-based, and `differences` each atom that is not as approved, with how it differs, as in `{"kind":"NotAsApproved","resource_epoch":1,"differences":[{"atom":"file:/etc/motd","difference":{"NoChange":{"predicted":true}}}],"message":"..."}`. Epochs before it stay applied. |
+   | `NotAsApproved` | What the run found at an epoch is not what its change set approved, so it stopped before that epoch's first op. The kind names no cause, since the worker cannot always tell one: see below. `resource_epoch` beside `kind` holds the epoch, zero-based, and `differences` each atom that is not as approved, with how it differs, as in `{"kind":"NotAsApproved","resource_epoch":1,"differences":[{"atom":"file:/etc/motd","difference":{"OtherChange":{"predicted":true}}}],"message":"..."}`. Epochs before it stay applied. |
    | `Selection` | A name of the run's selection names no atom of the plan. `names` beside `kind` holds each such name as it is written, a key or a path, the keys before the paths, as in `{"kind":"Selection","names":["web/ngnix"],"message":"..."}`. Nothing was probed. |
    | `Environment` | The worker's own environment is wrong: its directories, the system, its parameters, or its pipes. |
 
@@ -371,9 +371,12 @@ Outline:
      item in the tree's order and by key within an item. An atom is there
      twice where it differs itself and fires such a handler.
    - `{"Change":{"predicted":...}}`: the atom would change, and no change
-     was approved. `{"NoChange":{"predicted":...}}`: it would not, and a
-     change was. `{"OtherChange":{"predicted":...}}`: it would change
+     was approved. `{"OtherChange":{"predicted":...}}`: it would change
      another way than was approved.
+   - `{"NoChange":{}}`: the atom would not change, and a change was
+     approved on an answer that was no prediction, so the machine or the
+     plan has changed since the preview. It has no mark: a predicted change
+     that turns out not to be needed is as approved, and is no difference.
    - `predicted` is whether the approved answer was a prediction, made
      ahead of an earlier change of the run, as the change set's
      `follows_a_change` marks it. Where it is `true`, that change may have

@@ -3687,7 +3687,7 @@ mod tests {
             "{}\n\
              {{\"seq\":1,\"at\":\"2026-12-06T02:36:43Z\",\"event\":{{\"RunEnded\":{{\"Failed\":{{\"error\":{{\
              \"kind\":\"NotAsApproved\",\"resource_epoch\":0,\"differences\":[\
-             {{\"atom\":\"file:/a\",\"difference\":{{\"NoChange\":{{\"predicted\":false}}}}}}],\
+             {{\"atom\":\"file:/a\",\"difference\":{{\"NoChange\":{{}}}}}}],\
              \"message\":\"resource epoch 1 of 1 is not as its change set approved\"}}}}}}}}}}\n",
             version_line(STREAM_VERSION)
         );

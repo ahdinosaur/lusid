@@ -8845,7 +8845,7 @@ mod tests {
      {
         let mut events = web_apply_begins();
         events.push(not_as_approved(vec![
-            unapproved("/a", Difference::NoChange { predicted: false }),
+            unapproved("/a", Difference::NoChange {}),
             unapproved("/b", Difference::OtherChange { predicted: true }),
             unapproved("/b", Difference::WasUnknown {}),
         ]));

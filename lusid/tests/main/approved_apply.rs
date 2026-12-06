@@ -130,15 +130,16 @@ fn an_apply_handed_a_preview_s_change_set_applies_exactly_it_with_no_yes_and_no_
     );
 }
 
+/// The directory of the first epoch is made behind the plan's back. Its
+/// answer was no prediction, since the run had changed nothing when it
+/// probed it, so the run stops there.
 #[test]
 fn an_apply_stops_names_the_kind_not_as_approved_and_exits_3_where_the_target_changed_after_the_preview()
  {
     let project = chain_project();
     let target = project.target();
     let change_set = previewed(&project);
-    // A file of the second epoch is made behind the plan's back, so it
-    // would not change where its change was approved.
-    fs::write(target.join("second"), "").expect("change the scratch target");
+    fs::create_dir(target.join("first")).expect("change the scratch target");
 
     let run = project.lusid(&["apply", MACHINE, "--change-set", &change_set]);
 
@@ -148,25 +149,27 @@ fn an_apply_stops_names_the_kind_not_as_approved_and_exits_3_where_the_target_ch
     let line = final_line(&run);
     assert!(
         line.starts_with(
-            "run failed (not-as-approved): resource epoch 2 of 2 is not as its change set approved: "
+            "run failed (not-as-approved): resource epoch 1 of 2 is not as its change set approved: "
         ),
         "{run}"
     );
-    let second = format!("file:{}/second", target.display());
+    let first = format!("directory:{}/first", target.display());
     assert!(
         line.contains(&format!(
-            "{second} would not change, where a change was approved (a prediction"
+            "{first} would not change, where a change was approved."
         )),
         "{run}"
     );
-    // The answer was a prediction, so lusid cannot tell the machine that
-    // changed from an earlier change of its own, and says so.
-    assert!(line.contains("lusid cannot tell which"), "{run}");
+    assert!(
+        line.contains("the machine or the plan has changed since the preview"),
+        "{run}"
+    );
+    assert!(!line.contains("lusid cannot tell which"), "{run}");
     assert!(!line.contains("moved"), "{run}");
-    // The first epoch was as approved, and stays applied. Of the epoch
-    // that stopped the target holds nothing: `second` is the file made
-    // above, and neither `third` nor the handler's `fired` is there.
-    assert_eq!(holds(&target), ["first", "second"], "{run}");
+    // No operation of the epoch was run, nor of the one after it: the
+    // target holds the directory made above, and nothing in it.
+    assert_eq!(holds(&target), ["first"], "{run}");
+    assert_eq!(holds(&target.join("first")), NOTHING, "{run}");
     // A run that stopped clears what lusid staged for its worker too.
     let staged = files_under(&project.cache());
     assert!(
@@ -174,9 +177,7 @@ fn an_apply_stops_names_the_kind_not_as_approved_and_exits_3_where_the_target_ch
         "{staged:?}"
     );
 
-    // A program reads the same from the stream. The directory is there
-    // now, so this run stops an epoch earlier, at an answer that was no
-    // prediction.
+    // A program reads the same from the stream.
     let run = project.lusid(&["apply", MACHINE, "--change-set", &change_set, "--json"]);
     assert_eq!(run.code, Some(3), "{run}");
     let RunEnding::Failed { error } = ending(&run) else {
@@ -193,10 +194,8 @@ fn an_apply_stops_names_the_kind_not_as_approved_and_exits_3_where_the_target_ch
     assert_eq!(
         differences,
         &[Unapproved {
-            atom: format!("directory:{}/first", target.display())
-                .parse()
-                .expect("a key"),
-            difference: Difference::NoChange { predicted: false },
+            atom: first.parse().expect("a key"),
+            difference: Difference::NoChange {},
         }],
         "{run}"
     );
@@ -206,7 +205,7 @@ fn an_apply_stops_names_the_kind_not_as_approved_and_exits_3_where_the_target_ch
             .contains("the machine or the plan has changed since the preview"),
         "{run}"
     );
-    assert_eq!(holds(&target), ["first", "second"], "{run}");
+    assert_eq!(holds(&target), ["first"], "{run}");
 }
 
 /// The plan writes a program and then probes a command through it, so the

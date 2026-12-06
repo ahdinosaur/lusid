@@ -122,7 +122,7 @@ pub use unapproved::{Difference, Unapproved};
 /// before would misread or refuse: an event added, or an event or a field
 /// renamed, removed or given another meaning. A [`StreamReader`] refuses an
 /// event it does not know, and skips a field it does not know.
-pub const STREAM_VERSION: u32 = 17;
+pub const STREAM_VERSION: u32 = 18;
 
 /// One line of the stream: an event, its place in the run's stream, and
 /// when it was written.
@@ -3013,7 +3013,7 @@ mod tests {
                             differences: vec![
                                 Unapproved {
                                     atom: key("/a"),
-                                    difference: Difference::NoChange { predicted: true },
+                                    difference: Difference::NoChange {},
                                 },
                                 Unapproved {
                                     atom: AtomKey::new("apt", "curl"),
@@ -3030,7 +3030,7 @@ mod tests {
                         message: "bad".into(),
                     },
                 },
-                r#"{"RunEnded":{"Failed":{"error":{"kind":"NotAsApproved","resource_epoch":1,"differences":[{"atom":"file:/a","difference":{"NoChange":{"predicted":true}}},{"atom":"apt:curl","difference":{"WasUnknown":{}}},{"atom":"apt:curl","difference":{"Handlers":{"item":"web/conf"}}}],"message":"bad"}}}}"#,
+                r#"{"RunEnded":{"Failed":{"error":{"kind":"NotAsApproved","resource_epoch":1,"differences":[{"atom":"file:/a","difference":{"NoChange":{}}},{"atom":"apt:curl","difference":{"WasUnknown":{}}},{"atom":"apt:curl","difference":{"Handlers":{"item":"web/conf"}}}],"message":"bad"}}}}"#,
             ),
         ];
         for (ending, line) in cases {

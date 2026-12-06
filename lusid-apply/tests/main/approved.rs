@@ -4,6 +4,7 @@
 
 use std::{
     fs,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
 };
 
@@ -127,6 +128,10 @@ fn an_apply_of_its_approved_change_set_applies_exactly_it_and_reads_no_answer() 
     assert_eq!(run.events.last(), Some(&succeeded), "{run}");
 }
 
+/// The directory of the first epoch is made behind the plan's back. Its
+/// answer was no prediction, since the run had changed nothing when it
+/// probed it, so it would not change where its change was approved, and
+/// the run stops there.
 #[test]
 fn an_apply_stops_as_not_as_approved_and_holds_each_difference_where_the_target_changed_after_the_preview()
  {
@@ -134,38 +139,142 @@ fn an_apply_stops_as_not_as_approved_and_holds_each_difference_where_the_target_
     let target = scratch.target();
     let plan = chain_plan(&target);
     let approved = scratch.keep(change_set(&scratch.preview(&plan)));
-    // The file of the second epoch is made behind the plan's back, so it
-    // would not change where its change was approved.
-    fs::write(target.join("second"), "").expect("change the scratch target");
+    fs::create_dir(target.join("first")).expect("change the scratch target");
 
     let run = scratch.apply_held_to(&plan, &approved);
 
     assert_eq!(run.code, Some(3), "{run}");
     let error = failure(&run);
     assert_eq!(error["kind"], "NotAsApproved", "{run}");
-    assert_eq!(error["resource_epoch"], 1, "{run}");
-    // The preview answered for the file ahead of the first epoch's change,
-    // so its answer was a prediction.
-    let second = format!("file:{}/second", target.display());
+    assert_eq!(error["resource_epoch"], 0, "{run}");
+    let first = format!("directory:{}/first", target.display());
     assert_eq!(
         error["differences"],
-        json!([{ "atom": second, "difference": { "NoChange": { "predicted": true } } }]),
+        json!([{ "atom": first, "difference": { "NoChange": {} } }]),
         "{run}"
     );
     let message = error["message"].as_str().expect("a message");
     assert!(
-        message.starts_with("resource epoch 2 of 2 is not as its change set approved: "),
+        message.starts_with("resource epoch 1 of 2 is not as its change set approved: "),
         "{run}"
     );
-    assert!(message.contains(&second), "{run}");
+    assert!(message.contains(&first), "{run}");
+    assert!(
+        message.contains("the machine or the plan has changed since the preview"),
+        "{run}"
+    );
     assert!(!message.contains("moved"), "{run}");
-    // The first epoch was as approved, and was applied. No operation of
-    // the second was run: neither a change's nor the handler's.
-    let epochs = run.events_named("OperationsApplyEpochAdded");
-    assert_eq!(epochs.len(), 1, "{run}");
-    assert_eq!(epochs[0]["resource_epoch"], 0, "{run}");
-    assert_eq!(run.events_named("OperationApplyStart").len(), 1, "{run}");
-    assert_eq!(scratch.target_holds(), ["first", "second"], "{run}");
+    // No operation was run: neither a change's nor the handler's.
+    assert_eq!(
+        run.events_named("OperationsApplyEpochAdded").len(),
+        0,
+        "{run}"
+    );
+    assert_eq!(run.events_named("OperationApplyStart").len(), 0, "{run}");
+    assert_eq!(scratch.target_holds(), ["first"], "{run}");
+}
+
+/// A plan of one new thing under `target`: the item `module`, with
+/// `params`, its `path` among them, and its `mode` given as `mode`.
+fn one_new_thing_plan(module: &str, params: &str, mode: &str) -> String {
+    format!(
+        r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/{module}"
+    id: "thing"
+    params:
+{params}      mode: {mode}
+"#
+    )
+}
+
+/// Preview `plan`, whose new thing is at `path` and holds the atom
+/// `{resource_type}.mode:{path}`, then apply the preview's change set
+/// under the umask `022`. The preview predicts a change of mode, ahead of
+/// the write that makes the thing, and the write leaves the mode the plan
+/// wants, so the apply finds that change not needed. Returns the apply,
+/// once it is held to have succeeded and to have run nothing for the mode.
+fn applied_with_a_predicted_mode_not_needed(
+    scratch: &Scratch,
+    plan: &str,
+    resource_type: &str,
+    path: &Path,
+) -> Run {
+    let preview = scratch.preview(plan);
+    let approved = change_set(&preview);
+    let mode = format!("{resource_type}.mode:{}", path.display());
+    let predicted = answer(approved, &mode);
+    assert_eq!(predicted["follows_a_change"], true, "{preview}");
+    assert!(predicted["answer"].get("Change").is_some(), "{preview}");
+
+    let run = scratch.run_under_umask(plan, &["--change-set", &scratch.keep(approved)], "022");
+
+    assert_eq!(run.code, Some(0), "{run}");
+    let succeeded = json!({ "RunEnded": { "Succeeded": { "had_changes": true } } });
+    assert_eq!(run.events.last(), Some(&succeeded), "{run}");
+    // The mode atom was found to need no change, and no operation was
+    // sent for it.
+    let changes = run.events_named("ResourceChangesNode");
+    let of_mode: Vec<&&Value> = changes
+        .iter()
+        .filter(|event| event["atom"] == mode.as_str())
+        .collect();
+    assert_eq!(of_mode.len(), 1, "{run}");
+    assert_eq!(of_mode[0]["change"], Value::Null, "{run}");
+    let operations = run.events_named("OperationsNode");
+    assert!(
+        operations
+            .iter()
+            .all(|event| event["atom"] != mode.as_str()),
+        "{run}"
+    );
+    run
+}
+
+/// The worker writes a sourced file with its source's mode, `0644` here,
+/// which is the mode the plan wants. The preview predicted a change of
+/// mode, since no file was there, and the apply does not stop at it.
+#[test]
+fn an_apply_of_a_new_file_whose_write_leaves_the_mode_the_plan_wants_succeeds_in_one_run() {
+    let scratch = Scratch::new();
+    let project = scratch.dir.path().join("project");
+    fs::create_dir(&project).expect("create the project");
+    let source = project.join("conf");
+    fs::write(&source, "mine\n").expect("write the plan's source");
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o644)).expect("set the mode");
+    let path = scratch.target().join("conf");
+    let params = format!(
+        "      state: \"sourced\"\n      source: \"./conf\"\n      path: \"{}\"\n",
+        path.display()
+    );
+    let plan = one_new_thing_plan("file", &params, "0o644");
+
+    let run = applied_with_a_predicted_mode_not_needed(&scratch, &plan, "file", &path);
+
+    let metadata = fs::metadata(&path).expect("the file is there");
+    assert_eq!(metadata.permissions().mode() & 0o7777, 0o644, "{run}");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "mine\n", "{run}");
+}
+
+/// The worker makes a directory with the mode the umask leaves, `0755`
+/// under `022`, which is the mode the plan wants.
+#[test]
+fn an_apply_of_a_new_directory_whose_write_leaves_the_mode_the_plan_wants_succeeds_in_one_run() {
+    let scratch = Scratch::new();
+    let path = scratch.target().join("dir");
+    let params = format!(
+        "      state: \"present\"\n      path: \"{}\"\n",
+        path.display()
+    );
+    let plan = one_new_thing_plan("directory", &params, "0o755");
+
+    let run = applied_with_a_predicted_mode_not_needed(&scratch, &plan, "directory", &path);
+
+    let metadata = fs::metadata(&path).expect("the directory is there");
+    assert!(metadata.is_dir(), "{run}");
+    assert_eq!(metadata.permissions().mode() & 0o7777, 0o755, "{run}");
 }
 
 /// The plan gained an `on_change` after its preview, on an item whose atom
