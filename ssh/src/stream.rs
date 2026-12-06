@@ -39,7 +39,9 @@ impl AsyncRead for ReadStream {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
         let read_buf = ready!(self.as_mut().poll_fill_buf(cx))?;
-        let amt = std::cmp::min(read_buf.len(), buf.capacity());
+        // What the caller's buffer still takes, which is less than its
+        // capacity once it holds bytes of an earlier read.
+        let amt = std::cmp::min(read_buf.len(), buf.remaining());
         buf.put_slice(&read_buf[..amt]);
         self.consume(amt);
         Poll::Ready(Ok(()))
@@ -94,5 +96,33 @@ impl BufRead for ReadStream {
 
     fn consume(&mut self, amt: usize) {
         self.consume_internal(amt)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::AsyncReadExt;
+
+    use super::*;
+
+    /// A reader that fills one buffer over several reads, as `read_to_end`
+    /// does, hands in a buffer that already holds bytes: a chunk is cut to
+    /// what the buffer still takes, and the rest comes with the next read.
+    #[tokio::test]
+    async fn a_chunk_larger_than_what_the_buffer_still_takes_is_read_whole_over_two_reads() {
+        let (send, recv) = mpsc::unbounded_channel();
+        let chunks = [vec![b'a'; 40], vec![b'b'; 64], vec![b'c'; 300]];
+        for chunk in &chunks {
+            send.send(Bytes::from(chunk.clone())).unwrap();
+        }
+        drop(send);
+        let mut stream = ReadStream::from_recv(recv);
+
+        let mut read = Vec::new();
+        AsyncReadExt::read_to_end(&mut stream, &mut read)
+            .await
+            .unwrap();
+
+        assert_eq!(read, chunks.concat());
     }
 }

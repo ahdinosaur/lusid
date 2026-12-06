@@ -6,43 +6,27 @@
 //! once nobody reads its stdout and has a session of its own with no
 //! terminal, a listing tells a run in flight from one that was killed with
 //! no worker's exit to read, an apply does not begin while an apply is in
-//! flight, and a read that follows a run in flight writes each line as the
-//! run writes it, to the run's end.
+//! flight, a read that follows a run in flight writes each line as the
+//! run writes it, to the run's end, and a run that begins removes what was
+//! staged for a run that was killed and nothing of a run in flight.
 
 use std::{
     fs,
     io::{BufRead, BufReader, Read},
-    path::Path,
     process::ChildStdout,
 };
 
 use serde_json::{Value, json};
 
 use crate::harness::{
-    Gate, Scratch, read_with, records, records_dir, run_on_a_terminal, start_read, start_worker,
-    wait_for, wait_until_over, within_budget,
+    Gate, Machine, Scratch, read_with, records, records_dir, run_on_a_terminal, start_read,
+    start_worker, wait_for, wait_until_over, within_budget,
 };
+use crate::staged::{holds, one_directory_plan};
 
 /// The event the tests here hold a run at: an apply has found its change
 /// and approved it, and has not yet made it.
 const BEFORE_THE_CHANGE: &str = "OperationApplyStart";
-
-/// A plan that holds the directory `made` under `target` present.
-fn one_directory_plan(target: &Path) -> String {
-    format!(
-        r#"name: "scratch"
-version: "0.1.0"
-
-setup: (params, system) =>
-  - module: "@resource/directory"
-    id: "dir"
-    params:
-      state: "present"
-      path: "{}/made"
-"#,
-        target.display()
-    )
-}
 
 /// The lines of a record, each as its event with no envelope.
 fn events_of(record: &str) -> Vec<Value> {
@@ -469,4 +453,95 @@ fn a_follow_of_a_run_that_is_killed_where_it_is_held_returns_with_the_lines_the_
         .pop()
         .expect("the record holds a line");
     assert_eq!(last, json!({ BEFORE_THE_CHANGE: { "index": [0, 0] } }));
+}
+
+/// A run that is killed outright gives nothing back, so the next run to
+/// begin on the machine removes what was staged for it. That run takes
+/// nothing from a run in flight, and nothing from a start whose worker has
+/// not begun.
+#[test]
+fn a_start_clears_what_was_staged_for_a_run_that_was_killed_and_nothing_of_a_run_in_flight_or_of_one_not_begun()
+ {
+    let scratch = Scratch::where_a_program_runs();
+    let machine = Machine::in_dir(scratch.dir.path());
+    let plan = one_directory_plan(&scratch.target());
+    let gate_in = |name: &str| {
+        let dir = scratch.dir.path().join(name);
+        fs::create_dir(&dir).expect("make the gate's directory");
+        Gate::new(&dir)
+    };
+
+    // An apply that is killed where it is held: its record holds no final
+    // event, and what was staged for it stays.
+    let killed = machine.stage("killed", &plan);
+    let gate = gate_in("gate-of-the-killed");
+    let mut worker = machine.start("killed", &["--yes"], &[gate.hold_at(BEFORE_THE_CHANGE)]);
+    let held = gate.held();
+    worker.kill().expect("kill the worker");
+    within_budget("the killed worker to end", move || {
+        worker.wait().expect("wait on the worker")
+    });
+    drop(held);
+    let (_, record) = records(scratch.dir.path()).remove(0);
+    assert!(!record.contains("RunEnded"), "{record}");
+    assert_eq!(holds(&killed), ["begun", "project", "secrets"]);
+
+    // A preview in flight, held as it begins, and a start that has staged
+    // and whose worker has not begun.
+    let in_flight = machine.stage("in-flight", &plan);
+    let gate = gate_in("gate-of-the-one-in-flight");
+    let going = machine.start("in-flight", &["--preview"], &[gate.hold_at("RunStarted")]);
+    let held = gate.held();
+    let not_begun = machine.stage("not-begun", &plan);
+
+    // The next run begins, and goes to its end.
+    let next = machine.stage("next", &plan);
+    let run = machine.run("next", &["--yes"]);
+    assert_eq!(run.code, Some(0), "{run}");
+
+    assert!(!killed.exists(), "what the killed run left is gone");
+    assert_eq!(holds(&in_flight), ["begun", "project", "secrets"]);
+    assert_eq!(holds(&not_begun), ["project", "secrets"]);
+    assert!(!next.exists(), "and the run gave its own back");
+
+    // The run in flight still reads what was staged for it, and gives it
+    // back itself.
+    drop(held);
+    let (code, stdout, stderr) = wait_for(going);
+    assert_eq!(code, Some(0), "{stdout}\n{stderr}");
+    assert!(stdout.contains("\"ChangeSet\""), "{stdout}");
+    assert_eq!(holds(&machine.runs()), ["not-begun"]);
+}
+
+/// An apply that is refused beside one in flight is a run that ended, so
+/// it gives back what was staged for it, and takes nothing that was staged
+/// for the run in flight.
+#[test]
+fn an_apply_refused_beside_one_in_flight_gives_back_what_was_staged_for_it_and_takes_nothing_of_that_run_s()
+ {
+    let scratch = Scratch::where_a_program_runs();
+    let machine = Machine::in_dir(scratch.dir.path());
+    let plan = one_directory_plan(&scratch.target());
+    let gate = Gate::new(scratch.dir.path());
+
+    let first = machine.stage("first", &plan);
+    let going = machine.start("first", &["--yes"], &[gate.hold_at(BEFORE_THE_CHANGE)]);
+    let held = gate.held();
+
+    let second = machine.stage("second", &plan);
+    let refused = machine.run("second", &["--yes"]);
+
+    assert_eq!(refused.code, Some(2), "{refused}");
+    let ended = refused.events_named("RunEnded")[0];
+    assert_eq!(
+        ended["Failed"]["error"]["kind"], "ApplyInFlight",
+        "{refused}"
+    );
+    assert!(!second.exists(), "{refused}");
+    assert_eq!(holds(&first), ["begun", "project", "secrets"]);
+
+    drop(held);
+    let (code, stdout, stderr) = wait_for(going);
+    assert_eq!(code, Some(0), "{stdout}\n{stderr}");
+    assert_eq!(holds(&machine.runs()), Vec::<String>::new());
 }

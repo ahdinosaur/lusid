@@ -22,6 +22,7 @@ use lusid_tree::Tree;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, BufReader};
 
 use super::{TuiError, kind_word, placed};
+use crate::worker::WorkerFailure;
 
 /// Drive plain-log mode. Same signature shape as [`super::tui`]: reads the
 /// worker's stream from `stdout`, raw stderr lines from `stderr`, races the
@@ -162,14 +163,9 @@ where
                     }
                     Ok(None) => {
                         stdout_done = true;
+                        // What a stream with no final event means waits on
+                        // how its worker ended, below.
                         stream_end = reader.end();
-                        // What a record with no final event means waits on
-                        // how the worker that read it ended, below.
-                        if let Err(refusal) = &stream_end
-                            && stream_of == StreamOf::LiveRun
-                        {
-                            say(refusal_line(refusal))?;
-                        }
                     }
                     Err(err) => return Err(err.into()),
                 }
@@ -189,6 +185,12 @@ where
         }
     }
 
+    if stream_of == StreamOf::LiveRun
+        && let Some(outcome) = &outcome
+        && let Some(line) = cut_stream_line(&stream_end, outcome)
+    {
+        say(line)?;
+    }
     // The worker's own failure comes first: it holds the exit code, and a
     // worker that failed is why its stream has no final event.
     match (outcome, stream_end, stream_of) {
@@ -619,6 +621,24 @@ pub(crate) fn listed_ending(run: &ListedRun) -> String {
 /// worker could not write one, as when it is killed.
 fn refusal_line(refusal: &StreamError) -> String {
     format!("run failed: {refusal}")
+}
+
+/// The log's line for a live run's stream that came to its end as
+/// `stream_end` says, where its worker ended as `outcome` says: the line
+/// of a failed run for a stream the reader refuses at its end, and `None`
+/// for a whole stream.
+///
+/// `None` too where the worker's end was not reported
+/// ([`WorkerFailure::NoStatus`]): the session to the run's machine closed,
+/// which cuts the stream of a run that goes on. That run did not fail, and
+/// whoever started it says that it was left.
+fn cut_stream_line(
+    stream_end: &Result<(), StreamError>,
+    outcome: &Result<(), TuiError>,
+) -> Option<String> {
+    let refusal = stream_end.as_ref().err()?;
+    let end_not_reported = matches!(outcome, Err(TuiError::Worker(WorkerFailure::NoStatus)));
+    (!end_not_reported).then(|| refusal_line(refusal))
 }
 
 /// Maximum length of an operation-output line in the plain-mode digest.
@@ -1424,6 +1444,25 @@ mod tests {
                 "run failed (probe): file:/a FilePresent(/a): no such program",
             ]
         );
+    }
+
+    /// A stream cut by its session's close is no failed run: the run is
+    /// its worker's, and goes on. One whose worker was seen to end is.
+    #[test]
+    fn a_stream_cut_with_no_word_of_its_worker_s_end_is_not_called_a_failed_run() {
+        let cut = Err(StreamError::NoFinalEvent);
+        let failed = "run failed: the worker's stream ended with no final event";
+
+        let not_reported = Err(TuiError::Worker(WorkerFailure::NoStatus));
+        assert_eq!(cut_stream_line(&cut, &not_reported), None);
+
+        // A worker that exited, cleanly or not, was seen to end.
+        let exited = Err(TuiError::Worker(WorkerFailure::Exited { code: 101 }));
+        assert_eq!(cut_stream_line(&cut, &exited).as_deref(), Some(failed));
+        assert_eq!(cut_stream_line(&cut, &Ok(())).as_deref(), Some(failed));
+        // A whole stream has no such line, however its worker ended.
+        assert_eq!(cut_stream_line(&Ok(()), &not_reported), None);
+        assert_eq!(cut_stream_line(&Ok(()), &Ok(())), None);
     }
 
     /// A stream the reader refuses is a failed run: the renderer says so

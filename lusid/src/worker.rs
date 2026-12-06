@@ -23,7 +23,9 @@ pub enum WorkerFailure {
     /// with no exit status: the connection was lost, or the server saw a
     /// signal end the worker, which it reports in a message of its own
     /// (`exit-signal`, RFC 4254, section 6.10) that `lusid-ssh` does not
-    /// read.
+    /// read. Such a close says nothing of a worker that owns its run, so
+    /// where `lusid` watches that run it has left it, and says so in
+    /// place of this failure (`left_or` in the crate root).
     #[error("lusid-apply ended with no exit status")]
     NoStatus,
 }

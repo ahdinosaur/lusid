@@ -119,8 +119,7 @@ struct Server {
 
     /// Held for the length of a worker's run, so that the session runs one
     /// at a time. A client may call two tools at once, and two runs would
-    /// write the same files: the worker in the cache here, and what a
-    /// remote run stages on its machine.
+    /// write the same file: the worker in the cache here.
     one_run: Mutex<()>,
 }
 
@@ -717,18 +716,19 @@ impl Server {
             On this machine, the run writes lusid's worker into lusid's cache directory here. \
             In the dev VM, it boots the machine's VM where it is not running, \
             as `lusid preview <machine> --dev` does, \
-            and copies into it the worker, the plan directory, \
-            what the plan reads of the project outside that directory, \
-            and the plan's secrets where it has any, which stay there. \
+            and copies into it the worker, and into a directory of the run's own \
+            the plan directory, what the plan reads of the project outside that directory, \
+            and the plan's secrets where it has any. \
             The secrets go with the VM's own key, which reads them. \
+            The run removes its directory at its end, and the worker stays. \
             A VM that does not exist yet is made first, from a cloud image lusid downloads, \
             and the VM is left running. \
             Over SSH, it connects to the machine and stages lusid's own files \
             under /var/lib/lusid there, with sudo for a user other than root: \
-            the worker, the plan directory, what the plan reads of the project \
-            outside that directory, and the plan's secrets where it has any. \
-            The secrets are cleared afterwards, and the worker and what was staged \
-            of the project stay. \
+            the worker, and in a directory of the run's own the plan directory, \
+            what the plan reads of the project outside that directory, \
+            and the plan's secrets where it has any. \
+            The run removes its directory at its end, and the worker stays. \
             A host key seen for the first time is added to ~/.ssh/known_hosts here. \
             A plan error is a tool error that holds the plan file, the line and the column \
             where the error has a place in the file, and the message. \
@@ -809,18 +809,19 @@ impl Server {
             On this machine, the run writes lusid's worker into lusid's cache directory here. \
             In the dev VM, it boots the machine's VM where it is not running, \
             as `lusid preview <machine> --dev` does, \
-            and copies into it the worker, the plan directory, \
-            what the plan reads of the project outside that directory, \
-            and the plan's secrets where it has any, which stay there. \
+            and copies into it the worker, and into a directory of the run's own \
+            the plan directory, what the plan reads of the project outside that directory, \
+            and the plan's secrets where it has any. \
             The secrets go with the VM's own key, which reads them. \
+            The run removes its directory at its end, and the worker stays. \
             A VM that does not exist yet is made first, from a cloud image lusid downloads, \
             and the VM is left running. \
             Over SSH, it connects to the machine and stages lusid's own files \
             under /var/lib/lusid there, with sudo for a user other than root: \
-            the worker, the plan directory, what the plan reads of the project \
-            outside that directory, and the plan's secrets where it has any. \
-            The secrets are cleared afterwards, and the worker and what was staged \
-            of the project stay. \
+            the worker, and in a directory of the run's own the plan directory, \
+            what the plan reads of the project outside that directory, \
+            and the plan's secrets where it has any. \
+            The run removes its directory at its end, and the worker stays. \
             A host key seen for the first time is added to ~/.ssh/known_hosts here. \
             A file's diff holds the text the file has on the machine and the text the plan \
             would write. A file whose contents are a secret is shown by its length and its hash. \

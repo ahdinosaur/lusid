@@ -83,7 +83,7 @@ A preview applies nothing, so a probe must write nothing a plan manages. One pro
   - A fresh preview gives a change set that fits what is there now.
 - **A change set of a selection.** It approves the part of the plan its names cover. The worker works that part out again, from the names and the plan as it is now, and the run covers it and no other atom. Where it is not exactly the atoms the change set answers for, or a name names nothing now, the change set is of another plan.
 - **What is refused.** A file that cannot be read, one that is no change set, one whose digest is not that of what it holds, and a change set of another plan: one that does not answer for exactly the atoms it covers, the plan's or its selection's, each declared by the same items, or that holds handlers the plan does not declare so. Each ends the run as failed with the kind `ChangeSet`, once the tree of atoms is built and before any probe, and the worker exits 3.
-- **What a refusal calls it.** The file at `--change-set`, or with `--change-set-name <name>` that name. `lusid` stages a copy of the change set for the worker and clears it once the worker has ended, so it gives a name the person knows the change set by: the file they handed over, which is still there, or for the change set of the preview that `lusid apply` shows on a terminal, which no file holds, `the preview shown before this apply`. Where the worker's own file cannot be read, the message holds that file's path beside the name.
+- **What a refusal calls it.** The file at `--change-set`, or with `--change-set-name <name>` that name. `lusid` stages a copy of the change set for the worker, which is gone once the run has ended, so it gives a name the person knows the change set by: the file they handed over, which is still there, or for the change set of the preview that `lusid apply` shows on a terminal, which no file holds, `the preview shown before this apply`. Where the worker's own file cannot be read, the message holds that file's path beside the name.
 - **Beside other flags.** `--change-set` is refused beside `--yes`, which would approve what the change set does not hold, beside `--select`, since it holds a selection of its own, and beside `--preview` and `--parse-only`. `--watched` and `--change-set-name` are each refused without `--change-set`.
 
 A plan that was edited after its preview and still holds the same atoms is told from a machine that changed only where an item gained an `on_change`, which fires handlers the change set does not hold. An atom whose wanted state changed would change another way than was approved, as it would on a machine that changed.
@@ -160,14 +160,29 @@ The worker owns its run. Whoever reads its stdout only watches: a watcher may go
 - **Where the lines go.** `emit` writes each line to the record, then to stdout. With `--carry-on`, a stdout that fails is a watcher that has gone, and no failure: the run says so once in its log, writes no later line to stdout, and goes on with its record alone. So the record ends with the final event. Without the flag the run ends at the first line stdout does not take, as failed.
 - **Its log.** The worker's stderr is the watcher's too. Once nobody reads it, what the worker logs is lost, and no log line fails the run.
 - **An ask.** A run that asks reads its answer from stdin. A stdin that has closed is a no, so a run whose watcher went ends as aborted at its next ask.
-- **What starts it.** `lusid`, by its local way: the worker is a child of `lusid`, started in `lusid`'s own process group with `--carry-on`, so it can make its session ([`lusid`](../lusid/README.md#a-run-outlives-lusid)). The dev and the remote way do not give the flag, so their runs end with their session.
-- **In flight.** A run holds a lock on its record, `flock`'s, from the record's first moment to the end of its process (`src/record.rs`). A record whose lock is held is a run in flight. One with no final event and no lock is a run that did not end: its worker was killed, or could not write its record to the end. Nothing is written to mark a run, so a killed run leaves no mark to clear.
+- **What starts it.** `lusid`, by every way in, with `--carry-on` ([`lusid`](../lusid/README.md#a-run-outlives-lusid)). By its local way the worker is a child of `lusid`, started in `lusid`'s own process group, so it can make its session. By the dev and the remote way it is started over SSH, and goes on when that session closes: its stdout then takes no line, which is a watcher that has gone.
+- **What was staged for it.** A run that outlives whoever staged its files gives them back itself: see [What was staged for a run](#what-was-staged-for-a-run).
+- **In flight.** A run holds a lock on its record, `flock`'s, from the record's first moment to the end of its process (`src/record.rs`). A record whose lock is held is a run in flight. One with no final event and no lock is a run that did not end: its worker was killed, or could not write its record to the end. Nothing is written to mark a run in flight, so a killed run leaves no such mark to clear.
 - **How a run ended, with no exit to read.** A reader that did not start the worker reads the record alone: the final event, and where there is none, whether the record is held. The worker's exit code says nothing the final event does not, since `run_ending` and `exit_code` are two readings of one error. A listing has both, as `ended` and `in_flight`.
 - **Attaching to one.** A front end attaches by following the run's record, with the reading mode's `--show-run <run> --follow`: see [The record](#the-record), "Reading them". It reads, and holds no lock of the run's: any number attach at once, each may leave and attach again, and none changes the run. Its first read is under the lock a run begins under, shared, for that instant, as a listing's is, so a run that begins just then waits that long.
 - **One apply at a time.** An apply does not begin while an apply is in flight on the machine as the same user. It is refused before anything of the plan is read, as one whose record cannot be begun: exit 2, a final event of the kind `ApplyInFlight`, which holds the name of the run in flight under `run`, and no record of its own. The machine is busy and not broken, so a caller can wait for that run or follow it. A preview and a parse begin beside an apply, and an apply beside them.
 - **Stopping one.** A signal to the worker's process ends the run where it stands, with no final event. Nothing that the run changed is put back, and an operation it had started may run on to its own end.
 - **A program that reads the terminal.** A run that carries on has none, so a program in it that opens the terminal fails at once, by its own error, as `cat: /dev/tty: No such device or address`, and the run ends as failed, with a final event. So does a `sudo` that wants a password: a `sudo -n` finds no time stamp that a `sudo -v` made on a terminal. So an operation asks nothing on a terminal.
 - **One run begins at a time.** A run begins under the lock of `begin.lock` in the records' directory: it names its record, takes the record's lock and drops the older records there. A listing takes the same lock, shared, to read which runs are in flight (`listing_lock`). So no reader that takes it sees a record its run does not yet hold.
+
+### What was staged for a run
+
+The dev and the remote way of `lusid` stage what one run reads in a directory of that run's own: its copy of the project, its secrets and its change set. The run may outlive the `lusid` that staged them, so the worker gives the directory back itself (`src/staged.rs`).
+
+- **Being told.** `--staged <dir>` names the directory. The worker takes it before it begins its record or reads anything of the plan.
+- **Held at the take.** The check of the path is made once, as the worker takes the directory. The stage is its owner's to change after that, and over SSH that owner may run the worker as root already.
+- **Which directory.** One of the stage beside the worker's own file: `stage/runs/<one name>` in the directory the worker's file is in, as the system says where that file is, and never as the command line does (`staged_for`). `lusid` builds the path it stages into with the same function.
+- **A path that is not one.** The worker may run as root, and a path on its command line is no reason to trust the path. A `--staged` that is no such directory is refused before anything is removed: exit 2 and no stream, as on a command line that does not read. That is a path outside the stage, the stage itself, a path under a run's directory, one whose last part is `..`, one that is not there, a link, and any path where `stage` or `runs` is itself a link.
+- **At the run's end.** The worker removes the directory, with all that is in it, once the final event is written, however the run ended: succeeded, failed, stopped as not as approved, aborted, needing approval, or refused beside an apply in flight. A command line the worker refuses after it took the directory gives it back too. A removal that fails is logged, and changes nothing of how the run ended.
+- **In flight.** The worker holds a lock on the directory, `flock`'s, to the end of its process, and writes a file `begun` in it as it takes the lock: a worker began here. Nothing else marks a run.
+- **A killed run.** A run that is killed outright, or panics, gives nothing back: its directory is left, with `begun` in it and no lock. A run that begins with `--staged` removes each such directory of the stage, before it begins its record (`Staged::clear_left`). It leaves a directory whose lock is held, a run in flight, and one with no `begun`, which a start may still be staging for a worker that has not begun. So a start takes nothing from a run in flight or from one about to begin.
+- **A start that never got to its worker** leaves a directory with no `begun`, which no run removes. `lusid` removes it itself where its start fails. So one is left by a `lusid` that was ended in the middle of a start, and by a worker that was refused before it took the directory, as one told to carry on that cannot leave its terminal.
+- **Without the flag** the worker removes nothing: a run on the machine `lusid` runs on reads the project where it stands.
 
 ### The hold
 
@@ -221,20 +236,21 @@ A record is not synced to the disk as it is written.
 
 ```
 lusid-apply --root <path> --plan <path.lusid> [--params '{"k":"v"}'] [--log info]
-             [--carry-on] [--yes] [--select <name>]...
+             [--carry-on] [--staged <dir>] [--yes] [--select <name>]...
 lusid-apply --root <path> --plan <path.lusid> [--params '{"k":"v"}'] [--log info]
-             [--carry-on] --parse-only
+             [--carry-on] [--staged <dir>] --parse-only
 lusid-apply --root <path> --plan <path.lusid> [--params '{"k":"v"}'] [--log info]
-             [--carry-on] --preview [--select <name>]...
+             [--carry-on] [--staged <dir>] --preview [--select <name>]...
 lusid-apply --root <path> --plan <path.lusid> [--params '{"k":"v"}'] [--log info]
-             [--carry-on] --change-set <file> [--change-set-name <name>] [--watched]
+             [--carry-on] [--staged <dir>] --change-set <file> [--change-set-name <name>]
+             [--watched]
 lusid-apply [--log info] --list-runs
 lusid-apply [--log info] --show-run <run> [--from <seq>] [--follow]
 ```
 
 An apply asks before each epoch that has something to do, and `--yes` answers each ask itself. `--parse-only` stops once the plan is a tree of atoms in epochs, and probes nothing. `--preview` probes every atom and changes nothing, and is refused beside either of the other two. `--change-set` applies exactly the change set a preview gave, and is refused beside each of the other three. It asks nothing, but for a change the preview could not know where `--watched` says someone is there to answer. `--select` has an apply or a preview cover a part of the plan, and is refused beside `--parse-only` and `--change-set`.
 
-`--carry-on` has any run go to its end when stdout stops taking its lines: see [A run outlives its watcher](#a-run-outlives-its-watcher).
+`--carry-on` has any run go to its end when stdout stops taking its lines: see [A run outlives its watcher](#a-run-outlives-its-watcher). `--staged` names the directory that was staged for the run alone, which the run removes at its end: see [What was staged for a run](#what-was-staged-for-a-run). A path that is no run's directory in the stage beside the worker is refused, with exit 2 and no stream.
 
 `--root` is the project's directory as this machine holds it, and `--plan` is a plan file in it. A `--plan` that lies outside the root is refused as a command line that does not read: with exit 2 and no stream.
 

@@ -1,14 +1,12 @@
-//! Leaving a run in flight. A run on this machine is its worker's own: it
+//! Leaving a run in flight. A run is its worker's own, by every way in: it
 //! goes to its end whatever becomes of the `lusid` that started it, which
 //! only watches. So where `lusid` goes before a run it watches has ended,
 //! it says which run it leaves, and exits with a code of its own.
 //!
-//! `lusid` leaves a run three ways: a signal ends it, the operator leaves
-//! the terminal UI, or the program that reads `--json` goes away. Each
-//! ends in a [`LeftRun`].
-//!
-//! Only a run by the local way is one `lusid` leaves so: a run in a dev VM
-//! or over SSH ends when its session does.
+//! `lusid` leaves a run four ways: a signal ends it, the operator leaves
+//! the terminal UI, the program that reads `--json` goes away, or the
+//! session to the run's machine closes with no word of the worker's end.
+//! Each ends in a [`LeftRun`].
 
 use std::{
     fmt,
@@ -40,20 +38,24 @@ pub(crate) const EXIT_LEFT_RUN: i32 = 6;
 /// `lusid` leaves on a signal is printed on the operator's own screen.
 pub(crate) static TERMINAL_TAKEN: AtomicBool = AtomicBool::new(false);
 
-/// A run on this machine that this process watches: what it says of the
-/// run it leaves.
+/// A run that this process watches: what it says of the run it leaves.
 #[derive(Debug)]
 pub(crate) struct Watched {
     /// The machine the run is of, by its id in `lusid.toml`.
     pub machine_id: String,
+
+    /// Whether the run is in the machine's dev VM.
+    dev: bool,
 
     /// The run's name, once the worker's stream has said it. Set only
     /// through [`said_its_name`](Self::said_its_name), which wakes a wait
     /// on it.
     run: OnceLock<RunName>,
 
-    /// The worker's process, once it is started.
-    pub process: OnceLock<u32>,
+    /// Set once the worker is started, through
+    /// [`started`](Self::started): its process on this machine, and `None`
+    /// for a worker on another machine.
+    worker: OnceLock<Option<u32>>,
 
     /// The file this process staged the run's change set as. The worker
     /// reads it before it says its name.
@@ -68,15 +70,32 @@ pub(crate) struct Watched {
 }
 
 impl Watched {
+    /// A run of the machine `machine_id`, by the way in its entry gives.
     pub fn of(machine_id: &str) -> Arc<Self> {
+        Self::new(machine_id, false)
+    }
+
+    /// A run in the dev VM of the machine `machine_id`.
+    pub fn in_the_dev_vm_of(machine_id: &str) -> Arc<Self> {
+        Self::new(machine_id, true)
+    }
+
+    fn new(machine_id: &str, dev: bool) -> Arc<Self> {
         Arc::new(Self {
             machine_id: machine_id.to_owned(),
+            dev,
             run: OnceLock::new(),
-            process: OnceLock::new(),
+            worker: OnceLock::new(),
             staged_change_set: OnceLock::new(),
             worker_ended: AtomicBool::new(false),
             moved: Notify::new(),
         })
+    }
+
+    /// The worker was started, as `process` on this machine, or on another
+    /// machine.
+    pub fn started(&self, process: Option<u32>) {
+        let _ = self.worker.set(process);
     }
 
     /// The run said its name, `run`.
@@ -95,18 +114,18 @@ impl Watched {
     /// session of its own: it has said its name, which its worker does
     /// only after it made the session, or its worker was seen to end.
     ///
-    /// In that instant the worker is in `lusid`'s process group, so a
-    /// terminal's Ctrl-C or hangup reaches it too, and ends it before it
-    /// has begun anything. Which of the two came is known only once the
-    /// run has said its name or ended. A run whose worker's process is not
-    /// known yet is not waited on.
+    /// In that instant a worker on this machine is in `lusid`'s process
+    /// group, so a terminal's Ctrl-C or hangup reaches it too, and ends it
+    /// before it has begun anything. Which of the two came is known only
+    /// once the run has said its name or ended. A run whose worker is not
+    /// started yet is not waited on.
     pub async fn past_its_start(&self) {
         loop {
             let moved = self.moved.notified();
             tokio::pin!(moved);
             // Enabled before the check, so a wake between the two is kept.
             moved.as_mut().enable();
-            if self.process.get().is_none()
+            if self.worker.get().is_none()
                 || self.run.get().is_some()
                 || self.worker_ended.load(Ordering::Relaxed)
             {
@@ -120,7 +139,7 @@ impl Watched {
     /// worker was started, and was not seen to end. A screen that shows a
     /// run after its end watches a run that is over.
     pub fn in_flight(&self) -> bool {
-        self.process.get().is_some() && !self.worker_ended.load(Ordering::Relaxed)
+        self.worker.get().is_some() && !self.worker_ended.load(Ordering::Relaxed)
     }
 
     /// The staged change set, where the worker no longer reads it: the
@@ -138,9 +157,23 @@ impl Watched {
     pub fn left(&self, why: impl Into<String>) -> LeftRun {
         LeftRun {
             machine_id: self.machine_id.clone(),
+            dev: self.dev,
             run: self.run.get().cloned(),
-            process: self.process.get().copied(),
+            process: self.worker.get().copied().flatten(),
             why: why.into(),
+            unseen_end: false,
+        }
+    }
+
+    /// What `lusid` says of this run where the session to its machine
+    /// closed with no exit status of its worker. A lost connection closes
+    /// so, and the run goes on. So does a session whose worker a signal
+    /// ended, which the server reports in a message `lusid-ssh` does not
+    /// read: so the line claims neither.
+    pub fn lost(&self) -> LeftRun {
+        LeftRun {
+            unseen_end: true,
+            ..self.left("the session to its machine closed with no exit status of its worker")
         }
     }
 }
@@ -150,27 +183,43 @@ impl Watched {
 pub struct LeftRun {
     machine_id: String,
 
+    /// Whether the run is in the machine's dev VM.
+    dev: bool,
+
     /// `None` where `lusid` left before the worker's stream named the run.
     run: Option<RunName>,
 
+    /// The worker's process, where it is on this machine.
     process: Option<u32>,
 
     why: String,
+
+    /// Whether the worker may have ended unseen: its session closed with
+    /// no word of it.
+    unseen_end: bool,
 }
 
 impl fmt::Display for LeftRun {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self {
             machine_id,
+            dev,
             run,
             process,
             why,
+            unseen_end,
         } = self;
+        // The machine as `lusid runs` is handed it.
+        let machine = if *dev {
+            format!("{machine_id} --dev")
+        } else {
+            machine_id.clone()
+        };
         match run {
-            Some(run) => write!(f, "left the run {run} of {machine_id} in flight ({why})")?,
+            Some(run) => write!(f, "left the run {run} of {machine} in flight ({why})")?,
             None => write!(
                 f,
-                "left a run of {machine_id} in flight before it said its name ({why})"
+                "left a run of {machine} in flight before it said its name ({why})"
             )?,
         }
         match process {
@@ -178,11 +227,19 @@ impl fmt::Display for LeftRun {
                 f,
                 ": it goes on with nobody watching, as process {process}, and a signal to that process stops it"
             )?,
+            None if *unseen_end => write!(
+                f,
+                ": it goes on with nobody watching, unless a signal ended its worker"
+            )?,
             None => write!(f, ": it goes on with nobody watching")?,
         }
         match run {
-            Some(run) => write!(f, ". `lusid runs {machine_id} {run}` follows it."),
-            None => write!(f, ". `lusid runs {machine_id}` lists it."),
+            Some(run) if *unseen_end => write!(
+                f,
+                ". `lusid runs {machine} {run}` follows it, or says that it did not end."
+            ),
+            Some(run) => write!(f, ". `lusid runs {machine} {run}` follows it."),
+            None => write!(f, ". `lusid runs {machine}` lists it."),
         }
     }
 }
@@ -213,8 +270,8 @@ impl Drop for Watching {
 /// service manager end a program with, for the rest of its life. From then
 /// on one that comes while no watched run is in flight ends `lusid` with
 /// 128 plus the signal's number, where the signal itself ended it before.
-/// A command that starts no worker on this machine never gets here, and
-/// keeps the system's own way with them.
+/// A command that starts no worker's run never gets here, and keeps the
+/// system's own way with them.
 pub(crate) fn watch(run: Arc<Watched>) -> Watching {
     static TAKEN: Once = Once::new();
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -247,10 +304,10 @@ pub(crate) fn watch(run: Arc<Watched>) -> Watching {
 /// flight exit as the signal's own ending would read.
 ///
 /// A run that has not said its name is waited on first, until it has said
-/// it or its worker has ended ([`Watched::past_its_start`]): a terminal's
-/// signal in the instant before the worker has its session ends the
-/// worker too, and that run, which began nothing, is not one `lusid`
-/// leaves. The wait is on the worker's first two lines, which `lusid`
+/// it or its worker has ended ([`Watched::past_its_start`]): on this
+/// machine a terminal's signal in the instant before the worker has its
+/// session ends the worker too, and that run, which began nothing, is not
+/// one `lusid` leaves. The wait is on the worker's first two lines, which `lusid`
 /// reads as they come, and a second signal ends it: a run still unnamed
 /// then is said to be left before it said its name.
 async fn leave_on_a_signal(mut interrupt: Signal, mut hangup: Signal, mut terminate: Signal) {
@@ -464,7 +521,7 @@ mod tests {
         let watched = Watched::of("web");
         assert!(!watched.in_flight(), "no worker is started yet");
 
-        watched.process.set(4242).unwrap();
+        watched.started(Some(4242));
         assert!(watched.in_flight());
 
         watched.worker_ended.store(true, Ordering::Relaxed);
@@ -485,7 +542,7 @@ mod tests {
 
         let started = || {
             let watched = Watched::of("web");
-            watched.process.set(4242).unwrap();
+            watched.started(Some(4242));
             watched
         };
 
@@ -508,7 +565,7 @@ mod tests {
         let watched = Watched::of("web");
         let unnamed = watched.left("lusid was ended by SIGINT");
         watched.run.set(RUN.parse().unwrap()).unwrap();
-        watched.process.set(4242).unwrap();
+        watched.started(Some(4242));
         let named = watched.left("the terminal UI was left");
 
         assert_eq!(
@@ -523,6 +580,49 @@ mod tests {
             unnamed.to_string(),
             "left a run of web in flight before it said its name (lusid was ended by SIGINT): it \
              goes on with nobody watching. `lusid runs web` lists it."
+        );
+    }
+
+    #[test]
+    fn a_run_left_on_another_machine_or_in_a_dev_vm_names_no_process_and_how_to_follow_it_there() {
+        let remote = Watched::of("web");
+        remote.started(None);
+        remote.run.set(RUN.parse().unwrap()).unwrap();
+        assert!(remote.in_flight(), "its worker was started");
+        assert_eq!(
+            remote.left("the terminal UI was left").to_string(),
+            format!(
+                "left the run {RUN} of web in flight (the terminal UI was left): it goes on with \
+                 nobody watching. `lusid runs web {RUN}` follows it."
+            )
+        );
+
+        let dev = Watched::in_the_dev_vm_of("web");
+        dev.started(None);
+        let unnamed = dev.left("lusid was ended by SIGHUP");
+        dev.run.set(RUN.parse().unwrap()).unwrap();
+        assert_eq!(
+            dev.left("the terminal UI was left").to_string(),
+            format!(
+                "left the run {RUN} of web --dev in flight (the terminal UI was left): it goes \
+                 on with nobody watching. `lusid runs web --dev {RUN}` follows it."
+            )
+        );
+        assert_eq!(
+            unnamed.to_string(),
+            "left a run of web --dev in flight before it said its name (lusid was ended by \
+             SIGHUP): it goes on with nobody watching. `lusid runs web --dev` lists it."
+        );
+
+        // A session that closed with no word of the worker's end: the line
+        // claims neither that the run goes on nor that it has ended.
+        assert_eq!(
+            remote.lost().to_string(),
+            format!(
+                "left the run {RUN} of web in flight (the session to its machine closed with no \
+                 exit status of its worker): it goes on with nobody watching, unless a signal \
+                 ended its worker. `lusid runs web {RUN}` follows it, or says that it did not end."
+            )
         );
     }
 }

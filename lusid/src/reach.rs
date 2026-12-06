@@ -302,7 +302,10 @@ impl Job<'_> {
     /// the arguments that say where the worker's secrets are, which each
     /// way in gives its own. `change_set` is where the way staged the file
     /// of [`change_set_file`](Self::change_set_file), as the worker's
-    /// machine names it.
+    /// machine names it. `staged` is the directory the way staged for
+    /// this run alone, which holds all of those, and `None` for a way that
+    /// stages no such directory: the worker is told it as `--staged`, and
+    /// removes it at the run's end, since the way may be gone by then.
     ///
     /// An apply held to a change set that the way staged nowhere is
     /// refused: its worker would be started with no approval, and ask.
@@ -319,10 +322,11 @@ impl Job<'_> {
         project: &str,
         secrets: Vec<String>,
         change_set: Option<&str>,
+        staged: Option<&str>,
     ) -> Result<WorkerCommand, AppError> {
         if let Mode::Runs(read) = &self.mode {
             debug_assert!(
-                secrets.is_empty() && change_set.is_none(),
+                secrets.is_empty() && change_set.is_none() && staged.is_none(),
                 "a run's files were staged for a read of the records"
             );
             let mut args = vec!["--log".to_owned(), self.log.to_owned()];
@@ -396,12 +400,17 @@ impl Job<'_> {
             args.push("--params".to_owned());
             args.push(serde_json::to_string(params)?);
         }
+        if let Some(staged) = staged {
+            args.push("--staged".to_owned());
+            args.push(staged.to_owned());
+        }
         Ok(WorkerCommand::new(worker, args))
     }
 }
 
-/// The name a way in gives the file it stages an approved change set as,
-/// in the directory it stages lusid's own files in.
+/// The name a way in gives the file it stages an approved change set as:
+/// in the directory it stages for the one run, and for the local way after
+/// its process's id in lusid's cache.
 pub(crate) const CHANGE_SET_FILE: &str = "change-set.json";
 
 /// The arguments that point a worker at secrets staged for its machine
@@ -445,10 +454,11 @@ impl WorkerCommand {
         }
     }
 
-    /// The same command, with the worker told to carry its run on when
-    /// nobody reads its stdout any more: `--carry-on`. The local way gives
-    /// it, whose worker owns its run. A dev or a remote run ends with its
-    /// session, so neither does.
+    /// The same command, with the worker told that the run is its own:
+    /// `--carry-on`. It makes itself a session with no terminal, and
+    /// carries its run on when nobody reads its stdout any more. Every way
+    /// in gives it to the worker of a run, and none to a read of the
+    /// records.
     pub fn carrying_on(mut self) -> Self {
         self.args.push("--carry-on".to_owned());
         self
@@ -490,9 +500,13 @@ pub(crate) trait Way {
     /// before any worker starts.
     async fn start(&mut self) -> Result<Worker, AppError>;
 
-    /// Give back what the way took for this run: what it staged for this
-    /// run alone, and its session. It cannot fail the run, so it logs what
-    /// goes wrong.
+    /// Give back what the way took for this run and the run does not give
+    /// back itself: its session, and for the local way the change set it
+    /// staged. It cannot fail the run, so it logs what goes wrong.
+    ///
+    /// What the dev and the remote way staged for the run is the run's to
+    /// give back: its worker removes it at the run's end, which may come
+    /// after `lusid` has gone.
     async fn give_back(&mut self);
 }
 
@@ -505,10 +519,10 @@ pub(crate) trait Way {
 /// Every command and every MCP tool that runs a worker starts it here.
 ///
 /// TODO(cc): a `start` that fails gives nothing back, so its session stays
-/// open and what it had staged stays on the machine: a remote run's secrets
-/// until the next run clears them, and a change set until a later run
-/// stages one over it, or for good where the local way named the file for
-/// its process.
+/// open, and the change set the local way staged stays in lusid's cache,
+/// named for its process. The dev and the remote way remove the directory
+/// they staged for the run themselves where their start fails, since no
+/// worker began that would.
 pub(crate) async fn run_worker<W, Out>(
     mut way: W,
     label: &str,
@@ -539,7 +553,7 @@ where
 }
 
 /// Start the worker `command` names as a child of this process, on this
-/// machine, in this process's group. A worker that runs a plan is given
+/// machine, in this process's group. A worker that runs a plan was given
 /// `--carry-on`, and makes itself a session of its own as it starts, so a
 /// signal a terminal sends to `lusid`'s group reaches it only in the
 /// instant before that ([`leave`](crate::leave)). A read of the records
@@ -640,8 +654,8 @@ pub(crate) mod stand_in {
     use super::*;
 
     /// What a stand-in session was asked for, in order, each step a line:
-    /// `run <command>`, `put <what> at <where>`, `start <command line>`,
-    /// `the worker ended` and `close`. A test keeps a handle to it, since
+    /// `run <command>`, `put <what> at <where>`, `put that failed at
+    /// <where>`, `start <command line>`, `the worker ended` and `close`. A test keeps a handle to it, since
     /// the session moves into the way under test.
     #[derive(Debug, Clone, Default)]
     pub(crate) struct Steps(Arc<Mutex<Vec<String>>>);
@@ -665,6 +679,7 @@ pub(crate) mod stand_in {
         stream: String,
         end: WorkerEnd,
         refuses: Option<&'static str>,
+        fails_puts_at: Option<&'static str>,
         disk: Option<PathBuf>,
     }
 
@@ -675,6 +690,7 @@ pub(crate) mod stand_in {
                 stream: stream.to_owned(),
                 end,
                 refuses: None,
+                fails_puts_at: None,
                 disk: None,
             }
         }
@@ -698,6 +714,14 @@ pub(crate) mod stand_in {
             self
         }
 
+        /// The same session, where a put at a place that holds `text`
+        /// fails, as an upload the machine does not take. It is recorded
+        /// as `put that failed at <where>`, and nothing is put.
+        pub fn failing_puts_at(mut self, text: &'static str) -> Self {
+            self.fails_puts_at = Some(text);
+            self
+        }
+
         pub fn steps(&self) -> Steps {
             self.steps.clone()
         }
@@ -715,6 +739,14 @@ pub(crate) mod stand_in {
         }
 
         async fn put(&mut self, volume: SshVolume) -> Result<(), AppError> {
+            let (SshVolume::DirPath { remote, .. }
+            | SshVolume::FilePath { remote, .. }
+            | SshVolume::FileBytes { remote, .. }) = &volume;
+            if self.fails_puts_at.is_some_and(|text| remote.contains(text)) {
+                self.steps.push(format!("put that failed at {remote}"));
+                let refused = std::io::Error::other("the stand-in machine took no upload");
+                return Err(AppError::Ssh(lusid_ssh::SshSyncError::Io(refused).into()));
+            }
             if let (
                 Some(disk),
                 SshVolume::DirPath { local, remote } | SshVolume::FilePath { local, remote },

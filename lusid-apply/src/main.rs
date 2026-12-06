@@ -42,6 +42,12 @@
 //! stdout stops taking its lines, and exits as it ended. Its log has no
 //! reader then, and what it would have written there is lost.
 //!
+//! A run started with `--staged` was staged a directory of its own, which
+//! it removes at its end, however it ended: a way in that stages for a run
+//! may be gone by then. The directory is one of the stage beside this
+//! worker's own file, and a `--staged` that names any other path exits `2`
+//! with no stream, and removes nothing.
+//!
 //! `--list-runs` and `--show-run` read the records of this machine's runs
 //! and run no plan: stdout is then the listing, or the record's lines, and
 //! no stream of the start's own. `--show-run` takes `--from`, the line to
@@ -58,14 +64,14 @@ use tracing::{debug, error};
 use tracing_subscriber::{EnvFilter, fmt};
 
 use lusid_apply::{
-    ApplyOptions, Approval, Hold, Mode, Read, ReadError, apply, exit_code, own_session,
+    ApplyOptions, Approval, Hold, Mode, Read, ReadError, Staged, apply, exit_code, own_session,
     plan_in_project, read_records,
 };
 use lusid_apply_stdio::RunName;
 
 /// Every argument that says something of a plan or of a run of one, which
 /// a read of the records takes none of.
-const OF_A_RUN: [&str; 14] = [
+const OF_A_RUN: [&str; 15] = [
     "root_path",
     "plan_path",
     "params_json",
@@ -80,6 +86,7 @@ const OF_A_RUN: [&str; 14] = [
     "change_set_name",
     "select",
     "carry_on",
+    "staged",
 ];
 
 #[derive(Parser, Debug)]
@@ -212,6 +219,18 @@ struct Cli {
     #[arg(long = "carry-on")]
     carry_on: bool,
 
+    /// The directory that was staged for this run alone, on this machine:
+    /// what the run reads of the project, its secrets and its change set.
+    /// The run removes it at its end, however it ended, since whoever
+    /// staged it may be gone by then. As the run begins it also removes
+    /// what was staged for a run that began and is no longer going.
+    ///
+    /// DIR is `stage/runs/<one name>` beside this worker's own file. Any
+    /// other path is refused, before anything is removed: the worker may
+    /// run as root, and removes nothing outside that stage.
+    #[arg(long = "staged", value_name = "DIR")]
+    staged: Option<PathBuf>,
+
     /// List the runs this machine keeps a record of, as the user this is
     /// run as, newest first, and run no plan. Stdout is one JSON document
     /// on one line: for each record the run's name, when it began, what it
@@ -286,7 +305,7 @@ async fn main() {
     }
     // A read of the records is no run: it takes nothing of a plan, and
     // writes no stream of its own.
-    let read = match cli.show_run {
+    let read = match cli.show_run.clone() {
         Some(run) => Some(Read::Show {
             run,
             from: cli.from.unwrap_or(0),
@@ -302,9 +321,37 @@ async fn main() {
         }
         return;
     }
+    // What was staged for this run is taken before anything of the run is
+    // begun, and given back on every way out from here. A path that is not
+    // the run's to remove ends the start as a command line that does not
+    // read: with no stream.
+    let staged = match cli.staged.as_deref().map(Staged::take) {
+        Some(Ok(staged)) => {
+            staged.clear_left();
+            Some(staged)
+        }
+        Some(Err(err)) => {
+            error!("{err}");
+            std::process::exit(2);
+        }
+        None => None,
+    };
+    let code = run(cli).await;
+    if let Some(staged) = staged {
+        staged.give_back();
+    }
+    if code != 0 {
+        std::process::exit(code);
+    }
+}
+
+/// Run the plan as `cli` says, to the run's end, and return the code the
+/// worker exits with. A command line the worker cannot use returns `2`,
+/// with no stream.
+async fn run(cli: Cli) -> i32 {
     let (Some(root_path), Some(plan_path)) = (cli.root_path, cli.plan_path) else {
         error!("--root and --plan are not given, and every run takes both");
-        std::process::exit(2);
+        return 2;
     };
 
     // `--watched` says what a run held to a change set does, and nothing
@@ -313,19 +360,19 @@ async fn main() {
     // stream.
     if cli.watched && cli.change_set.is_none() {
         error!("--watched is given without --change-set, which it takes");
-        std::process::exit(2);
+        return 2;
     }
     // So does `--change-set-name`, which names that change set.
     if cli.change_set_name.is_some() && cli.change_set.is_none() {
         error!("--change-set-name is given without --change-set, which it takes");
-        std::process::exit(2);
+        return 2;
     }
     // So is a `--plan` that lies outside the project at `--root`.
     let (root_path, plan_id) = match plan_in_project(&root_path, &plan_path) {
         Ok(found) => found,
         Err(err) => {
             error!("{err}");
-            std::process::exit(2);
+            return 2;
         }
     };
     // A test's hold, which nothing but the environment asks for. One that
@@ -336,13 +383,13 @@ async fn main() {
             Ok(hold) => Some(hold),
             Err(err) => {
                 error!("{err}");
-                std::process::exit(2);
+                return 2;
             }
         },
         Err(std::env::VarError::NotPresent) => None,
         Err(err) => {
             error!("{} cannot be read: {err}", Hold::VARIABLE);
-            std::process::exit(2);
+            return 2;
         }
     };
     let options = ApplyOptions {
@@ -375,9 +422,12 @@ async fn main() {
         },
     };
 
-    if let Err(err) = apply(options).await {
-        error!("{err}");
-        std::process::exit(exit_code(&err));
+    match apply(options).await {
+        Ok(()) => 0,
+        Err(err) => {
+            error!("{err}");
+            exit_code(&err)
+        }
     }
 }
 

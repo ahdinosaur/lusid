@@ -71,6 +71,7 @@ use crate::record::Record;
 pub use crate::record::{RECORDS_KEPT, RecordError};
 use crate::run::{Effect, Ending, Input, Probe, Run, Writes};
 pub use crate::session::{OwnSessionError, own_session};
+pub use crate::staged::{Staged, StagedError, staged_for};
 
 mod approval;
 mod check;
@@ -78,6 +79,7 @@ mod read;
 mod record;
 mod run;
 mod session;
+mod staged;
 
 /// Inputs for [`apply`]. `root_path` is the project's directory as this
 /// machine holds it, absolute and spelled one way; `plan_id` is the name of

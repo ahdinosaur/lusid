@@ -333,6 +333,106 @@ fn in_scratch(command: &mut Command, dir: &Path, stdout: Stdio) {
     }
 }
 
+/// A machine a way in staged a run on: the built worker as a file of its
+/// own in a scratch directory, with the stage beside it. The worker knows
+/// its stage by where its own file is, so a test of what a run was staged
+/// starts the worker from here.
+pub(crate) struct Machine {
+    /// The scratch directory, which a worker here keeps everything of its
+    /// own inside.
+    dir: PathBuf,
+}
+
+impl Machine {
+    /// The machine in `dir`, a directory a program can be run from
+    /// ([`Scratch::where_a_program_runs`]).
+    pub(crate) fn in_dir(dir: &Path) -> Self {
+        let built = Path::new(env!("CARGO_BIN_EXE_lusid-apply"));
+        let worker = dir.join("lusid-apply");
+        // A link where the two are on one file system, and else a copy.
+        if fs::hard_link(built, &worker).is_err() {
+            fs::copy(built, &worker).expect("copy the built worker");
+        }
+        fs::create_dir_all(dir.join("stage").join("runs")).expect("make the stage");
+        Self {
+            dir: dir.to_owned(),
+        }
+    }
+
+    /// The directory of the stage that holds one directory for each run.
+    pub(crate) fn runs(&self) -> PathBuf {
+        self.dir.join("stage").join("runs")
+    }
+
+    /// Stage a run under the name `start`, as a way in does: `plan` as the
+    /// plan file of a project in the run's own directory, and a secret
+    /// beside the project. Returns the run's directory.
+    pub(crate) fn stage(&self, start: &str, plan: &str) -> PathBuf {
+        let staged = self.runs().join(start);
+        fs::create_dir_all(staged.join("project")).expect("stage the project");
+        fs::write(staged.join("project").join("plan.lusid"), plan).expect("stage the plan file");
+        fs::create_dir_all(staged.join("secrets")).expect("stage the secrets");
+        fs::write(staged.join("secrets").join("api_token.age"), "sealed").expect("stage a secret");
+        staged
+    }
+
+    /// The worker of this machine, over the project staged for the run
+    /// `start` and told that `told` was staged for it, then `args`.
+    fn worker_told(&self, start: &str, told: &Path, args: &[&str]) -> Command {
+        let staged = self.runs().join(start);
+        let mut command = Command::new(self.dir.join("lusid-apply"));
+        in_scratch(&mut command, &self.dir, Stdio::piped());
+        command
+            .arg("--root")
+            .arg(staged.join("project"))
+            .arg("--plan")
+            .arg(staged.join("project").join("plan.lusid"))
+            .arg("--staged")
+            .arg(told)
+            .args(args);
+        command
+    }
+
+    /// The worker of this machine, over the project staged for the run
+    /// `start` and told that run's directory was staged for it, then
+    /// `args`.
+    fn worker_of(&self, start: &str, args: &[&str]) -> Command {
+        self.worker_told(start, &self.runs().join(start), args)
+    }
+
+    /// Run the worker over what was staged for the run `start`, with
+    /// `args` after it and its stdin closed, to its end. Panics as
+    /// [`run_worker`] does.
+    pub(crate) fn run(&self, start: &str, args: &[&str]) -> Run {
+        read_run(wait_on(self.worker_of(start, args), ""))
+    }
+
+    /// Start the worker as [`run`](Self::run) does, with `env` added to
+    /// its environment, and do not wait on it.
+    pub(crate) fn start(
+        &self,
+        start: &str,
+        args: &[&str],
+        env: &[(&str, String)],
+    ) -> std::process::Child {
+        let mut command = self.worker_of(start, args).into_std();
+        command.envs(env.iter().map(|(name, value)| (name, value)));
+        command.spawn().expect("start the lusid-apply binary")
+    }
+
+    /// Run this machine's worker over the plan file of the run `start`,
+    /// told that `told` was staged for it, a path it refuses: its exit
+    /// code and what it wrote to stdout and to stderr.
+    pub(crate) fn run_told(&self, start: &str, told: &Path) -> (Option<i32>, String, String) {
+        let output = wait_on(self.worker_told(start, told, &["--yes"]), "");
+        (
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    }
+}
+
 /// A gate a held run waits at: a FIFO in a scratch directory. A worker
 /// started with [`Gate::hold_at`] in its environment stops once it has
 /// written its first event of that name, and writes no line after it,

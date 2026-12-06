@@ -14,7 +14,7 @@ You name the machine by its id. An entry with no `remote` is the machine lusid r
 
 Use this for the machine in front of you - laptop dotfiles, dev workstation, the box you're SSH'd into for a one-off change.
 
-Once a run here has started it goes to its end, whatever becomes of lusid: Ctrl-C leaves it running, and so does a terminal that closes. lusid says which run it left, and [the reference](../reference/cli.md#a-run-on-this-machine-goes-on-without-lusid) says how to come back to it or stop it.
+Once a run here has started it goes to its end, whatever becomes of lusid: Ctrl-C leaves it running, and so does a terminal that closes. lusid says which run it left, and [the reference](../reference/cli.md#a-run-goes-on-without-lusid) says how to come back to it or stop it.
 
 ## Dev VM
 
@@ -33,6 +33,8 @@ lusid --config ./lusid.toml ssh my-server --dev
 ```
 
 This is the iteration loop: change your plan, `lusid apply my-server --dev`, see what happens, repeat - without touching real hardware.
+
+A run in the VM goes to its end whatever becomes of lusid, as a run on this machine does. Each run reads a copy of the project that lusid stages for it alone, and removes that copy at its end. So a `linked` file or directory, which points at its source, points at nothing once the run has ended: use `sourced` in a plan you rehearse here.
 
 ### Resources / prerequisites
 
@@ -58,6 +60,8 @@ lusid --config ./lusid.toml ssh my-server     # interactive shell
 ```
 
 An entry with a `remote` is reached over SSH from every machine, the one it declares included: its `hostname` is not read.
+
+Once a run over SSH has started it goes to its end when the SSH session closes, as when lusid is killed. A connection that is cut with no word, as when a laptop sleeps, closes the session only once the server gives the connection up, and a run that has much to write waits until then. lusid says which run it left where it can, and [the reference](../reference/cli.md#a-run-goes-on-without-lusid) says how to come back to it or stop it. What lusid stages for the run on the machine, its secrets among it, the run removes itself at its end.
 
 `remote` accepts:
 

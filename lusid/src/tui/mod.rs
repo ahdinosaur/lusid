@@ -394,6 +394,7 @@ where
                 let result = result.map_err(Into::into);
                 app.child_exited = true;
                 app.child_failed = result.is_err();
+                app.end_not_reported = end_not_reported(&result);
                 outcome = Some(result);
             }
 
@@ -719,6 +720,11 @@ struct TuiApp {
     /// The worker ended any way but cleanly. Set with `child_exited`.
     child_failed: bool,
 
+    /// The worker's end was not reported: the session to its machine
+    /// closed with no word of it ([`end_not_reported`]). Set with
+    /// `child_exited`.
+    end_not_reported: bool,
+
     /// This screen is of the preview `lusid apply` shows before it applies
     /// ([`preview_then_apply`]). Once such a preview has ended with
     /// something to change, the screen asks whether to apply its change
@@ -828,6 +834,7 @@ impl TuiApp {
             tree: TreePageState::new(),
             epochs: EpochsPageState::default(),
             child_exited: false,
+            end_not_reported: false,
             child_failed: false,
             asks_to_apply: false,
             approved: None,
@@ -2442,6 +2449,12 @@ fn status_summary(app: &TuiApp, outcome: Option<&Result<(), TuiError>>) -> (Stri
         }
         Some(RunEnding::Succeeded { .. }) | None => {}
     }
+    if view.ending.is_none() && outcome.is_some_and(end_not_reported) {
+        return (
+            SESSION_CLOSED.to_string(),
+            Style::default().fg(Color::Yellow),
+        );
+    }
     if let Some(Err(err)) = outcome {
         return (format!("process error: {err}"), failed);
     }
@@ -2514,6 +2527,17 @@ fn status_summary(app: &TuiApp, outcome: Option<&Result<(), TuiError>>) -> (Stri
             Style::default().fg(Color::DarkGray),
         )
     }
+}
+
+/// What the screen says of a run whose stream was cut by its session's
+/// close, with no final event: the run is its worker's, and did not fail.
+const SESSION_CLOSED: &str = "session closed: the run goes on unless a signal ended its worker";
+
+/// Whether `outcome` is a worker whose end was not reported: the session to
+/// its machine closed with no exit status, as a lost connection does. A
+/// run that carries on goes on then, so its screen shows no failure.
+fn end_not_reported(outcome: &Result<(), TuiError>) -> bool {
+    matches!(outcome, Err(TuiError::Worker(WorkerFailure::NoStatus)))
 }
 
 /// Whether the run said that it is a preview, which probes every atom and
@@ -4307,6 +4331,11 @@ fn run_failure(app: &TuiApp) -> Option<(String, String)> {
             | RunEnding::Aborted { .. }
             | RunEnding::NeedsApproval { .. },
         ) => None,
+        // No failure of the run's, and still the reason the page's
+        // content will not come.
+        None if app.stream_ended && app.end_not_reported => {
+            Some(("session closed".to_string(), SESSION_CLOSED.to_string()))
+        }
         None if app.stream_ended => {
             Some(("failed".to_string(), StreamError::NoFinalEvent.to_string()))
         }
@@ -7211,6 +7240,35 @@ mod tests {
             "failed: the worker's stream ended with no final event"
         );
         assert_eq!(style.fg, Some(Color::Red));
+    }
+
+    /// A stream cut by its session's close, with no word of the worker's
+    /// end, is a run that goes on: the screen calls it no failure.
+    #[test]
+    fn status_shows_a_stream_cut_by_its_session_s_close_as_a_closed_session_and_not_as_failed() {
+        let mut app = TuiApp::new("test".into());
+        let _ = app.end_stream();
+        let outcome = Err(TuiError::Worker(WorkerFailure::NoStatus));
+        app.child_exited = true;
+        app.end_not_reported = end_not_reported(&outcome);
+
+        let (status, style) = status_summary(&app, Some(&outcome));
+        assert_eq!(status, SESSION_CLOSED);
+        assert_eq!(style.fg, Some(Color::Yellow));
+        let (title, text) = run_failure(&app).expect("the page says why nothing comes");
+        assert_eq!(
+            (title.as_str(), text.as_str()),
+            ("session closed", SESSION_CLOSED)
+        );
+
+        // A worker that was seen to end is a failed run.
+        let exited = Err(TuiError::Worker(WorkerFailure::Exited { code: 101 }));
+        assert!(!end_not_reported(&exited));
+        assert!(
+            status_summary(&app, Some(&exited))
+                .0
+                .starts_with("process error: ")
+        );
     }
 
     /// A run that succeeded and whose worker then ended badly is no clean
