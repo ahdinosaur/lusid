@@ -90,12 +90,12 @@ fn file_source(project: &ScratchProject) -> String {
 }
 
 /// What the preview shows for the write of [`file_plan`]'s file with
-/// `contents`, where no file is at the target.
+/// `contents`, where no file is at the target. The source is shown by its
+/// name, its place in the project, where the plan file is `plan.lusid`.
 fn new_file_text(project: &ScratchProject, contents: &str) -> String {
     let mut text = format!(
-        "path: {}\nsource: host path {}\n\n(no file)\n---\n",
+        "path: {}\nsource: host path hello.txt\n\n(no file)\n---\n",
         project.target().display(),
-        file_source(project)
     );
     for line in contents.lines() {
         text.push_str(&format!("+ {line}\n"));

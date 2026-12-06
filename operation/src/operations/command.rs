@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use lusid_cmd::{Command as RunCommand, CommandError as RunCommandError};
 use lusid_ctx::Context;
-use lusid_params::{ParseError, ParseParams, StructFields};
+use lusid_params::{ParamsContext, ParseError, ParseParams, StructFields};
 use rimu::{Spanned, Value};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, fmt::Display, pin::Pin, str::FromStr};
@@ -34,8 +34,11 @@ pub struct CommandOperation {
 }
 
 impl ParseParams for CommandOperation {
-    fn parse_params(value: Spanned<Value>) -> Result<Self, Spanned<ParseError>> {
-        let mut fields = StructFields::new(value)?;
+    fn parse_params(
+        value: Spanned<Value>,
+        ctx: &ParamsContext,
+    ) -> Result<Self, Spanned<ParseError>> {
+        let mut fields = StructFields::new(value, ctx)?;
         let command = fields.required_string("command")?;
         let executor = fields
             .optional("executor", parse_executor)?

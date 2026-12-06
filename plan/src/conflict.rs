@@ -101,6 +101,7 @@ mod tests {
     use std::path::PathBuf;
 
     use lusid_operation::operations::file::{FileMode, FilePath};
+    use lusid_params::SourceName;
     use lusid_resource::{apt::AptResource, file::FileResource};
 
     use super::*;
@@ -132,7 +133,7 @@ mod tests {
 
     fn sourced(source: &str) -> Resource {
         Resource::File(FileResource::Sourced {
-            source: FilePath::new(source),
+            source: SourceName::Outside(source.into()),
             path: FilePath::new("/etc/motd"),
             is_secret: false,
             sudo: false,

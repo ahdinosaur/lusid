@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use lusid_cmd::{Command, CommandError};
 use lusid_ctx::Context;
-use lusid_params::{ParseError, ParseParams, StructFields, parse_string};
+use lusid_params::{ParamsContext, ParseError, ParseParams, StructFields, parse_string};
 use rimu::{Spanned, Value};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, fmt::Display, pin::Pin};
@@ -73,8 +73,11 @@ pub fn parse_unit_name(value: Spanned<Value>) -> Result<String, Spanned<ParseErr
 }
 
 impl ParseParams for SystemdOperation {
-    fn parse_params(value: Spanned<Value>) -> Result<Self, Spanned<ParseError>> {
-        let mut fields = StructFields::new(value)?;
+    fn parse_params(
+        value: Spanned<Value>,
+        ctx: &ParamsContext,
+    ) -> Result<Self, Spanned<ParseError>> {
+        let mut fields = StructFields::new(value, ctx)?;
         let action = fields.take_discriminator(
             "action",
             &["enable", "disable", "start", "stop", "restart", "reload"],

@@ -256,11 +256,13 @@ pub(crate) fn written_keys<R: crate::ResourceType>(params: R::Params) -> Vec<Str
 /// For each atom `one` expands into whose key an atom of `other` has too,
 /// in the order `one` makes them: the written key, then `agrees` where the
 /// two atoms are equal and `differs` where they are not. Both items are
-/// declared at `web/item`, and the secrets directory is `/plan/secrets`.
+/// declared at `web/item`, in the project at `/plan`, whose secrets
+/// directory is `/plan/secrets`.
 #[cfg(test)]
 pub(crate) fn agreement(one: crate::ResourceParams, other: crate::ResourceParams) -> Vec<String> {
     let atoms = |params: crate::ResourceParams| -> Vec<(AtomKey, crate::Resource)> {
-        leaves(params.resources(std::path::Path::new("/plan/secrets")))
+        let root = std::path::Path::new("/plan");
+        leaves(params.resources(root, &root.join("secrets")))
             .into_iter()
             .map(|atom| (atom.key(&"web/item"), atom))
             .collect()

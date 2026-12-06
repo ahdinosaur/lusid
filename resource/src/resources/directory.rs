@@ -1,4 +1,5 @@
 use std::fmt::{self, Display};
+use std::path::Path;
 
 use async_trait::async_trait;
 use lusid_causality::{CausalityMeta, CausalityTree};
@@ -12,7 +13,8 @@ use lusid_operation::{
     },
 };
 use lusid_params::{
-    DeclaredParams, Kind, Param, ParseError, Shape, StructFields, parse_list, parse_string,
+    DeclaredParams, Kind, Param, ParseError, Shape, SourceName, StructFields, parse_list,
+    parse_string,
 };
 use rimu::{Span, Spanned, Value};
 use serde::{Deserialize, Serialize};
@@ -31,7 +33,7 @@ pub enum DirectoryParams {
     /// Note(cc): a content-aware recursive diff is a follow-up; see Salt's
     /// `file.recurse`.
     Sourced {
-        source: FilePath,
+        source: SourceName,
         /// Span of the `source` value in the plan source. Carried so
         /// host-path validation errors can point at the offending line.
         /// Skipped on the wire: validation runs pre-emit, so the span
@@ -56,7 +58,7 @@ pub enum DirectoryParams {
     /// [`FileParams::Linked`](super::file::FileParams::Linked) for the
     /// relative-target follow-up.
     Linked {
-        source: FilePath,
+        source: SourceName,
         /// Span of the `source` value in the plan source. See
         /// [`DirectoryParams::Sourced::source_span`] for rationale.
         #[serde(skip, default)]
@@ -174,10 +176,9 @@ impl DeclaredParams for DirectoryParams {
             fields.take_discriminator("state", &["sourced", "linked", "present", "absent"])?;
         Ok(match state {
             "sourced" => {
-                let (source_path, source_span) =
-                    fields.required_host_path_spanned("source")?.take();
+                let (source, source_span) = fields.required_host_path_spanned("source")?.take();
                 DirectoryParams::Sourced {
-                    source: FilePath::new(source_path.to_string_lossy().into_owned()),
+                    source,
                     source_span,
                     path: FilePath::new(fields.required_target_path("path")?),
                     mode: fields.optional_u32("mode")?.map(FileMode::new),
@@ -187,10 +188,9 @@ impl DeclaredParams for DirectoryParams {
                 }
             }
             "linked" => {
-                let (source_path, source_span) =
-                    fields.required_host_path_spanned("source")?.take();
+                let (source, source_span) = fields.required_host_path_spanned("source")?.take();
                 DirectoryParams::Linked {
-                    source: FilePath::new(source_path.to_string_lossy().into_owned()),
+                    source,
                     source_span,
                     path: FilePath::new(fields.required_target_path("path")?),
                     sudo: fields.optional_bool("sudo")?.unwrap_or(false),
@@ -241,13 +241,13 @@ impl Display for DirectoryParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DirectoryResource {
     Sourced {
-        source: FilePath,
+        source: SourceName,
         path: FilePath,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         sudo: bool,
     },
     Linked {
-        source: FilePath,
+        source: SourceName,
         path: FilePath,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         sudo: bool,
@@ -376,14 +376,14 @@ pub enum DirectoryChange {
     /// Materialise `path` as a symlink to `source` - emitted for
     /// `state: "linked"`.
     CreateSymlink {
-        source: FilePath,
+        source: SourceName,
         path: FilePath,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         sudo: bool,
     },
     /// Recursively copy `source` to `path` - emitted for `state: "sourced"`.
     CopyTree {
-        source: FilePath,
+        source: SourceName,
         path: FilePath,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         sudo: bool,
@@ -624,7 +624,7 @@ impl ResourceType for Directory {
     }
 
     async fn state(
-        _ctx: &mut Context,
+        ctx: &mut Context,
         resource: &Self::Resource,
     ) -> Result<Self::State, Self::StateError> {
         // `sudo` is propagated into every probe so target paths under
@@ -642,7 +642,7 @@ impl ResourceType for Directory {
             }
 
             DirectoryResource::Linked { source, path, sudo } => {
-                probe_linked_state(source, path, *sudo).await?
+                probe_linked_state(&source.location(ctx.root()), path, *sudo).await?
             }
 
             DirectoryResource::Present { path, sudo }
@@ -862,12 +862,12 @@ impl ResourceType for Directory {
 /// target. Mirror of [`super::file::probe_linked_state`] - see the
 /// non-canonicalisation rationale there.
 async fn probe_linked_state(
-    source: &FilePath,
+    source: &Path,
     path: &FilePath,
     sudo: bool,
 ) -> Result<DirectoryState, DirectoryStateError> {
     match probe::probe_symlink(path.as_path(), sudo).await? {
-        SymlinkTarget::Symlink(target) if target == source.as_path() => Ok(DirectoryState::Linked),
+        SymlinkTarget::Symlink(target) if target == source => Ok(DirectoryState::Linked),
         _ => Ok(DirectoryState::NotLinked),
     }
 }
@@ -897,7 +897,7 @@ mod tests {
             .unwrap();
 
         let resource = DirectoryResource::Sourced {
-            source: file_path(&source),
+            source: SourceName::within(dir.path(), &source),
             path: file_path(&target),
             sudo: false,
         };
@@ -914,7 +914,7 @@ mod tests {
         let target = dir.path().join("dest");
 
         let resource = DirectoryResource::Sourced {
-            source: file_path(&source),
+            source: SourceName::within(dir.path(), &source),
             path: file_path(&target),
             sudo: false,
         };
@@ -933,7 +933,7 @@ mod tests {
         let target = dir.path().join("link");
         tokio::fs::symlink(&source, &target).await.unwrap();
 
-        let state = probe_linked_state(&file_path(&source), &file_path(&target), false)
+        let state = probe_linked_state(&source, &file_path(&target), false)
             .await
             .unwrap();
         assert!(matches!(state, DirectoryState::Linked));
@@ -947,7 +947,7 @@ mod tests {
         let target = dir.path().join("dest");
         tokio::fs::create_dir(&target).await.unwrap();
 
-        let state = probe_linked_state(&file_path(&source), &file_path(&target), false)
+        let state = probe_linked_state(&source, &file_path(&target), false)
             .await
             .unwrap();
         assert!(matches!(state, DirectoryState::NotLinked));
@@ -963,7 +963,7 @@ mod tests {
         let target = dir.path().join("link");
         tokio::fs::symlink(&other, &target).await.unwrap();
 
-        let state = probe_linked_state(&file_path(&source), &file_path(&target), false)
+        let state = probe_linked_state(&source, &file_path(&target), false)
             .await
             .unwrap();
         assert!(matches!(state, DirectoryState::NotLinked));
@@ -976,7 +976,7 @@ mod tests {
         tokio::fs::create_dir(&source).await.unwrap();
         let target = dir.path().join("missing");
 
-        let state = probe_linked_state(&file_path(&source), &file_path(&target), false)
+        let state = probe_linked_state(&source, &file_path(&target), false)
             .await
             .unwrap();
         assert!(matches!(state, DirectoryState::NotLinked));
@@ -1089,7 +1089,7 @@ mod tests {
     #[test]
     fn change_for_sourced_not_sourced_emits_copy_tree() {
         let resource = DirectoryResource::Sourced {
-            source: FilePath::new("/host/src"),
+            source: SourceName::Outside("/host/src".into()),
             path: FilePath::new("/target/dest"),
             sudo: false,
         };
@@ -1101,7 +1101,7 @@ mod tests {
                 path,
                 sudo: _,
             } => {
-                assert_eq!(source.as_path(), std::path::Path::new("/host/src"));
+                assert_eq!(source, SourceName::Outside("/host/src".into()));
                 assert_eq!(path.as_path(), std::path::Path::new("/target/dest"));
             }
             other => panic!("expected CopyTree, got {other:?}"),
@@ -1111,7 +1111,7 @@ mod tests {
     #[test]
     fn change_for_linked_not_linked_emits_create_symlink() {
         let resource = DirectoryResource::Linked {
-            source: FilePath::new("/host/src"),
+            source: SourceName::Outside("/host/src".into()),
             path: FilePath::new("/target/dest"),
             sudo: false,
         };
@@ -1122,7 +1122,7 @@ mod tests {
                 path,
                 sudo: _,
             } => {
-                assert_eq!(source.as_path(), std::path::Path::new("/host/src"));
+                assert_eq!(source, SourceName::Outside("/host/src".into()));
                 assert_eq!(path.as_path(), std::path::Path::new("/target/dest"));
             }
             other => panic!("expected CreateSymlink, got {other:?}"),
@@ -1145,7 +1145,7 @@ mod sudo_tests {
     #[test]
     fn sourced_with_sudo_propagates_to_all_sub_atoms() {
         let params = DirectoryParams::Sourced {
-            source: host_path("/host/src"),
+            source: SourceName::Outside("/host/src".into()),
             source_span: Span::new(SourceId::empty(), 0, 0),
             path: host_path("/etc/myapp"),
             mode: Some(FileMode::new(0o755)),
@@ -1175,7 +1175,7 @@ mod sudo_tests {
     #[test]
     fn change_propagates_sudo_into_directory_operation() {
         let change = DirectoryChange::CopyTree {
-            source: host_path("/host/src"),
+            source: SourceName::Outside("/host/src".into()),
             path: host_path("/etc/myapp"),
             sudo: true,
         };
@@ -1200,7 +1200,7 @@ mod keep_only_parse_tests {
     use indexmap::IndexMap;
     use rimu::SourceId;
 
-    use lusid_params::ParseParams;
+    use lusid_params::{ParamsContext, ParseParams};
 
     fn s(value: Value) -> Spanned<Value> {
         Spanned::new(value, Span::new(SourceId::empty(), 0, 0))
@@ -1234,7 +1234,9 @@ mod keep_only_parse_tests {
 
     #[test]
     fn present_without_keep_only_leaves_the_entries_alone() {
-        let params = DirectoryParams::parse_params(present(vec![])).unwrap();
+        let params =
+            DirectoryParams::parse_params(present(vec![]), &ParamsContext::new("/project"))
+                .unwrap();
         assert_eq!(kept(params.clone()), None);
         // Directory alone: no atom that could remove an entry.
         assert_eq!(Directory::resources(params).len(), 1);
@@ -1242,18 +1244,24 @@ mod keep_only_parse_tests {
 
     #[test]
     fn present_with_an_empty_keep_only_is_a_list_and_not_an_absent_field() {
-        let params =
-            DirectoryParams::parse_params(present(vec![("keep_only", names(&[]))])).unwrap();
+        let params = DirectoryParams::parse_params(
+            present(vec![("keep_only", names(&[]))]),
+            &ParamsContext::new("/project"),
+        )
+        .unwrap();
         assert_eq!(kept(params), Some(vec![]));
     }
 
     /// The holding atom waits for the directory and carries its `sudo`.
     #[test]
     fn present_with_keep_only_emits_an_atom_that_requires_the_directory() {
-        let params = DirectoryParams::parse_params(present(vec![
-            ("keep_only", names(&["ada", "grace"])),
-            ("sudo", Value::Boolean(true)),
-        ]))
+        let params = DirectoryParams::parse_params(
+            present(vec![
+                ("keep_only", names(&["ada", "grace"])),
+                ("sudo", Value::Boolean(true)),
+            ]),
+            &ParamsContext::new("/project"),
+        )
         .unwrap();
         let trees = Directory::resources(params);
         assert_eq!(trees.len(), 2);
@@ -1279,9 +1287,11 @@ mod keep_only_parse_tests {
     #[test]
     fn keep_only_refuses_a_name_that_is_not_a_single_path_component() {
         for bad in ["", ".", "..", "a/b", "/etc"] {
-            let err =
-                DirectoryParams::parse_params(present(vec![("keep_only", names(&["ada", bad]))]))
-                    .expect_err("an unsafe name should be refused");
+            let err = DirectoryParams::parse_params(
+                present(vec![("keep_only", names(&["ada", bad]))]),
+                &ParamsContext::new("/project"),
+            )
+            .expect_err("an unsafe name should be refused");
             let ParseError::Field { key, error } = err.inner() else {
                 panic!("expected Field, got {err:?}");
             };
@@ -1302,7 +1312,9 @@ mod keep_only_parse_tests {
         map.insert("state".into(), s(Value::String("absent".into())));
         map.insert("path".into(), s(Value::String("/etc/held".into())));
         map.insert("keep_only".into(), s(names(&["ada"])));
-        let err = DirectoryParams::parse_params(s(Value::Object(map))).unwrap_err();
+        let err =
+            DirectoryParams::parse_params(s(Value::Object(map)), &ParamsContext::new("/project"))
+                .unwrap_err();
         assert!(matches!(err.inner(), ParseError::UnknownField { key, .. } if key == "keep_only"));
     }
 }
@@ -1340,7 +1352,7 @@ mod key_tests {
         );
 
         let sourced = DirectoryParams::Sourced {
-            source: FilePath::new("/plan/www"),
+            source: SourceName::Outside("/plan/www".into()),
             source_span: span(),
             path: path(),
             mode: Some(FileMode::new(0o755)),
@@ -1354,7 +1366,7 @@ mod key_tests {
         );
 
         let linked = DirectoryParams::Linked {
-            source: FilePath::new("/plan/www"),
+            source: SourceName::Outside("/plan/www".into()),
             source_span: span(),
             path: path(),
             sudo: false,
@@ -1383,7 +1395,7 @@ mod key_tests {
         };
         let sourced = |source: &str| {
             ResourceParams::Directory(DirectoryParams::Sourced {
-                source: FilePath::new(source),
+                source: SourceName::Outside(source.into()),
                 source_span: span(),
                 path: path(),
                 mode: None,

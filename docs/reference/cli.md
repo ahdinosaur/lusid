@@ -215,6 +215,7 @@ lusid copies what one run reads onto the run's machine, into a directory of that
 - **A run that was killed** removes nothing. The next run to start on the machine removes what was staged for it.
 - **A start that failed before its worker began** removes its own directory. One whose lusid was ended then, by a signal too, leaves it, and no run removes it. Over SSH it may hold the run's secrets, which only the machine's own key reads. A person may remove it.
 - **A `linked` file or directory** points at its source in that directory, which is gone at the run's end. Use `sourced` in a plan that runs in a dev VM or over SSH.
+- **What a run says of a source** names no such directory. A run names a file or a directory a plan reads by its place in the project, as `files/motd`, so two runs of one project say the same of it. The message of a probe or an operation that failed may still hold the path it read.
 
 ### `--dev`
 
@@ -546,6 +547,7 @@ The file holds what a [`preview`](#preview) of the same machine wrote on stdout 
 - lusid hands the worker the change set as a file of its own, where it stages its other files, and starts the worker as `lusid-apply --change-set`. An apply on this machine writes the file into lusid's cache directory, and removes it once the worker has ended. An apply under `--dev` or over SSH puts it in [the directory staged for the run](#what-a-run-in-a-dev-vm-or-over-ssh-is-staged), which the run removes at its end. A run whose worker could not be started leaves the file where it was put.
 - The run asks nothing about what the change set holds. Its stream holds no `EpochReady` for an epoch that is as approved, and its plain log no `[epoch N ready]` line. The one thing it asks about is a change the preview could not know: see [A change the preview could not know](#a-change-the-preview-could-not-know).
 - Each epoch is probed again. Where it is as the change set holds it, its operations run. Where it is not, the run stops before that epoch's first operation, and the epochs before it stay applied.
+- A change set names each file and directory the plan reads by its place in the project, as `files/motd`, and never by where a machine holds the project. So it holds under `--dev` and over SSH, where the preview and the apply each read a copy of the project of their own.
 - The worker refuses a change set of another plan before any probe: one that does not answer for exactly the plan's atoms, or for exactly the atoms [its selection](#selecting-a-part-of-a-plan) covers, or that holds handlers the plan does not declare. The run ends as failed with the kind `change-set`, and lusid exits `3`. The message names the change set by the file the apply was handed, as the command line gave it, and never by the copy lusid staged for the worker, which may be gone by then:
 
   ```
@@ -729,7 +731,7 @@ It sets `readOnlyHint` to `false`, since reaching a machine writes lusid's own f
     },
     {
       "answer": "Change",
-      "change": "path: /srv/www/motd\nsource: host path /home/me/infra/motd\n\n(no file)\n---\n+ hello\n",
+      "change": "path: /srv/www/motd\nsource: host path motd\n\n(no file)\n---\n+ hello\n",
       "entry": "atom",
       "follows_a_change": true,
       "key": "file:/srv/www/motd",
@@ -920,7 +922,7 @@ Stdout is then the stream of the `lusid-apply` worker: one JSON object per line,
 Four lines of one run's sixteen:
 
 ```json
-{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":20}}}
+{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":21}}}
 {"seq":1,"at":"2026-12-06T02:36:43.123Z","event":{"RunStarted":{"run":"20261206-023643-123-apply","kind":"Apply","plan":"plans/web.lusid","selection":[],"change_set":null}}}
 {"seq":3,"at":"2026-12-06T02:36:43.151Z","event":{"ResourcesStart":{}}}
 {"seq":15,"at":"2026-12-06T02:36:44.902Z","event":{"RunEnded":{"Succeeded":{"had_changes":true}}}}

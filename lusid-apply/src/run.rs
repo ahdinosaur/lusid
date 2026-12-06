@@ -1354,6 +1354,7 @@ mod tests {
     use lusid_apply_stdio::ChangeKind;
     use lusid_operation::operations::command::{CommandExecutor, CommandOperation};
     use lusid_operation::operations::file::FilePath;
+    use lusid_params::SourceName;
     use lusid_plan::{PlanId, SelectionName, merge_atoms, select};
     use lusid_resource::file::{Content, FileResource, FileState, FileStateError};
 
@@ -2527,7 +2528,7 @@ mod tests {
     fn a_change_other_than_the_approved_one_stops_the_run() {
         let sourced = || {
             Resource::File(FileResource::Sourced {
-                source: FilePath::new("/source"),
+                source: SourceName::InProject("source".into()),
                 path: FilePath::new("/a"),
                 is_secret: false,
                 sudo: false,

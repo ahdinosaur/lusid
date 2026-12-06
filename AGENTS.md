@@ -69,7 +69,7 @@ Many errors are `Spanned<...>` or embed `Span` to point to plan source locations
 
 ### ParamType HostPath vs TargetPath
 In `params`:
-- `HostPath` expects a **relative** string; it is resolved relative to the source file directory using span source info, and spelled one way by its text (`resolve_by_text` in `params/src/spelling.rs`): no `.` and no `..`, with a `..` that follows a symlink refused.
+- `HostPath` expects a **relative** string; it is resolved relative to the source file directory using span source info, and spelled one way by its text (`resolve_by_text` in `params/src/spelling.rs`): no `.` and no `..`, with a `..` that follows a symlink refused. A resource or an operation holds what it leads to by its name in the project, a `SourceName`: see "A source's name is its place in the project".
 - `TargetPath` expects an **absolute** path string.
 
 A `TargetPath` a resource takes, or a plan declares as a param, is also spelled one way: `parse_target_path` (`params/src/parse.rs`) refuses a `.` or `..` part, an empty part and a `/` at the end, at the path's place, and rewrites nothing. One location then has one spelling, which the key of what is there rests on. A unit is named one way too: a `systemd` item's and operation's `name` ends in a unit type's suffix (`parse_unit_name` in `operation/src/operations/systemd.rs`), and a short name is refused, never completed.
@@ -86,6 +86,16 @@ A plan file is named by its location within the project, as `plans/web.lusid` (`
 - A plan file lies in the project. A machine's `plan` outside it is refused by `Config` before any worker starts, and a `module` outside it is a plan error at the `module`. So is a `module` that is an absolute path, wherever it leads: the project is another directory on the next machine.
 - A file's secret mark compares its source with the secrets directory by their text, so the worker spells that directory as it spells a source, with `resolve_by_text`.
 - Every way in hands the worker the project's directory on its machine and the plan file in it (`Job::command`), and the dev and the remote way stage the plan's directory, and what the plan reads of the project beside it, each at its place in the project (`Job::staged`).
+
+### A source's name is its place in the project
+A source is a file or a directory a plan reads through a `host-path`: the `source` of a `file` or a `directory` item, and the `files`, `working_dir` and `env_file` of a `podman-compose` item or operation. It is held by its name, a `SourceName` (`params/src/source.rs`): its location within the project, as `files/motd`, or for a source outside the project the absolute path. `lusid-apply/README.md`, "A source's name", has the rules.
+
+- The name is what the params, the atom, the change and the operation hold, so what every event and a change set's digest hold. Never put where the worker's machine holds a source into a value that is sent, shown or compared: each start of a run in a dev VM or over SSH stages a copy of the project in a directory of its own, so a path there makes one change another change in the next start, and an apply held to a preview's change set then stops as not as approved.
+- A parser gets the name from the `StructFields` it is handed (`required_host_path_spanned` and its two siblings), which name the path within the project's directory. `ParseParams::parse_params` takes that directory as a `ParamsContext`. A new `host-path` field is read through them, and held as what they give.
+- The worker joins a name to the root only where it reads the source: `SourceName::location`, with the root `read_plan` holds or `Context::root` in a probe or an operation. A `linked` item's link leads to that location.
+- Two names are equal where their text is, as an atom and an approved change are compared. `SourceName::within` makes a name, and `SourceName::directory` the name of the directory that holds a source: no other code builds one.
+- The tests in `lusid-apply/tests/main/sources.rs` run a preview and an apply from two copies of one project. A resource type or an operation that reads a new source gets its case there.
+- Note(cc): the message of a failed probe or operation is not held to this. It may hold the path the worker read, as an `FsError` does.
 
 ### Every atom has a key
 An atom's key (`AtomKey` in `resource/src/key.rs`) is its identity: what it is on the machine. `ResourceType::key` gives it as a pure function of the atom. `docs/reference/resources.md`, "Keys", has the written form, every type's keys and what a key leaves out.
@@ -120,7 +130,7 @@ A preview probes an atom before what it requires is applied, so a probe may need
 Both states validate at plan-load time (post-`plan()`, pre-resources expansion) that `source` exists and has the expected type - regular file for `@resource/file`, directory for `@resource/directory`. See `ResourceParams::validate_host_paths` in `resource/src/lib.rs`.
 
 Implementation notes:
-- The Linked state probe is *lexical*: `readlink(2)` against the source string. We deliberately don't canonicalise; otherwise drift between a plan declaring `./foo` and an existing link declaring something else is invisible.
+- The Linked state probe is *lexical*: `readlink(2)` against where the worker's machine holds the source, its name joined to the project's directory. We deliberately don't canonicalize; otherwise drift between a plan declaring `./foo` and an existing link declaring something else is invisible.
 - The Sourced directory state probe is intentionally weak (`path` exists as a directory ⇒ `Sourced`). Content drift in `source` after first apply is not detected; declare `state: "absent"` and re-apply to force a refresh. A content-aware recursive diff is a future direction (cf. Salt's `file.recurse`).
 - Both resources accept an opt-in `sudo: true` flag (default `false`). When set, the write/symlink/remove and any follow-up chmod/chown shell out under `sudo -n` so an apply on this machine, which runs as the calling user, can land target paths under `/etc/`, `/var/`, etc. without an external stage-and-install workaround. State probes also run under `sudo -n` when the flag is set (via `resource/src/probe.rs`), so paths whose parent the operator can't traverse (e.g. `/etc/sudoers.d/` at `0750 root:root`) are still observable. See `operation/src/sudo.rs` for the shared apply-side shell-out helpers and `resource/src/probe.rs` for the probe-side equivalents.
 
@@ -157,7 +167,7 @@ The first line is the version, `AppUpdate::StreamVersion`, which holds `STREAM_V
 
 An event that names one atom holds its `AtomKey` in a field `atom`, and a new one does too. The fold looks the key up in the tree and refuses a key the tree does not hold (`AppViewError::NoSuchAtom`). An operation is no atom, and keeps its `(epoch_index, n)` pair.
 
-`AppUpdate` variants carry the structured domain types directly (`ResourceParams`, `Atom`, `ResourceState`, `ResourceChange`, `Operation`, `PlanTree<...>`). The receiver lowers them to display text through `lusid-render`.
+`AppUpdate` variants carry the structured domain types directly (`ResourceParams`, `Atom`, `ResourceState`, `ResourceChange`, `Operation`, `PlanTree<...>`). The receiver lowers them to display text through `lusid-render`. A source in any of them is its name, a `SourceName`, and never a path on the worker's machine: see "A source's name is its place in the project".
 
 A preview sends `AppUpdate::ChangeSet` once, as its last event before the final one, and no `EpochReady` and no event of an epoch's apply: it sends each change's `OperationsNode`, and merges, starts and runs no operation. A `ChangeSet` is made through `ChangeSet::new`, or `ChangeSet::of_selection` for the part a selection covers, which puts its answers in the order of their keys and computes its digest, and it is checked as it is read: one whose digest is not its content's does not deserialize, nor does one that holds an atom or an item twice, so no reader holds one. An entry names its atom under `atom`, and a handler its atoms under `atoms`. What a change set holds for an atom, and what its digest is computed over, are in `apply-stdio/README.md`, "The change set".
 
@@ -213,7 +223,7 @@ What a plan may write for a `@resource/<id>` is data lusid holds: the catalog (`
   - A run in flight holds the lock on its directory, and `begun` in it says a worker began there. A new reader of the stage tells a killed run's directory from one being staged by those two, and removes neither of the others.
 - The dev and the remote way take every step on their machine through their `Session`: `run`, `put`, `start` and `close`. A new step goes through it too, never around it to `Ssh`, so the stand-in of the tests (`reach::stand_in::StandIn`) records it and the tests in `lusid/src/lib.rs` hold its place in the order.
 - The dev and the remote way stage a copy of what the plan reads of the project, so that their worker finds the files of a plan `lusid check` calls sound. `run_dev` and `run_remote` read the plan first, in `lusid`'s own process, as a check does (`read_beside` in `lusid/src/stage.rs`, over `lusid_apply::reads`), and hand the way each nested plan and each `host-path` source of the project that lies outside the plan file's directory, as the job's `beside`. `Job::staged` gives the way what to put: that directory, then each of those at its place in the project. `lusid/README.md`, "Reaching a machine", says what is left out and why.
-  - A resource type that reads a new `host-path` lists it in `ResourceParams::host_sources` (`resource/src/lib.rs`), beside its check in `validate_host_paths`. A source that is validated and not listed is one a staged run does not find.
+  - A resource type that reads a new `host-path` lists it in `ResourceParams::host_sources` (`resource/src/lib.rs`), beside its check in `validate_host_paths`. Both are handed the project's directory, and say where it holds each source. A source that is validated and not listed is one a staged run does not find.
   - A plan file is known to have been read because the `Store` read it (`Store::local_files_read`). A new way to load a plan file reads it through the store.
   - Reading a plan gives the same tree whether or not the worker's secrets were staged for it: `read_plan` takes no word of how the worker was reached. Keep it so.
   - The read is not `Send`, since it holds rimu's values across its awaits, and an MCP tool's run moves between threads. `read_beside` drives it on a thread of its own.

@@ -87,7 +87,7 @@ mod tests {
     use indexmap::IndexMap;
     use rimu::{Number, SourceId, Span, Spanned, Value};
 
-    use lusid_params::{How, Kind, Param, ParseError, ParseParams, StructFields};
+    use lusid_params::{How, Kind, Param, ParamsContext, ParseError, ParseParams, StructFields};
 
     use super::*;
 
@@ -190,6 +190,7 @@ mod tests {
             .iter()
             .flat_map(|shape| shape.params().map(|param| param.name))
             .collect();
+        let project = ParamsContext::new("/project");
         let mut found = Vec::new();
         let mut picked = BTreeSet::new();
         for when in shapes.iter().filter_map(|shape| shape.when) {
@@ -211,7 +212,7 @@ mod tests {
             // What the parser asks for, on its way through an item of the
             // shape's required params.
             let value = item(R::ID, shape, &required, None);
-            let mut fields = StructFields::new(value).expect("the item is an object");
+            let mut fields = StructFields::new(value, &project).expect("the item is an object");
             if let Err(error) = R::Params::parse_fields(&mut fields) {
                 differs(format!(
                     "an item of its required params is refused: {error}"
@@ -242,12 +243,12 @@ mod tests {
                 Err(twice) => differs(twice),
             }
 
-            if let Err(error) = R::Params::parse_params(item(R::ID, shape, &all, None)) {
+            if let Err(error) = R::Params::parse_params(item(R::ID, shape, &all, None), &project) {
                 differs(format!("an item of all its params is refused: {error}"));
             }
 
             let unknown = "no_such_param";
-            match R::Params::parse_params(item(R::ID, shape, &required, Some(unknown))) {
+            match R::Params::parse_params(item(R::ID, shape, &required, Some(unknown)), &project) {
                 Err(error) if matches!(error.inner(), ParseError::UnknownField { key, .. } if key == unknown) =>
                     {}
                 Err(error) => differs(format!(

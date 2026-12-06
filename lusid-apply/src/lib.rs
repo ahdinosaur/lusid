@@ -54,8 +54,7 @@ use lusid_plan::{
 };
 pub use lusid_resource::HostSource;
 use lusid_resource::{
-    AtomKey, HostPathValidationError, Resource, ResourceParams, ResourcePrepareError,
-    ResourceStateError,
+    AtomKey, HostPathValidationError, Resource, ResourcePrepareError, ResourceStateError,
 };
 use lusid_secrets::{LoadError, Redactor, Secrets};
 use lusid_store::Store;
@@ -1325,11 +1324,11 @@ async fn read_plan(
     // leaf count.
     let validations = resource_params_flat
         .leaves()
-        .map(|params| params.validate_host_paths());
+        .map(|params| params.validate_host_paths(root_path));
     futures_util::future::try_join_all(validations).await?;
     let sources = resource_params_flat
         .leaves()
-        .flat_map(ResourceParams::host_sources)
+        .flat_map(|params| params.host_sources(root_path))
         .collect();
 
     // Post-validation preparation. Today only `@resource/podman` compose
@@ -1339,7 +1338,10 @@ async fn read_plan(
     // ResourceParams before `resources()` expansion sees them.
     let resource_params_flat = resource_params_flat
         .map_result_async(
-            |params| async move { params.prepare().await.map_err(ApplyError::ResourcePrepare) },
+            |params| async move {
+                let prepared = params.prepare(root_path).await;
+                prepared.map_err(ApplyError::ResourcePrepare)
+            },
             |_idx| async { Ok::<(), ApplyError>(()) },
             |_idx, _node| async { Ok::<(), ApplyError>(()) },
         )
@@ -1347,7 +1349,8 @@ async fn read_plan(
 
     // Expand each ResourceParams into a tree of Resource atoms. Hand the
     // resolved secrets dir down so file sources rooted under it are tagged
-    // `is_secret` and downstream state/change ship redacted Content.
+    // `is_secret` and downstream state/change ship redacted Content. An
+    // atom holds a source by its name, and the root says where it is.
     let resources = resource_params_flat
         .map_tree(
             |node, meta| {
@@ -1356,7 +1359,7 @@ async fn read_plan(
                     .expect("every leaf of a planned tree is a plan item")
                     .clone();
                 let atoms = map_plan_subitems(SubItemScope::Atoms(path), node, |n| {
-                    n.resources(secrets_dir)
+                    n.resources(root_path, secrets_dir)
                 });
                 PlanTree::branch(meta, atoms)
             },
@@ -1947,6 +1950,7 @@ async fn write_stdout(line: &[u8]) -> Result<(), ApplyError> {
 mod tests {
     use super::*;
     use lusid_operation::operations::file::FilePath;
+    use lusid_params::SourceName;
     use lusid_resource::file::FileResource;
     use lusid_system::{Arch, Hostname, Linux, Os, User};
 
@@ -2060,7 +2064,7 @@ mod tests {
             (LoadError::NoAliasForIdentity.into(), RunErrorKind::Secrets),
             (
                 HostPathValidationError::FileSourceMissing {
-                    path: PathBuf::from("/missing"),
+                    path: SourceName::InProject("missing".into()),
                     span: span(),
                 }
                 .into(),
@@ -2068,7 +2072,7 @@ mod tests {
             ),
             (
                 ResourcePrepareError::PodmanCompose(PodmanComposePrepareError::ComposeFileRead {
-                    path: PathBuf::from("/missing.yml"),
+                    path: SourceName::InProject("missing.yml".into()),
                     span: span(),
                     index: 0,
                     source: io_error(),

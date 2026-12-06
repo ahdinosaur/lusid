@@ -3,6 +3,7 @@ use displaydoc::Display as DisplaydocDisplay;
 use lusid_cmd::{Command, CommandError};
 use lusid_ctx::Context;
 use lusid_fs::{self as fs, FsError};
+use lusid_params::SourceName;
 use secrecy::ExposeSecret;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -60,8 +61,9 @@ impl From<UnsafeSudoPath> for FileApplyError {
 pub enum FileSource {
     Contents(Vec<u8>),
 
-    /// Copy the file at this host path into `path` atomically.
-    Path(FilePath),
+    /// Copy the source of this name into `path` atomically. It is read
+    /// where the worker's machine holds it ([`SourceName::location`]).
+    Path(SourceName),
 
     /// Reference to a decrypted secret by name; resolved against
     /// [`Context::secrets`] at apply time so plaintext never lives in the
@@ -168,7 +170,7 @@ pub enum FileOperation {
     /// `mv -Tf`ing it over the destination - same `rename(2)` guarantee as
     /// the user-mode path.
     CreateSymlink {
-        source: FilePath,
+        source: SourceName,
         path: FilePath,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         sudo: bool,
@@ -261,14 +263,15 @@ impl Display for FileOperation {
 ///   so the atomic-write helper can pin mode `0o600` on the temp file
 ///   from the moment it's `open(2)`'d - closing the umask-window between
 ///   write and the followup `ChangeMode` op.
-/// - `Copy` covers a path-sourced copy.
+/// - `Copy` covers a path-sourced copy, from where this machine holds the
+///   source.
 ///
 /// Resolved up-front so the inner async block doesn't borrow `ctx` (and so
 /// secret plaintext lives only as long as the `Vec<u8>` it's copied into).
 enum WriteSource {
     Bytes(Vec<u8>),
     SecretBytes(Vec<u8>),
-    Copy(FilePath),
+    Copy(PathBuf),
 }
 
 /// Initial mode pinned on the temp file when writing a decrypted secret.
@@ -314,7 +317,7 @@ impl OperationType for File {
                     }
                     FileSource::Path(source) => {
                         info!(sudo, "[file] copy file: {} -> {}", source, path);
-                        WriteSource::Copy(source)
+                        WriteSource::Copy(source.location(ctx.root()))
                     }
                     FileSource::Secret(name) => {
                         info!(sudo, "[file] write secret: {} -> {}", name, path);
@@ -343,7 +346,7 @@ impl OperationType for File {
                                     .await?
                                 }
                                 WriteSource::Copy(source) => {
-                                    fs::copy_file_atomic(source.as_path(), path.as_path()).await?
+                                    fs::copy_file_atomic(&source, path.as_path()).await?
                                 }
                             }
                             Ok(())
@@ -355,12 +358,14 @@ impl OperationType for File {
             }
             FileOperation::CreateSymlink { source, path, sudo } => {
                 info!(sudo, "[file] create symlink: {} -> {}", path, source);
+                // The link leads to where this machine holds the source.
+                let source = source.location(ctx.root());
                 if sudo {
                     apply_create_symlink_sudo(source, path).await
                 } else {
                     Ok((
                         Box::pin(async move {
-                            fs::create_symlink_atomic(source.as_path(), path.as_path()).await?;
+                            fs::create_symlink_atomic(&source, path.as_path()).await?;
                             Ok(())
                         }),
                         empty_stdout(),
@@ -467,7 +472,7 @@ async fn apply_write_sudo(
         WriteSource::Copy(source_path) => (
             // Source is already on the operator's filesystem; `install` reads
             // it directly. No staging needed, no cleanup.
-            PathBuf::from(source_path.as_path()),
+            source_path,
             format!("{:o}", SUDO_DEFAULT_FILE_MODE),
             None,
         ),
@@ -483,7 +488,7 @@ async fn apply_write_sudo(
 }
 
 async fn apply_create_symlink_sudo(
-    source: FilePath,
+    source: PathBuf,
     path: FilePath,
 ) -> Result<
     (
@@ -513,7 +518,7 @@ async fn apply_create_symlink_sudo(
     let mut cmd = Command::new("sh");
     cmd.arg("-c")
         .arg(script)
-        .arg(source.as_path())
+        .arg(&source)
         .arg(&stage)
         .arg(path.as_path());
     run_sudo_apply(cmd.sudo(), None).await

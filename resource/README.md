@@ -50,7 +50,7 @@ Every atom has a key, an [`AtomKey`](./src/key.rs): its resource type, what name
 7. Give it its line in `each_type` in [`src/catalog.rs`](./src/catalog.rs), in the order of the ids. That lists it in the catalog and puts it under the test that holds its shapes to its parser.
 8. Give it its section in the [resources reference](../docs/reference/resources.md), which names every param and every state.
 9. Add a variant to each of: `ResourceParams`, `Resource`, `ResourceState`, `ResourceStateError`, `ResourceChange`.
-10. Thread it through the match arms in `src/lib.rs`, `Resource::key` and `ResourceStateError::cannot_probe_yet` among them. A type that reads a `host-path` checks it in `ResourceParams::validate_host_paths` and lists it in `ResourceParams::host_sources`, as a file or as a directory: a run in a dev VM or over SSH is staged the sources listed there, and finds no other.
+10. Thread it through the match arms in `src/lib.rs`, `Resource::key` and `ResourceStateError::cannot_probe_yet` among them. A type that reads a `host-path` holds it as the `SourceName` its `StructFields` gives, in its params, its atom, its change and its operation, and joins the name to the project's directory only where it reads the source (`SourceName::location`, with `Context::root` in a probe or an operation): a path on the worker's machine in any of those would make the change another change in the next start. It checks the source in `ResourceParams::validate_host_paths` and lists it in `ResourceParams::host_sources`, as a file or as a directory: a run in a dev VM or over SSH is staged the sources listed there, and finds no other.
 11. Register the module in [`lusid-plan`](../plan) so plans can reference `@resource/<id>`.
 
 ## Notes

@@ -9,7 +9,7 @@ use lusid_operation::{
     Operation,
     operations::file::{FileGroup, FileMode, FileOperation, FilePath, FileSource, FileUser},
 };
-use lusid_params::{DeclaredParams, Kind, Param, ParseError, Shape, StructFields};
+use lusid_params::{DeclaredParams, Kind, Param, ParseError, Shape, SourceName, StructFields};
 use rimu::{Span, Spanned};
 use secrecy::ExposeSecret;
 use serde::{Deserialize, Serialize};
@@ -87,24 +87,26 @@ fn hex_encode(bytes: &[u8]) -> String {
     s
 }
 
-/// True when `source` points into (or under) `secrets_dir`.
+/// True when `source` points into (or under) `secrets_dir`, for the project
+/// at `root`.
 ///
-/// Comparison is lexical path-prefix-based; both arguments are expected to
-/// be absolute and free of `.`/`..` components, each spelled one way by its
-/// text: a source where its host path is parsed, and `secrets_dir` by the
-/// caller (`lusid-apply`). The two must be spelled by one rule, or a file
-/// under the directory is not marked. A non-absolute `secrets_dir`
-/// short-circuits to `false` rather than producing a confusing false match.
+/// Comparison is lexical path-prefix-based, of where this machine holds the
+/// source with `secrets_dir`. Both are expected to be absolute and free of
+/// `.`/`..` components, each spelled one way by its text: a source where
+/// its host path is parsed, and `root` and `secrets_dir` by the caller
+/// (`lusid-apply`). They must be spelled by one rule, or a file under the
+/// directory is not marked. A non-absolute `secrets_dir` short-circuits to
+/// `false` rather than producing a confusing false match.
 ///
 /// Note(cc): no symlink is followed, so a `source` that reaches
 /// `secrets_dir` through a symlink elsewhere is not marked. Following one
 /// needs the file to exist (cleared by `validate_host_paths`) and an async
 /// I/O hop at construction time.
-pub fn is_secret_source(source: &FilePath, secrets_dir: &Path) -> bool {
+pub fn is_secret_source(source: &SourceName, root: &Path, secrets_dir: &Path) -> bool {
     if !secrets_dir.is_absolute() {
         return false;
     }
-    source.as_path().starts_with(secrets_dir)
+    source.location(root).starts_with(secrets_dir)
 }
 
 mod base64_bytes {
@@ -131,7 +133,7 @@ pub enum FileParams {
     /// bytes must live on the target - including an apply in a dev VM or
     /// over SSH, where the operator's filesystem isn't reachable.
     Sourced {
-        source: FilePath,
+        source: SourceName,
         /// Span of the `source` value in the plan source. Carried so
         /// host-path validation errors can point at the offending line.
         /// Skipped on the wire: validation runs pre-emit, so the span
@@ -160,15 +162,14 @@ pub enum FileParams {
     /// chmod/chown silently mutating the operator's source file via the
     /// link, so the parser refuses those fields here.
     ///
-    /// Note(cc): `source` arrives here as an *absolute* host-path - the
-    /// `host-path` param-type coercion resolves relative strings against
-    /// the plan's source dir before this point. The created symlink target
-    /// is therefore absolute, so moving the source repo breaks every link.
+    /// Note(cc): the link leads to where the worker's machine holds
+    /// `source`, an absolute path: the name joined to the project's
+    /// directory there. So moving the source repo breaks every link.
     /// GNU stow defaults to relative for that reason; if relative-target
     /// becomes a use-case, add an opt-in `relative: true` field here and
     /// thread it through `FileChange::CreateSymlink` to the operation.
     Linked {
-        source: FilePath,
+        source: SourceName,
         /// Span of the `source` value in the plan source. See
         /// [`FileParams::Sourced::source_span`] for rationale.
         #[serde(skip, default)]
@@ -261,12 +262,11 @@ impl DeclaredParams for FileParams {
                 // `source` is a `host-path`; the parser resolves a relative
                 // string against the plan's source dir (or accepts a typed
                 // `Value::HostPath` from a plan that uses `host_path("./...")`).
-                // Either way we lower to a `FilePath` string for the operation
-                // layer; the original span is kept for downstream diagnostics.
-                let (source_path, source_span) =
-                    fields.required_host_path_spanned("source")?.take();
+                // Either way it is held by its name; the original span is
+                // kept for downstream diagnostics.
+                let (source, source_span) = fields.required_host_path_spanned("source")?.take();
                 FileParams::Sourced {
-                    source: FilePath::new(source_path.to_string_lossy().into_owned()),
+                    source,
                     source_span,
                     path: FilePath::new(fields.required_target_path("path")?),
                     mode: fields.optional_u32("mode")?.map(FileMode::new),
@@ -279,10 +279,9 @@ impl DeclaredParams for FileParams {
                 // No `mode`/`user`/`group` here - see the variant docs. Any
                 // such field will be left in `fields` and rejected by
                 // `fields.finish()` below as an unknown key.
-                let (source_path, source_span) =
-                    fields.required_host_path_spanned("source")?.take();
+                let (source, source_span) = fields.required_host_path_spanned("source")?.take();
                 FileParams::Linked {
-                    source: FilePath::new(source_path.to_string_lossy().into_owned()),
+                    source,
                     source_span,
                     path: FilePath::new(fields.required_target_path("path")?),
                     sudo: fields.optional_bool("sudo")?.unwrap_or(false),
@@ -322,7 +321,7 @@ impl Display for FileParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FileResource {
     Sourced {
-        source: FilePath,
+        source: SourceName,
         path: FilePath,
         /// True when `source` lies under the project's secrets directory.
         /// Set by [`ResourceParams::resources`](crate::ResourceParams::resources)
@@ -337,7 +336,7 @@ pub enum FileResource {
         sudo: bool,
     },
     Linked {
-        source: FilePath,
+        source: SourceName,
         path: FilePath,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         sudo: bool,
@@ -490,7 +489,7 @@ pub enum FileChange {
         sudo: bool,
     },
     CreateSymlink {
-        source: FilePath,
+        source: SourceName,
         path: FilePath,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         sudo: bool,
@@ -728,7 +727,8 @@ impl ResourceType for File {
                 is_secret,
                 sudo,
             } => {
-                let source_bytes = probe::read_file_to_bytes(source.as_path(), false).await?;
+                let source = source.location(ctx.root());
+                let source_bytes = probe::read_file_to_bytes(&source, false).await?;
                 if !probe::path_exists(path.as_path(), *sudo).await? {
                     FileState::NotSourced {
                         current: None,
@@ -750,7 +750,7 @@ impl ResourceType for File {
             }
 
             FileResource::Linked { source, path, sudo } => {
-                probe_linked_state(source, path, *sudo).await?
+                probe_linked_state(&source.location(ctx.root()), path, *sudo).await?
             }
 
             FileResource::Secret {
@@ -978,20 +978,20 @@ impl ResourceType for File {
 /// Probe `path` for whether it's a symlink with the desired `source` target.
 ///
 /// Comparison is *lexical*: `target` is whatever `readlink(2)` returned,
-/// compared as a `PathBuf` against the source path string. We deliberately
-/// don't canonicalise - `source` arrives as the absolute resolved host-path
-/// (see `params::ParamType::HostPath` coercion), and any pre-existing symlink
+/// compared as a `PathBuf` against `source`, where this machine holds the
+/// source. We deliberately don't canonicalize - `source` is the absolute
+/// path the source's name gives here, and any pre-existing symlink
 /// that `readlink`s to a different string - even one that resolves to the
 /// same inode - should re-create. Otherwise the operator can never see drift
 /// between a plan declaring `./foo` and an existing link with a different
 /// declaration.
 async fn probe_linked_state(
-    source: &FilePath,
+    source: &Path,
     path: &FilePath,
     sudo: bool,
 ) -> Result<FileState, FileStateError> {
     match probe::probe_symlink(path.as_path(), sudo).await? {
-        SymlinkTarget::Symlink(target) if target == source.as_path() => Ok(FileState::Linked),
+        SymlinkTarget::Symlink(target) if target == source => Ok(FileState::Linked),
         // Wrong-target symlink, regular file, or missing path - all mean
         // "(re)create the symlink".
         _ => Ok(FileState::NotLinked),
@@ -1018,7 +1018,7 @@ mod tests {
         tokio::fs::write(&target, b"hello").await.unwrap();
 
         let resource = FileResource::Sourced {
-            source: file_path(&source),
+            source: SourceName::within(dir.path(), &source),
             path: file_path(&target),
             is_secret: false,
             sudo: false,
@@ -1042,7 +1042,7 @@ mod tests {
         tokio::fs::write(&target, b"old").await.unwrap();
 
         let resource = FileResource::Sourced {
-            source: file_path(&source),
+            source: SourceName::within(dir.path(), &source),
             path: file_path(&target),
             is_secret: false,
             sudo: false,
@@ -1069,7 +1069,7 @@ mod tests {
         let target = dir.path().join("dest.txt");
 
         let resource = FileResource::Sourced {
-            source: file_path(&source),
+            source: SourceName::within(dir.path(), &source),
             path: file_path(&target),
             is_secret: false,
             sudo: false,
@@ -1093,7 +1093,7 @@ mod tests {
         tokio::fs::write(&source, b"super-secret").await.unwrap();
 
         let resource = FileResource::Sourced {
-            source: file_path(&source),
+            source: SourceName::within(dir.path(), &source),
             path: file_path(&target),
             is_secret: true,
             sudo: false,
@@ -1122,7 +1122,7 @@ mod tests {
         let target = dir.path().join("link.txt");
         tokio::fs::symlink(&source, &target).await.unwrap();
 
-        let state = probe_linked_state(&file_path(&source), &file_path(&target), false)
+        let state = probe_linked_state(&source, &file_path(&target), false)
             .await
             .unwrap();
         assert!(matches!(state, FileState::Linked));
@@ -1136,7 +1136,7 @@ mod tests {
         let target = dir.path().join("regular.txt");
         tokio::fs::write(&target, b"shared").await.unwrap();
 
-        let state = probe_linked_state(&file_path(&source), &file_path(&target), false)
+        let state = probe_linked_state(&source, &file_path(&target), false)
             .await
             .unwrap();
         assert!(matches!(state, FileState::NotLinked));
@@ -1152,7 +1152,7 @@ mod tests {
         let target = dir.path().join("link.txt");
         tokio::fs::symlink(&other, &target).await.unwrap();
 
-        let state = probe_linked_state(&file_path(&source), &file_path(&target), false)
+        let state = probe_linked_state(&source, &file_path(&target), false)
             .await
             .unwrap();
         assert!(matches!(state, FileState::NotLinked));
@@ -1165,7 +1165,7 @@ mod tests {
         tokio::fs::write(&source, b"x").await.unwrap();
         let target = dir.path().join("link.txt");
 
-        let state = probe_linked_state(&file_path(&source), &file_path(&target), false)
+        let state = probe_linked_state(&source, &file_path(&target), false)
             .await
             .unwrap();
         assert!(matches!(state, FileState::NotLinked));
@@ -1176,7 +1176,7 @@ mod tests {
     #[test]
     fn change_for_sourced_not_sourced_writes_path_source() {
         let resource = FileResource::Sourced {
-            source: FilePath::new("/host/src.txt"),
+            source: SourceName::Outside("/host/src.txt".into()),
             path: FilePath::new("/target/dest.txt"),
             is_secret: false,
             sudo: false,
@@ -1198,7 +1198,7 @@ mod tests {
                 sudo: _,
             } => {
                 assert_eq!(path.as_path(), std::path::Path::new("/target/dest.txt"));
-                assert_eq!(s.as_path(), std::path::Path::new("/host/src.txt"));
+                assert_eq!(s, SourceName::Outside("/host/src.txt".into()));
                 assert!(before.is_none());
                 assert!(matches!(after, Content::Bytes(b) if b == b"hello"));
             }
@@ -1209,7 +1209,7 @@ mod tests {
     #[test]
     fn change_for_linked_not_linked_emits_create_symlink() {
         let resource = FileResource::Linked {
-            source: FilePath::new("/host/src.txt"),
+            source: SourceName::Outside("/host/src.txt".into()),
             path: FilePath::new("/target/dest.txt"),
             sudo: false,
         };
@@ -1220,7 +1220,7 @@ mod tests {
                 path,
                 sudo: _,
             } => {
-                assert_eq!(source.as_path(), std::path::Path::new("/host/src.txt"));
+                assert_eq!(source, SourceName::Outside("/host/src.txt".into()));
                 assert_eq!(path.as_path(), std::path::Path::new("/target/dest.txt"));
             }
             other => panic!("expected CreateSymlink, got {other:?}"),
@@ -1306,23 +1306,50 @@ mod serde_tests {
 
     #[test]
     fn is_secret_source_matches_prefix() {
+        let root = Path::new("/proj");
         let secrets_dir = Path::new("/proj/secrets");
+        let named = |location: &str| SourceName::within(root, Path::new(location));
         assert!(is_secret_source(
-            &FilePath::new("/proj/secrets/api.txt"),
+            &named("/proj/secrets/api.txt"),
+            root,
             secrets_dir
         ));
         assert!(is_secret_source(
-            &FilePath::new("/proj/secrets/nested/api.txt"),
+            &named("/proj/secrets/nested/api.txt"),
+            root,
             secrets_dir
         ));
         assert!(!is_secret_source(
-            &FilePath::new("/proj/other/api.txt"),
+            &named("/proj/other/api.txt"),
+            root,
             secrets_dir
         ));
         // Non-absolute secrets_dir short-circuits to false.
         assert!(!is_secret_source(
-            &FilePath::new("/proj/secrets/api.txt"),
+            &named("/proj/secrets/api.txt"),
+            root,
             Path::new("relative/secrets"),
+        ));
+    }
+
+    #[test]
+    fn a_source_under_the_secrets_directory_is_marked_wherever_the_project_stands() {
+        let secret = SourceName::InProject("secrets/api.txt".into());
+        for root in ["/proj", "/stage/runs/a/project"] {
+            let root = Path::new(root);
+            assert!(is_secret_source(&secret, root, &root.join("secrets")));
+        }
+        // A secrets directory outside the project marks a source there.
+        let outside = SourceName::Outside("/keys/api.txt".into());
+        assert!(is_secret_source(
+            &outside,
+            Path::new("/proj"),
+            Path::new("/keys")
+        ));
+        assert!(!is_secret_source(
+            &secret,
+            Path::new("/proj"),
+            Path::new("/keys")
         ));
     }
 }
@@ -1343,7 +1370,7 @@ mod sudo_tests {
     #[test]
     fn sourced_with_sudo_propagates_to_all_sub_atoms() {
         let params = FileParams::Sourced {
-            source: host_path("/host/src"),
+            source: SourceName::Outside("/host/src".into()),
             source_span: Span::new(rimu::SourceId::empty(), 0, 0),
             path: host_path("/etc/foo"),
             mode: Some(FileMode::new(0o644)),
@@ -1376,7 +1403,7 @@ mod sudo_tests {
     #[test]
     fn sourced_without_sudo_leaves_every_sub_atom_at_false() {
         let params = FileParams::Sourced {
-            source: host_path("/host/src"),
+            source: SourceName::Outside("/host/src".into()),
             source_span: Span::new(rimu::SourceId::empty(), 0, 0),
             path: host_path("/home/me/foo"),
             mode: Some(FileMode::new(0o644)),
@@ -1402,7 +1429,7 @@ mod sudo_tests {
     #[test]
     fn change_propagates_sudo_from_sourced_resource() {
         let resource = FileResource::Sourced {
-            source: host_path("/host/src"),
+            source: SourceName::Outside("/host/src".into()),
             path: host_path("/etc/foo"),
             is_secret: false,
             sudo: true,
@@ -1447,7 +1474,7 @@ mod sudo_tests {
     /// the contract is the same on every other variant by construction.
     #[test]
     fn file_resource_back_compat_deserializes_missing_sudo_to_false() {
-        let json = r#"{"Sourced":{"source":"/h","path":"/t","is_secret":false}}"#;
+        let json = r#"{"Sourced":{"source":{"Outside":"/h"},"path":"/t","is_secret":false}}"#;
         let resource: FileResource = serde_json::from_str(json).expect("parse old payload");
         match resource {
             FileResource::Sourced { sudo, .. } => assert!(!sudo),
@@ -1457,7 +1484,7 @@ mod sudo_tests {
 
     #[test]
     fn file_change_back_compat_deserializes_missing_sudo_to_false() {
-        let json = r#"{"CreateSymlink":{"source":"/h","path":"/t"}}"#;
+        let json = r#"{"CreateSymlink":{"source":{"Outside":"/h"},"path":"/t"}}"#;
         let change: FileChange = serde_json::from_str(json).expect("parse old payload");
         match change {
             FileChange::CreateSymlink { sudo, .. } => assert!(!sudo),
@@ -1480,7 +1507,7 @@ mod key_tests {
     fn a_file_atom_s_key_is_its_location_and_its_aspect() {
         let path = || FilePath::new("/etc/nftables.conf");
         let sourced = FileParams::Sourced {
-            source: FilePath::new("/plan/nftables.conf"),
+            source: SourceName::Outside("/plan/nftables.conf".into()),
             source_span: span(),
             path: path(),
             mode: Some(FileMode::new(0o644)),
@@ -1511,7 +1538,7 @@ mod key_tests {
         );
 
         let linked = FileParams::Linked {
-            source: FilePath::new("/plan/nftables.conf"),
+            source: SourceName::Outside("/plan/nftables.conf".into()),
             source_span: span(),
             path: path(),
             sudo: false,
@@ -1530,7 +1557,7 @@ mod key_tests {
         let path = || FilePath::new("/etc/nftables.conf");
         let sourced = |source: &str, mode, sudo| {
             ResourceParams::File(FileParams::Sourced {
-                source: FilePath::new(source),
+                source: SourceName::Outside(source.into()),
                 source_span: span(),
                 path: path(),
                 mode: Some(FileMode::new(mode)),
@@ -1579,7 +1606,7 @@ mod key_tests {
             sudo: false,
         });
         let linked = ResourceParams::File(FileParams::Linked {
-            source: FilePath::new("/plan/nftables.conf"),
+            source: SourceName::Outside("/plan/nftables.conf".into()),
             source_span: span(),
             path: path(),
             sudo: false,

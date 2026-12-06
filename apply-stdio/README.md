@@ -39,7 +39,7 @@ The examples below show the `event` alone.
 The first line of every stream is the version:
 
 ```json
-{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":20}}}
+{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":21}}}
 ```
 
 `version` is [`STREAM_VERSION`](src/lib.rs), a whole number. It goes up by
@@ -87,7 +87,7 @@ record's first line, the version, and then the line whose `seq` is the
 point and every line after it:
 
 ```json
-{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":20}}}
+{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":21}}}
 {"seq":7,"at":"2026-12-06T02:36:43.151Z","event":{"ResourceStatesNodeStart":{"atom":"apt:curl"}}}
 {"seq":8,"at":"2026-12-06T02:36:43.160Z","event":{"ResourceStatesNodeComplete":{"atom":"apt:curl","state":"..."}}}
 ```
@@ -135,6 +135,30 @@ Variants carry the structured domain types ([`ResourceParams`], [`Atom`],
 [`ResourceState`], [`ResourceChange`], [`Operation`], `PlanTree<...>`) directly;
 there is no intermediate view layer. The consumer renders to text on demand
 via [`lusid-render`](../render).
+
+A value that names a source, a file or a directory a plan reads through
+a `host-path`, holds the source's name, a
+[`SourceName`](../params/src/source.rs), and never where the worker's
+machine holds it:
+
+```json
+{"InProject":"files/motd"}
+{"Outside":"/etc/motd"}
+```
+
+- `InProject` is the source's place in the project, relative to the
+  directory that holds `lusid.toml`, with no `.` and no `..`. It is the
+  same by every way in and in every start of a run, wherever the worker's
+  machine holds the project. The project's own directory is `""`.
+- `Outside` is a source that is not in the project, as the absolute path
+  the worker reads it at. No way in stages such a source.
+- The name stands wherever an event holds a source: the `source` of a
+  `file` or a `directory` item, in its params (1), its atom (2), its
+  change (4b), its operations (4c) and the change set, and the `files`,
+  the `working_dir` and the `env_file` of a `podman-compose` item and of
+  an `@operation/podman-compose`.
+- The text of an error is another thing. The message of a failed probe or
+  operation may hold the path the worker read.
 
 Outline:
 
@@ -499,7 +523,11 @@ An atom that is unknown fires nothing here: whether its item's handlers fire is 
 `digest` names the change set, as `sha256:` and 64 hex digits. It is a
 function of `selection`, `answers` and `handlers` and of nothing else: two
 previews of one selection that found the same give one digest, and it
-differs where a name differs, the answer of any atom, or any handler. It
+differs where a name differs, the answer of any atom, or any handler. A
+change and a handler's operation hold a source by its name ([Events](#events)),
+so the digest holds nothing of where the project stood on the worker's
+machine: two previews of one project give one digest from two
+directories, as two starts in a dev VM or over SSH read it. It
 is the SHA-256 of the JSON object
 `{"selection":[...],"answers":[...],"handlers":[...]}`, written with no
 space between its parts, as [`ChangeSet`](src/change_set.rs) writes it.

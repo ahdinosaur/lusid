@@ -3,6 +3,7 @@ use displaydoc::Display as DisplaydocDisplay;
 use lusid_cmd::{Command, CommandError};
 use lusid_ctx::Context;
 use lusid_fs::{self as fs, FsError};
+use lusid_params::SourceName;
 use serde::{Deserialize, Serialize};
 use std::{fmt::Display, path::PathBuf, pin::Pin, time::SystemTime};
 use thiserror::Error;
@@ -32,7 +33,7 @@ pub enum DirectoryOperation {
     /// uses the same stage-symlink-then-atomic-rename shell shape as the
     /// file equivalent.
     CreateSymlink {
-        source: FilePath,
+        source: SourceName,
         path: FilePath,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         sudo: bool,
@@ -44,7 +45,7 @@ pub enum DirectoryOperation {
     /// machine, and pre-staged onto the same host for one in a dev VM or
     /// over SSH).
     CopyTree {
-        source: FilePath,
+        source: SourceName,
         path: FilePath,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         sudo: bool,
@@ -199,7 +200,7 @@ impl OperationType for Directory {
     type ApplyStderr = Pin<Box<dyn AsyncRead + Send + 'static>>;
 
     async fn apply(
-        _ctx: &mut Context,
+        ctx: &mut Context,
         operation: &Self::Operation,
     ) -> Result<(Self::ApplyOutput, Self::ApplyStdout, Self::ApplyStderr), Self::ApplyError> {
         match operation.clone() {
@@ -220,12 +221,14 @@ impl OperationType for Directory {
             }
             DirectoryOperation::CreateSymlink { source, path, sudo } => {
                 info!(sudo, "[directory] create symlink: {} -> {}", path, source);
+                // The link leads to where this machine holds the source.
+                let source = source.location(ctx.root());
                 if sudo {
                     apply_create_symlink_sudo(source, path).await
                 } else {
                     Ok((
                         Box::pin(async move {
-                            fs::create_symlink_atomic(source.as_path(), path.as_path()).await?;
+                            fs::create_symlink_atomic(&source, path.as_path()).await?;
                             Ok(())
                         }),
                         empty_stdout(),
@@ -235,12 +238,13 @@ impl OperationType for Directory {
             }
             DirectoryOperation::CopyTree { source, path, sudo } => {
                 info!(sudo, "[directory] copy tree: {} -> {}", source, path);
+                let source = source.location(ctx.root());
                 if sudo {
                     apply_copy_tree_sudo(source, path).await
                 } else {
                     Ok((
                         Box::pin(async move {
-                            fs::copy_dir(source.as_path(), path.as_path()).await?;
+                            fs::copy_dir(&source, path.as_path()).await?;
                             Ok(())
                         }),
                         empty_stdout(),
@@ -357,7 +361,7 @@ async fn apply_create_sudo(
 }
 
 async fn apply_create_symlink_sudo(
-    source: FilePath,
+    source: PathBuf,
     path: FilePath,
 ) -> Result<
     (
@@ -378,14 +382,14 @@ async fn apply_create_symlink_sudo(
     let mut cmd = Command::new("sh");
     cmd.arg("-c")
         .arg(script)
-        .arg(source.as_path())
+        .arg(&source)
         .arg(&stage)
         .arg(path.as_path());
     run_sudo_apply(cmd.sudo(), None).await
 }
 
 async fn apply_copy_tree_sudo(
-    source: FilePath,
+    source: PathBuf,
     path: FilePath,
 ) -> Result<
     (
@@ -399,7 +403,7 @@ async fn apply_copy_tree_sudo(
     let mut cmd = Command::new("cp");
     cmd.arg("--recursive")
         .arg("--")
-        .arg(source.as_path())
+        .arg(&source)
         .arg(path.as_path());
     run_sudo_apply(cmd.sudo(), None).await
 }

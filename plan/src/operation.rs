@@ -13,7 +13,7 @@ use lusid_operation::{
         systemd::SystemdOperation,
     },
 };
-use lusid_params::ParseParams;
+use lusid_params::{ParamsContext, ParseParams};
 use rimu::{Span, Spanned, Value};
 
 use crate::PlanItemToResourceError;
@@ -39,17 +39,21 @@ pub fn is_operation_module(module: &Spanned<String>) -> Option<&str> {
 }
 
 /// Parse `params` into a typed [`Operation`] for the given operation id, or
-/// error with a span pointing at the module string.
+/// error with a span pointing at the module string. `ctx` holds the
+/// project's directory, which a `host-path` is named within.
 pub fn operation_module(
     operation_module_id: &str,
     params: Option<Spanned<Value>>,
     span: Span,
+    ctx: &ParamsContext,
 ) -> Result<Operation, PlanItemToResourceError> {
     match operation_module_id {
-        "command" => parse::<CommandOperation>(params).map(Operation::Command),
-        "systemd" => parse::<SystemdOperation>(params).map(Operation::Systemd),
-        "podman" => parse::<PodmanOperation>(params).map(Operation::Podman),
-        "podman-compose" => parse::<PodmanComposeOperation>(params).map(Operation::PodmanCompose),
+        "command" => parse::<CommandOperation>(params, ctx).map(Operation::Command),
+        "systemd" => parse::<SystemdOperation>(params, ctx).map(Operation::Systemd),
+        "podman" => parse::<PodmanOperation>(params, ctx).map(Operation::Podman),
+        "podman-compose" => {
+            parse::<PodmanComposeOperation>(params, ctx).map(Operation::PodmanCompose)
+        }
         other => Err(PlanItemToResourceError::UnsupportedOperationModuleId {
             id: other.to_string(),
             available: AVAILABLE_OPERATION_MODULES.join(", "),
@@ -58,7 +62,10 @@ pub fn operation_module(
     }
 }
 
-fn parse<O: ParseParams>(params: Option<Spanned<Value>>) -> Result<O, PlanItemToResourceError> {
+fn parse<O: ParseParams>(
+    params: Option<Spanned<Value>>,
+    ctx: &ParamsContext,
+) -> Result<O, PlanItemToResourceError> {
     let value = params.ok_or(PlanItemToResourceError::MissingParams)?;
-    O::parse_params(value).map_err(PlanItemToResourceError::Parse)
+    O::parse_params(value, ctx).map_err(PlanItemToResourceError::Parse)
 }

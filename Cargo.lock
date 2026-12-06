@@ -2823,6 +2823,7 @@ dependencies = [
  "rimu",
  "rimu-interop",
  "serde",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.18",
  "tracing",
@@ -2856,6 +2857,7 @@ name = "lusid-render"
 version = "0.2.0"
 dependencies = [
  "lusid-operation",
+ "lusid-params",
  "lusid-plan",
  "lusid-resource",
  "ratatui",

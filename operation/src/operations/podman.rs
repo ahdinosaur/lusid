@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use lusid_cmd::{Command, CommandError};
 use lusid_ctx::Context;
-use lusid_params::{ParseError, ParseParams, StructFields};
+use lusid_params::{ParamsContext, ParseError, ParseParams, StructFields};
 use rimu::{Spanned, Value};
 use serde::{Deserialize, Serialize};
 use std::{fmt::Display, pin::Pin};
@@ -100,8 +100,11 @@ impl ParseParams for PodmanOperation {
     /// fight the drift detector. Use `@resource/podman state: "present"` for
     /// declarative container creation. Compose actions live in
     /// `@operation/podman-compose`.
-    fn parse_params(value: Spanned<Value>) -> Result<Self, Spanned<ParseError>> {
-        let mut fields = StructFields::new(value)?;
+    fn parse_params(
+        value: Spanned<Value>,
+        ctx: &ParamsContext,
+    ) -> Result<Self, Spanned<ParseError>> {
+        let mut fields = StructFields::new(value, ctx)?;
         let action = fields.take_discriminator("action", &["start", "stop", "remove"])?;
         let out = match action {
             "start" => PodmanOperation::Start {
@@ -237,19 +240,24 @@ mod tests {
 
     #[test]
     fn parse_start_action() {
-        let op = PodmanOperation::parse_params(obj(vec![
-            ("action", Value::String("start".into())),
-            ("name", Value::String("web".into())),
-        ]))
+        let op = PodmanOperation::parse_params(
+            obj(vec![
+                ("action", Value::String("start".into())),
+                ("name", Value::String("web".into())),
+            ]),
+            &ParamsContext::new("/project"),
+        )
         .expect("parse");
         assert!(matches!(op, PodmanOperation::Start { .. }));
     }
 
     #[test]
     fn parse_rejects_unknown_action() {
-        let err =
-            PodmanOperation::parse_params(obj(vec![("action", Value::String("create".into()))]))
-                .expect_err("create is intentionally not author-facing");
+        let err = PodmanOperation::parse_params(
+            obj(vec![("action", Value::String("create".into()))]),
+            &ParamsContext::new("/project"),
+        )
+        .expect_err("create is intentionally not author-facing");
         assert!(matches!(
             err.inner(),
             ParseError::UnknownDiscriminator { .. }

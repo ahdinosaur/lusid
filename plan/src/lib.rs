@@ -298,7 +298,7 @@ async fn plan_item_to_resource(
                 span: module.span(),
             });
         }
-        parse_on_change(on_change)?
+        parse_on_change(on_change, ctx)?
     };
 
     let item_at = |id: ItemId| PlanNodeId::PlanItem {
@@ -323,7 +323,7 @@ async fn plan_item_to_resource(
         .collect();
 
     if let Some(resource_module_id) = is_resource_module(&module) {
-        let params = resource_module(resource_module_id, params_value, module.span())?;
+        let params = resource_module(resource_module_id, params_value, module.span(), ctx)?;
         Ok(PlanTree::Leaf {
             meta: PlanMeta {
                 id,
@@ -374,9 +374,11 @@ async fn plan_item_to_resource(
 ///
 /// Each entry must use a `@operation/<id>` module string; any other prefix
 /// (nested plan path, `@resource/...`) surfaces as
-/// `OnChangeItemModuleNotAnOperation`.
+/// `OnChangeItemModuleNotAnOperation`. `ctx` holds the project's directory,
+/// which a `host-path` of an operation is named within.
 fn parse_on_change(
     items: Vec<Spanned<crate::model::InlineOperation>>,
+    ctx: &ParamsContext,
 ) -> Result<Vec<lusid_operation::Operation>, PlanItemToResourceError> {
     let mut out = Vec::with_capacity(items.len());
     for spanned in items {
@@ -387,7 +389,7 @@ fn parse_on_change(
                 span: item.module.span(),
             }
         })?;
-        let op = operation::operation_module(op_id, item.params, item.module.span())?;
+        let op = operation::operation_module(op_id, item.params, item.module.span(), ctx)?;
         out.push(op);
     }
     Ok(out)
@@ -609,7 +611,8 @@ setup: (params, system) =>
                 let path = meta.item_path().expect("a leaf is a plan item").clone();
                 let scope = SubItemScope::Atoms(path);
                 let atoms = map_plan_subitems(scope, node, |params| {
-                    params.resources(std::path::Path::new("/scratch/secrets"))
+                    let root = std::path::Path::new("/scratch");
+                    params.resources(root, &root.join("secrets"))
                 });
                 PlanTree::branch(meta, atoms)
             }

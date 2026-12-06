@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Display;
 use std::fmt::Write;
-use std::path::PathBuf;
+use std::path::Path;
 
 use async_trait::async_trait;
 use lusid_causality::{CausalityMeta, CausalityTree};
@@ -9,12 +9,11 @@ use lusid_cmd::{Command, CommandError};
 use lusid_ctx::Context;
 use lusid_operation::{
     Operation,
-    operations::{
-        file::FilePath,
-        podman_compose::{COMPOSE_CONFIG_HASH_LABEL, PodmanComposeOperation, marker_network_name},
+    operations::podman_compose::{
+        COMPOSE_CONFIG_HASH_LABEL, PodmanComposeOperation, marker_network_name,
     },
 };
-use lusid_params::{DeclaredParams, Kind, Param, ParseError, Shape, StructFields};
+use lusid_params::{DeclaredParams, Kind, Param, ParseError, Shape, SourceName, StructFields};
 use rimu::{Span, Spanned, Value};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -47,7 +46,7 @@ pub enum PodmanComposeParams {
         /// diagnostics that surface post-parse. Skipped on the wire.
         #[serde(skip, default)]
         project_span: Span,
-        files: Vec<FilePath>,
+        files: Vec<SourceName>,
         /// Parallel to `files`: span per element so a "this file is missing"
         /// diagnostic points at the offending list entry. Skipped on the
         /// wire (validation runs pre-emit).
@@ -56,11 +55,11 @@ pub enum PodmanComposeParams {
         /// Compose project working directory. Defaults at parse-time to the
         /// parent directory of `files[0]` so relative paths inside the
         /// compose YAML resolve consistently.
-        working_dir: FilePath,
+        working_dir: SourceName,
         #[serde(skip, default)]
         working_dir_span: Span,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        env_file: Option<FilePath>,
+        env_file: Option<SourceName>,
         #[serde(skip, default)]
         env_file_span: Option<Span>,
         /// Populated by [`PodmanComposeParams::prepare`]; `None` until then.
@@ -147,38 +146,21 @@ impl DeclaredParams for PodmanComposeParams {
                         project_span,
                     ));
                 }
-                let (files, files_spans): (Vec<FilePath>, Vec<Span>) = files_spanned
-                    .into_iter()
-                    .map(|spanned| {
-                        let (path, span) = spanned.take();
-                        (FilePath::new(path.to_string_lossy().into_owned()), span)
-                    })
-                    .unzip();
+                let (files, files_spans): (Vec<SourceName>, Vec<Span>) =
+                    files_spanned.into_iter().map(Spanned::take).unzip();
                 let working_dir_spanned = fields.optional_host_path_spanned("working_dir")?;
                 let (working_dir, working_dir_span) = match working_dir_spanned {
-                    Some(spanned) => {
-                        let (path, span) = spanned.take();
-                        (FilePath::new(path.to_string_lossy().into_owned()), span)
-                    }
-                    None => {
-                        // Default to the parent directory of the first compose file.
-                        // The list-non-empty check above guarantees indexing is safe.
-                        let first = files[0].as_path();
-                        let parent = first.parent().unwrap_or_else(|| std::path::Path::new("."));
-                        (
-                            FilePath::new(parent.to_string_lossy().into_owned()),
-                            files_spans[0].clone(),
-                        )
-                    }
+                    Some(spanned) => spanned.take(),
+                    // Default to the directory that holds the first compose
+                    // file. The list-non-empty check above guarantees
+                    // indexing is safe.
+                    None => (files[0].directory(), files_spans[0].clone()),
                 };
                 let env_file_spanned = fields.optional_host_path_spanned("env_file")?;
                 let (env_file, env_file_span) = match env_file_spanned {
                     Some(spanned) => {
-                        let (path, span) = spanned.take();
-                        (
-                            Some(FilePath::new(path.to_string_lossy().into_owned())),
-                            Some(span),
-                        )
+                        let (env_file, span) = spanned.take();
+                        (Some(env_file), Some(span))
                     }
                     None => (None, None),
                 };
@@ -259,10 +241,10 @@ impl Display for PodmanComposeParams {
 pub enum PodmanComposeResource {
     Present {
         project: String,
-        files: Vec<FilePath>,
-        working_dir: FilePath,
+        files: Vec<SourceName>,
+        working_dir: SourceName,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        env_file: Option<FilePath>,
+        env_file: Option<SourceName>,
         config_hash: String,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         sudo: bool,
@@ -347,10 +329,10 @@ pub enum PodmanComposeChange {
     /// Project absent on target but declared present. Bring it up.
     Up {
         project: String,
-        files: Vec<FilePath>,
-        working_dir: FilePath,
+        files: Vec<SourceName>,
+        working_dir: SourceName,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        env_file: Option<FilePath>,
+        env_file: Option<SourceName>,
         config_hash: String,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         sudo: bool,
@@ -361,10 +343,10 @@ pub enum PodmanComposeChange {
     /// edges (see [`PodmanCompose::operations`]).
     Recreate {
         project: String,
-        files: Vec<FilePath>,
-        working_dir: FilePath,
+        files: Vec<SourceName>,
+        working_dir: SourceName,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        env_file: Option<FilePath>,
+        env_file: Option<SourceName>,
         config_hash: String,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         sudo: bool,
@@ -613,9 +595,9 @@ async fn probe_state(
 /// place.
 fn up_ops(
     project: String,
-    files: Vec<FilePath>,
-    working_dir: FilePath,
-    env_file: Option<FilePath>,
+    files: Vec<SourceName>,
+    working_dir: SourceName,
+    env_file: Option<SourceName>,
     config_hash: String,
     sudo: bool,
     after_down_id: Option<&'static str>,
@@ -677,9 +659,9 @@ fn down_ops(project: String, sudo: bool) -> Vec<CausalityTree<Operation>> {
 /// up, with causality edges so the scheduler runs them in order.
 fn recreate_ops(
     project: String,
-    files: Vec<FilePath>,
-    working_dir: FilePath,
-    env_file: Option<FilePath>,
+    files: Vec<SourceName>,
+    working_dir: SourceName,
+    env_file: Option<SourceName>,
     config_hash: String,
     sudo: bool,
 ) -> Vec<CausalityTree<Operation>> {
@@ -715,8 +697,8 @@ fn recreate_ops(
 fn compose_config_hash(
     project: &str,
     sudo: bool,
-    files: &[(FilePath, Vec<u8>)],
-    env_file: Option<(&FilePath, &[u8])>,
+    files: &[(SourceName, Vec<u8>)],
+    env_file: Option<(&SourceName, &[u8])>,
 ) -> String {
     let mut hasher = Sha256::new();
     hasher.update(COMPOSE_CONFIG_HASH_WIRE_VERSION.as_bytes());
@@ -749,18 +731,18 @@ fn compose_config_hash(
 /// Span-aware errors surfaced by [`PodmanComposeParams::prepare`].
 #[derive(Debug, Error)]
 pub enum PodmanComposePrepareError {
-    #[error("failed to read compose file {path:?} (entry {index} of `files:`)")]
+    #[error("failed to read compose file {path} (entry {index} of `files:`)")]
     ComposeFileRead {
-        path: PathBuf,
+        path: SourceName,
         span: Span,
         index: usize,
         #[source]
         source: io::Error,
     },
 
-    #[error("failed to read compose env_file {path:?}")]
+    #[error("failed to read compose env_file {path}")]
     ComposeEnvFileRead {
-        path: PathBuf,
+        path: SourceName,
         span: Span,
         #[source]
         source: io::Error,
@@ -771,8 +753,10 @@ impl PodmanComposeParams {
     /// Read the compose files referenced by the params and bake the
     /// resulting hash into the params. Called by the apply pipeline between
     /// [`crate::ResourceParams::validate_host_paths`] and the `resources()`
-    /// expansion. For `Absent` variants this is a pass-through.
-    pub async fn prepare(self) -> Result<Self, PodmanComposePrepareError> {
+    /// expansion. For `Absent` variants this is a pass-through. Each file is
+    /// read where the project at `root` holds it, and the hash is of what
+    /// the files hold, so it is the same whatever `root` is.
+    pub async fn prepare(self, root: &Path) -> Result<Self, PodmanComposePrepareError> {
         match self {
             PodmanComposeParams::Present {
                 project,
@@ -786,24 +770,24 @@ impl PodmanComposeParams {
                 config_hash: _,
                 sudo,
             } => {
-                let mut files_with_bytes: Vec<(FilePath, Vec<u8>)> =
+                let mut files_with_bytes: Vec<(SourceName, Vec<u8>)> =
                     Vec::with_capacity(files.len());
                 for (index, file) in files.iter().enumerate() {
-                    let bytes = tokio::fs::read(file.as_path()).await.map_err(|source| {
-                        PodmanComposePrepareError::ComposeFileRead {
-                            path: file.as_path().to_path_buf(),
+                    let bytes = tokio::fs::read(file.location(root))
+                        .await
+                        .map_err(|source| PodmanComposePrepareError::ComposeFileRead {
+                            path: file.clone(),
                             span: files_spans[index].clone(),
                             index,
                             source,
-                        }
-                    })?;
+                        })?;
                     files_with_bytes.push((file.clone(), bytes));
                 }
                 let env_file_bytes = match (env_file.as_ref(), env_file_span.as_ref()) {
                     (Some(ef), Some(span)) => {
-                        let bytes = tokio::fs::read(ef.as_path()).await.map_err(|source| {
+                        let bytes = tokio::fs::read(ef.location(root)).await.map_err(|source| {
                             PodmanComposePrepareError::ComposeEnvFileRead {
-                                path: ef.as_path().to_path_buf(),
+                                path: ef.clone(),
                                 span: span.clone(),
                                 source,
                             }
@@ -838,15 +822,15 @@ impl PodmanComposeParams {
 
 #[cfg(test)]
 mod tests {
-    use lusid_params::ParseParams;
+    use lusid_params::{ParamsContext, ParseParams};
 
     use super::*;
 
     fn resource(project: &str, hash: &str) -> PodmanComposeResource {
         PodmanComposeResource::Present {
             project: project.into(),
-            files: vec![FilePath::new("/etc/compose/app.yaml")],
-            working_dir: FilePath::new("/etc/compose"),
+            files: vec![SourceName::Outside("/etc/compose/app.yaml".into())],
+            working_dir: SourceName::Outside("/etc/compose".into()),
             env_file: None,
             config_hash: hash.into(),
             sudo: false,
@@ -911,9 +895,12 @@ mod tests {
         // a new field in a future refactor.
         let r = PodmanComposeResource::Present {
             project: "app".into(),
-            files: vec![FilePath::new("/c/a.yaml"), FilePath::new("/c/b.yaml")],
-            working_dir: FilePath::new("/c"),
-            env_file: Some(FilePath::new("/c/.env")),
+            files: vec![
+                SourceName::Outside("/c/a.yaml".into()),
+                SourceName::Outside("/c/b.yaml".into()),
+            ],
+            working_dir: SourceName::Outside("/c".into()),
+            env_file: Some(SourceName::Outside("/c/.env".into())),
             config_hash: "h".into(),
             sudo: true,
         };
@@ -929,7 +916,7 @@ mod tests {
             } => {
                 assert_eq!(project, "app");
                 assert_eq!(files.len(), 2);
-                assert_eq!(working_dir.as_path().to_str().unwrap(), "/c");
+                assert_eq!(working_dir, SourceName::Outside("/c".into()));
                 assert!(env_file.is_some());
                 assert!(sudo);
             }
@@ -947,8 +934,8 @@ mod tests {
         assert!(PodmanCompose::change(&r, &s).is_none());
     }
 
-    fn file_bytes(path: &str, body: &[u8]) -> (FilePath, Vec<u8>) {
-        (FilePath::new(path), body.to_vec())
+    fn file_bytes(path: &str, body: &[u8]) -> (SourceName, Vec<u8>) {
+        (SourceName::Outside(path.into()), body.to_vec())
     }
 
     #[test]
@@ -1013,7 +1000,7 @@ mod tests {
     #[test]
     fn hash_changes_when_env_file_added() {
         let files = vec![file_bytes("/c/a.yaml", b"x")];
-        let env_path = FilePath::new("/c/.env");
+        let env_path = SourceName::Outside("/c/.env".into());
         let env_bytes: &[u8] = b"X=1\n";
         let without = compose_config_hash("app", false, &files, None);
         let with = compose_config_hash("app", false, &files, Some((&env_path, env_bytes)));
@@ -1023,7 +1010,7 @@ mod tests {
     #[test]
     fn hash_changes_when_env_file_contents_change() {
         let files = vec![file_bytes("/c/a.yaml", b"x")];
-        let env_path = FilePath::new("/c/.env");
+        let env_path = SourceName::Outside("/c/.env".into());
         let a = compose_config_hash("app", false, &files, Some((&env_path, b"X=1\n")));
         let b = compose_config_hash("app", false, &files, Some((&env_path, b"X=2\n")));
         assert_ne!(a, b);
@@ -1066,16 +1053,19 @@ mod tests {
     }
 
     fn host_path(p: &str) -> Value {
-        Value::HostPath(PathBuf::from(p))
+        Value::HostPath(std::path::PathBuf::from(p))
     }
 
     #[test]
     fn parse_present_minimal_form() {
-        let params = PodmanComposeParams::parse_params(object(vec![
-            ("state", Value::String("present".into())),
-            ("project", Value::String("myapp".into())),
-            ("files", Value::List(vec![s(host_path("/c/app.yaml"))])),
-        ]))
+        let params = PodmanComposeParams::parse_params(
+            object(vec![
+                ("state", Value::String("present".into())),
+                ("project", Value::String("myapp".into())),
+                ("files", Value::List(vec![s(host_path("/c/app.yaml"))])),
+            ]),
+            &ParamsContext::new("/project"),
+        )
         .expect("parse");
         match params {
             PodmanComposeParams::Present {
@@ -1093,19 +1083,50 @@ mod tests {
     }
 
     #[test]
+    fn a_compose_item_names_what_it_reads_by_its_place_in_the_project_whatever_the_project_s_root()
+    {
+        let parsed = |root: &str| {
+            let files = vec![s(host_path(&format!("{root}/compose/app.yaml")))];
+            let params = PodmanComposeParams::parse_params(
+                object(vec![
+                    ("state", Value::String("present".into())),
+                    ("project", Value::String("myapp".into())),
+                    ("files", Value::List(files)),
+                    ("env_file", host_path(&format!("{root}/.env"))),
+                ]),
+                &ParamsContext::new(root),
+            );
+            serde_json::to_value(params.expect("parse")).expect("params are written as JSON")
+        };
+
+        let written = parsed("/stage/runs/a/project");
+
+        assert_eq!(written, parsed("/stage/runs/b/project"));
+        let present = &written["Present"];
+        let in_project = |name: &str| serde_json::json!({ "InProject": name });
+        assert_eq!(present["files"][0], in_project("compose/app.yaml"));
+        // The working directory is the one that holds the first file.
+        assert_eq!(present["working_dir"], in_project("compose"));
+        assert_eq!(present["env_file"], in_project(".env"));
+    }
+
+    #[test]
     fn parse_present_defaults_working_dir_to_first_file_parent() {
-        let params = PodmanComposeParams::parse_params(object(vec![
-            ("state", Value::String("present".into())),
-            ("project", Value::String("myapp".into())),
-            (
-                "files",
-                Value::List(vec![s(host_path("/etc/compose/app.yaml"))]),
-            ),
-        ]))
+        let params = PodmanComposeParams::parse_params(
+            object(vec![
+                ("state", Value::String("present".into())),
+                ("project", Value::String("myapp".into())),
+                (
+                    "files",
+                    Value::List(vec![s(host_path("/etc/compose/app.yaml"))]),
+                ),
+            ]),
+            &ParamsContext::new("/project"),
+        )
         .expect("parse");
         match params {
             PodmanComposeParams::Present { working_dir, .. } => {
-                assert_eq!(working_dir.as_path().to_str().unwrap(), "/etc/compose");
+                assert_eq!(working_dir, SourceName::Outside("/etc/compose".into()));
             }
             other => panic!("expected Present, got {other:?}"),
         }
@@ -1113,12 +1134,15 @@ mod tests {
 
     #[test]
     fn parse_present_carries_env_file_when_set() {
-        let params = PodmanComposeParams::parse_params(object(vec![
-            ("state", Value::String("present".into())),
-            ("project", Value::String("myapp".into())),
-            ("files", Value::List(vec![s(host_path("/c/app.yaml"))])),
-            ("env_file", host_path("/c/.env")),
-        ]))
+        let params = PodmanComposeParams::parse_params(
+            object(vec![
+                ("state", Value::String("present".into())),
+                ("project", Value::String("myapp".into())),
+                ("files", Value::List(vec![s(host_path("/c/app.yaml"))])),
+                ("env_file", host_path("/c/.env")),
+            ]),
+            &ParamsContext::new("/project"),
+        )
         .expect("parse");
         match params {
             PodmanComposeParams::Present { env_file, .. } => {
@@ -1130,11 +1154,14 @@ mod tests {
 
     #[test]
     fn parse_present_rejects_invalid_project_name() {
-        let err = PodmanComposeParams::parse_params(object(vec![
-            ("state", Value::String("present".into())),
-            ("project", Value::String("My_App".into())),
-            ("files", Value::List(vec![s(host_path("/c/app.yaml"))])),
-        ]))
+        let err = PodmanComposeParams::parse_params(
+            object(vec![
+                ("state", Value::String("present".into())),
+                ("project", Value::String("My_App".into())),
+                ("files", Value::List(vec![s(host_path("/c/app.yaml"))])),
+            ]),
+            &ParamsContext::new("/project"),
+        )
         .expect_err("should reject uppercase project");
         match err.inner() {
             ParseError::InvalidValue { reason, .. } => {
@@ -1146,11 +1173,14 @@ mod tests {
 
     #[test]
     fn parse_present_rejects_empty_files() {
-        let err = PodmanComposeParams::parse_params(object(vec![
-            ("state", Value::String("present".into())),
-            ("project", Value::String("app".into())),
-            ("files", Value::List(vec![])),
-        ]))
+        let err = PodmanComposeParams::parse_params(
+            object(vec![
+                ("state", Value::String("present".into())),
+                ("project", Value::String("app".into())),
+                ("files", Value::List(vec![])),
+            ]),
+            &ParamsContext::new("/project"),
+        )
         .expect_err("should reject empty files");
         match err.inner() {
             ParseError::InvalidValue { reason, .. } => {
@@ -1162,10 +1192,13 @@ mod tests {
 
     #[test]
     fn parse_absent_minimal_form() {
-        let params = PodmanComposeParams::parse_params(object(vec![
-            ("state", Value::String("absent".into())),
-            ("project", Value::String("myapp".into())),
-        ]))
+        let params = PodmanComposeParams::parse_params(
+            object(vec![
+                ("state", Value::String("absent".into())),
+                ("project", Value::String("myapp".into())),
+            ]),
+            &ParamsContext::new("/project"),
+        )
         .expect("parse");
         match params {
             PodmanComposeParams::Absent { project, sudo, .. } => {
@@ -1178,10 +1211,13 @@ mod tests {
 
     #[test]
     fn parse_absent_rejects_invalid_project_name() {
-        let err = PodmanComposeParams::parse_params(object(vec![
-            ("state", Value::String("absent".into())),
-            ("project", Value::String("".into())),
-        ]))
+        let err = PodmanComposeParams::parse_params(
+            object(vec![
+                ("state", Value::String("absent".into())),
+                ("project", Value::String("".into())),
+            ]),
+            &ParamsContext::new("/project"),
+        )
         .expect_err("should reject empty project");
         assert!(matches!(err.inner(), ParseError::InvalidValue { .. }));
     }
@@ -1192,8 +1228,8 @@ mod tests {
     fn up_change_lowers_to_up_plus_marker_install() {
         let change = PodmanComposeChange::Up {
             project: "app".into(),
-            files: vec![FilePath::new("/c/a.yaml")],
-            working_dir: FilePath::new("/c"),
+            files: vec![SourceName::Outside("/c/a.yaml".into())],
+            working_dir: SourceName::Outside("/c".into()),
             env_file: None,
             config_hash: "h".into(),
             sudo: false,
@@ -1206,8 +1242,8 @@ mod tests {
     fn recreate_change_lowers_to_four_ops_in_order() {
         let change = PodmanComposeChange::Recreate {
             project: "app".into(),
-            files: vec![FilePath::new("/c/a.yaml")],
-            working_dir: FilePath::new("/c"),
+            files: vec![SourceName::Outside("/c/a.yaml".into())],
+            working_dir: SourceName::Outside("/c".into()),
             env_file: None,
             config_hash: "h".into(),
             sudo: false,
@@ -1243,9 +1279,9 @@ mod key_tests {
         let present = |sudo| PodmanComposeParams::Present {
             project: "blog".into(),
             project_span: span(),
-            files: vec![FilePath::new("/plan/compose.yaml")],
+            files: vec![SourceName::Outside("/plan/compose.yaml".into())],
             files_spans: vec![span()],
-            working_dir: FilePath::new("/plan"),
+            working_dir: SourceName::Outside("/plan".into()),
             working_dir_span: span(),
             env_file: None,
             env_file_span: None,
@@ -1271,9 +1307,9 @@ mod key_tests {
             ResourceParams::PodmanCompose(PodmanComposeParams::Present {
                 project: "blog".into(),
                 project_span: span(),
-                files: vec![FilePath::new(file)],
+                files: vec![SourceName::Outside(file.into())],
                 files_spans: vec![span()],
-                working_dir: FilePath::new("/plan"),
+                working_dir: SourceName::Outside("/plan".into()),
                 working_dir_span: span(),
                 env_file: None,
                 env_file_span: None,

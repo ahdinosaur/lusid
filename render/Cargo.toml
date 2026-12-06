@@ -10,3 +10,6 @@ lusid-resource = { path = "../resource", version = "0.2" }
 ratatui = "0.30"
 similar = { version = "2", default-features = false, features = ["text"] }
 termtree = "1.0.0"
+
+[dev-dependencies]
+lusid-params = { path = "../params", version = "0.2" }

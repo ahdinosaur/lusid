@@ -2,7 +2,7 @@
 //! under the `@resource/<id>` namespace (e.g. `@resource/apt`, `@resource/file`).
 //! This module routes a plan item's module string to the matching [`ResourceType`] impl.
 
-use lusid_params::ParseParams;
+use lusid_params::{ParamsContext, ParseParams};
 use lusid_resource::{
     ResourceParams, ResourceType, apt::Apt, apt_repo::AptRepo, aur::Aur, command::Command,
     directory::Directory, file::File, flatpak::Flatpak, flatpak_remote::FlatpakRemote, git::Git,
@@ -22,34 +22,49 @@ pub fn is_resource_module(module: &Spanned<String>) -> Option<&str> {
 
 /// Parse `params` into the typed [`ResourceParams`] of the given resource
 /// id. `span` is the module string's, which an unknown id is placed by.
+/// `ctx` holds the project's directory, which a `host-path` is named
+/// within.
 pub fn resource_module(
     resource_module_id: &str,
     params: Option<Spanned<Value>>,
     span: Span,
+    ctx: &ParamsContext,
 ) -> Result<ResourceParams, PlanItemToResourceError> {
     match resource_module_id {
-        Apt::ID => resource_module_for_resource::<Apt>(params).map(ResourceParams::Apt),
-        AptRepo::ID => resource_module_for_resource::<AptRepo>(params).map(ResourceParams::AptRepo),
-        Aur::ID => resource_module_for_resource::<Aur>(params).map(ResourceParams::Aur),
-        File::ID => resource_module_for_resource::<File>(params).map(ResourceParams::File),
+        Apt::ID => resource_module_for_resource::<Apt>(params, ctx).map(ResourceParams::Apt),
+        AptRepo::ID => {
+            resource_module_for_resource::<AptRepo>(params, ctx).map(ResourceParams::AptRepo)
+        }
+        Aur::ID => resource_module_for_resource::<Aur>(params, ctx).map(ResourceParams::Aur),
+        File::ID => resource_module_for_resource::<File>(params, ctx).map(ResourceParams::File),
         Directory::ID => {
-            resource_module_for_resource::<Directory>(params).map(ResourceParams::Directory)
+            resource_module_for_resource::<Directory>(params, ctx).map(ResourceParams::Directory)
         }
-        Flatpak::ID => resource_module_for_resource::<Flatpak>(params).map(ResourceParams::Flatpak),
-        FlatpakRemote::ID => {
-            resource_module_for_resource::<FlatpakRemote>(params).map(ResourceParams::FlatpakRemote)
+        Flatpak::ID => {
+            resource_module_for_resource::<Flatpak>(params, ctx).map(ResourceParams::Flatpak)
         }
-        Pacman::ID => resource_module_for_resource::<Pacman>(params).map(ResourceParams::Pacman),
-        Podman::ID => resource_module_for_resource::<Podman>(params).map(ResourceParams::Podman),
-        PodmanCompose::ID => {
-            resource_module_for_resource::<PodmanCompose>(params).map(ResourceParams::PodmanCompose)
+        FlatpakRemote::ID => resource_module_for_resource::<FlatpakRemote>(params, ctx)
+            .map(ResourceParams::FlatpakRemote),
+        Pacman::ID => {
+            resource_module_for_resource::<Pacman>(params, ctx).map(ResourceParams::Pacman)
         }
-        Command::ID => resource_module_for_resource::<Command>(params).map(ResourceParams::Command),
-        Git::ID => resource_module_for_resource::<Git>(params).map(ResourceParams::Git),
-        Secret::ID => resource_module_for_resource::<Secret>(params).map(ResourceParams::Secret),
-        Systemd::ID => resource_module_for_resource::<Systemd>(params).map(ResourceParams::Systemd),
-        User::ID => resource_module_for_resource::<User>(params).map(ResourceParams::User),
-        Group::ID => resource_module_for_resource::<Group>(params).map(ResourceParams::Group),
+        Podman::ID => {
+            resource_module_for_resource::<Podman>(params, ctx).map(ResourceParams::Podman)
+        }
+        PodmanCompose::ID => resource_module_for_resource::<PodmanCompose>(params, ctx)
+            .map(ResourceParams::PodmanCompose),
+        Command::ID => {
+            resource_module_for_resource::<Command>(params, ctx).map(ResourceParams::Command)
+        }
+        Git::ID => resource_module_for_resource::<Git>(params, ctx).map(ResourceParams::Git),
+        Secret::ID => {
+            resource_module_for_resource::<Secret>(params, ctx).map(ResourceParams::Secret)
+        }
+        Systemd::ID => {
+            resource_module_for_resource::<Systemd>(params, ctx).map(ResourceParams::Systemd)
+        }
+        User::ID => resource_module_for_resource::<User>(params, ctx).map(ResourceParams::User),
+        Group::ID => resource_module_for_resource::<Group>(params, ctx).map(ResourceParams::Group),
         other => Err(PlanItemToResourceError::UnsupportedResourceModuleId {
             id: other.to_string(),
             span,
@@ -59,7 +74,8 @@ pub fn resource_module(
 
 fn resource_module_for_resource<R: ResourceType>(
     params_value: Option<Spanned<Value>>,
+    ctx: &ParamsContext,
 ) -> Result<R::Params, PlanItemToResourceError> {
     let params_value = params_value.ok_or(PlanItemToResourceError::MissingParams)?;
-    R::Params::parse_params(params_value).map_err(PlanItemToResourceError::Parse)
+    R::Params::parse_params(params_value, ctx).map_err(PlanItemToResourceError::Parse)
 }

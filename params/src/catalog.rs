@@ -13,7 +13,10 @@
 use rimu::{Spanned, Value};
 use serde::Serialize;
 
-use crate::parse::{ParseError, ParseParams, StructFields};
+use crate::{
+    ParamsContext,
+    parse::{ParseError, ParseParams, StructFields},
+};
 
 /// The type of a param's value. A scalar is written as the word a plan's
 /// own `params` schema has for it, and a list as `list of` its item's.
@@ -154,8 +157,11 @@ pub trait DeclaredParams: Sized {
 }
 
 impl<P: DeclaredParams> ParseParams for P {
-    fn parse_params(value: Spanned<Value>) -> Result<Self, Spanned<ParseError>> {
-        let mut fields = StructFields::new(value)?;
+    fn parse_params(
+        value: Spanned<Value>,
+        ctx: &ParamsContext,
+    ) -> Result<Self, Spanned<ParseError>> {
+        let mut fields = StructFields::new(value, ctx)?;
         let params = P::parse_fields(&mut fields)?;
         fields.finish()?;
         Ok(params)

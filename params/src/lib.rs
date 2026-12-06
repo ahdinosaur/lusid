@@ -7,6 +7,7 @@
 
 pub mod catalog;
 pub mod parse;
+mod source;
 mod spelling;
 
 pub use crate::catalog::{DeclaredParams, Kind, Param, Shape, When};
@@ -14,6 +15,7 @@ pub use crate::parse::{
     Asked, How, ParseError, ParseParams, StructFields, parse_bool, parse_host_path, parse_list,
     parse_number, parse_string, parse_target_path, parse_u32,
 };
+pub use crate::source::SourceName;
 pub use crate::spelling::{DotDotAfterSymlink, resolve_by_text};
 
 use std::path::{Path, PathBuf};
@@ -24,9 +26,11 @@ use rimu::{Span, Spanned, Value, ValueObject};
 use rimu_interop::FromRimu;
 use thiserror::Error;
 
-/// Coercion context for [`validate`].
+/// Coercion context for [`validate`], and what a parser of params is handed
+/// ([`ParseParams`]): the project's directory, which a `host-path` is named
+/// within ([`SourceName`]).
 ///
-/// Carries the **fallback root path** used to resolve relative `host-path` strings
+/// For [`validate`] it carries the **fallback root path** used to resolve relative `host-path` strings
 /// whose value span doesn't point at a real source file - e.g. CLI-supplied
 /// `--params` JSON, where the `SourceId` is empty. Strings whose span carries a
 /// real `.lusid` source resolve against that file's parent directory instead,

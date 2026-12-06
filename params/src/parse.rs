@@ -46,7 +46,7 @@ use indexmap::IndexMap;
 use rimu::{Number, Span, Spanned, Value};
 use thiserror::Error;
 
-use crate::{innermost_span, spelling::resolve_by_text};
+use crate::{ParamsContext, SourceName, innermost_span, spelling::resolve_by_text};
 
 /// Failures while parsing a Rimu value into a typed Rust value.
 #[derive(Debug, Clone, Error, Display)]
@@ -140,8 +140,14 @@ impl ParseError {
 /// This is the resource-boundary trait: an `@operation/<id>` implements it,
 /// and the `Params` type of a `@resource/<id>` has it through its
 /// [`DeclaredParams`](crate::DeclaredParams).
+///
+/// `ctx` holds the project's directory as this machine holds it, which a
+/// `host-path` is named within ([`SourceName`]).
 pub trait ParseParams: Sized {
-    fn parse_params(value: Spanned<Value>) -> Result<Self, Spanned<ParseError>>;
+    fn parse_params(
+        value: Spanned<Value>,
+        ctx: &ParamsContext,
+    ) -> Result<Self, Spanned<ParseError>>;
 }
 
 /// Helper that consumes a Rimu object's fields by name, returning typed values
@@ -159,6 +165,8 @@ pub struct StructFields {
     map: IndexMap<String, Spanned<Value>>,
     span: Span,
     asked: Vec<Asked>,
+    /// The project's directory, which a `host-path` field is named within.
+    root: PathBuf,
 }
 
 /// One key a parser asked [`StructFields`] for, and how it asked.
@@ -188,14 +196,16 @@ pub enum How {
 }
 
 impl StructFields {
-    /// Take the value apart as an object. Errors if the value isn't an object.
-    pub fn new(value: Spanned<Value>) -> Result<Self, Spanned<ParseError>> {
+    /// Take the value apart as an object, in the project `ctx` holds the
+    /// directory of. Errors if the value isn't an object.
+    pub fn new(value: Spanned<Value>, ctx: &ParamsContext) -> Result<Self, Spanned<ParseError>> {
         let (value, span) = value.take();
         match value {
             Value::Object(map) => Ok(StructFields {
                 map,
                 span,
                 asked: Vec::new(),
+                root: ctx.root_path().to_path_buf(),
             }),
             other => Err(Spanned::new(
                 ParseError::TypeMismatch {
@@ -369,35 +379,25 @@ impl StructFields {
         self.optional(key, parse_u32)
     }
 
-    /// Convenience: read a required host-path field, returning a fully resolved
-    /// absolute [`PathBuf`].
-    pub fn required_host_path(&mut self, key: &str) -> Result<PathBuf, Spanned<ParseError>> {
-        self.required(key, parse_host_path)
-    }
-
-    /// Same as [`required_host_path`](Self::required_host_path) but also
-    /// returns the [`Span`] of the source value, so downstream validation
-    /// failures (e.g. "source missing on disk") can point at the offending
+    /// Read a required host-path field: the name of the source it leads
+    /// to ([`SourceName`]), with the [`Span`] of the value, so a later
+    /// failure (e.g. "source missing on disk") can point at the offending
     /// `.lusid` line.
     pub fn required_host_path_spanned(
         &mut self,
         key: &str,
-    ) -> Result<Spanned<PathBuf>, Spanned<ParseError>> {
-        self.required(key, |value| {
-            let span = value.span();
-            parse_host_path(value).map(|path| Spanned::new(path, span))
-        })
+    ) -> Result<Spanned<SourceName>, Spanned<ParseError>> {
+        let root = self.root.clone();
+        self.required(key, |value| parse_source_name(value, &root))
     }
 
     /// Optional analogue of [`required_host_path_spanned`](Self::required_host_path_spanned).
     pub fn optional_host_path_spanned(
         &mut self,
         key: &str,
-    ) -> Result<Option<Spanned<PathBuf>>, Spanned<ParseError>> {
-        self.optional(key, |value| {
-            let span = value.span();
-            parse_host_path(value).map(|path| Spanned::new(path, span))
-        })
+    ) -> Result<Option<Spanned<SourceName>>, Spanned<ParseError>> {
+        let root = self.root.clone();
+        self.optional(key, |value| parse_source_name(value, &root))
     }
 
     /// Convenience: read a required target-path field, returning the absolute
@@ -427,19 +427,17 @@ impl StructFields {
         self.optional(key, |value| parse_list(value, parse_string))
     }
 
-    /// Read a required list of host-path fields, returning each as a
-    /// [`Spanned<PathBuf>`] so per-element diagnostics (e.g. "this file is
-    /// missing on disk") can point at the offending list entry rather than
-    /// the list as a whole.
+    /// Read a required list of host-path fields, returning each source's
+    /// name with its own span, so per-element diagnostics (e.g. "this file
+    /// is missing on disk") can point at the offending list entry rather
+    /// than the list as a whole.
     pub fn required_host_path_spanned_list(
         &mut self,
         key: &str,
-    ) -> Result<Vec<Spanned<PathBuf>>, Spanned<ParseError>> {
+    ) -> Result<Vec<Spanned<SourceName>>, Spanned<ParseError>> {
+        let root = self.root.clone();
         self.required(key, |value| {
-            parse_list(value, |item| {
-                let span = item.span();
-                parse_host_path(item).map(|path| Spanned::new(path, span))
-            })
+            parse_list(value, |item| parse_source_name(item, &root))
         })
     }
 
@@ -598,6 +596,19 @@ pub fn parse_host_path(value: Spanned<Value>) -> Result<PathBuf, Spanned<ParseEr
     })
 }
 
+/// The name of the source a host-path field leads to, for the project at
+/// `root`, with the field's span. The path is resolved as
+/// [`parse_host_path`] resolves it, and named by where that is
+/// ([`SourceName::within`]).
+fn parse_source_name(
+    value: Spanned<Value>,
+    root: &Path,
+) -> Result<Spanned<SourceName>, Spanned<ParseError>> {
+    let span = value.span();
+    let location = parse_host_path(value)?;
+    Ok(Spanned::new(SourceName::within(root, &location), span))
+}
+
 /// Parse a target-path field into an absolute path string on the managed host.
 ///
 /// Accepts a [`Value::TargetPath`], or a [`Value::String`]. Either way the
@@ -704,7 +715,8 @@ mod tests {
         let state = Value::String("present".into());
         map.insert("state".into(), Spanned::new(state, empty_span()));
         let value = Spanned::new(Value::Object(map), empty_span());
-        let mut fields = StructFields::new(value).expect("an object");
+        let mut fields =
+            StructFields::new(value, &ParamsContext::new("/project")).expect("an object");
 
         assert!(!fields.has("packages"));
         let state = fields.take_discriminator("state", &["present", "absent"]);
@@ -726,6 +738,35 @@ mod tests {
                 asked("name", How::Required),
                 asked("sudo", How::Optional),
             ]
+        );
+    }
+
+    /// The name a parser is given for the host-path `written` in the plan
+    /// file `plans/web.lusid` of the project at `root`.
+    fn named(root: &str, written: &str) -> SourceName {
+        let mut map: IndexMap<String, Spanned<Value>> = IndexMap::new();
+        let plan_file = span(&format!("{root}/plans/web.lusid"));
+        let source = Value::String(written.into());
+        map.insert("source".into(), Spanned::new(source, plan_file));
+        let value = Spanned::new(Value::Object(map), empty_span());
+        let mut fields = StructFields::new(value, &ParamsContext::new(root)).expect("an object");
+        let name = fields.required_host_path_spanned("source");
+        name.expect("a host path").take().0
+    }
+
+    #[test]
+    fn a_host_path_field_is_named_by_its_place_in_the_project_whatever_the_project_s_root() {
+        let in_project = SourceName::InProject("files/motd".into());
+        assert_eq!(named("/project", "../files/motd"), in_project);
+        assert_eq!(named("/stage/runs/a/project", "../files/motd"), in_project);
+        assert_eq!(named("/stage/runs/b/project", "../files/motd"), in_project);
+    }
+
+    #[test]
+    fn a_host_path_field_that_leads_outside_the_project_keeps_the_path_it_leads_to() {
+        assert_eq!(
+            named("/home/ada/project", "../../shared/motd"),
+            SourceName::Outside("/home/ada/shared/motd".into())
         );
     }
 

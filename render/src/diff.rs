@@ -483,17 +483,34 @@ fn tagged_line(tag: SemanticTag, text: String) -> RenderedNode {
 mod tests {
     use super::*;
     use lusid_operation::operations::file::{FileMode, FilePath, FileSource};
+    use lusid_params::SourceName;
     use lusid_resource::file::{Content, FileChange};
 
     fn unified(before: &str, after: &str) -> String {
         let change = FileChange::Write {
             path: FilePath::new("/etc/nginx.conf"),
-            source: FileSource::Path(FilePath::new("/host/nginx.conf")),
+            source: FileSource::Path(SourceName::Outside("/host/nginx.conf".into())),
             before: Some(Content::Bytes(before.as_bytes().to_vec())),
             after: Content::Bytes(after.as_bytes().to_vec()),
             sudo: false,
         };
         render_file_change(&change, DiffOptions::default()).to_plain_string()
+    }
+
+    #[test]
+    fn a_write_shows_its_source_by_its_name_in_the_project() {
+        let change = FileChange::Write {
+            path: FilePath::new("/etc/nginx.conf"),
+            source: FileSource::Path(SourceName::InProject("files/nginx.conf".into())),
+            before: None,
+            after: Content::Bytes(b"server {}\n".to_vec()),
+            sudo: false,
+        };
+        let shown = render_file_change(&change, DiffOptions::default()).to_plain_string();
+        assert!(
+            shown.contains("source: host path files/nginx.conf\n"),
+            "{shown}"
+        );
     }
 
     #[test]
@@ -507,7 +524,7 @@ mod tests {
     fn unified_diff_for_new_file_marks_all_added() {
         let change = FileChange::Write {
             path: FilePath::new("/etc/new.conf"),
-            source: FileSource::Path(FilePath::new("/host/new.conf")),
+            source: FileSource::Path(SourceName::Outside("/host/new.conf".into())),
             before: None,
             after: Content::Bytes(b"alpha\nbeta\n".to_vec()),
             sudo: false,
@@ -539,7 +556,7 @@ mod tests {
         let after = vec![0u8, 1, 2, 3, 5];
         let change = FileChange::Write {
             path: FilePath::new("/usr/bin/app"),
-            source: FileSource::Path(FilePath::new("/host/app")),
+            source: FileSource::Path(SourceName::Outside("/host/app".into())),
             before: Some(Content::Bytes(before)),
             after: Content::Bytes(after),
             sudo: false,
@@ -564,7 +581,7 @@ mod tests {
     fn side_by_side_emits_two_column_layout() {
         let change = FileChange::Write {
             path: FilePath::new("/etc/nginx.conf"),
-            source: FileSource::Path(FilePath::new("/host/nginx.conf")),
+            source: FileSource::Path(SourceName::Outside("/host/nginx.conf".into())),
             before: Some(Content::Bytes(b"a\nb\nc\n".to_vec())),
             after: Content::Bytes(b"a\nbb\nc\n".to_vec()),
             sudo: false,
@@ -599,7 +616,7 @@ mod tests {
         // insert with an empty left column.
         let change = FileChange::Write {
             path: FilePath::new("/etc/nginx.conf"),
-            source: FileSource::Path(FilePath::new("/host/nginx.conf")),
+            source: FileSource::Path(SourceName::Outside("/host/nginx.conf".into())),
             before: Some(Content::Bytes(b"a\nb\n".to_vec())),
             after: Content::Bytes(b"x\ny\nz\n".to_vec()),
             sudo: false,
@@ -630,7 +647,7 @@ mod tests {
     fn side_by_side_pure_delete_leaves_right_column_blank() {
         let change = FileChange::Write {
             path: FilePath::new("/etc/nginx.conf"),
-            source: FileSource::Path(FilePath::new("/host/nginx.conf")),
+            source: FileSource::Path(SourceName::Outside("/host/nginx.conf".into())),
             before: Some(Content::Bytes(b"a\nb\nc\nd\n".to_vec())),
             after: Content::Bytes(b"a\nc\nd\n".to_vec()),
             sudo: false,
@@ -676,7 +693,7 @@ mod tests {
     #[test]
     fn create_symlink_falls_through_to_display() {
         let change = FileChange::CreateSymlink {
-            source: FilePath::new("/host/src"),
+            source: SourceName::Outside("/host/src".into()),
             path: FilePath::new("/target/link"),
             sudo: false,
         };
@@ -691,7 +708,7 @@ mod tests {
         // renderer must not blank the pane if it ever does.
         let change = FileChange::Write {
             path: FilePath::new("/etc/nginx.conf"),
-            source: FileSource::Path(FilePath::new("/host/nginx.conf")),
+            source: FileSource::Path(SourceName::Outside("/host/nginx.conf".into())),
             before: Some(Content::Bytes(b"unchanged\n".to_vec())),
             after: Content::Bytes(b"unchanged\n".to_vec()),
             sudo: false,
@@ -707,7 +724,7 @@ mod tests {
         // here would have hit `side_col_width` and underflowed.
         let change = FileChange::Write {
             path: FilePath::new("/etc/nginx.conf"),
-            source: FileSource::Path(FilePath::new("/host/nginx.conf")),
+            source: FileSource::Path(SourceName::Outside("/host/nginx.conf".into())),
             before: Some(Content::Bytes(b"a\n".to_vec())),
             after: Content::Bytes(b"b\n".to_vec()),
             sudo: false,
@@ -732,7 +749,7 @@ mod tests {
         let after = vec![0xC3, 0x28]; // 0xC3 0x28 is invalid UTF-8.
         let change = FileChange::Write {
             path: FilePath::new("/usr/bin/x"),
-            source: FileSource::Path(FilePath::new("/host/x")),
+            source: FileSource::Path(SourceName::Outside("/host/x".into())),
             before: Some(Content::Bytes(before)),
             after: Content::Bytes(after),
             sudo: false,

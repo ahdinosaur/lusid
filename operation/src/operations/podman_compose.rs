@@ -1,16 +1,15 @@
 use async_trait::async_trait;
 use lusid_cmd::{Command, CommandError};
 use lusid_ctx::Context;
-use lusid_params::{ParseError, ParseParams, StructFields};
+use lusid_params::{ParamsContext, ParseError, ParseParams, SourceName, StructFields};
 use rimu::{Span, Spanned, Value};
 use serde::{Deserialize, Serialize};
-use std::{fmt::Display, pin::Pin};
+use std::{fmt::Display, path::Path, pin::Pin};
 use thiserror::Error;
 use tokio::process::{ChildStderr, ChildStdout};
 use tracing::info;
 
 use crate::OperationType;
-use crate::operations::file::FilePath;
 use crate::spawn::spawn_checked;
 
 /// Label key written on the lusid-owned marker network for a compose project.
@@ -43,10 +42,10 @@ pub enum PodmanComposeOperation {
     /// failure does not leave a marker pointing at a stale project.
     Up {
         project: String,
-        files: Vec<FilePath>,
-        working_dir: FilePath,
+        files: Vec<SourceName>,
+        working_dir: SourceName,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        env_file: Option<FilePath>,
+        env_file: Option<SourceName>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         sudo: bool,
     },
@@ -69,10 +68,10 @@ pub enum PodmanComposeOperation {
     /// to roll services onto the new images.
     Pull {
         project: String,
-        files: Vec<FilePath>,
-        working_dir: FilePath,
+        files: Vec<SourceName>,
+        working_dir: SourceName,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        env_file: Option<FilePath>,
+        env_file: Option<SourceName>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         sudo: bool,
     },
@@ -160,7 +159,7 @@ impl OperationType for PodmanCompose {
     type ApplyStderr = ChildStderr;
 
     async fn apply(
-        _ctx: &mut Context,
+        ctx: &mut Context,
         operation: &Self::Operation,
     ) -> Result<(Self::ApplyOutput, Self::ApplyStdout, Self::ApplyStderr), Self::ApplyError> {
         match operation {
@@ -174,10 +173,10 @@ impl OperationType for PodmanCompose {
                 info!(
                     sudo,
                     project = %project,
-                    files = ?files.iter().map(|p| p.as_path()).collect::<Vec<_>>(),
+                    files = ?files.iter().map(|file| file.to_string()).collect::<Vec<_>>(),
                     "[podman-compose] up"
                 );
-                let cmd = build_up(project, files, working_dir, env_file.as_ref());
+                let cmd = build_up(ctx.root(), project, files, working_dir, env_file.as_ref());
                 spawn_checked(if *sudo { cmd.sudo() } else { cmd }).await
             }
             PodmanComposeOperation::Down { project, sudo } => {
@@ -199,7 +198,7 @@ impl OperationType for PodmanCompose {
                 sudo,
             } => {
                 info!(sudo, project = %project, "[podman-compose] pull");
-                let cmd = build_pull(project, files, working_dir, env_file.as_ref());
+                let cmd = build_pull(ctx.root(), project, files, working_dir, env_file.as_ref());
                 spawn_checked(if *sudo { cmd.sudo() } else { cmd }).await
             }
             PodmanComposeOperation::MarkerInstall {
@@ -230,20 +229,23 @@ impl OperationType for PodmanCompose {
 }
 
 /// Build the `podman-compose ... up -d` command. Pure: no I/O, no sudo wrap.
+/// Each source is handed to the command where this machine holds it, under
+/// `root` for a source in the project.
 fn build_up(
+    root: &Path,
     project: &str,
-    files: &[FilePath],
-    working_dir: &FilePath,
-    env_file: Option<&FilePath>,
+    files: &[SourceName],
+    working_dir: &SourceName,
+    env_file: Option<&SourceName>,
 ) -> Command {
     let mut cmd = Command::new("podman-compose");
-    cmd.current_dir(working_dir.as_path());
+    cmd.current_dir(working_dir.location(root));
     cmd.arg("-p").arg(project);
     for file in files {
-        cmd.arg("-f").arg(file.as_path());
+        cmd.arg("-f").arg(file.location(root));
     }
     if let Some(env_file) = env_file {
-        cmd.arg("--env-file").arg(env_file.as_path());
+        cmd.arg("--env-file").arg(env_file.location(root));
     }
     cmd.arg("up").arg("-d");
     cmd
@@ -268,21 +270,23 @@ fn build_down(project: &str) -> Command {
     Command::new_sh(&script)
 }
 
-/// Build the `podman-compose ... pull` command.
+/// Build the `podman-compose ... pull` command, with each source where
+/// this machine holds it, as [`build_up`] has it.
 fn build_pull(
+    root: &Path,
     project: &str,
-    files: &[FilePath],
-    working_dir: &FilePath,
-    env_file: Option<&FilePath>,
+    files: &[SourceName],
+    working_dir: &SourceName,
+    env_file: Option<&SourceName>,
 ) -> Command {
     let mut cmd = Command::new("podman-compose");
-    cmd.current_dir(working_dir.as_path());
+    cmd.current_dir(working_dir.location(root));
     cmd.arg("-p").arg(project);
     for file in files {
-        cmd.arg("-f").arg(file.as_path());
+        cmd.arg("-f").arg(file.location(root));
     }
     if let Some(env_file) = env_file {
-        cmd.arg("--env-file").arg(env_file.as_path());
+        cmd.arg("--env-file").arg(env_file.location(root));
     }
     cmd.arg("pull");
     cmd
@@ -337,8 +341,11 @@ impl ParseParams for PodmanComposeOperation {
     /// the marker network's lifecycle bound to the resource's hash, and
     /// exposing them author-side would let plan authors leave half-installed
     /// markers behind.
-    fn parse_params(value: Spanned<Value>) -> Result<Self, Spanned<ParseError>> {
-        let mut fields = StructFields::new(value)?;
+    fn parse_params(
+        value: Spanned<Value>,
+        ctx: &ParamsContext,
+    ) -> Result<Self, Spanned<ParseError>> {
+        let mut fields = StructFields::new(value, ctx)?;
         let action = fields.take_discriminator("action", &["up", "down", "pull"])?;
         let out = match action {
             "up" => parse_with_files(
@@ -384,7 +391,13 @@ fn parse_with_files<F>(
     build: F,
 ) -> Result<PodmanComposeOperation, Spanned<ParseError>>
 where
-    F: FnOnce(String, Vec<FilePath>, FilePath, Option<FilePath>, bool) -> PodmanComposeOperation,
+    F: FnOnce(
+        String,
+        Vec<SourceName>,
+        SourceName,
+        Option<SourceName>,
+        bool,
+    ) -> PodmanComposeOperation,
 {
     let (project, project_span) = fields.required_string_spanned("project")?.take();
     check_project_name(&project, &project_span)?;
@@ -398,21 +411,15 @@ where
             project_span,
         ));
     }
-    let files: Vec<FilePath> = files_spanned
-        .into_iter()
-        .map(|spanned| FilePath::new(spanned.into_inner().to_string_lossy().into_owned()))
-        .collect();
+    let files: Vec<SourceName> = files_spanned.into_iter().map(Spanned::into_inner).collect();
     let working_dir = match fields.optional_host_path_spanned("working_dir")? {
-        Some(s) => FilePath::new(s.into_inner().to_string_lossy().into_owned()),
-        None => {
-            let first = files[0].as_path();
-            let parent = first.parent().unwrap_or_else(|| std::path::Path::new("."));
-            FilePath::new(parent.to_string_lossy().into_owned())
-        }
+        Some(s) => s.into_inner(),
+        // The directory that holds the first compose file.
+        None => files[0].directory(),
     };
     let env_file = fields
         .optional_host_path_spanned("env_file")?
-        .map(|s| FilePath::new(s.into_inner().to_string_lossy().into_owned()));
+        .map(Spanned::into_inner);
     let sudo = fields.optional_bool("sudo")?.unwrap_or(false);
     Ok(build(project, files, working_dir, env_file, sudo))
 }
@@ -439,15 +446,44 @@ fn check_project_name(value: &str, span: &Span) -> Result<(), Spanned<ParseError
 mod tests {
     use super::*;
 
+    /// A source outside the project, at `path`.
+    fn at(path: &str) -> SourceName {
+        SourceName::Outside(path.into())
+    }
+
+    /// A source of the project, at `name` in it.
+    fn in_project(name: &str) -> SourceName {
+        SourceName::InProject(name.into())
+    }
+
+    #[test]
+    fn up_and_pull_read_a_source_of_the_project_where_this_machine_holds_the_project() {
+        let files = [in_project("compose/app.yaml")];
+        let working_dir = in_project("compose");
+        let env_file = in_project("compose/.env");
+        let root = Path::new("/stage/runs/a/project");
+
+        let up = build_up(root, "app", &files, &working_dir, Some(&env_file));
+        let pull = build_pull(root, "app", &files, &working_dir, None);
+
+        assert_eq!(
+            up.to_string(),
+            "podman-compose -p app -f /stage/runs/a/project/compose/app.yaml \
+             --env-file /stage/runs/a/project/compose/.env up -d"
+        );
+        assert_eq!(
+            pull.to_string(),
+            "podman-compose -p app -f /stage/runs/a/project/compose/app.yaml pull"
+        );
+    }
+
     #[test]
     fn up_includes_project_and_files() {
         let cmd = build_up(
+            Path::new("/project"),
             "my_app",
-            &[
-                FilePath::new("/etc/compose/a.yaml"),
-                FilePath::new("/etc/compose/b.yaml"),
-            ],
-            &FilePath::new("/etc/compose"),
+            &[at("/etc/compose/a.yaml"), at("/etc/compose/b.yaml")],
+            &at("/etc/compose"),
             None,
         );
         let s = cmd.to_string();
@@ -460,10 +496,11 @@ mod tests {
     #[test]
     fn up_passes_env_file_when_set() {
         let cmd = build_up(
+            Path::new("/project"),
             "app",
-            &[FilePath::new("/c/compose.yaml")],
-            &FilePath::new("/c"),
-            Some(&FilePath::new("/c/.env")),
+            &[at("/c/compose.yaml")],
+            &at("/c"),
+            Some(&at("/c/.env")),
         );
         let s = cmd.to_string();
         assert!(
@@ -475,9 +512,10 @@ mod tests {
     #[test]
     fn up_omits_env_file_when_unset() {
         let cmd = build_up(
+            Path::new("/project"),
             "app",
-            &[FilePath::new("/c/compose.yaml")],
-            &FilePath::new("/c"),
+            &[at("/c/compose.yaml")],
+            &at("/c"),
             None,
         );
         let s = cmd.to_string();
@@ -487,9 +525,10 @@ mod tests {
     #[test]
     fn up_under_sudo_prefixes_with_sudo() {
         let cmd = build_up(
+            Path::new("/project"),
             "app",
-            &[FilePath::new("/c/compose.yaml")],
-            &FilePath::new("/c"),
+            &[at("/c/compose.yaml")],
+            &at("/c"),
             None,
         )
         .sudo();
@@ -513,9 +552,10 @@ mod tests {
     #[test]
     fn pull_uses_pull_action() {
         let cmd = build_pull(
+            Path::new("/project"),
             "app",
-            &[FilePath::new("/c/compose.yaml")],
-            &FilePath::new("/c"),
+            &[at("/c/compose.yaml")],
+            &at("/c"),
             None,
         );
         let s = cmd.to_string();
@@ -604,17 +644,25 @@ mod tests {
         sv(Value::Object(map))
     }
 
+    /// The project a test's params are parsed in.
+    fn project() -> ParamsContext {
+        ParamsContext::new("/project")
+    }
+
     fn hp(p: &str) -> Value {
         Value::HostPath(std::path::PathBuf::from(p))
     }
 
     #[test]
     fn parse_up_with_files() {
-        let op = PodmanComposeOperation::parse_params(obj(vec![
-            ("action", Value::String("up".into())),
-            ("project", Value::String("app".into())),
-            ("files", Value::List(vec![sv(hp("/c/app.yaml"))])),
-        ]))
+        let op = PodmanComposeOperation::parse_params(
+            obj(vec![
+                ("action", Value::String("up".into())),
+                ("project", Value::String("app".into())),
+                ("files", Value::List(vec![sv(hp("/c/app.yaml"))])),
+            ]),
+            &project(),
+        )
         .expect("parse");
         match op {
             PodmanComposeOperation::Up {
@@ -625,7 +673,7 @@ mod tests {
             } => {
                 assert_eq!(project, "app");
                 assert_eq!(files.len(), 1);
-                assert_eq!(working_dir.as_path().to_str().unwrap(), "/c");
+                assert_eq!(working_dir, at("/c"));
             }
             other => panic!("expected Up, got {other:?}"),
         }
@@ -633,31 +681,37 @@ mod tests {
 
     #[test]
     fn parse_down_action() {
-        let op = PodmanComposeOperation::parse_params(obj(vec![
-            ("action", Value::String("down".into())),
-            ("project", Value::String("app".into())),
-        ]))
+        let op = PodmanComposeOperation::parse_params(
+            obj(vec![
+                ("action", Value::String("down".into())),
+                ("project", Value::String("app".into())),
+            ]),
+            &project(),
+        )
         .expect("parse");
         assert!(matches!(op, PodmanComposeOperation::Down { .. }));
     }
 
     #[test]
     fn parse_pull_action() {
-        let op = PodmanComposeOperation::parse_params(obj(vec![
-            ("action", Value::String("pull".into())),
-            ("project", Value::String("app".into())),
-            ("files", Value::List(vec![sv(hp("/c/app.yaml"))])),
-        ]))
+        let op = PodmanComposeOperation::parse_params(
+            obj(vec![
+                ("action", Value::String("pull".into())),
+                ("project", Value::String("app".into())),
+                ("files", Value::List(vec![sv(hp("/c/app.yaml"))])),
+            ]),
+            &project(),
+        )
         .expect("parse");
         assert!(matches!(op, PodmanComposeOperation::Pull { .. }));
     }
 
     #[test]
     fn parse_rejects_unknown_action() {
-        let err = PodmanComposeOperation::parse_params(obj(vec![(
-            "action",
-            Value::String("delete".into()),
-        )]))
+        let err = PodmanComposeOperation::parse_params(
+            obj(vec![("action", Value::String("delete".into()))]),
+            &project(),
+        )
         .expect_err("should reject unknown action");
         assert!(matches!(
             err.inner(),
@@ -667,11 +721,14 @@ mod tests {
 
     #[test]
     fn parse_rejects_empty_files_for_up() {
-        let err = PodmanComposeOperation::parse_params(obj(vec![
-            ("action", Value::String("up".into())),
-            ("project", Value::String("app".into())),
-            ("files", Value::List(vec![])),
-        ]))
+        let err = PodmanComposeOperation::parse_params(
+            obj(vec![
+                ("action", Value::String("up".into())),
+                ("project", Value::String("app".into())),
+                ("files", Value::List(vec![])),
+            ]),
+            &project(),
+        )
         .expect_err("should reject empty files");
         assert!(matches!(err.inner(), ParseError::InvalidValue { .. }));
     }
@@ -680,10 +737,13 @@ mod tests {
     /// `build_down`'s `format!()` interpolation.
     #[test]
     fn parse_down_rejects_shell_metacharacters_in_project() {
-        let err = PodmanComposeOperation::parse_params(obj(vec![
-            ("action", Value::String("down".into())),
-            ("project", Value::String("x; rm -rf $HOME".into())),
-        ]))
+        let err = PodmanComposeOperation::parse_params(
+            obj(vec![
+                ("action", Value::String("down".into())),
+                ("project", Value::String("x; rm -rf $HOME".into())),
+            ]),
+            &project(),
+        )
         .expect_err("should reject malicious project name");
         match err.inner() {
             ParseError::InvalidValue { reason, .. } => {
@@ -695,22 +755,28 @@ mod tests {
 
     #[test]
     fn parse_up_rejects_invalid_project_name() {
-        let err = PodmanComposeOperation::parse_params(obj(vec![
-            ("action", Value::String("up".into())),
-            ("project", Value::String("My_App".into())),
-            ("files", Value::List(vec![sv(hp("/c/app.yaml"))])),
-        ]))
+        let err = PodmanComposeOperation::parse_params(
+            obj(vec![
+                ("action", Value::String("up".into())),
+                ("project", Value::String("My_App".into())),
+                ("files", Value::List(vec![sv(hp("/c/app.yaml"))])),
+            ]),
+            &project(),
+        )
         .expect_err("should reject uppercase project");
         assert!(matches!(err.inner(), ParseError::InvalidValue { .. }));
     }
 
     #[test]
     fn parse_pull_rejects_invalid_project_name() {
-        let err = PodmanComposeOperation::parse_params(obj(vec![
-            ("action", Value::String("pull".into())),
-            ("project", Value::String("-bad".into())),
-            ("files", Value::List(vec![sv(hp("/c/app.yaml"))])),
-        ]))
+        let err = PodmanComposeOperation::parse_params(
+            obj(vec![
+                ("action", Value::String("pull".into())),
+                ("project", Value::String("-bad".into())),
+                ("files", Value::List(vec![sv(hp("/c/app.yaml"))])),
+            ]),
+            &project(),
+        )
         .expect_err("should reject leading-hyphen project");
         assert!(matches!(err.inner(), ParseError::InvalidValue { .. }));
     }

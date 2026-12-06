@@ -12,8 +12,8 @@ use async_trait::async_trait;
 use lusid_causality::CausalityTree;
 use lusid_ctx::Context;
 use lusid_fs::FsError;
-use lusid_operation::{Operation, operations::file::FilePath};
-use lusid_params::DeclaredParams;
+use lusid_operation::Operation;
+use lusid_params::{DeclaredParams, SourceName};
 use rimu::Span;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -453,8 +453,9 @@ impl ResourceParams {
     /// `secrets_dir` is consulted when expanding `@resource/file` so any
     /// `FileResource::Sourced` atom whose source lies under that directory
     /// is tagged `is_secret`. Downstream `state`/`change` honour the tag by
-    /// shipping [`file::Content::Redacted`] rather than raw bytes.
-    pub fn resources(self, secrets_dir: &Path) -> Vec<CausalityTree<Resource>> {
+    /// shipping [`file::Content::Redacted`] rather than raw bytes. `root`
+    /// is the project's directory here, which says where a source is.
+    pub fn resources(self, root: &Path, secrets_dir: &Path) -> Vec<CausalityTree<Resource>> {
         fn typed<R: ResourceType>(
             params: R::Params,
             map: impl Fn(R::Resource) -> Resource + Copy,
@@ -471,7 +472,7 @@ impl ResourceParams {
             ResourceParams::Aur(params) => typed::<Aur>(params, Resource::Aur),
             ResourceParams::File(params) => typed::<File>(params, Resource::File)
                 .into_iter()
-                .map(|tree| tree.map(|r| mark_file_secret_source(r, secrets_dir)))
+                .map(|tree| tree.map(|r| mark_file_secret_source(r, root, secrets_dir)))
                 .collect(),
             ResourceParams::Directory(params) => typed::<Directory>(params, Resource::Directory),
             ResourceParams::Flatpak(params) => typed::<Flatpak>(params, Resource::Flatpak),
@@ -497,8 +498,9 @@ impl ResourceParams {
 }
 
 /// Stamp `is_secret` on `FileResource::Sourced` atoms whose `source` lives
-/// under `secrets_dir`. Other resource variants pass through untouched.
-fn mark_file_secret_source(resource: Resource, secrets_dir: &Path) -> Resource {
+/// under `secrets_dir`, in the project at `root`. Other resource variants
+/// pass through untouched.
+fn mark_file_secret_source(resource: Resource, root: &Path, secrets_dir: &Path) -> Resource {
     match resource {
         Resource::File(file::FileResource::Sourced {
             source,
@@ -506,7 +508,7 @@ fn mark_file_secret_source(resource: Resource, secrets_dir: &Path) -> Resource {
             is_secret: _,
             sudo,
         }) => Resource::File(file::FileResource::Sourced {
-            is_secret: file::is_secret_source(&source, secrets_dir),
+            is_secret: file::is_secret_source(&source, root, secrets_dir),
             source,
             path,
             sudo,
@@ -747,49 +749,52 @@ pub enum ResourcePrepareError {
     PodmanCompose(#[from] crate::resources::podman_compose::PodmanComposePrepareError),
 }
 
+/// A `host-path` source that is not there, or is not what its field takes.
+/// Each names the source as the stream does, by its [`SourceName`], and
+/// never by where this machine looked for it.
 #[derive(Debug, Error)]
 pub enum HostPathValidationError {
-    #[error("source host-path {path:?} for @resource/file resource was not found")]
-    FileSourceMissing { path: PathBuf, span: Span },
+    #[error("source host-path {path} for @resource/file resource was not found")]
+    FileSourceMissing { path: SourceName, span: Span },
 
-    #[error("source host-path {path:?} for @resource/file resource is not a regular file")]
-    FileSourceNotFile { path: PathBuf, span: Span },
+    #[error("source host-path {path} for @resource/file resource is not a regular file")]
+    FileSourceNotFile { path: SourceName, span: Span },
 
-    #[error("source host-path {path:?} for @resource/directory resource was not found")]
-    DirectorySourceMissing { path: PathBuf, span: Span },
+    #[error("source host-path {path} for @resource/directory resource was not found")]
+    DirectorySourceMissing { path: SourceName, span: Span },
 
-    #[error("source host-path {path:?} for @resource/directory resource is not a directory")]
-    DirectorySourceNotDirectory { path: PathBuf, span: Span },
+    #[error("source host-path {path} for @resource/directory resource is not a directory")]
+    DirectorySourceNotDirectory { path: SourceName, span: Span },
 
     #[error(
-        "compose file {path:?} (entry {index} of `files:`) for @resource/podman compose was not found"
+        "compose file {path} (entry {index} of `files:`) for @resource/podman compose was not found"
     )]
     ComposeFileMissing {
-        path: PathBuf,
+        path: SourceName,
         span: Span,
         index: usize,
     },
 
     #[error(
-        "compose file {path:?} (entry {index} of `files:`) for @resource/podman compose is not a regular file"
+        "compose file {path} (entry {index} of `files:`) for @resource/podman compose is not a regular file"
     )]
     ComposeFileNotFile {
-        path: PathBuf,
+        path: SourceName,
         span: Span,
         index: usize,
     },
 
-    #[error("compose env_file {path:?} for @resource/podman compose was not found")]
-    ComposeEnvFileMissing { path: PathBuf, span: Span },
+    #[error("compose env_file {path} for @resource/podman compose was not found")]
+    ComposeEnvFileMissing { path: SourceName, span: Span },
 
-    #[error("compose env_file {path:?} for @resource/podman compose is not a regular file")]
-    ComposeEnvFileNotFile { path: PathBuf, span: Span },
+    #[error("compose env_file {path} for @resource/podman compose is not a regular file")]
+    ComposeEnvFileNotFile { path: SourceName, span: Span },
 
-    #[error("compose working_dir {path:?} for @resource/podman compose was not found")]
-    ComposeWorkingDirMissing { path: PathBuf, span: Span },
+    #[error("compose working_dir {path} for @resource/podman compose was not found")]
+    ComposeWorkingDirMissing { path: SourceName, span: Span },
 
-    #[error("compose working_dir {path:?} for @resource/podman compose is not a directory")]
-    ComposeWorkingDirNotDirectory { path: PathBuf, span: Span },
+    #[error("compose working_dir {path} for @resource/podman compose is not a directory")]
+    ComposeWorkingDirNotDirectory { path: SourceName, span: Span },
 
     #[error(transparent)]
     Fs(#[from] FsError),
@@ -819,13 +824,14 @@ impl HostSource {
 impl ResourceParams {
     /// Each `host-path` source these params read, in the order
     /// [`validate_host_paths`](Self::validate_host_paths) checks them, and
-    /// as the kind it checks each as. A way in that stages a copy of the
+    /// as the kind it checks each as, where the machine that holds the
+    /// project at `root` holds it. A way in that stages a copy of the
     /// project reads this to know which files a plan needs there, so a
     /// source that is validated and not listed here is one a staged run
     /// does not find.
-    pub fn host_sources(&self) -> Vec<HostSource> {
-        let file = |path: &FilePath| HostSource::File(path.as_path().to_path_buf());
-        let directory = |path: &FilePath| HostSource::Directory(path.as_path().to_path_buf());
+    pub fn host_sources(&self, root: &Path) -> Vec<HostSource> {
+        let file = |source: &SourceName| HostSource::File(source.location(root));
+        let directory = |source: &SourceName| HostSource::Directory(source.location(root));
         match self {
             ResourceParams::File(FileParams::Sourced { source, .. })
             | ResourceParams::File(FileParams::Linked { source, .. }) => vec![file(source)],
@@ -859,8 +865,8 @@ impl ResourceParams {
     /// `@resource/directory` `state: "sourced"` and `state: "linked"` both
     /// require `source` to be a directory. All other variants are no-ops.
     ///
-    /// Source paths arrive here already resolved to absolute `PathBuf`s (see
-    /// `params::ParamType::HostPath` coercion). The probe follows a single
+    /// A source arrives here by its name, and is looked for where the
+    /// project at `root` holds it. The probe follows a single
     /// layer of symlink so the `Symlink → File` and `Symlink → Dir` cases
     /// classify correctly; deeper symlink chains are accepted whatever
     /// `tokio::fs::metadata` resolves them to.
@@ -869,7 +875,7 @@ impl ResourceParams {
     /// source field's span so callers can surface a diagnostic that points
     /// at the offending `.lusid` line - see AGENTS.md "spans are
     /// load-bearing".
-    pub async fn validate_host_paths(&self) -> Result<(), HostPathValidationError> {
+    pub async fn validate_host_paths(&self, root: &Path) -> Result<(), HostPathValidationError> {
         match self {
             ResourceParams::File(FileParams::Sourced {
                 source,
@@ -880,7 +886,7 @@ impl ResourceParams {
                 source,
                 source_span,
                 ..
-            }) => check_source_is_file(source, source_span).await,
+            }) => check_source_is_file(root, source, source_span).await,
             ResourceParams::Directory(DirectoryParams::Sourced {
                 source,
                 source_span,
@@ -890,7 +896,7 @@ impl ResourceParams {
                 source,
                 source_span,
                 ..
-            }) => check_source_is_directory(source, source_span).await,
+            }) => check_source_is_directory(root, source, source_span).await,
             ResourceParams::PodmanCompose(PodmanComposeParams::Present {
                 files,
                 files_spans,
@@ -904,11 +910,11 @@ impl ResourceParams {
                 // "entry 2 of `files:` is missing" error points at the right
                 // list element rather than the list as a whole.
                 for (index, file) in files.iter().enumerate() {
-                    check_compose_file(file, &files_spans[index], index).await?;
+                    check_compose_file(root, file, &files_spans[index], index).await?;
                 }
-                check_compose_working_dir(working_dir, working_dir_span).await?;
+                check_compose_working_dir(root, working_dir, working_dir_span).await?;
                 if let (Some(ef), Some(span)) = (env_file.as_ref(), env_file_span.as_ref()) {
-                    check_compose_env_file(ef, span).await?;
+                    check_compose_env_file(root, ef, span).await?;
                 }
                 Ok(())
             }
@@ -922,13 +928,14 @@ impl ResourceParams {
     ///
     /// Called by the apply pipeline between [`Self::validate_host_paths`] and
     /// [`Self::resources`]. For non-compose variants this is a pass-through.
+    /// The files are read where the project at `root` holds them.
     /// Validation runs first so a `ReadFailed` here is the rare
     /// "file deleted between validate and prepare" race or a permission
     /// error - both worth their own span-attributable diagnostic.
-    pub async fn prepare(self) -> Result<Self, ResourcePrepareError> {
+    pub async fn prepare(self, root: &Path) -> Result<Self, ResourcePrepareError> {
         match self {
             ResourceParams::PodmanCompose(p) => {
-                Ok(ResourceParams::PodmanCompose(p.prepare().await?))
+                Ok(ResourceParams::PodmanCompose(p.prepare(root).await?))
             }
             other => Ok(other),
         }
@@ -969,19 +976,19 @@ async fn resolved_metadata(path: &std::path::Path) -> Result<Option<std::fs::Met
 }
 
 async fn check_source_is_file(
-    source: &FilePath,
+    root: &Path,
+    source: &SourceName,
     span: &Span,
 ) -> Result<(), HostPathValidationError> {
-    let path = source.as_path();
-    let Some(metadata) = resolved_metadata(path).await? else {
+    let Some(metadata) = resolved_metadata(&source.location(root)).await? else {
         return Err(HostPathValidationError::FileSourceMissing {
-            path: path.to_path_buf(),
+            path: source.clone(),
             span: span.clone(),
         });
     };
     if !metadata.is_file() {
         return Err(HostPathValidationError::FileSourceNotFile {
-            path: path.to_path_buf(),
+            path: source.clone(),
             span: span.clone(),
         });
     }
@@ -989,21 +996,21 @@ async fn check_source_is_file(
 }
 
 async fn check_compose_file(
-    source: &FilePath,
+    root: &Path,
+    source: &SourceName,
     span: &Span,
     index: usize,
 ) -> Result<(), HostPathValidationError> {
-    let path = source.as_path();
-    let Some(metadata) = resolved_metadata(path).await? else {
+    let Some(metadata) = resolved_metadata(&source.location(root)).await? else {
         return Err(HostPathValidationError::ComposeFileMissing {
-            path: path.to_path_buf(),
+            path: source.clone(),
             span: span.clone(),
             index,
         });
     };
     if !metadata.is_file() {
         return Err(HostPathValidationError::ComposeFileNotFile {
-            path: path.to_path_buf(),
+            path: source.clone(),
             span: span.clone(),
             index,
         });
@@ -1012,19 +1019,19 @@ async fn check_compose_file(
 }
 
 async fn check_compose_env_file(
-    source: &FilePath,
+    root: &Path,
+    source: &SourceName,
     span: &Span,
 ) -> Result<(), HostPathValidationError> {
-    let path = source.as_path();
-    let Some(metadata) = resolved_metadata(path).await? else {
+    let Some(metadata) = resolved_metadata(&source.location(root)).await? else {
         return Err(HostPathValidationError::ComposeEnvFileMissing {
-            path: path.to_path_buf(),
+            path: source.clone(),
             span: span.clone(),
         });
     };
     if !metadata.is_file() {
         return Err(HostPathValidationError::ComposeEnvFileNotFile {
-            path: path.to_path_buf(),
+            path: source.clone(),
             span: span.clone(),
         });
     }
@@ -1032,19 +1039,19 @@ async fn check_compose_env_file(
 }
 
 async fn check_compose_working_dir(
-    source: &FilePath,
+    root: &Path,
+    source: &SourceName,
     span: &Span,
 ) -> Result<(), HostPathValidationError> {
-    let path = source.as_path();
-    let Some(metadata) = resolved_metadata(path).await? else {
+    let Some(metadata) = resolved_metadata(&source.location(root)).await? else {
         return Err(HostPathValidationError::ComposeWorkingDirMissing {
-            path: path.to_path_buf(),
+            path: source.clone(),
             span: span.clone(),
         });
     };
     if !metadata.is_dir() {
         return Err(HostPathValidationError::ComposeWorkingDirNotDirectory {
-            path: path.to_path_buf(),
+            path: source.clone(),
             span: span.clone(),
         });
     }
@@ -1052,19 +1059,19 @@ async fn check_compose_working_dir(
 }
 
 async fn check_source_is_directory(
-    source: &FilePath,
+    root: &Path,
+    source: &SourceName,
     span: &Span,
 ) -> Result<(), HostPathValidationError> {
-    let path = source.as_path();
-    let Some(metadata) = resolved_metadata(path).await? else {
+    let Some(metadata) = resolved_metadata(&source.location(root)).await? else {
         return Err(HostPathValidationError::DirectorySourceMissing {
-            path: path.to_path_buf(),
+            path: source.clone(),
             span: span.clone(),
         });
     };
     if !metadata.is_dir() {
         return Err(HostPathValidationError::DirectorySourceNotDirectory {
-            path: path.to_path_buf(),
+            path: source.clone(),
             span: span.clone(),
         });
     }
@@ -1102,15 +1109,22 @@ mod tests {
     use rimu::SourceId;
     use tempfile::tempdir;
 
-    fn file_path(p: &std::path::Path) -> FilePath {
-        FilePath::new(p.to_string_lossy().into_owned())
+    /// The source at `p`, which is in no project of these tests.
+    fn source_at(p: &std::path::Path) -> SourceName {
+        SourceName::Outside(p.to_string_lossy().into())
+    }
+
+    /// The project's directory, which holds nothing: a source of these
+    /// tests is outside it unless the test says otherwise.
+    fn root() -> &'static Path {
+        Path::new("/project")
     }
 
     fn empty_span() -> Span {
         Span::new(SourceId::empty(), 0, 0)
     }
 
-    fn file_sourced(source: FilePath) -> ResourceParams {
+    fn file_sourced(source: SourceName) -> ResourceParams {
         ResourceParams::File(FileParams::Sourced {
             source,
             source_span: empty_span(),
@@ -1122,7 +1136,7 @@ mod tests {
         })
     }
 
-    fn directory_sourced(source: FilePath) -> ResourceParams {
+    fn directory_sourced(source: SourceName) -> ResourceParams {
         ResourceParams::Directory(DirectoryParams::Sourced {
             source,
             source_span: empty_span(),
@@ -1134,7 +1148,7 @@ mod tests {
         })
     }
 
-    fn file_linked(source: FilePath) -> ResourceParams {
+    fn file_linked(source: SourceName) -> ResourceParams {
         ResourceParams::File(FileParams::Linked {
             source,
             source_span: empty_span(),
@@ -1143,7 +1157,7 @@ mod tests {
         })
     }
 
-    fn directory_linked(source: FilePath) -> ResourceParams {
+    fn directory_linked(source: SourceName) -> ResourceParams {
         ResourceParams::Directory(DirectoryParams::Linked {
             source,
             source_span: empty_span(),
@@ -1157,8 +1171,8 @@ mod tests {
         let dir = tempdir().unwrap();
         let source = dir.path().join("src.txt");
         tokio::fs::write(&source, b"x").await.unwrap();
-        file_sourced(file_path(&source))
-            .validate_host_paths()
+        file_sourced(source_at(&source))
+            .validate_host_paths(root())
             .await
             .expect("file source should validate");
     }
@@ -1167,8 +1181,8 @@ mod tests {
     async fn file_sourced_errors_when_source_is_missing() {
         let dir = tempdir().unwrap();
         let source = dir.path().join("missing.txt");
-        let err = file_sourced(file_path(&source))
-            .validate_host_paths()
+        let err = file_sourced(source_at(&source))
+            .validate_host_paths(root())
             .await
             .unwrap_err();
         assert!(matches!(
@@ -1182,8 +1196,8 @@ mod tests {
         let dir = tempdir().unwrap();
         let source = dir.path().join("a-dir");
         tokio::fs::create_dir(&source).await.unwrap();
-        let err = file_sourced(file_path(&source))
-            .validate_host_paths()
+        let err = file_sourced(source_at(&source))
+            .validate_host_paths(root())
             .await
             .unwrap_err();
         assert!(matches!(
@@ -1201,8 +1215,8 @@ mod tests {
         tokio::fs::write(&real, b"x").await.unwrap();
         let link = dir.path().join("link.txt");
         tokio::fs::symlink(&real, &link).await.unwrap();
-        file_sourced(file_path(&link))
-            .validate_host_paths()
+        file_sourced(source_at(&link))
+            .validate_host_paths(root())
             .await
             .expect("symlink to file should validate");
     }
@@ -1212,8 +1226,8 @@ mod tests {
         let dir = tempdir().unwrap();
         let source = dir.path().join("src");
         tokio::fs::create_dir(&source).await.unwrap();
-        directory_sourced(file_path(&source))
-            .validate_host_paths()
+        directory_sourced(source_at(&source))
+            .validate_host_paths(root())
             .await
             .expect("directory source should validate");
     }
@@ -1222,8 +1236,8 @@ mod tests {
     async fn directory_sourced_errors_when_source_is_missing() {
         let dir = tempdir().unwrap();
         let source = dir.path().join("missing");
-        let err = directory_sourced(file_path(&source))
-            .validate_host_paths()
+        let err = directory_sourced(source_at(&source))
+            .validate_host_paths(root())
             .await
             .unwrap_err();
         assert!(matches!(
@@ -1237,8 +1251,8 @@ mod tests {
         let dir = tempdir().unwrap();
         let source = dir.path().join("src.txt");
         tokio::fs::write(&source, b"x").await.unwrap();
-        let err = directory_sourced(file_path(&source))
-            .validate_host_paths()
+        let err = directory_sourced(source_at(&source))
+            .validate_host_paths(root())
             .await
             .unwrap_err();
         assert!(matches!(
@@ -1254,8 +1268,8 @@ mod tests {
         let dir = tempdir().unwrap();
         let source = dir.path().join("src.txt");
         tokio::fs::write(&source, b"x").await.unwrap();
-        file_linked(file_path(&source))
-            .validate_host_paths()
+        file_linked(source_at(&source))
+            .validate_host_paths(root())
             .await
             .expect("file source should validate");
     }
@@ -1264,8 +1278,8 @@ mod tests {
     async fn file_linked_errors_when_source_is_missing() {
         let dir = tempdir().unwrap();
         let source = dir.path().join("missing.txt");
-        let err = file_linked(file_path(&source))
-            .validate_host_paths()
+        let err = file_linked(source_at(&source))
+            .validate_host_paths(root())
             .await
             .unwrap_err();
         assert!(matches!(
@@ -1279,8 +1293,8 @@ mod tests {
         let dir = tempdir().unwrap();
         let source = dir.path().join("a-dir");
         tokio::fs::create_dir(&source).await.unwrap();
-        let err = file_linked(file_path(&source))
-            .validate_host_paths()
+        let err = file_linked(source_at(&source))
+            .validate_host_paths(root())
             .await
             .unwrap_err();
         assert!(matches!(
@@ -1294,8 +1308,8 @@ mod tests {
         let dir = tempdir().unwrap();
         let source = dir.path().join("src");
         tokio::fs::create_dir(&source).await.unwrap();
-        directory_linked(file_path(&source))
-            .validate_host_paths()
+        directory_linked(source_at(&source))
+            .validate_host_paths(root())
             .await
             .expect("directory source should validate");
     }
@@ -1304,8 +1318,8 @@ mod tests {
     async fn directory_linked_errors_when_source_is_missing() {
         let dir = tempdir().unwrap();
         let source = dir.path().join("missing");
-        let err = directory_linked(file_path(&source))
-            .validate_host_paths()
+        let err = directory_linked(source_at(&source))
+            .validate_host_paths(root())
             .await
             .unwrap_err();
         assert!(matches!(
@@ -1319,8 +1333,8 @@ mod tests {
         let dir = tempdir().unwrap();
         let source = dir.path().join("src.txt");
         tokio::fs::write(&source, b"x").await.unwrap();
-        let err = directory_linked(file_path(&source))
-            .validate_host_paths()
+        let err = directory_linked(source_at(&source))
+            .validate_host_paths(root())
             .await
             .unwrap_err();
         assert!(matches!(
@@ -1336,7 +1350,7 @@ mod tests {
             path: FilePath::new("/tmp/never-touched"),
             sudo: false,
         });
-        absent.validate_host_paths().await.expect("no-op");
+        absent.validate_host_paths(root()).await.expect("no-op");
     }
 
     #[tokio::test]
@@ -1347,8 +1361,8 @@ mod tests {
         let link = dir.path().join("link-to-dir");
         tokio::fs::symlink(&real_dir, &link).await.unwrap();
 
-        let err = file_sourced(file_path(&link))
-            .validate_host_paths()
+        let err = file_sourced(source_at(&link))
+            .validate_host_paths(root())
             .await
             .unwrap_err();
         assert!(matches!(
@@ -1368,8 +1382,8 @@ mod tests {
         let link = dir.path().join("dangle.txt");
         tokio::fs::symlink(&dangling_target, &link).await.unwrap();
 
-        let err = file_sourced(file_path(&link))
-            .validate_host_paths()
+        let err = file_sourced(source_at(&link))
+            .validate_host_paths(root())
             .await
             .unwrap_err();
         assert!(matches!(
@@ -1385,8 +1399,8 @@ mod tests {
         let link = dir.path().join("dangle");
         tokio::fs::symlink(&dangling_target, &link).await.unwrap();
 
-        let err = directory_sourced(file_path(&link))
-            .validate_host_paths()
+        let err = directory_sourced(source_at(&link))
+            .validate_host_paths(root())
             .await
             .unwrap_err();
         assert!(matches!(
@@ -1398,10 +1412,10 @@ mod tests {
     // -- compose --------------------------------------------------------
 
     fn compose_params(
-        files: Vec<FilePath>,
+        files: Vec<SourceName>,
         files_spans: Vec<Span>,
-        working_dir: FilePath,
-        env_file: Option<FilePath>,
+        working_dir: SourceName,
+        env_file: Option<SourceName>,
         env_file_span: Option<Span>,
     ) -> ResourceParams {
         use crate::resources::podman_compose::PodmanComposeParams;
@@ -1425,13 +1439,13 @@ mod tests {
         let file = dir.path().join("compose.yaml");
         tokio::fs::write(&file, b"services: {}\n").await.unwrap();
         compose_params(
-            vec![file_path(&file)],
+            vec![source_at(&file)],
             vec![empty_span()],
-            file_path(dir.path()),
+            source_at(dir.path()),
             None,
             None,
         )
-        .validate_host_paths()
+        .validate_host_paths(root())
         .await
         .expect("should validate");
     }
@@ -1443,13 +1457,13 @@ mod tests {
         tokio::fs::write(&real, b"x").await.unwrap();
         let missing = dir.path().join("missing.yaml");
         let err = compose_params(
-            vec![file_path(&real), file_path(&missing)],
+            vec![source_at(&real), source_at(&missing)],
             vec![empty_span(), empty_span()],
-            file_path(dir.path()),
+            source_at(dir.path()),
             None,
             None,
         )
-        .validate_host_paths()
+        .validate_host_paths(root())
         .await
         .unwrap_err();
         match err {
@@ -1466,13 +1480,13 @@ mod tests {
         let subdir = dir.path().join("subdir");
         tokio::fs::create_dir(&subdir).await.unwrap();
         let err = compose_params(
-            vec![file_path(&subdir)],
+            vec![source_at(&subdir)],
             vec![empty_span()],
-            file_path(dir.path()),
+            source_at(dir.path()),
             None,
             None,
         )
-        .validate_host_paths()
+        .validate_host_paths(root())
         .await
         .unwrap_err();
         assert!(matches!(
@@ -1488,13 +1502,13 @@ mod tests {
         tokio::fs::write(&file, b"x").await.unwrap();
         let missing_env = dir.path().join("missing.env");
         let err = compose_params(
-            vec![file_path(&file)],
+            vec![source_at(&file)],
             vec![empty_span()],
-            file_path(dir.path()),
-            Some(file_path(&missing_env)),
+            source_at(dir.path()),
+            Some(source_at(&missing_env)),
             Some(empty_span()),
         )
-        .validate_host_paths()
+        .validate_host_paths(root())
         .await
         .unwrap_err();
         assert!(matches!(
@@ -1510,13 +1524,13 @@ mod tests {
         tokio::fs::write(&file, b"x").await.unwrap();
         // working_dir points at a regular file, not a directory.
         let err = compose_params(
-            vec![file_path(&file)],
+            vec![source_at(&file)],
             vec![empty_span()],
-            file_path(&file),
+            source_at(&file),
             None,
             None,
         )
-        .validate_host_paths()
+        .validate_host_paths(root())
         .await
         .unwrap_err();
         assert!(matches!(
@@ -1531,24 +1545,24 @@ mod tests {
     /// lists, as the kind it is checked as.
     #[test]
     fn the_host_sources_of_params_are_each_source_they_validate_as_a_file_or_a_directory() {
-        let path = |path: &str| FilePath::new(path);
+        let path = |path: &str| SourceName::within(root(), Path::new(path));
         let file = |path: &str| HostSource::File(PathBuf::from(path));
         let directory = |path: &str| HostSource::Directory(PathBuf::from(path));
 
         assert_eq!(
-            file_sourced(path("/project/motd")).host_sources(),
+            file_sourced(path("/project/motd")).host_sources(root()),
             [file("/project/motd")]
         );
         assert_eq!(
-            file_linked(path("/project/motd")).host_sources(),
+            file_linked(path("/project/motd")).host_sources(root()),
             [file("/project/motd")]
         );
         assert_eq!(
-            directory_sourced(path("/project/site")).host_sources(),
+            directory_sourced(path("/project/site")).host_sources(root()),
             [directory("/project/site")]
         );
         assert_eq!(
-            directory_linked(path("/project/site")).host_sources(),
+            directory_linked(path("/project/site")).host_sources(root()),
             [directory("/project/site")]
         );
         let compose = compose_params(
@@ -1562,13 +1576,39 @@ mod tests {
             Some(empty_span()),
         );
         assert_eq!(
-            compose.host_sources(),
+            compose.host_sources(root()),
             [
                 file("/project/app/compose.yaml"),
                 file("/project/extra.yaml"),
                 directory("/project/app"),
                 file("/project/app.env"),
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_source_of_the_project_is_listed_and_looked_for_where_the_root_holds_it() {
+        let motd = SourceName::InProject("files/motd".into());
+        assert_eq!(
+            file_sourced(motd.clone()).host_sources(Path::new("/stage/runs/a/project")),
+            [HostSource::File(PathBuf::from(
+                "/stage/runs/a/project/files/motd"
+            ))]
+        );
+
+        let dir = tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("files")).unwrap();
+        std::fs::write(dir.path().join("files/motd"), b"x").unwrap();
+        let params = file_sourced(motd);
+        let under_the_root = params.validate_host_paths(dir.path()).await;
+        under_the_root.expect("the source is there, under the root");
+        // Under another root it is not there, and the error names the
+        // source as the stream does, with no root in it.
+        let elsewhere = dir.path().join("files");
+        let err = params.validate_host_paths(&elsewhere).await.unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "source host-path files/motd for @resource/file resource was not found"
         );
     }
 
@@ -1583,7 +1623,7 @@ mod tests {
             sudo: false,
         });
 
-        assert_eq!(present.host_sources(), []);
+        assert_eq!(present.host_sources(root()), []);
     }
 }
 
@@ -1601,7 +1641,7 @@ mod dispatch_tests {
     #[test]
     fn resources_tag_is_secret_when_source_under_secrets_dir() {
         let params = ResourceParams::File(FileParams::Sourced {
-            source: FilePath::new("/proj/secrets/api.txt"),
+            source: SourceName::within(Path::new("/proj"), Path::new("/proj/secrets/api.txt")),
             source_span: empty_span(),
             path: FilePath::new("/target/dest.txt"),
             mode: None,
@@ -1609,7 +1649,7 @@ mod dispatch_tests {
             group: None,
             sudo: false,
         });
-        let trees = params.resources(Path::new("/proj/secrets"));
+        let trees = params.resources(Path::new("/proj"), Path::new("/proj/secrets"));
         // Walk the first tree's leaves; the leading atom is `Sourced`.
         let leaf = collect_first_leaf(&trees[0]).expect("at least one leaf");
         match leaf {
@@ -1623,7 +1663,7 @@ mod dispatch_tests {
     #[test]
     fn resources_leaves_is_secret_false_when_source_outside_secrets_dir() {
         let params = ResourceParams::File(FileParams::Sourced {
-            source: FilePath::new("/proj/files/app.conf"),
+            source: SourceName::within(Path::new("/proj"), Path::new("/proj/files/app.conf")),
             source_span: empty_span(),
             path: FilePath::new("/target/app.conf"),
             mode: None,
@@ -1631,7 +1671,7 @@ mod dispatch_tests {
             group: None,
             sudo: false,
         });
-        let trees = params.resources(Path::new("/proj/secrets"));
+        let trees = params.resources(Path::new("/proj"), Path::new("/proj/secrets"));
         let leaf = collect_first_leaf(&trees[0]).expect("at least one leaf");
         match leaf {
             Resource::File(FileResource::Sourced { is_secret, .. }) => {

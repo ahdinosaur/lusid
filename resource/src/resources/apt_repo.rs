@@ -937,7 +937,7 @@ mod parse_tests {
     use indexmap::IndexMap;
     use rimu::{SourceId, Span};
 
-    use lusid_params::ParseParams;
+    use lusid_params::{ParamsContext, ParseParams};
 
     use super::*;
 
@@ -971,14 +971,18 @@ mod parse_tests {
     }
 
     fn parse_error(fields: Vec<(&str, Value)>) -> ParseError {
-        AptRepoParams::parse_params(params(fields))
+        AptRepoParams::parse_params(params(fields), &ParamsContext::new("/project"))
             .unwrap_err()
             .into_inner()
     }
 
     #[test]
     fn a_flat_repository_writes_sources_with_no_components_line() {
-        let params = AptRepoParams::parse_params(params(vec![("suites", list(&["/"]))])).unwrap();
+        let params = AptRepoParams::parse_params(
+            params(vec![("suites", list(&["/"]))]),
+            &ParamsContext::new("/project"),
+        )
+        .unwrap();
 
         let resources = AptRepo::resources(params);
 
@@ -1039,13 +1043,16 @@ Signed-By: /etc/apt/keyrings/repo.asc
 
     #[test]
     fn fingerprints_are_read_as_printed_and_reach_the_resource() {
-        let params = AptRepoParams::parse_params(params(vec![
-            ("suites", list(&["/"])),
-            (
-                "key_fingerprints",
-                list(&["0218 2e60 104f cdc2 6eae  1b85 97a5 d4cb 8793 f200"]),
-            ),
-        ]))
+        let params = AptRepoParams::parse_params(
+            params(vec![
+                ("suites", list(&["/"])),
+                (
+                    "key_fingerprints",
+                    list(&["0218 2e60 104f cdc2 6eae  1b85 97a5 d4cb 8793 f200"]),
+                ),
+            ]),
+            &ParamsContext::new("/project"),
+        )
         .unwrap();
 
         let resources = AptRepo::resources(params);

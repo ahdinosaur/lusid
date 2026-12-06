@@ -66,6 +66,7 @@ A preview applies nothing, so a probe must write nothing a plan manages. One pro
 - **What it applies.** Each layer is probed and diffed as in any apply. Where what it finds is what the change set holds for it, its operations run: each atom's change, and each handler that is due.
 - **Where it stops.** Before the first operation of a layer that is not as approved: an atom would change where no change was approved, or would change another way, or would not change where a change was approved on an answer that was no prediction, or a handler is due that the change set does not hold with the same operations, or that an atom fires which the change set does not hold it for. Layers applied before it stay applied.
 - **What is the same change.** Two changes are the same where they are written the same on the wire, which is what the digest is computed over. So a file whose bytes differ from those the preview read is another change.
+- **Where the project stands is no part of a change.** A change, an operation and a handler's operation hold a source by [its name](#a-source-s-name), its place in the project. So the change set a preview gave from one copy of a project is as approved in an apply from another: in a dev VM and over SSH each start stages a copy of its own, and `lusid apply <machine>` on a terminal is two starts.
 - **An unknown.** An atom the preview could not probe is as approved where the apply finds no change for it. Where it finds one, nothing approved that change, nor the handlers it fires, and nothing is wrong: the preview could not know. A layer that holds such a change, and nothing else that is not as approved, is asked about.
   - **The ask.** The run sends `EpochReady`, as an apply with no change set does for a layer. The event says that it is this ask, with the summary's `ask` as `Unknown`, and shows what is asked and no other change of the layer: `atoms_changed` and `change_labels` are the atoms the preview could not probe, and `handlers` names each handler their changes fire, in this layer or a later one, by its item's path, with its operations. A front end that comes back to the run tells this ask from a layer's by that field alone.
   - **Someone answers.** A yes approves those changes and those handlers, and the run goes on, held to its change set as before. A no ends the run as aborted, and the worker exits 130. [Who answers an ask](#who-answers-an-ask) says who is there.
@@ -120,6 +121,17 @@ The worker names a plan file by its location within `--root`, as `plans/web.lusi
 
 The name and the place are two things. A plan file is read at its name under the root (`PlanId::location`), and rimu knows its source by that location, since a relative `host-path` is resolved against it. A span's source is turned back into the name where an error is sent (`plan_error_kind` in `src/lib.rs`).
 
+## A source's name
+
+A source is a file or a directory a plan reads through a `host-path`: the `source` of a `file` or a `directory` item, and the `files`, the `working_dir` and the `env_file` of a `podman-compose` item or operation. The worker holds one by its name, a `SourceName` (`params/src/source.rs`), from the moment the plan's value is parsed.
+
+- **In the project.** The name is the source's location within `--root`, as `files/motd`, with no `.` and no `..`: the path the plan wrote, resolved against its plan file's directory by its text, as [a plan file's name](#a-plan-file-s-name) is. It is the same by every way in and in every start, wherever the worker's machine holds the project.
+- **Outside the project.** The name is the absolute path the plan's value leads to. No way in stages such a source, so a staged run finds one only where its machine holds a file at that path itself.
+- **Where it is written.** The name is what the stream holds for a source, in every event, and what a `host-path` error's message names. So is what a screen shows of one.
+- **Where it is read.** The worker joins a name to its root where it reads the source, and nowhere else (`SourceName::location`): as the plan is read, to check that the source is there and to hash a compose project's files, in a `sourced` file's probe, and in the operation that copies or links it. A `linked` item's link leads to that location, and its probe compares the link with it.
+- **The parser is handed the root.** `ParseParams::parse_params` takes the `ParamsContext`, which holds the project's directory, and `StructFields` names each `host-path` field within it. A new field that takes a `host-path` reads it through `StructFields`, and holds what that gives.
+- **What still holds a location.** The text of an error other than a `host-path` error: the message of a failed probe or operation may hold the path the worker read.
+
 ## The core and the driver
 
 Steps 1 to 4 load and plan, and read the project's files. Step 5 is a core and a driver.
@@ -154,7 +166,7 @@ JSON `AppUpdate`s on stdout; tracing on stderr - nothing else. See [`apply-stdio
 Every line of stdout is one JSON object: an event, in an envelope that numbers it and says when it was written.
 
 ```json
-{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":20}}}
+{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":21}}}
 {"seq":1,"at":"2026-12-06T02:36:43.123Z","event":{"RunStarted":{"run":"20261206-023643-123-apply","kind":"Apply","plan":"plans/web.lusid","selection":[],"change_set":null}}}
 {"seq":3,"at":"2026-12-06T02:36:43.151Z","event":{"ResourcesStart":{}}}
 ```

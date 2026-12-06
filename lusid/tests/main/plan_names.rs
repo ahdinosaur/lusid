@@ -275,9 +275,8 @@ fn a_file_atom_sourced_from_a_dot_path_shows_its_source_with_no_dot_part() {
     let run = project.lusid(&["preview", MACHINE, "--json"]);
     assert_eq!(run.code, Some(0), "{run}");
 
-    // The source is where the file is, spelled one way, wherever the
-    // stream shows it.
-    let source = project.project_dir().join("plans/files/x");
+    // The source is named by its place in the project, spelled one way,
+    // wherever the stream shows it.
     let events = stream(&run);
     let shown: Vec<&str> = events
         .iter()
@@ -286,8 +285,7 @@ fn a_file_atom_sourced_from_a_dot_path_shows_its_source_with_no_dot_part() {
         .collect();
     assert!(!shown.is_empty(), "{run}");
     for string in shown {
-        assert_eq!(Path::new(string), source, "{run}");
-        assert!(!string.contains("/./"), "{run}");
+        assert_eq!(string, "plans/files/x", "{run}");
     }
 }
 
