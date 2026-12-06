@@ -1007,4 +1007,28 @@ mod tests {
         assert_eq!(parsed[1].inner(), &PathBuf::from("/host/b"));
         assert_eq!(parsed[1].span().source().as_str(), "/plans/b.lusid");
     }
+
+    /// An error that wraps others is placed by the innermost, whatever span
+    /// each wrapper is carried under. Every parser today reports a wrapped
+    /// error at the span its wrapper is carried under, a field's value or a
+    /// list's item, so no plan can tell the two apart, and this test builds
+    /// the errors by hand.
+    #[test]
+    fn a_wrapping_error_s_span_is_its_innermost_error_s() {
+        let at = |start, end| Span::new(SourceId::empty(), start, end);
+        let innermost = Spanned::new(ParseError::MissingField { key: "a".into() }, at(5, 6));
+        let item = Spanned::new(
+            ParseError::ListItem {
+                index: 0,
+                error: Box::new(innermost),
+            },
+            at(3, 8),
+        );
+        let field = ParseError::Field {
+            key: "b".into(),
+            error: Box::new(item),
+        };
+        assert_eq!(field.span(), Some(at(5, 6)));
+        assert_eq!(ParseError::MissingField { key: "a".into() }.span(), None);
+    }
 }

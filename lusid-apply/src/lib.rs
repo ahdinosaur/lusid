@@ -2883,6 +2883,63 @@ setup: (params, system) =>
         assert_placed(plan, (3, 7), (3, 7)).await;
     }
 
+    /// A params schema whose list type gives its item a type that is no
+    /// string: the place is that type, `3` on line 8 at column 13, and
+    /// not the item, the field or the schema it is declared in.
+    #[tokio::test]
+    async fn a_schema_error_maps_to_the_place_of_the_wrong_type() {
+        let plan = r#"name: "scratch"
+version: "0.1.0"
+
+params:
+  paths:
+    type: "list"
+    item:
+      type: 3
+
+setup: (params, system) => []
+"#;
+        assert_placed(plan, (8, 13), (8, 14)).await;
+    }
+
+    /// A params union whose case marks a field optional with no boolean:
+    /// the place is that mark, `"yes"` on line 7 at columns 17 to 21.
+    #[tokio::test]
+    async fn a_union_schema_error_maps_to_the_place_of_the_wrong_mark() {
+        let plan = r#"name: "scratch"
+version: "0.1.0"
+
+params:
+  - path:
+      type: "string"
+      optional: "yes"
+
+setup: (params, system) => []
+"#;
+        assert_placed(plan, (7, 17), (7, 22)).await;
+    }
+
+    /// A plan whose `name`, `version` or `setup` is of the wrong type: the
+    /// place is that value, `3` on line 1, and not the plan.
+    #[tokio::test]
+    async fn a_plan_shape_error_maps_to_the_place_of_the_property() {
+        for (plan, column) in [
+            ("name: 3\nsetup: (params, system) => []\n", 7),
+            ("version: 3\nsetup: (params, system) => []\n", 10),
+            ("setup: 3\n", 8),
+        ] {
+            let plans = ScratchPlans::new(&[("plan.lusid", plan)]);
+            assert_eq!(
+                plans.failed_kind().await,
+                RunErrorKind::Plan {
+                    file: "plan.lusid".into(),
+                    span: spanning((1, column), (1, column + 1)),
+                },
+                "{plan:?}",
+            );
+        }
+    }
+
     /// A plan file that cannot be read has no place in it to point at, and
     /// the error still names the file.
     #[tokio::test]
@@ -2991,6 +3048,32 @@ setup: (params, system) =>
         assert_eq!(source_position(source, 10), position(3, 1));
         assert_eq!(source_position(source, 99), position(3, 2), "past the end");
         assert_eq!(source_position("", 0), position(1, 1));
+    }
+
+    /// Only a span that is empty and sits at the source's count of
+    /// characters is read as rimu's end of input. An empty span elsewhere,
+    /// and a span that starts there and is not empty, are read as they are.
+    #[test]
+    fn only_an_empty_span_at_the_count_of_characters_is_the_end_of_input() {
+        // "é" is two bytes: 4 characters, 5 bytes, and "b" at byte 4.
+        let source = "aé\nb";
+        let placed = |start, end| {
+            Some(source_span(
+                source,
+                &Span::new(SourceId::empty(), start, end),
+            ))
+        };
+        assert_eq!(placed(4, 4), spanning((2, 2), (2, 2)), "the end of input");
+        assert_eq!(
+            placed(0, 0),
+            spanning((1, 1), (1, 1)),
+            "an empty span elsewhere"
+        );
+        assert_eq!(
+            placed(4, 5),
+            spanning((2, 1), (2, 2)),
+            "a span that starts at the count and is not empty"
+        );
     }
 
     /// A plan file that does not parse is said in rimu's words for it: its
