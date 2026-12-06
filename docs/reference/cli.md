@@ -995,7 +995,7 @@ It sets `readOnlyHint` to `false` and leaves `destructiveHint` unset, as `plan_t
   | `ResourceStatesNodeStart`, `ResourceStatesNodeComplete` | The `atom` whose probe started or ended, and for the second its `state`, as the plain log shows it. |
   | `ResourceChangesNode` | The `atom`, and the `kind` and the `change` as `plan_preview` shows them. Both are `null` for an atom that is as the plan wants it. |
   | `OperationsNode` | The `atom`, and how many operations its change takes, `operations_total`. |
-  | `OperationsApplyEpochAdded` | The resource `epoch`, counted from `1`, where the plain log's `[epoch]` line gives it from `0`, the `phase`, `change` or `on-change`, and the `operations` it runs, a line for each: its name, then the operation as lusid shows it to a person. |
+  | `OperationsApplyEpochAdded` | The resource `epoch` (counted from `1`, as the plain log's `[epoch]` line gives it), the `phase`, `change` or `on-change`, and the `operations` it runs, a line for each: its name, then the operation as lusid shows it to a person. |
   | `OperationApplyStart`, `OperationApplyComplete` | The `operation`, and for the second its `error`, `null` where it succeeded. |
   | `OperationOutput` | What an operation printed, and what the stream left out of it: see below. |
   | `ResourceApplyFailed` | The `atom` an operation failed for, and the `error`. |
@@ -1240,7 +1240,7 @@ A line of the plain log that is about an atom names it by its [key](./resources.
 run failed (operation): command:web/migrate Command::Install(...): <error>
 ```
 
-An operation is named by its epoch and its place in it, as `op 0.1`, and an epoch of operations by its number, as `[epoch] #0`.
+An operation is named by its epoch and its place in it, as `op 0.1`, and an epoch of operations by its number, as `[epoch] #0`. A resource epoch is counted from `1` on every line that gives one, as `[epoch] #0 (resource 1 phase change)` and `[epoch 1 ready]`, though the stream counts it from `0`.
 
 A run of [a part of the plan](#selecting-a-part-of-a-plan) has a `[selection]` line before its first probe, which names the selection and counts what it covers.
 

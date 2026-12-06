@@ -274,8 +274,12 @@ pub(crate) fn digest(update: &AppUpdate, app: &AppView) -> Option<String> {
                 Phase::Change => "change",
                 Phase::OnChange => "on-change",
             };
+            // The resource epoch is counted from 1, as on every line of
+            // the log that gives one. `#{epoch_index}` is a name, as
+            // `op 0.1` is, and stays as the stream gives it.
             Some(format!(
-                "[epoch] #{epoch_index} (resource {resource_epoch} phase {phase_tag}): {} operation(s)",
+                "[epoch] #{epoch_index} (resource {} phase {phase_tag}): {} operation(s)",
+                resource_epoch + 1,
                 operations.len()
             ))
         }
@@ -775,9 +779,9 @@ fn count_changed_leaves(app: &AppView) -> usize {
 mod tests {
     use super::*;
     use lusid_apply_stdio::{
-        AbortedAt, AbortedBy, AppUpdate, AtomAnswer, ChangeSet, Covered, Difference, Ended,
-        EpochAsk, FiredHandler, RunError, RunKind, RunName, RunStart, SourcePosition, SourceSpan,
-        Unapproved,
+        AbortedAt, AbortedBy, AppUpdate, AskToken, AtomAnswer, ChangeSet, Covered, Difference,
+        Ended, EpochAsk, EpochSummary, FiredHandler, RunError, RunKind, RunName, RunStart,
+        SourcePosition, SourceSpan, Unapproved,
     };
     use lusid_operation::Operation;
     use lusid_operation::operations::file::FilePath;
@@ -1370,6 +1374,48 @@ mod tests {
              command:check would fire the `on_change` of check, \
              which was not approved as it would fire"
         );
+    }
+
+    /// An epoch of operations that runs nothing, numbered as the stream
+    /// numbers it, from 0.
+    fn epoch_of_operations(epoch_index: usize, resource_epoch: usize) -> AppUpdate {
+        AppUpdate::OperationsApplyEpochAdded {
+            epoch_index,
+            resource_epoch,
+            phase: Phase::Change,
+            operations: Vec::new(),
+        }
+    }
+
+    /// The `[epoch]` line counts the resource epoch from 1, and keeps the
+    /// `#0` the stream gives the epoch of operations.
+    #[test]
+    fn digest_epoch_of_operations_in_the_first_resource_epoch_reads_resource_1() {
+        let line = digest(&epoch_of_operations(0, 0), &AppView::default()).unwrap();
+        assert_eq!(line, "[epoch] #0 (resource 1 phase change): 0 operation(s)");
+    }
+
+    /// An epoch's ask and its operations name one resource epoch by one
+    /// number, so a reader matches the `[epoch N ready]` line to the
+    /// `[epoch]` lines that follow it.
+    #[test]
+    fn digest_epoch_ready_and_epoch_of_operations_give_one_resource_epoch_one_number() {
+        let ready = AppUpdate::EpochReady {
+            resource_epoch: 2,
+            token: AskToken::of([0; AskToken::BYTES]),
+            summary: EpochSummary {
+                ask: EpochAsk::Epoch,
+                atoms_total: 1,
+                atoms_changed: 1,
+                handlers: Vec::new(),
+                change_labels: Vec::new(),
+                truncated_count: 0,
+            },
+        };
+        let ready = digest(&ready, &AppView::default()).unwrap();
+        let ops = digest(&epoch_of_operations(4, 2), &AppView::default()).unwrap();
+        assert!(ready.starts_with("[epoch 3 ready] "), "{ready}");
+        assert!(ops.starts_with("[epoch] #4 (resource 3 phase "), "{ops}");
     }
 
     /// The line names the epoch from 1, then where in it the run stood
