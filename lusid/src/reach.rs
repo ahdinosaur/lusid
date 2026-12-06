@@ -441,7 +441,7 @@ impl Job<'_> {
 
 /// The name a way in gives the file it stages an approved change set as:
 /// in the directory it stages for the one run, and for the local way after
-/// its process's id in lusid's cache.
+/// a word for the one start in lusid's cache.
 pub(crate) const CHANGE_SET_FILE: &str = "change-set.json";
 
 /// The arguments that point a worker at secrets staged for its machine

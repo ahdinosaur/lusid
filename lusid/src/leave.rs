@@ -403,11 +403,9 @@ async fn leave_on_a_signal(mut interrupt: Signal, mut hangup: Signal, mut termin
         // The terminal may be gone, as after a hangup.
         let _ = ratatui::try_restore();
     }
+    give_back_what_was_read();
     let mut left_a_run = false;
     for run in watched {
-        if let Some(staged) = run.change_set_to_remove() {
-            let _ = std::fs::remove_file(staged);
-        }
         if !run.in_flight() {
             continue;
         }
@@ -423,6 +421,35 @@ async fn leave_on_a_signal(mut interrupt: Signal, mut hangup: Signal, mut termin
     } else {
         128 + number
     });
+}
+
+/// Remove the change set this process staged for each run it watches,
+/// where that run's worker no longer reads it
+/// ([`Watched::change_set_to_remove`]). For a process that ends while it
+/// still watches a run: one a signal ends, and a `lusid mcp` whose client
+/// has gone while an apply it started goes on. Nothing else would remove
+/// the file, since the way that staged it gives it back at the run's end.
+pub(crate) fn give_back_what_was_read() {
+    let watched: Vec<Arc<Watched>> = match WATCHING.lock() {
+        Ok(watching) => watching.iter().map(|(_, run)| run.clone()).collect(),
+        Err(_) => Vec::new(),
+    };
+    for run in watched {
+        if let Some(staged) = run.change_set_to_remove() {
+            let _ = std::fs::remove_file(staged);
+        }
+    }
+}
+
+/// What `lusid` says of each run it watches that is in flight still, as
+/// it goes for the reason `why`: for a process that ends by itself while a
+/// run it started goes on, as `lusid mcp` does once its client has gone.
+pub(crate) fn left_in_flight(why: &str) -> Vec<LeftRun> {
+    let Ok(watching) = WATCHING.lock() else {
+        return Vec::new();
+    };
+    let in_flight = watching.iter().filter(|(_, run)| run.in_flight());
+    in_flight.map(|(_, run)| run.left(why)).collect()
 }
 
 /// Take the signals that end `lusid`, and return a wait for the first of

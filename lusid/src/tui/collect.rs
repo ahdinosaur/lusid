@@ -19,6 +19,7 @@ use std::future::Future;
 use std::pin::Pin;
 
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, BufReader};
+use tokio::sync::mpsc::UnboundedSender;
 
 use lusid_apply_stdio::{AckAction, AppUpdate, AskAnswer, StreamReader};
 
@@ -43,7 +44,7 @@ pub async fn collect<Stdin, Stdout, Stderr, Wait, WaitError, Err>(
     stdout: Stdout,
     stderr: Stderr,
     wait: Pin<Box<Wait>>,
-    events: &mut Vec<AppUpdate>,
+    events: &mut impl Extend<AppUpdate>,
     err: Err,
 ) -> Result<(), TuiError>
 where
@@ -61,6 +62,21 @@ where
         Ok(reader)
     };
     to_the_end(streams, wait).await
+}
+
+/// Where [`collect`] puts each event for a caller that reads a run as it
+/// goes, and may stop listening before the run has ended: the events are
+/// handed on while someone listens, and dropped after. The run is read to
+/// its end either way.
+pub struct PassedOn(pub UnboundedSender<AppUpdate>);
+
+impl Extend<AppUpdate> for PassedOn {
+    fn extend<Events: IntoIterator<Item = AppUpdate>>(&mut self, events: Events) {
+        for event in events {
+            // A listener that has gone has what it came for.
+            let _ = self.0.send(event);
+        }
+    }
 }
 
 /// Read to their end the streams of a worker whose stdout is no stream of
@@ -122,7 +138,7 @@ where
 async fn collect_events<From, Stdin>(
     from: From,
     mut stdin: Stdin,
-    events: &mut Vec<AppUpdate>,
+    events: &mut impl Extend<AppUpdate>,
 ) -> Result<StreamReader, TuiError>
 where
     From: AsyncRead + Unpin,
@@ -144,7 +160,7 @@ where
             AppUpdate::EpochReady { resource_epoch, .. } => Some(*resource_epoch),
             _ => None,
         };
-        events.push(sequenced.event);
+        events.extend([sequenced.event]);
         if let Some(resource_epoch) = asked {
             let no = AskAnswer {
                 resource_epoch,

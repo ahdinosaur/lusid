@@ -13,7 +13,7 @@ User-facing CLI. Reads `lusid.toml`, spawns the [`lusid-apply`](../lusid-apply) 
 - `--select <name>`, on `apply` and `preview`, covers a part of the plan: the atoms a key or a path selects, and every atom those require.
 - `runs <machine>` - the runs the machine keeps a record of, newest first, with how each ended: a table on stdout, or one JSON object under `--json`. `runs <machine> <run>` shows one run from its record, as a plain log on stderr, or as the record's lines under `--json`, and follows a run in flight to its end: it exits as that run ended. Under `--json`, `--from <seq>` starts at a line. The worker reads its own records there and runs no plan. It takes `--dev` too.
 - `ssh <machine>` - a shell on the machine over SSH, for an entry with a `remote = { host = "..." }` block, or in its dev VM under `--dev`. An entry with no `remote` is this machine, and is refused.
-- `mcp` - a Model Context Protocol server on stdin and stdout, for an agent to read the project through. Its tools change nothing a plan manages.
+- `mcp` - a Model Context Protocol server on stdin and stdout, for an agent to read the project through. Its reading tools change nothing a plan manages. Its one writing tool, `change_set_apply`, applies a change set a preview gave, and asks a person on every call.
 
 ## Architecture
 

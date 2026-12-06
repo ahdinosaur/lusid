@@ -17,7 +17,8 @@ use crate::harness::{
 use crate::preview::{change_set, is_a_digest, program_then_command};
 use crate::selection::{key, parts_project};
 
-/// What every tool of the server says in its description.
+/// What every reading tool of the server says in its description, and no
+/// writing tool can.
 pub(crate) const CHANGES_NOTHING: &str = "Changes nothing a plan manages.";
 
 /// The most bytes of JSON a tool returns as its list (`MAX_LIST_BYTES` in
@@ -211,8 +212,10 @@ fn machines_list_json(project: &ScratchProject) -> Value {
     serde_json::from_str(&run.stdout).expect("stdout is one JSON value")
 }
 
+/// Which tool is of which kind is held in `mcp_apply.rs`, by the mark every
+/// tool carries.
 #[test]
-fn a_client_lists_the_tools_and_each_says_it_changes_nothing_a_plan_manages() {
+fn a_client_lists_the_tools_and_each_that_returns_a_list_says_what_the_list_is_bounded_to() {
     let project = ScratchProject::new();
 
     let ((server, tools), run) = project.mcp(&["mcp"], async |client| {
@@ -231,6 +234,7 @@ fn a_client_lists_the_tools_and_each_says_it_changes_nothing_a_plan_manages() {
     assert_eq!(
         names,
         [
+            "change_set_apply",
             "machines_list",
             "plan_preview",
             "plan_tree",
@@ -242,11 +246,16 @@ fn a_client_lists_the_tools_and_each_says_it_changes_nothing_a_plan_manages() {
     );
     for tool in &tools {
         let description = tool.description.as_deref().unwrap_or_default();
+        // A description is one text, put together from parts.
         assert!(
-            description.contains(CHANGES_NOTHING),
-            "{} says it changes nothing a plan manages: {description:?}",
+            !description.contains("  ") && !description.contains('\n'),
+            "{} has a description with single spaces between its words: {description:?}",
             tool.name
         );
+    }
+    // The apply tool returns a run's name, and no list.
+    for tool in tools.iter().filter(|tool| tool.name != "change_set_apply") {
+        let description = tool.description.as_deref().unwrap_or_default();
         assert!(
             description.contains(&format!("{} KiB", MAX_LIST_BYTES / 1024)),
             "{} says what its list is bounded to: {description:?}",
@@ -271,7 +280,7 @@ fn a_client_that_opens_with_initialize_is_served_too() {
     );
 
     assert_eq!(run.code, Some(0), "{run}");
-    assert_eq!(tools.len(), 6, "{run}");
+    assert_eq!(tools.len(), 7, "{run}");
     assert_eq!(value(&result)["machines"][0]["id"], "scratch", "{run}");
 }
 

@@ -1,22 +1,31 @@
 //! `lusid mcp`: a Model Context Protocol server over stdin and stdout, for
-//! an agent to read a project through.
+//! an agent to read a project through, and to apply one approved change
+//! set.
 //!
 //! Stdout carries the protocol and nothing else, so nothing here prints:
 //! the log goes to stderr, as for every command.
 //!
-//! Every tool changes nothing a plan manages, and its description says so
-//! in those words. A tool is a `#[tool]` method of [`Server`]. It bounds its
-//! list through [`bound::fit`], and answers a failure of its own with
-//! [`tool_error`]. One that reads the project reads it through
-//! [`Server::project`].
+//! A tool is a `#[tool]` method of [`Server`], and is of one of two kinds,
+//! which the tools list tells apart by each tool's `_meta` ([`KIND`]). A
+//! reading tool changes nothing a plan manages, and its description says so
+//! in those words. A writing tool may, and its description says that. A
+//! reading tool bounds its list through [`bound::fit`]. Every tool answers
+//! a failure of its own with [`tool_error`], and one that reads the project
+//! reads it through [`Server::project`].
 //!
-//! A tool that needs a machine's plan read runs the worker through
+//! A reading tool that needs a machine's plan read runs the worker through
 //! [`Server::run`], which returns the run's events, and reads how the run
-//! ended through [`succeeded`]. A run here is a parse or a preview, and
+//! ended through [`succeeded`]. A run there is a parse or a preview, and
 //! neither asks for an approval or runs an operation. The reader of its
 //! events is no front end that answers, so a run that asked would end as
 //! one that needs approval, and that reader writes a no to an epoch that
-//! asks all the same. So no tool can apply one.
+//! asks all the same. So no reading tool can apply one.
+//!
+//! One tool writes: `change_set_apply`, which applies the change set the
+//! session's own preview gave, through [`Server::start_apply`], and only
+//! after a person said yes to an ask of the server's own ([`apply`]). The
+//! run it starts is its worker's: the tool returns the run's name once the
+//! run has said it, and the run goes on with nobody watching.
 //!
 //! A tool that reads what a machine has run starts the worker in its
 //! reading mode, through [`Server::read`]: the listing of the machine's
@@ -24,18 +33,27 @@
 //! those two tools return of a record is in [`runs`], which holds none of
 //! what an operation printed.
 
+mod apply;
 mod bound;
 mod runs;
 
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::PathBuf;
 
 use rmcp::{
-    ErrorData, ServerHandler, ServiceExt,
-    handler::server::wrapper::Parameters,
-    model::{CallToolResult, ContentBlock},
+    ErrorData, RoleServer, ServerHandler, ServiceExt,
+    handler::server::{
+        tool::{InputResponses, RequestState},
+        wrapper::Parameters,
+    },
+    model::{
+        CallToolResponse, CallToolResult, ClientCapabilities, ContentBlock, ElicitRequest,
+        ElicitRequestParams, ElicitationSchema, InputRequest, InputRequests, InputRequiredResult,
+        MetaObject, ProtocolVersion,
+    },
     schemars::JsonSchema,
-    service::{QuitReason, ServerInitializeError},
+    service::{QuitReason, RequestContext, ServerInitializeError},
     tool, tool_handler, tool_router,
     transport::stdio,
 };
@@ -48,8 +66,9 @@ use tokio::sync::Mutex;
 use lusid_apply::Read;
 use lusid_apply_stdio::{
     Answer, AppUpdate, AtomAnswer, ChangeSet, FiredHandler, RunEnding, RunError, RunErrorKind,
-    RunName, Runs,
+    RunName, RunStart, Runs,
 };
+use lusid_machine::Remote;
 use lusid_plan::{
     Atom, PlanFlatTree, PlanFlatTreeNode, PlanMeta, PlanPath, PlanTree, SelectionName,
     SelectionNameError,
@@ -58,7 +77,8 @@ use lusid_render::{DiffOptions, Render, render_change};
 use lusid_resource::{AtomKey, ChangeKind};
 
 use crate::config::{Config, ConfigError};
-use crate::reach::Mode;
+use crate::leave;
+use crate::reach::{Approval, Mode, WayIn};
 use crate::tui::{kind_word, placed};
 use crate::{AppError, Renderer, cmd_run, is_no_record, runs_listing, way_in_to};
 
@@ -98,6 +118,7 @@ pub async fn serve(
         secrets_dir,
         identity_path,
         one_run: Mutex::new(()),
+        previewed: std::sync::Mutex::default(),
     };
     let session = match server.serve(stdio()).await {
         Ok(session) => session,
@@ -108,7 +129,15 @@ pub async fn serve(
         Err(error) => return Err(McpError::Start(Box::new(error))),
     };
     tracing::info!("MCP session started");
-    match session.waiting().await {
+    let ended = session.waiting().await;
+    // An apply this session started may be in flight still, and goes on.
+    // The session's end is no failure, so the code stays 0, and stderr
+    // names each run that is left, as a `lusid` that leaves a run does.
+    leave::give_back_what_was_read();
+    for left in leave::left_in_flight("the MCP session ended") {
+        let _ = writeln!(std::io::stderr(), "{left}");
+    }
+    match ended {
         Ok(QuitReason::Closed) => {
             tracing::info!("MCP session ended: stdin closed");
             Ok(())
@@ -130,10 +159,61 @@ struct Server {
     secrets_dir: PathBuf,
     identity_path: Option<PathBuf>,
 
-    /// Held for the length of a worker's run, so that the session runs one
-    /// at a time. A client may call two tools at once, and two runs would
-    /// write the same file: the worker in the cache here.
+    /// Held while a worker is started, and to the end of a call that waits
+    /// on its worker, so that the session starts one at a time. A client
+    /// may call two tools at once, and two starts would write the same
+    /// file: the worker in the cache here, before it is renamed into place.
+    ///
+    /// An apply's run outlives its call, so the lock is let go once that
+    /// run has said its name: by then its worker has started and has read
+    /// what was staged for it. Its caller can then read the run while it is
+    /// in flight, and no call waits out an apply.
     one_run: Mutex<()>,
+
+    /// The change sets this session's previews gave, and the ask that is
+    /// open for each: what `change_set_apply` may apply, and nothing else.
+    /// Held for the length of a look and never across an await.
+    previewed: std::sync::Mutex<apply::Previewed>,
+}
+
+/// The key of a tool's `_meta` that says which of the two kinds the tool
+/// is: [`READING`] or [`WRITING`]. Every tool the server lists carries it,
+/// which a test reads. It is lusid's own mark, and no hint of the
+/// protocol's: `readOnlyHint` is false for a reading tool that stages
+/// lusid's own files on a machine it reaches.
+const KIND: &str = "lusid/kind";
+
+/// The kind of a tool that changes nothing a plan manages.
+const READING: &str = "reading";
+
+/// The kind of a tool that may change what a plan manages.
+const WRITING: &str = "writing";
+
+/// The key of a tool's `_meta` by which one client shows its permission
+/// prompt on every call of the tool, in the modes that skip one too, and
+/// denies the call in a run with nothing to answer the prompt. An
+/// application built on that client's SDK is handed the call to approve
+/// (<https://code.claude.com/docs/en/mcp>, "Require approval for a specific
+/// tool", as it read on 2026-12-06). The value must be the JSON `true`. It
+/// is the client's to honor, so the tool that carries it asks for itself as
+/// well.
+const ASKS_A_PERSON: &str = "anthropic/requiresUserInteraction";
+
+/// The `_meta` of a reading tool.
+fn reading() -> MetaObject {
+    MetaObject(serde_json::Map::from_iter([(
+        KIND.to_owned(),
+        json!(READING),
+    )]))
+}
+
+/// The `_meta` of a writing tool that a person is asked about on every
+/// call.
+fn writing_and_asks_a_person() -> MetaObject {
+    MetaObject(serde_json::Map::from_iter([
+        (KIND.to_owned(), json!(WRITING)),
+        (ASKS_A_PERSON.to_owned(), json!(true)),
+    ]))
 }
 
 /// What a tool that reaches a machine takes: the machine, and whether to
@@ -175,6 +255,28 @@ struct PreviewArgs {
     /// the whole plan.
     #[serde(default)]
     select: Vec<String>,
+}
+
+/// What the apply tool takes: the machine and `dev`, as [`MachineArgs`]
+/// has them, and the change set to apply, by its digest. A change set
+/// names no machine, so the call names both.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+#[serde(deny_unknown_fields)]
+struct ApplyArgs {
+    /// The machine's id in `lusid.toml`, as `machines_list` gives it.
+    machine: String,
+
+    /// Apply in the machine's dev VM, in place of the machine. False where
+    /// it is not given. It must be what the `plan_preview` that gave the
+    /// change set was called with.
+    #[serde(default)]
+    dev: bool,
+
+    /// The change set to apply: the `digest` the newest `plan_preview` of
+    /// this session returned for the machine, as `sha256:` and 64 hex
+    /// digits.
+    change_set: String,
 }
 
 /// What the events tool takes: the machine and `dev`, as [`MachineArgs`]
@@ -340,6 +442,15 @@ impl Server {
         self.at_start.reload().await
     }
 
+    /// What the session's previews gave, to look at or to change. Nothing
+    /// that holds it can panic half way through a change, so a lock a
+    /// panic left is taken as it stands.
+    fn previewed(&self) -> std::sync::MutexGuard<'_, apply::Previewed> {
+        self.previewed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Run the worker for the machine `machine_id` names, or for its dev
     /// VM where `dev` is set, as far as `extent` says. The way in is the
     /// one its entry gives ([`way_in_to`]). Returns the events the worker
@@ -423,6 +534,310 @@ impl Server {
         let mode = Mode::Runs(read);
         cmd_run(way, config, machine_id, secrets_dir, None, mode, renderer).await
     }
+
+    /// Start an apply held to `change_set` on the machine `machine_id`
+    /// names, by `way`, and return what the run said it is, once it has
+    /// said so. The one road by which the server applies anything: its
+    /// caller has a person's yes to this change set for this machine.
+    ///
+    /// The run is its worker's own, and outlives the call that started it.
+    /// A task of the session reads the run's stream to its end meanwhile,
+    /// so that the worker never waits on a pipe nobody reads, and gives
+    /// back what the way took. A server that ends first leaves the run to
+    /// go on, as a `lusid` that leaves a run does.
+    ///
+    /// Nobody answers the run: its reader is no front end that answers, so
+    /// an unknown that turns out to change ends it as one that needs
+    /// approval, and nothing the change set does not hold is applied.
+    ///
+    /// [`Server::one_run`] is held until the run has said its name, and no
+    /// longer. `Err` is a run that ended with no word of what it was: its
+    /// machine was not reached, or its record could not be begun, as beside
+    /// an apply in flight. No run started then.
+    async fn start_apply(
+        &self,
+        way: WayIn,
+        config: Config,
+        machine_id: String,
+        change_set: ChangeSet,
+    ) -> Result<RunStart, NotStarted> {
+        let _one_start = self.one_run.lock().await;
+        let secrets_dir = self.secrets_dir.clone();
+        let identity_path = self.identity_path.clone();
+        let approval = Approval::ChangeSet {
+            change_set,
+            answers: false,
+            name: PREVIEWED_CHANGE_SET.to_owned(),
+        };
+        let mode = Mode::Apply { approval };
+        let (pass, mut passed) = tokio::sync::mpsc::unbounded_channel();
+        let watching = tokio::spawn(async move {
+            let renderer = Renderer::<tokio::io::Sink>::Passed(pass);
+            let id = machine_id.clone();
+            let ended = cmd_run(way, config, id, secrets_dir, identity_path, mode, renderer).await;
+            let worker = worker_end(ended.as_ref().err());
+            tracing::info!(machine = machine_id, %worker, "the server stopped watching an apply");
+            ended
+        });
+        let mut events = Vec::new();
+        while let Some(event) = passed.recv().await {
+            if let AppUpdate::RunStarted(start) = event {
+                tracing::info!(run = %start.run, "a tool's apply started, and goes on by itself");
+                return Ok(start);
+            }
+            events.push(event);
+        }
+        // The stream is over, so the task that read it is ending.
+        let ended = watching.await.map_err(NotStarted::Task)?;
+        match succeeded(&events, ended) {
+            Err(ending) => Err(NotStarted::Ended(ending)),
+            Ok(()) => Err(NotStarted::Unnamed),
+        }
+    }
+}
+
+/// Why a call of the apply tool starts no run. Its message is a tool
+/// error's text. Every road out of the tool but a started run, and the
+/// ask itself, ends in one.
+#[derive(Error, Debug)]
+enum NoRun {
+    /// `lusid.toml` does not load, or gives no way in to the machine the
+    /// call names.
+    #[error("the project gives no way in to the machine: {0}")]
+    NoWayIn(#[from] ConfigError),
+
+    /// The machine's way in is SSH, and its entry holds no `remote` to say
+    /// where. No entry reads so: the way in is SSH because of a `remote`.
+    #[error("machine {0:?} is reached over SSH, and its entry holds no `remote`")]
+    NoRemote(String),
+
+    /// Nobody can be asked through the call's client.
+    #[error("nobody can be asked through this client: {0}")]
+    CannotAsk(#[from] CannotAsk),
+
+    /// The system gave no random bytes for the ask's state.
+    #[error("no ask could be made, for want of a state for it: {0}")]
+    NoState(#[from] getrandom::Error),
+
+    /// The ask's form was refused as it was built.
+    #[error("no ask could be made: {0}")]
+    NoForm(&'static str),
+
+    /// The ask's list of what would change did not encode.
+    #[error("no ask could be made, since what would change does not encode: {0}")]
+    NoList(#[from] serde_json::Error),
+
+    /// The call names no change set the server keeps, or holds no yes to
+    /// an ask that is open for it.
+    #[error("the call was refused: {0}")]
+    Refused(#[from] apply::Refused),
+
+    /// A person said yes, and the run ended before it said what it is.
+    #[error("the apply was approved and did not start: {0}")]
+    NotStarted(#[from] NotStarted),
+}
+
+impl Server {
+    /// The project as it stands, the way in to the call's machine, and
+    /// where the apply would run, as the ask says it ([`reached`]). The
+    /// machine is looked up before anything is asked or answered.
+    async fn where_it_would_run(&self, call: &ApplyArgs) -> Result<(Config, WayIn, String), NoRun> {
+        let config = self.project().await?;
+        let way = way_in_to(&config, &call.machine, call.dev)?;
+        let remote = config.get_machine(&call.machine)?.machine.remote;
+        let reached =
+            reached(way, remote.as_ref()).ok_or_else(|| NoRun::NoRemote(call.machine.clone()))?;
+        Ok((config, way, reached))
+    }
+
+    /// The first half of a call of the apply tool: open an ask about the
+    /// change set the call names, and return it for the client to show a
+    /// person. Nothing starts here.
+    async fn ask(
+        &self,
+        call: &ApplyArgs,
+        context: &RequestContext<RoleServer>,
+    ) -> Result<InputRequiredResult, NoRun> {
+        let (_, _, reached) = self.where_it_would_run(call).await?;
+        let revision = context.protocol_version();
+        let capabilities = context.client_capabilities();
+        can_be_asked(revision.as_ref(), capabilities.as_ref())?;
+        let state = ask_state()?;
+        let ApplyArgs {
+            machine,
+            dev,
+            change_set: digest,
+        } = call;
+        let message = {
+            let mut previewed = self.previewed();
+            let asked = previewed.open(machine, *dev, digest, state.clone(), reached.clone());
+            apply::asking(machine, *dev, &reached, asked?)?
+        };
+        let requests = ask_requests(message).map_err(NoRun::NoForm)?;
+        Ok(InputRequiredResult::new(Some(requests), Some(state)))
+    }
+
+    /// The second half: a call that came back with `state` and, in
+    /// `responses`, an answer. The ask is closed before the project or the
+    /// answer is read, so that a state is good for one answer, a no and a
+    /// call that fails among them. Only a yes to the ask this server made
+    /// for this machine, where it is still reached as the ask said, and
+    /// this change set goes on to [`Server::start_apply`].
+    async fn answered(
+        &self,
+        call: &ApplyArgs,
+        state: &str,
+        responses: Option<&rmcp::model::InputResponses>,
+    ) -> Result<CallToolResult, NoRun> {
+        let ApplyArgs {
+            machine,
+            dev,
+            change_set: digest,
+        } = call;
+        // First of all, before anything that may fail: an answer closes
+        // its ask whatever becomes of the call.
+        let closed = self.previewed().close(machine, *dev, digest, state);
+        let (config, way, reached) = self.where_it_would_run(call).await?;
+        let change_set = closed?.still_reached(&reached)?;
+        apply::said_yes(responses).map_err(apply::Refused::NotApproved)?;
+        let started = self.start_apply(way, config, machine.clone(), change_set);
+        let start = started.await?;
+        Ok(CallToolResult::structured(json!({
+            "run": start.run,
+            "machine": machine,
+            "dev": dev,
+            "change_set": digest,
+        })))
+    }
+}
+
+/// Where an apply by `way` would run, as a sentence of the ask, for a
+/// machine whose entry holds `remote`: a person says yes to a place, and a
+/// machine's id alone does not say which. An ask keeps the sentence, and
+/// its answer counts only while the machine's entry still gives the same
+/// one. `None` for SSH with no `remote` to reach.
+fn reached(way: WayIn, remote: Option<&Remote>) -> Option<String> {
+    match (way, remote) {
+        (WayIn::Local, _) => Some("It is this machine.".to_owned()),
+        (WayIn::Dev, _) => {
+            Some("It runs in the dev VM lusid keeps for the machine here.".to_owned())
+        }
+        (WayIn::Remote, Some(remote)) => Some(format!(
+            "It is reached over SSH, at {}@{}:{}.",
+            remote.user(),
+            remote.host,
+            remote.port()
+        )),
+        (WayIn::Remote, None) => None,
+    }
+}
+
+/// What the worker is told the change set of a tool's apply is called, for
+/// its refusal of one: "the change set at this session's `plan_preview`
+/// cannot be applied". No file holds it, as none holds the one the
+/// terminal UI showed.
+const PREVIEWED_CHANGE_SET: &str = "this session's `plan_preview`";
+
+/// Why an apply did not start. Its message is a tool error's text.
+#[derive(Error, Debug)]
+enum NotStarted {
+    /// The run ended before it said what it is, and its final event or its
+    /// worker's end says why.
+    #[error("its run ended before it said what it is: {0}")]
+    Ended(#[source] NotSucceeded),
+
+    /// The run's stream said it succeeded, and never said what the run
+    /// was. No worker writes such a stream.
+    #[error("its stream ended with no word of what the run was")]
+    Unnamed,
+
+    /// The task that read the run's stream panicked or was canceled. The
+    /// log on stderr holds what it did last.
+    #[error("the task that watched it did not run to its end: {0}")]
+    Task(#[source] tokio::task::JoinError),
+}
+
+/// Why the client of a call cannot be asked, so that the apply tool
+/// refuses the call before it asks anything. Its message is a tool error's
+/// text.
+#[derive(Error, Debug, PartialEq, Eq)]
+enum CannotAsk {
+    /// The call is on a revision of the protocol that has no
+    /// `input_required`, which is how the server asks.
+    #[error(
+        "it speaks MCP revision {0}, and the server asks a person through `input_required`, which revision 2026-07-28 brought"
+    )]
+    Revision(String),
+
+    /// The call names no revision, so nothing says it knows the ask.
+    #[error(
+        "it names no MCP revision, and the server asks a person through `input_required`, which revision 2026-07-28 brought"
+    )]
+    NoRevision,
+
+    /// The client does not declare that it shows a form to a person.
+    #[error("it declares no `elicitation` in form mode, which is how the server asks a person")]
+    NoForm,
+}
+
+/// Whether the client of a call can be handed the server's ask, by what
+/// the call says of itself: its revision of the protocol is one that has
+/// `input_required`, and it declares that it shows a form (`rmcp` 3.12.1,
+/// `src/handler/server.rs`, `shape_result_for_protocol_version`, which
+/// refuses such a result to any revision before). The protocol forbids an
+/// ask to a client that declares none
+/// (<https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/mrtr>,
+/// as it read on 2026-12-06).
+///
+/// What a client says of itself proves nothing. This only spares a client
+/// that cannot answer an ask it could not read: what keeps a run from
+/// starting unasked is the ask's state, in [`apply`].
+fn can_be_asked(
+    revision: Option<&ProtocolVersion>,
+    capabilities: Option<&ClientCapabilities>,
+) -> Result<(), CannotAsk> {
+    let revision = revision.ok_or(CannotAsk::NoRevision)?;
+    // A revision is a date, written so that its text orders as it does.
+    if revision.as_str() < ProtocolVersion::V_2026_07_28.as_str() {
+        return Err(CannotAsk::Revision(revision.to_string()));
+    }
+    let elicitation = capabilities.and_then(|capabilities| capabilities.elicitation.as_ref());
+    // A declaration that names no mode is one of form mode alone.
+    match elicitation {
+        Some(modes) if modes.form.is_some() || modes.url.is_none() => Ok(()),
+        _ => Err(CannotAsk::NoForm),
+    }
+}
+
+/// A state for one ask, which no caller could guess: 128 bits from the
+/// system, as hex. So a yes answers an ask only where its client was
+/// handed that ask.
+fn ask_state() -> Result<String, getrandom::Error> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes)?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+/// The server's ask as the protocol carries it: one form, under
+/// [`apply::ASK`], whose text is `message` and whose one field is a box to
+/// tick, false as it comes. So a client that sends the form back as it
+/// came has said no.
+fn ask_requests(message: String) -> Result<InputRequests, &'static str> {
+    let schema = ElicitationSchema::builder()
+        .required_bool_property(apply::APPLY, |field| {
+            field
+                .title("Apply this change set")
+                .description("Tick to apply it. Left unticked, nothing is applied.")
+                .with_default(false)
+        })
+        .build()?;
+    let form = ElicitRequestParams::FormElicitationParams {
+        meta: None,
+        message,
+        requested_schema: schema,
+    };
+    let request = InputRequest::Elicitation(ElicitRequest::new(form));
+    Ok(InputRequests::from([(apply::ASK.to_owned(), request)]))
 }
 
 /// How a run ended in a word, as its final event says it, for the log.
@@ -817,9 +1232,34 @@ fn tool_error(tool: &str, error: impl std::fmt::Display) -> CallToolResult {
     CallToolResult::error(vec![ContentBlock::text(error.to_string())])
 }
 
+/// What reaching a machine does for a tool that starts a run there, by each
+/// way in: the words the tools that run a plan share.
+macro_rules! reaching_for_a_run {
+    () => {
+        "What reaching the machine does, by the way. \
+        On this machine, the run writes lusid's worker into lusid's cache directory here. \
+        In the dev VM, it boots the machine's VM where it is not running, \
+        as `lusid preview <machine> --dev` does, \
+        and copies into it the worker, and into a directory of the run's own \
+        the plan directory, what the plan reads of the project outside that directory, \
+        and the plan's secrets where it has any. \
+        The secrets go with the VM's own key, which reads them. \
+        The run removes its directory at its end, and the worker stays. \
+        A VM that does not exist yet is made first, from a cloud image lusid downloads, \
+        and the VM is left running. \
+        Over SSH, it connects to the machine and stages lusid's own files \
+        under /var/lib/lusid there, with sudo for a user other than root: \
+        the worker, and in a directory of the run's own the plan directory, \
+        what the plan reads of the project outside that directory, \
+        and the plan's secrets where it has any. \
+        The run removes its directory at its end, and the worker stays. \
+        A host key seen for the first time is added to ~/.ssh/known_hosts here. "
+    };
+}
+
 /// What reaching a machine does for a tool that reads its records, by each
-/// way in, with the sentence every tool's description holds: the words the
-/// two reading tools share.
+/// way in, with the sentence every reading tool's description holds: the
+/// words the two tools that read the records share.
 macro_rules! reaching_to_read {
     () => {
         "How the machine is reached is read from its entry, as `lusid runs <machine>` reads it: \
@@ -856,7 +1296,8 @@ impl Server {
             Changes nothing a plan manages. \
             A list over 24 KiB is cut at a whole machine: `cut` is then `returned` and `total`, \
             how many of how many machines the list holds, and is null for a whole list.",
-        annotations(read_only_hint = true)
+        annotations(read_only_hint = true),
+        meta = reading()
     )]
     async fn machines_list(&self) -> Result<CallToolResult, ErrorData> {
         let config = match self.project().await {
@@ -877,7 +1318,7 @@ impl Server {
 
     #[tool(
         name = "plan_tree",
-        description = "Show the tree a machine's plan makes: every node of the tree of atoms \
+        description = concat!("Show the tree a machine's plan makes: every node of the tree of atoms \
             the plan would manage on that machine, the root first. \
             Takes `machine`, the machine's id in `lusid.toml`, and `dev`, \
             true to run in the machine's dev VM in place of the machine, false where it is not given. \
@@ -905,30 +1346,15 @@ impl Server {
             No node is named by its place in the tree, which is no name. \
             The run only parses: it probes nothing and runs no operation. \
             Changes nothing a plan manages. \
-            What reaching the machine does, by the way. \
-            On this machine, the run writes lusid's worker into lusid's cache directory here. \
-            In the dev VM, it boots the machine's VM where it is not running, \
-            as `lusid preview <machine> --dev` does, \
-            and copies into it the worker, and into a directory of the run's own \
-            the plan directory, what the plan reads of the project outside that directory, \
-            and the plan's secrets where it has any. \
-            The secrets go with the VM's own key, which reads them. \
-            The run removes its directory at its end, and the worker stays. \
-            A VM that does not exist yet is made first, from a cloud image lusid downloads, \
-            and the VM is left running. \
-            Over SSH, it connects to the machine and stages lusid's own files \
-            under /var/lib/lusid there, with sudo for a user other than root: \
-            the worker, and in a directory of the run's own the plan directory, \
-            what the plan reads of the project outside that directory, \
-            and the plan's secrets where it has any. \
-            The run removes its directory at its end, and the worker stays. \
-            A host key seen for the first time is added to ~/.ssh/known_hosts here. \
-            A plan error is a tool error that holds the plan file, the line and the column \
+            ",
+            reaching_for_a_run!(),
+            "A plan error is a tool error that holds the plan file, the line and the column \
             where the error has a place in the file, and the message. \
             In the dev VM and over SSH the file is the copy on the machine. \
             A list over 24 KiB is cut at a whole node: `cut` is then `returned` and `total`, \
-            how many of how many nodes the list holds, and is null for a whole list.",
-        annotations(read_only_hint = false)
+            how many of how many nodes the list holds, and is null for a whole list."),
+        annotations(read_only_hint = false),
+        meta = reading()
     )]
     async fn plan_tree(
         &self,
@@ -961,7 +1387,7 @@ impl Server {
 
     #[tool(
         name = "plan_preview",
-        description = "Preview what applying a machine's plan would change: \
+        description = concat!("Preview what applying a machine's plan would change: \
             the change set of the whole plan, or of a part of it, with nothing applied. \
             Takes `machine`, the machine's id in `lusid.toml`, `dev`, \
             true to run in the machine's dev VM in place of the machine, false where it is not given, \
@@ -1008,25 +1434,11 @@ impl Server {
             With `select`, the atoms the preview covers are the only ones it probes. \
             The run asks for no approval, and this tool can give none. \
             Changes nothing a plan manages. \
-            What reaching the machine does, by the way. \
-            On this machine, the run writes lusid's worker into lusid's cache directory here. \
-            In the dev VM, it boots the machine's VM where it is not running, \
-            as `lusid preview <machine> --dev` does, \
-            and copies into it the worker, and into a directory of the run's own \
-            the plan directory, what the plan reads of the project outside that directory, \
-            and the plan's secrets where it has any. \
-            The secrets go with the VM's own key, which reads them. \
-            The run removes its directory at its end, and the worker stays. \
-            A VM that does not exist yet is made first, from a cloud image lusid downloads, \
-            and the VM is left running. \
-            Over SSH, it connects to the machine and stages lusid's own files \
-            under /var/lib/lusid there, with sudo for a user other than root: \
-            the worker, and in a directory of the run's own the plan directory, \
-            what the plan reads of the project outside that directory, \
-            and the plan's secrets where it has any. \
-            The run removes its directory at its end, and the worker stays. \
-            A host key seen for the first time is added to ~/.ssh/known_hosts here. \
-            A file's diff holds the text the file has on the machine and the text the plan \
+            The server keeps the change set, the newest for the machine and for its dev VM each, \
+            for as long as it runs: it is the one `change_set_apply` applies, named by its `digest`. \
+            ",
+            reaching_for_a_run!(),
+            "A file's diff holds the text the file has on the machine and the text the plan \
             would write. A file whose contents are a secret is shown by its length and its hash. \
             A run that failed is a tool error that holds the message: a plan error with its \
             place in the plan file, and a failed probe with its atom's key. \
@@ -1034,8 +1446,9 @@ impl Server {
             is cut to its first 4 KiB, \
             and the entry's `shortened` then holds its `field` and its whole length in `bytes`. \
             A list over 24 KiB is cut at a whole entry: `cut` is then `returned` and `total`, \
-            how many of how many entries the list holds, and is null for a whole list.",
-        annotations(read_only_hint = false)
+            how many of how many entries the list holds, and is null for a whole list."),
+        annotations(read_only_hint = false),
+        meta = reading()
     )]
     async fn plan_preview(
         &self,
@@ -1054,7 +1467,7 @@ impl Server {
             Err(error) => return Ok(tool_error("plan_preview", error)),
         };
         let extent = Extent::Preview { selection };
-        let (events, result) = self.run(config, machine, dev, extent).await;
+        let (events, result) = self.run(config, machine.clone(), dev, extent).await;
         if let Err(ending) = succeeded(&events, result) {
             return Ok(tool_error("plan_preview", ending));
         }
@@ -1062,6 +1475,8 @@ impl Server {
             Ok(change_set) => change_set,
             Err(error) => return Ok(tool_error("plan_preview", error)),
         };
+        // What `change_set_apply` may apply to this machine from here on.
+        self.previewed().keep(&machine, dev, change_set.clone());
         let counts = counts(&change_set);
         let entries = preview_entries(&change_set);
         Ok(match bound::fit(&entries, bound::MAX_LIST_BYTES) {
@@ -1078,6 +1493,88 @@ impl Server {
                 format!("failed to encode the change set as JSON: {error}"),
             ),
         })
+    }
+
+    #[tool(
+        name = "change_set_apply",
+        description = concat!(
+            "Apply one approved change set to one machine: the change set this session's \
+            `plan_preview` returned for that machine, named by its digest. \
+            Changes what a plan manages: this is a writing tool. \
+            Takes `machine`, the machine's id in `lusid.toml`, `dev`, \
+            true to apply in the machine's dev VM in place of the machine, false where it is not given, \
+            and `change_set`, the `digest` the newest `plan_preview` of this session returned \
+            for that machine, called with the same `dev`. \
+            The server keeps that change set itself and applies no other: \
+            a call that names a digest the server does not keep for the machine is a tool error, \
+            and no run starts. Preview again where a later preview of the machine, \
+            one that succeeded, took its place, \
+            and where the server was started since. \
+            A person is asked on every call, in the dev VM too, and no run starts without their yes. \
+            The client asks before the call, where it knows this tool's \
+            `anthropic/requiresUserInteraction`. \
+            The server asks for itself as well, whatever the client did: \
+            it answers the call with the protocol's `input_required`, which holds a form. \
+            The form says what the yes is to: the machine and how it is reached, the digest, \
+            how many atoms would change and how many handlers would fire, \
+            and the key of each atom that would change, the first 4 KiB of them where there are more. \
+            The client shows the form to a person and sends the call again with the answer. \
+            Only a form accepted with `apply` set to true is a yes, and it is good for that one call. \
+            A no, a form that was dismissed, an answer to no ask the server has open, \
+            an answer that comes once the machine's entry is reached another way than the ask said, \
+            and a client that cannot be asked, one on a revision of the protocol before 2026-07-28 \
+            or one that declares no elicitation in form mode, are each a tool error, \
+            and no run starts. So a person may be asked twice for one call. \
+            Returns `run`, the name of the run that started, as `run_events` takes it, \
+            with the `machine`, `dev` and `change_set` it was started for. \
+            The tool returns once the run has said its name and does not wait for it: \
+            the run is its worker's own, and goes on when this call, this session \
+            and the server have gone. Read it with `run_events`, from its start to its `ended`. \
+            The run applies exactly the change set. \
+            It stops before any change that is not in it, as failed with the kind `not-as-approved`, \
+            and `run_events` then holds each difference. \
+            Nobody watches the run, so an atom the preview called `Unknown` \
+            that turns out to change ends it as `needs-approval`, with nothing of that atom applied. \
+            After either, preview again and apply that change set. \
+            One apply runs on a machine at a time: a second is a tool error \
+            that names the run in flight. \
+            The tool runs no command of its caller's: what runs is what the plan declares. \
+            How the machine is reached is read from its entry, as `lusid apply <machine>` reads it: \
+            over SSH where the entry has a `remote`, and else on this machine, \
+            which must then be the machine named. ",
+            reaching_for_a_run!(),
+            "The change set goes where the worker reads it: on this machine into lusid's cache \
+            directory, as a file only this user reads, which is removed once the run is over \
+            or as the server ends, \
+            and in the dev VM and over SSH into the run's own directory."
+        ),
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false
+        ),
+        meta = writing_and_asks_a_person()
+    )]
+    async fn change_set_apply(
+        &self,
+        Parameters(call): Parameters<ApplyArgs>,
+        RequestState(state): RequestState,
+        InputResponses(responses): InputResponses,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let outcome = match state {
+            // A call that answers no ask is asked, whatever it holds: an
+            // answer that came with no ask before it counts for nothing.
+            None => self.ask(&call, &context).await.map(Into::into),
+            Some(state) => self
+                .answered(&call, &state, responses.as_ref())
+                .await
+                .map(Into::into),
+        };
+        Ok(outcome.unwrap_or_else(|error| {
+            let error = format!("{error}. No run was started.");
+            tool_error("change_set_apply", error).into()
+        }))
     }
 
     #[tool(
@@ -1118,7 +1615,8 @@ impl Server {
             how many of how many runs the list holds, the newest first, \
             and is null for a whole list."
         ),
-        annotations(read_only_hint = false)
+        annotations(read_only_hint = false),
+        meta = reading()
     )]
     async fn runs_list(
         &self,
@@ -1221,7 +1719,8 @@ impl Server {
             how many of how many entries the list holds of those the record held from the cursor on, \
             and is null for a whole list. Ask again from `next` for the rest."
         ),
-        annotations(read_only_hint = false)
+        annotations(read_only_hint = false),
+        meta = reading()
     )]
     async fn run_events(
         &self,
@@ -1305,7 +1804,8 @@ impl Server {
             Changes nothing a plan manages. \
             A list over 24 KiB is cut at a whole type: `cut` is then `returned` and `total`, \
             how many of how many types the list holds, and is null for a whole list.",
-        annotations(read_only_hint = true)
+        annotations(read_only_hint = true),
+        meta = reading()
     )]
     async fn resource_types(&self) -> Result<CallToolResult, ErrorData> {
         Ok(match resource_types_listed(bound::MAX_LIST_BYTES) {
@@ -1463,6 +1963,53 @@ mod tests {
             name: name.into(),
             user: false,
         })
+    }
+
+    #[test]
+    fn a_client_can_be_asked_only_on_a_revision_that_has_the_ask_and_where_it_declares_a_form() {
+        let declares = |capabilities: serde_json::Value| -> ClientCapabilities {
+            serde_json::from_value(capabilities).expect("the capabilities read")
+        };
+        let newest = ProtocolVersion::V_2026_07_28;
+        let earlier = ProtocolVersion::V_2025_06_18;
+        let form = declares(json!({ "elicitation": { "form": {} } }));
+
+        // A declaration that names no mode is one of form mode.
+        for capabilities in [
+            json!({ "elicitation": { "form": {} } }),
+            json!({ "elicitation": { "form": {}, "url": {} } }),
+            json!({ "elicitation": {} }),
+        ] {
+            let asked = can_be_asked(Some(&newest), Some(&declares(capabilities.clone())));
+            assert_eq!(asked, Ok(()), "{capabilities}");
+        }
+
+        let none = declares(json!({}));
+        let url_alone = declares(json!({ "elicitation": { "url": {} } }));
+        let cases = [
+            (Some(&newest), None, CannotAsk::NoForm),
+            (Some(&newest), Some(&none), CannotAsk::NoForm),
+            (Some(&newest), Some(&url_alone), CannotAsk::NoForm),
+            (
+                Some(&earlier),
+                Some(&form),
+                CannotAsk::Revision("2025-06-18".to_owned()),
+            ),
+            (None, Some(&form), CannotAsk::NoRevision),
+        ];
+        for (revision, capabilities, why) in cases {
+            assert_eq!(can_be_asked(revision, capabilities), Err(why));
+        }
+    }
+
+    #[test]
+    fn a_state_for_an_ask_is_32_hex_digits_and_no_two_are_one() {
+        let one = ask_state().expect("the system gives bytes");
+        let other = ask_state().expect("the system gives bytes");
+
+        assert_eq!(one.len(), 32, "{one}");
+        assert!(one.bytes().all(|byte| byte.is_ascii_hexdigit()), "{one}");
+        assert_ne!(one, other);
     }
 
     #[test]

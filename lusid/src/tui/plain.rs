@@ -400,10 +400,10 @@ fn change_set_lines(change_set: &ChangeSet, app: &AppView) -> String {
 }
 
 /// What a change set found, as its `[change set]` line counts it after the
-/// digest, and as the terminal UI does: how many of the atoms it covers
-/// would change, how many are unknown where one is, and how many plan
-/// items would run their handlers.
-pub(super) fn counts(change_set: &ChangeSet) -> String {
+/// digest, and as the terminal UI and the ask of the MCP server's apply
+/// tool do: how many of the atoms it covers would change, how many are
+/// unknown where one is, and how many plan items would run their handlers.
+pub(crate) fn counts(change_set: &ChangeSet) -> String {
     let unknown = match change_set.count_unknown() {
         0 => String::new(),
         n => format!(" {n} unknown,"),
@@ -468,9 +468,9 @@ fn part_covered(names: &str, covered: usize, pulled_in: usize, app: &AppView) ->
     )
 }
 
-/// The kind of a change in a word, as a `[would change]` line and the
-/// terminal UI give it.
-pub(super) fn kind_of_change(kind: ChangeKind) -> &'static str {
+/// The kind of a change in a word, as a `[would change]` line, the
+/// terminal UI and the ask of the MCP server's apply tool give it.
+pub(crate) fn kind_of_change(kind: ChangeKind) -> &'static str {
     match kind {
         ChangeKind::Added => "added",
         ChangeKind::Removed => "removed",

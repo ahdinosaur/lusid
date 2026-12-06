@@ -15,13 +15,14 @@ use std::{
     fmt, fs,
     path::{Path, PathBuf},
     process::Stdio,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
 use rmcp::{
-    ClientServiceExt, RoleClient,
-    model::ProtocolVersion,
-    service::{ClientLifecycleMode, RunningService},
+    ClientHandler, ClientServiceExt, ErrorData, RoleClient,
+    model::{ClientConfig, ElicitRequestParams, ElicitResult, ProtocolVersion},
+    service::{ClientLifecycleMode, RequestContext, RunningService},
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -415,6 +416,30 @@ plan = "./{PLAN_NAME}"
         lifecycle: ClientLifecycleMode,
         drive: impl AsyncFnOnce(&McpClient) -> T,
     ) -> (T, Run) {
+        self.mcp_as(Person::default(), unset, env, args, lifecycle, drive)
+    }
+
+    /// As [`mcp_in`](Self::mcp_in), with `person` at the client: for a
+    /// tool that asks one.
+    pub fn mcp_asking<T>(
+        &self,
+        person: &Person,
+        env: &[(&str, String)],
+        drive: impl AsyncFnOnce(&McpClient) -> T,
+    ) -> (T, Run) {
+        self.mcp_as(person.clone(), &[], env, &["mcp"], discover(), drive)
+    }
+
+    /// As [`mcp_with`](Self::mcp_with), with `person` at the client.
+    pub fn mcp_as<T>(
+        &self,
+        person: Person,
+        unset: &[&str],
+        env: &[(&str, String)],
+        args: &[&str],
+        lifecycle: ClientLifecycleMode,
+        drive: impl AsyncFnOnce(&McpClient) -> T,
+    ) -> (T, Run) {
         let mut command = self.command(args);
         for name in unset {
             command.env_remove(name);
@@ -450,7 +475,8 @@ plan = "./{PLAN_NAME}"
                 all
             });
 
-            let driven = match ().serve_with_lifecycle((from_server, stdin), lifecycle).await {
+            let serving = person.serve_with_lifecycle((from_server, stdin), lifecycle);
+            let driven = match serving.await {
                 Ok(client) => {
                     let value = drive(&client).await;
                     client.cancel().await.expect("close the client");
@@ -547,6 +573,11 @@ plan = "./{PLAN_NAME}"
         find(&self.cache(), &mut found);
         assert_eq!(found.len(), 1, "one worker in lusid's cache: {found:?}");
         found.remove(0)
+    }
+
+    /// The file a worker here keeps the record of the run `run` in.
+    pub fn record_file(&self, run: &str) -> PathBuf {
+        self.records_dir().join(format!("{run}.jsonl"))
     }
 
     /// The file of the one record a worker here has kept.
@@ -744,8 +775,71 @@ fn discover() -> ClientLifecycleMode {
     }
 }
 
-/// An MCP client connected to a `lusid mcp` under test.
-pub type McpClient = RunningService<RoleClient, ()>;
+/// An MCP client connected to a `lusid mcp` under test, with whoever is at
+/// it.
+pub type McpClient = RunningService<RoleClient, Person>;
+
+/// Who is at the client of a `lusid mcp` under test, to answer what a
+/// server asks a person. The default is nobody: a client that declares no
+/// way to ask one, as a client that knows no such ask does.
+#[derive(Clone, Default)]
+pub struct Person {
+    /// What the person answers a form with, as the protocol's result of an
+    /// elicitation. `None` for nobody.
+    answer: Option<Value>,
+
+    /// The message of each form the client was handed, in order.
+    asked: Arc<Mutex<Vec<String>>>,
+}
+
+impl Person {
+    /// A person who answers each form with `answer`, at a client that
+    /// declares it shows one.
+    pub fn who_answers(answer: Value) -> Self {
+        Self {
+            answer: Some(answer),
+            asked: Arc::default(),
+        }
+    }
+
+    /// The message of each form the person was shown, in order.
+    pub fn asked(&self) -> Vec<String> {
+        self.asked
+            .lock()
+            .expect("no test panics with it held")
+            .clone()
+    }
+}
+
+impl ClientHandler for Person {
+    fn get_info(&self) -> ClientConfig {
+        let mut config = ClientConfig::default();
+        if self.answer.is_some() {
+            config.capabilities = serde_json::from_value(json!({ "elicitation": { "form": {} } }))
+                .expect("the capabilities read");
+        }
+        config
+    }
+
+    async fn create_elicitation(
+        &self,
+        request: ElicitRequestParams,
+        _context: RequestContext<RoleClient>,
+    ) -> Result<ElicitResult, ErrorData> {
+        let ElicitRequestParams::FormElicitationParams { message, .. } = request else {
+            panic!("the server asks with a form: {request:?}");
+        };
+        self.asked
+            .lock()
+            .expect("no test panics with it held")
+            .push(message);
+        let answer = self
+            .answer
+            .clone()
+            .expect("a client with nobody at it is asked nothing");
+        Ok(serde_json::from_value(answer).expect("the test's answer is one"))
+    }
+}
 
 /// Block on `future` in a runtime of its own.
 fn block_on<F: Future>(future: F) -> F::Output {

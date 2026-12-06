@@ -84,6 +84,7 @@ use nix::{
 };
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::sync::mpsc::UnboundedSender;
 
 use crate::change_set::ChangeSetFileError;
 pub use crate::config::DEFAULT_LOG;
@@ -96,7 +97,7 @@ use crate::reach::{
     start_here, way_in,
 };
 use crate::tui::{
-    Screen, TuiError, collect, is_tty_stdout, keep, listed_ending, pass_record_through,
+    PassedOn, Screen, TuiError, collect, is_tty_stdout, keep, listed_ending, pass_record_through,
     pass_through, plain, plain_of_record, preview_then_apply, tui,
 };
 use crate::worker::{WorkerEnd, WorkerFailure};
@@ -782,6 +783,13 @@ enum Renderer<'events, Out> {
     /// goes to stdout, so `Out` is only a placeholder.
     Events(&'events mut Vec<AppUpdate>),
 
+    /// Read the run to its end as `Events` does, and hand each event on as
+    /// it arrives, to a caller that may stop listening before the run has
+    /// ended: an MCP tool that returns once its run has said its name, and
+    /// leaves the run to go on. The run is read to its end all the same, so
+    /// that its worker never waits on a pipe nobody reads.
+    Passed(UnboundedSender<AppUpdate>),
+
     /// Keep what the worker wrote on stdout, whole and unread, for a caller
     /// that reads it itself: a listing of the machine's runs, which is no
     /// stream. Nothing goes to stdout, so `Out` is only a placeholder.
@@ -820,6 +828,7 @@ impl<Out> Renderer<'_, Out> {
             | Renderer::Json(_)
             | Renderer::JsonOfRecord { .. }
             | Renderer::Events(_)
+            | Renderer::Passed(_)
             | Renderer::Kept(_) => false,
         }
     }
@@ -1692,12 +1701,13 @@ impl Way for LocalWay<'_> {
                 secrets.push(identity_path.to_string_lossy().into_owned());
             }
         }
-        // Two runs at once share the cache, so the file is named for this
-        // process.
+        // Two runs at once share the cache, and one process may start a
+        // second apply while it still watches its first, as `lusid mcp`
+        // does. So the file is named for this start, and a run that gives
+        // its own back takes none from the start after it.
         let change_set = match self.job.change_set_file()? {
             Some(bytes) => {
-                let path =
-                    worker.with_file_name(format!("{}.{CHANGE_SET_FILE}", std::process::id()));
+                let path = worker.with_file_name(format!("{}.{CHANGE_SET_FILE}", start_tag()));
                 if let Err(source) = write_private(&path, &bytes).await {
                     return Err(AppError::StageChangeSet { path, source });
                 }
@@ -1824,6 +1834,18 @@ where
         }
         Renderer::Events(events) => {
             collect(stdin, stdout, stderr, wait, events, tokio::io::stderr()).await
+        }
+        Renderer::Passed(to) => {
+            let mut passed = PassedOn(to);
+            collect(
+                stdin,
+                stdout,
+                stderr,
+                wait,
+                &mut passed,
+                tokio::io::stderr(),
+            )
+            .await
         }
         Renderer::Kept(kept) => keep(stdin, stdout, stderr, wait, kept, tokio::io::stderr()).await,
     }
@@ -3006,6 +3028,7 @@ mod tests {
             Renderer::Json(_) => "json",
             // No flag picks these: a caller inside `lusid` asks for each.
             Renderer::Events(_) => "events",
+            Renderer::Passed(_) => "passed",
             Renderer::PlainOfRecord(_) => "plain of a record",
             Renderer::JsonOfRecord { .. } => "json of a record",
             Renderer::Kept(_) => "kept",
@@ -4757,7 +4780,11 @@ setup: (params, system) =>
         let mut ended = None;
         let mut events = Vec::new();
         let mut kept = Vec::new();
-        let others: [Renderer<tokio::io::Sink>; 4] = [
+        // The reader of the run an MCP tool applies is among them: a run
+        // nobody watches is answered by nobody.
+        let (pass, _passed) = tokio::sync::mpsc::unbounded_channel();
+        let others: [Renderer<tokio::io::Sink>; 5] = [
+            Renderer::Passed(pass),
             Renderer::PlainOfRecord(&mut ended),
             Renderer::JsonOfRecord {
                 out: tokio::io::sink(),

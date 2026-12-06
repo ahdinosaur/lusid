@@ -649,13 +649,18 @@ An MCP client starts this command as a stdio server, for the project `--config` 
 
 - Stdout carries the protocol's messages, one JSON object per line, and nothing else. lusid's log goes to stderr, at the level `--log` gives.
 - The server takes a client that opens with `server/discover`, as the 2026-07-28 revision of the protocol has it, and one that opens with `initialize`, as the revisions before it do.
-- It runs until the client closes stdin, and then exits `0`, whatever the client asked before: a client may send `server/discover` and go. A stdin that can no longer be read counts as closed.
+- It runs until the client closes stdin, and then exits `0`, whatever the client asked before: a client may send `server/discover` and go. A stdin that can no longer be read counts as closed. Where an apply the session started is in flight then, the run goes on, and the server names it on stderr as it goes: the session's end is no failure, so the code is `0` and not the `6` of a command that leaves a run.
 - `lusid.toml` is read when the server starts, as for every command, and again at each call of a tool that reads the project, so a tool answers for the file as it stands. A tool that fails returns a tool error, a result with `isError` set and the message as its text: a `lusid.toml` that no longer loads is one.
-- The server starts one worker at a time. A call that needs a run, or a read of a machine's records, waits while another call's goes on.
+- The server starts one worker at a time. A call that needs a run, or a read of a machine's records, waits while another call's goes on. An apply is not waited out: [`change_set_apply`](#change_set_apply) returns once its run has said its name, and later calls go on beside the run.
 
 ### Tools
 
-Every tool changes nothing a plan manages, and its description says so in those words.
+A tool is of one of two kinds, and the tools list marks every tool with its kind: the tool's `_meta` holds `lusid/kind`, as `reading` or `writing`.
+
+- A **reading** tool changes nothing a plan manages, and its description says so in those words.
+- A **writing** tool may change what a plan manages. Its description says so, and never holds the reading tools' sentence. `change_set_apply` is the one writing tool.
+
+The protocol's `readOnlyHint` does not tell the kinds apart. It is a hint, and it is false for a reading tool that reaches a machine, which stages lusid's own files there. No tool runs a command its caller hands it.
 
 | Tool | Arguments | Returns |
 | --- | --- | --- |
@@ -665,6 +670,7 @@ Every tool changes nothing a plan manages, and its description says so in those 
 | `runs_list` | `machine` and `dev`, as above. | The runs the machine keeps a record of, newest first, each with how it ended. |
 | `run_events` | `machine` and `dev`, as above. `run`, a run's name. `from`, a cursor, `0` where it is not given. | The run's events from the cursor on, the cursor to ask from next, and how the run ended. |
 | `resource_types` | None. | The resource types a plan can declare, each with the params it takes. |
+| `change_set_apply` | `machine` and `dev`, as above. `change_set`, the `digest` a `plan_preview` of this session returned for the machine. | The name of the run that started, once a person has said yes. See [`change_set_apply`](#change_set_apply). |
 
 A result is one JSON object, as the call's `structuredContent`, and the same JSON as its one block of text.
 
@@ -1055,9 +1061,66 @@ The whole catalog is under the list's bound today. The tool takes no argument, s
 
 It sets `readOnlyHint`, as `machines_list` does.
 
+### `change_set_apply`
+
+`change_set_apply` applies one approved change set to one machine. It is the server's one writing tool.
+
+**What it applies.** The change set `plan_preview` returned in this session for that machine, named by its `digest`. The server keeps the change set itself, since a preview's result is text and no client could hand one back.
+
+- It keeps the newest for each machine, and for each machine's dev VM. A later preview of the machine that succeeds takes its place.
+- A digest the server does not keep for the machine is a tool error, and no run starts. So is every call after the server was started again, until a preview.
+- The call names the machine too, with the same `dev` the preview was called with. A change set names no machine.
+
+**A person is asked on every call**, in the dev VM too, and no run starts without their yes. Two asks stand in the way:
+
+- **The client's.** The tool carries `_meta["anthropic/requiresUserInteraction"]`. The one client that knows it shows its permission prompt before every call, and denies the call in a run with nothing to answer the prompt. It hands the call to an application built on its SDK to approve, which is expected to show it to a person.
+- **The server's own**, since a client that does not know that mark would ask nobody. The server answers the call with the protocol's `input_required`, which holds a form. The client shows the form to a person and sends the call again with the answer.
+
+So a person may be asked twice for one call. The form says what the yes is to:
+
+```text
+lusid: apply a change set to machine "web"?
+It is reached over SSH, at root@web-a.lan:22.
+Change set sha256:9d3c…
+2 of 14 atom(s) would change, 1 handler(s) would fire.
+The atoms that would change:
+added apt:curl
+modified file:/etc/nginx/nginx.conf
+A yes starts the apply, held to exactly this change set: it stops before any change that is not in it.
+```
+
+- Its second line says where the apply would run, as the machine's entry stands: this machine, the machine's dev VM, or the host it is reached at over SSH.
+- It lists the key of each atom that would change, the first 4 KiB of them, and says how many it left out. For a preview of a part of the plan it names the selection.
+- Its one field is a box, `apply`, which comes unticked. Only a form accepted with `apply` set to `true` is a yes.
+- A yes is good for one call: for that machine, reached as the ask said, that change set, and the ask it answers. An answer closes the ask it names, whatever else the call names and whatever becomes of the call.
+
+Each of these is a tool error, and no run starts:
+
+- a no, or a form that was dismissed or sent back unticked
+- an answer to no ask the server has open: one it never made, one answered before, or one that a later ask closed, or a later preview of the machine that succeeded
+- an answer that comes after `lusid.toml` changed how the machine is reached
+- a client that cannot be asked: one on a revision of the protocol before 2026-07-28, which has no `input_required`, or one that declares no `elicitation` in form mode
+
+A client that is handed the form and never answers gets no run either.
+
+**What the ask does not hold.** It stops a mistake, and no more. A client may hand the server's form to its model, or to a hook that answers for the person, and the server cannot tell. Who may reach the machine is settled by the credentials that reach it, its SSH key and its `sudo`, which stay the operator's.
+
+**What it returns.** The run's name, once the run has said it:
+
+```json
+{ "change_set": "sha256:9d3c…", "dev": false, "machine": "web", "run": "20261206-023643-123-apply" }
+```
+
+- The tool does not wait for the run. The run is its worker's own, and goes on when the call, the session and the server have gone: see [A run goes on without lusid](#a-run-goes-on-without-lusid). A server that ends at its client's going prints that section's line for the run, and exits `0`.
+- Read the run with `run_events`, from `0` until its `ended` is set. A result holds none of what an operation printed.
+- Nobody watches the run. It stops before any change the change set does not hold, as `failed` with the kind `not-as-approved`, and `ended` lists each difference. An atom the preview called `Unknown` that turns out to change ends it as `needs-approval`. After either, preview again and apply that change set.
+- One apply runs on a machine at a time. A second is a tool error that names the run in flight.
+
+What reaching the machine stages is what `apply <machine>` stages, by each way in. On this machine the change set goes into lusid's cache directory, as a file only this user reads. It is removed once the run is over, or as the server ends where the run goes on.
+
 ### A bounded result
 
-A tool's result holds one list, and the list's JSON is at most 24 KiB, 24,576 bytes. `cut`, beside the list, says whether that is all of it:
+A reading tool's result holds one list, and the list's JSON is at most 24 KiB, 24,576 bytes. `cut`, beside the list, says whether that is all of it:
 
 - `null`: the list is whole.
 - `{ "returned": 140, "total": 400 }`: the list was cut. It holds the first 140 of 400 items.

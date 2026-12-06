@@ -32,9 +32,11 @@ use serde_json::{Value, json};
 use lusid_apply_stdio::{AppUpdate, RunEnding, Sequenced};
 
 use crate::harness::{
-    Gate, MACHINE, Run, ScratchProject, directory_plan, wait_for, wait_until_over, within_budget,
+    Gate, MACHINE, Person, Run, ScratchProject, directory_plan, wait_for, wait_until_over,
+    within_budget,
 };
-use crate::mcp::{plan_preview, value};
+use crate::mcp::{plan_preview, text, value};
+use crate::mcp_apply::{apply, previewed, yes};
 use crate::mcp_runs::{run_events, runs_list};
 use crate::preview::program_then_command;
 
@@ -434,6 +436,99 @@ fn a_run_an_mcp_tool_starts_is_held_at_an_event_and_let_go_gives_its_result() {
     let change_set = value(&result);
     assert!(change_set["digest"].is_string(), "{change_set}: {run}");
     assert!(!project.target().exists(), "a preview makes nothing");
+}
+
+/// The apply tool's run is its worker's own: the call returns the run's
+/// name while the run is held, the session reads the run meanwhile, and
+/// the run finishes after the server has gone.
+#[test]
+fn the_apply_tool_returns_its_run_s_name_while_the_run_is_held_and_the_run_finishes_once_the_server_has_gone()
+ {
+    let project = one_directory_project();
+    let gate = project.gate();
+    let person = Person::who_answers(yes());
+
+    let ((run, held, events, listing, second), server) = project.mcp_asking(
+        &person,
+        &[gate.hold_at(BEFORE_THE_CHANGE)],
+        async |client| {
+            let digest = previewed(client).await;
+            let applied = apply(client, &digest).await;
+            // The call has returned, and its run is held, or about to be.
+            let held = gate.held_meanwhile().await;
+            let run = value(&applied)["run"].as_str().expect("the run's name");
+            let events = run_events(client, MACHINE, run, 0).await;
+            let listing = runs_list(client, MACHINE).await;
+            // A second apply beside it, with a yes of its own.
+            let second = apply(client, &digest).await;
+            (run.to_owned(), held, events, listing, second)
+        },
+    );
+
+    // The server has gone, and the run is held still. The session's end is
+    // no failure, and the server said which run it left.
+    assert_eq!(server.code, Some(0), "{server}");
+    let left = format!("left the run {run} of {MACHINE} in flight (the MCP session ended)");
+    assert!(server.stderr.contains(&left), "{server}");
+    assert!(!project.target().exists(), "the change is not made yet");
+    // One apply runs on a machine at a time, and the refusal names the
+    // run in flight.
+    assert_eq!(second.is_error, Some(true), "{second:?}");
+    let refusal = text(&second);
+    assert!(
+        refusal.starts_with(
+            "the apply was approved and did not start: its run ended before it said what it \
+             is: the run failed (apply-in-flight): "
+        ) && refusal.contains(&run),
+        "{refusal}"
+    );
+    assert_eq!(person.asked().len(), 2, "each call was asked about");
+    let events = value(&events);
+    let entries = events["events"].as_array().expect("events is an array");
+    assert_eq!(
+        entries.last().map(|entry| &entry["event"]),
+        Some(&json!(BEFORE_THE_CHANGE)),
+        "the session read the run it started, as far as the hold: {server}"
+    );
+    assert_eq!(events["ended"], Value::Null, "the run has not ended");
+    let listed = &value(&listing)["runs"][0];
+    assert_eq!(listed["run"], run.as_str(), "{server}");
+    assert_eq!(listed["in_flight"], true, "{server}");
+
+    let record = project.record_file(&run);
+    drop(held);
+    wait_until_over(&record);
+
+    let last = lines_of(&record).pop().expect("the record holds a line");
+    assert!(
+        matches!(
+            last.event,
+            AppUpdate::RunEnded(RunEnding::Succeeded { had_changes: true })
+        ),
+        "{last:?}"
+    );
+    assert!(project.target().is_dir(), "the target is as the plan wants");
+    // The change set the server staged for the run went with the server.
+    let cache = project.cache();
+    let staged: Vec<_> = walk(&cache)
+        .into_iter()
+        .filter(|path| path.to_string_lossy().ends_with("change-set.json"))
+        .collect();
+    assert_eq!(staged, Vec::<std::path::PathBuf>::new(), "{server}");
+}
+
+/// Every file under the directory at `dir`, at any depth.
+fn walk(dir: &Path) -> Vec<std::path::PathBuf> {
+    let mut files = Vec::new();
+    for entry in fs::read_dir(dir).expect("read the directory") {
+        let path = entry.expect("read an entry").path();
+        if path.is_dir() {
+            files.extend(walk(&path));
+        } else {
+            files.push(path);
+        }
+    }
+    files
 }
 
 /// A run in flight is read as far as it has got: the events tool never
