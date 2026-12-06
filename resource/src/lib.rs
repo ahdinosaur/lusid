@@ -13,6 +13,7 @@ use lusid_causality::CausalityTree;
 use lusid_ctx::Context;
 use lusid_fs::FsError;
 use lusid_operation::Operation;
+use lusid_operation::operations::podman_compose::PodmanComposeOperation;
 use lusid_params::{DeclaredParams, SourceName};
 use rimu::Span;
 use serde::{Deserialize, Serialize};
@@ -766,35 +767,52 @@ pub enum HostPathValidationError {
     #[error("source host-path {path} for @resource/directory resource is not a directory")]
     DirectorySourceNotDirectory { path: SourceName, span: Span },
 
-    #[error(
-        "compose file {path} (entry {index} of `files:`) for @resource/podman compose was not found"
-    )]
+    // A compose source's error names the module that reads it, a
+    // resource's or a handler's operation's, as `COMPOSE_RESOURCE` and
+    // `COMPOSE_OPERATION` spell them.
+    #[error("compose file {path} (entry {index} of `files:`) for {module} was not found")]
     ComposeFileMissing {
+        module: &'static str,
         path: SourceName,
         span: Span,
         index: usize,
     },
 
-    #[error(
-        "compose file {path} (entry {index} of `files:`) for @resource/podman compose is not a regular file"
-    )]
+    #[error("compose file {path} (entry {index} of `files:`) for {module} is not a regular file")]
     ComposeFileNotFile {
+        module: &'static str,
         path: SourceName,
         span: Span,
         index: usize,
     },
 
-    #[error("compose env_file {path} for @resource/podman compose was not found")]
-    ComposeEnvFileMissing { path: SourceName, span: Span },
+    #[error("compose env_file {path} for {module} was not found")]
+    ComposeEnvFileMissing {
+        module: &'static str,
+        path: SourceName,
+        span: Span,
+    },
 
-    #[error("compose env_file {path} for @resource/podman compose is not a regular file")]
-    ComposeEnvFileNotFile { path: SourceName, span: Span },
+    #[error("compose env_file {path} for {module} is not a regular file")]
+    ComposeEnvFileNotFile {
+        module: &'static str,
+        path: SourceName,
+        span: Span,
+    },
 
-    #[error("compose working_dir {path} for @resource/podman compose was not found")]
-    ComposeWorkingDirMissing { path: SourceName, span: Span },
+    #[error("compose working_dir {path} for {module} was not found")]
+    ComposeWorkingDirMissing {
+        module: &'static str,
+        path: SourceName,
+        span: Span,
+    },
 
-    #[error("compose working_dir {path} for @resource/podman compose is not a directory")]
-    ComposeWorkingDirNotDirectory { path: SourceName, span: Span },
+    #[error("compose working_dir {path} for {module} is not a directory")]
+    ComposeWorkingDirNotDirectory {
+        module: &'static str,
+        path: SourceName,
+        span: Span,
+    },
 
     #[error(transparent)]
     Fs(#[from] FsError),
@@ -839,17 +857,10 @@ impl ResourceParams {
             | ResourceParams::Directory(DirectoryParams::Linked { source, .. }) => {
                 vec![directory(source)]
             }
-            ResourceParams::PodmanCompose(PodmanComposeParams::Present {
-                files,
-                working_dir,
-                env_file,
-                ..
-            }) => files
-                .iter()
-                .map(file)
-                .chain([directory(working_dir)])
-                .chain(env_file.iter().map(file))
-                .collect(),
+            ResourceParams::PodmanCompose(params) => params
+                .sources()
+                .map(|sources| sources.host_sources(root))
+                .unwrap_or_default(),
             _ => Vec::new(),
         }
     }
@@ -897,27 +908,10 @@ impl ResourceParams {
                 source_span,
                 ..
             }) => check_source_is_directory(root, source, source_span).await,
-            ResourceParams::PodmanCompose(PodmanComposeParams::Present {
-                files,
-                files_spans,
-                working_dir,
-                working_dir_span,
-                env_file,
-                env_file_span,
-                ..
-            }) => {
-                // Per-element index-aware diagnostics for `files: [...]` so an
-                // "entry 2 of `files:` is missing" error points at the right
-                // list element rather than the list as a whole.
-                for (index, file) in files.iter().enumerate() {
-                    check_compose_file(root, file, &files_spans[index], index).await?;
-                }
-                check_compose_working_dir(root, working_dir, working_dir_span).await?;
-                if let (Some(ef), Some(span)) = (env_file.as_ref(), env_file_span.as_ref()) {
-                    check_compose_env_file(root, ef, span).await?;
-                }
-                Ok(())
-            }
+            ResourceParams::PodmanCompose(params) => match params.sources() {
+                Some(sources) => sources.check(root).await,
+                None => Ok(()),
+            },
             _ => Ok(()),
         }
     }
@@ -995,67 +989,188 @@ async fn check_source_is_file(
     Ok(())
 }
 
-async fn check_compose_file(
-    root: &Path,
-    source: &SourceName,
-    span: &Span,
-    index: usize,
-) -> Result<(), HostPathValidationError> {
-    let Some(metadata) = resolved_metadata(&source.location(root)).await? else {
-        return Err(HostPathValidationError::ComposeFileMissing {
-            path: source.clone(),
-            span: span.clone(),
-            index,
-        });
-    };
-    if !metadata.is_file() {
-        return Err(HostPathValidationError::ComposeFileNotFile {
-            path: source.clone(),
-            span: span.clone(),
-            index,
-        });
-    }
-    Ok(())
+/// How [`HostPathValidationError`] names `@resource/podman-compose`.
+pub const COMPOSE_RESOURCE: &str = "@resource/podman-compose";
+
+/// How [`HostPathValidationError`] names `@operation/podman-compose`.
+pub const COMPOSE_OPERATION: &str = "@operation/podman-compose";
+
+/// The sources a compose project reads, each with where the plan wrote
+/// it, for the resource and the operation alike. `files_spans` is parallel
+/// to `files`, and `env_file_span` is there where `env_file` is.
+struct ComposeSources<'a> {
+    module: &'static str,
+    files: &'a [SourceName],
+    files_spans: &'a [Span],
+    working_dir: &'a SourceName,
+    working_dir_span: &'a Span,
+    env_file: Option<&'a SourceName>,
+    env_file_span: Option<&'a Span>,
 }
 
-async fn check_compose_env_file(
-    root: &Path,
-    source: &SourceName,
-    span: &Span,
-) -> Result<(), HostPathValidationError> {
-    let Some(metadata) = resolved_metadata(&source.location(root)).await? else {
-        return Err(HostPathValidationError::ComposeEnvFileMissing {
-            path: source.clone(),
-            span: span.clone(),
-        });
-    };
-    if !metadata.is_file() {
-        return Err(HostPathValidationError::ComposeEnvFileNotFile {
-            path: source.clone(),
-            span: span.clone(),
-        });
+impl ComposeSources<'_> {
+    /// Each source, in the order [`check`](Self::check) checks them.
+    fn host_sources(&self, root: &Path) -> Vec<HostSource> {
+        self.files
+            .iter()
+            .map(|file| HostSource::File(file.location(root)))
+            .chain([HostSource::Directory(self.working_dir.location(root))])
+            .chain(
+                self.env_file
+                    .map(|env_file| HostSource::File(env_file.location(root))),
+            )
+            .collect()
     }
-    Ok(())
+
+    async fn check(&self, root: &Path) -> Result<(), HostPathValidationError> {
+        let module = self.module;
+        // Each entry of `files` is named by its index, and points at its
+        // own place in the list. A parser gives a span for each source it
+        // names, so a source with none is a parser's fault.
+        for (index, file) in self.files.iter().enumerate() {
+            let span = self.files_spans[index].clone();
+            let Some(metadata) = resolved_metadata(&file.location(root)).await? else {
+                return Err(HostPathValidationError::ComposeFileMissing {
+                    module,
+                    path: file.clone(),
+                    span,
+                    index,
+                });
+            };
+            if !metadata.is_file() {
+                return Err(HostPathValidationError::ComposeFileNotFile {
+                    module,
+                    path: file.clone(),
+                    span,
+                    index,
+                });
+            }
+        }
+
+        let (path, span) = (self.working_dir, self.working_dir_span);
+        let Some(metadata) = resolved_metadata(&path.location(root)).await? else {
+            return Err(HostPathValidationError::ComposeWorkingDirMissing {
+                module,
+                path: path.clone(),
+                span: span.clone(),
+            });
+        };
+        if !metadata.is_dir() {
+            return Err(HostPathValidationError::ComposeWorkingDirNotDirectory {
+                module,
+                path: path.clone(),
+                span: span.clone(),
+            });
+        }
+
+        if let Some(path) = self.env_file {
+            let span = self
+                .env_file_span
+                .expect("a parsed env_file holds the span it was written at")
+                .clone();
+            let Some(metadata) = resolved_metadata(&path.location(root)).await? else {
+                return Err(HostPathValidationError::ComposeEnvFileMissing {
+                    module,
+                    path: path.clone(),
+                    span,
+                });
+            };
+            if !metadata.is_file() {
+                return Err(HostPathValidationError::ComposeEnvFileNotFile {
+                    module,
+                    path: path.clone(),
+                    span,
+                });
+            }
+        }
+        Ok(())
+    }
 }
 
-async fn check_compose_working_dir(
-    root: &Path,
-    source: &SourceName,
-    span: &Span,
-) -> Result<(), HostPathValidationError> {
-    let Some(metadata) = resolved_metadata(&source.location(root)).await? else {
-        return Err(HostPathValidationError::ComposeWorkingDirMissing {
-            path: source.clone(),
-            span: span.clone(),
-        });
-    };
-    if !metadata.is_dir() {
-        return Err(HostPathValidationError::ComposeWorkingDirNotDirectory {
-            path: source.clone(),
-            span: span.clone(),
-        });
+impl PodmanComposeParams {
+    /// The sources a `present` project reads. `None` for an `absent` one,
+    /// which reads none.
+    fn sources(&self) -> Option<ComposeSources<'_>> {
+        match self {
+            PodmanComposeParams::Present {
+                files,
+                files_spans,
+                working_dir,
+                working_dir_span,
+                env_file,
+                env_file_span,
+                ..
+            } => Some(ComposeSources {
+                module: COMPOSE_RESOURCE,
+                files,
+                files_spans,
+                working_dir,
+                working_dir_span,
+                env_file: env_file.as_ref(),
+                env_file_span: env_file_span.as_ref(),
+            }),
+            PodmanComposeParams::Absent { .. } => None,
+        }
     }
-    Ok(())
+}
+
+/// The sources of an operation a plan declares in an `on_change`, where it
+/// reads any. `None` for an operation that reads none.
+fn operation_sources(operation: &Operation) -> Option<ComposeSources<'_>> {
+    match operation {
+        Operation::PodmanCompose(
+            PodmanComposeOperation::Up {
+                files,
+                working_dir,
+                env_file,
+                spans,
+                ..
+            }
+            | PodmanComposeOperation::Pull {
+                files,
+                working_dir,
+                env_file,
+                spans,
+                ..
+            },
+        ) => Some(ComposeSources {
+            module: COMPOSE_OPERATION,
+            files,
+            files_spans: &spans.files,
+            working_dir,
+            working_dir_span: &spans.working_dir,
+            env_file: env_file.as_ref(),
+            env_file_span: spans.env_file.as_ref(),
+        }),
+        _ => None,
+    }
+}
+
+/// Each `host-path` source a handler's operation reads, as
+/// [`ResourceParams::host_sources`] lists an item's: in the order
+/// [`validate_operation_host_paths`] checks them, and where the machine
+/// that holds the project at `root` holds each.
+///
+/// An operation that reads a new source lists it here, beside its check
+/// there.
+pub fn operation_host_sources(operation: &Operation, root: &Path) -> Vec<HostSource> {
+    operation_sources(operation)
+        .map(|sources| sources.host_sources(root))
+        .unwrap_or_default()
+}
+
+/// Validate that each `host-path` source a handler's operation reads is
+/// there, and is what its field takes, as
+/// [`ResourceParams::validate_host_paths`] does for an item. The error
+/// points at the place the plan wrote the source.
+pub async fn validate_operation_host_paths(
+    operation: &Operation,
+    root: &Path,
+) -> Result<(), HostPathValidationError> {
+    match operation_sources(operation) {
+        Some(sources) => sources.check(root).await,
+        None => Ok(()),
+    }
 }
 
 async fn check_source_is_directory(

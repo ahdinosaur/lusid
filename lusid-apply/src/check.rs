@@ -61,9 +61,10 @@ pub struct Reads {
     /// one lies in the project.
     pub plans: Vec<PathBuf>,
 
-    /// Each `host-path` source an item reads, in the order of the items,
-    /// once for each item that names it. A source may lie outside the
-    /// project.
+    /// Each `host-path` source an item or an operation of its `on_change`
+    /// reads, in the order of the items, an item's own before its
+    /// handlers', once for each that names it. A source may lie outside
+    /// the project.
     pub sources: Vec<HostSource>,
 
     /// The secrets directory as a file's secret mark spells it: a source
@@ -153,6 +154,7 @@ fn mistake(error: &ApplyError, root_path: &std::path::Path, plan_id: &PlanId) ->
 
 #[cfg(test)]
 mod tests {
+    use lusid_resource::HostPathValidationError;
     use lusid_system::{Arch, Hostname, Linux, Os};
 
     use super::*;
@@ -303,6 +305,100 @@ setup: (params, system) => []
                 ],
                 secrets_dir: root.join("secrets"),
             }
+        );
+    }
+
+    /// A plan of one directory, whose change fires a handler that reads
+    /// the sources `compose` writes.
+    fn compose_handler_plan(compose: &str) -> String {
+        format!(
+            r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/directory"
+    id: "site"
+    params:
+      state: "sourced"
+      source: "./site"
+      path: "/srv/site"
+    on_change:
+      - module: "@operation/podman-compose"
+        params:
+          action: "up"
+          project: "site"
+{compose}"#
+        )
+    }
+
+    #[tokio::test]
+    async fn a_handler_s_compose_file_that_is_not_there_is_a_host_path_error_at_its_place_in_the_plan()
+     {
+        let dir = tempfile::TempDir::new().expect("create the scratch project");
+        let root = dir.path();
+        std::fs::create_dir(root.join("site")).expect("make the item's source");
+        let plan = compose_handler_plan("          files: [\"./compose/app.yaml\"]\n");
+        std::fs::write(root.join("plan.lusid"), &plan).expect("write the plan file");
+
+        let error = check(options(root))
+            .await
+            .expect_err("the handler's compose file is not there");
+        assert_eq!(error.kind, RunErrorKind::HostPath, "{error:?}");
+        assert_eq!(
+            error.message,
+            "host-path validation failed: compose file compose/app.yaml (entry 0 of `files:`) \
+             for @operation/podman-compose was not found"
+        );
+
+        // The error points at the entry of `files` that names the file.
+        let mut store = Store::new(root);
+        let system = options(root).system;
+        let source = PlanSource {
+            root_path: root,
+            plan_id: PlanId::Path(PathBuf::from("plan.lusid")),
+            params_json: None,
+            secrets_dir: &root.join("secrets"),
+            system: &system,
+        };
+        let read = read_plan(source, &mut store, async |_event| Ok(())).await;
+        let Err(ApplyError::HostPathValidation(HostPathValidationError::ComposeFileMissing {
+            span,
+            ..
+        })) = read
+        else {
+            panic!("a compose file that is missing, got {:?}", read.err());
+        };
+        assert_eq!(&plan[span.start()..span.end()], "\"./compose/app.yaml\"");
+    }
+
+    #[tokio::test]
+    async fn the_reads_of_a_plan_list_each_source_a_handler_reads_as_a_file_or_a_directory() {
+        let dir = tempfile::TempDir::new().expect("create the scratch project");
+        let root = dir.path();
+        for directory in ["site", "compose", "services"] {
+            std::fs::create_dir(root.join(directory)).expect("make the directory");
+        }
+        for file in ["compose/app.yaml", "compose/.env"] {
+            std::fs::write(root.join(file), "").expect("write the source");
+        }
+        let plan = compose_handler_plan(
+            "          files: [\"./compose/app.yaml\"]
+          working_dir: \"./services\"
+          env_file: \"./compose/.env\"
+",
+        );
+        std::fs::write(root.join("plan.lusid"), plan).expect("write the plan file");
+
+        let read = reads(options(root)).await.expect("the plan is sound");
+
+        assert_eq!(
+            read.sources,
+            [
+                HostSource::Directory(root.join("site")),
+                HostSource::File(root.join("compose/app.yaml")),
+                HostSource::Directory(root.join("services")),
+                HostSource::File(root.join("compose/.env")),
+            ]
         );
     }
 

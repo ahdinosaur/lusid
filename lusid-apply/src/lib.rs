@@ -62,12 +62,13 @@ use lusid_plan::{
 };
 pub use lusid_resource::HostSource;
 use lusid_resource::{
-    AtomKey, HostPathValidationError, Resource, ResourcePrepareError, ResourceStateError,
+    AtomKey, HostPathValidationError, Resource, ResourceParams, ResourcePrepareError,
+    ResourceStateError, operation_host_sources, validate_operation_host_paths,
 };
 use lusid_secrets::{LoadError, Redactor, Secrets};
 use lusid_store::Store;
 use lusid_system::{GetSystemError, System};
-use lusid_tree::{FlatTree, Tree};
+use lusid_tree::{FlatTree, FlatTreeNode, Tree};
 use rimu::{SourceId, Span};
 use rimu_interop::{ToRimuError, to_rimu};
 use thiserror::Error;
@@ -1368,8 +1369,9 @@ struct PlanRead {
     requires: HashMap<usize, BTreeSet<usize>>,
     atom_epochs: Vec<Vec<(usize, Atom)>>,
 
-    /// Each `host-path` source the plan's items read, in the order of the
-    /// items, once for each item that names it.
+    /// Each `host-path` source the plan's items and their handlers read,
+    /// in the order of the items, an item's own before its handlers', once
+    /// for each that names it.
     sources: Vec<HostSource>,
 }
 
@@ -1432,19 +1434,37 @@ async fn read_plan(
     let resource_params_flat = FlatTree::from(resource_params);
 
     // Validate `host-path` sources up front so a typo doesn't surface as a
-    // confusing apply-time symlink/copy failure. Only `@resource/file` and
-    // `@resource/directory` "sourced" / "linked" variants currently have a
-    // host-path source to validate; everything else is a no-op. The probes
-    // are independent `lstat`/`stat` calls, so we fan them out - on a
-    // network filesystem a serial walk would multiply round-trips by the
-    // leaf count.
-    let validations = resource_params_flat
-        .leaves()
-        .map(|params| params.validate_host_paths(root_path));
+    // confusing apply-time symlink/copy failure: each item's, and each of
+    // the operations its `on_change` declares, which stand on the item's
+    // leaf. The probes are independent `lstat`/`stat` calls, so we fan
+    // them out - on a network filesystem a serial walk would multiply
+    // round-trips by the leaf count.
+    let items: Vec<(&ResourceParams, &[Operation])> = resource_params_flat
+        .nodes_indexed()
+        .filter_map(|(_, node)| match node {
+            FlatTreeNode::Leaf { meta, node } => Some((node, meta.handlers.as_slice())),
+            FlatTreeNode::Branch { .. } => None,
+        })
+        .collect();
+    let validations = items.iter().map(|(params, handlers)| async move {
+        params.validate_host_paths(root_path).await?;
+        for operation in handlers.iter() {
+            validate_operation_host_paths(operation, root_path).await?;
+        }
+        Ok::<(), HostPathValidationError>(())
+    });
     futures_util::future::try_join_all(validations).await?;
-    let sources = resource_params_flat
-        .leaves()
-        .flat_map(|params| params.host_sources(root_path))
+    let sources = items
+        .iter()
+        .flat_map(|(params, handlers)| {
+            let of_handlers = handlers
+                .iter()
+                .flat_map(|operation| operation_host_sources(operation, root_path));
+            params
+                .host_sources(root_path)
+                .into_iter()
+                .chain(of_handlers)
+        })
         .collect();
 
     // Post-validation preparation. Today only `@resource/podman` compose

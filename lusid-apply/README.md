@@ -35,14 +35,14 @@ A preview applies nothing, so a probe must write nothing a plan manages. One pro
 
 ## Check
 
-`lusid_apply::check` (`src/check.rs`) is steps 1 to 4 of the pipeline and nothing after: the plan loads, its params and its `host-path` sources validate, its items expand to atoms, atoms of one key agree, and the epochs order. [`lusid check`](../docs/reference/cli.md#check) calls it in its own process, for a machine it does not reach.
+`lusid_apply::check` (`src/check.rs`) is steps 1 to 4 of the pipeline and nothing after: the plan loads, its params and the `host-path` sources of its items and their handlers validate, its items expand to atoms, atoms of one key agree, and the epochs order. [`lusid check`](../docs/reference/cli.md#check) calls it in its own process, for a machine it does not reach.
 
 - **It is no run.** It writes no stream, keeps no [record](#the-record) and probes nothing. The binary has no flag for it: `--parse-only` is the run that stops at the same place, on the machine, and keeps its record.
 - **The system is the caller's.** A run reads its `System` off the machine it runs on. A check is handed one. It reads no fact about this machine, and no part of its environment: only the files the plan names, which are the project's, and a `host-path` source wherever its path leads. A system with no user gives the plan no `system.user`, and a read of it is a plan error at the read.
 - **No secret is read.** A file sourced from under the secrets directory is marked as one, as in a run.
 - **What it returns.** For a sound plan, how many atoms it reads to and in how many epochs. For a mistake, the error as a failed run's final event holds it, a plan error with its file's name and its place: the same mapping, `error_ending` in `src/lib.rs`.
 - **One road.** A run and a check read a plan through one function, `read_plan` in `src/lib.rs`. A run hands it `emit`, so each event of the plan goes on the stream, and a check drops them.
-- **What the plan reads.** `lusid_apply::reads` reads a plan as `check` does and returns the files it read: each plan file, the plan's own and every nested one, and each `host-path` source an item names, as a file or as a directory. `lusid` calls it before a run in a dev VM or over SSH, to stage those files for the worker. A plan with a mistake gives the mistake a check gives.
+- **What the plan reads.** `lusid_apply::reads` reads a plan as `check` does and returns the files it read: each plan file, the plan's own and every nested one, and each `host-path` source an item or an operation of its `on_change` names, as a file or as a directory. `lusid` calls it before a run in a dev VM or over SSH, to stage those files for the worker. A plan with a mistake gives the mistake a check gives.
 
 ## A selection
 

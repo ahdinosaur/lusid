@@ -10,7 +10,7 @@ use lusid_ctx::Context;
 use lusid_operation::{
     Operation,
     operations::podman_compose::{
-        COMPOSE_CONFIG_HASH_LABEL, PodmanComposeOperation, marker_network_name,
+        COMPOSE_CONFIG_HASH_LABEL, ComposeSpans, PodmanComposeOperation, marker_network_name,
     },
 };
 use lusid_params::{
@@ -620,6 +620,7 @@ fn up_ops(
             working_dir,
             env_file,
             sudo,
+            spans: ComposeSpans::default(),
         }),
     ));
 

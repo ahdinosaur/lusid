@@ -571,7 +571,8 @@ pub enum RunErrorKind {
     /// The secrets could not be loaded or decrypted.
     Secrets,
 
-    /// A host-path source is missing or is not what its resource takes.
+    /// A host-path source is missing or is not what its resource or its
+    /// operation takes.
     HostPath,
 
     /// A resource could not be prepared for expansion.

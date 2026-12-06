@@ -99,6 +99,7 @@ impl Machine {
         let files = staged.join("project").join("files");
         fs::create_dir_all(files.join("site")).expect("stage the source directory");
         fs::write(files.join("motd"), "hello\n").expect("stage the source file");
+        fs::write(files.join("compose.yaml"), "services: {}\n").expect("stage the compose file");
         fs::write(files.join("site").join("index.html"), "<p>hi</p>\n")
             .expect("stage a file of the source directory");
         staged

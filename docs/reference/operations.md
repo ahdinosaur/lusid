@@ -91,3 +91,5 @@ Discriminator: `action`. Single source of truth is `operation/src/operations/pod
 The author-facing `up` does **not** install the lusid marker network: hash-based drift detection is owned by `@resource/podman-compose state: "present"`. Operators reaching for the operation form are choosing imperative control; mixing the two interfaces for the same project will cause every apply to detect drift and recreate.
 
 `project` is validated against `^[a-z0-9][a-z0-9_-]{0,62}$`.
+
+`files`, `working_dir` and `env_file` are each a `host-path`. As the plan is read, before any probe and in [`lusid check`](./cli.md#check) too, each must be there: a compose file and the `env_file` a regular file, and the `working_dir` a directory. One that is not is an error of the kind `HostPath`, which names the source by its place in the project. A run in a dev VM or over SSH stages each, as it stages an item's source.

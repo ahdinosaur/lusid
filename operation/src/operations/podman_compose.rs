@@ -48,6 +48,9 @@ pub enum PodmanComposeOperation {
         env_file: Option<SourceName>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         sudo: bool,
+        /// Where the plan wrote each source. Skipped on the wire.
+        #[serde(skip, default)]
+        spans: ComposeSpans,
     },
 
     /// Tear down a compose project. Uses the `com.docker.compose.project`
@@ -74,6 +77,9 @@ pub enum PodmanComposeOperation {
         env_file: Option<SourceName>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         sudo: bool,
+        /// Where the plan wrote each source. Skipped on the wire.
+        #[serde(skip, default)]
+        spans: ComposeSpans,
     },
 
     /// Install the lusid marker network for a compose project, labelled with
@@ -96,6 +102,25 @@ pub enum PodmanComposeOperation {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         sudo: bool,
     },
+}
+
+/// Where a plan wrote each source of an `up` or a `pull` it declares, so
+/// that a source that is not there is a plan error at its place. `files`
+/// holds a span for each compose file, and `working_dir` the first file's
+/// where the plan writes none. An operation no plan wrote, as one lowered
+/// from a resource's change, holds none: the resource's own check covers
+/// its sources.
+#[derive(Debug, Clone, Default)]
+pub struct ComposeSpans {
+    /// The span of each entry of `files`, in its order.
+    pub files: Vec<Span>,
+
+    /// The span of `working_dir`, or of the first file where the plan
+    /// writes no `working_dir`.
+    pub working_dir: Span,
+
+    /// The span of `env_file`, where the plan writes one.
+    pub env_file: Option<Span>,
 }
 
 impl Display for PodmanComposeOperation {
@@ -169,6 +194,7 @@ impl OperationType for PodmanCompose {
                 working_dir,
                 env_file,
                 sudo,
+                ..
             } => {
                 info!(
                     sudo,
@@ -196,6 +222,7 @@ impl OperationType for PodmanCompose {
                 working_dir,
                 env_file,
                 sudo,
+                ..
             } => {
                 info!(sudo, project = %project, "[podman-compose] pull");
                 let cmd = build_pull(ctx.root(), project, files, working_dir, env_file.as_ref());
@@ -350,12 +377,13 @@ impl ParseParams for PodmanComposeOperation {
         let out = match action {
             "up" => parse_with_files(
                 &mut fields,
-                |project, files, working_dir, env_file, sudo| PodmanComposeOperation::Up {
+                |project, files, working_dir, env_file, sudo, spans| PodmanComposeOperation::Up {
                     project,
                     files,
                     working_dir,
                     env_file,
                     sudo,
+                    spans,
                 },
             )?,
             "down" => {
@@ -368,12 +396,13 @@ impl ParseParams for PodmanComposeOperation {
             }
             "pull" => parse_with_files(
                 &mut fields,
-                |project, files, working_dir, env_file, sudo| PodmanComposeOperation::Pull {
+                |project, files, working_dir, env_file, sudo, spans| PodmanComposeOperation::Pull {
                     project,
                     files,
                     working_dir,
                     env_file,
                     sudo,
+                    spans,
                 },
             )?,
             _ => unreachable!(),
@@ -384,8 +413,8 @@ impl ParseParams for PodmanComposeOperation {
 }
 
 /// Shared parsing for `up` and `pull`: project + files (≥1) + optional
-/// working_dir + optional env_file + optional sudo. The closure picks
-/// which variant to build.
+/// working_dir + optional env_file + optional sudo, and where each source
+/// is written. The closure picks which variant to build.
 fn parse_with_files<F>(
     fields: &mut StructFields,
     build: F,
@@ -397,6 +426,7 @@ where
         SourceName,
         Option<SourceName>,
         bool,
+        ComposeSpans,
     ) -> PodmanComposeOperation,
 {
     let (project, project_span) = fields.required_string_spanned("project")?.take();
@@ -411,17 +441,27 @@ where
             project_span,
         ));
     }
-    let files: Vec<SourceName> = files_spanned.into_iter().map(Spanned::into_inner).collect();
-    let working_dir = match fields.optional_host_path_spanned("working_dir")? {
-        Some(s) => s.into_inner(),
+    let (files, files_spans): (Vec<SourceName>, Vec<Span>) =
+        files_spanned.into_iter().map(Spanned::take).unzip();
+    let (working_dir, working_dir_span) = match fields.optional_host_path_spanned("working_dir")? {
+        Some(spanned) => spanned.take(),
         // The directory that holds the first compose file.
-        None => files[0].directory(),
+        None => (files[0].directory(), files_spans[0].clone()),
     };
-    let env_file = fields
-        .optional_host_path_spanned("env_file")?
-        .map(Spanned::into_inner);
+    let (env_file, env_file_span) = match fields.optional_host_path_spanned("env_file")? {
+        Some(spanned) => {
+            let (env_file, span) = spanned.take();
+            (Some(env_file), Some(span))
+        }
+        None => (None, None),
+    };
     let sudo = fields.optional_bool("sudo")?.unwrap_or(false);
-    Ok(build(project, files, working_dir, env_file, sudo))
+    let spans = ComposeSpans {
+        files: files_spans,
+        working_dir: working_dir_span,
+        env_file: env_file_span,
+    };
+    Ok(build(project, files, working_dir, env_file, sudo, spans))
 }
 
 /// Enforce the project-name regex on author-facing input. Refuses a
