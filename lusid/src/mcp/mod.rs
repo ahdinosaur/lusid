@@ -1,6 +1,6 @@
 //! `lusid mcp`: a Model Context Protocol server over stdin and stdout, for
-//! an agent to read a project through, and to apply one approved change
-//! set.
+//! an agent to read a project through, to apply one approved change set,
+//! and to rehearse a plan in a machine's dev VM.
 //!
 //! Stdout carries the protocol and nothing else, so nothing here prints:
 //! the log goes to stderr, as for every command.
@@ -21,11 +21,13 @@
 //! one that needs approval, and that reader writes a no to an epoch that
 //! asks all the same. So no reading tool can apply one.
 //!
-//! One tool writes: `change_set_apply`, which applies the change set the
+//! Two tools write. `change_set_apply` applies the change set the
 //! session's own preview gave, through [`Server::start_apply`], and only
-//! after a person said yes to an ask of the server's own ([`apply`]). The
-//! run it starts is its worker's: the tool returns the run's name once the
-//! run has said it, and the run goes on with nobody watching.
+//! after a person said yes to an ask of the server's own ([`apply`]).
+//! `plan_rehearse` applies a plan in the machine's dev VM, with nobody
+//! asked, and is handed no way in to the machine itself ([`rehearse`]).
+//! The run each starts is its worker's: the tool returns the run's name
+//! once the run has said it, and the run goes on with nobody watching.
 //!
 //! A tool that reads what a machine has run starts the worker in its
 //! reading mode, through [`Server::read`]: the listing of the machine's
@@ -35,11 +37,13 @@
 
 mod apply;
 mod bound;
+mod rehearse;
 mod runs;
 
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use rmcp::{
     ErrorData, RoleServer, ServerHandler, ServiceExt,
@@ -61,7 +65,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use thiserror::Error;
 use tokio::io::AsyncWrite;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, MutexGuard, mpsc::UnboundedReceiver};
+use tokio::task::JoinHandle;
 
 use lusid_apply::Read;
 use lusid_apply_stdio::{
@@ -76,6 +81,7 @@ use lusid_plan::{
 use lusid_render::{DiffOptions, Render, render_change};
 use lusid_resource::{AtomKey, ChangeKind};
 
+use self::rehearse::{DevVms, Rehearsals};
 use crate::config::{Config, ConfigError};
 use crate::leave;
 use crate::reach::{Approval, Mode, WayIn};
@@ -119,6 +125,8 @@ pub async fn serve(
         identity_path,
         one_run: Mutex::new(()),
         previewed: std::sync::Mutex::default(),
+        one_boot: Arc::default(),
+        rehearsals: Rehearsals::of(rehearse::Qemu, rehearse::BOOT_WAIT),
     };
     let session = match server.serve(stdio()).await {
         Ok(session) => session,
@@ -147,8 +155,9 @@ pub async fn serve(
     }
 }
 
-/// The server's handler: one per session.
-struct Server {
+/// The server's handler: one per session. `V` is the dev VMs the rehearsal
+/// tool reaches: lusid's own, and in a test a stand-in.
+struct Server<V: DevVms> {
     /// The project as it stood when the server started, kept for its path.
     /// A session outlives edits to `lusid.toml`, so a tool reads
     /// [`Server::project`] and never this.
@@ -174,6 +183,19 @@ struct Server {
     /// open for each: what `change_set_apply` may apply, and nothing else.
     /// Held for the length of a look and never across an await.
     previewed: std::sync::Mutex<apply::Previewed>,
+
+    /// Held while something of the session may boot a dev VM: by a boot
+    /// the rehearsal tool started, to its end, and by a call of another
+    /// tool that reaches a dev VM, from before its start
+    /// ([`Server::no_boot_beside`]). So one VM is booted at a time, and
+    /// never by two starts at once, which would each make it. A call that
+    /// reaches no dev VM never waits on it, so it waits out no boot the
+    /// rehearsal tool started. A boot that a call of another tool makes
+    /// is part of that call's start, under [`Server::one_run`].
+    one_boot: Arc<Mutex<()>>,
+
+    /// The dev VMs the rehearsal tool reaches, and each boot it has going.
+    rehearsals: Rehearsals<V>,
 }
 
 /// The key of a tool's `_meta` that says which of the two kinds the tool
@@ -204,6 +226,15 @@ fn reading() -> MetaObject {
     MetaObject(serde_json::Map::from_iter([(
         KIND.to_owned(),
         json!(READING),
+    )]))
+}
+
+/// The `_meta` of a writing tool that asks nobody: the kind, and no mark
+/// by which a client would ask a person about a call.
+fn writing() -> MetaObject {
+    MetaObject(serde_json::Map::from_iter([(
+        KIND.to_owned(),
+        json!(WRITING),
     )]))
 }
 
@@ -277,6 +308,26 @@ struct ApplyArgs {
     /// this session returned for the machine, as `sha256:` and 64 hex
     /// digits.
     change_set: String,
+}
+
+/// What the rehearsal tool takes: the machine, and the names of the part
+/// of the plan to apply. It holds no `dev` and nothing else that picks a
+/// way in: the tool's way is the dev VM's alone.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+#[serde(deny_unknown_fields)]
+struct RehearseArgs {
+    /// The machine's id in `lusid.toml`, as `machines_list` gives it. The
+    /// plan is applied in its dev VM, and never to the machine.
+    machine: String,
+
+    /// The names of the part of the plan to apply, as `lusid apply
+    /// <machine> --select <name>` takes them: each an atom's key, as
+    /// `apt:curl`, or a path, as `web/nginx`. The run covers the atoms
+    /// they name and every atom those require. Empty, or not given, for
+    /// the whole plan.
+    #[serde(default)]
+    select: Vec<String>,
 }
 
 /// What the events tool takes: the machine and `dev`, as [`MachineArgs`]
@@ -436,7 +487,7 @@ struct Counts {
     handlers: usize,
 }
 
-impl Server {
+impl<V: DevVms> Server<V> {
     /// The project as `lusid.toml` stands now.
     async fn project(&self) -> Result<Config, ConfigError> {
         self.at_start.reload().await
@@ -449,6 +500,17 @@ impl Server {
         self.previewed
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Wait until no dev VM is booting, for a call that reaches one, where
+    /// `dev` is set: what it returns is held to the end of the call's own
+    /// start, which may boot the VM. `None` for a call that reaches none.
+    async fn no_boot_beside(&self, dev: bool) -> Option<MutexGuard<'_, ()>> {
+        if dev {
+            Some(self.one_boot.lock().await)
+        } else {
+            None
+        }
     }
 
     /// Run the worker for the machine `machine_id` names, or for its dev
@@ -469,6 +531,7 @@ impl Server {
         dev: bool,
         extent: Extent,
     ) -> (Vec<AppUpdate>, Result<(), AppError>) {
+        let _no_boot = self.no_boot_beside(dev).await;
         let _one_run = self.one_run.lock().await;
         let mut events = Vec::new();
         let renderer = Renderer::<tokio::io::Sink>::Events(&mut events);
@@ -528,6 +591,7 @@ impl Server {
     where
         Out: AsyncWrite + Unpin,
     {
+        let _no_boot = self.no_boot_beside(dev).await;
         let _one_run = self.one_run.lock().await;
         let way = way_in_to(&config, &machine_id, dev)?;
         let secrets_dir = self.secrets_dir.clone();
@@ -537,8 +601,10 @@ impl Server {
 
     /// Start an apply held to `change_set` on the machine `machine_id`
     /// names, by `way`, and return what the run said it is, once it has
-    /// said so. The one road by which the server applies anything: its
-    /// caller has a person's yes to this change set for this machine.
+    /// said so. The one road by which the server applies by a way in, and
+    /// so to a machine itself: its caller has a person's yes to this
+    /// change set for this machine. A rehearsal has a road of its own, into
+    /// a dev VM alone ([`Server::start_rehearsal`]).
     ///
     /// The run is its worker's own, and outlives the call that started it.
     /// A task of the session reads the run's stream to its end meanwhile,
@@ -561,6 +627,7 @@ impl Server {
         machine_id: String,
         change_set: ChangeSet,
     ) -> Result<RunStart, NotStarted> {
+        let _no_boot = self.no_boot_beside(way == WayIn::Dev).await;
         let _one_start = self.one_run.lock().await;
         let secrets_dir = self.secrets_dir.clone();
         let identity_path = self.identity_path.clone();
@@ -570,7 +637,7 @@ impl Server {
             name: PREVIEWED_CHANGE_SET.to_owned(),
         };
         let mode = Mode::Apply { approval };
-        let (pass, mut passed) = tokio::sync::mpsc::unbounded_channel();
+        let (pass, passed) = tokio::sync::mpsc::unbounded_channel();
         let watching = tokio::spawn(async move {
             let renderer = Renderer::<tokio::io::Sink>::Passed(pass);
             let id = machine_id.clone();
@@ -579,20 +646,31 @@ impl Server {
             tracing::info!(machine = machine_id, %worker, "the server stopped watching an apply");
             ended
         });
-        let mut events = Vec::new();
-        while let Some(event) = passed.recv().await {
-            if let AppUpdate::RunStarted(start) = event {
-                tracing::info!(run = %start.run, "a tool's apply started, and goes on by itself");
-                return Ok(start);
-            }
-            events.push(event);
+        said_its_name(passed, watching).await
+    }
+}
+
+/// What an apply said it is, once it has said so, from the events that
+/// `watching`, the task that reads the run's stream to its end, passes on
+/// as `passed`. The task goes on reading once this has returned. `Err` is
+/// a run that ended with no word of what it was.
+async fn said_its_name(
+    mut passed: UnboundedReceiver<AppUpdate>,
+    watching: JoinHandle<Result<(), AppError>>,
+) -> Result<RunStart, NotStarted> {
+    let mut events = Vec::new();
+    while let Some(event) = passed.recv().await {
+        if let AppUpdate::RunStarted(start) = event {
+            tracing::info!(run = %start.run, "a tool's apply started, and goes on by itself");
+            return Ok(start);
         }
-        // The stream is over, so the task that read it is ending.
-        let ended = watching.await.map_err(NotStarted::Task)?;
-        match succeeded(&events, ended) {
-            Err(ending) => Err(NotStarted::Ended(ending)),
-            Ok(()) => Err(NotStarted::Unnamed),
-        }
+        events.push(event);
+    }
+    // The stream is over, so the task that read it is ending.
+    let ended = watching.await.map_err(NotStarted::Task)?;
+    match succeeded(&events, ended) {
+        Err(ending) => Err(NotStarted::Ended(ending)),
+        Ok(()) => Err(NotStarted::Unnamed),
     }
 }
 
@@ -637,7 +715,7 @@ enum NoRun {
     NotStarted(#[from] NotStarted),
 }
 
-impl Server {
+impl<V: DevVms> Server<V> {
     /// The project as it stands, the way in to the call's machine, and
     /// where the apply would run, as the ask says it ([`reached`]). The
     /// machine is looked up before anything is asked or answered.
@@ -1286,7 +1364,7 @@ macro_rules! reaching_to_read {
 }
 
 #[tool_router]
-impl Server {
+impl<V: DevVms> Server<V> {
     #[tool(
         name = "machines_list",
         description = "List the machines of this lusid project, as `lusid.toml` declares them now. \
@@ -1578,6 +1656,71 @@ impl Server {
     }
 
     #[tool(
+        name = "plan_rehearse",
+        description = "Rehearse a machine's plan: apply it in the machine's dev VM, \
+            the VM lusid keeps for the machine on this machine, with nobody asked. \
+            Changes what a plan manages: this is a writing tool. \
+            The apply changes the machine's dev VM and nothing else: \
+            the machine itself is never reached, and no argument of this tool picks a way in. \
+            Takes `machine`, the machine's id in `lusid.toml`, \
+            and `select`, the names of the part of the plan to apply, \
+            as `lusid apply <machine> --select <name>` takes them: \
+            each an atom's key, as `apt:curl`, or a path, as `web/nginx`. \
+            The run then covers the atoms the names name and every atom those require, \
+            and probes and changes no other. No name, or no `select`, is the whole plan. \
+            Nobody is asked: each epoch is approved as it comes, \
+            as `lusid apply <machine> --dev --yes` approves it. \
+            The run is held to no change set: it applies what the plan asks of the VM as it finds it. \
+            Returns `run`, the name of the run that started, with the `machine` and the `select` \
+            it was started for, and `vm`, which is then `up`. \
+            The tool returns once the run has said its name and does not wait for it: \
+            the run is its worker's own, and goes on when this call, this session \
+            and the server have gone. Read it with `run_events`, with `dev` set to true, \
+            from its start to its `ended`. \
+            A VM that is not running is booted first, and one that does not exist yet is made, \
+            from a cloud image lusid downloads, which can take minutes. \
+            A call waits up to 180 seconds for the VM to be ready for a run. \
+            Where it is not ready by then, the tool returns `vm` as `booting` and `run` as null: \
+            no run was started, the VM goes on booting whatever becomes of the call, \
+            and a later call waits on the same boot. Call again until `vm` is `up`. \
+            A boot that fails is a tool error of the call that finds it, and the next call boots anew. \
+            One VM boots at a time, and a call of another tool with `dev` set to true \
+            waits while one does. \
+            The run copies into the VM the worker, and into a directory of the run's own \
+            the plan directory, what the plan reads of the project outside that directory, \
+            and the plan's secrets where it has any. \
+            The secrets go with the VM's own key, which reads them. \
+            The run removes its directory at its end, and the worker stays. \
+            The VM is left running. \
+            A command the plan declares runs in the VM, with the VM's network and those secrets: \
+            what it reaches from there is the plan's own to answer for. \
+            One apply runs in a VM at a time: a second is a tool error that names the run in flight. \
+            A machine `lusid.toml` does not hold and a text that is no name of a selection \
+            are each a tool error, before any VM is booted. \
+            Every tool error the tool makes itself ends with `No run was started.` \
+            Arguments that do not read are refused before the tool runs, in words of the protocol's library. \
+            The tool runs no command of its caller's: what runs is what the plan declares.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false
+        ),
+        meta = writing()
+    )]
+    async fn plan_rehearse(
+        &self,
+        Parameters(RehearseArgs { machine, select }): Parameters<RehearseArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        Ok(match self.rehearse(&machine, select).await {
+            Ok(rehearsed) => CallToolResult::structured(rehearsed),
+            Err(error) => {
+                let error = format!("{error}. No run was started.");
+                tool_error("plan_rehearse", error)
+            }
+        })
+    }
+
+    #[tool(
         name = "runs_list",
         description = concat!(
             "List the runs a machine keeps a record of, newest first: the history of what lusid \
@@ -1820,7 +1963,7 @@ impl Server {
 }
 
 #[tool_handler(name = "lusid")]
-impl ServerHandler for Server {}
+impl<V: DevVms> ServerHandler for Server<V> {}
 
 #[cfg(test)]
 mod tests {

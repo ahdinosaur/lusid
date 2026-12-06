@@ -15,6 +15,7 @@ mod local_apply;
 mod machines_list;
 mod mcp;
 mod mcp_apply;
+mod mcp_rehearse;
 mod mcp_runs;
 mod plan_names;
 mod preview;

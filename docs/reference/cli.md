@@ -670,14 +670,15 @@ An MCP client starts this command as a stdio server, for the project `--config` 
 - The server takes a client that opens with `server/discover`, as the 2026-07-28 revision of the protocol has it, and one that opens with `initialize`, as the revisions before it do.
 - It runs until the client closes stdin, and then exits `0`, whatever the client asked before: a client may send `server/discover` and go. A stdin that can no longer be read counts as closed. Where an apply the session started is in flight then, the run goes on, and the server names it on stderr as it goes: the session's end is no failure, so the code is `0` and not the `6` of a command that leaves a run.
 - `lusid.toml` is read when the server starts, as for every command, and again at each call of a tool that reads the project, so a tool answers for the file as it stands. A tool that fails returns a tool error, a result with `isError` set and the message as its text: a `lusid.toml` that no longer loads is one.
-- The server starts one worker at a time. A call that needs a run, or a read of a machine's records, waits while another call's goes on. An apply is not waited out: [`change_set_apply`](#change_set_apply) returns once its run has said its name, and later calls go on beside the run.
+- The server starts one worker at a time. A call that needs a run, or a read of a machine's records, waits while another call's goes on. An apply is not waited out: [`change_set_apply`](#change_set_apply) and [`plan_rehearse`](#plan_rehearse) each return once their run has said its name, and later calls go on beside the run.
+- One dev VM boots at a time. A call that reaches a dev VM waits while one boots. A call that reaches none does not wait on a VM that `plan_rehearse` boots. It does wait where another tool's call boots a VM, since that boot is part of that call's start.
 
 ### Tools
 
 A tool is of one of two kinds, and the tools list marks every tool with its kind: the tool's `_meta` holds `lusid/kind`, as `reading` or `writing`.
 
 - A **reading** tool changes nothing a plan manages, and its description says so in those words.
-- A **writing** tool may change what a plan manages. Its description says so, and never holds the reading tools' sentence. `change_set_apply` is the one writing tool.
+- A **writing** tool may change what a plan manages. Its description says so, and never holds the reading tools' sentence. `change_set_apply` and `plan_rehearse` are the writing tools.
 
 The protocol's `readOnlyHint` does not tell the kinds apart. It is a hint, and it is false for a reading tool that reaches a machine, which stages lusid's own files there. No tool runs a command its caller hands it.
 
@@ -690,6 +691,7 @@ The protocol's `readOnlyHint` does not tell the kinds apart. It is a hint, and i
 | `run_events` | `machine` and `dev`, as above. `run`, a run's name. `from`, a cursor, `0` where it is not given. | The run's events from the cursor on, the cursor to ask from next, and how the run ended. |
 | `resource_types` | None. | The resource types a plan can declare, each with the params it takes. |
 | `change_set_apply` | `machine` and `dev`, as above. `change_set`, the `digest` a `plan_preview` of this session returned for the machine. | The name of the run that started, once a person has said yes. See [`change_set_apply`](#change_set_apply). |
+| `plan_rehearse` | `machine`, a machine's id, and `select`, as `plan_preview` takes it. No `dev`: it runs in the machine's dev VM and nowhere else. | The name of the run that started in the dev VM, with nobody asked, or that the VM is booting still. See [`plan_rehearse`](#plan_rehearse). |
 
 A result is one JSON object, as the call's `structuredContent`, and the same JSON as its one block of text.
 
@@ -1083,7 +1085,7 @@ It sets `readOnlyHint`, as `machines_list` does.
 
 ### `change_set_apply`
 
-`change_set_apply` applies one approved change set to one machine. It is the server's one writing tool.
+`change_set_apply` applies one approved change set to one machine. Of the server's two writing tools, it is the one that can reach a machine itself.
 
 **What it applies.** The change set `plan_preview` returned in this session for that machine, named by its `digest`. The server keeps the change set itself, since a preview's result is text and no client could hand one back.
 
@@ -1137,6 +1139,56 @@ A client that is handed the form and never answers gets no run either.
 - One apply runs on a machine at a time. A second is a tool error that names the run in flight.
 
 What reaching the machine stages is what `apply <machine>` stages, by each way in. On this machine the change set goes into lusid's cache directory, as a file only this user reads. It is removed once the run is over, or as the server ends where the run goes on.
+
+### `plan_rehearse`
+
+`plan_rehearse` rehearses a machine's plan: it applies the plan in the machine's dev VM, with nobody asked. It is a writing tool, and what it changes is in that VM alone.
+
+**What it reaches.** The dev VM lusid keeps for the machine on this machine, as [`apply <machine> --dev`](#--dev) does, and nothing else.
+
+- It takes `machine` and `select`, and no `dev`. No argument picks a way in, and an argument the tool does not name is refused. The machine itself is never reached, whatever its entry holds.
+- It carries the kind `writing`, and no `anthropic/requiresUserInteraction`. The server asks nobody, and a client asks about a call only as it asks about any tool.
+- [`change_set_apply`](#change_set_apply) asks a person in the dev VM too. This tool is the one road by which an agent applies with nobody asked.
+
+**What it applies.** The machine's plan as it stands when the run starts, or the part of it `select` names, as [`--select`](#selecting-a-part-of-a-plan) names one. Each epoch is approved as it comes, as `apply <machine> --dev --yes` approves it, so the run is held to no change set.
+
+**What it returns.** The run's name, once the run has said it:
+
+```json
+{ "machine": "web", "run": "20261206-023643-123-apply", "select": [], "vm": "up" }
+```
+
+- The tool does not wait for the run. The run is its worker's own, and goes on when the call, the session and the server have gone, as a run of `change_set_apply` does.
+- Read the run with `run_events`, with `dev` set to `true`, from `0` until its `ended` is set.
+- One apply runs in a VM at a time. A second is a tool error that names the run in flight.
+- What reaching the VM stages is what `apply <machine> --dev` stages, the plan's secrets among it, for the VM's own key.
+- A command the plan declares runs in the VM, with the VM's network and those secrets. What it reaches from there is the plan's own to answer for: lusid keeps the run in the VM, and not what the plan does there.
+
+**Where the VM is not up.** A VM that is not running is booted first, and one that does not exist yet is made, from a cloud image lusid downloads. That can take minutes, and one client limits a call to 240 seconds. So the boot is the server's, and no call's:
+
+- A call waits up to 180 seconds for the VM to be ready for a run: booted, reached over SSH, and past the first-boot check of its image.
+- Where the VM is ready by then, the call starts the run and returns its name.
+- Where it is not, the call starts no run, and returns that the VM is booting:
+
+  ```json
+  { "machine": "web", "run": null, "select": [], "vm": "booting" }
+  ```
+
+- The boot goes on, whatever becomes of the call. A later call waits on the same boot, for up to 180 seconds more, and starts the run once the VM is ready. So call again until `vm` is `up`.
+- No run starts between two calls. A rehearsal applies the plan as it stands at the call that returns its name.
+- A call the client canceled, or gave up on, goes on in the server. Where it was waiting on its VM, or on its turn to start behind another call's run, the run still starts once that wait ends, and its name goes to nobody. `runs_list` with `dev` set names it.
+- A boot that fails is a tool error of the call that finds it, and the next call boots anew.
+- One VM boots at a time. The boot of a second machine's VM waits its turn. So does a call of another tool with `dev` set, for as long as the boot takes, which can be longer than a client lets a call run. A rehearsal waits on such a call in its turn, and returns `booting` where that call has not ended in time.
+- The lock is the server's own. A `lusid` at a terminal that starts the same VM at the same instant is not kept apart from it.
+- A server that ends while a VM is being made cuts that where it stands, as an `apply <machine> --dev` that is ended there does. A VM that has started goes on booting.
+
+Each of these is a tool error, and no run starts. Every tool error the tool makes itself ends with the sentence "No run was started":
+
+- a machine `lusid.toml` does not hold, and a text that is no name of a selection, each before any VM is booted
+- a boot that failed
+- a run that ended before it said its name, as beside an apply in flight in the VM
+
+Arguments that do not read are refused before the tool runs, with a tool error in the words of the protocol's library.
 
 ### A bounded result
 

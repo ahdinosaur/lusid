@@ -5,7 +5,7 @@
 use std::fs;
 
 use rmcp::{
-    model::{CallToolRequestParams, CallToolResult, ServerJsonRpcMessage},
+    model::{CallToolRequestParams, CallToolResult, ServerJsonRpcMessage, Tool},
     service::ClientLifecycleMode,
 };
 use serde_json::{Value, json};
@@ -237,6 +237,7 @@ fn a_client_lists_the_tools_and_each_that_returns_a_list_says_what_the_list_is_b
             "change_set_apply",
             "machines_list",
             "plan_preview",
+            "plan_rehearse",
             "plan_tree",
             "resource_types",
             "run_events",
@@ -253,8 +254,9 @@ fn a_client_lists_the_tools_and_each_that_returns_a_list_says_what_the_list_is_b
             tool.name
         );
     }
-    // The apply tool returns a run's name, and no list.
-    for tool in tools.iter().filter(|tool| tool.name != "change_set_apply") {
+    // Each tool that starts an apply returns a run's name, and no list.
+    let lists = |tool: &&Tool| !["change_set_apply", "plan_rehearse"].contains(&&*tool.name);
+    for tool in tools.iter().filter(lists) {
         let description = tool.description.as_deref().unwrap_or_default();
         assert!(
             description.contains(&format!("{} KiB", MAX_LIST_BYTES / 1024)),
@@ -280,7 +282,7 @@ fn a_client_that_opens_with_initialize_is_served_too() {
     );
 
     assert_eq!(run.code, Some(0), "{run}");
-    assert_eq!(tools.len(), 7, "{run}");
+    assert_eq!(tools.len(), 8, "{run}");
     assert_eq!(value(&result)["machines"][0]["id"], "scratch", "{run}");
 }
 

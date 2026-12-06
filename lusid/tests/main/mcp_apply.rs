@@ -139,7 +139,7 @@ fn the_tools_list_keeps_the_reading_tools_apart_from_the_writing_ones_by_a_mark_
             ),
         }
     }
-    assert_eq!(writing, ["change_set_apply"], "{run}");
+    assert_eq!(writing, ["change_set_apply", "plan_rehearse"], "{run}");
     assert_eq!(
         reading,
         [

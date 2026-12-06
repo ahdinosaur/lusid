@@ -2724,10 +2724,80 @@ async fn vm_secrets(
     }))
 }
 
-/// The run of a machine's dev VM: boot a local QEMU VM matching the
-/// machine spec, connect to it over SSH, then run the worker there by the
-/// [`DevWay`]. The VM's SSH keypair lives inside its instance dir (see
-/// `lusid_vm`).
+/// A machine's dev VM that is up, with a session open into it: what a run
+/// in the VM needs of it. [`boot_dev`] gives the VM lusid keeps on this
+/// machine, and a test makes one over a stand-in for the session, with no
+/// VM.
+pub(crate) struct DevVm<S> {
+    /// The session into the VM.
+    pub session: S,
+
+    /// The VM's login user.
+    pub user: String,
+
+    /// The image's snippet that waits out the guest's first boot.
+    pub ready_check: Option<String>,
+
+    /// The worker built for the VM's architecture.
+    pub worker: &'static [u8],
+
+    /// The VM's own keypair, which a run's secrets are re-encrypted for.
+    /// It lives inside the VM's instance dir (see `lusid_vm`).
+    pub keypair: SshKeypair,
+}
+
+impl<S: Session> DevVm<S> {
+    /// Wait out the guest's first boot, as a run in the VM does before it
+    /// stages anything ([`wait_for_vm_ready`]): for a caller that must
+    /// know the VM is ready before it starts a run there.
+    pub async fn ready(&mut self) -> Result<(), AppError> {
+        wait_for_vm_ready(&mut self.session, self.ready_check.as_deref()).await
+    }
+}
+
+/// Boot the dev VM of the machine `machine_id` names, a local QEMU VM
+/// matching the machine spec, where it is not running, and connect to it
+/// over SSH. A VM that does not exist yet is made first. The first step of
+/// every road into a dev VM but the shell's ([`ssh_dev`]), which boots
+/// the VM itself: a shell needs no worker, and this refuses a machine
+/// whose architecture this `lusid` embeds none for.
+pub(crate) async fn boot_dev(config: &Config, machine_id: &str) -> Result<DevVm<Ssh>, AppError> {
+    let MachineConfig { machine, .. } = config.get_machine(machine_id)?;
+    let mut ctx = Context::create(config.root()).map_err(AppError::DevContext)?;
+    let worker = embedded::embedded_lusid_apply(machine.arch)?;
+
+    let options = VmOptions {
+        instance_id: machine_id,
+        machine: &machine,
+        ports: vec![],
+    };
+    let vm = Vm::run(&mut ctx, options).await?;
+
+    let keypair = vm.ssh_keypair().await?;
+
+    let session = Ssh::connect(SshConnectOptions {
+        private_key: keypair.private_key.clone(),
+        addrs: (Ipv4Addr::LOCALHOST, vm.ssh_port),
+        username: vm.user.clone(),
+        config: Arc::new(Default::default()),
+        timeout: DEV_VM_SSH_TIMEOUT,
+        retry: SshConnectRetry::Booting,
+        // Dev VM: ephemeral host key regenerated each boot, no point pinning.
+        host_key_verification: HostKeyVerification::Disabled,
+    })
+    .await?;
+
+    Ok(DevVm {
+        session,
+        user: vm.user,
+        ready_check: vm.ready_check,
+        worker,
+        keypair,
+    })
+}
+
+/// The run of a machine's dev VM: boot the VM ([`boot_dev`]), then run the
+/// worker there ([`run_in_dev_vm`]).
 async fn run_dev<Out>(
     config: Config,
     machine_id: String,
@@ -2739,40 +2809,47 @@ async fn run_dev<Out>(
 where
     Out: AsyncWrite + Unpin,
 {
+    let vm = boot_dev(&config, &machine_id).await?;
+    run_in_dev_vm(
+        vm,
+        config,
+        machine_id,
+        secrets_dir,
+        identity_path,
+        mode,
+        renderer,
+    )
+    .await
+}
+
+/// Run the worker in `vm`, the dev VM of the machine `machine_id` names,
+/// which is up: by the [`DevWay`], over the VM's session. The plan is read
+/// here first, as it stands now, for what the way stages beside the plan
+/// file's directory.
+pub(crate) async fn run_in_dev_vm<S, Out>(
+    vm: DevVm<S>,
+    config: Config,
+    machine_id: String,
+    secrets_dir: PathBuf,
+    identity_path: Option<PathBuf>,
+    mode: Mode,
+    renderer: Renderer<'_, Out>,
+) -> Result<(), AppError>
+where
+    S: Session,
+    Out: AsyncWrite + Unpin,
+{
     let root = config.root();
     let entry = config.get_machine(&machine_id)?;
     let beside = stage::read_beside(root, &entry, &secrets_dir, &mode).await?;
-    let MachineConfig {
-        plan,
-        machine,
-        params,
-    } = entry;
-
-    let mut ctx = Context::create(root).map_err(AppError::DevContext)?;
-    let worker = embedded::embedded_lusid_apply(machine.arch)?;
-
-    let instance_id = &machine_id;
-    let ports = vec![];
-    let options = VmOptions {
-        instance_id,
-        machine: &machine,
-        ports,
-    };
-    let vm = Vm::run(&mut ctx, options).await?;
-
-    let vm_keypair = vm.ssh_keypair().await?;
-
-    let session = Ssh::connect(SshConnectOptions {
-        private_key: vm_keypair.private_key.clone(),
-        addrs: (Ipv4Addr::LOCALHOST, vm.ssh_port),
-        username: vm.user.clone(),
-        config: Arc::new(Default::default()),
-        timeout: DEV_VM_SSH_TIMEOUT,
-        retry: SshConnectRetry::Booting,
-        // Dev VM: ephemeral host key regenerated each boot, no point pinning.
-        host_key_verification: HostKeyVerification::Disabled,
-    })
-    .await?;
+    let MachineConfig { plan, params, .. } = entry;
+    let DevVm {
+        session,
+        user,
+        ready_check,
+        worker,
+        keypair,
+    } = vm;
 
     let job = Job {
         root,
@@ -2789,14 +2866,14 @@ where
     let way = DevWay {
         session,
         job,
-        user: &vm.user,
-        ready_check: vm.ready_check.as_deref(),
+        user: &user,
+        ready_check: ready_check.as_deref(),
         worker,
         secrets: Box::pin(vm_secrets(
             identity_path.as_deref(),
             &secrets_dir,
             &machine_id,
-            &vm_keypair,
+            &keypair,
         )),
         tag: start_tag(),
         held: None,
@@ -3152,7 +3229,7 @@ mod tests {
 
     /// How long a stand-in worker may take. Each ends at once, so only a
     /// wait that hangs meets it.
-    const STAND_IN_BUDGET: Duration = Duration::from_secs(300);
+    pub(crate) const STAND_IN_BUDGET: Duration = Duration::from_secs(300);
 
     /// The plain renderer, which writes nothing to stdout: its type is
     /// only a placeholder.

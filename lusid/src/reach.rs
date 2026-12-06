@@ -724,6 +724,8 @@ pub(crate) mod stand_in {
     use std::io::Cursor;
     use std::sync::{Arc, Mutex};
 
+    use tokio::sync::watch;
+
     use super::*;
 
     /// What a stand-in session was asked for, in order, each step a line:
@@ -747,10 +749,12 @@ pub(crate) mod stand_in {
 
     /// A session that records each step it is asked for and reaches no
     /// machine. Its worker writes `stream` on its stdout and ends as `end`
-    /// says. What holds a run's directory for a start says that it is
-    /// held, and ends once its stdin has ended, which is recorded as `the holder let
-    /// go` where the way waits on that end: a session that closes ends it
-    /// too, with no step of the way's.
+    /// says, at once or when a test lets it go
+    /// ([`in_flight_until`](Self::in_flight_until)). What holds a run's
+    /// directory for a start says that it is held, and ends once its stdin
+    /// has ended, which is recorded as `the holder let go` where the way
+    /// waits on that end: a session that closes ends it too, with no step
+    /// of the way's.
     pub(crate) struct StandIn {
         steps: Steps,
         stream: String,
@@ -758,6 +762,7 @@ pub(crate) mod stand_in {
         refuses: Option<&'static str>,
         fails_puts_at: Option<&'static str>,
         disk: Option<PathBuf>,
+        in_flight_until: Option<watch::Receiver<()>>,
     }
 
     impl StandIn {
@@ -769,7 +774,17 @@ pub(crate) mod stand_in {
                 refuses: None,
                 fails_puts_at: None,
                 disk: None,
+                in_flight_until: None,
             }
+        }
+
+        /// The same session, whose worker is in flight once it has written
+        /// its stream: its stdout stays open and it has not ended, until
+        /// the sender of `let_go` is dropped. For a test of what returns
+        /// while a run goes on, which waits on no clock.
+        pub fn in_flight_until(mut self, let_go: watch::Receiver<()>) -> Self {
+            self.in_flight_until = Some(let_go);
+            self
         }
 
         /// The same session, where each file and each directory of this
@@ -860,11 +875,28 @@ pub(crate) mod stand_in {
             self.steps.push(format!("start {}", command.shell_line()));
             let steps = self.steps.clone();
             let end = self.end;
+            let stream = Cursor::new(self.stream.clone().into_bytes());
+            // A sender that is dropped ends each wait on it.
+            let mut let_go = self.in_flight_until.clone();
+            let open = let_go.clone().map(|mut let_go| {
+                let (stdout, held_open) = tokio::io::duplex(1);
+                tokio::spawn(async move {
+                    let _ = let_go.changed().await;
+                    drop(held_open);
+                });
+                stdout
+            });
             Ok(Worker {
                 stdin: Box::pin(tokio::io::sink()),
-                stdout: Box::pin(Cursor::new(self.stream.clone().into_bytes())),
+                stdout: match open {
+                    Some(open) => Box::pin(stream.chain(open)),
+                    None => Box::pin(stream),
+                },
                 stderr: Box::pin(tokio::io::empty()),
                 ended: Box::pin(async move {
+                    if let Some(let_go) = &mut let_go {
+                        let _ = let_go.changed().await;
+                    }
                     steps.push("the worker ended".to_owned());
                     Ok(end)
                 }),
