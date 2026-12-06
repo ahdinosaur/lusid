@@ -101,6 +101,16 @@ pub enum RequirementError {
     Id(#[from] ItemIdError),
 }
 
+/// The entry as a plan writes it: the `id`, or the key.
+impl std::fmt::Display for Requirement {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Requirement::Sibling(id) => id.fmt(f),
+            Requirement::Key(key) => key.fmt(f),
+        }
+    }
+}
+
 impl FromStr for Requirement {
     type Err = RequirementError;
 

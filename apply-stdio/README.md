@@ -401,7 +401,7 @@ Outline:
    | --- | --- |
    | `Plan` | The plan did not load, evaluate or validate. `file` and `span` beside `kind` say where, see below. |
    | `KeyConflict` | Two or more items declare one thing and want different things for it. `key` and `places` beside `kind` say which, see below. |
-   | `Dependencies` | `requires` and `required_by` make no order: a cycle, a duplicate id, or an entry that names an id no item beside it has, or a key no atom has. The message names the id or the key. A cycle may come of items that agree on a key being one atom, and the message then names each such key and its items. |
+   | `Dependencies` | `requires` and `required_by` make no order: a cycle, a duplicate id, or an entry of `requires` or `required_by` that names an id no item beside it has, or a key no atom has. The message names such an entry as the plan writes it and the item that holds it, by its path and its plan file, and for a key whose type no atom has, the types the plan holds. A cycle may come of items that agree on a key being one atom, and the message then names each such key and its items. |
    | `Secrets` | The secrets could not be loaded or decrypted. |
    | `HostPath` | A host-path source is missing or of the wrong type. |
    | `ResourcePrepare` | A resource could not be prepared for expansion. |

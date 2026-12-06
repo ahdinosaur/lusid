@@ -93,7 +93,7 @@ An entry of `requires` is an `id` or a [key](./resources.md#keys), and its text 
 - An entry with a `:` that is no key, as `Apt:nginx`, is an error at the entry's place that says why. So is an entry with no `:` that is no `id`, as `web/install-nginx`: a [path](#paths) names nothing in `requires`.
 - A key names one atom. An item that makes several atoms has a key for each, as a file with a `mode` has `file:/etc/motd` for its content and `file.mode:/etc/motd` for its mode.
 - A `command` atom's key holds its item's path, as `command:web/migrate`.
-- A key that no atom of the plan has, and an `id` that no item beside this one has, end the run as a [dependency error](../concepts/dependencies.md#an-entry-that-names-nothing) that names the entry.
+- A key that no atom of the plan has, and an `id` that no item beside this one has, end the run as a [dependency error](../concepts/dependencies.md#an-entry-that-names-nothing) that names the entry and the item that holds it.
 - `required_by` takes an `id` alone.
 
 ### Paths

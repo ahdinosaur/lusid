@@ -18,15 +18,15 @@ const NOTHING: [&str; 0] = [];
 /// - `web`, a call of a nested plan: `web/root`, the directory `web`, and
 ///   `web/index`, the file `web/index`, which requires `root`, the `id`
 ///   of the item beside it;
-/// - `page`, the file `web/page`, which requires `requires`, with the
+/// - `page`, the file `web/page`, whose `field` holds `entry`, with the
 ///   target's own path for each `{target}` in it. It stands in the root
 ///   plan, where no item beside it declares the directory.
 /// - `apart`, the file `apart`, which nothing requires.
-fn project_whose_page_requires(requires: &str) -> ScratchProject {
+fn project_whose_page_has(field: &str, entry: &str) -> ScratchProject {
     let project = ScratchProject::new();
     fs::create_dir(project.target()).expect("make the scratch target");
     let target = project.target().display().to_string();
-    let requires = requires.replace("{target}", &target);
+    let entry = entry.replace("{target}", &target);
     project.write_plan(&format!(
         r#"name: "scratch"
 version: "0.1.0"
@@ -37,7 +37,7 @@ setup: (params, system) =>
     params:
       state: "present"
       path: "{target}/web/page"
-    requires: ["{requires}"]
+    {field}: ["{entry}"]
   - module: "@resource/file"
     id: "apart"
     params:
@@ -69,6 +69,11 @@ setup: (params, system) =>
         ),
     );
     project
+}
+
+/// The project in which `page` requires `requires`.
+fn project_whose_page_requires(requires: &str) -> ScratchProject {
+    project_whose_page_has("requires", requires)
 }
 
 /// The project in which `page` requires the key of the directory `web`,
@@ -133,13 +138,9 @@ fn an_entry_that_names_a_sibling_s_id_orders_as_before() {
     );
 }
 
-/// `root` is an `id` of the nested plan's file. From the root plan it is
-/// no sibling's, so an entry that names it is refused as it was: by its
-/// `id`, a key apart.
-#[test]
-fn an_id_of_another_plan_file_is_still_no_sibling_s() {
-    let project = project_whose_page_requires("root");
-
+/// The message of a run of `project` that an entry of `page` that names
+/// nothing ended: a dependency error, with code 1, before any probe.
+fn message_of_a_run_refused_for_an_entry(project: &ScratchProject) -> String {
     let run = project.lusid(&["apply", MACHINE, "--yes", "--json"]);
 
     assert_eq!(run.code, Some(1), "{run}");
@@ -147,27 +148,69 @@ fn an_id_of_another_plan_file_is_still_no_sibling_s() {
         panic!("the run ended failed: {run}");
     };
     assert_eq!(error.kind, RunErrorKind::Dependencies, "{run}");
-    assert!(error.message.contains("path = root"), "{run}");
     assert_eq!(probed(&run), NOTHING, "{run}");
     assert_eq!(holds(&project.target()), NOTHING, "{run}");
+    error.message
+}
+
+/// `root` is an `id` of the nested plan's file. From the root plan it is
+/// no sibling's, so an entry that names it is refused by its `id`, a key
+/// apart. The message names it as written, and the item that holds it.
+#[test]
+fn an_id_no_item_beside_this_one_has_ends_the_run_with_the_entry_as_written_and_its_item() {
+    let project = project_whose_page_requires("root");
+
+    let message = message_of_a_run_refused_for_an_entry(&project);
+
+    assert_eq!(
+        message,
+        "the entry root of the 'requires' of page in plan.lusid names nothing: \
+         no item beside page has that id"
+    );
 }
 
 #[test]
-fn a_key_no_atom_has_ends_the_run_with_an_error_that_names_the_key() {
+fn a_key_no_atom_has_ends_the_run_with_the_entry_as_written_and_its_item() {
     let project = project_whose_page_requires("directory:{target}/nowhere");
     let nowhere = key(&project, "directory", "nowhere");
 
-    let run = project.lusid(&["apply", MACHINE, "--yes", "--json"]);
+    let message = message_of_a_run_refused_for_an_entry(&project);
 
-    // The kind and the code of an entry that names an `id` no sibling has.
-    assert_eq!(run.code, Some(1), "{run}");
-    let RunEnding::Failed { error } = ending(&run) else {
-        panic!("the run ended failed: {run}");
-    };
-    assert_eq!(error.kind, RunErrorKind::Dependencies, "{run}");
-    assert!(error.message.contains(&nowhere), "{run}");
-    assert_eq!(probed(&run), NOTHING, "{run}");
-    assert_eq!(holds(&project.target()), NOTHING, "{run}");
+    // The plan holds directories, so no list of types.
+    assert_eq!(
+        message,
+        format!(
+            "the entry {nowhere} of the 'requires' of page in plan.lusid names nothing: \
+             no atom has that key"
+        )
+    );
+    assert!(!message.contains("Key("), "{message}");
+}
+
+#[test]
+fn a_required_by_entry_that_names_nothing_ends_the_run_with_the_entry_as_written_and_its_item() {
+    let project = project_whose_page_has("required_by", "ghost");
+
+    let message = message_of_a_run_refused_for_an_entry(&project);
+
+    assert_eq!(
+        message,
+        "the entry ghost of the 'required_by' of page in plan.lusid names nothing: \
+         no item beside page has that id"
+    );
+}
+
+#[test]
+fn a_key_of_a_type_no_atom_has_ends_the_run_with_the_types_the_plan_holds() {
+    let project = project_whose_page_requires("apt:ngnix");
+
+    let message = message_of_a_run_refused_for_an_entry(&project);
+
+    assert_eq!(
+        message,
+        "the entry apt:ngnix of the 'requires' of page in plan.lusid names nothing: \
+         no atom has that key, and the plan holds none of the type apt, only of directory, file"
+    );
 }
 
 #[test]

@@ -35,8 +35,9 @@ An entry of `requires` is a [`Requirement`](src/model.rs): one that holds a `:` 
 
 - **A key names one atom.** The atoms of one key become one, which stands where the first stood and lists every item's path. The others are dropped, and their items' branches stay. Where no two atoms have one key the tree keeps its shape.
 - **The atom keeps each place's order.** Its meta takes the `requires` and `required_by` that held at each dropped place, and under `answers_to` the ids that named that place: the dropped atom's own, and that of each branch above it. So it waits on what any of its items requires, and what requires any of them waits on it.
-- **An atom answers to its key where a `requires` names it so.** Its meta holds `PlanNodeId::Key` under `answers_to`, so the item that holds the entry waits on it. A key that no atom has gets no answer, and the epochs refuse the entry that names it, as they refuse an `id` no item beside it has.
+- **An atom answers to its key where a `requires` names it so.** Its meta holds `PlanNodeId::Key` under `answers_to`, so the item that holds the entry waits on it. A key that no atom has gets no answer.
 - **Two errors.** Atoms of one key that differ are a `KeyConflict`, by `check_keys`. An order that has a cycle only once the atoms are one is a `MergeCycle`, which names each merged atom on the cycle. A cycle the plan has as declared is left for the epochs to refuse.
+- **An entry that names nothing.** `check_entries` (`src/entry.rs`) reads the merged tree, before the epochs, and refuses an entry of an item's `requires` or `required_by` that names no `id`, no id a node answers to and no atom's key. Its error names the entry as written and the item that holds it, which the epochs cannot: they know a leaf alone.
 
 ## Resource modules
 

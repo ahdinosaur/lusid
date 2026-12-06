@@ -28,6 +28,7 @@ use thiserror::Error;
 
 mod atom;
 mod conflict;
+mod entry;
 mod eval;
 mod id;
 mod load;
@@ -41,15 +42,17 @@ mod tree;
 
 pub use crate::atom::Atom;
 pub use crate::conflict::{ItemPlace, KeyConflict, atoms_by_key, check_keys};
+pub use crate::entry::{EntryField, EntryNamesNothing, check_entries};
 pub use crate::id::{PlanId, PlanNameError, PlanNodeId, SubItemScope};
 pub use crate::merge::{MergeCycle, MergeError, merge_atoms};
+pub use crate::model::Requirement;
 pub use crate::path::{ItemId, ItemIdError, PlanPath, PlanPathError};
 pub use crate::select::{NothingNamed, Selected, SelectionName, SelectionNameError, select};
 pub use crate::tree::*;
 use crate::{
     eval::{EvalError, evaluate},
     load::{LoadError, load},
-    model::{Plan, Requirement},
+    model::Plan,
     operation::is_operation_module,
     resource::{is_resource_module, resource_module},
 };

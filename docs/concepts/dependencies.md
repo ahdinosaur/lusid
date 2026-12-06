@@ -93,10 +93,16 @@ An `id` reaches the items of one plan file. To wait on a thing that another plan
 
 ## An entry that names nothing
 
-An entry of `requires` that names an `id` no item of the same plan file has, or a key no atom of the plan has, ends the run as a dependency error, before any resource is probed. The message names the `id` or the key:
+An entry of `requires` or `required_by` that names an `id` no item beside it has, or a key no atom of the plan has, ends the run as a dependency error, before any resource is probed. The message names the entry as the plan writes it, and the item that holds it, by its path and its plan file:
 
 ```text
-An entry of 'requires' names nothing: Key(apt:ngnix)
+the entry ghost of the 'requires' of web/site in web.lusid names nothing: no item beside web/site has that id
+```
+
+Where no atom of the plan is of the key's resource type, the message lists the types the plan holds:
+
+```text
+the entry apt:ngnix of the 'requires' of site in plan.lusid names nothing: no atom has that key, and the plan holds none of the type apt, only of directory, file
 ```
 
 A key is held against the atoms of the plan as it was evaluated. An item that a condition drops declares no atom, so a key that names its thing names nothing in that run.

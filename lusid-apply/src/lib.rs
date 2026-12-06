@@ -56,9 +56,9 @@ use lusid_ctx::{Context, ContextError, Paths};
 use lusid_operation::{Operation, OperationApplyError};
 use lusid_params::{DotDotAfterSymlink, ParamsContext, resolve_by_text};
 use lusid_plan::{
-    self, Atom, KeyConflict, MergeCycle, MergeError, NothingNamed, PlanError, PlanId, PlanMeta,
-    PlanNameError, PlanNodeId, PlanPath, PlanTree, Selected, SelectionName, SubItemScope,
-    map_plan_subitems, merge_atoms, plan, select,
+    self, Atom, EntryNamesNothing, KeyConflict, MergeCycle, MergeError, NothingNamed, PlanError,
+    PlanId, PlanMeta, PlanNameError, PlanNodeId, PlanPath, PlanTree, Selected, SelectionName,
+    SubItemScope, check_entries, map_plan_subitems, merge_atoms, plan, select,
 };
 pub use lusid_resource::HostSource;
 use lusid_resource::{
@@ -419,6 +419,13 @@ pub enum ApplyError {
     /// probe.
     #[error("{0}")]
     MergeCycle(#[from] MergeCycle),
+
+    /// An entry of an item's `requires` or `required_by` names nothing.
+    /// Raised once the tree is sent, before the epochs are computed. The
+    /// plan is mended at the entry the message names: an `id` of an item
+    /// beside the one that holds it, or a key an atom of the plan has.
+    #[error("{0}")]
+    EntryNamesNothing(#[from] Box<EntryNamesNothing>),
 
     #[error(transparent)]
     Epoch(#[from] EpochError<PlanNodeId>),
@@ -967,7 +974,9 @@ fn error_ending(
                 })
                 .collect(),
         },
-        ApplyError::MergeCycle(_) | ApplyError::Epoch(_) => RunErrorKind::Dependencies,
+        ApplyError::MergeCycle(_) | ApplyError::EntryNamesNothing(_) | ApplyError::Epoch(_) => {
+            RunErrorKind::Dependencies
+        }
         ApplyError::Secrets(_) => RunErrorKind::Secrets,
         ApplyError::HostPathValidation(_) => RunErrorKind::HostPath,
         ApplyError::ResourcePrepare(_) => RunErrorKind::ResourcePrepare,
@@ -1489,6 +1498,10 @@ async fn read_plan(
     })
     .await?;
     send(AppUpdate::ResourcesComplete {}).await?;
+
+    // An entry that names nothing is refused here, where the item that
+    // holds it is known, and not by the epochs, which know a leaf alone.
+    check_entries(&atoms)?;
 
     // Tag each leaf with its arena index, so that an epoch holds
     // `(arena_index, atom)` pairs. `enumerate_atoms` numbers the leaves as
@@ -2213,6 +2226,19 @@ mod tests {
                     remaining: 2,
                     on_cycle: vec![0, 1],
                 }
+                .into(),
+                RunErrorKind::Dependencies,
+            ),
+            (
+                Box::new(EntryNamesNothing {
+                    field: lusid_plan::EntryField::Requires,
+                    entry: lusid_plan::Requirement::Key("apt:ngnix".parse().unwrap()),
+                    place: ItemPlace {
+                        path: "web".parse().unwrap(),
+                        plan_id: plan_id.clone(),
+                    },
+                    types: vec!["file".into()],
+                })
                 .into(),
                 RunErrorKind::Dependencies,
             ),

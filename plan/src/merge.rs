@@ -37,8 +37,8 @@ use crate::{
 /// An atom that a `requires` names by its key answers to that key,
 /// [`PlanNodeId::Key`], so the item that holds the entry waits on the atom
 /// wherever in the tree it is declared. A key that no atom has gets no
-/// answer here: the epochs refuse the entry that names it, as they refuse
-/// an `id` that no item beside it has.
+/// answer here: [`check_entries`](crate::check_entries) refuses the entry
+/// that names it, as it refuses an `id` that no item beside it has.
 ///
 /// # Errors
 ///
@@ -46,8 +46,9 @@ use crate::{
 ///   [`check_keys`] says. Atoms that are equal have nothing to choose
 ///   between.
 /// - [`MergeError::Cycle`] where the order has a cycle that `tree` as it
-///   was declared does not have. An order that is wrong as declared, by a
-///   cycle or an id, is no error here: the epochs refuse it.
+///   was declared does not have. An order that is wrong as declared is no
+///   error here: [`check_entries`](crate::check_entries) refuses an entry
+///   that names nothing, and the epochs a cycle.
 ///
 /// # Panics
 ///
@@ -704,7 +705,7 @@ mod tests {
     }
 
     #[test]
-    fn a_key_that_no_atom_has_is_left_for_the_epochs_to_refuse_by_name() {
+    fn a_key_that_no_atom_has_is_no_error_of_the_merge() {
         let tree = root(vec![
             item_requiring_keys("late", &["file:/nowhere"], vec![file("/late")]),
             item("one", &[], vec![file("/m")]),

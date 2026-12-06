@@ -159,19 +159,39 @@ impl fmt::Display for NothingNamed {
                 )?,
                 SelectionName::Key(key) => {
                     write!(f, "{key} names no atom: none has that key")?;
-                    let resource_type = key.resource_type();
-                    if self.types.is_empty() {
-                        write!(f, ", and the plan holds no atom")?;
-                    } else if !self.types.iter().any(|held| held == resource_type) {
-                        write!(
-                            f,
-                            ", and the plan holds none of the type {resource_type}, only of {}",
-                            self.types.join(", ")
-                        )?;
-                    }
+                    write_type_hint(f, key, &self.types)?;
                 }
             }
         }
+        Ok(())
+    }
+}
+
+/// The resource type of each key of `keys`, each once, in order: what a
+/// key that names nothing is held against.
+pub(crate) fn resource_types<'a>(keys: impl IntoIterator<Item = &'a AtomKey>) -> Vec<String> {
+    let types: BTreeSet<&str> = keys.into_iter().map(AtomKey::resource_type).collect();
+    types.into_iter().map(str::to_string).collect()
+}
+
+/// After a sentence that says no atom has `key`: where no atom of the plan
+/// is of the key's resource type, say so, with `types`, the types the plan
+/// holds, as [`resource_types`] gives them.
+pub(crate) fn write_type_hint(
+    f: &mut fmt::Formatter<'_>,
+    key: &AtomKey,
+    types: &[String],
+) -> fmt::Result {
+    let resource_type = key.resource_type();
+    if types.is_empty() {
+        write!(f, ", and the plan holds no atom")
+    } else if !types.iter().any(|held| held == resource_type) {
+        write!(
+            f,
+            ", and the plan holds none of the type {resource_type}, only of {}",
+            types.join(", ")
+        )
+    } else {
         Ok(())
     }
 }
@@ -217,13 +237,9 @@ pub fn select(
         }
     }
     if !nothing_named.is_empty() {
-        let types: BTreeSet<&str> = atoms
-            .iter()
-            .map(|leaf| leaf.node.key.resource_type())
-            .collect();
         return Err(NothingNamed {
             names: nothing_named,
-            types: types.into_iter().map(str::to_string).collect(),
+            types: resource_types(atoms.iter().map(|leaf| &leaf.node.key)),
         });
     }
 
