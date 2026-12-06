@@ -47,9 +47,9 @@ use std::sync::LazyLock;
 
 use jiff::Timestamp;
 use lusid_apply_stdio::{
-    AbortedAt, AbortedBy, AppUpdate, ChangeSet, ConflictPlace, Difference, EpochAsk, RunEnding,
-    RunError, RunErrorKind, RunKind, RunName, RunStart, STREAM_VERSION, Sequenced, SourcePosition,
-    SourceSpan, Unapproved,
+    AbortedAt, AbortedBy, AppUpdate, ChangeSet, ConflictPlace, Difference, EpochAsk, OutputStream,
+    RunEnding, RunError, RunErrorKind, RunKind, RunName, RunStart, STREAM_VERSION, Sequenced,
+    SourcePosition, SourceSpan, Unapproved,
 };
 use lusid_causality::{EpochError, compute_epochs, compute_requirements};
 use lusid_ctx::{Context, ContextError, Paths};
@@ -71,7 +71,7 @@ use lusid_tree::{FlatTree, Tree};
 use rimu::{SourceId, Span};
 use rimu_interop::{ToRimuError, to_rimu};
 use thiserror::Error;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{Mutex, watch};
 use tracing::{debug, info, warn};
@@ -81,6 +81,7 @@ use crate::answers::{Answered, Answers, Asked, Listener, Road};
 use crate::approval::Approved;
 pub use crate::approval::OtherPlan;
 pub use crate::check::{CheckOptions, Reads, Sound, check, reads};
+use crate::output::{OUTPUT_BOUND, Written, read_output};
 pub use crate::read::{Read, ReadError, read_records};
 use crate::record::Record;
 pub use crate::record::{RECORDS_KEPT, RecordError};
@@ -91,6 +92,7 @@ pub use crate::staged::{Staged, StagedError, staged_for};
 mod answers;
 mod approval;
 mod check;
+mod output;
 mod read;
 mod record;
 mod run;
@@ -1766,10 +1768,10 @@ async fn probe_together<F>(probes: Vec<Probe>, ctx: &Context) -> Result<Vec<Inpu
     }
 }
 
-/// Run one operation to its end, streaming its output as it comes, each
-/// chunk under the operation's `index`. An operation that cannot be
-/// started, such as a program that is not there, fails the same way as one
-/// that starts and then fails.
+/// Run one operation to its end, streaming what the stream holds of its
+/// output (`output.rs`), each event under the operation's `index`. An
+/// operation that cannot be started, such as a program that is not there,
+/// fails the same way as one that starts and then fails.
 async fn run_operation(
     index: (usize, usize),
     operation: &Operation,
@@ -1783,24 +1785,31 @@ async fn run_operation(
 
     let output_task = async { output.await.map_err(OperationFailure::Operation) };
 
+    let streamed = |stream: OutputStream| {
+        async move |written: Vec<Written>| {
+            let events = written
+                .into_iter()
+                .map(|written| output_event(index, stream, written));
+            emit_together(events.collect()).await
+        }
+    };
     let stdout_task = async {
-        stream_operation_chunks(stdout, redactor.clone(), move |data| {
-            AppUpdate::OperationApplyStdout {
-                index,
-                stdout: data,
-            }
-        })
+        read_output(
+            stdout,
+            redactor,
+            OUTPUT_BOUND,
+            streamed(OutputStream::Stdout),
+        )
         .await
         .map_err(OperationFailure::Output)
     };
-
     let stderr_task = async {
-        stream_operation_chunks(stderr, redactor.clone(), move |data| {
-            AppUpdate::OperationApplyStderr {
-                index,
-                stderr: data,
-            }
-        })
+        read_output(
+            stderr,
+            redactor,
+            OUTPUT_BOUND,
+            streamed(OutputStream::Stderr),
+        )
         .await
         .map_err(OperationFailure::Output)
     };
@@ -1827,79 +1836,23 @@ async fn drive_operation<E>(
     output.and(stdout).and(stderr)
 }
 
-/// Read one operation pipe chunk-at-a-time as raw bytes, redact, and emit
-/// each chunk via `make_update`. Used by `run_operation` for both stdout
-/// and stderr - the only thing that differs is which event variant the
-/// bytes get wrapped in.
-///
-/// Why bytes instead of `lines()`: ANSI escape sequences (colour, cursor
-/// moves) and any non-UTF-8 bytes must survive verbatim so the consumer
-/// can render them through a terminal emulator. `BufReader::lines()`
-/// returns `String`, which lossily replaces invalid UTF-8 and strips the
-/// delimiter.
-///
-/// Chunks are delimited by `\r` or `\n`, whichever comes first; the
-/// terminator stays in the buffer. A `\r\n` pair ships as two adjacent
-/// chunks (`b"...\r"` then `b"\n"`); vt100 reconstructs identical screen
-/// state. The `\r` delimiter is what lets bare-`\r` progress bars (apt,
-/// curl, dd, docker pull) stream live instead of buffering until EOF.
-///
-/// Redaction stays chunk-bounded (same safety bar as before): we feed
-/// each complete chunk through `String::from_utf8_lossy` -> `redactor.redact`
-/// and re-encode. Terminator bytes (`\r`, `\n`) are 7-bit ASCII not
-/// present in real secret plaintexts, so passing them through the
-/// substring matcher is safe. A secret straddling a terminator was not
-/// caught by the prior `\n`-only path either, so this is no regression.
-async fn stream_operation_chunks<R, F>(
-    reader: R,
-    redactor: Redactor,
-    make_update: F,
-) -> Result<(), ApplyError>
-where
-    R: tokio::io::AsyncRead + Unpin,
-    F: Fn(Vec<u8>) -> AppUpdate,
-{
-    let mut reader = BufReader::new(reader);
-    let mut buf: Vec<u8> = Vec::with_capacity(4096);
-    loop {
-        buf.clear();
-        let got = read_chunk(&mut reader, &mut buf)
-            .await
-            .map_err(ApplyError::ReadOperationStdio)?;
-        if !got {
-            break;
+/// The event that tells the stream one thing of an operation's output:
+/// a chunk of it, or what the stream leaves out.
+fn output_event(index: (usize, usize), stream: OutputStream, written: Written) -> AppUpdate {
+    match (written, stream) {
+        (Written::Chunk(stdout), OutputStream::Stdout) => {
+            AppUpdate::OperationApplyStdout { index, stdout }
         }
-        let redacted = redactor.redact(&String::from_utf8_lossy(&buf));
-        emit(make_update(redacted.into_bytes())).await?;
-    }
-    Ok(())
-}
-
-/// Read bytes from `reader` into `buf` until the first `\r` or `\n`, or
-/// EOF. Returns `true` if a chunk (with or without terminator) was read,
-/// `false` on a clean EOF before any bytes arrived. The terminator byte,
-/// when present, is included in `buf`.
-async fn read_chunk<R>(reader: &mut R, buf: &mut Vec<u8>) -> std::io::Result<bool>
-where
-    R: tokio::io::AsyncBufRead + Unpin,
-{
-    loop {
-        let available = reader.fill_buf().await?;
-        if available.is_empty() {
-            return Ok(!buf.is_empty());
+        (Written::Chunk(stderr), OutputStream::Stderr) => {
+            AppUpdate::OperationApplyStderr { index, stderr }
         }
-        match available.iter().position(|&b| b == b'\r' || b == b'\n') {
-            None => {
-                let n = available.len();
-                buf.extend_from_slice(available);
-                reader.consume(n);
-            }
-            Some(i) => {
-                buf.extend_from_slice(&available[..=i]);
-                reader.consume(i + 1);
-                return Ok(true);
-            }
-        }
+        (Written::Cut, stream) => AppUpdate::OperationApplyOutputCut { index, stream },
+        (Written::LeftOut { chunks, bytes }, stream) => AppUpdate::OperationApplyOutputLeftOut {
+            index,
+            stream,
+            chunks,
+            bytes,
+        },
     }
 }
 
@@ -1988,7 +1941,24 @@ static STREAM: LazyLock<Mutex<Stream>> = LazyLock::new(|| {
     })
 });
 
-/// Write `update` as the next line of the stream: one JSON line, numbered
+/// Write `update` as the next line of the stream, by itself: one call of
+/// [`write_next`], under the stream's lock.
+async fn emit(update: AppUpdate) -> Result<(), ApplyError> {
+    emit_together(vec![update]).await
+}
+
+/// Write each of `updates` as the next lines of the stream, in order and
+/// under one hold of the stream's lock, so that no other line of the
+/// stream stands between them. It stops at the first that fails.
+async fn emit_together(updates: Vec<AppUpdate>) -> Result<(), ApplyError> {
+    let mut stream = STREAM.lock().await;
+    for update in updates {
+        write_next(&mut stream, update).await?;
+    }
+    Ok(())
+}
+
+/// Write `update` as the next line of `stream`: one JSON line, numbered
 /// and timed, in the run's record and on stdout, then a flush. It is the
 /// one place a line is written, so the record's lines are stdout's.
 ///
@@ -2016,8 +1986,7 @@ static STREAM: LazyLock<Mutex<Stream>> = LazyLock::new(|| {
 // Note(cc): a record is not synced to the disk, so a machine that loses
 // power may lose a record's last lines. The trigger to sync is a record
 // that is read to see what a run did before its machine went down.
-async fn emit(update: AppUpdate) -> Result<(), ApplyError> {
-    let mut stream = STREAM.lock().await;
+async fn write_next(stream: &mut Stream, update: AppUpdate) -> Result<(), ApplyError> {
     let sequenced = Sequenced::at(stream.next_seq, Timestamp::now(), update);
     let held_here = stream
         .hold
@@ -2984,78 +2953,5 @@ setup: (params, system) =>
             signalled.contains("before its probes: a signal told its worker to stop"),
             "{signalled}"
         );
-    }
-
-    /// Drain `input` through `read_chunk` and return one `Vec<u8>` per
-    /// chunk. EOF returns the final non-terminated tail as its own
-    /// chunk; a clean EOF after a terminator returns nothing.
-    async fn drain_chunks(input: &[u8]) -> Vec<Vec<u8>> {
-        let mut reader = tokio::io::BufReader::new(input);
-        let mut chunks = Vec::new();
-        loop {
-            let mut buf = Vec::new();
-            let got = read_chunk(&mut reader, &mut buf).await.unwrap();
-            if !got {
-                break;
-            }
-            chunks.push(buf);
-        }
-        chunks
-    }
-
-    #[tokio::test]
-    async fn read_chunk_splits_on_lf() {
-        let chunks = drain_chunks(b"hello\nworld\n").await;
-        assert_eq!(chunks, vec![b"hello\n".to_vec(), b"world\n".to_vec()]);
-    }
-
-    #[tokio::test]
-    async fn read_chunk_splits_on_bare_cr() {
-        let chunks = drain_chunks(b"hello\rworld\r").await;
-        assert_eq!(chunks, vec![b"hello\r".to_vec(), b"world\r".to_vec()]);
-    }
-
-    #[tokio::test]
-    async fn read_chunk_treats_crlf_as_two_chunks() {
-        // CR and LF are independent delimiters; CRLF input ships as
-        // `b"...\r"` then `b"\n"`. vt100 on the consumer reconstructs
-        // identical screen state.
-        let chunks = drain_chunks(b"hello\r\nworld\r\n").await;
-        assert_eq!(
-            chunks,
-            vec![
-                b"hello\r".to_vec(),
-                b"\n".to_vec(),
-                b"world\r".to_vec(),
-                b"\n".to_vec(),
-            ],
-        );
-    }
-
-    #[tokio::test]
-    async fn read_chunk_mixed_delimiters() {
-        let chunks = drain_chunks(b"a\rb\nc\r\nd").await;
-        assert_eq!(
-            chunks,
-            vec![
-                b"a\r".to_vec(),
-                b"b\n".to_vec(),
-                b"c\r".to_vec(),
-                b"\n".to_vec(),
-                b"d".to_vec(),
-            ],
-        );
-    }
-
-    #[tokio::test]
-    async fn read_chunk_eof_tail_without_terminator() {
-        let chunks = drain_chunks(b"hello").await;
-        assert_eq!(chunks, vec![b"hello".to_vec()]);
-    }
-
-    #[tokio::test]
-    async fn read_chunk_empty_input_yields_no_chunks() {
-        let chunks = drain_chunks(b"").await;
-        assert!(chunks.is_empty());
     }
 }

@@ -30,4 +30,5 @@ tokio.workspace = true
 
 [dev-dependencies]
 lusid-cmd = { path = "../cmd", version = "0.2" }
+secrecy.workspace = true
 tempfile = "3"

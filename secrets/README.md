@@ -170,7 +170,7 @@ Callers SFTP the bundle to the guest and run `lusid-apply --guest-mode --identit
 
 Limitations:
 
-- Substring-only. Base64-encoded, JSON-escaped, or boundary-split secrets are not caught.
+- Substring-only. Base64-encoded, JSON-escaped, or boundary-split secrets are not caught. One boundary is: where a caller cuts a text by length, `Redactor::redact_to_a_cut` holds back the end that may be the start of a secret, and `lusid-apply` cuts a long line of an operation's output through it. A secret that a `\r` or a `\n` of the output cuts is not caught.
 - Secrets shorter than `REDACT_MIN_LEN` (8 bytes) are skipped, to avoid false positives on common short sequences.
 - Longest-first ordering handles nested matches but not the interleaved case where two secrets share a suffix with a prefix.
 

@@ -123,7 +123,7 @@ pub use unapproved::{Difference, Unapproved};
 /// renamed, removed or given another meaning, or a kind of a failed run's
 /// error added. A [`StreamReader`] refuses an event it does not know, and
 /// so a kind of error it does not know, and skips a field it does not know.
-pub const STREAM_VERSION: u32 = 23;
+pub const STREAM_VERSION: u32 = 24;
 
 /// One line of the stream: an event, its place in the run's stream, and
 /// when it was written.
@@ -327,11 +327,13 @@ pub enum AppUpdate {
     OperationApplyStart {
         index: (usize, usize),
     },
-    /// One chunk of stdout bytes from the operation, delimited by `\r` or
-    /// `\n` (whichever comes first); the terminator is retained so the
-    /// consumer can render bare-`\r` progress redraws in place. Carries
-    /// raw bytes so ANSI escape sequences survive the wire and the
-    /// consumer can render them via a terminal emulator.
+    /// One chunk of stdout bytes from the operation. A chunk ends at a
+    /// `\r` or a `\n`, whichever comes first, or where a line has neither
+    /// within the most bytes the worker reads into one chunk. The
+    /// terminator is retained so the consumer can render bare-`\r`
+    /// progress redraws in place. Carries raw bytes so ANSI escape
+    /// sequences survive the wire and the consumer can render them via a
+    /// terminal emulator.
     OperationApplyStdout {
         index: (usize, usize),
         #[serde(with = "bytes_base64")]
@@ -343,6 +345,30 @@ pub enum AppUpdate {
         index: (usize, usize),
         #[serde(with = "bytes_base64")]
         stderr: Vec<u8>,
+    },
+    /// The stream takes no more of one of the operation's two outputs as
+    /// it comes: the chunks before this one are that output's start, and
+    /// what they count has reached the bound. The worker reads the output
+    /// on to its end and keeps the last of it. Written once for an output,
+    /// at the first chunk past the bound, so that a watcher is told why
+    /// the output stops.
+    OperationApplyOutputCut {
+        index: (usize, usize),
+        stream: OutputStream,
+    },
+    /// How much of an output the stream does not hold, between the chunks
+    /// before [`OperationApplyOutputCut`](Self::OperationApplyOutputCut)
+    /// and the chunks after this event, which are the output's end.
+    /// Written once the output has ended, after every cut. Both counts are
+    /// zero where the worker kept everything past the cut.
+    OperationApplyOutputLeftOut {
+        index: (usize, usize),
+        stream: OutputStream,
+        /// How many chunks were left out.
+        chunks: u64,
+        /// How many bytes they held, as the stream would have written
+        /// them: after redaction.
+        bytes: u64,
     },
     OperationApplyComplete {
         index: (usize, usize),
@@ -828,6 +854,13 @@ pub struct Covered {
 pub enum Phase {
     Change,
     OnChange,
+}
+
+/// Which of an operation's two outputs an event is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum OutputStream {
+    Stdout,
+    Stderr,
 }
 
 /// Per-internal-op-epoch metadata stored on [`AppView`] in parallel to
@@ -1470,6 +1503,13 @@ impl AppView {
                 index: (e, o),
                 stderr: _,
             } => {
+                self.op_mut(e, o)?;
+            }
+            // What the stream left out of an output is a consumer's to
+            // show where it shows the output, and the view keeps none of
+            // either.
+            OperationApplyOutputCut { index: (e, o), .. }
+            | OperationApplyOutputLeftOut { index: (e, o), .. } => {
                 self.op_mut(e, o)?;
             }
             OperationApplyComplete {
@@ -3998,5 +4038,79 @@ mod tests {
             })
             .unwrap_err();
         assert!(matches!(err, AppViewError::OperationIndexOutOfBounds(5, 5)));
+    }
+
+    /// What a reader makes of an output the stream holds a part of. Each
+    /// of the two events reads from its line as the worker writes it, and
+    /// the fold takes each for an operation it knows, and refuses it for
+    /// one it does not, as it does a chunk.
+    #[test]
+    fn a_reader_takes_the_word_of_a_cut_and_of_what_was_left_out_for_an_operation_it_knows() {
+        let line = |seq: u64, event: &str| {
+            format!(r#"{{"seq":{seq},"at":"2026-12-06T02:36:43.500Z","event":{event}}}"#)
+        };
+        let mut reader = StreamReader::new();
+        let mut read = |line: String| {
+            reader
+                .read(line.as_bytes())
+                .expect("a line the reader takes")
+                .expect("an event")
+                .event
+        };
+        read(line(0, r#"{"StreamVersion":{"version":24}}"#));
+        let cut = read(line(
+            1,
+            r#"{"OperationApplyOutputCut":{"index":[0,0],"stream":"Stdout"}}"#,
+        ));
+        let left_out = read(line(
+            2,
+            r#"{"OperationApplyOutputLeftOut":{"index":[0,0],"stream":"Stderr","chunks":209,"bytes":1712128}}"#,
+        ));
+        assert!(matches!(
+            cut,
+            AppUpdate::OperationApplyOutputCut {
+                index: (0, 0),
+                stream: OutputStream::Stdout
+            }
+        ));
+        assert!(matches!(
+            left_out,
+            AppUpdate::OperationApplyOutputLeftOut {
+                index: (0, 0),
+                stream: OutputStream::Stderr,
+                chunks: 209,
+                bytes: 1_712_128
+            }
+        ));
+
+        let view = app_view_with_two_leaves()
+            .update(AppUpdate::OperationsApplyEpochAdded {
+                epoch_index: 0,
+                resource_epoch: 0,
+                phase: Phase::Change,
+                operations: vec![command_op("op-a")],
+            })
+            .unwrap()
+            .update(cut)
+            .unwrap()
+            .update(left_out)
+            .unwrap();
+        let unknown = |event: AppUpdate| view.clone().update(event).unwrap_err();
+        assert!(matches!(
+            unknown(AppUpdate::OperationApplyOutputCut {
+                index: (0, 1),
+                stream: OutputStream::Stdout
+            }),
+            AppViewError::OperationIndexOutOfBounds(0, 1)
+        ));
+        assert!(matches!(
+            unknown(AppUpdate::OperationApplyOutputLeftOut {
+                index: (5, 5),
+                stream: OutputStream::Stdout,
+                chunks: 0,
+                bytes: 0
+            }),
+            AppViewError::OperationIndexOutOfBounds(5, 5)
+        ));
     }
 }

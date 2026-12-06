@@ -1,0 +1,644 @@
+//! What the stream holds of one of an operation's two outputs, its stdout
+//! or its stderr: a bounded part, with a word of what was left out.
+//!
+//! A run's record is its stream, and a command may print without end. So
+//! each output of each operation has a bound of its own:
+//!
+//! - At most [`OutputBound::chunk`] bytes are read into a chunk. A line
+//!   with no end within that is cut there, so the worker holds a bounded
+//!   part of it. A chunk can be longer: it opens with what the cut before
+//!   it held back, and what is no UTF-8 is written as U+FFFD, three
+//!   bytes for as little as one.
+//! - The first chunks are written as they come, while what they count is
+//!   within [`OutputBound::head`].
+//! - Past that the stream says [`Written::Cut`], once, and takes no chunk
+//!   as it comes. The newest chunks within [`OutputBound::tail`] are kept
+//!   here, and each chunk dropped is counted.
+//! - When the output ends, the stream says what was dropped,
+//!   [`Written::LeftOut`], and then takes the kept chunks: the output's
+//!   end, which is where a failed command says why.
+//!
+//! So the lines the stream holds of one output are at most 4/3 of the
+//! head and the tail together, and two lines more.
+
+use std::collections::VecDeque;
+
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, BufReader};
+
+use lusid_secrets::Redactor;
+
+use crate::ApplyError;
+
+/// What a chunk counts against a bound beside its bytes. A chunk is one
+/// line of the stream, and the line holds more than the chunk: its number,
+/// its time, the event's name and the operation's index, some 100 bytes.
+/// So a great many short chunks count as what they cost, and a line is
+/// never longer than 4/3 of what its chunk counts: the chunk is written
+/// as base64, and the rest of the line is under 4/3 of this, whatever
+/// the numbers in it.
+const CHUNK_CHARGE: usize = 128;
+
+/// The bound on what the stream holds of one output.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct OutputBound {
+    /// The most bytes read into one chunk with no `\r` and no `\n`.
+    pub(crate) chunk: usize,
+
+    /// What the chunks written as they come may count together.
+    pub(crate) head: usize,
+
+    /// What the chunks kept of the output's end may count together.
+    pub(crate) tail: usize,
+}
+
+/// The bound of every run. `lusid-apply/README.md`, "What the stream holds
+/// of an output", says what the numbers were measured against.
+pub(crate) const OUTPUT_BOUND: OutputBound = OutputBound {
+    chunk: 8 * 1024,
+    head: 1024 * 1024,
+    tail: 256 * 1024,
+};
+
+/// One thing the stream is to write of an output, in the order given.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Written {
+    /// One chunk of the output, redacted.
+    Chunk(Vec<u8>),
+
+    /// The stream takes no more of the output as it comes.
+    Cut,
+
+    /// How much of the output the stream does not hold. The chunks after
+    /// it are the output's end.
+    LeftOut { chunks: u64, bytes: u64 },
+}
+
+/// Read one of an operation's pipes to its end, and hand `write` what the
+/// stream is to hold of it, in order. What one call hands over is written
+/// together, with no other line of the stream between: a chunk as it
+/// comes, and the output's end as one block, behind the word of what was
+/// left out. An operation's two outputs end together, and their ends
+/// written a line each in turn would read as the order they were printed
+/// in.
+///
+/// Why bytes and not `lines()`: ANSI escape sequences, such as color and
+/// cursor moves, must reach the consumer as they were printed, so that it
+/// can render them through a terminal emulator.
+///
+/// A chunk ends at a `\r` or a `\n`, whichever comes first, and holds it.
+/// A `\r\n` pair is two chunks, `b"...\r"` then `b"\n"`, which a terminal
+/// emulator draws the same. The `\r` is what lets a progress bar that
+/// redraws its line reach a watcher as it moves.
+///
+/// Each chunk is redacted by itself, as text: a byte that is no UTF-8 is
+/// written as U+FFFD. A chunk cut by length holds back what may be the
+/// start of a secret, see [`cut_by_length`]. A secret that a `\r` or a
+/// `\n` cuts is not redacted.
+///
+/// The pipe is read to its end whatever the bound, so the command never
+/// waits on a pipe nobody reads.
+pub(crate) async fn read_output<R, W>(
+    reader: R,
+    redactor: &Redactor,
+    bound: OutputBound,
+    mut write: W,
+) -> Result<(), ApplyError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncFnMut(Vec<Written>) -> Result<(), ApplyError>,
+{
+    let mut reader = BufReader::new(reader);
+    let mut kept = Kept::new(bound);
+    let mut buf: Vec<u8> = Vec::with_capacity(4096);
+    loop {
+        let end = read_chunk(&mut reader, &mut buf, bound.chunk)
+            .await
+            .map_err(ApplyError::ReadOperationStdio)?;
+        let chunk = match end {
+            ChunkEnd::Output if buf.is_empty() => break,
+            ChunkEnd::Line | ChunkEnd::Output => {
+                let chunk = redactor.redact(&String::from_utf8_lossy(&buf));
+                buf.clear();
+                chunk.into_bytes()
+            }
+            ChunkEnd::Length => cut_by_length(&mut buf, redactor),
+        };
+        if chunk.is_empty() {
+            continue;
+        }
+        if let Some(written) = kept.take(chunk) {
+            write(vec![written]).await?;
+        }
+    }
+    let end = kept.end();
+    if !end.is_empty() {
+        write(end).await?;
+    }
+    Ok(())
+}
+
+/// Where a read of one chunk ended.
+#[derive(Debug, PartialEq, Eq)]
+enum ChunkEnd {
+    /// At a `\r` or a `\n`, which the chunk holds.
+    Line,
+
+    /// At the most bytes a read takes, with no `\r` and no `\n`.
+    Length,
+
+    /// At the output's end. The chunk holds what came before it, which
+    /// may be nothing.
+    Output,
+}
+
+/// Read bytes from `reader` onto the end of `buf` until the first `\r` or
+/// `\n`, which is read too, the output's end, or `most` bytes, whichever
+/// comes first. So `buf` grows by `most` at most, however long a line is.
+async fn read_chunk<R>(reader: &mut R, buf: &mut Vec<u8>, most: usize) -> std::io::Result<ChunkEnd>
+where
+    R: AsyncBufRead + Unpin,
+{
+    let mut room = most;
+    while room > 0 {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            return Ok(ChunkEnd::Output);
+        }
+        let available = &available[..available.len().min(room)];
+        match available.iter().position(|&b| b == b'\r' || b == b'\n') {
+            None => {
+                let n = available.len();
+                buf.extend_from_slice(available);
+                reader.consume(n);
+                room -= n;
+            }
+            Some(i) => {
+                buf.extend_from_slice(&available[..=i]);
+                reader.consume(i + 1);
+                return Ok(ChunkEnd::Line);
+            }
+        }
+    }
+    Ok(ChunkEnd::Length)
+}
+
+/// Take the chunk to write out of `buf`, which was cut by length, and
+/// leave in `buf` what is held back to open the next chunk.
+///
+/// A cut by length falls anywhere. So an unfinished UTF-8 character at
+/// the end is held back, and of the text before it what may be the start
+/// of a secret, or is a secret the cut would hide
+/// ([`Redactor::redact_to_a_cut`]). The next chunk opens with what was
+/// held back, so a secret that lies across the cut is whole there, and
+/// the cut writes no U+FFFD of its own.
+///
+/// What is held back is shorter than twice the longest secret and three
+/// bytes of a character, so `buf` stays under that and one read, however
+/// long the line. Where all of
+/// `buf` is held back, the chunk is empty and the next read goes on from
+/// it.
+//
+// Note(cc): a cut by length may fall inside an escape sequence, whose
+// rest a terminal emulator then draws as text. A line of 8 KiB that
+// holds one is rare, and holding the sequence back needs a parser of
+// every kind of sequence here. The trigger is a real command whose
+// output is drawn wrong.
+fn cut_by_length(buf: &mut Vec<u8>, redactor: &Redactor) -> Vec<u8> {
+    let unfinished = buf.split_off(buf.len() - unfinished_char(buf));
+    let text = String::from_utf8_lossy(buf);
+    let (chunk, held_back) = redactor.redact_to_a_cut(&text);
+    let mut next = held_back.as_bytes().to_vec();
+    next.extend_from_slice(&unfinished);
+    *buf = next;
+    chunk.into_bytes()
+}
+
+/// How many bytes at the end of `bytes` are the start of a UTF-8
+/// character whose rest is not there.
+fn unfinished_char(bytes: &[u8]) -> usize {
+    for back in 1..=bytes.len().min(3) {
+        let byte = bytes[bytes.len() - back];
+        let needs = match byte {
+            0x80..=0xBF => continue,
+            0xC0..=0xDF => 2,
+            0xE0..=0xEF => 3,
+            0xF0..=0xFF => 4,
+            _ => 1,
+        };
+        return if needs > back { back } else { 0 };
+    }
+    0
+}
+
+/// What is kept of one output: how much of the head is left, and the
+/// chunks of its end.
+struct Kept {
+    bound: OutputBound,
+
+    /// What the chunks written as they come may still count.
+    head_left: usize,
+
+    /// Whether a chunk has come that the head had no room for. Every chunk
+    /// from that one on is kept in `tail` or dropped, so that the stream
+    /// holds the output's chunks in the order they came.
+    cut: bool,
+
+    /// The newest chunks past the head, oldest first.
+    tail: VecDeque<Vec<u8>>,
+
+    /// What the chunks of `tail` count together.
+    tail_counts: usize,
+
+    dropped_chunks: u64,
+    dropped_bytes: u64,
+}
+
+impl Kept {
+    fn new(bound: OutputBound) -> Self {
+        Self {
+            bound,
+            head_left: bound.head,
+            cut: false,
+            tail: VecDeque::new(),
+            tail_counts: 0,
+            dropped_chunks: 0,
+            dropped_bytes: 0,
+        }
+    }
+
+    /// Take the next chunk of the output, and return what the stream is to
+    /// write now: the chunk itself while the head has room, and the word
+    /// of the cut at the first chunk it has none for.
+    fn take(&mut self, chunk: Vec<u8>) -> Option<Written> {
+        let counts = chunk.len() + CHUNK_CHARGE;
+        if !self.cut && counts <= self.head_left {
+            self.head_left -= counts;
+            return Some(Written::Chunk(chunk));
+        }
+        let first = !self.cut;
+        self.cut = true;
+        self.tail.push_back(chunk);
+        self.tail_counts += counts;
+        while self.tail_counts > self.bound.tail {
+            let Some(oldest) = self.tail.pop_front() else {
+                break;
+            };
+            self.tail_counts -= oldest.len() + CHUNK_CHARGE;
+            self.dropped_chunks += 1;
+            self.dropped_bytes += oldest.len() as u64;
+        }
+        first.then_some(Written::Cut)
+    }
+
+    /// The output has ended: what the stream is to write of what was kept
+    /// past the head. Nothing, for an output the head held whole.
+    fn end(self) -> Vec<Written> {
+        if !self.cut {
+            return Vec::new();
+        }
+        let left_out = Written::LeftOut {
+            chunks: self.dropped_chunks,
+            bytes: self.dropped_bytes,
+        };
+        std::iter::once(left_out)
+            .chain(self.tail.into_iter().map(Written::Chunk))
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{collections::HashMap, sync::Arc};
+
+    use secrecy::SecretBox;
+
+    use lusid_secrets::Secrets;
+
+    use super::*;
+
+    /// Everything [`read_output`] writes of `input`, in order.
+    async fn written(input: &[u8], redactor: &Redactor, bound: OutputBound) -> Vec<Written> {
+        let mut all = Vec::new();
+        read_output(input, redactor, bound, async |written| {
+            all.extend(written);
+            Ok(())
+        })
+        .await
+        .expect("read the output");
+        all
+    }
+
+    fn chunk(text: &str) -> Written {
+        Written::Chunk(text.as_bytes().to_vec())
+    }
+
+    fn redactor_of(secrets: &[&str]) -> Redactor {
+        let values: HashMap<_, _> = secrets
+            .iter()
+            .enumerate()
+            .map(|(n, secret)| {
+                let secret = Arc::new(SecretBox::new(Box::new((*secret).to_owned())));
+                (format!("secret-{n}"), secret)
+            })
+            .collect();
+        Secrets::from_values(values).redactor()
+    }
+
+    /// A bound under which a chunk of two bytes counts 130, so the head
+    /// has room for two such chunks and the tail for two.
+    const SMALL: OutputBound = OutputBound {
+        chunk: 16,
+        head: 300,
+        tail: 300,
+    };
+
+    #[tokio::test]
+    async fn an_output_within_the_bound_is_written_whole_with_no_word_of_a_cut() {
+        let all = written(b"a\nb\r", &Redactor::empty(), SMALL).await;
+        assert_eq!(all, vec![chunk("a\n"), chunk("b\r")]);
+    }
+
+    #[tokio::test]
+    async fn an_output_past_the_bound_keeps_its_start_and_its_end_and_says_how_much_was_left_out() {
+        let all = written(b"a\nb\nc\nd\ne\nf\n", &Redactor::empty(), SMALL).await;
+        assert_eq!(
+            all,
+            vec![
+                chunk("a\n"),
+                chunk("b\n"),
+                Written::Cut,
+                Written::LeftOut {
+                    chunks: 2,
+                    bytes: 4
+                },
+                chunk("e\n"),
+                chunk("f\n"),
+            ]
+        );
+    }
+
+    /// The stream writes what one call hands over with no other line
+    /// between. A chunk of the start and the word of the cut are each a
+    /// call of their own, as they come, and the output's end is one call:
+    /// the word of what was left out, then every chunk kept.
+    #[tokio::test]
+    async fn the_end_of_a_cut_output_is_handed_over_in_one_call() {
+        let mut calls = Vec::new();
+        read_output(
+            b"a\nb\nc\nd\ne\nf\n".as_slice(),
+            &Redactor::empty(),
+            SMALL,
+            async |written| {
+                calls.push(written);
+                Ok(())
+            },
+        )
+        .await
+        .expect("read the output");
+        assert_eq!(
+            calls,
+            vec![
+                vec![chunk("a\n")],
+                vec![chunk("b\n")],
+                vec![Written::Cut],
+                vec![
+                    Written::LeftOut {
+                        chunks: 2,
+                        bytes: 4
+                    },
+                    chunk("e\n"),
+                    chunk("f\n"),
+                ],
+            ]
+        );
+    }
+
+    /// The word of the cut is written at the first chunk the head has no
+    /// room for, before the stream knows how the output ends. So an output
+    /// whose rest the tail holds whole is cut, and nothing of it left out.
+    #[tokio::test]
+    async fn an_output_whose_end_the_tail_holds_whole_is_cut_with_nothing_left_out() {
+        let all = written(b"a\nb\nc\n", &Redactor::empty(), SMALL).await;
+        assert_eq!(
+            all,
+            vec![
+                chunk("a\n"),
+                chunk("b\n"),
+                Written::Cut,
+                Written::LeftOut {
+                    chunks: 0,
+                    bytes: 0
+                },
+                chunk("c\n"),
+            ]
+        );
+    }
+
+    /// 3,000,000 bytes with no line end, under the bound of every run. A
+    /// chunk of 8,192 bytes counts 8,320, so the head of 1 MiB takes 126
+    /// chunks. 367 chunks come in all, the last of 1,728 bytes, and the
+    /// tail of 256 KiB keeps that one and the 31 before it. So 209 whole
+    /// chunks are left out.
+    #[tokio::test]
+    async fn an_output_with_no_line_end_is_cut_into_chunks_and_bounded_as_any_other() {
+        let input = vec![b'x'; 3_000_000];
+        let all = written(&input, &Redactor::empty(), OUTPUT_BOUND).await;
+
+        let lengths = |written: &[Written]| -> Vec<usize> {
+            written
+                .iter()
+                .map(|written| match written {
+                    Written::Chunk(chunk) => chunk.len(),
+                    other => panic!("{other:?} among the chunks"),
+                })
+                .collect()
+        };
+        assert_eq!(lengths(&all[..126]), vec![8192; 126]);
+        assert_eq!(all[126], Written::Cut);
+        assert_eq!(
+            all[127],
+            Written::LeftOut {
+                chunks: 209,
+                bytes: 1_712_128
+            }
+        );
+        let mut end = vec![8192; 31];
+        end.push(1728);
+        assert_eq!(lengths(&all[128..]), end);
+    }
+
+    /// A line with no end that is a run of one secret, which overlaps
+    /// itself: a secret lies across every place in it. What each cut by
+    /// length holds back stays under twice the secret, so the buffer is
+    /// that and one read, however long the line.
+    #[test]
+    fn what_a_cut_by_length_holds_back_stays_bounded_however_long_the_line() {
+        let redactor = redactor_of(&["xxxxxxxx"]);
+        let mut buf = Vec::new();
+        for _ in 0..100 {
+            buf.extend_from_slice(&[b'x'; 8192]);
+            cut_by_length(&mut buf, &redactor);
+            assert!(buf.len() < 16, "{} bytes held back", buf.len());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_read_of_one_chunk_takes_no_more_than_its_bound_of_a_line_with_no_end() {
+        let input = vec![b'x'; 3_000_000];
+        let mut reader = BufReader::new(input.as_slice());
+        let mut buf = Vec::new();
+        let mut read = 0;
+        loop {
+            buf.clear();
+            let end = read_chunk(&mut reader, &mut buf, OUTPUT_BOUND.chunk)
+                .await
+                .expect("read a chunk");
+            assert!(buf.len() <= 8192, "a buffer of {} bytes", buf.len());
+            read += buf.len();
+            if end == ChunkEnd::Output {
+                break;
+            }
+            assert_eq!(end, ChunkEnd::Length);
+        }
+        assert_eq!(read, 3_000_000);
+    }
+
+    /// The cut by length falls after `supers`, inside the secret. That end
+    /// is held back, and the secret is whole in the next chunk.
+    #[tokio::test]
+    async fn a_secret_that_lies_across_a_cut_by_length_is_redacted() {
+        let redactor = redactor_of(&["supersecretvalue"]);
+        let all = written(b"0123456789supersecretvaluetail", &redactor, SMALL).await;
+        assert_eq!(all, vec![chunk("0123456789"), chunk("<redacted>tail")]);
+    }
+
+    /// A secret of 40 bytes under a chunk of 16: the second read holds
+    /// nothing but the secret's start, so it writes no chunk, and the
+    /// third holds the secret whole.
+    #[tokio::test]
+    async fn a_secret_longer_than_a_chunk_is_redacted() {
+        let secret = "0123456789abcdefghijklmnopqrstuvwxyzABCD";
+        let redactor = redactor_of(&[secret]);
+        let all = written(format!("xy{secret}z").as_bytes(), &redactor, SMALL).await;
+        assert_eq!(all, vec![chunk("xy"), chunk("<redacted>z")]);
+    }
+
+    /// Two secrets, the first of which holds the second: a key's id, and
+    /// the id with its key. The cut by length falls after the id and
+    /// inside the key. Replacing the id there would leave nothing that
+    /// starts the longer secret, and the key would follow in the clear.
+    #[tokio::test]
+    async fn a_secret_that_holds_another_and_lies_across_a_cut_by_length_is_redacted() {
+        let id = "AKIAIOSFODNN7EXAMPLE";
+        let both = format!("{id}:wJalrXUtnFEMIK7MDENGbPxRfiCYKEY");
+        let redactor = redactor_of(&[id, &both]);
+        let all = written(format!("xxxxxx{both}\n").as_bytes(), &redactor, SMALL).await;
+        assert_eq!(all, vec![chunk("xxxxxx"), chunk("<redacted>\n")]);
+    }
+
+    /// The end of `abcdefghij12` may begin `j12zzzzz`, and the cut by
+    /// length falls right after the first. Holding back its last three
+    /// bytes alone would write the first without them.
+    #[tokio::test]
+    async fn a_secret_whose_end_may_begin_another_is_redacted_at_a_cut_by_length() {
+        let redactor = redactor_of(&["abcdefghij12", "j12zzzzz"]);
+        let all = written(b"xxxxabcdefghij12 and more", &redactor, SMALL).await;
+        let text: Vec<u8> = all
+            .into_iter()
+            .flat_map(|written| match written {
+                Written::Chunk(chunk) => chunk,
+                other => panic!("{other:?} in an output within the bound"),
+            })
+            .collect();
+        assert_eq!(String::from_utf8_lossy(&text), "xxxx<redacted> and more");
+    }
+
+    #[tokio::test]
+    async fn what_a_cut_held_back_is_written_where_it_was_no_secret() {
+        let redactor = redactor_of(&["supersecretvalue"]);
+        let all = written(b"0123456789supersonic", &redactor, SMALL).await;
+        assert_eq!(all, vec![chunk("0123456789"), chunk("supersonic")]);
+    }
+
+    /// The cut by length falls between the two bytes of `é`.
+    #[tokio::test]
+    async fn a_character_that_lies_across_a_cut_by_length_is_written_whole() {
+        let all = written("aaaaaaaaaaaaaaaéb".as_bytes(), &Redactor::empty(), SMALL).await;
+        assert_eq!(all, vec![chunk("aaaaaaaaaaaaaaa"), chunk("éb")]);
+    }
+
+    /// Every chunk [`read_chunk`] gives of `input`, with no bound on a
+    /// chunk's length. The output's end gives what came after the last
+    /// terminator as a chunk of its own, and nothing where nothing did.
+    async fn drain_chunks(input: &[u8]) -> Vec<Vec<u8>> {
+        let mut reader = BufReader::new(input);
+        let mut chunks = Vec::new();
+        loop {
+            let mut buf = Vec::new();
+            let end = read_chunk(&mut reader, &mut buf, usize::MAX).await.unwrap();
+            if !buf.is_empty() {
+                chunks.push(buf);
+            }
+            if end == ChunkEnd::Output {
+                break;
+            }
+        }
+        chunks
+    }
+
+    #[tokio::test]
+    async fn read_chunk_splits_on_lf() {
+        let chunks = drain_chunks(b"hello\nworld\n").await;
+        assert_eq!(chunks, vec![b"hello\n".to_vec(), b"world\n".to_vec()]);
+    }
+
+    #[tokio::test]
+    async fn read_chunk_splits_on_bare_cr() {
+        let chunks = drain_chunks(b"hello\rworld\r").await;
+        assert_eq!(chunks, vec![b"hello\r".to_vec(), b"world\r".to_vec()]);
+    }
+
+    #[tokio::test]
+    async fn read_chunk_treats_crlf_as_two_chunks() {
+        // CR and LF are independent delimiters; CRLF input ships as
+        // `b"...\r"` then `b"\n"`. vt100 on the consumer reconstructs
+        // identical screen state.
+        let chunks = drain_chunks(b"hello\r\nworld\r\n").await;
+        assert_eq!(
+            chunks,
+            vec![
+                b"hello\r".to_vec(),
+                b"\n".to_vec(),
+                b"world\r".to_vec(),
+                b"\n".to_vec(),
+            ],
+        );
+    }
+
+    #[tokio::test]
+    async fn read_chunk_mixed_delimiters() {
+        let chunks = drain_chunks(b"a\rb\nc\r\nd").await;
+        assert_eq!(
+            chunks,
+            vec![
+                b"a\r".to_vec(),
+                b"b\n".to_vec(),
+                b"c\r".to_vec(),
+                b"\n".to_vec(),
+                b"d".to_vec(),
+            ],
+        );
+    }
+
+    #[tokio::test]
+    async fn read_chunk_eof_tail_without_terminator() {
+        let chunks = drain_chunks(b"hello").await;
+        assert_eq!(chunks, vec![b"hello".to_vec()]);
+    }
+
+    #[tokio::test]
+    async fn read_chunk_empty_input_yields_no_chunks() {
+        let chunks = drain_chunks(b"").await;
+        assert!(chunks.is_empty());
+    }
+}

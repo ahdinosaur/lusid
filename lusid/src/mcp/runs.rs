@@ -27,8 +27,8 @@ use thiserror::Error;
 use tokio::io::AsyncWrite;
 
 use lusid_apply_stdio::{
-    AppUpdate, Difference, EpochAsk, ListedRun, Phase, RunEnding, RunErrorKind, RunName, Sequenced,
-    Unapproved,
+    AppUpdate, Difference, EpochAsk, ListedRun, OutputStream, Phase, RunEnding, RunErrorKind,
+    RunName, Sequenced, Unapproved,
 };
 use lusid_plan::{PlanPath, SelectionName};
 use lusid_render::{DiffOptions, Render, render_change};
@@ -430,22 +430,100 @@ enum EventEntry {
 }
 
 /// How much an operation printed on one of its two streams, as the record
-/// holds it.
+/// holds it, and what the record says it does not hold.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
 struct Printed {
     /// How many chunks: an operation's output is cut at each newline and
-    /// each carriage return.
+    /// each carriage return, and where a line is longer than a chunk may
+    /// be.
     chunks: usize,
 
     /// How many bytes they hold together.
     bytes: usize,
+
+    /// Whether the stream said, among these lines, that it takes no more
+    /// of the output as it comes: the output is past what the stream
+    /// holds of one, and only its end is still to come.
+    cut: bool,
+
+    /// How much of the output the stream said it left out, among these
+    /// lines. The chunks after that word are the output's end.
+    left_out: Option<LeftOut>,
+}
+
+/// How much of an output the stream does not hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+struct LeftOut {
+    chunks: u64,
+    bytes: u64,
+}
+
+/// What one line of the record says of an operation's output.
+#[derive(Clone, Copy)]
+enum Said {
+    /// A chunk of this many bytes.
+    Chunk(usize),
+    Cut,
+    LeftOut(LeftOut),
 }
 
 impl Printed {
-    /// Count one more chunk, of `bytes` bytes.
-    fn one_more(&mut self, bytes: usize) {
-        self.chunks += 1;
-        self.bytes += bytes;
+    /// Count what one more line says of the output.
+    fn take(&mut self, said: Said) {
+        match said {
+            Said::Chunk(bytes) => {
+                self.chunks += 1;
+                self.bytes += bytes;
+            }
+            Said::Cut => self.cut = true,
+            Said::LeftOut(left_out) => self.left_out = Some(left_out),
+        }
+    }
+}
+
+/// The entry of one line that says something of an operation's output:
+/// what the line says, counted on the output it is about.
+fn output_entry(seq: u64, index: (usize, usize), stream: OutputStream, said: Said) -> EventEntry {
+    let (mut stdout, mut stderr) = (Printed::default(), Printed::default());
+    match stream {
+        OutputStream::Stdout => stdout.take(said),
+        OutputStream::Stderr => stderr.take(said),
+    }
+    EventEntry::OperationOutput {
+        through: seq,
+        operation: operation_name(index),
+        stdout,
+        stderr,
+    }
+}
+
+/// What `event` says of an operation's output, with the operation and
+/// which of its two outputs, where it is one of the events that say
+/// something of one. [`Events`] reads it to count a line into the entry
+/// of the lines before it, and [`event_entry`] makes the entry of each
+/// such event, so a new one gets its arm in both.
+fn said_of_output(event: &AppUpdate) -> Option<((usize, usize), OutputStream, Said)> {
+    match event {
+        AppUpdate::OperationApplyStdout { index, stdout } => {
+            Some((*index, OutputStream::Stdout, Said::Chunk(stdout.len())))
+        }
+        AppUpdate::OperationApplyStderr { index, stderr } => {
+            Some((*index, OutputStream::Stderr, Said::Chunk(stderr.len())))
+        }
+        AppUpdate::OperationApplyOutputCut { index, stream } => Some((*index, *stream, Said::Cut)),
+        AppUpdate::OperationApplyOutputLeftOut {
+            index,
+            stream,
+            chunks,
+            bytes,
+        } => {
+            let left_out = LeftOut {
+                chunks: *chunks,
+                bytes: *bytes,
+            };
+            Some((*index, *stream, Said::LeftOut(left_out)))
+        }
+        _ => None,
     }
 }
 
@@ -535,25 +613,20 @@ fn event_entry(seq: u64, event: AppUpdate, shortened: &mut Vec<Shortened>) -> Ev
             operation: operation_name(index),
         },
         AppUpdate::OperationApplyStdout { index, stdout } => {
-            let mut printed = Printed::default();
-            printed.one_more(stdout.len());
-            EventEntry::OperationOutput {
-                through: seq,
-                operation: operation_name(index),
-                stdout: printed,
-                stderr: Printed::default(),
-            }
+            output_entry(seq, index, OutputStream::Stdout, Said::Chunk(stdout.len()))
         }
         AppUpdate::OperationApplyStderr { index, stderr } => {
-            let mut printed = Printed::default();
-            printed.one_more(stderr.len());
-            EventEntry::OperationOutput {
-                through: seq,
-                operation: operation_name(index),
-                stdout: Printed::default(),
-                stderr: printed,
-            }
+            output_entry(seq, index, OutputStream::Stderr, Said::Chunk(stderr.len()))
         }
+        AppUpdate::OperationApplyOutputCut { index, stream } => {
+            output_entry(seq, index, stream, Said::Cut)
+        }
+        AppUpdate::OperationApplyOutputLeftOut {
+            index,
+            stream,
+            chunks,
+            bytes,
+        } => output_entry(seq, index, stream, Said::LeftOut(LeftOut { chunks, bytes })),
         AppUpdate::OperationApplyComplete { index, error } => EventEntry::OperationApplyComplete {
             operation: operation_name(index),
             error: error.map(|error| shorten("error", &error, shortened)),
@@ -716,18 +789,12 @@ impl Events {
             // before the cursor.
             return;
         }
-        let output = match &event {
-            AppUpdate::OperationApplyStdout { index, stdout } => Some((*index, true, stdout.len())),
-            AppUpdate::OperationApplyStderr { index, stderr } => {
-                Some((*index, false, stderr.len()))
-            }
-            _ => None,
-        };
-        if let Some((index, is_stdout, bytes)) = output
+        let output = said_of_output(&event);
+        if let Some((index, stream, said)) = output
             && let Some((open, is_kept)) = self.open
             && open == index
         {
-            // One more chunk of the operation the last entry counts.
+            // One more line of the operation the last entry counts.
             if is_kept
                 && let Some(Entry {
                     event:
@@ -741,8 +808,10 @@ impl Events {
                 }) = self.kept.last_mut()
             {
                 *through = seq;
-                let printed = if is_stdout { stdout } else { stderr };
-                printed.one_more(bytes);
+                match stream {
+                    OutputStream::Stdout => stdout.take(said),
+                    OutputStream::Stderr => stderr.take(said),
+                }
             }
             return;
         }
@@ -984,8 +1053,8 @@ mod tests {
                         "event": "OperationOutput",
                         "through": 4,
                         "operation": "0.0",
-                        "stdout": { "chunks": 2, "bytes": 12 },
-                        "stderr": { "chunks": 1, "bytes": 5 },
+                        "stdout": { "chunks": 2, "bytes": 12, "cut": false, "left_out": null },
+                        "stderr": { "chunks": 1, "bytes": 5, "cut": false, "left_out": null },
                     })
                 ),
                 entry(
@@ -1002,7 +1071,7 @@ mod tests {
                         "event": "OperationOutput",
                         "through": 7,
                         "operation": "0.1",
-                        "stdout": { "chunks": 1, "bytes": 6 },
+                        "stdout": { "chunks": 1, "bytes": 6, "cut": false, "left_out": null },
                         "stderr": none,
                     })
                 ),
@@ -1053,8 +1122,8 @@ mod tests {
                 "event": "OperationOutput",
                 "through": 4,
                 "operation": "0.0",
-                "stdout": { "chunks": 1, "bytes": 8 },
-                "stderr": { "chunks": 1, "bytes": 5 },
+                "stdout": { "chunks": 1, "bytes": 8, "cut": false, "left_out": null },
+                "stderr": { "chunks": 1, "bytes": 5, "cut": false, "left_out": null },
                 "shortened": [],
             })
         );
@@ -1102,10 +1171,85 @@ mod tests {
         assert_eq!(the_rest["events"][0]["event"], "OperationOutput");
         assert_eq!(
             the_rest["events"][0]["stdout"],
-            json!({ "chunks": 1, "bytes": 8 })
+            json!({ "chunks": 1, "bytes": 8, "cut": false, "left_out": null })
         );
         assert_eq!(the_rest["next"], 10);
         assert_eq!(the_rest["ended"]["how"], "failed");
+    }
+
+    /// The stream holds the start and the end of an output past its bound,
+    /// and says so in two events between them. The entry counts the chunks
+    /// the record holds, and says of each output whether the stream cut it
+    /// and how much it left out. A result that opens at either word still
+    /// has it in one entry.
+    #[test]
+    fn an_entry_says_that_the_stream_cut_an_output_and_how_much_it_left_out() {
+        let stdout = |text: &str| AppUpdate::OperationApplyStdout {
+            index: (0, 0),
+            stdout: text.as_bytes().to_vec(),
+        };
+        let events = vec![
+            AppUpdate::StreamVersion { version: 24 },
+            AppUpdate::OperationApplyStart { index: (0, 0) },
+            stdout("first\n"),
+            AppUpdate::OperationApplyOutputCut {
+                index: (0, 0),
+                stream: OutputStream::Stdout,
+            },
+            AppUpdate::OperationApplyOutputLeftOut {
+                index: (0, 0),
+                stream: OutputStream::Stdout,
+                chunks: 90_152,
+                bytes: 538_805,
+            },
+            stdout("last\n"),
+            AppUpdate::OperationApplyComplete {
+                index: (0, 0),
+                error: None,
+            },
+        ];
+
+        let whole = read(&events, 0).expect("a result");
+        let from_the_cut = read(&events, 3).expect("a result");
+        let from_what_was_left_out = read(&events, 4).expect("a result");
+
+        let output = &whole["events"][2];
+        assert_eq!(output["event"], "OperationOutput");
+        assert_eq!((&output["seq"], &output["through"]), (&json!(2), &json!(5)));
+        assert_eq!(
+            output["stdout"],
+            json!({
+                "chunks": 2,
+                "bytes": 11,
+                "cut": true,
+                "left_out": { "chunks": 90_152, "bytes": 538_805 },
+            })
+        );
+        assert_eq!(
+            output["stderr"],
+            json!({ "chunks": 0, "bytes": 0, "cut": false, "left_out": null })
+        );
+        assert_eq!(whole["events"][3]["event"], "OperationApplyComplete");
+
+        assert_eq!(from_the_cut["events"][0]["seq"], 3);
+        assert_eq!(
+            from_the_cut["events"][0]["stdout"],
+            json!({
+                "chunks": 1,
+                "bytes": 5,
+                "cut": true,
+                "left_out": { "chunks": 90_152, "bytes": 538_805 },
+            })
+        );
+        assert_eq!(
+            from_what_was_left_out["events"][0]["stdout"],
+            json!({
+                "chunks": 1,
+                "bytes": 5,
+                "cut": false,
+                "left_out": { "chunks": 90_152, "bytes": 538_805 },
+            })
+        );
     }
 
     #[test]

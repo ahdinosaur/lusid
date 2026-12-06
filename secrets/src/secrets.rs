@@ -35,7 +35,9 @@ impl Secrets {
         Self::default()
     }
 
-    pub(crate) fn from_values(values: HashMap<String, Secret>) -> Self {
+    /// A bundle of plaintexts a caller holds already, each under its
+    /// name.
+    pub fn from_values(values: HashMap<String, Secret>) -> Self {
         Self { values }
     }
 

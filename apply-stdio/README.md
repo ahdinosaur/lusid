@@ -39,7 +39,7 @@ The examples below show the `event` alone.
 The first line of every stream is the version:
 
 ```json
-{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":23}}}
+{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":24}}}
 ```
 
 `version` is [`STREAM_VERSION`](src/lib.rs), a whole number. It goes up by
@@ -87,7 +87,7 @@ record's first line, the version, and then the line whose `seq` is the
 point and every line after it:
 
 ```json
-{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":23}}}
+{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":24}}}
 {"seq":7,"at":"2026-12-06T02:36:43.151Z","event":{"ResourceStatesNodeStart":{"atom":"apt:curl"}}}
 {"seq":8,"at":"2026-12-06T02:36:43.160Z","event":{"ResourceStatesNodeComplete":{"atom":"apt:curl","state":"..."}}}
 ```
@@ -326,6 +326,30 @@ Outline:
       with merged change ops, then per-op
       `OperationApplyStart` / `OperationApplyStdout` / `OperationApplyStderr` /
       `OperationApplyComplete` events.
+
+      The stream holds a bounded part of each of an operation's two
+      outputs. Where one prints past the bound, two events say so, each
+      with the operation's `index` and the output as `stream`, `Stdout` or
+      `Stderr`:
+
+      ```json
+      {"OperationApplyOutputCut":{"index":[0,0],"stream":"Stdout"}}
+      {"OperationApplyOutputLeftOut":{"index":[0,0],"stream":"Stdout","chunks":90152,"bytes":538805}}
+      ```
+
+      - `OperationApplyOutputCut` comes once, after the chunks of the
+        output's start: the stream takes no more of that output as it
+        comes.
+      - `OperationApplyOutputLeftOut` comes when the output has ended,
+        with how many chunks the stream does not hold and how many bytes
+        they held. The chunks of that output after it are the output's
+        end, and no other line stands between it and them. Both counts are
+        0 where nothing was left out.
+      - A reader shows an output as cut from these two alone. The fold
+        holds each to an operation it knows, and keeps nothing of them.
+
+      [`lusid-apply`](../lusid-apply/README.md#what-the-stream-holds-of-an-output)
+      has the bound and its numbers.
 
    f. **On-change phase**: same shape with `phase: OnChange`, carrying the
       `on_change` handlers for any plan-item branch whose latest atom landed

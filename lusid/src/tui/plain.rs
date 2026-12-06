@@ -13,7 +13,7 @@ use std::pin::Pin;
 
 use lusid_apply_stdio::{
     Answer, AppUpdate, AppView, ChangeKind, ChangeSet, Covered, FiredHandler, LeafState, ListedRun,
-    Phase, RunEnding, RunErrorKind, RunKind, StreamError, StreamReader,
+    OutputStream, Phase, RunEnding, RunErrorKind, RunKind, StreamError, StreamReader,
 };
 use lusid_plan::SelectionName;
 use lusid_render::Render;
@@ -288,6 +288,19 @@ pub(crate) fn digest(update: &AppUpdate, app: &AppView) -> Option<String> {
             index: (e, o),
             stderr,
         } => Some(format!("[op {e}.{o} err] {}", scrub_for_log(stderr))),
+        AppUpdate::OperationApplyOutputCut {
+            index: (e, o),
+            stream,
+        } => Some(format!("[op {e}.{o} cut] {}", output_cut_words(*stream))),
+        AppUpdate::OperationApplyOutputLeftOut {
+            index: (e, o),
+            stream,
+            chunks,
+            bytes,
+        } => Some(format!(
+            "[op {e}.{o} left out] {}",
+            output_left_out_words(*stream, *chunks, *bytes)
+        )),
         AppUpdate::OperationApplyComplete {
             index: (e, o),
             error,
@@ -647,6 +660,35 @@ fn cut_stream_line(
     let refusal = stream_end.as_ref().err()?;
     let end_not_reported = matches!(outcome, Err(TuiError::Worker(WorkerFailure::NoStatus)));
     (!end_not_reported).then(|| refusal_line(refusal))
+}
+
+/// The name of one of an operation's two outputs, as a person reads it.
+fn output_name(stream: OutputStream) -> &'static str {
+    match stream {
+        OutputStream::Stdout => "stdout",
+        OutputStream::Stderr => "stderr",
+    }
+}
+
+/// What lusid says where the stream takes no more of an output as it
+/// comes ([`AppUpdate::OperationApplyOutputCut`]), in the plain log and
+/// in the TUI's pane of the operation.
+pub(crate) fn output_cut_words(stream: OutputStream) -> String {
+    format!(
+        "{} past here is left out, but for its end, which comes when the operation ends",
+        output_name(stream)
+    )
+}
+
+/// What lusid says of how much of an output the stream left out
+/// ([`AppUpdate::OperationApplyOutputLeftOut`]), ahead of the output's
+/// end.
+pub(crate) fn output_left_out_words(stream: OutputStream, chunks: u64, bytes: u64) -> String {
+    let name = output_name(stream);
+    if chunks == 0 {
+        return format!("nothing of {name} was left out, and its end follows");
+    }
+    format!("{bytes} byte(s) of {name} were left out, in {chunks} chunk(s), and its end follows")
 }
 
 /// Maximum length of an operation-output line in the plain-mode digest.
@@ -1512,6 +1554,41 @@ mod tests {
         assert_eq!(
             refusal_line(&StreamError::UnknownVersion { read: 2, known: 1 }),
             "run failed: the worker's stream is version 2, and this lusid reads version 1",
+        );
+    }
+
+    /// The log shows an output's chunks as they come, so it says where
+    /// the stream takes no more of them, and how much it left out before
+    /// the output's end.
+    #[test]
+    fn digest_says_where_an_output_is_cut_and_how_much_of_it_was_left_out() {
+        let line = |update: AppUpdate| digest(&update, &AppView::default()).unwrap();
+        assert_eq!(
+            line(AppUpdate::OperationApplyOutputCut {
+                index: (0, 1),
+                stream: OutputStream::Stdout,
+            }),
+            "[op 0.1 cut] stdout past here is left out, but for its end, which comes when the \
+             operation ends"
+        );
+        assert_eq!(
+            line(AppUpdate::OperationApplyOutputLeftOut {
+                index: (0, 1),
+                stream: OutputStream::Stderr,
+                chunks: 90_152,
+                bytes: 538_805,
+            }),
+            "[op 0.1 left out] 538805 byte(s) of stderr were left out, in 90152 chunk(s), and \
+             its end follows"
+        );
+        assert_eq!(
+            line(AppUpdate::OperationApplyOutputLeftOut {
+                index: (0, 1),
+                stream: OutputStream::Stdout,
+                chunks: 0,
+                bytes: 0,
+            }),
+            "[op 0.1 left out] nothing of stdout was left out, and its end follows"
         );
     }
 

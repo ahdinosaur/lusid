@@ -933,8 +933,8 @@ It sets `readOnlyHint` to `false` and leaves `destructiveHint` unset, as `plan_t
       "operation": "1.0",
       "seq": 22,
       "shortened": [],
-      "stderr": { "bytes": 0, "chunks": 0 },
-      "stdout": { "bytes": 15, "chunks": 2 },
+      "stderr": { "bytes": 0, "chunks": 0, "cut": false, "left_out": null },
+      "stdout": { "bytes": 15, "chunks": 2, "cut": false, "left_out": null },
       "through": 23
     },
     {
@@ -976,7 +976,7 @@ It sets `readOnlyHint` to `false` and leaves `destructiveHint` unset, as `plan_t
   | `OperationsNode` | The `atom`, and how many operations its change takes, `operations_total`. |
   | `OperationsApplyEpochAdded` | The resource `epoch`, counted from `1`, where the plain log's `[epoch]` line gives it from `0`, the `phase`, `change` or `on-change`, and the `operations` it runs, a line for each: its name, then the operation as lusid shows it to a person. |
   | `OperationApplyStart`, `OperationApplyComplete` | The `operation`, and for the second its `error`, `null` where it succeeded. |
-  | `OperationOutput` | What an operation printed: see below. |
+  | `OperationOutput` | What an operation printed, and what the stream left out of it: see below. |
   | `ResourceApplyFailed` | The `atom` an operation failed for, and the `error`. |
   | `EpochReady` | The `epoch`, counted from `1`, which `ask` it is, and how many atoms the epoch holds, `atoms_total`, how many of them would change, `atoms_changed`, and how many handlers a yes would approve, `handlers_total`. A run under `--yes` writes the event too, and answers it itself. |
   | `ChangeSet` | A preview's change set: its `digest`, its `counts` and its `selection`, as `plan_preview` has them. The entries of a past preview's change set are in no result. |
@@ -988,6 +988,7 @@ It sets `readOnlyHint` to `false` and leaves `destructiveHint` unset, as `plan_t
   - An operation is named under `operation` as the [plain log](#output) names it, `0.1`: its epoch of operations, then its place in it.
   - `shortened` says which text of the entry was cut: see [A bounded result](#a-bounded-result).
 - **No result holds what an operation printed.** A record holds an operation's output with the run's secrets redacted, and that redaction is not whole: [the secrets guide](../guides/secrets.md#where-plaintext-lives) says what it misses. A credential lusid does not manage is never redacted. So the tool returns none of the output. An `OperationOutput` entry stands for each chunk an operation printed from its `seq` through its `through`, and counts them: how many `chunks` and how many `bytes` on `stdout`, and on `stderr`. A result that opens in the middle of an operation's output counts from its cursor. `runs <machine> <run>` shows a person the output.
+  - The entry stands for the stream's two words of [what it left out of an output](#the-record-of-a-run) too, `OperationApplyOutputCut` and `OperationApplyOutputLeftOut`, which have no entry of their own. `cut` is `true` where the stream said, among the entry's lines, that it takes no more of that output until the operation ends. `left_out` is `null`, or how many `chunks` and `bytes` the stream said it left out. The `chunks` and `bytes` beside them count what the record holds.
 - **What a result may still hold of a secret** is what the rest of the stream holds: a file's diff, a command's text and an error's message, which can hold what a command lusid itself ran wrote on its stderr. A file whose contents are a secret is shown by its length and its hash, as in `plan_preview`.
 
 The tool reads the record as [`runs <machine> <run> --json --from`](#runs-machine) passes it on, and refuses what that refuses. Each is a tool error:
@@ -1166,6 +1167,13 @@ An operation is named by its epoch and its place in it, as `op 0.1`, and an epoc
 
 A run of [a part of the plan](#selecting-a-part-of-a-plan) has a `[selection]` line before its first probe, which names the selection and counts what it covers.
 
+An operation's output is a line for each chunk, `[op 0.1]` for its stdout and `[op 0.1 err]` for its stderr. The stream holds [a bounded part of an output](#the-record-of-a-run), and of one that printed more the log says where it stops and how much was left out before its end, as the TUI does in the operation's pane:
+
+```
+[op 0.1 cut] stdout past here is left out, but for its end, which comes when the operation ends
+[op 0.1 left out] 538805 byte(s) of stdout were left out, in 90152 chunk(s), and its end follows
+```
+
 The plain log ends with one line that starts with `run `, which says how the run ended.
 
 ### The record of a run
@@ -1181,6 +1189,7 @@ The worker keeps the stream of every `apply` and `preview`, and of every parse a
 - A set `XDG_STATE_HOME` moves the first and the last to `$XDG_STATE_HOME/lusid/runs`. An empty one counts as not set, and one that is no absolute path fails the run, naming the variable.
 - A record is named for its run: `20261206-023643-123-apply.jsonl` is an apply that began at 02:36:43 UTC on 6 December 2026. The names sort as the runs began. A record named ahead of the machine's clock holds every later name ahead of it until the clock passes it: remove every record named ahead to mend it sooner.
 - The newest 100 applies are kept, the newest 100 previews and the newest 100 parses. A run drops the oldest of its own kind beyond that, so no preview drops an apply's record. The record of a run in flight is never dropped.
+- A record holds a bounded part of what each operation printed, on its stdout and on its stderr apart. The first of an output is kept as it comes, up to 1 MiB counted with 128 bytes more for each chunk, which is a line or 8 KiB of one. Of an output that prints more, the record says where it stops, `OperationApplyOutputCut`, and holds the end: the last 256 KiB, counted the same way, behind `OperationApplyOutputLeftOut`, which says how many chunks and bytes are in no record. The bytes are counted as a record would hold them, so what is no UTF-8 counts as the U+FFFD it is written as, three bytes for as little as one. The end is written when the operation's output ends. [`lusid-apply`](../../lusid-apply/README.md#what-the-stream-holds-of-an-output) has the rest.
 - Only the user the worker ran as can read a record. It holds each change in full, and what it may hold of a secret is in [the secrets guide](../guides/secrets.md#where-plaintext-lives).
 - A run whose record cannot be kept fails before it reads the plan, and exits `2`. The error names the directory, the record whose name stands in the way of the run's, or the variable of the environment at fault.
 - Where a write to a record fails mid-run, the record ends there and holds no final event, and the run ends as one whose record cannot be kept.
@@ -1204,7 +1213,7 @@ Stdout is then the stream of the `lusid-apply` worker: one JSON object per line,
 Four lines of one run's sixteen:
 
 ```json
-{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":23}}}
+{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":24}}}
 {"seq":1,"at":"2026-12-06T02:36:43.123Z","event":{"RunStarted":{"run":"20261206-023643-123-apply","kind":"Apply","plan":"plans/web.lusid","selection":[],"change_set":null}}}
 {"seq":3,"at":"2026-12-06T02:36:43.151Z","event":{"ResourcesStart":{}}}
 {"seq":15,"at":"2026-12-06T02:36:44.902Z","event":{"RunEnded":{"Succeeded":{"had_changes":true}}}}

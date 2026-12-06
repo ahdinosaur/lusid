@@ -94,7 +94,7 @@ fn event_name(line: &Value) -> &str {
 /// and none twice: each entry stands for the line of its `seq`, under that
 /// line's own event name and time, but an `OperationOutput`, which stands
 /// for each chunk an operation printed from its `seq` through its
-/// `through`.
+/// `through`, and for each word of what the stream left out of them.
 fn assert_stand_for(entries: &[&Value], lines: &[Value]) {
     let mut at = 0;
     for entry in entries {
@@ -110,7 +110,10 @@ fn assert_stand_for(entries: &[&Value], lines: &[Value]) {
                 assert!(
                     matches!(
                         event_name(line),
-                        "OperationApplyStdout" | "OperationApplyStderr"
+                        "OperationApplyStdout"
+                            | "OperationApplyStderr"
+                            | "OperationApplyOutputCut"
+                            | "OperationApplyOutputLeftOut"
                     ),
                     "{entry} stands for {line}"
                 );
@@ -396,8 +399,14 @@ fn no_result_of_the_events_tool_holds_a_staged_secret_that_an_operation_printed_
         .filter(|entry| entry["event"] == "OperationOutput")
         .collect();
     assert_eq!(output.len(), 1, "one operation printed: {output:?}");
-    assert_eq!(output[0]["stdout"], json!({ "chunks": 2, "bytes": 45 }));
-    assert_eq!(output[0]["stderr"], json!({ "chunks": 0, "bytes": 0 }));
+    assert_eq!(
+        output[0]["stdout"],
+        json!({ "chunks": 2, "bytes": 45, "cut": false, "left_out": null })
+    );
+    assert_eq!(
+        output[0]["stderr"],
+        json!({ "chunks": 0, "bytes": 0, "cut": false, "left_out": null })
+    );
 }
 
 #[test]

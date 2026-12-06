@@ -65,9 +65,9 @@ use std::sync::atomic::Ordering;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use lusid_apply_stdio::{
     AckAction, Answer, AppUpdate, AppView, AppViewError, AskAnswer, AtomAnswer, ChangeSet,
-    ChangeSetDiff, Differs, EpochAsk, EpochSummary, FiredHandler, LeafState, OperationView, Phase,
-    ResourcesNode, RunEnding, RunError, RunErrorKind, RunKind, StreamError, StreamReader,
-    Unapproved,
+    ChangeSetDiff, Differs, EpochAsk, EpochSummary, FiredHandler, LeafState, OperationView,
+    OutputStream, Phase, ResourcesNode, RunEnding, RunError, RunErrorKind, RunKind, StreamError,
+    StreamReader, Unapproved,
 };
 use lusid_cmd::CommandError;
 use lusid_plan::{PlanMeta, PlanNodeId, PlanPath, SelectionName};
@@ -979,6 +979,20 @@ impl TuiApp {
                 self.feed_op_terminal(*index, stderr, OutputStream::Stderr);
                 self.last_activity_op = Some(*index);
             }
+            AppUpdate::OperationApplyOutputCut { index, stream } => {
+                self.say_in_op_terminal(*index, &plain::output_cut_words(*stream));
+                self.last_activity_op = Some(*index);
+            }
+            AppUpdate::OperationApplyOutputLeftOut {
+                index,
+                stream,
+                chunks,
+                bytes,
+            } => {
+                let words = plain::output_left_out_words(*stream, *chunks, *bytes);
+                self.say_in_op_terminal(*index, &words);
+                self.last_activity_op = Some(*index);
+            }
             AppUpdate::OperationApplyComplete { index, .. } => {
                 self.last_activity_op = Some(*index);
             }
@@ -1098,6 +1112,8 @@ impl TuiApp {
             AppUpdate::OperationApplyStart { index }
             | AppUpdate::OperationApplyStdout { index, .. }
             | AppUpdate::OperationApplyStderr { index, .. }
+            | AppUpdate::OperationApplyOutputCut { index, .. }
+            | AppUpdate::OperationApplyOutputLeftOut { index, .. }
             | AppUpdate::OperationApplyComplete { index, .. } => {
                 Some(view.operation_epoch_meta(index.0)?.resource_epoch)
             }
@@ -1126,13 +1142,39 @@ impl TuiApp {
         }
     }
 
+    /// The terminal of the operation at `index`, made at the first thing
+    /// written to it.
+    fn op_terminal(&mut self, index: (usize, usize)) -> &mut vt100::Parser {
+        self.op_terminals.entry(index).or_insert_with(|| {
+            vt100::Parser::new(
+                OP_TERM_INITIAL_ROWS,
+                OP_TERM_INITIAL_COLS,
+                OP_TERM_SCROLLBACK,
+            )
+        })
+    }
+
+    /// Write a line of lusid's own into an operation's terminal, where
+    /// the stream says something of the output that is no part of it. The
+    /// line stands by itself, dim and in brackets: it starts a new line
+    /// where the output left the cursor in the middle of one, and takes
+    /// the place of a line the output was redrawing.
+    fn say_in_op_terminal(&mut self, index: (usize, usize), words: &str) {
+        let parser = self.op_terminal(index);
+        if parser.screen().cursor_position().1 != 0 {
+            parser.process(b"\r\n");
+        }
+        parser.process(format!("\x1b[2K\x1b[2m[lusid: {words}]\x1b[0m\r\n").as_bytes());
+    }
+
     /// Append one chunk of operation output into the per-op terminal
-    /// emulator. Creates the parser on first call.
+    /// emulator.
     ///
     /// Chunks ship from the producer with their original terminator
     /// retained: `\r\n`, `\r` alone (a progress-bar redraw), `\n` alone,
-    /// or none (the final EOF tail). The match splits the body from the
-    /// trailing terminator so we can decide what to feed vt100:
+    /// or none (the output's last chunk, or one cut by length). The match
+    /// splits the body from the trailing terminator so we can decide what
+    /// to feed vt100:
     ///
     /// - `\r\n` or `\r` alone: pass through as-is. Bare `\r` resets the
     ///   cursor column without advancing the row, so the next chunk
@@ -1141,7 +1183,7 @@ impl TuiApp {
     ///   by a PTY, so programs emit `\n` without the kernel's tty-layer
     ///   CR translation; feeding bare `\n` to vt100 yields the
     ///   LF-without-CR staircase effect.
-    /// - no terminator (EOF tail): feed body only.
+    /// - no terminator: feed body only.
     ///
     /// `stream` distinguishes stdout from stderr so stderr lines render
     /// in red - matching the prior plain-text section's colour treatment
@@ -1149,13 +1191,7 @@ impl TuiApp {
     /// The SGR reset (`\x1b[0m`) follows the body so any leftover styling
     /// does not bleed past the terminator.
     fn feed_op_terminal(&mut self, index: (usize, usize), chunk: &[u8], stream: OutputStream) {
-        let parser = self.op_terminals.entry(index).or_insert_with(|| {
-            vt100::Parser::new(
-                OP_TERM_INITIAL_ROWS,
-                OP_TERM_INITIAL_COLS,
-                OP_TERM_SCROLLBACK,
-            )
-        });
+        let parser = self.op_terminal(index);
         let (body, terminator): (&[u8], &[u8]) = match chunk {
             [body @ .., b'\r', b'\n'] => (body, b"\r\n"),
             [body @ .., b'\r'] => (body, b"\r"),
@@ -2818,15 +2854,6 @@ const OP_TERM_INITIAL_COLS: u16 = 100;
 /// `op_terminals` map grows with the number of distinct ops in an apply and
 /// does not evict; budget around 600 KiB per op for sizing decisions.
 const OP_TERM_SCROLLBACK: usize = 200;
-
-/// Which child pipe an event came from. Used by `feed_op_terminal` to
-/// distinguish stderr in the terminal pane (rendered red) from stdout
-/// (rendered with whatever attributes the program itself set).
-#[derive(Debug, Clone, Copy)]
-enum OutputStream {
-    Stdout,
-    Stderr,
-}
 
 fn build_visible_rows(view: &AppView, state: &TreePageState) -> Vec<TreeRow> {
     let mut out = Vec::new();
@@ -6740,6 +6767,59 @@ mod tests {
             matches!(cell.fgcolor(), vt100::Color::Idx(1)),
             "stderr should be red, got {:?}",
             cell.fgcolor(),
+        );
+    }
+
+    /// The pane shows an output's chunks as they come, so it says, in a
+    /// line of lusid's own, where the stream takes no more of them, and
+    /// how much it left out before the output's end. The first comes
+    /// where the output left the cursor in the middle of a line, and
+    /// starts a line of its own. The second comes after a line the output
+    /// was redrawing, and takes its place.
+    #[test]
+    fn the_op_pane_says_where_an_output_is_cut_and_how_much_of_it_was_left_out() {
+        let mut app = TuiApp::new("test".into());
+        app.app_view = epochs_view();
+        app.apply_update(AppUpdate::OperationsApplyEpochAdded {
+            epoch_index: 0,
+            resource_epoch: 0,
+            phase: Phase::Change,
+            operations: vec![command_op("noisy")],
+        })
+        .unwrap();
+        let stdout = |text: &str| AppUpdate::OperationApplyStdout {
+            index: (0, 0),
+            stdout: text.as_bytes().to_vec(),
+        };
+        for update in [
+            AppUpdate::OperationApplyStart { index: (0, 0) },
+            stdout("first\n"),
+            stdout("a line with no end"),
+            AppUpdate::OperationApplyOutputCut {
+                index: (0, 0),
+                stream: OutputStream::Stdout,
+            },
+            stdout("12%\r"),
+            AppUpdate::OperationApplyOutputLeftOut {
+                index: (0, 0),
+                stream: OutputStream::Stdout,
+                chunks: 3,
+                bytes: 42,
+            },
+            stdout("last\n"),
+        ] {
+            app.apply_update(update).unwrap();
+        }
+
+        let parser = app.op_terminals.get(&(0, 0)).expect("parser exists");
+        assert_eq!(
+            parser.screen().contents(),
+            "first\n\
+             a line with no end\n\
+             [lusid: stdout past here is left out, but for its end, which comes when the \
+             operation ends]\n\
+             [lusid: 42 byte(s) of stdout were left out, in 3 chunk(s), and its end follows]\n\
+             last"
         );
     }
 
