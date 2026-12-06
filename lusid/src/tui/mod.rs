@@ -21,6 +21,12 @@
 //! says why, and the screen offers a fresh preview, whose Tree page shows
 //! what differs from the change set that was approved.
 //!
+//! `lusid runs <machine> <run>` on a terminal draws the same pages over a
+//! run's record ([`Screen::of_a_record`]): a run that has ended as its
+//! live screen ended, and a run in flight as it goes. That screen answers
+//! an ask that stands, and tells the run to stop on a key, once it has
+//! asked.
+//!
 //! Input: crossterm events are read on a dedicated OS thread (blocking read)
 //! and forwarded into a tokio mpsc channel so the main select loop stays
 //! responsive. Terminal raw-mode is acquired via `ratatui::init` and
@@ -58,7 +64,7 @@ pub use plain::{plain, plain_of_record};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::io;
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Write};
 use std::pin::Pin;
 use std::sync::atomic::Ordering;
 
@@ -220,7 +226,19 @@ pub struct Screen {
     /// `sudo` is `sudo -n`, and a key with a passphrase is refused. A
     /// step that does ask there would lose its answer to this thread.
     keys: Option<UnboundedReceiver<Event>>,
+
+    /// How the screen of a run `lusid` came back to tells that run to
+    /// stop. `None` on the screen of a run `lusid` started.
+    cancel: Option<Canceler>,
 }
+
+/// Tells one run to stop, each time it is called:
+/// [`cancel_run`](crate::cancel_run), with the run and its machine bound.
+pub(crate) type Canceler = Box<dyn FnMut() -> Canceling + Send>;
+
+/// A cancel on its way to its run, which resolves once it is written or
+/// refused.
+pub(crate) type Canceling = Pin<Box<dyn Future<Output = Result<(), AppError>> + Send>>;
 
 // The state it draws holds a terminal emulator for each operation, which
 // has no `Debug`.
@@ -236,7 +254,24 @@ impl Screen {
         Self {
             app: TuiApp::new(String::new()),
             keys: None,
+            cancel: None,
         }
+    }
+
+    /// The screen of a run `lusid` came back to, which it reads from the
+    /// run's record: a run that has ended whole, and a run in flight to
+    /// its end. `cancel` tells the run to stop, which the screen does on a
+    /// key, once it has asked.
+    pub(crate) fn of_a_record(cancel: Canceler) -> Self {
+        let mut screen = Self::new();
+        screen.app.came_back = true;
+        screen.cancel = Some(cancel);
+        screen
+    }
+
+    /// How the run ended, once the screen has read its final event.
+    pub(crate) fn ending(&self) -> Option<&RunEnding> {
+        self.app.app_view.ending.as_ref()
     }
 }
 
@@ -282,8 +317,8 @@ where
     let mut approved: Option<ChangeSet> = None;
     loop {
         let mut screen = Screen {
-            app: TuiApp::new(String::new()),
             keys,
+            ..Screen::new()
         };
         screen.app.asks_to_apply = true;
         screen.app.approved = approved;
@@ -292,7 +327,9 @@ where
         };
         run(preview, &mut screen).await?;
 
-        let Screen { app, keys: read } = screen;
+        let Screen {
+            app, keys: read, ..
+        } = screen;
         let change_set = match app.previewed() {
             Previewed::Approved(change_set) => change_set,
             Previewed::NothingToChange => return Ok(()),
@@ -304,8 +341,8 @@ where
             name: SHOWN_CHANGE_SET.to_owned(),
         };
         let mut screen = Screen {
-            app: TuiApp::new(String::new()),
             keys: read,
+            ..Screen::new()
         };
         screen.app.offers_preview = true;
         let ended = run(Mode::Apply { approval }, &mut screen).await;
@@ -345,6 +382,13 @@ where
 /// operator's answer too ([`TuiApp::asked`]), and so is the screen of its
 /// apply that stopped ([`TuiApp::offered`]).
 ///
+/// The screen of a run `lusid` came back to ([`Screen::of_a_record`])
+/// reads a worker that follows the run through its record, so `wait` is
+/// that worker's end and `stdin` takes an answer for the run's road. It
+/// sends a cancel the operator said yes to, and goes on drawing while the
+/// cancel is on its way. One still on its way as the screen is left is
+/// waited on, with the terminal given back: a yes is kept.
+///
 /// `subcommand` is the human label shown in the header strip (e.g.
 /// `"apply web"`, `"preview web --dev"`), so the operator can confirm at a
 /// glance which command they're watching.
@@ -370,8 +414,10 @@ where
     WaitError: Into<TuiError>,
 {
     let mut terminal = TerminalSession::init();
-    let Screen { app, keys } = screen;
+    let Screen { app, keys, cancel } = screen;
     app.subcommand = subcommand.to_string();
+    // The cancel a yes sent, until it is written or refused.
+    let mut canceling: Option<Canceling> = None;
 
     let mut stdout_lines = BufReader::new(stdout).lines();
     let mut stderr_lines = BufReader::new(stderr).lines();
@@ -392,6 +438,8 @@ where
     loop {
         terminal.draw(|frame| draw_ui(frame, app, outcome.as_ref()))?;
 
+        // unbiased: each arm folds what it read into the screen, which is
+        // drawn before the next read, so no order among them shows.
         tokio::select! {
             result = &mut wait, if outcome.is_none() => {
                 let result = result.map_err(Into::into);
@@ -399,6 +447,23 @@ where
                 app.child_failed = result.is_err();
                 app.end_not_reported = end_not_reported(&result);
                 outcome = Some(result);
+            }
+
+            told = async { canceling.as_mut().expect("polled only while set").await },
+                if canceling.is_some() =>
+            {
+                canceling = None;
+                // What the cancel's worker wrote on stderr is on the
+                // terminal, so the whole screen is drawn anew.
+                //
+                // Note(cc): those words are lost with it, and the screen
+                // shows the error `cancel_run` returned, which names a run
+                // that is over or has no record and for any other refusal
+                // holds the worker's exit code alone. Trigger to keep the
+                // words: a cancel refused for a cause its error does not
+                // name.
+                terminal.clear()?;
+                app.cancel_came_to(told);
             }
 
             line = stdout_lines.next_line(), if !stdout_done => {
@@ -432,18 +497,30 @@ where
         if let Some(answer) = app.pending_answer.take() {
             write_answer(&mut stdin, answer).await?;
         }
+        if app.take_cancel()
+            && let Some(cancel) = cancel.as_mut()
+        {
+            canceling = Some(cancel());
+        }
 
-        if should_quit {
+        if should_quit || app.read_was_refused() {
             break;
         }
     }
 
+    drop(terminal);
+    if let Some(canceling) = canceling
+        && let Err(error) = canceling.await
+    {
+        writeln!(io::stderr(), "{CANCEL_NOT_SENT}: {error}").map_err(TuiError::PassStderr)?;
+    }
     left_as(app, outcome, stream_end)
 }
 
 /// What a screen that was left comes to. `outcome` is how the worker
 /// ended, where it was seen to, and `stream_end` what the reader said of
-/// the stream's end.
+/// the stream's end. For a run `lusid` came back to, the worker is the one
+/// that read the run's record.
 ///
 /// The worker's own failure comes first: it holds the exit code, and a
 /// worker that failed is why its stream has no final event. A screen left
@@ -458,6 +535,9 @@ fn left_as(
     match outcome {
         None if app.leaves_a_run_in_flight() => Err(TuiError::Left),
         None => Ok(()),
+        // A record with no final event is a run that did not end, which
+        // `lusid` says of the run: the read of it did not fail.
+        Some(result) if app.came_back => result,
         Some(result) => result.and(stream_end.map_err(Into::into)),
     }
 }
@@ -494,6 +574,12 @@ impl TerminalSession {
         F: FnOnce(&mut Frame),
     {
         Ok(self.terminal.draw(render_callback)?)
+    }
+
+    /// Forget what is on the terminal, so that the next draw is of the
+    /// whole screen.
+    fn clear(&mut self) -> Result<(), TuiError> {
+        Ok(self.terminal.clear()?)
     }
 }
 
@@ -706,6 +792,40 @@ enum EpochsCursor {
     },
 }
 
+/// Where the screen of a run `lusid` came back to stands with telling that
+/// run to stop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Cancel {
+    /// Nothing was asked, or the operator said no.
+    Idle,
+
+    /// The key was pressed, and the screen asks before it sends anything:
+    /// a cancel is not undone.
+    Asking,
+
+    /// The operator said yes, and the main loop sends the cancel next.
+    Wanted,
+
+    /// The cancel is on its way to the run. A second one would change
+    /// nothing, so the key is offered no more.
+    Sending,
+
+    /// The cancel is written: the run was told to stop, and stops once
+    /// what it has out has ended.
+    Told,
+
+    /// The cancel could not be sent, for the reason held. The key is
+    /// offered again.
+    NotSent(String),
+}
+
+/// The key that tells a run `lusid` came back to to stop. Not `c`: Ctrl-C
+/// leaves the run, and the two would then differ by one held key.
+const CANCEL_KEY: char = 'x';
+
+/// What the screen says of a cancel that could not be sent, before why.
+const CANCEL_NOT_SENT: &str = "the cancel was not sent";
+
 /// Top-level TUI state. Holds the folded `AppView` from the wire plus
 /// per-page UI state. The header strip's `subcommand` label is the only
 /// thing the operator passes from the CLI; everything else is derived from
@@ -755,6 +875,19 @@ struct TuiApp {
     /// The worker's stream has ended: no more events will arrive. A view
     /// that holds no ending by then never will.
     stream_ended: bool,
+
+    /// This screen is of a run `lusid` came back to
+    /// ([`Screen::of_a_record`]): its worker reads the run's record and
+    /// is not the run's own. So the screen can tell the run to stop, and a
+    /// stream that ends with no final event is a run that did not end.
+    came_back: bool,
+
+    /// Where this screen stands with telling its run to stop.
+    cancel: Cancel,
+
+    /// When the run ended: the time its final event was written, to the
+    /// second. `None` until that event is read.
+    ended_at: Option<String>,
 
     // Collect *all* stderr output.
     stderr_buffer: String,
@@ -848,6 +981,9 @@ impl TuiApp {
             offers_preview: false,
             answer: None,
             stream_ended: false,
+            came_back: false,
+            cancel: Cancel::Idle,
+            ended_at: None,
             stderr_buffer: String::new(),
             stderr_lines_count: 0,
             stderr_scroll: 0,
@@ -937,9 +1073,60 @@ impl TuiApp {
         !self.child_exited && self.app_view.ending.is_none()
     }
 
+    /// Whether the cancel key is offered: the run is one `lusid` came
+    /// back to, it is in flight as far as this screen has read, and no
+    /// cancel of this screen's is asked about, on its way or written.
+    fn offers_cancel(&self) -> bool {
+        let in_flight = self.came_back && self.leaves_a_run_in_flight() && !self.stream_ended;
+        in_flight && matches!(self.cancel, Cancel::Idle | Cancel::NotSent(_))
+    }
+
+    /// Whether the screen asks before it sends a cancel. The ask goes
+    /// when the run ends under it.
+    fn asks_to_cancel(&self) -> bool {
+        self.cancel == Cancel::Asking && self.leaves_a_run_in_flight() && !self.stream_ended
+    }
+
+    /// Take the cancel the operator said yes to, where one is still to be
+    /// sent: it is then on its way, so each yes sends one. Returns whether
+    /// there was one to take.
+    fn take_cancel(&mut self) -> bool {
+        let wanted = self.cancel == Cancel::Wanted;
+        if wanted {
+            self.cancel = Cancel::Sending;
+        }
+        wanted
+    }
+
+    /// The cancel this screen sent was written, or was refused as `told`
+    /// says.
+    fn cancel_came_to(&mut self, told: Result<(), AppError>) {
+        debug_assert_eq!(
+            self.cancel,
+            Cancel::Sending,
+            "a cancel came back that was not on its way"
+        );
+        self.cancel = match told {
+            Ok(()) => Cancel::Told,
+            Err(error) => Cancel::NotSent(error.to_string()),
+        };
+    }
+
+    /// Whether the worker that reads a record for this screen failed, and
+    /// its stream ended with no line of the run to show, as that of one
+    /// asked for a run the machine keeps no record of. Such a screen is
+    /// left at once, and `lusid` prints the refusal.
+    fn read_was_refused(&self) -> bool {
+        let shows_nothing = self.stream_ended && self.app_view.started.is_none();
+        self.came_back && self.child_failed && shows_nothing
+    }
+
     /// Read one line of the worker's stream, and fold the event it holds.
     fn read_line(&mut self, line: &str) -> Result<(), TuiError> {
         if let Some(sequenced) = self.reader.read(line.as_bytes())? {
+            if let AppUpdate::RunEnded(_) = sequenced.event {
+                self.ended_at = Some(format!("{:.0}", sequenced.at));
+            }
             self.apply_update(sequenced.event)?;
         }
         Ok(())
@@ -1223,6 +1410,23 @@ impl TuiApp {
             return Ok(false);
         }
 
+        // The ask before a cancel: a yes has the main loop send it, and a
+        // no puts the key back. Any other key is taken as below, so the
+        // run can be looked at before the answer, and `q` still leaves.
+        if self.asks_to_cancel() && !self.edits_filter() {
+            match code {
+                KeyCode::Char('y') | KeyCode::Enter => {
+                    self.cancel = Cancel::Wanted;
+                    return Ok(false);
+                }
+                KeyCode::Esc => {
+                    self.cancel = Cancel::Idle;
+                    return Ok(false);
+                }
+                _ => {}
+            }
+        }
+
         // The ask of the preview `lusid apply` shows first, and the offer
         // of a fresh preview after its apply stopped: a yes or a no is
         // kept, and either leaves this screen. The keys are those of the
@@ -1283,18 +1487,26 @@ impl TuiApp {
             return Ok(false);
         }
 
-        // `?` opens the overlay from any page. Cheap to intercept here so
-        // the per-page handlers don't each need to know about it.
-        if code == KeyCode::Char('?') {
-            self.show_help = true;
-            return Ok(false);
-        }
-
-        // `f` toggles follow-mode from any page. Page handlers see only the
-        // post-toggle state; they don't get the keypress.
-        if code == KeyCode::Char('f') {
-            self.follow = !self.follow;
-            return Ok(false);
+        // The keys of every page, which the page handlers never see. In
+        // the filter's prompt each is a letter of the filter.
+        if !self.edits_filter() {
+            match code {
+                KeyCode::Char('?') => {
+                    self.show_help = true;
+                    return Ok(false);
+                }
+                // The page handlers see follow-mode as it is after the key.
+                KeyCode::Char('f') => {
+                    self.follow = !self.follow;
+                    return Ok(false);
+                }
+                // The key that cancels asks first, and sends nothing.
+                KeyCode::Char(CANCEL_KEY) if self.offers_cancel() => {
+                    self.cancel = Cancel::Asking;
+                    return Ok(false);
+                }
+                _ => {}
+            }
         }
 
         match self.page {
@@ -1836,24 +2048,34 @@ fn is_disabling_nav_key(code: KeyCode) -> bool {
 // --------------------------------------------------------------------------
 
 fn draw_ui(frame: &mut ratatui::Frame, app: &mut TuiApp, outcome: Option<&Result<(), TuiError>>) {
-    // The pane above every page: why an apply held to a change set
-    // stopped, what the run asks about, or what a preview found, once its
-    // change set is in. The first two may take half of the screen, since
-    // the run ended or waits on them, and the third a third.
+    // The pane above every page: what a cancel does, while the screen
+    // asks before it sends one. Else why an apply held to a change set
+    // stopped, what the run asks about, why a cancel was not sent, or what
+    // a preview found, once its change set is in. All but the last may
+    // take half of the screen, since the run ended or waits on them, and
+    // the last a third. A cancel that was not sent stands below the run's
+    // ask, whose pane says what a yes approves.
     let view = &app.app_view;
     let inner_width = frame.area().width.saturating_sub(2);
     let half = usize::from(frame.area().height / 2);
     let total = view.resource_epochs_total();
-    let pane = match (Stop::of(view.ending.as_ref()), app.pending_epoch.as_ref()) {
-        (Some(stop), _) => {
+    let not_sent = match &app.cancel {
+        Cancel::NotSent(why) if app.offers_cancel() => Some(why),
+        _ => None,
+    };
+    let stop = Stop::of(view.ending.as_ref());
+    let pane = match (stop, app.pending_epoch.as_ref(), not_sent) {
+        _ if app.asks_to_cancel() => Some(("tell this run to stop?", cancel_text(), half)),
+        (Some(stop), _, _) => {
             let text = stop.text(total, inner_width, half.saturating_sub(2));
             Some((stop.title(), text, half))
         }
-        (None, Some((epoch, summary))) => {
+        (None, Some((epoch, summary)), _) => {
             let text = ask_text(*epoch, summary, total, inner_width, half.saturating_sub(2));
             Some((ask_title(summary), text, half))
         }
-        (None, None) => view.change_set.as_ref().map(|change_set| {
+        (None, None, Some(why)) => Some((CANCEL_NOT_SENT, Text::from(why.clone()), half)),
+        (None, None, None) => view.change_set.as_ref().map(|change_set| {
             let differing = app.tree.differing.as_ref();
             let since = differing.map(|differing| (&differing.differs, differing.whole));
             let text = change_set_text(change_set, view, since);
@@ -2202,6 +2424,28 @@ fn fit_items(
     Text::from(lines)
 }
 
+/// What a yes to the ask before a cancel does, as the pane above the pages
+/// holds it: a cancel is not undone, so the screen says first what it
+/// leaves behind.
+///
+/// Note(cc): the last line holds while no later apply fires a handler
+/// that a stopped run left unfired. Trigger to drop its last words, here
+/// and in `docs/reference/cli.md`, "A run on a terminal": a later apply
+/// that does.
+fn cancel_text() -> Text<'static> {
+    Text::from(vec![
+        Line::from(
+            "a yes tells the run to stop: what it has out runs to its end, it starts nothing \
+             more, and it ends as aborted",
+        ),
+        bullet_line("what it changed stays changed: epochs applied stay applied"),
+        bullet_line(
+            "a handler that a change already made would have fired may be left unfired, which \
+             no later apply mends",
+        ),
+    ])
+}
+
 /// The title of the pane that shows what the run asks about.
 fn ask_title(summary: &EpochSummary) -> &'static str {
     match summary.ask {
@@ -2400,6 +2644,9 @@ fn draw_header(
         Span::raw(" · "),
         Span::styled(status, status_style),
     ];
+    if let Some(at) = &app.ended_at {
+        spans.push(Span::raw(format!(" · ended {at}")));
+    }
     // Change-count indicator surfaces both the count and the n/N walk
     // binding. Suppressed below 80 cols so the strip stays single-line on
     // narrow terminals, and suppressed at zero so a no-change apply doesn't
@@ -2555,6 +2802,11 @@ fn status_summary(app: &TuiApp, outcome: Option<&Result<(), TuiError>>) -> (Stri
                 Style::default().fg(Color::Yellow),
             )
         }
+    } else if app.stream_ended && app.came_back {
+        (
+            plain::NOT_ENDED_LINE.to_string(),
+            Style::default().fg(Color::Yellow),
+        )
     } else if app.stream_ended {
         (format!("failed: {}", StreamError::NoFinalEvent), failed)
     } else if let Some((_, summary)) = &app.pending_epoch {
@@ -2610,6 +2862,9 @@ fn draw_footer(frame: &mut ratatui::Frame, area: Rect, app: &TuiApp) {
                 Style::default().fg(Color::DarkGray),
             ),
         ])
+    } else if app.asks_to_cancel() {
+        // The pane above the page says what a cancel leaves behind.
+        ask_line("Tell this run to stop?", "stop it", "let it run")
     } else if app.asked().is_some() {
         // The change set's pane, above the page, holds what the yes
         // approves: the digest and the counts.
@@ -2667,19 +2922,42 @@ fn ask_line(question: &str, yes: &str, no: &str) -> Line<'static> {
     ])
 }
 
+/// The footer's hint, while the screen asks nothing. For a run in flight
+/// it opens with what leaving does and, where the screen can tell the run
+/// to stop, with the key that does or that the run was told: what a narrow
+/// terminal cuts is then the keys the help lists too.
 fn footer_hint(app: &TuiApp) -> String {
-    let hint = "1/2/e pages · Tab focus · f follow · ? help · q quit";
+    let pages = "1/2/e pages · Tab focus · f follow";
     if app.nothing_to_apply() {
-        format!("Nothing to apply · {hint}")
-    } else {
-        hint.to_string()
+        return format!("Nothing to apply · {pages} · ? help · q quit");
     }
+    if !app.leaves_a_run_in_flight() {
+        return format!("{pages} · ? help · q quit");
+    }
+    let cancel = match app.cancel {
+        _ if app.offers_cancel() => format!(" · {CANCEL_KEY} cancel"),
+        Cancel::Sending => " · sending the cancel".to_string(),
+        Cancel::Told => " · told to stop, and stops once what it has out has ended".to_string(),
+        _ => String::new(),
+    };
+    format!("q leave, the run goes on{cancel} · ? help · {pages}")
 }
 
 /// Render the modal help overlay centred inside the body rect. Anchored to
 /// `body` (not the frame) so other top-level layout changes don't move the
 /// overlay around the operator's view.
-fn draw_help_overlay(frame: &mut Frame, body: Rect, _app: &TuiApp) {
+fn draw_help_overlay(frame: &mut Frame, body: Rect, app: &TuiApp) {
+    // What `q` does to the run, and the key that cancels only while it
+    // would: the help lists no key that does nothing.
+    let cancel = format!("{CANCEL_KEY}            cancel the run (asks first)");
+    let mut quit = if app.leaves_a_run_in_flight() {
+        vec!["q / Ctrl-C   leave: the run goes on"]
+    } else {
+        vec!["q / Ctrl-C   quit lusid"]
+    };
+    if app.offers_cancel() {
+        quit.push(&cancel);
+    }
     let groups: &[(&str, &[&str])] = &[
         (
             "Navigation",
@@ -2718,7 +2996,7 @@ fn draw_help_overlay(frame: &mut Frame, body: Rect, _app: &TuiApp) {
                 "Esc          no to it",
             ],
         ),
-        ("Quit", &["q / Ctrl-C   quit lusid"]),
+        ("Quit", &quit),
     ];
 
     let mut lines: Vec<Line<'static>> = Vec::new();
@@ -4379,6 +4657,9 @@ fn run_failure(app: &TuiApp) -> Option<(String, String)> {
         // content will not come.
         None if app.stream_ended && app.end_not_reported => {
             Some(("session closed".to_string(), SESSION_CLOSED.to_string()))
+        }
+        None if app.stream_ended && app.came_back => {
+            Some(("did not end".to_string(), plain::NOT_ENDED_LINE.to_string()))
         }
         None if app.stream_ended => {
             Some(("failed".to_string(), StreamError::NoFinalEvent.to_string()))
@@ -9413,5 +9694,337 @@ mod tests {
             Some("0, 1, 2, 3, 4, 5, 6, 7, and 3 more")
         );
         assert_eq!(named(std::iter::empty()), None);
+    }
+
+    // ------------------------------------------------------------------
+    // A run `lusid` comes back to
+    // ------------------------------------------------------------------
+
+    /// The screen of a run `lusid` came back to, with a cancel that is
+    /// written.
+    fn came_back() -> Screen {
+        Screen::of_a_record(Box::new(|| Box::pin(async { Ok(()) })))
+    }
+
+    /// The record of an apply of [`web_tree`] that wrote `/a`, found `/b`
+    /// as it should be and succeeded.
+    fn web_record() -> Vec<String> {
+        let mut events = web_apply_begins();
+        events.extend(probed("/b", None));
+        events.push(AppUpdate::RunEnded(RunEnding::Succeeded {
+            had_changes: true,
+        }));
+        stream_of(events)
+    }
+
+    /// The screen of [`came_back`], which has read the record of
+    /// [`web_record`] but for its last `short` lines: a run in flight,
+    /// where it is short of the final event.
+    fn came_back_short_by(short: usize) -> Screen {
+        let lines = web_record();
+        let mut screen = came_back();
+        read(&mut screen, "runs web", &lines[..lines.len() - short]);
+        screen
+    }
+
+    #[test]
+    fn the_terminal_ui_renders_a_past_run_from_its_record_as_the_screen_its_live_run_ended_on() {
+        let lines = web_record();
+        let mut live = Screen::new();
+        read(&mut live, "apply web", &lines);
+        worker_ends(&mut live);
+
+        let mut back = came_back();
+        read(&mut back, "apply web", &lines);
+        worker_ends(&mut back);
+
+        let shown = draw_screen(&mut back.app);
+        assert_eq!(shown, draw_screen(&mut live.app));
+        // How the run ended, and when: the time of its final event.
+        assert!(
+            shown.contains("complete · ended 2026-12-06T02:36:43Z"),
+            "the header:\n{shown}"
+        );
+        assert!(shown.contains("~ FilePresent(/a)"), "the change:\n{shown}");
+        let succeeded = RunEnding::Succeeded { had_changes: true };
+        assert_eq!(back.ending(), Some(&succeeded));
+    }
+
+    #[test]
+    fn a_record_with_no_final_event_is_followed_to_the_run_s_final_event() {
+        let lines = web_record();
+        let (record, follows) = lines.split_at(lines.len() - 3);
+        let mut back = came_back();
+        read(&mut back, "runs web", record);
+        let shown = draw_screen(&mut back.app);
+        assert!(shown.contains("applying"), "the header:\n{shown}");
+        assert!(!shown.contains("ended"), "the header:\n{shown}");
+        assert_eq!(back.ending(), None);
+
+        read(&mut back, "runs web", follows);
+        worker_ends(&mut back);
+        let shown = draw_screen(&mut back.app);
+        assert!(shown.contains("complete · ended"), "the header:\n{shown}");
+        assert!(left_as(&back.app, Some(Ok(())), Ok(())).is_ok());
+    }
+
+    /// A record that ends with no final event, read to its end, is a run
+    /// that did not end. The screen says so, and the read did not fail:
+    /// `lusid` names the run that did not end from there. On the screen of
+    /// a run `lusid` started, the same stream is a failed one.
+    #[test]
+    fn a_record_read_to_its_end_with_no_final_event_is_a_run_that_did_not_end_and_no_failed_read() {
+        for (mut screen, did_not_end) in [(came_back(), true), (Screen::new(), false)] {
+            let lines = web_record();
+            read(&mut screen, "runs web", &lines[..lines.len() - 1]);
+            let stream_end = screen.app.end_stream();
+            screen.app.child_exited = true;
+
+            let shown = draw_screen(&mut screen.app);
+            let says = shown.contains("run did not end: its record holds no final event");
+            assert_eq!(says, did_not_end, "the header:\n{shown}");
+            assert!(!shown.contains("x cancel"), "no key:\n{shown}");
+            let left = left_as(&screen.app, Some(Ok(())), stream_end);
+            assert_eq!(left.is_ok(), did_not_end, "{left:?}");
+        }
+    }
+
+    /// A reading worker that failed, and whose stream ended with no line
+    /// of the run, as one asked for a run with no record, leaves no screen
+    /// up: the refusal is `lusid`'s to print on the operator's own
+    /// terminal.
+    #[test]
+    fn a_read_that_is_refused_before_it_shows_a_line_leaves_the_screen_at_once() {
+        let mut back = came_back();
+        back.app.child_exited = true;
+        back.app.child_failed = true;
+        assert!(!back.app.read_was_refused(), "its stream may hold the run");
+        let _ = back.app.end_stream();
+        assert!(back.app.read_was_refused());
+        back.app.child_failed = false;
+        assert!(!back.app.read_was_refused(), "a worker that ended cleanly");
+
+        let mut shown = came_back_short_by(1);
+        shown.app.child_exited = true;
+        shown.app.child_failed = true;
+        let _ = shown.app.end_stream();
+        assert!(!shown.app.read_was_refused(), "the run is on the screen");
+
+        let mut live = Screen::new();
+        live.app.child_exited = true;
+        live.app.child_failed = true;
+        let _ = live.app.end_stream();
+        assert!(!live.app.read_was_refused(), "a run lusid started");
+    }
+
+    #[test]
+    fn the_footer_of_a_run_in_flight_says_that_leaving_does_not_end_the_run() {
+        let lines = web_record();
+        let (in_flight, final_event) = lines.split_at(lines.len() - 1);
+        for mut screen in [Screen::new(), came_back()] {
+            read(&mut screen, "apply web", in_flight);
+            let footer = render_footer(120, &screen.app);
+            assert!(footer.contains("q leave, the run goes on"), "{footer:?}");
+            assert!(!footer.contains("quit"), "{footer:?}");
+
+            read(&mut screen, "apply web", final_event);
+            let footer = render_footer(120, &screen.app);
+            assert!(footer.contains("q quit"), "{footer:?}");
+            assert!(!footer.contains("leave"), "{footer:?}");
+        }
+    }
+
+    #[test]
+    fn q_and_ctrl_c_send_no_cancel_and_the_cancel_key_sends_one_only_after_it_has_asked() {
+        let ctrl_c = Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        for leaves in [key_event(KeyCode::Char('q')), ctrl_c] {
+            // With no ask up, and at the ask before a cancel.
+            for asking in [false, true] {
+                let mut back = came_back_short_by(1);
+                if asking {
+                    press(&mut back, KeyCode::Char('x'));
+                }
+                assert!(back.app.handle_event(leaves.clone()).unwrap(), "{leaves:?}");
+                assert!(!back.app.take_cancel(), "{leaves:?} sends no cancel");
+            }
+        }
+
+        let mut back = came_back_short_by(1);
+        let footer = render_footer(120, &back.app);
+        assert!(
+            footer.contains("x cancel"),
+            "the key is offered: {footer:?}"
+        );
+
+        // The key asks, and sends nothing. The ask says what a cancel
+        // does not undo.
+        assert!(!press(&mut back, KeyCode::Char('x')));
+        assert!(!back.app.take_cancel(), "the key asks first");
+        let shown = draw_screen(&mut back.app);
+        assert!(
+            shown.contains("Tell this run to stop?"),
+            "the ask:\n{shown}"
+        );
+        assert!(shown.contains("↵/y stop it"), "the ask:\n{shown}");
+        assert!(shown.contains("stay applied"), "the ask:\n{shown}");
+        assert!(shown.contains("left unfired"), "the ask:\n{shown}");
+
+        // A no sends none, and the key is offered again.
+        assert!(!press(&mut back, KeyCode::Esc), "a no leaves no screen");
+        assert!(!back.app.take_cancel(), "a no sends no cancel");
+        assert!(render_footer(120, &back.app).contains("x cancel"));
+
+        // A yes sends one, once. While it is on its way a second one
+        // would change nothing: the key is offered no more, and the
+        // screen does not yet say that the run was told.
+        press(&mut back, KeyCode::Char('x'));
+        assert!(!press(&mut back, KeyCode::Char('y')));
+        assert!(back.app.take_cancel(), "a yes sends the cancel");
+        assert!(!back.app.take_cancel(), "one cancel");
+        let footer = render_footer(160, &back.app);
+        assert!(footer.contains("sending the cancel"), "{footer:?}");
+        assert!(!footer.contains("told to stop"), "{footer:?}");
+        assert!(!footer.contains("x cancel"), "{footer:?}");
+        press(&mut back, KeyCode::Char('x'));
+        press(&mut back, KeyCode::Char('y'));
+        assert!(!back.app.take_cancel(), "a second press sends none");
+
+        // Once it is written the run stops when what it has out has
+        // ended, and the key stays away.
+        let mut told = came_back_short_by(1);
+        press(&mut told, KeyCode::Char('x'));
+        press(&mut told, KeyCode::Char('y'));
+        assert!(told.app.take_cancel());
+        told.app.cancel_came_to(Ok(()));
+        let footer = render_footer(160, &told.app);
+        assert!(footer.contains("told to stop"), "{footer:?}");
+        assert!(!footer.contains("x cancel"), "{footer:?}");
+        press(&mut told, KeyCode::Char('x'));
+        press(&mut told, KeyCode::Char('y'));
+        assert!(!told.app.take_cancel(), "a second press sends none");
+
+        // A cancel that was not sent says why, and the key is offered
+        // again.
+        back.app.cancel_came_to(Err(AppError::NotApproved));
+        let shown = draw_screen(&mut back.app);
+        assert!(shown.contains("the cancel was not sent"), "{shown}");
+        assert!(
+            shown.contains(&AppError::NotApproved.to_string()),
+            "{shown}"
+        );
+        assert!(shown.contains("x cancel"), "{shown}");
+    }
+
+    #[test]
+    fn a_record_that_ends_at_an_ask_shows_the_ask_and_the_yes_key_sends_an_answer_and_the_no_key_a_no()
+     {
+        let answers = [
+            (KeyCode::Char('y'), AckAction::Apply),
+            (KeyCode::Enter, AckAction::Apply),
+            (KeyCode::Esc, AckAction::Abort),
+        ];
+        for (key, action) in answers {
+            let mut events = web_apply_begins();
+            events.extend(probed("/b", Some(write_of("/b"))));
+            events.push(AppUpdate::EpochReady {
+                resource_epoch: 1,
+                summary: summary_of(1),
+            });
+            let mut back = came_back();
+            read(&mut back, "runs web", &stream_of(events));
+
+            let shown = draw_screen(&mut back.app);
+            assert!(shown.contains("apply this epoch?"), "the ask:\n{shown}");
+            assert!(shown.contains("Epoch 2/2 · 1 atoms"), "the ask:\n{shown}");
+            assert!(shown.contains("awaiting confirm"), "the header:\n{shown}");
+
+            // A cancel that was not sent stands below the ask, whose pane
+            // says what a yes approves. At the ask before a cancel, a
+            // yes is to the cancel, and answers nothing of the run's.
+            press(&mut back, KeyCode::Char('x'));
+            press(&mut back, KeyCode::Char('y'));
+            assert_eq!(back.app.pending_answer, None);
+            assert!(back.app.take_cancel());
+            back.app.cancel_came_to(Err(AppError::NotApproved));
+            let shown = draw_screen(&mut back.app);
+            assert!(shown.contains("apply this epoch?"), "the ask:\n{shown}");
+            assert!(!shown.contains(CANCEL_NOT_SENT), "the ask:\n{shown}");
+
+            assert!(!press(&mut back, key), "{key:?} leaves no screen");
+            let answer = AskAnswer {
+                resource_epoch: 1,
+                action,
+            };
+            assert_eq!(back.app.pending_answer, Some(answer), "{key:?}");
+            assert!(!back.app.take_cancel(), "{key:?} sends no cancel");
+        }
+    }
+
+    #[test]
+    fn for_a_run_that_has_ended_the_cancel_key_is_not_offered_and_does_nothing() {
+        // A run that ended, and one whose record the read reached the
+        // end of.
+        let mut ended = came_back_short_by(0);
+        let mut read_to_its_end = came_back_short_by(1);
+        read_to_its_end.app.child_exited = true;
+        // A run `lusid` started has no such key, in flight too.
+        let mut live = Screen::new();
+        let lines = web_record();
+        read(&mut live, "apply web", &lines[..lines.len() - 1]);
+
+        for (screen, case) in [
+            (&mut ended, "the run ended"),
+            (&mut read_to_its_end, "the read ended"),
+            (&mut live, "a run lusid started"),
+        ] {
+            let shown = draw_screen(&mut screen.app);
+            assert!(!shown.contains("x cancel"), "{case}:\n{shown}");
+
+            assert!(!press(screen, KeyCode::Char('x')), "{case}");
+            assert_eq!(screen.app.cancel, Cancel::Idle, "{case}");
+            press(screen, KeyCode::Char('y'));
+            assert!(!screen.app.take_cancel(), "{case}: no cancel is sent");
+            let shown = draw_screen(&mut screen.app);
+            assert!(
+                !shown.contains("Tell this run to stop?"),
+                "{case}:\n{shown}"
+            );
+
+            // The help lists no key that does nothing.
+            press(screen, KeyCode::Char('?'));
+            let help = draw_screen(&mut screen.app);
+            assert!(help.contains("Help"), "{case}:\n{help}");
+            assert!(!help.contains("cancel"), "{case}:\n{help}");
+        }
+
+        // The ask before a cancel goes when the run ends under it.
+        let mut asking = came_back_short_by(1);
+        press(&mut asking, KeyCode::Char('x'));
+        read(&mut asking, "runs web", &lines[lines.len() - 1..]);
+        assert!(!asking.app.asks_to_cancel());
+        press(&mut asking, KeyCode::Char('y'));
+        assert!(!asking.app.take_cancel(), "no cancel to a run that ended");
+
+        // While the key is offered, the help lists it.
+        let mut in_flight = came_back_short_by(1);
+        press(&mut in_flight, KeyCode::Char('?'));
+        let help = draw_screen(&mut in_flight.app);
+        assert!(help.contains("x            cancel the run"), "{help}");
+    }
+
+    /// A letter typed into the filter's prompt is the filter's, the two
+    /// that are keys of every page among them.
+    #[test]
+    fn the_filter_s_prompt_takes_the_letters_that_are_keys_of_every_page() {
+        let mut back = came_back_short_by(1);
+        back.app.follow = false;
+        press(&mut back, KeyCode::Char('/'));
+        for letter in ['f', '?', 'x'] {
+            press(&mut back, KeyCode::Char(letter));
+        }
+        assert_eq!(back.app.tree.filter, "f?x");
+        assert!(!back.app.follow, "f toggled follow");
+        assert!(!back.app.show_help, "? opened the help");
+        assert_eq!(back.app.cancel, Cancel::Idle, "x asked to cancel");
     }
 }

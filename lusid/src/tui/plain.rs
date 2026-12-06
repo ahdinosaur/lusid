@@ -95,7 +95,7 @@ enum StreamOf {
 /// The digest's last line for a record that holds no final event, read to
 /// its end by a worker that followed its run: the run is over, since the
 /// worker returned, and did not end.
-const NOT_ENDED_LINE: &str = "run did not end: its record holds no final event";
+pub(super) const NOT_ENDED_LINE: &str = "run did not end: its record holds no final event";
 
 /// `shown` is set to how the run ended, as its final event said, once that
 /// event's line is printed, and is left as it was for a stream that holds

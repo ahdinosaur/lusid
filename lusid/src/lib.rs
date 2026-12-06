@@ -97,8 +97,8 @@ use crate::reach::{
     start_here, way_in,
 };
 use crate::tui::{
-    PassedOn, Screen, TuiError, collect, is_tty_stdout, keep, listed_ending, pass_record_through,
-    pass_through, plain, plain_of_record, preview_then_apply, tui,
+    Canceling, PassedOn, Screen, TuiError, collect, is_tty_stdout, keep, listed_ending,
+    pass_record_through, pass_through, plain, plain_of_record, preview_then_apply, tui,
 };
 use crate::worker::{WorkerEnd, WorkerFailure};
 
@@ -348,9 +348,11 @@ pub enum Cmd {
     /// the listing is printed.
     ///
     /// With a RUN, that run is shown from its record as its live run was:
-    /// the plain log on stderr, or under --json the record's lines on
-    /// stdout. A run in flight is followed: what its record holds is
-    /// shown, then each event as the run writes it, to the final event.
+    /// the terminal UI on a terminal, else the plain log on stderr, or
+    /// under --json the record's lines on stdout. A run in flight is
+    /// followed: what its record holds is shown, then each event as the
+    /// run writes it, to the final event. The terminal UI answers an ask
+    /// that stands, and `x` there tells the run to stop, once it has asked.
     /// Any number of these may follow one run, and none changes it. Exits
     /// as the run ended, with the code its worker exited with, which an
     /// `apply` or a `preview` that stays to the end gives too, and 1 for a
@@ -811,15 +813,41 @@ impl Renderer<'static, tokio::io::Stdout> {
             Renderer::Plain
         }
     }
+
+    /// This renderer, picked as for a live run, as the one that shows a
+    /// run from its record: what `runs <machine> <run>` is given. On a
+    /// terminal that is the terminal UI, on `screen`, the screen of a run
+    /// `lusid` came back to. Else it is the plain log, or under `--json`
+    /// the record's lines from the line `from`, and each hands how the
+    /// run ended back through `ended`. A renderer [`pick`](Self::pick)
+    /// never gives is given back as it is.
+    fn of_a_record<'events>(
+        self,
+        from: u64,
+        ended: &'events mut Option<RunEnding>,
+        screen: &'events mut Screen,
+    ) -> Renderer<'events, tokio::io::Stdout> {
+        match self {
+            Renderer::Json(out) => Renderer::JsonOfRecord { out, from, ended },
+            Renderer::Tui(_) => Renderer::Tui(Some(screen)),
+            Renderer::Plain => Renderer::PlainOfRecord(ended),
+            already @ (Renderer::PlainOfRecord(_)
+            | Renderer::JsonOfRecord { .. }
+            | Renderer::Events(_)
+            | Renderer::Passed(_)
+            | Renderer::Kept(_)) => already,
+        }
+    }
 }
 
 impl<Out> Renderer<'_, Out> {
     /// Whether this is a front end that answers: it can show a run's ask
     /// and take the answer, and writes it on the stdin of the worker it
     /// reads, which is then started with `--answers`. The terminal UI
-    /// alone does. The plain log, `--json`, each reader of a record and
-    /// the reader of an MCP tool's run show no ask a person could answer,
-    /// so a run that none but they read needs approval where it asks.
+    /// alone does, for a run it started and for one it came back to. The
+    /// plain log and `--json`, of a live run or of a record, and the
+    /// reader of an MCP tool's run show no ask a person could answer, so a
+    /// run that none but they read needs approval where it asks.
     fn answers(&self) -> bool {
         match self {
             Renderer::Tui(_) => true,
@@ -929,13 +957,14 @@ pub async fn run(cli: Cli, config: Config) -> Result<(), AppError> {
                 );
                 write_stderr_line(&told)?;
             }
+            let picked = pick(OutputArgs { json });
             cmd_runs(
                 way,
                 config,
                 machine.machine_id,
                 secrets_dir,
                 run,
-                json,
+                picked,
                 from,
             )
             .await
@@ -1215,6 +1244,12 @@ async fn cmd_secrets(
 /// end: from the line that carries the number `from`, which is 0 but under
 /// `--json`.
 ///
+/// `picked` is the renderer a live run would be given. The listing is
+/// JSON where that is `--json`'s, and else the table, on a terminal too. A
+/// run is shown by that renderer as one of a record
+/// ([`Renderer::of_a_record`]): on a terminal the terminal UI, whose
+/// screen answers an ask that stands and can cancel the run.
+///
 /// A listing succeeds or fails by the read. A run that is followed is
 /// another thing: once the command has shown how that run ended, it exits
 /// as the run ended ([`as_the_run_ended`]), whatever comes after, so that
@@ -1228,11 +1263,12 @@ async fn cmd_runs(
     machine_id: String,
     secrets_dir: PathBuf,
     run: Option<RunName>,
-    json: bool,
+    picked: Renderer<'static, tokio::io::Stdout>,
     from: u64,
 ) -> Result<(), AppError> {
     match run {
         None => {
+            let json = matches!(picked, Renderer::Json(_));
             let mut written = Vec::new();
             let renderer = Renderer::<tokio::io::Stdout>::Kept(&mut written);
             let mode = Mode::Runs(Read::List);
@@ -1247,26 +1283,33 @@ async fn cmd_runs(
         }
         Some(run) => {
             let mut ended = None;
-            let renderer = if json {
-                Renderer::JsonOfRecord {
-                    out: tokio::io::stdout(),
-                    from,
-                    ended: &mut ended,
+            let cancel = {
+                let (config, id) = (config.clone(), machine_id.clone());
+                let (secrets_dir, run) = (secrets_dir.clone(), run.clone());
+                move || -> Canceling {
+                    let (config, id) = (config.clone(), id.clone());
+                    Box::pin(cancel_run(
+                        way,
+                        config,
+                        id,
+                        secrets_dir.clone(),
+                        run.clone(),
+                    ))
                 }
-            } else {
-                Renderer::PlainOfRecord(&mut ended)
             };
+            let mut screen = Screen::of_a_record(Box::new(cancel));
+            let renderer = picked.of_a_record(from, &mut ended, &mut screen);
             let mode = Mode::Runs(Read::Show {
                 run: run.clone(),
                 from,
                 follow: true,
-                // Neither renderer of a record shows an ask a person could
-                // answer.
-                answers: false,
+                answers: renderer.answers(),
             });
             let id = machine_id.clone();
             let followed = cmd_run(way, config, id, secrets_dir, None, mode, renderer).await;
-            as_the_run_ended(machine_id, run, ended, followed)
+            // The terminal UI hands back no ending: its screen holds it.
+            let shown = ended.or_else(|| screen.ending().cloned());
+            as_the_run_ended(machine_id, run, shown, followed)
         }
     }
 }
@@ -1609,6 +1652,7 @@ where
 /// by then, which is where it parts from [`left_or`].
 fn left_following(ended: Result<(), AppError>, followed: &Watched) -> Result<(), AppError> {
     let why = match &ended {
+        Err(AppError::Tui(TuiError::Left)) => "the terminal UI was left".to_owned(),
         Err(AppError::Tui(gone @ (TuiError::PassStdout(_) | TuiError::PassStderr(_)))) => {
             gone.to_string()
         }
@@ -3057,6 +3101,36 @@ mod tests {
         }
     }
 
+    /// `runs <machine> <run>` picks as a live run does, and is given the
+    /// renderer of a record: the terminal UI on a terminal, on the screen
+    /// of a run `lusid` came back to, and the plain log otherwise, or
+    /// under `--json` the record's lines. The terminal UI alone answers.
+    #[test]
+    fn runs_of_a_run_on_a_terminal_is_given_the_terminal_ui_and_the_plain_log_otherwise() {
+        // (--json, --no-tui, stdout is a terminal), then the renderer.
+        let cases = [
+            ((false, false, true), "tui"),
+            ((false, true, true), "plain of a record"),
+            ((false, false, false), "plain of a record"),
+            ((false, true, false), "plain of a record"),
+            ((true, false, true), "json of a record"),
+            ((true, false, false), "json of a record"),
+        ];
+        for ((json, no_tui, stdout_is_tty), expected) in cases {
+            let case = format!("--json {json}, --no-tui {no_tui}, a terminal {stdout_is_tty}");
+            let mut ended = None;
+            let mut screen = Screen::of_a_record(Box::new(|| Box::pin(async { Ok(()) })));
+            let picked = Renderer::pick(json, no_tui, stdout_is_tty);
+            let picked = picked.of_a_record(0, &mut ended, &mut screen);
+            assert_eq!(name_of(&picked), expected, "{case}");
+            assert_eq!(picked.answers(), expected == "tui", "{case}");
+            if expected == "tui" {
+                // The screen it was handed, which can tell the run to stop.
+                assert!(matches!(picked, Renderer::Tui(Some(_))), "{case}");
+            }
+        }
+    }
+
     /// A preview on a terminal is given the terminal UI, and the plain log
     /// where stdout is no terminal or the command line holds `--no-tui`.
     /// Under `--json` it is given neither. Each case is a command line as
@@ -4371,9 +4445,10 @@ setup: (params, system) =>
 
     /// What stops a follower's watching, with the record still there to
     /// read, each as the follow's error.
-    fn stops_the_watching() -> [AppError; 4] {
+    fn stops_the_watching() -> [AppError; 5] {
         let broken = || std::io::Error::from(std::io::ErrorKind::BrokenPipe);
         [
+            AppError::Tui(TuiError::Left),
             AppError::Tui(TuiError::PassStdout(broken())),
             AppError::Tui(TuiError::PassStderr(broken())),
             AppError::Tui(TuiError::Worker(WorkerFailure::NoStatus)),
