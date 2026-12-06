@@ -7,6 +7,9 @@
 //!
 //! A tool whose item holds a text of any length cuts the text first,
 //! through [`shorten`], so that no item is over the list's bound by itself.
+//!
+//! A tool whose list is read from a cursor holds each item to
+//! [`MAX_ITEM_BYTES`] too, so that no item keeps the cursor from moving on.
 
 use serde::Serialize;
 use serde_json::Value;
@@ -32,6 +35,20 @@ pub const MAX_LIST_BYTES: usize = 24 * 1024;
 /// The preview tool's description states the number, and so does
 /// `docs/reference/cli.md`, "A bounded result".
 pub const MAX_TEXT_BYTES: usize = 4 * 1024;
+
+/// The most bytes of JSON one item takes of a list that is read from a
+/// cursor, and the most a list takes that stands beside such a list, as the
+/// differences of a run that stopped stand beside its events.
+///
+/// A third of [`MAX_LIST_BYTES`]. What stands beside the events of a run
+/// is then its differences, at most this, a message of
+/// [`MAX_TEXT_BYTES`], and a few hundred bytes of words of a fixed
+/// length: under 13 KiB. So the list always has room for one item, and a
+/// cursor always moves on.
+///
+/// The events tool's description states the number, and so does
+/// `docs/reference/cli.md`, "A bounded result".
+pub const MAX_ITEM_BYTES: usize = MAX_LIST_BYTES / 3;
 
 /// What a result says of a list that was cut to fit the bound.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

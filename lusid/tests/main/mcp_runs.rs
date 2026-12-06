@@ -1,0 +1,505 @@
+//! The two tools of `lusid mcp` that read what a machine has run:
+//! `runs_list`, the history of its runs, and `run_events`, one run's events
+//! from a cursor. Each test leaves a run's record on the scratch machine
+//! with the `lusid` binary, then starts the server and reads it with a
+//! client.
+//!
+//! The test of a run in flight is in `held.rs`, with the tests that hold a
+//! run.
+
+use std::fs;
+
+use rmcp::model::CallToolResult;
+use serde_json::{Value, json};
+
+use lusid_apply_stdio::{AppUpdate, Sequenced};
+
+use crate::approved_apply::{chain_project, previewed};
+use crate::harness::{
+    FAILING_PROBE_PLAN, MACHINE, McpClient, PLAN_NAME, ScratchProject, directory_plan,
+};
+use crate::mcp::{MAX_LIST_BYTES, call_with, directories_plan, text, value};
+
+/// Call the history tool for `machine`.
+pub(crate) async fn runs_list(client: &McpClient, machine: &str) -> CallToolResult {
+    call_with(client, "runs_list", json!({ "machine": machine })).await
+}
+
+/// Call the events tool for the run `run` of `machine`, from the cursor
+/// `from`.
+pub(crate) async fn run_events(
+    client: &McpClient,
+    machine: &str,
+    run: &str,
+    from: u64,
+) -> CallToolResult {
+    let arguments = json!({ "machine": machine, "run": run, "from": from });
+    call_with(client, "run_events", arguments).await
+}
+
+/// Every result of the events tool for the run `run` of the project's
+/// machine: asked from 0, and then from each cursor it returns, until a
+/// result says that the run ended and that its list is whole.
+pub(crate) fn every_result(project: &ScratchProject, run: &str) -> Vec<Value> {
+    let (results, server) = project.mcp(&["mcp"], async |client| {
+        let mut results = Vec::new();
+        let mut from = 0;
+        loop {
+            let result = value(&run_events(client, MACHINE, run, from).await).clone();
+            let next = result["next"].as_u64().expect("a result has its cursor");
+            let last = result["cut"].is_null() && !result["ended"].is_null();
+            assert!(
+                last || next > from,
+                "the cursor moves on while there is more: {result}"
+            );
+            from = next;
+            results.push(result);
+            if last {
+                return results;
+            }
+        }
+    });
+    assert_eq!(server.code, Some(0), "{server}");
+    results
+}
+
+/// The entries of `results`, in order.
+fn entries(results: &[Value]) -> Vec<&Value> {
+    results
+        .iter()
+        .flat_map(|result| result["events"].as_array().expect("events is an array"))
+        .collect()
+}
+
+/// The name and the lines of the one record a worker of `project` kept,
+/// each line as JSON.
+fn only_record(project: &ScratchProject) -> (String, Vec<Value>) {
+    let mut records = project.records();
+    assert_eq!(records.len(), 1, "one record: {records:?}");
+    let (run, text) = records.remove(0);
+    let lines = text
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("a record's line is JSON"))
+        .collect();
+    (run, lines)
+}
+
+/// The name of the event the record's line `line` holds.
+fn event_name(line: &Value) -> &str {
+    let event = line["event"].as_object().expect("an event is an object");
+    event.keys().next().expect("an event has its name")
+}
+
+/// Hold that `entries` are the lines of a record, `lines`, none missing
+/// and none twice: each entry stands for the line of its `seq`, under that
+/// line's own event name and time, but an `OperationOutput`, which stands
+/// for each chunk an operation printed from its `seq` through its
+/// `through`.
+fn assert_stand_for(entries: &[&Value], lines: &[Value]) {
+    let mut at = 0;
+    for entry in entries {
+        assert_eq!(entry["seq"], at, "the next line of the record: {entry}");
+        let line = &lines[at as usize];
+        assert_eq!(entry["at"], line["at"], "{entry}");
+        if entry["event"] == "OperationOutput" {
+            let through = entry["through"]
+                .as_u64()
+                .expect("an output entry's last line");
+            assert!(through >= at, "{entry}");
+            for line in &lines[at as usize..=through as usize] {
+                assert!(
+                    matches!(
+                        event_name(line),
+                        "OperationApplyStdout" | "OperationApplyStderr"
+                    ),
+                    "{entry} stands for {line}"
+                );
+            }
+            at = through + 1;
+        } else {
+            assert_eq!(entry["event"], event_name(line), "{entry}");
+            at += 1;
+        }
+    }
+    assert_eq!(at as usize, lines.len(), "every line of the record");
+}
+
+#[test]
+fn after_an_apply_of_a_scratch_plan_the_runs_tool_lists_the_run_with_how_it_ended() {
+    let project = ScratchProject::new();
+    project.write_plan(&directory_plan(&project.target()));
+    let applied = project.lusid(&["--no-tui", "apply", MACHINE, "--yes"]);
+    assert_eq!(applied.code, Some(0), "{applied}");
+    // A second apply, which fails at a probe.
+    project.write_plan(FAILING_PROBE_PLAN);
+    let failed = project.lusid(&["--no-tui", "apply", MACHINE, "--yes"]);
+    assert_eq!(failed.code, Some(1), "{failed}");
+    // What the command lists, which holds each run's name and its times.
+    let listed = project.lusid(&["runs", MACHINE, "--json"]);
+    assert_eq!(listed.code, Some(0), "{listed}");
+    let listed: Value = serde_json::from_str(&listed.stdout).expect("one JSON object");
+
+    let (result, server) = project.mcp(&["mcp"], async |client| runs_list(client, MACHINE).await);
+
+    assert_eq!(server.code, Some(0), "{server}");
+    let result = value(&result);
+    let of = |at: usize, how: Value| {
+        let listed = &listed["runs"][at];
+        let mut ended = json!({ "at": listed["ended"]["at"] });
+        let fields = how.as_object().expect("an object").clone();
+        ended.as_object_mut().expect("an object").extend(fields);
+        json!({
+            "run": listed["run"],
+            "kind": "apply",
+            "began": listed["began"],
+            "plan": PLAN_NAME,
+            "selection": [],
+            "change_set": null,
+            "ended": ended,
+            "in_flight": false,
+            "unread": null,
+            "shortened": [],
+        })
+    };
+    // Newest first: the apply that failed, then the one that succeeded.
+    assert_eq!(
+        result,
+        &json!({
+            "runs": [
+                of(
+                    0,
+                    json!({ "how": "failed", "had_changes": null, "kind": "probe", "epoch": null })
+                ),
+                of(
+                    1,
+                    json!({ "how": "succeeded", "had_changes": true, "kind": null, "epoch": null })
+                ),
+            ],
+            "cut": null,
+        }),
+        "{server}"
+    );
+    for at in 0..2 {
+        assert!(result["runs"][at]["run"].is_string(), "{result}");
+        assert!(result["runs"][at]["began"].is_string(), "{result}");
+        assert!(result["runs"][at]["ended"]["at"].is_string(), "{result}");
+    }
+    // A read is no run: the machine still keeps the two applies' records.
+    assert_eq!(project.records().len(), 2, "{server}");
+}
+
+#[test]
+fn the_events_tool_asked_from_0_and_then_from_each_cursor_gives_the_record_s_events_none_missing_and_none_twice_and_its_last_result_says_how_the_run_ended()
+ {
+    let project = ScratchProject::new();
+    project.write_plan(&directories_plan(&project, 150));
+    let applied = project.lusid(&["--no-tui", "apply", MACHINE, "--yes"]);
+    assert_eq!(applied.code, Some(0), "{applied}");
+    let (run, lines) = only_record(&project);
+
+    let results = every_result(&project, &run);
+
+    assert!(
+        results.len() > 2,
+        "the record is over the bound of one result: {} result(s)",
+        results.len()
+    );
+    assert_stand_for(&entries(&results), &lines);
+    let last = results.last().expect("a result");
+    let final_line = lines.last().expect("a line");
+    assert_eq!(
+        last["ended"],
+        json!({
+            "seq": lines.len() - 1,
+            "at": final_line["at"],
+            "how": "succeeded",
+            "had_changes": true,
+            "kind": null,
+            "epoch": null,
+            "message": null,
+            "ask": null,
+            "differences": [],
+            "differences_cut": null,
+            "shortened": [],
+        })
+    );
+    assert_eq!(last["next"], lines.len());
+    assert_eq!(
+        entries(&results).last().map(|entry| &entry["event"]),
+        Some(&json!("RunEnded"))
+    );
+
+    // A call from the cursor the last result gave finds no more events,
+    // and says how the run ended as that result did.
+    let (after, server) = project.mcp(&["mcp"], async |client| {
+        run_events(client, MACHINE, &run, lines.len() as u64).await
+    });
+    assert_eq!(server.code, Some(0), "{server}");
+    assert_eq!(
+        value(&after),
+        &json!({ "events": [], "cut": null, "next": lines.len(), "ended": last["ended"] })
+    );
+}
+
+#[test]
+fn a_result_of_the_events_tool_is_within_the_bound_and_says_so_where_it_cut() {
+    let project = ScratchProject::new();
+    project.write_plan(&directories_plan(&project, 150));
+    let applied = project.lusid(&["--no-tui", "apply", MACHINE, "--yes"]);
+    assert_eq!(applied.code, Some(0), "{applied}");
+    let (run, lines) = only_record(&project);
+
+    let results = every_result(&project, &run);
+
+    // No operation of this plan prints, so each line is an entry.
+    let mut left = lines.len();
+    let bytes = |value: &Value| value.to_string().len();
+    for (at, result) in results.iter().enumerate() {
+        let entries = result["events"].as_array().expect("events is an array");
+        let within = bytes(&result["events"]) + bytes(&result["ended"]);
+        assert!(within <= MAX_LIST_BYTES, "{within} bytes: {result}");
+        if entries.len() < left {
+            assert_eq!(
+                result["cut"],
+                json!({ "returned": entries.len(), "total": left }),
+                "a cut list says how many of how many it holds"
+            );
+            // The entry left out first is the one the next result opens
+            // with: the list would be over the bound with it and its
+            // comma.
+            let left_out = &results[at + 1]["events"][0];
+            assert_eq!(left_out["seq"], result["next"], "{left_out}");
+            assert!(
+                within + 1 + bytes(left_out) > MAX_LIST_BYTES,
+                "the list is cut at the bound: {within} bytes"
+            );
+        } else {
+            assert_eq!(result["cut"], Value::Null, "{result}");
+        }
+        left -= entries.len();
+    }
+    assert_eq!(left, 0, "every entry was returned");
+    assert!(
+        results.iter().any(|result| !result["cut"].is_null()),
+        "a result was cut"
+    );
+}
+
+/// The two secrets of [`secrets_printed`]: one under the eight bytes the
+/// stream's redaction starts at, and one that holds a newline, which an
+/// operation's output is cut at.
+const SHORT_SECRET: &str = "Zq7Xk9w";
+const CUT_SECRET: (&str, &str) = ("first-half-Kp3mVx8", "second-half-Tn6bQz4");
+
+/// A project with two sealed secrets, whose plan writes each to a file
+/// under its target and then runs a command that prints both files. Returns
+/// it with the identity that reads the secrets.
+fn secrets_printed() -> (ScratchProject, String) {
+    let project = ScratchProject::new();
+    let cut = format!("{}\n{}", CUT_SECRET.0, CUT_SECRET.1);
+    let identity = project.seal_secrets(&[("short", SHORT_SECRET), ("cut", &cut)]);
+    project.write_plan(&format!(
+        r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/directory"
+    id: "dir"
+    params:
+      state: "present"
+      path: "{target}"
+  - module: "@resource/secret"
+    id: "short"
+    params:
+      name: "short"
+      path: "{target}/short"
+    requires: ["dir"]
+  - module: "@resource/secret"
+    id: "cut"
+    params:
+      name: "cut"
+      path: "{target}/cut"
+    requires: ["dir"]
+  - module: "@resource/command"
+    id: "prints"
+    params:
+      status: "install"
+      is_installed: "false"
+      install: "cat {target}/short {target}/cut"
+    requires: ["short", "cut"]
+"#,
+        target = project.target().display()
+    ));
+    (project, identity.display().to_string())
+}
+
+#[test]
+fn no_result_of_the_events_tool_holds_a_staged_secret_that_an_operation_printed_however_short_and_however_the_output_cut_it()
+ {
+    let (project, identity) = secrets_printed();
+    let applied = project.lusid(&[
+        "--identity",
+        &identity,
+        "--no-tui",
+        "apply",
+        MACHINE,
+        "--yes",
+    ]);
+    assert_eq!(applied.code, Some(0), "{applied}");
+    // The secrets were staged for the run, which wrote each to its file.
+    let written = |name: &str| fs::read_to_string(project.target().join(name)).expect("read it");
+    assert_eq!(written("short"), SHORT_SECRET, "{applied}");
+    assert_eq!(
+        written("cut"),
+        format!("{}\n{}", CUT_SECRET.0, CUT_SECRET.1)
+    );
+    // The operation printed both, and the record holds both: the stream's
+    // redaction takes no secret under eight bytes, and none that the
+    // output's chunks cut in two.
+    let (run, _) = only_record(&project);
+    let printed: Vec<u8> = fs::read_to_string(project.only_record_file())
+        .expect("read the record")
+        .lines()
+        .map(|line| serde_json::from_str::<Sequenced>(line).expect("a line is an event"))
+        .filter_map(|line| match line.event {
+            AppUpdate::OperationApplyStdout { stdout, .. } => Some(stdout),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    let printed = String::from_utf8(printed).expect("the output is text");
+    let secrets = [SHORT_SECRET, CUT_SECRET.0, CUT_SECRET.1];
+    for secret in secrets {
+        assert!(
+            printed.contains(secret),
+            "the record holds {secret:?}: {printed:?}"
+        );
+    }
+
+    let results = every_result(&project, &run);
+    let (listing, server) = project.mcp(&["mcp"], async |client| {
+        value(&runs_list(client, MACHINE).await).clone()
+    });
+
+    assert_eq!(server.code, Some(0), "{server}");
+    for result in results.iter().chain([&listing]) {
+        let result = result.to_string();
+        for secret in secrets {
+            assert!(!result.contains(secret), "{secret:?} is in {result}");
+        }
+    }
+    // A result says that the operation printed, and how much: the two
+    // chunks its output was cut into, of 26 and 19 bytes.
+    let entries = entries(&results);
+    let output: Vec<&&Value> = entries
+        .iter()
+        .filter(|entry| entry["event"] == "OperationOutput")
+        .collect();
+    assert_eq!(output.len(), 1, "one operation printed: {output:?}");
+    assert_eq!(output[0]["stdout"], json!({ "chunks": 2, "bytes": 45 }));
+    assert_eq!(output[0]["stderr"], json!({ "chunks": 0, "bytes": 0 }));
+}
+
+#[test]
+fn for_a_run_that_ended_as_not_as_approved_the_last_result_of_the_events_tool_holds_each_difference_with_its_mark_and_counts_the_epoch_from_1()
+ {
+    let project = chain_project();
+    let target = project.target();
+    let change_set = previewed(&project);
+    // The directory of the first epoch is made behind the plan's back, so
+    // the apply finds no change where one was approved. Its answer was no
+    // prediction: the run had changed nothing when it probed the atom.
+    fs::create_dir(target.join("first")).expect("change the scratch target");
+    let stopped = project.lusid(&["apply", MACHINE, "--change-set", &change_set]);
+    assert_eq!(stopped.code, Some(3), "{stopped}");
+    let records = project.records();
+    let (run, record) = records.last().expect("the apply's record");
+    assert!(run.ends_with("-apply"), "{run}");
+
+    let results = every_result(&project, run);
+
+    let ended = &results.last().expect("a result")["ended"];
+    assert_eq!(ended["how"], "failed", "{ended}");
+    assert_eq!(ended["kind"], "not-as-approved", "{ended}");
+    // The stream's final event counts the epoch from 0.
+    assert!(
+        record.contains("\"kind\":\"NotAsApproved\",\"resource_epoch\":0,"),
+        "{record}"
+    );
+    assert_eq!(ended["epoch"], 1, "{ended}");
+    assert_eq!(
+        ended["differences"],
+        json!([{
+            "atom": format!("directory:{}/first", target.display()),
+            "difference": "NoChange",
+            "predicted": false,
+            "item": null,
+        }]),
+        "{ended}"
+    );
+    assert_eq!(ended["differences_cut"], Value::Null, "{ended}");
+    let message = ended["message"].as_str().expect("a failed run's message");
+    assert!(
+        message.starts_with("resource epoch 1 of 2 is not as its change set approved: "),
+        "{message:?}"
+    );
+    assert_eq!(ended["shortened"], json!([]), "{ended}");
+    // The run stopped before any operation, and the events say so.
+    let entries = entries(&results);
+    assert!(
+        !entries
+            .iter()
+            .any(|entry| entry["event"] == "OperationApplyStart"),
+        "no operation ran: {entries:?}"
+    );
+}
+
+#[test]
+fn the_events_tool_refuses_a_run_with_no_record_a_text_that_is_no_run_s_name_and_a_cursor_past_the_record()
+ {
+    let project = ScratchProject::new();
+    project.write_plan(&directory_plan(&project.target()));
+    let applied = project.lusid(&["--no-tui", "apply", MACHINE, "--yes"]);
+    assert_eq!(applied.code, Some(0), "{applied}");
+    let (run, lines) = only_record(&project);
+    let no_such_run = "20200101-000000-000-apply";
+    let past = lines.len() as u64 + 5;
+
+    let ((no_record, no_name, no_cursor), server) = project.mcp(&["mcp"], async |client| {
+        (
+            run_events(client, MACHINE, no_such_run, 0).await,
+            // No machine is named either: the name is read first.
+            run_events(client, "nowhere", "../../etc/passwd", 0).await,
+            run_events(client, MACHINE, &run, past).await,
+        )
+    });
+
+    assert_eq!(server.code, Some(0), "{server}");
+    let refusal = |result: &CallToolResult| {
+        assert_eq!(result.is_error, Some(true), "{result:?}");
+        assert_eq!(result.structured_content, None, "{result:?}");
+        text(result).to_owned()
+    };
+    assert_eq!(
+        refusal(&no_record),
+        format!("machine {MACHINE:?} keeps no record of the run {no_such_run}"),
+        "{server}"
+    );
+    assert_eq!(
+        refusal(&no_name),
+        "\"../../etc/passwd\" is no run's name: a name is a time and what the run is, \
+         as 20261206-023643-123-apply",
+        "{server}"
+    );
+    assert_eq!(
+        refusal(&no_cursor),
+        format!(
+            "the record of the run {run} holds no line {}, so {past} is no cursor of it: \
+             ask from 0, or from the `next` of a result",
+            past - 1
+        ),
+        "{server}"
+    );
+    // No read kept a record of its own.
+    assert_eq!(project.records().len(), 1, "{server}");
+}

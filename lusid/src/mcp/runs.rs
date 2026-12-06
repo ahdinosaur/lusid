@@ -1,0 +1,1519 @@
+//! What the two tools that read a machine's records return: a [`Row`] for
+//! each run of a listing, and for one run its events from a cursor, each as
+//! an [`Entry`], with how the run [`Ended`].
+//!
+//! A record holds its run's stream, and a tool returns only what is worth
+//! an agent's reading of it:
+//!
+//! - **None of what an operation printed.** The stream's redaction of an
+//!   operation's output is not whole, and a credential lusid does not
+//!   manage is never redacted. So an entry counts the chunks and the bytes
+//!   an operation printed, and holds no byte of them.
+//! - **No tree.** A tree is larger than the list's bound, so an entry
+//!   counts what it holds.
+//! - **An epoch counted from 1**, as the plain log's last line counts
+//!   one. The stream counts from 0.
+//!
+//! A read from a cursor is folded as its lines arrive, by [`Events`], so
+//! what a tool keeps of a record is bounded whatever the record's length.
+
+use std::io;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
+use serde::Serialize;
+use serde_json::{Value, json};
+use thiserror::Error;
+use tokio::io::AsyncWrite;
+
+use lusid_apply_stdio::{
+    AppUpdate, Difference, EpochAsk, ListedRun, Phase, RunEnding, RunErrorKind, RunName, Sequenced,
+    Unapproved,
+};
+use lusid_plan::{PlanPath, SelectionName};
+use lusid_render::{DiffOptions, Render, render_change};
+use lusid_resource::{AtomKey, ChangeKind, ResourceChangeTrait};
+
+use super::bound::{self, Cut};
+use super::{Counts, Shortened, counts, ending_word, shorten, with_place};
+use crate::tui::{count_tree_leaves, kind_word};
+
+/// One run of a machine, as the history tool lists it: what `lusid runs
+/// <machine> --json` holds of the run, flat, with how it ended in words of
+/// a fixed length. The message of a failed run and the differences of one
+/// that stopped are the events tool's to give.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub(super) struct Row {
+    /// The run's name, which the events tool takes.
+    run: RunName,
+
+    /// What the run is: `apply`, `preview` or `parse`.
+    kind: &'static str,
+
+    /// When the run began, and `None` for a record with no first line.
+    began: Option<String>,
+
+    /// The plan file the run was given, by its name.
+    plan: Option<String>,
+
+    /// The names of the part of the plan the run covers, and none for the
+    /// whole plan. None too where the names are over
+    /// [`bound::MAX_TEXT_BYTES`] together, which `shortened` then says: a
+    /// name is whole or it is no name, so the list is left out whole.
+    selection: Vec<SelectionName>,
+
+    /// The digest of the change set an apply was held to.
+    change_set: Option<String>,
+
+    /// How the run ended, and `None` for a run that has not.
+    ended: Option<HowEnded>,
+
+    /// Whether the run is in flight. A run that has not ended and is not
+    /// in flight did not end.
+    in_flight: bool,
+
+    /// Why the record does not read as this lusid's stream.
+    unread: Option<String>,
+
+    /// The `unread`, where it was cut to fit [`bound::MAX_TEXT_BYTES`],
+    /// and the `selection`, where it was left out.
+    shortened: Vec<Shortened>,
+}
+
+/// How a run ended, in words of a fixed length.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub(super) struct HowEnded {
+    /// When the final event was written.
+    at: String,
+
+    /// `succeeded`, `failed`, `aborted` or `needs-approval`.
+    how: &'static str,
+
+    /// Whether a run that succeeded changed anything.
+    had_changes: Option<bool>,
+
+    /// The kind of a failed run's error, as the plain log names it.
+    kind: Option<&'static str>,
+
+    /// The epoch a run stopped at, counted from 1: one that was aborted,
+    /// needs approval or is not as approved.
+    epoch: Option<usize>,
+}
+
+/// A time as a line of the stream holds one, to the millisecond.
+fn time(at: impl std::fmt::Display) -> String {
+    format!("{at:.3}")
+}
+
+/// What a listing says of one run, as the history tool returns it. So
+/// that no row is over the list's bound by itself, and keeps every older
+/// run out of the list with it, a selection of a great many names is left
+/// out, and the row says so.
+pub(super) fn row(listed: &ListedRun) -> Result<Row, serde_json::Error> {
+    let mut shortened = Vec::new();
+    let unread = listed.unread.as_deref();
+    let (plan, mut selection, change_set) = match &listed.started {
+        Some(start) => (
+            Some(start.plan.clone()),
+            start.selection.clone(),
+            start.change_set.clone(),
+        ),
+        None => (None, Vec::new(), None),
+    };
+    let bytes = serde_json::to_string(&selection)?.len();
+    if bytes > bound::MAX_TEXT_BYTES {
+        selection.clear();
+        shortened.push(Shortened {
+            field: "selection",
+            bytes,
+        });
+    }
+    Ok(Row {
+        run: listed.run.clone(),
+        kind: listed.run.kind().word(),
+        began: listed.began.map(time),
+        plan,
+        selection,
+        change_set,
+        ended: listed
+            .ended
+            .as_ref()
+            .map(|ended| how_ended(time(ended.at), &ended.ending)),
+        in_flight: listed.in_flight,
+        unread: unread.map(|why| shorten("unread", why, &mut shortened)),
+        shortened,
+    })
+}
+
+/// How the run whose final event was written at `at` ended.
+fn how_ended(at: String, ending: &RunEnding) -> HowEnded {
+    let (had_changes, kind, epoch) = match ending {
+        RunEnding::Succeeded { had_changes } => (Some(*had_changes), None, None),
+        RunEnding::Failed { error } => {
+            let epoch = match &error.kind {
+                RunErrorKind::NotAsApproved { resource_epoch, .. } => Some(resource_epoch + 1),
+                _ => None,
+            };
+            (None, Some(kind_word(&error.kind)), epoch)
+        }
+        RunEnding::Aborted { resource_epoch } | RunEnding::NeedsApproval { resource_epoch, .. } => {
+            (None, None, Some(resource_epoch + 1))
+        }
+    };
+    HowEnded {
+        at,
+        how: ending_word(ending),
+        had_changes,
+        kind,
+        epoch,
+    }
+}
+
+/// How a run ended, as the events tool returns it beside its list: what a
+/// listing's row says, and what a row leaves out.
+#[derive(Debug, PartialEq, Serialize)]
+struct Ended {
+    /// The final event's sequence number: the record's last.
+    seq: u64,
+
+    #[serde(flatten)]
+    how: HowEnded,
+
+    /// A failed run's message, with where the error is before it, cut to
+    /// [`bound::MAX_TEXT_BYTES`].
+    message: Option<String>,
+
+    /// Which ask nobody answered, `epoch` or `unknown`, in a run that
+    /// needs approval.
+    ask: Option<&'static str>,
+
+    /// What a run held to a change set found other than was approved,
+    /// where it stopped on that, as many as fit
+    /// [`bound::MAX_ITEM_BYTES`].
+    differences: Vec<Value>,
+
+    /// What was cut from `differences`.
+    differences_cut: Option<Cut>,
+
+    /// The `message`, where it was cut.
+    shortened: Vec<Shortened>,
+}
+
+/// One atom that a run found other than its change set approved.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+struct DifferenceEntry<'ending> {
+    /// The atom's key.
+    atom: &'ending AtomKey,
+
+    /// How it differs, by the name the stream gives the difference.
+    difference: &'static str,
+
+    /// The difference's mark: whether the approved answer was a
+    /// prediction. `None` where there is none.
+    predicted: Option<bool>,
+
+    /// The item whose handlers the change set does not hold as they would
+    /// fire, for a difference of handlers.
+    item: Option<&'ending PlanPath>,
+}
+
+fn difference_entry(unapproved: &Unapproved) -> DifferenceEntry<'_> {
+    let (difference, item) = match &unapproved.difference {
+        Difference::Change { .. } => ("Change", None),
+        Difference::NoChange {} => ("NoChange", None),
+        Difference::OtherChange { .. } => ("OtherChange", None),
+        Difference::WasUnknown {} => ("WasUnknown", None),
+        Difference::Handlers { item } => ("Handlers", Some(item)),
+    };
+    DifferenceEntry {
+        atom: &unapproved.atom,
+        difference,
+        predicted: unapproved.difference.predicted(),
+        item,
+    }
+}
+
+/// How the run ended whose final event is the line `seq`, written at `at`.
+fn ended(seq: u64, at: String, ending: &RunEnding) -> Result<Ended, serde_json::Error> {
+    let mut shortened = Vec::new();
+    let (message, ask, found): (_, _, &[Unapproved]) = match ending {
+        RunEnding::Succeeded { .. } | RunEnding::Aborted { .. } => (None, None, &[]),
+        RunEnding::Failed { error } => {
+            let message = shorten("message", &with_place(error), &mut shortened);
+            let found = match &error.kind {
+                RunErrorKind::NotAsApproved { differences, .. } => differences.as_slice(),
+                _ => &[],
+            };
+            (Some(message), None, found)
+        }
+        RunEnding::NeedsApproval {
+            ask, differences, ..
+        } => (None, Some(ask_word(*ask)), differences.as_slice()),
+    };
+    let found: Vec<DifferenceEntry> = found.iter().map(difference_entry).collect();
+    let (differences, differences_cut) = bound::fit(&found, bound::MAX_ITEM_BYTES)?;
+    Ok(Ended {
+        seq,
+        how: how_ended(at, ending),
+        message,
+        ask,
+        differences,
+        differences_cut,
+        shortened,
+    })
+}
+
+/// Which ask it is, in a word.
+fn ask_word(ask: EpochAsk) -> &'static str {
+    match ask {
+        EpochAsk::Epoch => "epoch",
+        EpochAsk::Unknown => "unknown",
+    }
+}
+
+/// One entry of the events tool's list: one event of the record, or for
+/// [`EventEntry::OperationOutput`] each chunk an operation printed from
+/// `seq` through its `through`. So every line of the record from the
+/// cursor on stands in one entry, and in no other.
+#[derive(Debug, PartialEq, Serialize)]
+struct Entry {
+    /// The event's sequence number: its line's place in the record.
+    seq: u64,
+
+    /// When the line was written.
+    at: String,
+
+    #[serde(flatten)]
+    event: EventEntry,
+
+    /// Each text of the entry that was cut to [`bound::MAX_TEXT_BYTES`].
+    shortened: Vec<Shortened>,
+}
+
+impl Entry {
+    /// The sequence number of the last line the entry stands for.
+    fn last_seq(&self) -> u64 {
+        match &self.event {
+            EventEntry::OperationOutput { through, .. } => *through,
+            _ => self.seq,
+        }
+    }
+}
+
+/// What an entry holds of its event, under the event's name in the stream.
+/// An atom is named by its key and an operation as the plain log names
+/// one, `0.1`: its epoch of operations and its place in it. A count's key
+/// says what it counts and ends in `_total`, or in what it counts of them,
+/// as `atoms_changed`: the bare `atoms` is a list of keys wherever lusid
+/// writes it.
+#[derive(Debug, PartialEq, Serialize)]
+#[serde(tag = "event")]
+enum EventEntry {
+    StreamVersion {
+        version: u32,
+    },
+
+    RunStarted {
+        run: RunName,
+        kind: &'static str,
+        plan: String,
+        selection: Vec<SelectionName>,
+        change_set: Option<String>,
+    },
+
+    /// The plan as it was read: how many items it holds.
+    ResourceParams {
+        items_total: usize,
+    },
+
+    PipelineInfo {
+        epochs_total: usize,
+    },
+
+    ResourcesStart {},
+
+    /// The tree of atoms: how many it holds. The plan tree tool returns a
+    /// plan's tree.
+    ResourcesNode {
+        atoms_total: usize,
+    },
+
+    ResourcesComplete {},
+
+    /// The part of the plan a run of a selection covers: how many atoms
+    /// its names name, and how many more were pulled in.
+    RunCovers {
+        atoms_selected: usize,
+        atoms_pulled_in: usize,
+    },
+
+    ResourceStatesNodeStart {
+        atom: AtomKey,
+    },
+
+    ResourceStatesNodeComplete {
+        atom: AtomKey,
+        state: String,
+    },
+
+    /// `kind` and `change` are `None` for an atom that is as the plan
+    /// wants it. The change is as the preview tool shows one.
+    ResourceChangesNode {
+        atom: AtomKey,
+        kind: Option<ChangeKind>,
+        change: Option<String>,
+    },
+
+    OperationsNode {
+        atom: AtomKey,
+        operations_total: usize,
+    },
+
+    /// An epoch of operations: a line for each, its name and then the
+    /// operation as lusid shows it to a person.
+    OperationsApplyEpochAdded {
+        epoch: usize,
+        phase: &'static str,
+        operations: String,
+    },
+
+    OperationApplyStart {
+        operation: String,
+    },
+
+    /// What one operation printed, from this entry's `seq` through
+    /// `through`: how much, and none of it.
+    OperationOutput {
+        through: u64,
+        operation: String,
+        stdout: Printed,
+        stderr: Printed,
+    },
+
+    OperationApplyComplete {
+        operation: String,
+        error: Option<String>,
+    },
+
+    ResourceApplyFailed {
+        atom: AtomKey,
+        error: String,
+    },
+
+    EpochReady {
+        epoch: usize,
+        ask: &'static str,
+        atoms_total: usize,
+        atoms_changed: usize,
+        handlers_total: usize,
+    },
+
+    /// A preview's change set: what names it and how much it holds. The
+    /// preview tool returns a change set's entries.
+    ChangeSet {
+        digest: String,
+        counts: Counts,
+        selection: Vec<SelectionName>,
+    },
+
+    /// The final event. The result's `ended` says the rest.
+    RunEnded {
+        how: &'static str,
+    },
+
+    /// An event whose entry is over [`bound::MAX_ITEM_BYTES`] by itself,
+    /// as one that holds a great many names: its name, and how long its
+    /// entry would be. So no entry keeps a cursor from moving on.
+    TooLong {
+        of: String,
+        bytes: usize,
+    },
+}
+
+/// How much an operation printed on one of its two streams, as the record
+/// holds it.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
+struct Printed {
+    /// How many chunks: an operation's output is cut at each newline and
+    /// each carriage return.
+    chunks: usize,
+
+    /// How many bytes they hold together.
+    bytes: usize,
+}
+
+impl Printed {
+    /// Count one more chunk, of `bytes` bytes.
+    fn one_more(&mut self, bytes: usize) {
+        self.chunks += 1;
+        self.bytes += bytes;
+    }
+}
+
+/// The name of the operation at `index`, as the plain log gives it.
+fn operation_name((epoch, place): (usize, usize)) -> String {
+    format!("{epoch}.{place}")
+}
+
+/// What an entry holds of `event`, with each text that was cut noted in
+/// `shortened`. A chunk of an operation's output is no entry of its own:
+/// [`Events`] counts it into one.
+fn event_entry(seq: u64, event: AppUpdate, shortened: &mut Vec<Shortened>) -> EventEntry {
+    match event {
+        AppUpdate::StreamVersion { version } => EventEntry::StreamVersion { version },
+        AppUpdate::RunStarted(start) => EventEntry::RunStarted {
+            kind: start.kind.word(),
+            run: start.run,
+            plan: start.plan,
+            selection: start.selection,
+            change_set: start.change_set,
+        },
+        AppUpdate::ResourceParams { resource_params } => EventEntry::ResourceParams {
+            items_total: count_tree_leaves(&resource_params),
+        },
+        AppUpdate::PipelineInfo {
+            resource_epochs_total,
+            ..
+        } => EventEntry::PipelineInfo {
+            epochs_total: resource_epochs_total,
+        },
+        AppUpdate::ResourcesStart {} => EventEntry::ResourcesStart {},
+        AppUpdate::ResourcesNode { tree } => EventEntry::ResourcesNode {
+            atoms_total: count_tree_leaves(&tree),
+        },
+        AppUpdate::ResourcesComplete {} => EventEntry::ResourcesComplete {},
+        AppUpdate::RunCovers { covered } => {
+            let pulled_in = covered.iter().filter(|entry| entry.pulled_in).count();
+            EventEntry::RunCovers {
+                atoms_selected: covered.len() - pulled_in,
+                atoms_pulled_in: pulled_in,
+            }
+        }
+        AppUpdate::ResourceStatesNodeStart { atom } => EventEntry::ResourceStatesNodeStart { atom },
+        AppUpdate::ResourceStatesNodeComplete { atom, state } => {
+            let state = state.render().to_plain_string();
+            EventEntry::ResourceStatesNodeComplete {
+                atom,
+                state: shorten("state", &state, shortened),
+            }
+        }
+        AppUpdate::ResourceChangesNode { atom, change } => {
+            let kind = change.as_ref().map(ResourceChangeTrait::kind);
+            let change = change.map(|change| {
+                let text = render_change(&change, DiffOptions::default()).to_plain_string();
+                shorten("change", &text, shortened)
+            });
+            EventEntry::ResourceChangesNode { atom, kind, change }
+        }
+        AppUpdate::OperationsNode { atom, operations } => EventEntry::OperationsNode {
+            atom,
+            operations_total: count_tree_leaves(&operations),
+        },
+        AppUpdate::OperationsApplyEpochAdded {
+            epoch_index,
+            resource_epoch,
+            phase,
+            operations,
+        } => {
+            let lines: Vec<String> = operations
+                .iter()
+                .enumerate()
+                .map(|(place, operation)| {
+                    let name = operation_name((epoch_index, place));
+                    format!("{name} {}", operation.render().to_plain_string())
+                })
+                .collect();
+            EventEntry::OperationsApplyEpochAdded {
+                epoch: resource_epoch + 1,
+                phase: match phase {
+                    Phase::Change => "change",
+                    Phase::OnChange => "on-change",
+                },
+                operations: shorten("operations", &lines.join("\n"), shortened),
+            }
+        }
+        AppUpdate::OperationApplyStart { index } => EventEntry::OperationApplyStart {
+            operation: operation_name(index),
+        },
+        AppUpdate::OperationApplyStdout { index, stdout } => {
+            let mut printed = Printed::default();
+            printed.one_more(stdout.len());
+            EventEntry::OperationOutput {
+                through: seq,
+                operation: operation_name(index),
+                stdout: printed,
+                stderr: Printed::default(),
+            }
+        }
+        AppUpdate::OperationApplyStderr { index, stderr } => {
+            let mut printed = Printed::default();
+            printed.one_more(stderr.len());
+            EventEntry::OperationOutput {
+                through: seq,
+                operation: operation_name(index),
+                stdout: Printed::default(),
+                stderr: printed,
+            }
+        }
+        AppUpdate::OperationApplyComplete { index, error } => EventEntry::OperationApplyComplete {
+            operation: operation_name(index),
+            error: error.map(|error| shorten("error", &error, shortened)),
+        },
+        AppUpdate::ResourceApplyFailed { atom, error } => EventEntry::ResourceApplyFailed {
+            atom,
+            error: shorten("error", &error, shortened),
+        },
+        AppUpdate::EpochReady {
+            resource_epoch,
+            summary,
+        } => EventEntry::EpochReady {
+            epoch: resource_epoch + 1,
+            ask: ask_word(summary.ask),
+            atoms_total: summary.atoms_total,
+            atoms_changed: summary.atoms_changed,
+            handlers_total: summary.handlers.len(),
+        },
+        AppUpdate::ChangeSet(change_set) => EventEntry::ChangeSet {
+            digest: change_set.digest().to_owned(),
+            counts: counts(&change_set),
+            selection: change_set.selection().to_vec(),
+        },
+        AppUpdate::RunEnded(ending) => EventEntry::RunEnded {
+            how: ending_word(&ending),
+        },
+    }
+}
+
+/// Why a read of a run's events gives no result. Its message is a tool
+/// error's text.
+#[derive(Error, Debug)]
+pub(super) enum EventsError {
+    /// The record holds no line just before the cursor, so the cursor is
+    /// past what the record holds. No result of the tool gave it: ask from
+    /// 0, or from a result's `next`.
+    #[error(
+        "the record of the run {run} holds no line {before}, so {from} is no cursor of it: \
+         ask from 0, or from the `next` of a result"
+    )]
+    NoSuchCursor {
+        run: RunName,
+        from: u64,
+        before: u64,
+    },
+
+    /// A line that `lusid` passed on as an event of the record does not
+    /// read as one here, or its entry cannot be written: a fault of
+    /// lusid's.
+    #[error("a line of the record could not be read into the result: {0}")]
+    Fault(#[source] serde_json::Error),
+
+    /// The result could not be written as JSON.
+    #[error("failed to encode the events as JSON: {0}")]
+    Json(#[source] serde_json::Error),
+}
+
+/// The fold of one read of a run's record from a cursor: it is written the
+/// record's lines, as `lusid runs <machine> <run> --json --from` passes
+/// them on, and keeps of them what the events tool returns.
+///
+/// The read starts one line before the cursor, [`Events::point`]. That
+/// line is no entry: it says that the cursor is one the record has, and
+/// where it is the final event, that the run has ended with nothing after
+/// it. So a call from the cursor a run's last result gave says how the run
+/// ended, as that result did.
+///
+/// It keeps entries only until they are over the list's bound, and counts
+/// the rest, so what it holds is bounded whatever the record's length.
+#[derive(Debug)]
+pub(super) struct Events {
+    run: RunName,
+    from: u64,
+
+    /// The bytes of a line whose end has not been written yet.
+    pending: Vec<u8>,
+
+    /// Whether the line before the cursor was read, or the cursor is 0.
+    at_a_cursor: bool,
+
+    /// The first entries from the cursor, as many as may fit the bound.
+    kept: Vec<Entry>,
+
+    /// How many bytes of JSON `kept` took, each entry as it was added.
+    kept_bytes: usize,
+
+    /// Whether an entry was left out of `kept`, and so every one after it.
+    full: bool,
+
+    /// How many entries the record holds from the cursor on.
+    total: usize,
+
+    /// The operation whose output the last entry counts, and whether that
+    /// entry is the last of `kept`. `None` where the last entry is of
+    /// another event.
+    open: Option<((usize, usize), bool)>,
+
+    /// The final event, where the read came to it: its sequence number,
+    /// when it was written, and what it says.
+    ended: Option<(u64, String, RunEnding)>,
+
+    /// Why a line could not be folded, the first that could not.
+    fault: Option<serde_json::Error>,
+}
+
+impl Events {
+    /// A fold of the record of `run`, for a result from the cursor `from`.
+    pub(super) fn from_cursor(run: RunName, from: u64) -> Self {
+        Self {
+            run,
+            from,
+            pending: Vec::new(),
+            at_a_cursor: from == 0,
+            kept: Vec::new(),
+            kept_bytes: 0,
+            full: false,
+            total: 0,
+            open: None,
+            ended: None,
+            fault: None,
+        }
+    }
+
+    /// The point to read the record from: the line before the cursor.
+    pub(super) fn point(&self) -> u64 {
+        self.from.saturating_sub(1)
+    }
+
+    /// Take the next bytes of the record, and fold each line they end.
+    fn take(&mut self, bytes: &[u8]) {
+        self.pending.extend_from_slice(bytes);
+        while let Some(newline) = self.pending.iter().position(|byte| *byte == b'\n') {
+            let line: Vec<u8> = self.pending.drain(..=newline).collect();
+            self.fold_line(&line);
+        }
+    }
+
+    fn fold_line(&mut self, line: &[u8]) {
+        if line.iter().all(u8::is_ascii_whitespace) {
+            return;
+        }
+        match serde_json::from_slice::<Sequenced>(line) {
+            Ok(line) => self.fold(line),
+            Err(error) => {
+                self.fault.get_or_insert(error);
+            }
+        }
+    }
+
+    /// Fold one line of the record.
+    fn fold(&mut self, Sequenced { seq, at, event }: Sequenced) {
+        if let AppUpdate::RunEnded(ending) = &event {
+            self.ended = Some((seq, time(at), ending.clone()));
+        }
+        if seq + 1 == self.from {
+            self.at_a_cursor = true;
+        }
+        if seq < self.from {
+            // The version, which every read opens with, or the line
+            // before the cursor.
+            return;
+        }
+        let output = match &event {
+            AppUpdate::OperationApplyStdout { index, stdout } => Some((*index, true, stdout.len())),
+            AppUpdate::OperationApplyStderr { index, stderr } => {
+                Some((*index, false, stderr.len()))
+            }
+            _ => None,
+        };
+        if let Some((index, is_stdout, bytes)) = output
+            && let Some((open, is_kept)) = self.open
+            && open == index
+        {
+            // One more chunk of the operation the last entry counts.
+            if is_kept
+                && let Some(Entry {
+                    event:
+                        EventEntry::OperationOutput {
+                            through,
+                            stdout,
+                            stderr,
+                            ..
+                        },
+                    ..
+                }) = self.kept.last_mut()
+            {
+                *through = seq;
+                let printed = if is_stdout { stdout } else { stderr };
+                printed.one_more(bytes);
+            }
+            return;
+        }
+
+        let mut shortened = Vec::new();
+        let event = event_entry(seq, event, &mut shortened);
+        let mut entry = Entry {
+            seq,
+            at: time(at),
+            event,
+            shortened,
+        };
+        self.total += 1;
+        let mut is_kept = false;
+        if !self.full {
+            let bytes = match stub_where_too_long(&mut entry) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    self.fault.get_or_insert(error);
+                    return;
+                }
+            };
+            // The comma before it, where it is not the first.
+            self.kept_bytes += bytes + usize::from(!self.kept.is_empty());
+            if self.kept_bytes + 2 > bound::MAX_LIST_BYTES {
+                self.full = true;
+            } else {
+                self.open = output.map(|(index, ..)| (index, true));
+                self.kept.push(entry);
+                is_kept = true;
+            }
+        }
+        if !is_kept {
+            self.open = output.map(|(index, ..)| (index, false));
+        }
+    }
+
+    /// What the events tool returns of the read: the entries from the
+    /// cursor that fit the bound with how the run ended beside them, the
+    /// cut, the cursor to ask from next, and how the run ended, where the
+    /// record holds its final event.
+    pub(super) fn result(mut self) -> Result<Value, EventsError> {
+        let last = std::mem::take(&mut self.pending);
+        self.fold_line(&last);
+        if let Some(fault) = self.fault {
+            return Err(EventsError::Fault(fault));
+        }
+        if !self.at_a_cursor {
+            return Err(EventsError::NoSuchCursor {
+                run: self.run,
+                from: self.from,
+                before: self.from - 1,
+            });
+        }
+        let ended = match self.ended {
+            Some((seq, at, ending)) => Some(ended(seq, at, &ending).map_err(EventsError::Json)?),
+            None => None,
+        };
+        let ended = serde_json::to_value(ended).map_err(EventsError::Json)?;
+        // The list and how the run ended are within the bound together.
+        let budget = bound::MAX_LIST_BYTES.saturating_sub(ended.to_string().len());
+        let (events, _) = bound::fit(&self.kept, budget).map_err(EventsError::Json)?;
+        debug_assert!(
+            self.total == 0 || !events.is_empty(),
+            "the list has room for one entry, so a cursor moves on"
+        );
+        let cut = (events.len() < self.total).then_some(Cut {
+            returned: events.len(),
+            total: self.total,
+        });
+        let next = match events.len().checked_sub(1) {
+            Some(last) => self.kept[last].last_seq() + 1,
+            None => self.from,
+        };
+        Ok(json!({ "events": events, "cut": cut, "next": next, "ended": ended }))
+    }
+}
+
+/// How many bytes of JSON `entry` takes, once an entry that is over
+/// [`bound::MAX_ITEM_BYTES`] by itself has been made its
+/// [`EventEntry::TooLong`].
+fn stub_where_too_long(entry: &mut Entry) -> Result<usize, serde_json::Error> {
+    let bytes = serde_json::to_string(entry)?.len();
+    if bytes <= bound::MAX_ITEM_BYTES {
+        return Ok(bytes);
+    }
+    // The event's name, as the entry would have written it.
+    let written = serde_json::to_value(&entry.event)?;
+    let Some(of) = written["event"].as_str() else {
+        return Err(serde::ser::Error::custom(
+            "an entry is written with no name of its event",
+        ));
+    };
+    entry.event = EventEntry::TooLong {
+        of: of.to_owned(),
+        bytes,
+    };
+    entry.shortened.clear();
+    Ok(serde_json::to_string(entry)?.len())
+}
+
+impl AsyncWrite for Events {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.take(bytes);
+        Poll::Ready(Ok(bytes.len()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use lusid_apply_stdio::{Ended as ListedEnded, RunError, RunStart};
+
+    use super::*;
+
+    /// When every line of these tests was written, and as a result gives
+    /// it.
+    const AT: &str = "2026-12-06T02:36:43.5Z";
+    const AT_SHOWN: &str = "2026-12-06T02:36:43.500Z";
+
+    const RUN: &str = "20261206-023643-500-apply";
+
+    fn run() -> RunName {
+        RUN.parse().expect("the test's name is one")
+    }
+
+    fn key(name: &str) -> AtomKey {
+        AtomKey::new("file", name)
+    }
+
+    /// `events` as the lines of a record, numbered from `first`.
+    fn lines(first: u64, events: Vec<AppUpdate>) -> Vec<String> {
+        events
+            .into_iter()
+            .zip(first..)
+            .map(|(event, seq)| {
+                let at = AT.parse().expect("the test's time is one");
+                let line = Sequenced { seq, at, event };
+                serde_json::to_string(&line).expect("encode a line") + "\n"
+            })
+            .collect()
+    }
+
+    /// What the events tool returns from the cursor `from` over a record
+    /// of `events`, as its worker writes that record for the read: the
+    /// first line, then each line from the point on.
+    fn read(events: &[AppUpdate], from: u64) -> Result<Value, EventsError> {
+        let mut fold = Events::from_cursor(run(), from);
+        let point = fold.point().max(1) as usize;
+        let written = lines(0, events.to_vec());
+        let first = written.first().into_iter();
+        let rest = written.iter().skip(point);
+        for line in first.chain(rest) {
+            // A line comes in parts as well as whole.
+            let (head, tail) = line.as_bytes().split_at(line.len() / 2);
+            fold.take(head);
+            fold.take(tail);
+        }
+        fold.result()
+    }
+
+    fn failed(kind: RunErrorKind, message: &str) -> AppUpdate {
+        AppUpdate::RunEnded(RunEnding::Failed {
+            error: RunError {
+                kind,
+                message: message.to_owned(),
+            },
+        })
+    }
+
+    /// A run of two operations: the first prints on both of its streams
+    /// and succeeds, and the second prints and fails.
+    fn two_operations() -> Vec<AppUpdate> {
+        let stdout = |index, text: &str| AppUpdate::OperationApplyStdout {
+            index,
+            stdout: text.as_bytes().to_vec(),
+        };
+        vec![
+            AppUpdate::StreamVersion { version: 21 },
+            AppUpdate::OperationApplyStart { index: (0, 0) },
+            stdout((0, 0), "one\n"),
+            AppUpdate::OperationApplyStderr {
+                index: (0, 0),
+                stderr: b"oops\n".to_vec(),
+            },
+            stdout((0, 0), "two two\n"),
+            AppUpdate::OperationApplyComplete {
+                index: (0, 0),
+                error: None,
+            },
+            AppUpdate::OperationApplyStart { index: (0, 1) },
+            stdout((0, 1), "three\n"),
+            AppUpdate::OperationApplyComplete {
+                index: (0, 1),
+                error: Some("command failed: false (exit status: 1)".to_owned()),
+            },
+            failed(
+                RunErrorKind::Operation {
+                    atoms: vec![key("/srv/a")],
+                },
+                "command failed: false (exit status: 1)",
+            ),
+        ]
+    }
+
+    #[test]
+    fn what_an_operation_printed_is_one_entry_that_counts_it_and_holds_none_of_it() {
+        let result = read(&two_operations(), 0).expect("a result");
+
+        let none = Printed::default();
+        let entry = |seq: u64, event: Value| {
+            let mut entry = json!({ "seq": seq, "at": AT_SHOWN, "shortened": [] });
+            let fields = event.as_object().expect("an object").clone();
+            entry.as_object_mut().expect("an object").extend(fields);
+            entry
+        };
+        assert_eq!(
+            result["events"],
+            json!([
+                entry(0, json!({ "event": "StreamVersion", "version": 21 })),
+                entry(
+                    1,
+                    json!({ "event": "OperationApplyStart", "operation": "0.0" })
+                ),
+                entry(
+                    2,
+                    json!({
+                        "event": "OperationOutput",
+                        "through": 4,
+                        "operation": "0.0",
+                        "stdout": { "chunks": 2, "bytes": 12 },
+                        "stderr": { "chunks": 1, "bytes": 5 },
+                    })
+                ),
+                entry(
+                    5,
+                    json!({ "event": "OperationApplyComplete", "operation": "0.0", "error": null })
+                ),
+                entry(
+                    6,
+                    json!({ "event": "OperationApplyStart", "operation": "0.1" })
+                ),
+                entry(
+                    7,
+                    json!({
+                        "event": "OperationOutput",
+                        "through": 7,
+                        "operation": "0.1",
+                        "stdout": { "chunks": 1, "bytes": 6 },
+                        "stderr": none,
+                    })
+                ),
+                entry(
+                    8,
+                    json!({
+                        "event": "OperationApplyComplete",
+                        "operation": "0.1",
+                        "error": "command failed: false (exit status: 1)",
+                    })
+                ),
+                entry(9, json!({ "event": "RunEnded", "how": "failed" })),
+            ])
+        );
+        assert_eq!(result["cut"], Value::Null);
+        assert_eq!(result["next"], 10);
+        let whole = result.to_string();
+        for printed in ["one", "oops", "two two", "three"] {
+            assert!(!whole.contains(printed), "{printed:?} is in {whole}");
+        }
+    }
+
+    #[test]
+    fn every_line_from_a_cursor_stands_in_one_entry_and_the_line_before_it_in_none() {
+        let events = two_operations();
+
+        // The cursor falls inside the first operation's output: the chunk
+        // before it is no part of the result.
+        let from_the_middle = read(&events, 3).expect("a result");
+        // Every cursor a result can give, and the events from it.
+        let seqs = |from| -> Vec<(u64, u64)> {
+            let result = read(&events, from).expect("a result");
+            let entries = result["events"].as_array().expect("an array").clone();
+            entries
+                .iter()
+                .map(|entry| {
+                    let seq = entry["seq"].as_u64().expect("a number");
+                    (seq, entry["through"].as_u64().unwrap_or(seq))
+                })
+                .collect()
+        };
+
+        assert_eq!(
+            from_the_middle["events"][0],
+            json!({
+                "seq": 3,
+                "at": AT_SHOWN,
+                "event": "OperationOutput",
+                "through": 4,
+                "operation": "0.0",
+                "stdout": { "chunks": 1, "bytes": 8 },
+                "stderr": { "chunks": 1, "bytes": 5 },
+                "shortened": [],
+            })
+        );
+        assert_eq!(seqs(0).first(), Some(&(0, 0)));
+        assert_eq!(seqs(1).first(), Some(&(1, 1)));
+        assert_eq!(seqs(5), [(5, 5), (6, 6), (7, 7), (8, 8), (9, 9)]);
+        assert_eq!(seqs(9), [(9, 9)]);
+    }
+
+    #[test]
+    fn a_cursor_just_past_the_final_event_gives_no_event_and_still_says_how_the_run_ended() {
+        let events = two_operations();
+
+        let at_the_end = read(&events, 9).expect("a result");
+        let past_it = read(&events, 10).expect("a result");
+
+        assert_eq!(at_the_end["next"], 10);
+        assert_eq!(past_it["events"], json!([]));
+        assert_eq!(past_it["cut"], Value::Null);
+        assert_eq!(past_it["next"], 10);
+        assert_eq!(past_it["ended"]["how"], "failed");
+        assert_eq!(past_it["ended"], at_the_end["ended"]);
+    }
+
+    #[test]
+    fn a_record_with_no_final_event_has_not_ended_and_a_later_cursor_reads_on_from_it() {
+        let mut events = two_operations();
+        events.truncate(4);
+
+        let so_far = read(&events, 0).expect("a result");
+        let nothing_new = read(&events, 4).expect("a result");
+        events.extend(two_operations().split_off(4));
+        let the_rest = read(&events, 4).expect("a result");
+
+        assert_eq!(so_far["ended"], Value::Null);
+        assert_eq!(so_far["cut"], Value::Null);
+        assert_eq!(so_far["next"], 4);
+        assert_eq!(
+            nothing_new,
+            json!({ "events": [], "cut": null, "next": 4, "ended": null })
+        );
+        // The rest of the first operation's output, which the first result
+        // counted the start of.
+        assert_eq!(the_rest["events"][0]["seq"], 4);
+        assert_eq!(the_rest["events"][0]["event"], "OperationOutput");
+        assert_eq!(
+            the_rest["events"][0]["stdout"],
+            json!({ "chunks": 1, "bytes": 8 })
+        );
+        assert_eq!(the_rest["next"], 10);
+        assert_eq!(the_rest["ended"]["how"], "failed");
+    }
+
+    #[test]
+    fn a_cursor_past_what_the_record_holds_is_refused_and_a_record_with_no_line_reads_from_0() {
+        let events = two_operations();
+
+        let past = read(&events, 12).expect_err("no cursor of the record");
+        let of_no_line = read(&[], 0).expect("a result");
+        let one_of_no_line = read(&[], 1).expect_err("no cursor of the record");
+
+        assert_eq!(
+            past.to_string(),
+            format!(
+                "the record of the run {RUN} holds no line 11, so 12 is no cursor of it: \
+                 ask from 0, or from the `next` of a result"
+            )
+        );
+        assert_eq!(
+            of_no_line,
+            json!({ "events": [], "cut": null, "next": 0, "ended": null })
+        );
+        assert!(
+            matches!(one_of_no_line, EventsError::NoSuchCursor { from: 1, .. }),
+            "{one_of_no_line:?}"
+        );
+    }
+
+    /// How the events tool says a run ended whose final event holds
+    /// `ending`.
+    fn ended_as(ending: RunEnding) -> Value {
+        let events = [
+            AppUpdate::StreamVersion { version: 21 },
+            AppUpdate::RunEnded(ending),
+        ];
+        read(&events, 0).expect("a result")["ended"].clone()
+    }
+
+    #[test]
+    fn how_a_run_ended_counts_its_epoch_from_1_and_holds_each_difference_with_its_mark() {
+        let differs = |name: &str, difference| Unapproved {
+            atom: key(name),
+            difference,
+        };
+        let not_as_approved = ended_as(RunEnding::Failed {
+            error: RunError {
+                kind: RunErrorKind::NotAsApproved {
+                    resource_epoch: 0,
+                    differences: vec![
+                        differs("/a", Difference::Change { predicted: true }),
+                        differs("/b", Difference::NoChange {}),
+                        differs("/c", Difference::OtherChange { predicted: false }),
+                        differs("/d", Difference::WasUnknown {}),
+                        differs(
+                            "/e",
+                            Difference::Handlers {
+                                item: "web/conf".parse().expect("a path"),
+                            },
+                        ),
+                    ],
+                },
+                message: "resource epoch 1 of 2 is not as its change set approved".to_owned(),
+            },
+        });
+        let needs_approval = ended_as(RunEnding::NeedsApproval {
+            resource_epoch: 1,
+            ask: EpochAsk::Unknown,
+            differences: vec![differs("/d", Difference::WasUnknown {})],
+        });
+        let unanswered = ended_as(RunEnding::NeedsApproval {
+            resource_epoch: 0,
+            ask: EpochAsk::Epoch,
+            differences: Vec::new(),
+        });
+        let aborted = ended_as(RunEnding::Aborted { resource_epoch: 2 });
+        let succeeded = ended_as(RunEnding::Succeeded { had_changes: true });
+
+        let difference = |name: &str, difference: &str, predicted: Value, item: Value| {
+            json!({
+                "atom": format!("file:{name}"),
+                "difference": difference,
+                "predicted": predicted,
+                "item": item,
+            })
+        };
+        assert_eq!(
+            not_as_approved,
+            json!({
+                "seq": 1,
+                "at": AT_SHOWN,
+                "how": "failed",
+                "had_changes": null,
+                "kind": "not-as-approved",
+                "epoch": 1,
+                "message": "resource epoch 1 of 2 is not as its change set approved",
+                "ask": null,
+                "differences": [
+                    difference("/a", "Change", json!(true), Value::Null),
+                    difference("/b", "NoChange", json!(false), Value::Null),
+                    difference("/c", "OtherChange", json!(false), Value::Null),
+                    difference("/d", "WasUnknown", Value::Null, Value::Null),
+                    difference("/e", "Handlers", Value::Null, json!("web/conf")),
+                ],
+                "differences_cut": null,
+                "shortened": [],
+            })
+        );
+        let ending = |how: &str, had_changes: Value, epoch: Value, ask: Value, found: Value| {
+            json!({
+                "seq": 1,
+                "at": AT_SHOWN,
+                "how": how,
+                "had_changes": had_changes,
+                "kind": null,
+                "epoch": epoch,
+                "message": null,
+                "ask": ask,
+                "differences": found,
+                "differences_cut": null,
+                "shortened": [],
+            })
+        };
+        assert_eq!(
+            needs_approval,
+            ending(
+                "needs-approval",
+                Value::Null,
+                json!(2),
+                json!("unknown"),
+                json!([difference("/d", "WasUnknown", Value::Null, Value::Null)])
+            )
+        );
+        assert_eq!(
+            unanswered,
+            ending(
+                "needs-approval",
+                Value::Null,
+                json!(1),
+                json!("epoch"),
+                json!([])
+            )
+        );
+        assert_eq!(
+            aborted,
+            ending("aborted", Value::Null, json!(3), Value::Null, json!([]))
+        );
+        assert_eq!(
+            succeeded,
+            ending(
+                "succeeded",
+                json!(true),
+                Value::Null,
+                Value::Null,
+                json!([])
+            )
+        );
+    }
+
+    #[test]
+    fn a_failed_run_s_message_holds_its_place_and_is_cut_where_it_is_long() {
+        let probe = ended_as(RunEnding::Failed {
+            error: RunError {
+                kind: RunErrorKind::Probe { atom: key("/a") },
+                message: "no such program".to_owned(),
+            },
+        });
+        let long = "m".repeat(2 * bound::MAX_TEXT_BYTES);
+        let cut = ended_as(RunEnding::Failed {
+            error: RunError {
+                kind: RunErrorKind::Environment,
+                message: long.clone(),
+            },
+        });
+
+        assert_eq!(probe["kind"], "probe");
+        assert_eq!(probe["message"], "atom file:/a: no such program");
+        assert_eq!(probe["epoch"], Value::Null);
+        assert_eq!(cut["message"], long[..bound::MAX_TEXT_BYTES]);
+        assert_eq!(
+            cut["shortened"],
+            json!([{ "field": "message", "bytes": long.len() }])
+        );
+    }
+
+    /// A run that ends as not as approved for `count` atoms.
+    fn not_as_approved_for(count: usize) -> AppUpdate {
+        let differences = (0..count)
+            .map(|at| Unapproved {
+                atom: key(&format!("/srv/{at:05}")),
+                difference: Difference::NoChange {},
+            })
+            .collect();
+        failed(
+            RunErrorKind::NotAsApproved {
+                resource_epoch: 0,
+                differences,
+            },
+            "not as approved",
+        )
+    }
+
+    #[test]
+    fn differences_over_their_bound_are_cut_at_a_whole_difference_and_say_so() {
+        let events = [
+            AppUpdate::StreamVersion { version: 21 },
+            not_as_approved_for(500),
+        ];
+
+        let ended = read(&events, 0).expect("a result")["ended"].clone();
+
+        let differences = ended["differences"].as_array().expect("an array");
+        assert_eq!(
+            ended["differences_cut"],
+            json!({ "returned": differences.len(), "total": 500 })
+        );
+        assert_eq!(differences[0]["atom"], "file:/srv/00000");
+        let bytes = ended["differences"].to_string().len();
+        assert!(bytes <= bound::MAX_ITEM_BYTES, "{bytes} bytes");
+        // The keys are of one length, so one difference more is as long as
+        // the last, with its comma.
+        let one_more = differences[0].to_string().len() + 1;
+        assert!(bytes + one_more > bound::MAX_ITEM_BYTES, "cut at the bound");
+    }
+
+    #[test]
+    fn the_events_and_how_the_run_ended_are_within_the_bound_together_and_each_cut_says_so() {
+        let probes = 2000;
+        let mut events = vec![AppUpdate::StreamVersion { version: 21 }];
+        events.extend((0..probes).map(|at| AppUpdate::ResourceStatesNodeStart {
+            atom: key(&format!("/srv/{at:05}")),
+        }));
+        events.push(not_as_approved_for(500));
+        let total = events.len();
+
+        // Each result from the cursor the one before it gave, to the last.
+        let mut results = Vec::new();
+        let mut from = 0;
+        loop {
+            let result = read(&events, from).expect("a result");
+            from = result["next"].as_u64().expect("a cursor");
+            let whole = result["cut"].is_null();
+            results.push(result);
+            if whole {
+                break;
+            }
+        }
+
+        assert!(results.len() > 2, "the record is over the bound");
+        let mut seqs = Vec::new();
+        for result in &results {
+            let entries = result["events"].as_array().expect("an array");
+            let within = result["events"].to_string().len() + result["ended"].to_string().len();
+            assert!(within <= bound::MAX_LIST_BYTES, "{within} bytes");
+            assert_eq!(result["ended"]["how"], "failed", "whatever was cut");
+            let left = total - seqs.len();
+            if entries.len() < left {
+                assert_eq!(
+                    result["cut"],
+                    json!({ "returned": entries.len(), "total": left })
+                );
+                // The entries are of one length, so one more is as long as
+                // the last, with its comma.
+                let one_more = entries[entries.len() - 1].to_string().len() + 1;
+                assert!(
+                    within + one_more > bound::MAX_LIST_BYTES,
+                    "cut at the bound"
+                );
+            }
+            seqs.extend(entries.iter().map(|entry| entry["seq"].as_u64()));
+        }
+        let every: Vec<Option<u64>> = (0..total as u64).map(Some).collect();
+        assert_eq!(seqs, every, "each line once, in order");
+    }
+
+    #[test]
+    fn an_event_whose_entry_is_over_its_bound_is_named_and_counted_and_the_cursor_moves_on() {
+        let names: Vec<SelectionName> = (0..2000)
+            .map(|at| format!("web/item-{at:05}").parse().expect("a path"))
+            .collect();
+        let start = RunStart::new(run(), "plans/web.lusid".to_owned(), names);
+        let events = [
+            AppUpdate::StreamVersion { version: 21 },
+            AppUpdate::RunStarted(start),
+            AppUpdate::ResourcesStart {},
+        ];
+
+        let result = read(&events, 0).expect("a result");
+
+        let entry = &result["events"][1];
+        assert_eq!(entry["event"], "TooLong");
+        assert_eq!(entry["of"], "RunStarted");
+        assert_eq!(entry["seq"], 1);
+        assert!(
+            entry["bytes"].as_u64() > Some(bound::MAX_ITEM_BYTES as u64),
+            "{entry}"
+        );
+        assert_eq!(result["events"][2]["event"], "ResourcesStart");
+        assert_eq!(result["next"], 3);
+        assert_eq!(result["cut"], Value::Null);
+    }
+
+    #[test]
+    fn a_long_text_of_an_entry_is_cut_and_the_entry_says_which() {
+        let long = "e".repeat(2 * bound::MAX_TEXT_BYTES);
+        let events = [
+            AppUpdate::StreamVersion { version: 21 },
+            AppUpdate::ResourceApplyFailed {
+                atom: key("/srv/a"),
+                error: long.clone(),
+            },
+        ];
+
+        let result = read(&events, 0).expect("a result");
+
+        assert_eq!(
+            result["events"][1],
+            json!({
+                "seq": 1,
+                "at": AT_SHOWN,
+                "event": "ResourceApplyFailed",
+                "atom": "file:/srv/a",
+                "error": long[..bound::MAX_TEXT_BYTES],
+                "shortened": [{ "field": "error", "bytes": long.len() }],
+            })
+        );
+    }
+
+    #[test]
+    fn a_row_says_how_its_run_ended_in_words_of_a_fixed_length_and_cuts_why_a_record_is_unread() {
+        let listed = |ended: Option<RunEnding>, unread: Option<String>| ListedRun {
+            run: run(),
+            began: Some(AT.parse().expect("the test's time is one")),
+            started: Some(RunStart::new(
+                run(),
+                "plans/web.lusid".to_owned(),
+                vec!["web/conf".parse().expect("a path")],
+            )),
+            ended: ended.map(|ending| ListedEnded {
+                at: AT.parse().expect("the test's time is one"),
+                ending,
+            }),
+            in_flight: false,
+            unread,
+        };
+        let long = "m".repeat(2 * bound::MAX_TEXT_BYTES);
+        let AppUpdate::RunEnded(stopped) = not_as_approved_for(3) else {
+            panic!("a final event");
+        };
+
+        let written =
+            |listed: &ListedRun| serde_json::to_value(row(listed).expect("a row")).expect("encode");
+        let failed = written(&listed(Some(stopped), None));
+        let in_flight = written(&ListedRun {
+            in_flight: true,
+            ..listed(None, None)
+        });
+        let unread = written(&ListedRun {
+            began: None,
+            started: None,
+            ..listed(None, Some(long.clone()))
+        });
+        // A run of a great many names: its row holds none of them, and
+        // says so, where it would else be over the list's bound alone.
+        let names: Vec<SelectionName> = (0..2000)
+            .map(|at| format!("web/item-{at:05}").parse().expect("a path"))
+            .collect();
+        let names_bytes = serde_json::to_string(&names).expect("encode").len();
+        let many = written(&ListedRun {
+            started: Some(RunStart::new(run(), "plans/web.lusid".to_owned(), names)),
+            ..listed(None, None)
+        });
+
+        assert_eq!(
+            failed,
+            json!({
+                "run": RUN,
+                "kind": "apply",
+                "began": AT_SHOWN,
+                "plan": "plans/web.lusid",
+                "selection": ["web/conf"],
+                "change_set": null,
+                "ended": {
+                    "at": AT_SHOWN,
+                    "how": "failed",
+                    "had_changes": null,
+                    "kind": "not-as-approved",
+                    "epoch": 1,
+                },
+                "in_flight": false,
+                "unread": null,
+                "shortened": [],
+            })
+        );
+        assert_eq!(in_flight["ended"], Value::Null);
+        assert_eq!(in_flight["in_flight"], true);
+        assert_eq!(unread["unread"], long[..bound::MAX_TEXT_BYTES]);
+        assert_eq!(
+            unread["shortened"],
+            json!([{ "field": "unread", "bytes": long.len() }])
+        );
+        assert_eq!(unread["plan"], Value::Null);
+        assert_eq!(unread["began"], Value::Null);
+        assert!(names_bytes > bound::MAX_LIST_BYTES, "{names_bytes} bytes");
+        assert_eq!(many["selection"], json!([]));
+        assert_eq!(
+            many["shortened"],
+            json!([{ "field": "selection", "bytes": names_bytes }])
+        );
+        assert_eq!(many["plan"], "plans/web.lusid");
+    }
+}

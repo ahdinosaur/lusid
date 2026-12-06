@@ -22,7 +22,7 @@ const NOTHING: [&str; 0] = [];
 /// - `apart`, the file `apart`, which nothing requires;
 /// - `web`, a call of a nested plan: `web/root`, the directory `web`, and
 ///   `web/index`, the file `web/index`, which requires `web/root`.
-fn parts_project() -> ScratchProject {
+pub(crate) fn parts_project() -> ScratchProject {
     let project = ScratchProject::new();
     fs::create_dir(project.target()).expect("make the scratch target");
     let target = project.target().display().to_string();

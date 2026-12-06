@@ -14,6 +14,7 @@ use lusid_apply_stdio::{STREAM_VERSION, StreamReader};
 use crate::atom_names::{Name, stream_names, tool_names, write_project};
 use crate::harness::{FAILING_PROBE_PLAN, MACHINE, Run, ScratchProject, opening, version_opening};
 use crate::mcp::{plan_preview, plan_tree, value};
+use crate::mcp_runs::{every_result, runs_list};
 
 /// A plan whose one command exits non-zero, and needs no root: the probe
 /// says "not installed", so the apply runs `install`.
@@ -277,7 +278,7 @@ fn the_stream_opens_with_its_version_and_a_reader_refuses_the_version_before_by_
 }
 
 #[test]
-fn neither_tool_of_the_mcp_server_names_an_atom_by_an_index() {
+fn no_tool_of_the_mcp_server_names_an_atom_by_an_index() {
     let project = ScratchProject::new();
     write_project(&project, true);
     empty_target(&project);
@@ -295,6 +296,33 @@ fn neither_tool_of_the_mcp_server_names_an_atom_by_an_index() {
         places_in(value(result), &mut places);
         assert_eq!(places, [], "{tool} holds a place in the tree: {run}");
     }
+
+    // The two tools that read a run's record: over an apply of the plan,
+    // every atom an event's entry names is one of the tree's, by its key.
+    let applied = project.lusid(&["--no-tui", "apply", MACHINE, "--yes"]);
+    assert_eq!(applied.code, Some(0), "{applied}");
+    let records = project.records();
+    let (apply, _) = records.last().expect("the apply's record");
+    assert!(apply.ends_with("-apply"), "{apply}");
+    let results = every_result(&project, apply);
+    let (listing, server) = project.mcp(&["mcp"], async |client| {
+        value(&runs_list(client, MACHINE).await).clone()
+    });
+    assert_eq!(server.code, Some(0), "{server}");
+    let keys: BTreeSet<String> = tool_names(&tree).into_iter().map(|(key, _)| key).collect();
+    let mut named = BTreeSet::new();
+    for result in results.iter().chain([&listing]) {
+        let mut places = Vec::new();
+        places_in(result, &mut places);
+        assert_eq!(places, [], "a result holds a place in the tree: {result}");
+        let mut atoms = Vec::new();
+        named_in(&result["events"], &mut atoms);
+        named.extend(atoms);
+    }
+    assert_eq!(
+        named, keys,
+        "the events name each atom of the tree, by its key"
+    );
 
     // The preview answers for each atom of the tree, and names it as the
     // tree does: by its key and its paths, whole.

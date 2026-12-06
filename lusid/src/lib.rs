@@ -1178,7 +1178,7 @@ async fn cmd_runs(
             let renderer = Renderer::<tokio::io::Stdout>::Kept(&mut written);
             let mode = Mode::Runs(Read::List);
             cmd_run(way, config, machine_id, secrets_dir, None, mode, renderer).await?;
-            let listing: Runs = serde_json::from_slice(&written).map_err(AppError::RunsListing)?;
+            let listing = runs_listing(&written)?;
             let out = if json {
                 String::from_utf8_lossy(&written).trim_end().to_owned()
             } else {
@@ -1240,12 +1240,7 @@ fn as_the_run_ended(
             run,
             code,
         }),
-        (
-            None,
-            Err(AppError::Tui(TuiError::Worker(WorkerFailure::Exited {
-                code: EXIT_NO_RECORD,
-            }))),
-        ) => Err(AppError::NoRecord { machine_id, run }),
+        (None, Err(error)) if is_no_record(&error) => Err(AppError::NoRecord { machine_id, run }),
         (None, Err(error)) => Err(error),
         (None, Ok(())) => Err(AppError::RunDidNotEnd { machine_id, run }),
     }
@@ -1254,6 +1249,25 @@ fn as_the_run_ended(
 /// The code the worker exits with where it is asked to show a run it keeps
 /// no record of (`lusid-apply/src/main.rs`).
 const EXIT_NO_RECORD: i32 = 5;
+
+/// Whether a read of one run's record failed because the machine keeps no
+/// record of that run: the worker that read it exited with
+/// [`EXIT_NO_RECORD`]. A command and an MCP tool each turn that into
+/// [`AppError::NoRecord`], which names the run.
+pub(crate) fn is_no_record(error: &AppError) -> bool {
+    matches!(
+        error,
+        AppError::Tui(TuiError::Worker(WorkerFailure::Exited {
+            code: EXIT_NO_RECORD
+        }))
+    )
+}
+
+/// The listing of a machine's runs that a worker wrote for `runs
+/// <machine>`, read from `written`, all of its stdout.
+pub(crate) fn runs_listing(written: &[u8]) -> Result<Runs, AppError> {
+    serde_json::from_slice(written).map_err(AppError::RunsListing)
+}
 
 /// The runs as a table for a person to read, a row each: the run's name,
 /// what it was, its plan file, the names of its selection, when it began

@@ -48,7 +48,7 @@ setup: (params, system) =>
 
 /// A project whose target is an empty directory, with [`chain_plan`] over
 /// it as its plan.
-fn chain_project() -> ScratchProject {
+pub(crate) fn chain_project() -> ScratchProject {
     let project = ScratchProject::new();
     fs::create_dir(project.target()).expect("make the scratch target");
     project.write_plan(&chain_plan(&project.target()));
@@ -58,7 +58,7 @@ fn chain_project() -> ScratchProject {
 /// Preview the project's plan, and keep what the preview wrote on stdout
 /// under `--json` in a file, as a shell's `>` does. Returns the file's
 /// path, which is what an apply is handed.
-fn previewed(project: &ScratchProject) -> String {
+pub(crate) fn previewed(project: &ScratchProject) -> String {
     let preview = project.lusid(&["preview", MACHINE, "--json"]);
     assert_eq!(preview.code, Some(0), "{preview}");
     let kept = project.keep("preview.jsonl", &preview.stdout);

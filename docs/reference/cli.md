@@ -431,7 +431,7 @@ The run covers each selected atom, and every atom a covered atom requires, howev
 - An item's `on_change` handlers fire as they do in a run of the whole plan, for the atoms that are covered: when a covered atom of the item changes. The change of an atom that two items declare fires the handlers of each, whichever path selected it.
 - The epochs keep their numbers. An epoch whose atoms are all left out has nothing to probe and nothing to apply.
 - An apply of a selection is approved as any apply is, see [Approving an apply](#approving-an-apply).
-- [`check`](#check) takes no `--select`, and neither MCP tool has one.
+- [`check`](#check) takes no `--select`. The MCP tool [`plan_preview`](#tools) takes the names as `select`.
 
 A name that selects nothing fails the run before anything is probed. The run ends as failed with the kind `selection`, and lusid exits `2`. The final line names each such name, where several names are given too:
 
@@ -629,7 +629,7 @@ An MCP client starts this command as a stdio server, for the project `--config` 
 - The server takes a client that opens with `server/discover`, as the 2026-07-28 revision of the protocol has it, and one that opens with `initialize`, as the revisions before it do.
 - It runs until the client closes stdin, and then exits `0`, whatever the client asked before: a client may send `server/discover` and go. A stdin that can no longer be read counts as closed.
 - `lusid.toml` is read when the server starts, as for every command, and again at each call of a tool that reads the project, so a tool answers for the file as it stands. A tool that fails returns a tool error, a result with `isError` set and the message as its text: a `lusid.toml` that no longer loads is one.
-- The server runs one worker at a time. A call that needs a run waits while another call's run goes on.
+- The server starts one worker at a time. A call that needs a run, or a read of a machine's records, waits while another call's goes on.
 
 ### Tools
 
@@ -639,7 +639,9 @@ Every tool changes nothing a plan manages, and its description says so in those 
 | --- | --- | --- |
 | `machines_list` | None. | The project's machines, as [`machines list --json`](#machines-list) prints them. |
 | `plan_tree` | `machine`, a machine's id. `dev`, true to run in the machine's dev VM in place of it, false where it is not given. | The tree of atoms the machine's plan makes, as a list of its nodes. |
-| `plan_preview` | The same two. | The change set of the machine's whole plan, with nothing applied: for each atom whether it would change, each handler that would fire, and the digest. |
+| `plan_preview` | The same two, and `select`, the names of a part of the plan, none for the whole plan. | The change set of the machine's plan, or of that part, with nothing applied: for each atom whether it would change, each handler that would fire, and the digest. |
+| `runs_list` | `machine` and `dev`, as above. | The runs the machine keeps a record of, newest first, each with how it ended. |
+| `run_events` | `machine` and `dev`, as above. `run`, a run's name. `from`, a cursor, `0` where it is not given. | The run's events from the cursor on, the cursor to ask from next, and how the run ended. |
 | `resource_types` | None. | The resource types a plan can declare, each with the params it takes. |
 
 A result is one JSON object, as the call's `structuredContent`, and the same JSON as its one block of text.
@@ -684,7 +686,7 @@ It sets the protocol's `readOnlyHint`, which is a hint to the client and no guar
         "resource": { "Directory": { "Present": { "path": "/srv/www" } } }
       },
       "depth": 2,
-      "epoch": 0,
+      "epoch": 1,
       "meta": { "id": { "SubItem": { "item_id": "directory", "scope": { "Atoms": "www" } } } }
     }
   ]
@@ -694,7 +696,7 @@ It sets the protocol's `readOnlyHint`, which is a hint to the client and no guar
 - The nodes are in the tree's order, from the root down: each branch, then what it holds. A node comes after its parent, so a list that was cut still holds whole paths from the root.
 - `depth` is how many branches hold the node, `0` for the root. A node's parent is the nearest node before it whose depth is one less.
 - `meta` is what the plan gives the node: its `id`, its `requires` and `required_by`, and its `handlers`, the operations of its `on_change`. An entry of `requires` that names an atom by its [key](./plan-syntax.md#what-requires-may-name) is `{ "Key": "apt:curl" }`. An atom has `answers_to` where something names it beside its own `id`: the ids of the other places it was declared at, for an atom that several items declare, and its own key as `{ "Key": "apt:curl" }`, for an atom that a `requires` names by key. A key with nothing to hold is left out.
-- `atom` is the atom as the stream holds it, and `epoch` is the resource epoch it runs in, counted from `0`. Both are `null` for a branch.
+- `atom` is the atom as the stream holds it, and `epoch` is the resource epoch it runs in, counted from `1`, as every result of the server counts one. The stream counts from `0`. Both are `null` for a branch.
 - An atom's `key` says what it is on the machine, as a [key](./resources.md#keys) is written. Its `paths` holds the [path](./plan-syntax.md#paths) of each plan item that declares it. A key names one atom: where [two items declare one thing](../concepts/plans.md#two-items-one-thing), the tree holds its atom once, under the first of them, with both paths, and the other item's branch holds what is left of that item, which may be nothing. Its `resource` is what the plan asks of the thing.
 - The `key` and the `paths` name an atom. A second call over an unchanged plan returns the same ones, and adding or dropping an item changes no other atom's. The key is how the [event stream](#--json) names the atom. No node is named by its place in the tree, which moves when an item is added or dropped.
 
@@ -720,7 +722,7 @@ The tree holds what the plan evaluates to, so a value that `params` in `lusid.to
 
 It sets `readOnlyHint` to `false`, since reaching a machine writes lusid's own files. It leaves `destructiveHint` unset, which the protocol reads as true: a run in a dev VM or over SSH replaces the worker's file there, and removes what was staged for a run that was killed. Both are hints.
 
-`plan_preview` returns the change set of a machine's whole plan, as a list under `entries`, with its `digest`. It starts a [`preview`](#preview), as `preview <machine>` does: the worker probes every atom of every epoch and computes each change. It asks nothing and runs no operation, and the tool has no way to approve one. The tool takes no selection, so the change set is of the whole plan. The digest is cut short here:
+`plan_preview` returns the change set of a machine's plan, as a list under `entries`, with its `digest`. It starts a [`preview`](#preview), as `preview <machine>` does: the worker probes every atom of every epoch and computes each change. It asks nothing and runs no operation, and the tool has no way to approve one. With `select`, a list of names as [`--select`](#selecting-a-part-of-a-plan) takes them, the preview covers the atoms they name and every atom those require, and probes no other. With no name it is of the whole plan. The digest is cut short here:
 
 ```json
 {
@@ -737,6 +739,7 @@ It sets `readOnlyHint` to `false`, since reaching a machine writes lusid's own f
       "key": "directory:/srv/www",
       "kind": "Added",
       "paths": ["www"],
+      "pulled_in": false,
       "resource_type": "directory",
       "shortened": []
     },
@@ -748,6 +751,7 @@ It sets `readOnlyHint` to `false`, since reaching a machine writes lusid's own f
       "key": "file:/srv/www/motd",
       "kind": "Added",
       "paths": ["motd"],
+      "pulled_in": false,
       "resource_type": "file",
       "shortened": []
     },
@@ -766,28 +770,34 @@ It sets `readOnlyHint` to `false`, since reaching a machine writes lusid's own f
       "key": "apt:curl",
       "kind": null,
       "paths": ["tools"],
+      "pulled_in": false,
       "resource_type": "apt",
       "shortened": []
     }
-  ]
+  ],
+  "selection": []
 }
 ```
 
-- `entries` holds the change set as one list. An entry's `entry` says which it is: `atom`, what the preview found for one atom, or `handler`, a plan item whose `on_change` handlers would fire. The preview answers for every atom of the plan, so each atom has an entry.
+- `entries` holds the change set as one list. An entry's `entry` says which it is: `atom`, what the preview found for one atom, or `handler`, a plan item whose `on_change` handlers would fire. The preview answers for every atom it covers, so each has an entry: every atom of the plan, or with `select` each atom the names name and each that was pulled in.
 - The list holds each atom that would change or is unknown, in the order of the keys, then each handler, in the order of the items' paths, then each atom that would not change, in the order of the keys. So a list that was cut has lost the atoms that would not change first.
 - An atom's `key` and `paths` name it, as `plan_tree` gives them, and `resource_type` is the type its key holds.
 - `answer` is `Change`, `NoChange` or `Unknown`, as the change set names its three answers. An atom is unknown where its probe needs something an earlier item of the plan is still to put on the machine: see [`preview`](#preview).
 - `kind` is `Added`, `Removed` or `Modified`, and `change` is the change as lusid shows it to a person. The write of a file is a diff of the text the file has on the machine and the text the plan would write, so the result can hold both. A file whose contents are a secret is shown by its length and its hash, and a file that is no text by its length. Both are `null` unless the answer is `Change`.
 - `follows_a_change` is `true` where the atom is in a later epoch than an atom that would change. Its answer is then a prediction: an apply would probe it again after that change, and may find another answer.
+- `pulled_in` is `true` where no name of `select` names the atom: the preview covers it because a selected atom requires it. It is `false` for every atom of a preview of the whole plan.
 - A handler's `item` is the [path](./plan-syntax.md#paths) of the plan item whose `on_change` it is, its `atoms` are the keys of the atoms whose change fires it, and its `operations` are the item's `on_change` operations as lusid shows them to a person, with a newline between one and the next.
 - `shortened` says whether the entry's text was cut, an atom's `change` or a handler's `operations`: see [A bounded result](#a-bounded-result).
 - `digest` names the change set, written `sha256:` and 64 hex digits. It is the digest the [`preview`](#preview) command gives for the same plan and the same machine, in its `[change set]` line and in its `ChangeSet` event.
-- `counts` holds how many `atoms` the plan has, how many of them `would_change`, how many are `unknown`, and how many plan items' `handlers` would fire.
-- The digest and the counts are of the whole change set, whatever `cut` says of the list. `covers` says so in a sentence, with what the preview found.
+- `selection` holds the names the change set covers, as the change set holds them, and is empty for the whole plan.
+- `counts` holds how many `atoms` the change set answers for, how many of them `would_change`, how many are `unknown`, and how many plan items' `handlers` would fire.
+- The digest and the counts are of the whole change set, whatever `cut` says of the list. `covers` says so in a sentence, with what the change set covers and what the preview found. For a selection it opens `The part of the plan that web/nginx selects`, and counts the atoms that were pulled in.
 
 Where nothing would change, every atom's `answer` is `NoChange`, `counts` holds `0` for `would_change`, `unknown` and `handlers`, and `covers` says `Nothing would change.`
 
-The result is the change set for a reader, and not the one an apply takes. It gives each change and each handler's operations as text, where the change set holds the values, and it leaves out the change set's `selection`, which is empty for a whole plan, and each answer's `pulled_in`. So the digest cannot be computed from the result, and [`--change-set`](#--change-set-file) takes the stream of a `preview --json`.
+The result is the change set for a reader, and not the one an apply takes. It gives each change and each handler's operations as text, where the change set holds the values. So the digest cannot be computed from the result, and [`--change-set`](#--change-set-file) takes the stream of a `preview --json`. The digest is the one `preview <machine>` gives for the same plan, the same machine and the same names.
+
+A name that names nothing fails the run before any probe, as it does [under `--select`](#selecting-a-part-of-a-plan), and is a tool error that names it. A text that is no name, as a path with an empty part, is a tool error before any run.
 
 A probe reads the machine, with one exception a preview cannot rule out: the probe of a `@resource/command` atom runs the command its plan gives as `is_installed`. The probe of an atom with `sudo: true` runs under `sudo -n`.
 
@@ -802,6 +812,174 @@ the run failed (probe): atom command:web/migrate: <message> (lusid-apply exited 
 Under `--log debug` the log on stderr holds each result whole, a file's diff included.
 
 It sets `readOnlyHint` to `false` and leaves `destructiveHint` unset, as `plan_tree` does and for the same reasons.
+
+`runs_list` returns the runs a machine keeps a [record](#the-record-of-a-run) of, under `runs`, newest first: what [`runs <machine>`](#runs-machine) lists.
+
+```json
+{
+  "cut": null,
+  "runs": [
+    {
+      "began": "2026-12-06T02:41:05.007Z",
+      "change_set": "sha256:7c1f93b2...",
+      "ended": {
+        "at": "2026-12-06T02:41:05.412Z",
+        "epoch": 2,
+        "had_changes": null,
+        "how": "failed",
+        "kind": "not-as-approved"
+      },
+      "in_flight": false,
+      "kind": "apply",
+      "plan": "plans/web.lusid",
+      "run": "20261206-024105-007-apply",
+      "selection": [],
+      "shortened": [],
+      "unread": null
+    }
+  ]
+}
+```
+
+- `run` is the run's name, which `run_events` takes, and `kind` is what the run is: `apply`, `preview` or `parse`.
+- `began` is when the run began, in UTC. `plan` is the plan file it was given, by its name. `selection` holds the names of the part of the plan it covered, and is empty for the whole plan. `change_set` is the digest of the change set an apply was held to, and `null` for every other run.
+- `ended` is `null` for a run that has not ended. Else its `at` is when the run ended, and its `how` is `succeeded`, `failed`, `aborted` or `needs-approval`.
+  - A run that succeeded has `had_changes`: whether it changed anything, which is `false` for every preview and parse.
+  - A run that failed has the `kind` of its error, in the word the plain log gives it, as `plan`, `probe`, `operation` or `not-as-approved`.
+  - A run that was aborted, needs approval or is not as approved has the `epoch` it stopped at, counted from `1`, as the plain log's last line counts one.
+  - Each of the three is `null` where it does not apply.
+- A row holds no message and no difference, so that a failed run takes no more of the list than another. `run_events` returns both for one run, in its `ended`.
+- `in_flight` is `true` for a run that has not ended and whose worker still holds its record. A run with no `ended` that is not in flight did not end: its worker was killed, or could not write its record to the end.
+- `unread` is `null` for a record that reads. Else it says why the record does not, as one another version of lusid wrote, and `began`, `plan`, `change_set` and `ended` are `null`. `shortened` says whether that text was cut, or the `selection` left out: see [A bounded result](#a-bounded-result).
+- A machine keeps the newest 100 runs of each kind. A list that was cut holds the newest, and the tool takes no argument that reaches the rest.
+
+`run_events` returns the events of one run from its record, under `events`, from the cursor `from` on. It reads a run that is over, and a run in flight as far as it has got. Here the end of an apply, asked from `19`:
+
+```json
+{
+  "cut": null,
+  "ended": {
+    "ask": null,
+    "at": "2026-12-06T02:36:44.902Z",
+    "differences": [],
+    "differences_cut": null,
+    "epoch": null,
+    "had_changes": true,
+    "how": "succeeded",
+    "kind": null,
+    "message": null,
+    "seq": 25,
+    "shortened": []
+  },
+  "events": [
+    {
+      "ask": "epoch",
+      "at": "2026-12-06T02:36:43.410Z",
+      "atoms_changed": 1,
+      "atoms_total": 1,
+      "epoch": 2,
+      "event": "EpochReady",
+      "handlers_total": 0,
+      "seq": 19,
+      "shortened": []
+    },
+    {
+      "at": "2026-12-06T02:36:43.410Z",
+      "epoch": 2,
+      "event": "OperationsApplyEpochAdded",
+      "operations": "1.0 Command(echo migrating && touch /srv/www/migrated && echo done)",
+      "phase": "change",
+      "seq": 20,
+      "shortened": []
+    },
+    {
+      "at": "2026-12-06T02:36:43.411Z",
+      "event": "OperationApplyStart",
+      "operation": "1.0",
+      "seq": 21,
+      "shortened": []
+    },
+    {
+      "at": "2026-12-06T02:36:43.650Z",
+      "event": "OperationOutput",
+      "operation": "1.0",
+      "seq": 22,
+      "shortened": [],
+      "stderr": { "bytes": 0, "chunks": 0 },
+      "stdout": { "bytes": 15, "chunks": 2 },
+      "through": 23
+    },
+    {
+      "at": "2026-12-06T02:36:44.901Z",
+      "error": null,
+      "event": "OperationApplyComplete",
+      "operation": "1.0",
+      "seq": 24,
+      "shortened": []
+    },
+    { "at": "2026-12-06T02:36:44.902Z", "event": "RunEnded", "how": "succeeded", "seq": 25, "shortened": [] }
+  ],
+  "next": 26
+}
+```
+
+- **The cursor.** `from` is the [sequence number](#--json) of the first event to return, `0` for the run from its start. `next` is the cursor to ask from next: one past the last event the result holds. Asked from `0` and then from each `next`, the tool gives every event of the record, none missing and none twice.
+- **It never waits on the run.** For a run in flight the result holds what the record holds now, and a later call from `next` what the run wrote meanwhile, which may be nothing. [`runs <machine> <run>`](#runs-machine) follows a run to its end, and this tool does not. A call does wait while another call of the session has a worker going, as every call that starts one does.
+- **`ended`** is `null` while the record holds no final event: the run is in flight, or it did not end, and `runs_list` says which. Else it says how the run ended, whatever was cut from the list.
+  - `seq` is the sequence number of the final event, the record's last, and `at` is when it was written.
+  - `how`, `had_changes`, `kind` and `epoch` are as a row of `runs_list` has them. The epoch is counted from `1`, where the stream's final event counts from `0`.
+  - `message` is a failed run's message, with where the error is before it: a plan error's file, line and column, or the key of the atom whose probe failed.
+  - `ask` says which ask nobody answered, in a run that needs approval: `epoch`, an epoch's own, or `unknown`, [a change the preview could not know](#a-change-the-preview-could-not-know).
+  - `differences` holds what a run held to a change set found other than was approved, for a run that is [not as approved](#--change-set-file) and for an `unknown` ask. Each has its `atom`, by its key, its `difference`, as the stream names it, `Change`, `NoChange`, `OtherChange`, `WasUnknown` or `Handlers`, and `predicted`, whether the approved answer was a prediction, which is `null` where the difference has no such mark. A `Handlers` difference has the `item` whose `on_change` the change set does not hold as it would fire.
+  - A key is `null`, or an empty list, where it does not apply.
+- **The run has no more events** once `ended` is set and `cut` is `null`. A call from that result's `next` returns no event, and the same `ended`.
+- **An entry** holds its `seq`, `at`, when its line was written, and `event`, the event's name in [the stream](#--json), with what is worth reading of the event:
+
+  | Event | What its entry holds |
+  | --- | --- |
+  | `StreamVersion` | `version`. |
+  | `RunStarted` | `run`, `kind`, `plan`, `selection` and `change_set`, as a row of `runs_list` has them. |
+  | `ResourcesStart`, `ResourcesComplete` | Nothing more: the two stand before and after the tree. |
+  | `ResourceParams`, `ResourcesNode` | A count in place of the tree: the plan's `items_total`, and its `atoms_total`. `plan_tree` returns a plan's tree. |
+  | `PipelineInfo` | `epochs_total`, how many resource epochs the plan has. |
+  | `RunCovers` | How many atoms the run's selection names, `atoms_selected`, and how many more were pulled in, `atoms_pulled_in`. |
+  | `ResourceStatesNodeStart`, `ResourceStatesNodeComplete` | The `atom` whose probe started or ended, and for the second its `state`, as the plain log shows it. |
+  | `ResourceChangesNode` | The `atom`, and the `kind` and the `change` as `plan_preview` shows them. Both are `null` for an atom that is as the plan wants it. |
+  | `OperationsNode` | The `atom`, and how many operations its change takes, `operations_total`. |
+  | `OperationsApplyEpochAdded` | The resource `epoch`, counted from `1`, where the plain log's `[epoch]` line gives it from `0`, the `phase`, `change` or `on-change`, and the `operations` it runs, a line for each: its name, then the operation as lusid shows it to a person. |
+  | `OperationApplyStart`, `OperationApplyComplete` | The `operation`, and for the second its `error`, `null` where it succeeded. |
+  | `OperationOutput` | What an operation printed: see below. |
+  | `ResourceApplyFailed` | The `atom` an operation failed for, and the `error`. |
+  | `EpochReady` | The `epoch`, counted from `1`, which `ask` it is, and how many atoms the epoch holds, `atoms_total`, how many of them would change, `atoms_changed`, and how many handlers a yes would approve, `handlers_total`. A run under `--yes` writes the event too, and answers it itself. |
+  | `ChangeSet` | A preview's change set: its `digest`, its `counts` and its `selection`, as `plan_preview` has them. The entries of a past preview's change set are in no result. |
+  | `RunEnded` | `how`. The result's `ended` has the rest. |
+  | `TooLong` | An event whose entry is over 8 KiB by itself, as one that names a great many things: `of`, the event's name, and `bytes`, its entry's length. |
+
+  - An atom is named by its key, under `atom`, as `plan_tree` names it.
+  - A count's key ends in `_total`, or says what it counts of them, as `atoms_changed`.
+  - An operation is named under `operation` as the [plain log](#output) names it, `0.1`: its epoch of operations, then its place in it.
+  - `shortened` says which text of the entry was cut: see [A bounded result](#a-bounded-result).
+- **No result holds what an operation printed.** A record holds an operation's output with the run's secrets redacted, and that redaction is not whole: [the secrets guide](../guides/secrets.md#where-plaintext-lives) says what it misses. A credential lusid does not manage is never redacted. So the tool returns none of the output. An `OperationOutput` entry stands for each chunk an operation printed from its `seq` through its `through`, and counts them: how many `chunks` and how many `bytes` on `stdout`, and on `stderr`. A result that opens in the middle of an operation's output counts from its cursor. `runs <machine> <run>` shows a person the output.
+- **What a result may still hold of a secret** is what the rest of the stream holds: a file's diff, a command's text and an error's message, which can hold what a command lusid itself ran wrote on its stderr. A file whose contents are a secret is shown by its length and its hash, as in `plan_preview`.
+
+The tool reads the record as [`runs <machine> <run> --json --from`](#runs-machine) passes it on, and refuses what that refuses. Each is a tool error:
+
+- a `run` that is no run's name, before any machine is reached;
+- a run the machine keeps no record of, by its name;
+- a record another version of lusid wrote;
+- a `from` past what the record holds, which no result gave as its `next`.
+
+Any other read that fails, of either tool, is a tool error that opens with what was being read, as `the records of machine "web" were not read:`, then the failure: a machine that cannot be reached, or a worker that exited with its reason on its own stderr, which is in the server's log.
+
+Both tools reach the machine as its entry says, as [`runs <machine>`](#runs-machine) does, and `dev` reads the records of its dev VM. Each starts the worker there to read the records, and starts no run: nothing is probed, no plan is read, the read keeps no record of its own and takes nothing from a run in flight. What reaching the machine stages there is the worker, and nothing else: no plan and no secrets. Each tool's description says so, by the way in:
+
+| Way in | What it does |
+| --- | --- |
+| This machine, for an entry with no `remote` | Writes the worker into lusid's cache directory here, and reads the records of the user lusid runs as. |
+| The dev VM, with `dev` | Boots the machine's VM where it is not running, as [`--dev`](#--dev) does, and makes it first where there is none. The VM is left running. Copies the worker into it. |
+| Over SSH, for an entry with a `remote` | Connects to the machine over SSH and puts the worker at `/var/lib/lusid/lusid-apply`, with `sudo -n` for a user other than root, and sets whose `/var/lib/lusid` and the stage in it are, as every start does. The worker reads root's records. A host key seen for the first time is added to `~/.ssh/known_hosts` here. |
+
+Each sets `readOnlyHint` to `false` and leaves `destructiveHint` unset, as `plan_tree` does: reaching a machine writes lusid's worker there.
 
 `resource_types` returns the catalog under `resource_types`: every `@resource/<id>` type a plan can declare, in the order of the ids, each with the shapes its params take. It reaches no machine and reads no project, `lusid.toml` included, so it answers the same for every project. One type of the list:
 
@@ -864,7 +1042,7 @@ A tool's result holds one list, and the list's JSON is at most 24 KiB, 24,576 by
 
 The cut falls at a whole item, so the list is always valid JSON. An item that is over the bound by itself is left out with every item after it, so `returned` can be `0`. The bound is on the list alone: the result carries it twice, as structured content and as text. `machines list --json` prints every machine, whatever their number.
 
-An entry of `plan_preview` holds one text that can be of any length: an atom's `change`, or a handler's `operations`. It is cut to its first 4 KiB, 4,096 bytes, counted as the JSON string it makes, so that no text puts an entry over the list's bound by itself. The entry's `shortened` then names the text that was cut and gives its whole length:
+An entry of `plan_preview` holds one text that can be of any length: an atom's `change`, or a handler's `operations`. So does an entry of `run_events`, a `change`, a `state`, an `operations` or an `error`, its `ended`, the `message`, and a row of `runs_list`, its `unread`. Such a text is cut to its first 4 KiB, 4,096 bytes, counted as the JSON string it makes, so that no text puts an entry over the list's bound by itself. The `shortened` beside it then names the text that was cut and gives its whole length:
 
 - `[]`: the text is whole.
 - `[{ "field": "change", "bytes": 51234 }]`: `change` holds the first of a text of 51,234 bytes.
@@ -872,6 +1050,14 @@ An entry of `plan_preview` holds one text that can be of any length: an atom's `
 An entry's `key`, `paths`, `item` and `atoms` are names, so they are never cut. An entry they put over the bound is left out, as above.
 
 The `digest` and the `counts` of `plan_preview` are no part of its list. They are of the whole change set, however many entries the list was cut to.
+
+A row of `runs_list` whose `selection` is over 4 KiB holds no name of it: a name is whole or it is no name, so the list is left out whole, and the row's `shortened` holds `selection` and its length. So no run keeps the runs before it out of the list.
+
+`run_events` is read from a cursor, so its bound holds three things more:
+
+- The `events` and the `ended` beside them are at most 24 KiB together. A list that was cut says so in `cut`, where `total` counts the entries the record held from the cursor on, and `next` is where to ask for the rest.
+- No entry keeps the cursor from moving on. An entry over 8 KiB, 8,192 bytes, by itself is returned as a `TooLong` entry, which holds the event's name and the length its entry would have.
+- The `differences` of `ended` are at most 8 KiB. They are cut at a whole difference, and `differences_cut` then holds `returned` and `total`, as `cut` does, and is `null` for all of them. [`runs <machine> <run> --json`](#runs-machine) holds every one.
 
 ## Output
 

@@ -56,7 +56,7 @@ vm = { cpu_count = 4, memory_size = 4294967296, graphics = true }
 
 ### How a machine is reached
 
-An entry says how `lusid preview <id>`, `lusid apply <id>`, `lusid ssh <id>` and the MCP tools `plan_tree` and `plan_preview` reach its machine. `lusid ssh` opens no shell on an entry with no `remote`, which is this machine:
+An entry says how `lusid preview <id>`, `lusid apply <id>`, `lusid ssh <id>` and the MCP tools that name a machine, `plan_tree`, `plan_preview`, `runs_list` and `run_events`, reach its machine. `lusid ssh` opens no shell on an entry with no `remote`, which is this machine:
 
 | The entry | How its machine is reached |
 | --- | --- |

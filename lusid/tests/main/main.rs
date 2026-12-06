@@ -14,6 +14,7 @@ mod key_conflict;
 mod local_apply;
 mod machines_list;
 mod mcp;
+mod mcp_runs;
 mod plan_names;
 mod preview;
 mod record;

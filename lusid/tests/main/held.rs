@@ -32,6 +32,7 @@ use crate::harness::{
     Gate, MACHINE, Run, ScratchProject, directory_plan, wait_for, wait_until_over, within_budget,
 };
 use crate::mcp::{plan_preview, value};
+use crate::mcp_runs::{run_events, runs_list};
 use crate::preview::program_then_command;
 
 /// The event the tests here hold an apply at: it has found its change and
@@ -429,6 +430,83 @@ fn a_run_an_mcp_tool_starts_is_held_at_an_event_and_let_go_gives_its_result() {
     let change_set = value(&result);
     assert!(change_set["digest"].is_string(), "{change_set}: {run}");
     assert!(!project.target().exists(), "a preview makes nothing");
+}
+
+/// A run in flight is read as far as it has got: the events tool never
+/// waits on one.
+#[test]
+fn for_a_run_held_at_an_event_the_events_tool_returns_what_the_record_holds_says_the_run_has_not_ended_and_returns_while_the_run_is_held()
+ {
+    let HeldRun {
+        project,
+        lusid,
+        watched,
+        run,
+        held,
+        _gate,
+    } = held_at(one_directory_project(), BEFORE_THE_CHANGE);
+    let record = project.only_record_file();
+    let at_the_hold = text_lines_of(&record);
+
+    let ((events, listing), server) = project.mcp(&["mcp"], async |client| {
+        (
+            run_events(client, MACHINE, &run, 0).await,
+            runs_list(client, MACHINE).await,
+        )
+    });
+
+    // The tool returned, and the run is held still: it has written no
+    // line since, and has not made its change.
+    assert_eq!(server.code, Some(0), "{server}");
+    assert_eq!(text_lines_of(&record), at_the_hold, "{server}");
+    assert!(!project.target().exists(), "the change is not made yet");
+    let events = value(&events);
+    let entries = events["events"].as_array().expect("events is an array");
+    let seqs: Vec<u64> = entries
+        .iter()
+        .map(|entry| entry["seq"].as_u64().expect("an entry has its number"))
+        .collect();
+    let every: Vec<u64> = (0..at_the_hold.len() as u64).collect();
+    assert_eq!(seqs, every, "each line the record holds: {server}");
+    assert_eq!(
+        entries.last().map(|entry| &entry["event"]),
+        Some(&json!(BEFORE_THE_CHANGE)),
+        "{server}"
+    );
+    assert_eq!(events["ended"], Value::Null, "the run has not ended");
+    assert_eq!(events["cut"], Value::Null, "{server}");
+    assert_eq!(events["next"], at_the_hold.len(), "{server}");
+    // Whether a run that has not ended is in flight is the listing's to
+    // say.
+    let listed = &value(&listing)["runs"][0];
+    assert_eq!(listed["run"], run.as_str(), "{server}");
+    assert_eq!(listed["in_flight"], true, "{server}");
+    assert_eq!(listed["ended"], Value::Null, "{server}");
+
+    drop(held);
+    let lusid = over(&project, watched, lusid);
+    assert_eq!(lusid.code, Some(0), "{lusid}");
+
+    // From the cursor that result gave: what the run wrote since, to its
+    // end.
+    let next = at_the_hold.len() as u64;
+    let (rest, server) = project.mcp(&["mcp"], async |client| {
+        run_events(client, MACHINE, &run, next).await
+    });
+    assert_eq!(server.code, Some(0), "{server}");
+    let rest = value(&rest);
+    let whole = text_lines_of(&record);
+    let seqs: Vec<Option<u64>> = rest["events"]
+        .as_array()
+        .expect("events is an array")
+        .iter()
+        .map(|entry| entry["seq"].as_u64())
+        .collect();
+    let every: Vec<Option<u64>> = (next..whole.len() as u64).map(Some).collect();
+    assert_eq!(seqs, every, "each line the run wrote since: {server}");
+    assert_eq!(rest["ended"]["how"], "succeeded", "{server}");
+    assert_eq!(rest["ended"]["had_changes"], true, "{server}");
+    assert_finished(&project);
 }
 
 /// The lines of the record at `record`, each as its text, with its newline.

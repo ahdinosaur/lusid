@@ -15,13 +15,14 @@ use crate::harness::{
     directory_plan,
 };
 use crate::preview::{change_set, is_a_digest, program_then_command};
+use crate::selection::{key, parts_project};
 
 /// What every tool of the server says in its description.
-const CHANGES_NOTHING: &str = "Changes nothing a plan manages.";
+pub(crate) const CHANGES_NOTHING: &str = "Changes nothing a plan manages.";
 
 /// The most bytes of JSON a tool returns as its list (`MAX_LIST_BYTES` in
 /// `lusid/src/mcp/bound.rs`).
-const MAX_LIST_BYTES: usize = 24 * 1024;
+pub(crate) const MAX_LIST_BYTES: usize = 24 * 1024;
 
 /// The most bytes of JSON one text of a preview's entry takes
 /// (`MAX_TEXT_BYTES` in `lusid/src/mcp/bound.rs`).
@@ -38,7 +39,11 @@ async fn machines_list(client: &McpClient) -> CallToolResult {
 
 /// Call `tool` with `arguments`, which must be a JSON object. Panics on a
 /// protocol error, and returns a tool error as the result it is.
-async fn call_with(client: &McpClient, tool: &'static str, arguments: Value) -> CallToolResult {
+pub(crate) async fn call_with(
+    client: &McpClient,
+    tool: &'static str,
+    arguments: Value,
+) -> CallToolResult {
     let arguments = arguments.as_object().expect("an object").clone();
     client
         .call_tool(CallToolRequestParams::new(tool).with_arguments(arguments))
@@ -148,7 +153,7 @@ fn run_ended_line(run: &Run) -> &str {
 
 /// A plan that holds `count` directories present under the scratch target,
 /// each an item of its own, with names of one length.
-fn directories_plan(project: &ScratchProject, count: usize) -> String {
+pub(crate) fn directories_plan(project: &ScratchProject, count: usize) -> String {
     let mut plan =
         "name: \"scratch\"\nversion: \"0.1.0\"\n\nsetup: (params, system) =>\n".to_owned();
     for index in 0..count {
@@ -161,7 +166,7 @@ fn directories_plan(project: &ScratchProject, count: usize) -> String {
 }
 
 /// The text of `result`, which is one text block.
-fn text(result: &CallToolResult) -> &str {
+pub(crate) fn text(result: &CallToolResult) -> &str {
     match result.content.as_slice() {
         [block] => &block.as_text().expect("the block is text").text,
         blocks => panic!("expected one block, got {blocks:?}"),
@@ -229,7 +234,9 @@ fn a_client_lists_the_tools_and_each_says_it_changes_nothing_a_plan_manages() {
             "machines_list",
             "plan_preview",
             "plan_tree",
-            "resource_types"
+            "resource_types",
+            "run_events",
+            "runs_list"
         ],
         "{run}"
     );
@@ -264,7 +271,7 @@ fn a_client_that_opens_with_initialize_is_served_too() {
     );
 
     assert_eq!(run.code, Some(0), "{run}");
-    assert_eq!(tools.len(), 4, "{run}");
+    assert_eq!(tools.len(), 6, "{run}");
     assert_eq!(value(&result)["machines"][0]["id"], "scratch", "{run}");
 }
 
@@ -521,7 +528,8 @@ fn the_plan_tree_tool_returns_the_tree_of_a_scratch_plan_and_leaves_the_target_a
         .collect();
     assert_eq!(fields, ["atom", "depth", "epoch", "meta"], "{run}");
     assert_eq!(atom["depth"], 2, "{run}");
-    assert_eq!(atom["epoch"], 0, "{run}");
+    // The plan's first epoch, counted from 1.
+    assert_eq!(atom["epoch"], 1, "{run}");
     assert_eq!(
         atom["atom"],
         json!({
@@ -638,6 +646,43 @@ fn each_tool_that_reaches_a_machine_says_what_that_does_each_way() {
              the command the plan gives it as `is_installed`.",
         ),
     ];
+    // The two tools that read a machine's records start no run, and each
+    // says what its read stages: the worker, and nothing else.
+    for name in ["runs_list", "run_events"] {
+        let tool = tools
+            .iter()
+            .find(|tool| tool.name == name)
+            .unwrap_or_else(|| panic!("the server lists {name}: {run}"));
+        let description = tool.description.as_deref().unwrap_or_default();
+        let says = [
+            CHANGES_NOTHING,
+            "How the machine is reached is read from its entry, as `lusid runs <machine>` \
+             reads it: over SSH where the entry has a `remote`, and else on this machine, \
+             which must then be the machine named.",
+            "The read starts lusid's worker there to read the records: it runs no plan, \
+             is no run, keeps no record of its own, and takes nothing from a run in flight.",
+            "What reaching the machine stages there is lusid's worker, and nothing else: \
+             no plan and no secrets.",
+            // This machine.
+            "On this machine, the read writes lusid's worker into lusid's cache directory here.",
+            // The dev VM.
+            "In the dev VM, it boots the machine's VM where it is not running, \
+             as `lusid runs <machine> --dev` does, and copies the worker into it. \
+             A VM that does not exist yet is made first, from a cloud image lusid downloads, \
+             and the VM is left running.",
+            // Over SSH.
+            "Over SSH, it connects to the machine and puts the worker under /var/lib/lusid there, \
+             with sudo for a user other than root, and sets whose that directory and \
+             lusid's stage in it are. \
+             A host key seen for the first time is added to ~/.ssh/known_hosts here.",
+        ];
+        for sentence in says {
+            assert!(
+                description.contains(sentence),
+                "{name} says {sentence:?}: {description:?}"
+            );
+        }
+    }
     for (name, of_the_run) in reaching {
         let tool = tools
             .iter()
@@ -680,54 +725,103 @@ fn each_tool_that_reaches_a_machine_says_what_that_does_each_way() {
     }
 }
 
+/// The name of a run that no machine here keeps a record of.
+const NO_SUCH_RUN: &str = "20261206-023643-123-apply";
+
 /// Each tool that reaches a machine takes the machine and `dev`, the name
-/// of the verbs' flag for the dev VM, and nothing else: `via` is a tool
-/// error before any run, as any argument the tool does not take is.
+/// of the verbs' flag for the dev VM, and beside them only what is its
+/// own: `via` is a tool error before any run, as any argument the tool
+/// does not take is.
 #[test]
 fn each_tool_that_reaches_a_machine_takes_the_machine_and_dev_and_refuses_via() {
     let project = ScratchProject::new();
     project.write_plan(&directory_plan(&project.target()));
+    // Each tool, what it takes beside the machine and `dev`, and what it
+    // must be handed of that.
+    // Then what it says it takes, where it is handed `via`.
+    let two = "`machine` or `dev`";
+    let reaching: [(&'static str, &[&str], Value, &str); 4] = [
+        ("plan_tree", &[], json!({}), two),
+        (
+            "plan_preview",
+            &["select"],
+            json!({}),
+            "one of `machine`, `dev`, `select`",
+        ),
+        ("runs_list", &[], json!({}), two),
+        (
+            "run_events",
+            &["from", "run"],
+            json!({ "run": NO_SUCH_RUN }),
+            "one of `machine`, `dev`, `run`, `from`",
+        ),
+    ];
+    let with = |own: &Value, more: Value| {
+        let mut arguments = own.as_object().expect("an object").clone();
+        arguments.extend(more.as_object().expect("an object").clone());
+        Value::Object(arguments)
+    };
 
     let ((tools, calls), run) = project.mcp(&["mcp"], async |client| {
         let tools = client.list_all_tools().await.expect("list the tools");
         let mut calls = Vec::new();
-        for tool in ["plan_tree", "plan_preview"] {
-            let dev_false = call_with(client, tool, json!({ "machine": "scratch", "dev": false }));
+        for (tool, _, own, expected) in &reaching {
+            let dev_false = with(own, json!({ "machine": "scratch", "dev": false }));
             // A machine `lusid.toml` does not hold, in its dev VM: the
             // argument is taken, and the machine is looked up first.
-            let dev_true = call_with(client, tool, json!({ "machine": "nowhere", "dev": true }));
-            let via = call_with(
-                client,
-                tool,
-                json!({ "machine": "scratch", "via": "local" }),
-            );
-            calls.push((tool, dev_false.await, dev_true.await, via.await));
+            let dev_true = with(own, json!({ "machine": "nowhere", "dev": true }));
+            let via = with(own, json!({ "machine": "scratch", "via": "local" }));
+            calls.push((
+                *tool,
+                *expected,
+                call_with(client, tool, dev_false).await,
+                call_with(client, tool, dev_true).await,
+                call_with(client, tool, via).await,
+            ));
         }
         (tools, calls)
     });
 
     assert_eq!(run.code, Some(0), "{run}");
-    for name in ["plan_tree", "plan_preview"] {
+    for (name, takes, own, _) in &reaching {
         let tool = tools
             .iter()
-            .find(|tool| tool.name == name)
+            .find(|tool| tool.name == *name)
             .unwrap_or_else(|| panic!("the server lists {name}: {run}"));
         let schema = serde_json::to_value(&tool.input_schema).expect("encode the schema");
-        let properties: Vec<&String> = schema["properties"]
+        let properties: Vec<&str> = schema["properties"]
             .as_object()
             .unwrap_or_else(|| panic!("{name}: {schema}"))
             .keys()
+            .map(String::as_str)
             .collect();
-        assert_eq!(properties, ["dev", "machine"], "{name}: {schema}");
+        let mut expected = [&["dev", "machine"], *takes].concat();
+        expected.sort_unstable();
+        assert_eq!(properties, expected, "{name}: {schema}");
         assert_eq!(
             schema["properties"]["dev"]["type"], "boolean",
             "{name}: {schema}"
         );
-        assert_eq!(schema["required"], json!(["machine"]), "{name}: {schema}");
+        let mut required: Vec<&str> = own
+            .as_object()
+            .expect("an object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        required.insert(0, "machine");
+        assert_eq!(schema["required"], json!(required), "{name}: {schema}");
         assert_eq!(schema["additionalProperties"], false, "{name}: {schema}");
     }
-    for (tool, dev_false, dev_true, via) in calls {
-        assert_ne!(dev_false.is_error, Some(true), "{tool}: {dev_false:?}");
+    for (tool, expected, dev_false, dev_true, via) in calls {
+        if tool == "run_events" {
+            // The machine was reached, and keeps no record of the run.
+            assert!(
+                text(&dev_false).ends_with(&format!("keeps no record of the run {NO_SUCH_RUN}")),
+                "{tool}: {dev_false:?}"
+            );
+        } else {
+            assert_ne!(dev_false.is_error, Some(true), "{tool}: {dev_false:?}");
+        }
 
         assert_eq!(dev_true.is_error, Some(true), "{tool}: {dev_true:?}");
         assert!(
@@ -738,7 +832,7 @@ fn each_tool_that_reaches_a_machine_takes_the_machine_and_dev_and_refuses_via() 
         assert_eq!(via.is_error, Some(true), "{tool}: {via:?}");
         assert_eq!(
             text(&via),
-            "failed to deserialize parameters: unknown field `via`, expected `machine` or `dev`",
+            format!("failed to deserialize parameters: unknown field `via`, expected {expected}"),
             "{tool}"
         );
     }
@@ -758,9 +852,17 @@ fn dev_takes_the_way_of_the_dev_vm_in_place_of_the_machine() {
     // Neither variable says where lusid's data directory is.
     let (calls, run) = project.mcp_without(&["HOME", "XDG_DATA_HOME"], &["mcp"], async |client| {
         let mut calls = Vec::new();
-        for tool in ["plan_tree", "plan_preview"] {
-            let dev = call_with(client, tool, json!({ "machine": MACHINE, "dev": true })).await;
-            let here = call_with(client, tool, json!({ "machine": MACHINE })).await;
+        for tool in ["plan_tree", "plan_preview", "runs_list", "run_events"] {
+            let dev = json!({ "machine": MACHINE, "dev": true, "run": NO_SUCH_RUN });
+            let here = json!({ "machine": MACHINE, "run": NO_SUCH_RUN });
+            let without_a_run = |mut arguments: Value| {
+                if tool != "run_events" {
+                    arguments.as_object_mut().expect("an object").remove("run");
+                }
+                arguments
+            };
+            let dev = call_with(client, tool, without_a_run(dev)).await;
+            let here = call_with(client, tool, without_a_run(here)).await;
             calls.push((tool, dev, here));
         }
         calls
@@ -774,10 +876,23 @@ fn dev_takes_the_way_of_the_dev_vm_in_place_of_the_machine() {
                 .contains("failed to set up lusid's directories and HTTP client for the dev VM"),
             "{tool}: {dev:?}"
         );
-        assert!(
-            text(&here).ends_with("(lusid-apply exited with code 2)"),
-            "{tool}: {here:?}"
-        );
+        if matches!(tool, "plan_tree" | "plan_preview") {
+            assert!(
+                text(&here).ends_with("(lusid-apply exited with code 2)"),
+                "{tool}: {here:?}"
+            );
+        } else {
+            // The worker of a read started here too, and finds no
+            // directory its records are kept under.
+            assert_eq!(
+                text(&here),
+                format!(
+                    "the records of machine {MACHINE:?} were not read: \
+                     lusid-apply exited with code 2"
+                ),
+                "{tool}"
+            );
+        }
     }
     assert!(!project.target().exists(), "{run}");
 }
@@ -875,6 +990,7 @@ fn the_preview_tool_returns_the_change_set_of_a_plan_of_two_epochs_and_leaves_th
                 "paths": ["parent"],
                 "resource_type": "directory",
                 "follows_a_change": false,
+                "pulled_in": false,
                 "answer": "Change",
                 "kind": "Added",
                 "change": format!("Directory::Create(path = {target})"),
@@ -886,6 +1002,7 @@ fn the_preview_tool_returns_the_change_set_of_a_plan_of_two_epochs_and_leaves_th
                 "paths": ["child"],
                 "resource_type": "directory",
                 "follows_a_change": true,
+                "pulled_in": false,
                 "answer": "Change",
                 "kind": "Added",
                 "change": format!("Directory::Create(path = {target}/child)"),
@@ -976,6 +1093,7 @@ fn an_atom_the_change_set_marks_unknown_comes_back_from_the_preview_tool_as_unkn
             "paths": ["check"],
             "resource_type": "command",
             "follows_a_change": true,
+            "pulled_in": false,
             "answer": "Unknown",
             "kind": null,
             "change": null,
@@ -1157,6 +1275,7 @@ fn the_preview_tool_says_nothing_would_change_on_a_plan_already_applied() {
             "paths": ["directory"],
             "resource_type": "directory",
             "follows_a_change": false,
+            "pulled_in": false,
             "answer": "NoChange",
             "kind": null,
             "change": null,
@@ -1284,4 +1403,106 @@ fn a_preview_cut_to_its_bound_says_so_and_still_carries_the_digest_of_the_whole_
         "{run}"
     );
     assert!(!project.target().exists(), "nothing was made: {run}");
+}
+
+#[test]
+fn the_preview_tool_with_a_selection_returns_the_change_set_of_that_part_with_what_was_pulled_in_marked()
+ {
+    let project = parts_project();
+    // The change set of the same part, as lusid's own preview gives it.
+    let own = project.lusid(&["preview", MACHINE, "--select", "conf", "--json"]);
+    assert_eq!(own.code, Some(0), "{own}");
+    let own = change_set(&own);
+
+    let ((part, nothing_named, no_name), run) = project.mcp(&["mcp"], async |client| {
+        let select = |names: Value| json!({ "machine": MACHINE, "select": names });
+        (
+            call_with(client, "plan_preview", select(json!(["conf"]))).await,
+            call_with(
+                client,
+                "plan_preview",
+                select(json!(["conf", "no-such-item"])),
+            )
+            .await,
+            call_with(client, "plan_preview", select(json!(["web//index"]))).await,
+        )
+    });
+
+    assert_eq!(run.code, Some(0), "{run}");
+    let part = value(&part);
+    // `conf`, which the name names, and `base`, which it requires: no
+    // other atom of the plan's six has an entry. `base` is pulled in, and
+    // `conf` follows its change.
+    let entries: Vec<Value> = part["entries"]
+        .as_array()
+        .expect("entries is an array")
+        .iter()
+        .map(|entry| {
+            json!({
+                "entry": entry["entry"],
+                "key": entry["key"],
+                "paths": entry["paths"],
+                "answer": entry["answer"],
+                "follows_a_change": entry["follows_a_change"],
+                "pulled_in": entry["pulled_in"],
+            })
+        })
+        .collect();
+    let entry = |resource_type: &str, name: &str, item: &str, follows: bool, pulled_in: bool| {
+        json!({
+            "entry": "atom",
+            "key": key(&project, resource_type, name),
+            "paths": [item],
+            "answer": "Change",
+            "follows_a_change": follows,
+            "pulled_in": pulled_in,
+        })
+    };
+    assert_eq!(
+        entries,
+        [
+            entry("directory", "base", "base", false, true),
+            entry("file", "base/conf", "conf", true, false),
+        ],
+        "{run}"
+    );
+    assert_eq!(part["selection"], json!(["conf"]), "{run}");
+    assert_eq!(
+        part["counts"],
+        json!({ "atoms": 2, "would_change": 2, "unknown": 0, "handlers": 0 }),
+        "{run}"
+    );
+    assert_eq!(
+        part["covers"],
+        "The part of the plan that conf selects: an answer for each of its 2 atom(s), \
+         1 of them pulled in because a selected atom requires them. \
+         2 atom(s) would change. The digest and the counts are of the whole change set, \
+         whatever was cut from the list.",
+        "{run}"
+    );
+    assert_eq!(
+        part["digest"],
+        own.digest(),
+        "the digest of that part: {run}"
+    );
+    assert_eq!(part["cut"], Value::Null, "{run}");
+
+    // A name that names nothing ends the run before any probe.
+    assert_eq!(nothing_named.is_error, Some(true), "{nothing_named:?}");
+    let message = text(&nothing_named);
+    assert!(
+        message.starts_with("the run failed (selection): ") && message.contains("no-such-item"),
+        "{message:?}"
+    );
+    // A text that is no name is refused before any run.
+    assert_eq!(no_name.is_error, Some(true), "{no_name:?}");
+    assert!(
+        text(&no_name).starts_with("\"web//index\" is no name of a selection: "),
+        "{no_name:?}"
+    );
+    assert_eq!(
+        crate::approved_apply::holds(&project.target()),
+        [""; 0],
+        "a preview makes nothing: {run}"
+    );
 }

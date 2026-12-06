@@ -191,6 +191,66 @@ plan = "./{PLAN_NAME}"
         fs::write(self.config_file(), config + &entry).expect("write lusid.toml");
     }
 
+    /// Give the project the secrets `secrets`, each a name and its
+    /// plaintext, sealed to an identity made here, in the temp dir, and
+    /// return that identity's file: what `--identity` takes, for a run to
+    /// stage the secrets and read them.
+    ///
+    /// Each secret is sealed as an operator seals one, with `lusid secrets
+    /// edit`, where `tee` stands in for the editor and writes what this
+    /// hands it. The identity is an SSH key, so `ssh-keygen` must be on the
+    /// path, and a machine with none fails the test by that name.
+    pub fn seal_secrets(&self, secrets: &[(&str, &str)]) -> PathBuf {
+        use std::io::Write;
+
+        let identity = self.dir.path().join("identity");
+        let mut keygen = std::process::Command::new("ssh-keygen");
+        keygen
+            .args(["-q", "-t", "ed25519", "-N", "", "-C", "lusid-test", "-f"])
+            .arg(&identity)
+            .stdin(Stdio::null());
+        let made = within_budget("ssh-keygen to make the identity", move || {
+            keygen
+                .status()
+                .expect("start ssh-keygen, which makes the identity a sealed secret is read with")
+        });
+        assert!(made.success(), "ssh-keygen made the identity");
+        let public = fs::read_to_string(identity.with_extension("pub"))
+            .expect("read the identity's public key");
+
+        let dir = self.root().join("secrets");
+        fs::create_dir(&dir).expect("create the secrets directory");
+        let files: String = secrets
+            .iter()
+            .map(|(name, _)| format!("{name:?} = {{ recipients = [] }}\n"))
+            .collect();
+        let recipients = format!(
+            "[operators]\ntester = \"{}\"\n\n[files]\n{files}",
+            public.trim()
+        );
+        fs::write(dir.join("lusid-secrets.toml"), recipients).expect("write lusid-secrets.toml");
+
+        let identity_flag = identity.display().to_string();
+        for (name, plaintext) in secrets {
+            let mut lusid = self.start(
+                &["--identity", &identity_flag, "secrets", "edit", name],
+                &[("EDITOR", "tee".to_owned())],
+            );
+            let mut stdin = lusid.stdin.take().expect("lusid's stdin is a pipe");
+            stdin
+                .write_all(plaintext.as_bytes())
+                .expect("hand the editor the plaintext");
+            drop(stdin);
+            let sealed = wait_for(lusid);
+            assert_eq!(
+                sealed.code,
+                Some(0),
+                "the secret {name} is sealed: {sealed}"
+            );
+        }
+        identity
+    }
+
     /// The project's directory: the one that holds `lusid.toml`.
     pub fn project_dir(&self) -> PathBuf {
         self.root()

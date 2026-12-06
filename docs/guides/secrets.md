@@ -104,6 +104,7 @@ That's it. On apply, lusid decrypts `secrets/api_token.age`, writes the plaintex
   - A `@resource/secret` never puts its plaintext on the stream, so none of it is in a record.
   - The output of an operation, such as a command a plan runs, is on the stream with every secret of the run replaced by `<redacted>`. A secret shorter than 8 bytes is not replaced, and neither is one that the output's chunks cut in two, or one the command printed encoded.
   - Anything else a plan holds is on the stream as it is: a file's content, a command's text, the params. So a secret you put there is in the record.
+- **In what an agent reads of a run:** none of an operation's output. The MCP tool [`run_events`](../reference/cli.md#tools) returns a run's events from its record, and counts what an operation printed without returning a byte of it, so a secret the stream's redaction missed there does not reach an agent. It returns the rest of the stream as text: a change, a command's text and an error's message.
 
 Prefer a `/run/...` path when the consumer doesn't need plaintext to survive reboots - `/run` is tmpfs on every distro lusid targets, so the bytes never touch disk and never end up in backups.
 

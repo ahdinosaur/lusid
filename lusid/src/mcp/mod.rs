@@ -17,8 +17,15 @@
 //! events is no front end that answers, so a run that asked would end as
 //! one that needs approval, and that reader writes a no to an epoch that
 //! asks all the same. So no tool can apply one.
+//!
+//! A tool that reads what a machine has run starts the worker in its
+//! reading mode, through [`Server::read`]: the listing of the machine's
+//! runs, or one run's record from a cursor. Such a start is no run. What
+//! those two tools return of a record is in [`runs`], which holds none of
+//! what an operation printed.
 
 mod bound;
+mod runs;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -35,19 +42,25 @@ use rmcp::{
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use thiserror::Error;
+use tokio::io::AsyncWrite;
 use tokio::sync::Mutex;
 
+use lusid_apply::Read;
 use lusid_apply_stdio::{
     Answer, AppUpdate, AtomAnswer, ChangeSet, FiredHandler, RunEnding, RunError, RunErrorKind,
+    RunName, Runs,
 };
-use lusid_plan::{Atom, PlanFlatTree, PlanFlatTreeNode, PlanMeta, PlanPath, PlanTree};
+use lusid_plan::{
+    Atom, PlanFlatTree, PlanFlatTreeNode, PlanMeta, PlanPath, PlanTree, SelectionName,
+    SelectionNameError,
+};
 use lusid_render::{DiffOptions, Render, render_change};
 use lusid_resource::{AtomKey, ChangeKind};
 
 use crate::config::{Config, ConfigError};
 use crate::reach::Mode;
 use crate::tui::{kind_word, placed};
-use crate::{AppError, Renderer, cmd_run, way_in_to};
+use crate::{AppError, Renderer, cmd_run, is_no_record, runs_listing, way_in_to};
 
 /// Why `lusid mcp` ended, where it was not its client closing stdin.
 #[derive(Error, Debug)]
@@ -141,6 +154,54 @@ struct MachineArgs {
     dev: bool,
 }
 
+/// What the preview tool takes: the machine and `dev`, as [`MachineArgs`]
+/// has them, and the names of the part of the plan to preview.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+#[serde(deny_unknown_fields)]
+struct PreviewArgs {
+    /// The machine's id in `lusid.toml`, as `machines_list` gives it.
+    machine: String,
+
+    /// Run in the machine's dev VM, in place of the machine. False where
+    /// it is not given.
+    #[serde(default)]
+    dev: bool,
+
+    /// The names of the part of the plan to preview, as `lusid preview
+    /// <machine> --select <name>` takes them: each an atom's key, as
+    /// `apt:curl`, or a path, as `web/nginx`. The preview covers the atoms
+    /// they name and every atom those require. Empty, or not given, for
+    /// the whole plan.
+    #[serde(default)]
+    select: Vec<String>,
+}
+
+/// What the events tool takes: the machine and `dev`, as [`MachineArgs`]
+/// has them, the run, and the cursor to read its events from.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+#[serde(deny_unknown_fields)]
+struct RunEventsArgs {
+    /// The machine's id in `lusid.toml`, as `machines_list` gives it.
+    machine: String,
+
+    /// Read the records of the machine's dev VM, in place of the
+    /// machine's. False where it is not given.
+    #[serde(default)]
+    dev: bool,
+
+    /// The run's name, as `runs_list` gives it: as
+    /// `20261206-023643-123-apply`.
+    run: String,
+
+    /// The cursor: the sequence number of the first event to return. 0
+    /// where it is not given, which is the run from its start, and else
+    /// the `next` of a result of this tool for the same run.
+    #[serde(default)]
+    from: u64,
+}
+
 /// One node of a plan's tree, as the plan tree tool lists it. Nothing
 /// here is the node's place in the tree's arena: a place moves when an
 /// item is added or dropped, so it is no name.
@@ -157,19 +218,21 @@ struct TreeNode<'tree> {
     /// and `None` for a branch.
     atom: Option<&'tree Atom>,
 
-    /// The resource epoch the atom runs in, and `None` for a branch.
+    /// The resource epoch the atom runs in, counted from 1, as every
+    /// result of the server counts one, and `None` for a branch.
     epoch: Option<usize>,
 }
 
 /// How far a tool's run goes.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum Extent {
     /// The worker parses the plan and no more.
     Parse,
 
-    /// The worker's preview: it probes every atom of every epoch, runs no
-    /// operation, and ends by sending the change set.
-    Preview,
+    /// The worker's preview: it probes every atom of every epoch the part
+    /// `selection` names holds, runs no operation, and ends by sending the
+    /// change set. No name is the whole plan.
+    Preview { selection: Vec<SelectionName> },
 }
 
 /// One entry of a change set, as the preview tool lists it: what a
@@ -197,6 +260,11 @@ enum PreviewEntry {
         /// change, so that the answer is a prediction
         /// ([`AtomAnswer::follows_a_change`]).
         follows_a_change: bool,
+
+        /// Whether the preview covers the atom only because an atom its
+        /// selection names requires it ([`AtomAnswer::pulled_in`]). False
+        /// for every atom of a preview of the whole plan.
+        pulled_in: bool,
 
         /// Which of the three answers the change set gives for the atom.
         answer: AnswerWord,
@@ -252,7 +320,8 @@ struct Shortened {
 /// How much a change set holds, whatever a list of its entries was cut to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 struct Counts {
-    /// How many atoms the change set answers for: every atom of the plan.
+    /// How many atoms the change set answers for: every atom of the plan,
+    /// or of the part of it a selection covers.
     atoms: usize,
 
     /// How many of them would change.
@@ -296,11 +365,7 @@ impl Server {
         let identity_path = self.identity_path.clone();
         let mode = match extent {
             Extent::Parse => Mode::Parse,
-            // No tool takes a selection: a preview here is of the whole
-            // plan.
-            Extent::Preview => Mode::Preview {
-                selection: Vec::new(),
-            },
+            Extent::Preview { selection } => Mode::Preview { selection },
         };
         let result = match way_in_to(&config, &machine_id, dev) {
             Ok(way) => {
@@ -329,6 +394,34 @@ impl Server {
             _ => tracing::warn!(%worker, "a tool's run ended with no final event"),
         }
         (events, result)
+    }
+
+    /// Start the worker of the machine `machine_id` names, or of its dev
+    /// VM where `dev` is set, in its reading mode, and hand what it writes
+    /// to `renderer`: the listing of the machine's runs, or the lines of
+    /// one run's record. The way in is the one its entry gives
+    /// ([`way_in_to`]).
+    ///
+    /// Such a start runs no plan and is no run: it is handed no identity,
+    /// since it decrypts no secret, and a way stages the worker for it and
+    /// nothing else. It holds [`Server::one_run`] all the same, so that the
+    /// session starts one worker at a time.
+    async fn read<Out>(
+        &self,
+        config: Config,
+        machine_id: String,
+        dev: bool,
+        read: Read,
+        renderer: Renderer<'_, Out>,
+    ) -> Result<(), AppError>
+    where
+        Out: AsyncWrite + Unpin,
+    {
+        let _one_run = self.one_run.lock().await;
+        let way = way_in_to(&config, &machine_id, dev)?;
+        let secrets_dir = self.secrets_dir.clone();
+        let mode = Mode::Runs(read);
+        cmd_run(way, config, machine_id, secrets_dir, None, mode, renderer).await
     }
 }
 
@@ -367,23 +460,25 @@ enum NotSucceeded {
         worker: Option<Box<AppError>>,
     },
 
-    /// The final event says the run stopped at an epoch's confirm.
-    #[error("the run was aborted at epoch {resource_epoch} ({})", worker_end(.worker.as_deref()))]
+    /// The final event says the run stopped at an epoch's confirm. The
+    /// epoch is counted from 1, as the plain log's last line counts one.
+    #[error("the run was aborted at epoch {epoch} ({})", worker_end(.worker.as_deref()))]
     Aborted {
-        resource_epoch: usize,
+        epoch: usize,
         #[source]
         worker: Option<Box<AppError>>,
     },
 
     /// The final event says the run stopped at an epoch that holds a
     /// change the preview could not know, with nobody watching to approve
-    /// it. `differences` names each such change.
+    /// it. `differences` names each such change. The epoch is counted
+    /// from 1.
     #[error(
-        "the run needs approval at epoch {resource_epoch}: {differences} ({})",
+        "the run needs approval at epoch {epoch}: {differences} ({})",
         worker_end(.worker.as_deref())
     )]
     NeedsApproval {
-        resource_epoch: usize,
+        epoch: usize,
         differences: String,
         #[source]
         worker: Option<Box<AppError>>,
@@ -437,7 +532,7 @@ fn succeeded(events: &[AppUpdate], result: Result<(), AppError>) -> Result<(), N
             worker: result.err().map(Box::new),
         }),
         (Some(RunEnding::Aborted { resource_epoch }), result) => Err(NotSucceeded::Aborted {
-            resource_epoch: *resource_epoch,
+            epoch: resource_epoch + 1,
             worker: result.err().map(Box::new),
         }),
         (
@@ -448,7 +543,7 @@ fn succeeded(events: &[AppUpdate], result: Result<(), AppError>) -> Result<(), N
             }),
             result,
         ) => Err(NotSucceeded::NeedsApproval {
-            resource_epoch: *resource_epoch,
+            epoch: resource_epoch + 1,
             differences: ask.unanswered(differences),
             worker: result.err().map(Box::new),
         }),
@@ -503,7 +598,8 @@ fn tree_nodes<'tree>(
                 depth,
                 meta,
                 atom,
-                epoch: atom.and_then(|atom| atom_epoch.get(&atom.key).copied()),
+                // The stream counts an epoch from 0.
+                epoch: atom.and_then(|atom| atom_epoch.get(&atom.key).map(|epoch| epoch + 1)),
             }
         })
         .collect()
@@ -584,6 +680,7 @@ fn atom_entry(answer: &AtomAnswer) -> PreviewEntry {
         paths: answer.paths.clone(),
         resource_type: answer.resource_type.clone(),
         follows_a_change: answer.follows_a_change,
+        pulled_in: answer.pulled_in,
         answer: word,
         kind,
         change,
@@ -619,20 +716,84 @@ fn shorten(field: &'static str, text: &str, shortened: &mut Vec<Shortened>) -> S
 }
 
 /// What a preview's result covers, in a sentence for its reader: the whole
-/// plan, what was found, and that the digest and the counts are of the
-/// whole change set, which a list cut to its bound is not.
-fn covers(counts: Counts) -> String {
+/// plan, or the part of it the change set's selection names, with how many
+/// of its atoms were pulled in, then what was found, and that the digest
+/// and the counts are of the whole change set, which a list cut to its
+/// bound is not.
+fn covers(change_set: &ChangeSet) -> String {
+    let counts = counts(change_set);
     let found = match (counts.would_change, counts.unknown) {
         (0, 0) => "Nothing would change.".to_owned(),
         (changes, 0) => format!("{changes} atom(s) would change."),
         (changes, unknown) => format!("{changes} atom(s) would change, {unknown} unknown."),
     };
+    let names: Vec<String> = change_set
+        .selection()
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    let part = if names.is_empty() {
+        format!(
+            "The whole plan: an answer for each of its {} atom(s).",
+            counts.atoms
+        )
+    } else {
+        let answers = change_set.answers().iter();
+        let pulled_in = answers.filter(|answer| answer.pulled_in).count();
+        format!(
+            "The part of the plan that {} selects: an answer for each of its {} atom(s), \
+             {pulled_in} of them pulled in because a selected atom requires them.",
+            names.join(", "),
+            counts.atoms
+        )
+    };
     format!(
-        "The whole plan: an answer for each of its {} atom(s). {found} \
-         The digest and the counts are of the whole change set, \
-         whatever was cut from the list.",
-        counts.atoms
+        "{part} {found} The digest and the counts are of the whole change set, \
+         whatever was cut from the list."
     )
+}
+
+/// A text a tool was handed as a name of a selection is none: no key and
+/// no path. Its message is a tool error's text, and the cause says what a
+/// name is.
+#[derive(Error, Debug)]
+#[error("{name:?} is no name of a selection: {source}")]
+struct NoSelectionName {
+    name: String,
+    #[source]
+    source: SelectionNameError,
+}
+
+/// The names of a selection, as a tool is handed them, each read as
+/// `lusid preview <machine> --select <name>` reads one. `Err` names the
+/// first that is no name.
+fn selection_named(names: Vec<String>) -> Result<Vec<SelectionName>, NoSelectionName> {
+    names
+        .into_iter()
+        .map(|name| match name.parse() {
+            Ok(named) => Ok(named),
+            Err(source) => Err(NoSelectionName { name, source }),
+        })
+        .collect()
+}
+
+/// A tool error's text for a read of a machine's records that failed, as
+/// one whose worker exited with a word on its own stderr alone: what was
+/// being read, then the failure.
+fn not_read(machine: &str, error: &AppError) -> String {
+    format!("the records of machine {machine:?} were not read: {error}")
+}
+
+/// The rows of a listing of a machine's runs, as the history tool returns
+/// them: as many as make a list of at most `max_bytes`, and the cut.
+fn runs_listed(listing: &Runs, max_bytes: usize) -> Result<serde_json::Value, serde_json::Error> {
+    let rows: Vec<runs::Row> = listing
+        .runs
+        .iter()
+        .map(runs::row)
+        .collect::<Result<_, _>>()?;
+    let (runs, cut) = bound::fit(&rows, max_bytes)?;
+    Ok(json!({ "runs": runs, "cut": cut }))
 }
 
 /// The catalog as the resource types tool returns it: each resource type,
@@ -653,6 +814,34 @@ fn resource_types_listed(max_bytes: usize) -> Result<serde_json::Value, serde_js
 fn tool_error(tool: &str, error: impl std::fmt::Display) -> CallToolResult {
     tracing::warn!(tool, %error, "a tool failed");
     CallToolResult::error(vec![ContentBlock::text(error.to_string())])
+}
+
+/// What reaching a machine does for a tool that reads its records, by each
+/// way in, with the sentence every tool's description holds: the words the
+/// two reading tools share.
+macro_rules! reaching_to_read {
+    () => {
+        "How the machine is reached is read from its entry, as `lusid runs <machine>` reads it: \
+        over SSH where the entry has a `remote`, and else on this machine, \
+        which must then be the machine named. \
+        The read starts lusid's worker there to read the records: it runs no plan, \
+        is no run, keeps no record of its own, and takes nothing from a run in flight. \
+        Changes nothing a plan manages. \
+        What reaching the machine stages there is lusid's worker, and nothing else: \
+        no plan and no secrets. \
+        On this machine, the read writes lusid's worker into lusid's cache directory here. \
+        In the dev VM, it boots the machine's VM where it is not running, \
+        as `lusid runs <machine> --dev` does, and copies the worker into it. \
+        A VM that does not exist yet is made first, from a cloud image lusid downloads, \
+        and the VM is left running. \
+        Over SSH, it connects to the machine and puts the worker under /var/lib/lusid there, \
+        with sudo for a user other than root, and sets whose that directory and \
+        lusid's stage in it are. \
+        A host key seen for the first time is added to ~/.ssh/known_hosts here. \
+        The records are those of the user the worker runs as, and of no other user: \
+        root's over SSH, the VM's own user's in the dev VM, \
+        and on this machine those of the user lusid runs as. "
+    };
 }
 
 #[tool_router]
@@ -701,7 +890,8 @@ impl Server {
             the ids of the other places it was declared at. \
             A `requires` entry that names an atom by its key is `{\"Key\": \"apt:curl\"}`, \
             and that atom holds the same under its `answers_to`. \
-            An atom has the `atom` itself and the `epoch` it runs in, and both are null \
+            An atom has the `atom` itself and the `epoch` it runs in, counted from 1, \
+            and both are null \
             for a branch. \
             The `atom` holds its `key`, which says what the atom is on the machine, \
             as `apt:curl` or `file.mode:/etc/motd`, its `paths`, the path of each plan item \
@@ -771,9 +961,15 @@ impl Server {
     #[tool(
         name = "plan_preview",
         description = "Preview what applying a machine's plan would change: \
-            the change set of the whole plan, with nothing applied. \
-            Takes `machine`, the machine's id in `lusid.toml`, and `dev`, \
-            true to run in the machine's dev VM in place of the machine, false where it is not given. \
+            the change set of the whole plan, or of a part of it, with nothing applied. \
+            Takes `machine`, the machine's id in `lusid.toml`, `dev`, \
+            true to run in the machine's dev VM in place of the machine, false where it is not given, \
+            and `select`, the names of the part of the plan to preview, \
+            as `lusid preview <machine> --select <name>` takes them: \
+            each an atom's key, as `apt:curl`, or a path, as `web/nginx`. \
+            The preview then covers the atoms the names name and every atom those require, \
+            and probes no other. No name, or no `select`, is the whole plan. \
+            A name that names nothing is a tool error, before any probe. \
             How the machine is reached is read from its entry, as `lusid preview <machine>` reads it: \
             over SSH where the entry has a `remote`, and else on this machine, \
             which must then be the machine named. \
@@ -788,6 +984,8 @@ impl Server {
             such as a program its probe runs: nothing says whether it would change. \
             `follows_a_change` is true where an apply would probe the atom after a change \
             of an earlier epoch. The answer is then a prediction, which that change may alter. \
+            `pulled_in` is true where no name of `select` names the atom, \
+            which is covered because a selected atom requires it. \
             An entry whose `entry` is `handler` is a plan item whose `on_change` handlers \
             would fire: its `item`, the item's path, the `atoms` whose change fires it, \
             by their keys, and its `operations` as lusid shows them to a person, \
@@ -798,13 +996,15 @@ impl Server {
             `digest` names the change set, as `sha256:` and 64 hex digits: \
             the digest `lusid preview <machine>` gives for the same plan and the same machine, \
             with `--dev` where `dev` is true. \
-            `counts` holds how many `atoms` the plan has, how many `would_change`, \
+            `selection` holds the names the change set covers, and is empty for the whole plan. \
+            `counts` holds how many `atoms` the change set answers for, how many `would_change`, \
             how many are `unknown`, and how many `handlers` would fire. \
             The digest and the counts are of the whole change set, whatever was cut \
-            from the list, and `covers` says so in a sentence. \
+            from the list, and `covers` says so in a sentence, with what the change set covers. \
             The run is a preview: it probes every atom of every epoch and runs no operation. \
             A probe reads the machine, and the probe of a `@resource/command` atom runs \
             the command the plan gives it as `is_installed`. \
+            With `select`, the atoms the preview covers are the only ones it probes. \
             The run asks for no approval, and this tool can give none. \
             Changes nothing a plan manages. \
             What reaching the machine does, by the way. \
@@ -838,13 +1038,22 @@ impl Server {
     )]
     async fn plan_preview(
         &self,
-        Parameters(MachineArgs { machine, dev }): Parameters<MachineArgs>,
+        Parameters(PreviewArgs {
+            machine,
+            dev,
+            select,
+        }): Parameters<PreviewArgs>,
     ) -> Result<CallToolResult, ErrorData> {
+        let selection = match selection_named(select) {
+            Ok(selection) => selection,
+            Err(error) => return Ok(tool_error("plan_preview", error)),
+        };
         let config = match self.project().await {
             Ok(config) => config,
             Err(error) => return Ok(tool_error("plan_preview", error)),
         };
-        let (events, result) = self.run(config, machine, dev, Extent::Preview).await;
+        let extent = Extent::Preview { selection };
+        let (events, result) = self.run(config, machine, dev, extent).await;
         if let Err(ending) = succeeded(&events, result) {
             return Ok(tool_error("plan_preview", ending));
         }
@@ -859,13 +1068,212 @@ impl Server {
                 "entries": entries,
                 "cut": cut,
                 "digest": change_set.digest(),
+                "selection": change_set.selection(),
                 "counts": counts,
-                "covers": covers(counts),
+                "covers": covers(&change_set),
             })),
             Err(error) => tool_error(
                 "plan_preview",
                 format!("failed to encode the change set as JSON: {error}"),
             ),
+        })
+    }
+
+    #[tool(
+        name = "runs_list",
+        description = concat!(
+            "List the runs a machine keeps a record of, newest first: the history of what lusid \
+            ran there, as `lusid runs <machine>` lists it. \
+            Takes `machine`, the machine's id in `lusid.toml`, and `dev`, \
+            true to read the records of the machine's dev VM in place of the machine's, \
+            false where it is not given. \
+            Returns `runs`: for each run its `run`, the name `run_events` takes, \
+            its `kind`, `apply`, `preview` or `parse`, `began`, when it began, in UTC, \
+            its `plan` file, by its place in the project, its `selection`, \
+            the names of the part of the plan it covered, empty for the whole plan, \
+            and `change_set`, the digest of the change set an apply was held to, or null. \
+            `ended` is null for a run that has not ended. Else it holds `at`, when the run ended, \
+            and `how`: `succeeded`, `failed`, `aborted` or `needs-approval`. \
+            A run that succeeded has `had_changes`, whether it changed anything, \
+            which is false for every preview and parse. \
+            A run that failed has the `kind` of its error, as `plan`, `probe`, `operation` \
+            or `not-as-approved`. \
+            A run that was aborted, needs approval or is not as approved has the `epoch` \
+            it stopped at, counted from 1. Each of the three is null where it does not apply. \
+            A row holds no message and no difference: `run_events` returns both for one run, \
+            in its `ended`. \
+            `in_flight` is true for a run that has not ended and whose worker still holds \
+            its record. A run with no `ended` that is not in flight did not end: \
+            its worker was killed, or could not write its record to the end. \
+            `unread` is null for a record that reads. Else it says why the record does not, \
+            as one another version of lusid wrote, and `began`, `plan`, `change_set` and `ended` \
+            are null. \
+            A machine keeps the newest 100 runs of each kind. ",
+            reaching_to_read!(),
+            "An `unread` over 4 KiB as a JSON string is cut to its first 4 KiB, \
+            and the row's `shortened` then holds its `field` and its whole length in `bytes`. \
+            A `selection` over 4 KiB is left out whole, and `shortened` says so the same way. \
+            A list over 24 KiB is cut at a whole run: `cut` is then `returned` and `total`, \
+            how many of how many runs the list holds, the newest first, \
+            and is null for a whole list."
+        ),
+        annotations(read_only_hint = false)
+    )]
+    async fn runs_list(
+        &self,
+        Parameters(MachineArgs { machine, dev }): Parameters<MachineArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let config = match self.project().await {
+            Ok(config) => config,
+            Err(error) => return Ok(tool_error("runs_list", error)),
+        };
+        let mut written = Vec::new();
+        let renderer = Renderer::<tokio::io::Sink>::Kept(&mut written);
+        let read = self.read(config, machine.clone(), dev, Read::List, renderer);
+        if let Err(error) = read.await {
+            return Ok(tool_error("runs_list", not_read(&machine, &error)));
+        }
+        let listing = match runs_listing(&written) {
+            Ok(listing) => listing,
+            Err(error) => return Ok(tool_error("runs_list", not_read(&machine, &error))),
+        };
+        Ok(match runs_listed(&listing, bound::MAX_LIST_BYTES) {
+            Ok(listed) => CallToolResult::structured(listed),
+            Err(error) => tool_error(
+                "runs_list",
+                format!("failed to encode the runs as JSON: {error}"),
+            ),
+        })
+    }
+
+    #[tool(
+        name = "run_events",
+        description = concat!(
+            "Read the events of one run of a machine from its record, from a cursor on: \
+            what the run did and how it ended, for a run that is over and for one in flight. \
+            Takes `machine`, the machine's id in `lusid.toml`, `dev`, \
+            true to read the records of the machine's dev VM in place of the machine's, \
+            false where it is not given, `run`, the run's name as `runs_list` gives it, \
+            and `from`, the cursor: the sequence number of the first event to return, \
+            0 where it is not given, which is the run from its start. \
+            Returns `events`, the events from the cursor on that fit the bound, in the run's order, \
+            and `next`, the cursor to ask from next: one past the last event returned. \
+            The tool never waits on the run: for a run in flight it returns what the record \
+            holds now, and a later call from `next` returns what the run wrote meanwhile, \
+            which may be nothing. \
+            The server starts one worker at a time, so a call does wait while another call \
+            of this session has a run or a read going. \
+            `ended` is null while the record holds no final event: \
+            the run is in flight, or it did not end, and `runs_list` says which. \
+            Else it says how the run ended, whatever was cut from the list: \
+            `seq`, the sequence number of its final event, `at`, when it ended, \
+            and `how`, `succeeded`, `failed`, `aborted` or `needs-approval`. \
+            A run that succeeded has `had_changes`. \
+            A run that failed has the `kind` of its error and its `message`, \
+            with a plan error's place in the plan file or a failed probe's atom before it. \
+            A run that was aborted, needs approval or is not as approved has the `epoch` \
+            it stopped at, counted from 1. \
+            A run that needs approval has its `ask`: `epoch`, an epoch's own ask that nobody \
+            answered, or `unknown`, a change the preview could not know. \
+            `differences` holds what a run held to a change set found other than was approved, \
+            for a run that is not as approved and for an `unknown` ask: \
+            for each its `atom`, by its key, its `difference`, `Change`, `NoChange`, `OtherChange`, \
+            `WasUnknown` or `Handlers`, and `predicted`, whether the approved answer was a \
+            prediction, null where the difference has no such mark. \
+            A difference on an answer that was no prediction means the machine or the plan \
+            changed since the preview. A `Handlers` difference has the `item` whose \
+            `on_change` the change set does not hold as it would fire. \
+            Each key of `ended` is null, or an empty list, where it does not apply. \
+            The run has no more events once `ended` is set and `cut` is null. \
+            An entry of `events` holds its `seq`, its sequence number, `at`, when it was written, \
+            and `event`, the event's name in lusid's event stream, with what is worth reading of it. \
+            An atom is named by its key, under `atom`, as `plan_tree` names it. \
+            An operation is named under `operation` as `0.1`: its epoch of operations and its place \
+            in it. An `epoch` is a resource epoch, counted from 1. \
+            `ResourceChangesNode` holds the `kind` and the `change` of an atom that would change, \
+            as `plan_preview` shows them, and null for both where it is as the plan wants it. \
+            `OperationsApplyEpochAdded` holds the `operations` an epoch runs, a line for each: \
+            its name, then the operation as lusid shows it to a person. \
+            `OperationApplyComplete` holds the `error` of an operation that failed, or null. \
+            No result holds what an operation printed: an `OperationOutput` entry stands for \
+            each chunk of output from its `seq` through its `through`, and holds how many \
+            `chunks` and `bytes` the operation wrote on `stdout` and on `stderr`, and none of them. \
+            `lusid runs <machine> <run>` shows a person the output. \
+            An event that holds a tree is an entry that counts it: `ResourceParams` its \
+            `items_total`, `ResourcesNode` its `atoms_total`, and `plan_tree` returns a plan's tree. \
+            A count's key ends in `_total`, or says what it counts of them, as `atoms_changed`. \
+            A preview's `ChangeSet` is its `digest`, its `counts` and its `selection`. \
+            `TooLong` stands for an event whose entry is over 8 KiB by itself: \
+            `of` is the event's name and `bytes` its entry's length. \
+            Every event of the record from the cursor on stands in one entry, and in no other. \
+            A run with no record is a tool error, and so is a text that is no run's name, \
+            before any machine is reached, a record another version of lusid wrote, \
+            and a `from` past what the record holds. ",
+            reaching_to_read!(),
+            "A text that is over 4 KiB as a JSON string, a `change`, a `state`, an `operations`, \
+            an `error` or the `message`, is cut to its first 4 KiB, \
+            and the `shortened` beside it then holds its `field` and its whole length in `bytes`. \
+            The `differences` are at most 8 KiB, cut at a whole difference: \
+            `differences_cut` is then `returned` and `total`, and is null for all of them. \
+            The `events` and `ended` are at most 24 KiB together. \
+            A list over that is cut at a whole entry: `cut` is then `returned` and `total`, \
+            how many of how many entries the list holds of those the record held from the cursor on, \
+            and is null for a whole list. Ask again from `next` for the rest."
+        ),
+        annotations(read_only_hint = false)
+    )]
+    async fn run_events(
+        &self,
+        Parameters(RunEventsArgs {
+            machine,
+            dev,
+            run,
+            from,
+        }): Parameters<RunEventsArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        // A run's name is read as one before any machine is reached, and
+        // the worker builds a record's path from nothing else.
+        let run: RunName = match run.parse() {
+            Ok(run) => run,
+            Err(error) => return Ok(tool_error("run_events", error)),
+        };
+        let config = match self.project().await {
+            Ok(config) => config,
+            Err(error) => return Ok(tool_error("run_events", error)),
+        };
+        let mut events = runs::Events::from_cursor(run.clone(), from);
+        let point = events.point();
+        let read = Read::Show {
+            run: run.clone(),
+            from: point,
+            // The tool never waits on a run.
+            follow: false,
+            answers: false,
+        };
+        // How the run ended is read by the fold, from the line itself.
+        let mut shown = None;
+        let renderer = Renderer::JsonOfRecord {
+            out: &mut events,
+            from: point,
+            ended: &mut shown,
+        };
+        match self
+            .read(config, machine.clone(), dev, read, renderer)
+            .await
+        {
+            Ok(()) => {}
+            Err(error) if is_no_record(&error) => {
+                let error = AppError::NoRecord {
+                    machine_id: machine,
+                    run,
+                };
+                return Ok(tool_error("run_events", error));
+            }
+            Err(error) => return Ok(tool_error("run_events", not_read(&machine, &error))),
+        }
+        Ok(match events.result() {
+            Ok(result) => CallToolResult::structured(result),
+            Err(error) => tool_error("run_events", error),
         })
     }
 
@@ -1000,13 +1408,15 @@ mod tests {
                 "the run failed (probe): atom command:web/migrate: no such program \
                  (lusid-apply exited with code 1)",
             ),
+            // The stream counts an epoch from 0, and a tool's error from
+            // 1, as the plain log does.
             (
                 succeeded(&aborted, exited(130)),
-                "the run was aborted at epoch 2 (lusid-apply exited with code 130)",
+                "the run was aborted at epoch 3 (lusid-apply exited with code 130)",
             ),
             (
                 succeeded(&needs_approval, exited(4)),
-                "the run needs approval at epoch 2: command:web/migrate would change, \
+                "the run needs approval at epoch 3: command:web/migrate would change, \
                  which the preview could not know (lusid-apply exited with code 4)",
             ),
             (
@@ -1102,6 +1512,7 @@ mod tests {
                     paths: vec![item.parse().expect("a path")],
                     resource_type: "file".to_owned(),
                     follows_a_change,
+                    pulled_in: false,
                     answer,
                     kind,
                     change: change.map(str::to_owned),
@@ -1198,13 +1609,23 @@ mod tests {
 
     #[test]
     fn what_a_result_covers_says_what_was_found_and_what_the_digest_is_of() {
-        let of = |would_change, unknown| {
-            covers(Counts {
-                atoms: 7,
-                would_change,
-                unknown,
-                handlers: 0,
-            })
+        // A change set of three atoms, of which `would_change` would
+        // change and `unknown` are unknown.
+        let of = |would_change: usize, unknown: usize| {
+            let answers = (0..3)
+                .map(|at| {
+                    let path = format!("/srv/{at}");
+                    let atom = absent(&path, "www");
+                    if at < would_change {
+                        AtomAnswer::new(&atom, false, Some(remove(&path)))
+                    } else if at < would_change + unknown {
+                        AtomAnswer::unknown(&atom, true)
+                    } else {
+                        AtomAnswer::new(&atom, false, None)
+                    }
+                })
+                .collect();
+            covers(&ChangeSet::new(answers, Vec::new()))
         };
         let whole = "The digest and the counts are of the whole change set, \
                      whatever was cut from the list.";
@@ -1212,22 +1633,104 @@ mod tests {
         assert_eq!(
             of(0, 0),
             format!(
-                "The whole plan: an answer for each of its 7 atom(s). Nothing would change. {whole}"
+                "The whole plan: an answer for each of its 3 atom(s). Nothing would change. {whole}"
             )
         );
         assert_eq!(
             of(2, 0),
             format!(
-                "The whole plan: an answer for each of its 7 atom(s). 2 atom(s) would change. {whole}"
+                "The whole plan: an answer for each of its 3 atom(s). 2 atom(s) would change. {whole}"
             )
         );
         assert_eq!(
             of(0, 3),
             format!(
-                "The whole plan: an answer for each of its 7 atom(s). \
+                "The whole plan: an answer for each of its 3 atom(s). \
                  0 atom(s) would change, 3 unknown. {whole}"
             )
         );
+    }
+
+    #[test]
+    fn what_a_result_of_a_selection_covers_names_it_and_counts_what_was_pulled_in() {
+        let pulled_in = AtomAnswer {
+            pulled_in: true,
+            ..AtomAnswer::new(&absent("/srv/base", "base"), false, None)
+        };
+        let selected = AtomAnswer::new(
+            &absent("/srv/base/conf", "conf"),
+            false,
+            Some(remove("/srv/base/conf")),
+        );
+        let names = vec!["conf".parse().expect("a path")];
+        let change_set = ChangeSet::of_selection(names, vec![pulled_in, selected], Vec::new());
+
+        assert_eq!(
+            covers(&change_set),
+            "The part of the plan that conf selects: an answer for each of its 2 atom(s), \
+             1 of them pulled in because a selected atom requires them. \
+             1 atom(s) would change. The digest and the counts are of the whole change set, \
+             whatever was cut from the list."
+        );
+    }
+
+    #[test]
+    fn a_selection_s_names_are_read_as_the_command_reads_them_and_one_that_is_no_name_is_named() {
+        let named = selection_named(vec!["web/conf".to_owned(), "apt:curl".to_owned()]);
+        let refused = selection_named(vec!["web/conf".to_owned(), "web//conf".to_owned()]);
+
+        let names: Vec<String> = named
+            .expect("two names")
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(names, ["web/conf", "apt:curl"]);
+        let refused = refused.expect_err("an empty part is no path").to_string();
+        assert!(
+            refused.starts_with("\"web//conf\" is no name of a selection: "),
+            "{refused:?}"
+        );
+    }
+
+    #[test]
+    fn a_listing_over_the_bound_is_cut_at_a_whole_run_the_newest_first_and_says_so() {
+        // Newest first, as the worker lists them.
+        let runs = (0..300)
+            .rev()
+            .map(|at| {
+                let run: RunName = format!("20261206-023643-{at:03}-apply")
+                    .parse()
+                    .expect("a run's name");
+                lusid_apply_stdio::ListedRun {
+                    began: None,
+                    started: None,
+                    ended: None,
+                    in_flight: false,
+                    unread: None,
+                    run,
+                }
+            })
+            .collect();
+        let listing = Runs { runs };
+
+        let whole = runs_listed(&listing, usize::MAX).expect("encode");
+        let cut = runs_listed(&listing, bound::MAX_LIST_BYTES).expect("encode");
+
+        assert_eq!(whole["cut"], json!(null));
+        assert_eq!(whole["runs"].as_array().map(Vec::len), Some(300));
+        let rows = cut["runs"].as_array().expect("an array");
+        assert_eq!(cut["cut"], json!({ "returned": rows.len(), "total": 300 }));
+        assert_eq!(rows[0]["run"], "20261206-023643-299-apply");
+        assert_eq!(
+            rows[..],
+            whole["runs"].as_array().expect("an array")[..rows.len()]
+        );
+        let bytes = cut["runs"].to_string().len();
+        assert!(bytes <= bound::MAX_LIST_BYTES, "{bytes} bytes");
+        // The rows are of one length, so one more is as long as the last,
+        // with its comma.
+        let one_more = rows[0].to_string().len() + 1;
+        assert!(bytes + one_more > bound::MAX_LIST_BYTES, "cut at the bound");
     }
 
     #[test]

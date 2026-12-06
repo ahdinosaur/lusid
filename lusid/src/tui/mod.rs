@@ -50,7 +50,7 @@ mod plain;
 
 pub use collect::{collect, keep};
 pub use pass_through::{pass_record_through, pass_through};
-pub(crate) use plain::listed_ending;
+pub(crate) use plain::{count_tree_leaves, listed_ending};
 pub use plain::{plain, plain_of_record};
 
 use std::collections::{BTreeMap, HashMap, HashSet};

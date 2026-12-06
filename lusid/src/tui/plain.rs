@@ -700,7 +700,7 @@ fn atom_name(app: &AppView, key: &AtomKey) -> String {
 /// Count leaves in any `lusid_tree::Tree`. Works on `PlanTree<ResourceParams>`,
 /// `PlanTree<Atom>`, and `PlanTree<Operation>` since they all alias to
 /// `Tree<N, PlanMeta>`.
-fn count_tree_leaves<N, M>(tree: &Tree<N, M>) -> usize {
+pub(crate) fn count_tree_leaves<N, M>(tree: &Tree<N, M>) -> usize {
     match tree {
         Tree::Leaf { .. } => 1,
         Tree::Branch { children, .. } => children.iter().map(count_tree_leaves).sum(),
