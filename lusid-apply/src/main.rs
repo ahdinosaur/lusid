@@ -29,6 +29,13 @@
 //!   convention so shells / CI can distinguish "operator said no" from
 //!   "something broke").
 //!
+//! The worker never exits `6`: that is `lusid`'s own, for a run it left in
+//! flight.
+//!
+//! A run started with `--carry-on` goes to its end when stdout stops taking
+//! its lines, and exits as it ended. Its log has no reader then, and what
+//! it would have written there is lost.
+//!
 //! `--list-runs` and `--show-run` read the records of this machine's runs
 //! and run no plan: stdout is then the listing, or the record's lines, and
 //! no stream of the start's own. Each exits `0` once it has written what it
@@ -42,13 +49,14 @@ use tracing::{debug, error};
 use tracing_subscriber::{EnvFilter, fmt};
 
 use lusid_apply::{
-    ApplyError, ApplyOptions, Approval, Mode, Read, ReadError, apply, plan_in_project, read_records,
+    ApplyError, ApplyOptions, Approval, Hold, Mode, Read, ReadError, apply, plan_in_project,
+    read_records,
 };
 use lusid_apply_stdio::RunName;
 
 /// Every argument that says something of a plan or of a run of one, which
 /// a read of the records takes none of.
-const OF_A_RUN: [&str; 13] = [
+const OF_A_RUN: [&str; 14] = [
     "root_path",
     "plan_path",
     "params_json",
@@ -62,6 +70,7 @@ const OF_A_RUN: [&str; 13] = [
     "watched",
     "change_set_name",
     "select",
+    "carry_on",
 ];
 
 #[derive(Parser, Debug)]
@@ -179,11 +188,22 @@ struct Cli {
     #[arg(long = "select", value_name = "NAME", conflicts_with_all = ["parse_only", "change_set"])]
     select: Vec<SelectionName>,
 
+    /// Go to the run's end when stdout stops taking its lines: whoever
+    /// read them has gone, and the run is the worker's own. The lines
+    /// after that go to the run's record alone. Without this flag the run
+    /// ends at the first line stdout does not take.
+    ///
+    /// An ask that nobody is there to answer is still answered with a no:
+    /// a stdin that has closed aborts the run at that ask.
+    #[arg(long = "carry-on")]
+    carry_on: bool,
+
     /// List the runs this machine keeps a record of, as the user this is
     /// run as, newest first, and run no plan. Stdout is one JSON document
     /// on one line: for each record the run's name, when it began, what it
     /// said of itself as it began and how it ended. A record with no final
-    /// event is a run that has not ended. This is no run, and keeps no
+    /// event is a run that has not ended: one in flight, or one that was
+    /// killed, which `in_flight` tells apart. This is no run, and keeps no
     /// record. Takes `--log` and no other argument.
     #[arg(long = "list-runs", conflicts_with_all = OF_A_RUN, conflicts_with = "show_run")]
     list_runs: bool,
@@ -251,7 +271,26 @@ async fn main() {
             std::process::exit(2);
         }
     };
+    // A test's hold, which nothing but the environment asks for. One that
+    // does not read ends the start as a command line that does not: with
+    // no stream.
+    let hold = match std::env::var(Hold::VARIABLE) {
+        Ok(value) => match Hold::parse(&value) {
+            Ok(hold) => Some(hold),
+            Err(err) => {
+                error!("{err}");
+                std::process::exit(2);
+            }
+        },
+        Err(std::env::VarError::NotPresent) => None,
+        Err(err) => {
+            error!("{} cannot be read: {err}", Hold::VARIABLE);
+            std::process::exit(2);
+        }
+    };
     let options = ApplyOptions {
+        carry_on: cli.carry_on,
+        hold,
         root_path,
         plan_id,
         params_json: cli.params_json,
@@ -307,6 +346,7 @@ fn exit_code(error: &ApplyError) -> i32 {
         | ApplyError::ReadOperationStdio(_)
         | ApplyError::WriteStdout(_)
         | ApplyError::FlushStdout(_)
+        | ApplyError::Hold { .. }
         | ApplyError::Record(_)
         | ApplyError::Selection(_) => 2,
 
@@ -343,9 +383,18 @@ fn read_exit_code(error: &ReadError) -> i32 {
     }
 }
 
+/// Install the log, which writes to stderr.
+///
+/// A line stderr does not take is dropped, with no word of it: a run that
+/// carries on after its watcher has gone has a stderr nobody reads. The
+/// builder's default is the other way: it reports a failed write through
+/// `eprintln!`, which panics where stderr is gone, and would end the run
+/// (tracing-subscriber 0.3.23, `SubscriberBuilder::default` in
+/// `src/fmt/mod.rs` and `on_event` in `src/fmt/fmt_layer.rs`).
 fn install_tracing(level: &str) {
     let filter = EnvFilter::try_new(level).unwrap_or_else(|_| EnvFilter::new("info"));
     fmt()
+        .log_internal_errors(false)
         .with_env_filter(filter)
         .with_target(true)
         .with_level(true)

@@ -2659,6 +2659,7 @@ dependencies = [
  "lusid-system",
  "lusid-tree",
  "lusid-vm",
+ "nix 0.31.3",
  "ratatui",
  "rimu",
  "rimu-interop",

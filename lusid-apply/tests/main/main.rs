@@ -4,6 +4,7 @@
 mod approved;
 mod final_event;
 mod harness;
+mod held;
 mod plan_names;
 mod preview;
 mod read;

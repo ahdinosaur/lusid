@@ -17,7 +17,9 @@ use tokio::{
 use lusid_apply_stdio::{AppUpdate, Ended, ListedRun, RunName, Runs, StreamError, StreamReader};
 use lusid_ctx::{Paths, PathsError};
 
-use crate::record::{RecordError, held_private, kept_in, record_path, records_dir};
+use crate::record::{
+    RecordError, held_private, in_flight, kept_in, listing_lock, record_path, records_dir,
+};
 
 /// What the worker reads of the records, in place of running a plan.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -116,6 +118,10 @@ async fn list(dir: &Path) -> Result<Runs, ReadError> {
     if !is_there(dir).await? {
         return Ok(Runs { runs: Vec::new() });
     }
+    // No run begins while the records are listed, so each record is its
+    // run's from its first line: one that no worker holds is a run that is
+    // over.
+    let _no_run_begins = listing_lock(dir).await.map_err(ReadError::Records)?;
     let mut kept = kept_in(dir).await.map_err(ReadError::Records)?;
     kept.reverse();
 
@@ -124,7 +130,8 @@ async fn list(dir: &Path) -> Result<Runs, ReadError> {
         let path = record_path(dir, &run);
         match listed(&path, run).await {
             Ok(listed) => runs.push(listed),
-            // A run that began meanwhile dropped the record.
+            // It was taken away by hand meanwhile: no run begins, and so
+            // none drops a record, while the listing holds its lock.
             Err(source) if source.kind() == io::ErrorKind::NotFound => {}
             Err(source) => return Err(ReadError::Read { path, source }),
         }
@@ -134,13 +141,19 @@ async fn list(dir: &Path) -> Result<Runs, ReadError> {
 
 /// What the record at `path` says of the run `run`, from three of its
 /// lines: the first says when the run began, the second what the run is,
-/// and the last whole one how it ended, where it is the final event.
+/// and the last whole one how it ended, where it is the final event. A run
+/// with no final event is in flight where its worker holds the record.
+///
+/// Whether the worker holds it is read before the lines are: a worker
+/// writes its final event before it lets go, so a run that is seen let go
+/// has written every line it will.
 ///
 /// A record's last line can be torn, by a run that was killed or one whose
 /// record could not be written, so only the lines that end in a newline
 /// are read. A line that does not read as the stream of this version makes
 /// the whole record `unread`, with why.
 async fn listed(path: &Path, run: RunName) -> io::Result<ListedRun> {
+    let held = in_flight(path)?;
     let mut file = File::open(path).await?;
     let len = file.metadata().await?.len();
     let whole = whole_lines_end(&mut file, len).await?;
@@ -174,6 +187,7 @@ async fn listed(path: &Path, run: RunName) -> io::Result<ListedRun> {
             run: run.clone(),
             began,
             started,
+            in_flight: held && ended.is_none(),
             ended,
             unread: None,
         })
@@ -183,6 +197,7 @@ async fn listed(path: &Path, run: RunName) -> io::Result<ListedRun> {
         began: None,
         started: None,
         ended: None,
+        in_flight: held,
         unread: Some(refusal.to_string()),
     }))
 }
@@ -360,6 +375,7 @@ mod tests {
                     at: "2026-12-06T02:36:44.001Z".parse().unwrap(),
                     ending: RunEnding::Succeeded { had_changes: true },
                 }),
+                in_flight: false,
                 unread: None,
             }
         );

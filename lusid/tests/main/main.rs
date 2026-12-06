@@ -8,6 +8,7 @@ mod dev_apply;
 mod event_names;
 mod final_event;
 mod harness;
+mod held;
 mod json_stream;
 mod key_conflict;
 mod local_apply;

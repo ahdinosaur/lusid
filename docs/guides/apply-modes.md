@@ -14,6 +14,8 @@ You name the machine by its id. An entry with no `remote` is the machine lusid r
 
 Use this for the machine in front of you - laptop dotfiles, dev workstation, the box you're SSH'd into for a one-off change.
 
+Once a run here has started it goes to its end, whatever becomes of lusid: Ctrl-C leaves it running, and so does a terminal that closes. lusid says which run it left, and [the reference](../reference/cli.md#a-run-on-this-machine-goes-on-without-lusid) says how to come back to it or stop it.
+
 ## Dev VM
 
 With `--dev`, boot a local QEMU VM matching the machine spec, copy the plan in, apply over SSH. This works for an entry of either kind, and the machine itself is not reached.

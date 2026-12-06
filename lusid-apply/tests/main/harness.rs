@@ -126,9 +126,13 @@ pub(crate) fn records(dir: &Path) -> Vec<(String, String)> {
     let mut records: Vec<(String, String)> = fs::read_dir(records_dir(dir))
         .expect("read the records' directory")
         .map(|entry| {
-            let path = entry
+            entry
                 .expect("read an entry of the records' directory")
-                .path();
+                .path()
+        })
+        // The lock a run begins under is no record.
+        .filter(|path| path.file_name().is_none_or(|name| name != "begin.lock"))
+        .map(|path| {
             let name = path.file_name().expect("a record's file has a name");
             let name = name.to_string_lossy();
             let name = name
@@ -238,6 +242,132 @@ fn worker_in(dir: &Path, stdout: Stdio) -> Command {
         }
     }
     command
+}
+
+/// A gate a held run waits at: a FIFO in a scratch directory. A worker
+/// started with [`Gate::hold_at`] in its environment stops once it has
+/// written its first event of that name, and writes no line after it,
+/// until the test lets it go.
+pub(crate) struct Gate {
+    path: PathBuf,
+}
+
+/// A run that is held at its gate. Dropping it lets the run go.
+pub(crate) struct Held {
+    _gate: fs::File,
+}
+
+impl Gate {
+    /// A gate in `dir`, which is there.
+    pub(crate) fn new(dir: &Path) -> Self {
+        let path = dir.join("gate");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .expect("start mkfifo");
+        assert!(made.success(), "mkfifo made the gate at {path:?}");
+        Self { path }
+    }
+
+    /// The worker's environment variable that asks for a hold, and its
+    /// value for a hold at the first event named `event`.
+    pub(crate) fn hold_at(&self, event: &str) -> (&'static str, String) {
+        (
+            lusid_apply::Hold::VARIABLE,
+            format!("{event}={}", self.path.display()),
+        )
+    }
+
+    /// Wait until a run is held at this gate, with no wait on a clock: the
+    /// open returns once the run has opened the gate's other end. A run
+    /// that never gets there within [`RUN_BUDGET`] fails the test.
+    pub(crate) fn held(&self) -> Held {
+        let path = self.path.clone();
+        let gate = within_budget("a run to be held at its gate", move || {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .expect("open the gate")
+        });
+        Held { _gate: gate }
+    }
+}
+
+impl Drop for Gate {
+    /// Leave no run waiting at the gate, whatever became of the test: one
+    /// that waits is let go, and one that comes later finds no gate, and
+    /// ends there as failed.
+    fn drop(&mut self) {
+        // A FIFO opened to read and write waits for nobody, and counts as
+        // the other end for a run that waits to open its own.
+        let other_end = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&self.path);
+        let _ = fs::remove_file(&self.path);
+        drop(other_end);
+    }
+}
+
+/// What `wait` returns, which blocks on something a run does. Panics where
+/// it has not returned within [`RUN_BUDGET`], which only a run that hangs
+/// meets: the budget bounds a test that broke, and no test waits it out.
+pub(crate) fn within_budget<T: Send + 'static>(
+    what: &str,
+    wait: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    let (done, waited) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = done.send(wait());
+    });
+    waited
+        .recv_timeout(RUN_BUDGET)
+        .unwrap_or_else(|_| panic!("waited for {what} for {RUN_BUDGET:?}"))
+}
+
+/// Wait until the run whose record is at `record` is over, with no wait on
+/// a clock: a worker holds the lock on its record to the end of its
+/// process, so a lock on the record is given once the worker has gone.
+pub(crate) fn wait_until_over(record: &Path) {
+    let record = fs::File::open(record).expect("open the run's record");
+    within_budget("a run to be over", move || {
+        record.lock_shared().expect("lock the run's record");
+    });
+}
+
+/// A worker started over `plan` in `dir`, with `args` after the root and
+/// the plan and `env` added to its environment, and not waited on: its
+/// three streams are pipes the test holds.
+pub(crate) fn start_worker(
+    dir: &Path,
+    plan: &str,
+    args: &[&str],
+    env: &[(&str, String)],
+) -> std::process::Child {
+    let root = dir.join("project");
+    fs::create_dir_all(&root).expect("create the scratch project");
+    let plan_path = root.join("plan.lusid");
+    fs::write(&plan_path, plan).expect("write the plan file");
+    let mut command = worker_command(dir, &root, &plan_path, args, Stdio::piped()).into_std();
+    command.envs(env.iter().map(|(name, value)| (name, value)));
+    command.spawn().expect("start the lusid-apply binary")
+}
+
+/// Wait on a worker that [`start_worker`] started, to its end, and return
+/// its exit code and what it wrote to stdout and to stderr. Its stdin is
+/// closed first.
+pub(crate) fn wait_for(mut worker: std::process::Child) -> (Option<i32>, String, String) {
+    drop(worker.stdin.take());
+    let output = within_budget("a worker to end", move || {
+        worker
+            .wait_with_output()
+            .expect("wait on the lusid-apply binary")
+    });
+    (
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
 }
 
 /// Run the built worker in `dir` with `args` alone, with no `--root` and no

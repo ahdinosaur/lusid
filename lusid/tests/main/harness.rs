@@ -234,9 +234,13 @@ plan = "./{PLAN_NAME}"
         let mut records: Vec<(String, String)> = fs::read_dir(self.records_dir())
             .expect("read the records' directory")
             .map(|entry| {
-                let path = entry
+                entry
                     .expect("read an entry of the records' directory")
-                    .path();
+                    .path()
+            })
+            // The lock a run begins under is no record.
+            .filter(|path| path.file_name().is_none_or(|name| name != "begin.lock"))
+            .map(|path| {
                 let name = path.file_name().expect("a record's file has a name");
                 let name = name.to_string_lossy();
                 let name = name
@@ -324,17 +328,27 @@ plan = "./{PLAN_NAME}"
         args: &[&str],
         drive: impl AsyncFnOnce(&McpClient) -> T,
     ) -> (T, Run) {
-        let lifecycle = ClientLifecycleMode::Discover {
-            preferred_versions: vec![ProtocolVersion::V_2026_07_28],
-        };
-        self.mcp_with(unset, args, lifecycle, drive)
+        self.mcp_with(unset, &[], args, discover(), drive)
     }
 
-    /// As [`mcp_without`](Self::mcp_without), with a client that starts as
-    /// `lifecycle` says.
+    /// As [`mcp`](Self::mcp), with `env` added to the server's
+    /// environment, which a worker the server starts on this machine
+    /// inherits: for a run a test holds.
+    pub fn mcp_in<T>(
+        &self,
+        env: &[(&str, String)],
+        args: &[&str],
+        drive: impl AsyncFnOnce(&McpClient) -> T,
+    ) -> (T, Run) {
+        self.mcp_with(&[], env, args, discover(), drive)
+    }
+
+    /// As [`mcp_without`](Self::mcp_without), with `env` added to the
+    /// server's environment and a client that starts as `lifecycle` says.
     pub fn mcp_with<T>(
         &self,
         unset: &[&str],
+        env: &[(&str, String)],
         args: &[&str],
         lifecycle: ClientLifecycleMode,
         drive: impl AsyncFnOnce(&McpClient) -> T,
@@ -343,6 +357,7 @@ plan = "./{PLAN_NAME}"
         for name in unset {
             command.env_remove(name);
         }
+        command.envs(env.iter().map(|(name, value)| (name, value)));
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -400,6 +415,44 @@ plan = "./{PLAN_NAME}"
         })
     }
 
+    /// A gate in this project's temp dir, for a run a test holds.
+    pub fn gate(&self) -> Gate {
+        Gate::new(self.dir.path(), "gate")
+    }
+
+    /// A second gate there, for a plan's own command to wait at: a
+    /// command that reads [`Gate::path`] to its end, as `cat` does, waits
+    /// until the test has it [`held`](Gate::held) and lets it go. So a test
+    /// keeps a run in flight for as long as it needs, past the run's hold.
+    pub fn command_gate(&self) -> Gate {
+        Gate::new(self.dir.path(), "command-gate")
+    }
+
+    /// Start `lusid` with `args` and `env` added to its environment, and
+    /// do not wait on it: its three streams are pipes the test holds. It
+    /// leads a process group of its own, as a command a shell starts on a
+    /// terminal does, so that a test can send that group what a terminal
+    /// would. The environment is [`lusid`](Self::lusid)'s otherwise.
+    pub fn start(&self, args: &[&str], env: &[(&str, String)]) -> std::process::Child {
+        use std::os::unix::process::CommandExt;
+
+        let mut command = self.command(args).into_std();
+        command
+            .envs(env.iter().map(|(name, value)| (name, value)))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0);
+        command.spawn().expect("start the lusid binary")
+    }
+
+    /// The file of the one record a worker here has kept.
+    pub fn only_record_file(&self) -> PathBuf {
+        let kept = self.records();
+        assert_eq!(kept.len(), 1, "one record: {kept:?}");
+        self.records_dir().join(format!("{}.jsonl", kept[0].0))
+    }
+
     /// The `lusid` binary over this project with `args`, not yet started.
     fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_lusid"));
@@ -427,6 +480,140 @@ plan = "./{PLAN_NAME}"
     }
 }
 
+/// A gate a held run waits at: a FIFO in a scratch directory. A `lusid`
+/// started with [`Gate::hold_at`] in its environment hands it on to the
+/// worker it starts on this machine, which stops once it has written its
+/// first event of that name, and writes no line after it, until the test
+/// lets it go. `lusid-apply/README.md`, "The hold", has the whole of it.
+pub struct Gate {
+    path: PathBuf,
+}
+
+/// A run that is held at its gate. Dropping it lets the run go.
+pub struct Held {
+    _gate: fs::File,
+}
+
+impl Gate {
+    fn new(dir: &Path, name: &str) -> Self {
+        let path = dir.join(name);
+        let made = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .expect("start mkfifo");
+        assert!(made.success(), "mkfifo made the gate at {path:?}");
+        Self { path }
+    }
+
+    /// The gate's FIFO, for a plan's command to read.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The environment variable that asks a worker for a hold, and its
+    /// value for a hold at the first event named `event`.
+    pub fn hold_at(&self, event: &str) -> (&'static str, String) {
+        (
+            lusid_apply::Hold::VARIABLE,
+            format!("{event}={}", self.path.display()),
+        )
+    }
+
+    /// Wait until a run is held at this gate, with no wait on a clock: the
+    /// open returns once the run has opened the gate's other end. A run
+    /// that never gets there within [`RUN_BUDGET`] fails the test.
+    pub fn held(&self) -> Held {
+        let path = self.path.clone();
+        let gate = within_budget("a run to be held at its gate", move || {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .expect("open the gate")
+        });
+        Held { _gate: gate }
+    }
+
+    /// As [`held`](Self::held), for a test that drives something else on
+    /// its runtime meanwhile, as an MCP client's call: the wait is off the
+    /// runtime's thread.
+    ///
+    /// The open is on a thread of its own, and no blocking task of the
+    /// runtime's: a runtime waits for those as it is dropped, so a run
+    /// that never came to the gate would hold the test past its budget.
+    pub async fn held_meanwhile(&self) -> Held {
+        let path = self.path.clone();
+        let (opened, open) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let gate = fs::OpenOptions::new().write(true).open(path);
+            let _ = opened.send(gate);
+        });
+        let gate = timeout(RUN_BUDGET, open)
+            .await
+            .unwrap_or_else(|_| {
+                panic!("waited for a run to be held at its gate for {RUN_BUDGET:?}")
+            })
+            .expect("the gate's opener ended")
+            .expect("open the gate");
+        Held { _gate: gate }
+    }
+}
+
+impl Drop for Gate {
+    /// Leave no run waiting at the gate, whatever became of the test: one
+    /// that waits is let go, and one that comes later finds no gate, and
+    /// ends there as failed.
+    fn drop(&mut self) {
+        // A FIFO opened to read and write waits for nobody, and counts as
+        // the other end for a run that waits to open its own.
+        let other_end = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&self.path);
+        let _ = fs::remove_file(&self.path);
+        drop(other_end);
+    }
+}
+
+/// What `wait` returns, which blocks on something a run does. Panics where
+/// it has not returned within [`RUN_BUDGET`], which only a run that hangs
+/// meets: the budget bounds a test that broke, and no test waits it out.
+pub fn within_budget<T: Send + 'static>(
+    what: &str,
+    wait: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    let (done, waited) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = done.send(wait());
+    });
+    waited
+        .recv_timeout(RUN_BUDGET)
+        .unwrap_or_else(|_| panic!("waited for {what} for {RUN_BUDGET:?}"))
+}
+
+/// Wait until the run whose record is at `record` is over, with no wait on
+/// a clock: a worker holds the lock on its record to the end of its
+/// process, so a lock on the record is given once the worker has gone.
+pub fn wait_until_over(record: &Path) {
+    let record = fs::File::open(record).expect("open the run's record");
+    within_budget("a run to be over", move || {
+        record.lock_shared().expect("lock the run's record");
+    });
+}
+
+/// Wait on a `lusid` that [`ScratchProject::start`] started, to its end,
+/// and return the run. What it wrote is read to the end of each stream the
+/// test still holds, and is empty for one the test took.
+pub fn wait_for(lusid: std::process::Child) -> Run {
+    let output = within_budget("lusid to end", move || {
+        lusid.wait_with_output().expect("wait on the lusid binary")
+    });
+    Run {
+        code: output.status.code(),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    }
+}
+
 /// Whether a program written into `dir` with mode `0755` can be run.
 ///
 /// One `sh` writes the program and runs it, so no other process holds it
@@ -445,6 +632,13 @@ fn runs_a_program(dir: &Path) -> bool {
     block_on(async { timeout(RUN_BUDGET, command.status()).await })
         .unwrap_or_else(|_| panic!("the program in {dir:?} had not ended after {RUN_BUDGET:?}"))
         .is_ok_and(|status| status.success())
+}
+
+/// How an MCP client starts as the 2026-07-28 revision has it.
+fn discover() -> ClientLifecycleMode {
+    ClientLifecycleMode::Discover {
+        preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+    }
 }
 
 /// An MCP client connected to a `lusid mcp` under test.

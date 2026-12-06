@@ -58,6 +58,7 @@ use std::future::Future;
 use std::io;
 use std::io::IsTerminal;
 use std::pin::Pin;
+use std::sync::atomic::Ordering;
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use lusid_apply_stdio::{
@@ -85,6 +86,7 @@ use tokio::{
 };
 
 use crate::AppError;
+use crate::leave::TERMINAL_TAKEN;
 use crate::reach::{Approval, Mode};
 use crate::tui::palette::{Badge, rollup};
 use crate::worker::WorkerFailure;
@@ -160,8 +162,8 @@ pub enum TuiError {
 
     /// Under `--json`, or where a caller reads the events itself, a line of
     /// the worker's stderr could not be read, or could not be written to
-    /// `lusid`'s stderr. The run ends there, as for
-    /// [`TuiError::PassStdout`].
+    /// `lusid`'s stderr. Or a line of the plain log could not be written
+    /// there. The run ends there, as for [`TuiError::PassStdout`].
     #[error("failed to pass the worker's stderr on to stderr: {0}")]
     PassStderr(#[source] tokio::io::Error),
 
@@ -182,6 +184,13 @@ pub enum TuiError {
 
     #[error("failed to write ack to apply stdin: {0}")]
     WriteAck(#[source] tokio::io::Error),
+
+    /// The operator left the terminal UI before the run had ended: no
+    /// final event was read, and the worker was not seen to end. What
+    /// becomes of the run is its way in's to say: a run on this machine
+    /// goes on, and one in a dev VM or over SSH ends with its session.
+    #[error("the terminal UI was left before the run had ended")]
+    Left,
 
     #[error("failed to serialize ack: {0}")]
     SerializeAck(#[source] SerdeJsonError),
@@ -247,7 +256,9 @@ pub(crate) const SHOWN_CHANGE_SET: &str = "the preview shown before this apply";
 /// - A preview that finds nothing to change asks nothing, and ends the
 ///   command with no apply of it and no error.
 /// - A no, or a screen the operator leaves before a yes, ends it as
-///   [`AppError::NotApproved`].
+///   [`AppError::NotApproved`]. But where `run` says the screen was left
+///   with its run in flight, as the local way does of a preview that still
+///   runs, the command ends as `run` ended ([`AppError::LeftRun`]).
 /// - A preview that failed ends it with that failure.
 /// - An apply that stopped short of its change set says why
 ///   ([`Stop`]) and offers a fresh preview. On a yes the flow starts over,
@@ -312,11 +323,14 @@ where
 /// that was seen to end with no final event. A stream that is refused
 /// while it is read ends the TUI at once.
 ///
-/// Note(cc): a user who quits before the stream's end was read gets `Ok`
-/// from a worker that exited 0, whatever the unread lines hold. Asking the
-/// reader at the return instead would fail a whole stream that was only
-/// not read yet. Trigger to revisit: the TUI reading its stream to the end
-/// before it returns.
+/// A user who quits while the run is in flight leaves it
+/// ([`TuiApp::leaves_a_run_in_flight`]), and gets [`TuiError::Left`].
+///
+/// Note(cc): a user who quits after the worker ended, before the stream's
+/// end was read, gets `Ok` from a worker that exited 0, whatever the unread
+/// lines hold. Asking the reader at the return instead would fail a whole
+/// stream that was only not read yet. Trigger to revisit: the TUI reading
+/// its stream to the end before it returns.
 ///
 /// `screen` is what the run is drawn on. The terminal is taken for the
 /// length of this call and given back at its end, so what `lusid` does
@@ -419,9 +433,25 @@ where
         }
     }
 
-    // The worker's own failure comes first: it holds the exit code, and a
-    // worker that failed is why its stream has no final event.
+    left_as(app, outcome, stream_end)
+}
+
+/// What a screen that was left comes to. `outcome` is how the worker
+/// ended, where it was seen to, and `stream_end` what the reader said of
+/// the stream's end.
+///
+/// The worker's own failure comes first: it holds the exit code, and a
+/// worker that failed is why its stream has no final event. A screen left
+/// before the worker was seen to end is left with its run in flight
+/// ([`TuiError::Left`]), unless the stream has already said how the run
+/// ended.
+fn left_as(
+    app: &TuiApp,
+    outcome: Option<Result<(), TuiError>>,
+    stream_end: Result<(), StreamError>,
+) -> Result<(), TuiError> {
     match outcome {
+        None if app.leaves_a_run_in_flight() => Err(TuiError::Left),
         None => Ok(()),
         Some(result) => result.and(stream_end.map_err(Into::into)),
     }
@@ -447,6 +477,7 @@ struct TerminalSession {
 impl TerminalSession {
     fn init() -> Self {
         let terminal = ratatui::init();
+        TERMINAL_TAKEN.store(true, Ordering::Relaxed);
         Self { terminal }
     }
 
@@ -461,6 +492,7 @@ impl TerminalSession {
 impl Drop for TerminalSession {
     fn drop(&mut self) {
         ratatui::restore();
+        TERMINAL_TAKEN.store(false, Ordering::Relaxed);
     }
 }
 
@@ -880,6 +912,14 @@ impl TuiApp {
     /// letter, Enter and Esc as its own.
     fn edits_filter(&self) -> bool {
         self.page == UiPage::Tree && self.tree.filter_editing
+    }
+
+    /// Whether leaving the screen now leaves a run in flight: the worker
+    /// was not seen to end, and its stream has not said how the run ended.
+    /// A screen left then is left before the run's end, which goes on or
+    /// not as its way in has it.
+    fn leaves_a_run_in_flight(&self) -> bool {
+        !self.child_exited && self.app_view.ending.is_none()
     }
 
     /// Read one line of the worker's stream, and fold the event it holds.
@@ -8163,6 +8203,50 @@ mod tests {
         assert!(!q.unwrap(), "q is a letter of the filter");
         assert_eq!(filter.tree.filter, "q");
         assert!(filter.handle_event(ctrl('c')).unwrap(), "in the filter");
+    }
+
+    /// `q` during a run leaves the run: the screen ends, and says that it
+    /// was left before the run's end, so that `lusid` can say which run
+    /// goes on without it. Once the stream has said how the run ended, or
+    /// the worker has, `q` leaves no run.
+    #[test]
+    fn q_during_a_run_leaves_the_run_in_flight_and_q_after_its_end_leaves_none() {
+        let lines = beta_apply();
+        let (in_flight, final_event) = lines.split_at(lines.len() - 1);
+
+        let mut screen = Screen::new();
+        read(&mut screen, "apply web", in_flight);
+        assert!(press(&mut screen, KeyCode::Char('q')), "q ends the UI");
+        assert!(screen.app.leaves_a_run_in_flight(), "the run has not ended");
+        // So the screen that was left says so, which `lusid` turns into
+        // the run it names as it goes.
+        let left = left_as(&screen.app, None, Ok(()));
+        assert!(matches!(left, Err(TuiError::Left)), "{left:?}");
+
+        // The final event is read: the run has ended, whatever is known of
+        // its worker.
+        read(&mut screen, "apply web", final_event);
+        assert!(press(&mut screen, KeyCode::Char('q')), "q ends the UI");
+        assert!(!screen.app.leaves_a_run_in_flight());
+        assert!(left_as(&screen.app, None, Ok(())).is_ok());
+
+        // A worker that ended with no final event left no run in flight:
+        // the screen ends as that worker did.
+        let mut screen = Screen::new();
+        read(&mut screen, "apply web", in_flight);
+        screen.app.child_exited = true;
+        screen.app.child_failed = true;
+        assert!(press(&mut screen, KeyCode::Char('q')), "q ends the UI");
+        assert!(!screen.app.leaves_a_run_in_flight());
+        let failed = Err(WorkerFailure::Exited { code: 1 }.into());
+        let ended = left_as(&screen.app, Some(failed), Ok(()));
+        assert!(
+            matches!(
+                ended,
+                Err(TuiError::Worker(WorkerFailure::Exited { code: 1 }))
+            ),
+            "{ended:?}"
+        );
     }
 
     // ------------------------------------------------------------------

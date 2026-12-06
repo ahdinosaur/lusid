@@ -145,6 +145,31 @@ The last line of stdout is the final event, `RunEnded`, which says how the run e
 
 A worker that panics, that a signal ends, or that cannot read its own command line writes no final event, and the last of these writes no version either. A reader treats a stream that ends without a final event as a failed run.
 
+## A run outlives its watcher
+
+The worker owns its run. Whoever reads its stdout only watches: a watcher may go, and a run that was started with `--carry-on` goes to its end without one.
+
+- **Where the lines go.** `emit` writes each line to the record, then to stdout. With `--carry-on`, a stdout that fails is a watcher that has gone, and no failure: the run says so once in its log, writes no later line to stdout, and goes on with its record alone. So the record ends with the final event. Without the flag the run ends at the first line stdout does not take, as failed.
+- **Its log.** The worker's stderr is the watcher's too. Once nobody reads it, what the worker logs is lost, and no log line fails the run.
+- **An ask.** A run that asks reads its answer from stdin. A stdin that has closed is a no, so a run whose watcher went ends as aborted at its next ask.
+- **What starts it.** `lusid`, by its local way: the worker is a child of `lusid`, in a process group of its own, started with `--carry-on` ([`lusid`](../lusid/README.md#a-run-outlives-lusid)). The dev and the remote way do not give the flag, so their runs end with their session.
+- **In flight.** A run holds a lock on its record, `flock`'s, from the record's first moment to the end of its process (`src/record.rs`). A record whose lock is held is a run in flight. One with no final event and no lock is a run that did not end: its worker was killed, or could not write its record to the end. Nothing is written to mark a run, so a killed run leaves no mark to clear.
+- **How a run ended, with no exit to read.** A reader that did not start the worker reads the record alone: the final event, and where there is none, whether the record is held. The worker's exit code says nothing the final event does not, since `run_ending` and `exit_code` are two readings of one error. A listing has both, as `ended` and `in_flight`.
+- **One apply at a time.** An apply does not begin while an apply is in flight on the machine as the same user. It is refused before anything of the plan is read, as one whose record cannot be begun: exit 2, a final event of the kind `Environment` that names the run in flight, and no record of its own. A preview and a parse begin beside an apply, and an apply beside them.
+- **Stopping one.** A signal to the worker's process ends the run where it stands, with no final event. Nothing that the run changed is put back, and an operation it had started may run on to its own end.
+- **A program that reads the terminal.** The worker's group is in the background of its terminal, so a program in it that reads the terminal is stopped, and the worker with it, since the stop goes to the whole group. Where `lusid` then goes, the group is an orphan with a stopped member, and the system ends it with a hangup. So an operation asks nothing on a terminal.
+- **One run begins at a time.** A run begins under the lock of `begin.lock` in the records' directory: it names its record, takes the record's lock and drops the older records there. A listing takes the same lock, shared, to read which runs are in flight (`listing_lock`). So no reader that takes it sees a record its run does not yet hold.
+
+### The hold
+
+A test stops a run at a named event, lets it go and waits for its end, with no wait on a clock.
+
+- **Asking for one.** The worker's binary reads `LUSID_APPLY_HOLD` from its environment, as `OperationApplyStart=/tmp/x/gate`: an event's name, and the absolute path of a FIFO the test made. Nothing else asks for a hold: no flag, no setting of `lusid.toml`, no command of `lusid`. A value that does not read ends the start with exit 2 and no stream.
+- **Reaching the worker.** The environment is inherited, so a hold reaches a worker that `lusid` or `lusid mcp` starts on this machine. A worker over SSH gets no variable of `lusid`'s.
+- **What the run does.** Once it has written its first event of that name, to the record and to stdout, it opens the gate to read and reads to its end. It holds the stream's lock meanwhile, so it writes no line after the event until it is let go.
+- **What the test does.** It opens the gate to write. The open returns once the run has opened the other end: the run is held. Closing it lets the run go. To wait for the run's end, it takes a shared lock on the run's record, which is given once the worker's process has gone.
+- **Where.** `Gate`, `Held` and `wait_until_over` in `tests/main/harness.rs`, and the same three in the harness of the `lusid` binary's tests. The tests that hold a run are in `tests/main/held.rs` of each.
+
 ## The record
 
 The worker keeps every run's stream on the machine it runs on: each line it writes to stdout is written to the run's record too, as the same bytes. `emit` in `src/lib.rs` is the one place a line is written, and `src/record.rs` holds the record.
@@ -159,16 +184,16 @@ The worker keeps every run's stream on the machine it runs on: each line it writ
 
   So a remote run, whose worker is root, keeps its record in the machine's own directory, whatever `HOME` its `sudo` left it. A local run keeps it in the operator's home, and a run in the dev VM in the home of the VM's user. An `XDG_STATE_HOME` that is empty counts as not set, and one that is no absolute path is refused by name, as is a `HOME` that is not set where the directory needs it ([`lusid-ctx`](../ctx)).
 - **The run's name.** When the run began, in UTC and to the millisecond, then what it is: `20261206-023643-123-apply`, `-preview` or `-parse`. It holds digits, lowercase letters and `-`, and no other character. Names sort as the runs began: a run takes the first name that sorts after every record in the directory and that no other run has taken, so two runs in one millisecond have two names, and a clock that was set back gives no name that sorts before an older record's. The time in a name is moved on in both cases. The times on the record's lines are the clock's. A record named ahead of the clock holds every later name ahead of it until the clock passes the newest name, and removing every record named ahead mends it sooner. Where the newest record's name holds the last millisecond a timestamp takes, `99991230-220000-999`, no name sorts after it, and the run is refused as one whose record cannot be begun, with a final event that names that record.
-- **What it holds.** The stream's lines and nothing else, so a record read through `StreamReader` folds to the view the live run gave. The second line says what the run was, its plan file, its selection and, for an apply held to a change set, that change set's digest. It is written to the record whatever became of stdout on the first line, so every record that holds two lines says what its run was. The first line's `at` is when it began, and the final event's is when it ended. A record with no final event is of a run that was killed, or is still going.
-- **The bound.** The worker keeps the newest 100 records of each kind: of the applies, of the previews and of the parses (`RECORDS_KEPT`). A run that begins drops the oldest of its own kind beyond that. So a preview or a parse, which an agent may start freely, drops no apply's record. A file in the directory that is not named as a record is left alone.
+- **What it holds.** The stream's lines and nothing else, so a record read through `StreamReader` folds to the view the live run gave. The second line says what the run was, its plan file, its selection and, for an apply held to a change set, that change set's digest. It is written to the record whatever became of stdout on the first line, so every record that holds two lines says what its run was. The first line's `at` is when it began, and the final event's is when it ended. A record with no final event is of a run in flight, or of one that did not end: [the record's lock](#a-run-outlives-its-watcher) says which.
+- **The bound.** The worker keeps the newest 100 records of each kind: of the applies, of the previews and of the parses (`RECORDS_KEPT`). A run that begins drops the oldest of its own kind beyond that. So a preview or a parse, which an agent may start freely, drops no apply's record. The record of a run in flight is never dropped: it is left beside the 100, and goes once its run is over and a later run of its kind begins. A file in the directory that is not named as a record is left alone, the lock a run begins under among them.
 - **Who can read it.** The user the worker runs as, and no other: the directory is made with mode `0700` and a record with `0600`. A record holds each change in full, a file's content among it. The worker refuses a directory that was there and is not its user's alone, or is a link.
 - **What it may hold of a secret.** What the stream holds: a record is no more redacted than the stream. [The secrets guide](../docs/guides/secrets.md#where-plaintext-lives) says what that is.
 - **A record that cannot be kept.** No run goes on with no record. Where the record cannot be begun, the worker writes its version and a final event that names the directory, the record in the way or the variable of the environment at fault to stdout alone, reads nothing of the plan, and exits 2. That run leaves no record, and so does one that cannot drop an older record to hold the bound. Where a line cannot be written later, the run ends there the same way, and its final event still goes to stdout. After a write to the record fails, nothing more is written to it: the record ends where that write failed, so a torn line is its last, and the record holds no final event, as a killed run's does not. A line that cannot be written to stdout still goes to the record, the final event among them.
 - **Reading them.** The worker reads its own records, in its reading mode (`src/read.rs`): `--list-runs` and `--show-run <run>`, each of which runs no plan. It is started as any run is, by the same way in and as the same user, so a remote machine's records are read as root.
   - Such a start is no run. It keeps no record, and drops none.
-  - It makes no directory, and a machine with none holds no run. A directory that is there and is not its user's alone, or is a link, is refused by name, as a run refuses it.
-  - `--list-runs` writes one JSON document on one line: for each record, newest first, the run's name, when it began, what its second line says of it and how it ended (`Runs` in [`lusid-apply-stdio`](../apply-stdio)). It reads three lines of a record, the first, the second and the last whole one, so its cost does not grow with a record's length.
-  - A record's last line can be torn, so both read as far as the last newline. A record with no final event there is a run that has not ended: nothing tells a run in flight from one that was killed.
+  - It makes no directory, and a machine with none holds no run. A directory that is there and is not its user's alone, or is a link, is refused by name, as a run refuses it. In a directory that is there, `--list-runs` makes `begin.lock` where no run has yet, and nothing else.
+  - `--list-runs` writes one JSON document on one line: for each record, newest first, the run's name, when it began, what its second line says of it, how it ended and whether it is in flight (`Runs` in [`lusid-apply-stdio`](../apply-stdio)). It reads three lines of a record, the first, the second and the last whole one, so its cost does not grow with a record's length.
+  - A record's last line can be torn, so both read as far as the last newline. A record with no final event there is a run that has not ended. A listing says whether it is in flight: it tries the record's lock before it reads the lines, since a worker writes its final event before it lets go.
   - A record that does not read as a stream of this worker's version is listed by its name, with why under `unread`. No listing fails over one record.
   - `--show-run <run>` writes the record's lines as they were written. A run with no record is refused by its name, with exit code 5.
   - The run is named by a `RunName`, which a text is only by the form the worker gives a run. The command line is read into one before any path is built, and the path is built from it alone (`record_path` in `src/record.rs`). So a text that holds a `/` or a `..` opens no file.
@@ -180,21 +205,23 @@ A record is not synced to the disk as it is written.
 
 ```
 lusid-apply --root <path> --plan <path.lusid> [--params '{"k":"v"}'] [--log info]
-             [--yes] [--select <name>]...
+             [--carry-on] [--yes] [--select <name>]...
 lusid-apply --root <path> --plan <path.lusid> [--params '{"k":"v"}'] [--log info]
-             --parse-only
+             [--carry-on] --parse-only
 lusid-apply --root <path> --plan <path.lusid> [--params '{"k":"v"}'] [--log info]
-             --preview [--select <name>]...
+             [--carry-on] --preview [--select <name>]...
 lusid-apply --root <path> --plan <path.lusid> [--params '{"k":"v"}'] [--log info]
-             --change-set <file> [--change-set-name <name>] [--watched]
+             [--carry-on] --change-set <file> [--change-set-name <name>] [--watched]
 lusid-apply [--log info] --list-runs
 lusid-apply [--log info] --show-run <run>
 ```
 
 An apply asks before each epoch that has something to do, and `--yes` answers each ask itself. `--parse-only` stops once the plan is a tree of atoms in epochs, and probes nothing. `--preview` probes every atom and changes nothing, and is refused beside either of the other two. `--change-set` applies exactly the change set a preview gave, and is refused beside each of the other three. It asks nothing, but for a change the preview could not know where `--watched` says someone is there to answer. `--select` has an apply or a preview cover a part of the plan, and is refused beside `--parse-only` and `--change-set`.
 
+`--carry-on` has any run go to its end when stdout stops taking its lines: see [A run outlives its watcher](#a-run-outlives-its-watcher).
+
 `--root` is the project's directory as this machine holds it, and `--plan` is a plan file in it. A `--plan` that lies outside the root is refused as a command line that does not read: with exit 2 and no stream.
 
 `--list-runs` and `--show-run` read [the records](#the-record) of this machine's runs, and run no plan. Each takes `--log` and no other argument: one that says something of a plan or of a run is refused beside either. Stdout is then the listing, or the record's lines, and no stream of the start's own.
 
-It exits 0 on a run that succeeded, 1 where the plan or what it targets is wrong, 2 where its environment is, its record that cannot be kept among it, or a name of its selection names nothing, 3 where its change set was not applied in full, 4 where a run held to a change set needs an approval and nobody is watching, and 130 on a no at an ask (`src/main.rs`). A read of the records exits 0 once it has written what it read, whatever became of the runs it read of, 5 where `--show-run` names a run with no record, and 2 where the records cannot be read.
+It exits 0 on a run that succeeded, 1 where the plan or what it targets is wrong, 2 where its environment is, its record that cannot be kept among it, or a name of its selection names nothing, 3 where its change set was not applied in full, 4 where a run held to a change set needs an approval and nobody is watching, and 130 on a no at an ask (`src/main.rs`). It never exits 6, which is `lusid`'s own, for a run it left in flight. A read of the records exits 0 once it has written what it read, whatever became of the runs it read of, 5 where `--show-run` names a run with no record, and 2 where the records cannot be read.

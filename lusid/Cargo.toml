@@ -42,5 +42,6 @@ vt100.workspace = true
 
 [dev-dependencies]
 lusid-operation = { path = "../operation", version = "0.2" }
+nix.workspace = true
 rmcp = { version = "3.12.1", default-features = false, features = ["client"] }
 tempfile = "3"

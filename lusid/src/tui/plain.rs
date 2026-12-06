@@ -8,6 +8,7 @@
 //! digest.
 
 use std::future::Future;
+use std::io::Write;
 use std::pin::Pin;
 
 use lusid_apply_stdio::{
@@ -70,6 +71,14 @@ where
     plain_log(stdin, stdout, stderr, wait, StreamOf::Record).await
 }
 
+/// Write `line` as the plain log's next line, on stderr. A stderr that
+/// does not take it is a reader that has gone, and ends the log with
+/// [`TuiError::PassStderr`]: `eprintln!` would panic there, and take
+/// `lusid` down with a panic's code while its run goes on.
+fn say(line: impl std::fmt::Display) -> Result<(), TuiError> {
+    writeln!(std::io::stderr(), "{line}").map_err(TuiError::PassStderr)
+}
+
 /// What the plain log reads: the stream of a run as it runs, or the record
 /// of one, read back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,7 +134,9 @@ where
                         // a line that says the run failed.
                         let read = reader.read(line.as_bytes()).inspect_err(|refusal| {
                             if stream_of == StreamOf::LiveRun {
-                                eprintln!("{}", refusal_line(refusal));
+                                // The refusal is what ends the run here,
+                                // whatever becomes of its line.
+                                let _ = say(refusal_line(refusal));
                             }
                         })?;
                         if let Some(sequenced) = read {
@@ -136,7 +147,7 @@ where
                             // fold never rewrites, so pre-fold is equivalent
                             // and avoids cloning the update.
                             if let Some(text) = digest(&update, &app) {
-                                eprintln!("{text}");
+                                say(text)?;
                             }
                             app = app.update(update)?;
                         }
@@ -149,7 +160,7 @@ where
                         if let Err(refusal) = &stream_end
                             && stream_of == StreamOf::LiveRun
                         {
-                            eprintln!("{}", refusal_line(refusal));
+                            say(refusal_line(refusal))?;
                         }
                     }
                     Err(err) => return Err(err.into()),
@@ -160,7 +171,7 @@ where
                 match line {
                     Ok(Some(line)) => {
                         if !line.trim().is_empty() {
-                            eprintln!("{line}");
+                            say(line)?;
                         }
                     }
                     Ok(None) => stderr_done = true,
@@ -178,7 +189,7 @@ where
         // The worker read the record to its end, and it holds no final
         // event: its run has not ended.
         (Some(Ok(())), Err(StreamError::NoFinalEvent), StreamOf::Record) => {
-            eprintln!("{NOT_ENDED_LINE}");
+            say(NOT_ENDED_LINE)?;
             Ok(())
         }
         (Some(Ok(())), stream_end, _) => stream_end.map_err(Into::into),
@@ -562,14 +573,19 @@ fn ending_line(ending: &RunEnding, app: &AppView) -> String {
 /// approval at epoch <n>`, each as [`ending_line`] has it after `run `. An
 /// apply that succeeded says whether it changed anything, which a listing
 /// reads from the final event alone, with no count. A record with no final
-/// event is a run that has `not ended`, and one that does not read says
-/// why.
+/// event is a run `in flight` where its worker still holds the record, and
+/// else one that `did not end`: it was killed, or could not write its
+/// record to the end. A record that does not read says why.
 pub(crate) fn listed_ending(run: &ListedRun) -> String {
     if let Some(why) = &run.unread {
         return format!("unread: {why}");
     }
     let Some(ended) = &run.ended else {
-        return "not ended".to_owned();
+        return if run.in_flight {
+            "in flight".to_owned()
+        } else {
+            "did not end".to_owned()
+        };
     };
     match &ended.ending {
         RunEnding::Succeeded { had_changes } => match (run.run.kind(), had_changes) {
@@ -706,6 +722,7 @@ mod tests {
                 at: "2026-12-06T02:36:44Z".parse().expect("a time"),
                 ending,
             }),
+            in_flight: false,
             unread: None,
         };
         let (apply, preview, parse) = (
@@ -745,7 +762,14 @@ mod tests {
                 ),
                 "needs approval at epoch 1",
             ),
-            (listed(apply, None), "not ended"),
+            (listed(apply, None), "did not end"),
+            (
+                ListedRun {
+                    in_flight: true,
+                    ..listed(apply, None)
+                },
+                "in flight",
+            ),
             (
                 ListedRun {
                     unread: Some("another version wrote it".to_owned()),

@@ -22,6 +22,8 @@ lusid CLI ──spawn──> lusid-apply ──stdout: AppUpdate JSON──> TUI
                                  ──stderr: text lines ─────> stderr pane
 ```
 
+`lusid` watches a run, and the worker owns it: a run on this machine goes on when `lusid` goes. See [A run outlives lusid](#a-run-outlives-lusid).
+
 `check` is the one command that starts no worker: it calls [`lusid_apply::check`](../lusid-apply/README.md#check) in this process ([`src/check.rs`](./src/check.rs)), which reads a plan and writes no stream.
 
 `lusid-apply` ships the structured domain types ([`ResourceParams`](../resource), [`Resource`](../resource), [`Operation`](../operation), …) on the wire; the TUI folds them into [`AppView`](../apply-stdio) and lowers them to ratatui text through [`lusid-render`](../render).
@@ -61,7 +63,7 @@ The TUI draws a preview on the pages it draws an apply on. What it adds, it read
 - The preview's screen asks once the preview has ended as succeeded, its worker has exited cleanly and the change set holds a change or an unknown (`TuiApp::asked`). A yes or a no leaves that screen, and `TuiApp::previewed` says what became of it.
 - The apply's `Approval::ChangeSet` holds the change set the fold kept, so the one the screen showed is the one the worker is held to. It is watched, and it is named `the preview shown before this apply`, since no file holds it.
 - `tui` takes the terminal for one run and gives it back at the run's end. So between the two runs lusid's own log lines show, and Ctrl-C raises its signal.
-- A no, or a screen left before a yes, is `AppError::NotApproved`, and lusid exits `130`.
+- A no, or a screen left before a yes, is `AppError::NotApproved`, and lusid exits `130`. A screen left while the preview's run is in flight on this machine is [a run left](#a-run-outlives-lusid), and lusid exits `6`.
 - The apply's screen offers a fresh preview once its run has stopped short of its change set and its worker has ended (`TuiApp::offered`). On a yes the flow starts over, and hands the next preview's screen the change set the apply was held to. So the two runs are a loop, taken for as long as an apply stops and the operator says yes.
 - The flow goes round only over the worker's own exit. An apply that failed any other way ends the command, whatever the operator answered.
 
@@ -71,7 +73,7 @@ The three ways in, `local`, `dev` and `remote`, differ only in how they reach th
 
 | Way | The worker runs | Staged before it starts | Given back after it ends |
 |---|---|---|---|
-| `local` | as a child of `lusid` | in lusid's cache: the worker, and the change set of an apply held to one | that change set, removed |
+| `local` | as a child of `lusid`, in a process group of its own | in lusid's cache: the worker, and the change set of an apply held to one | that change set, removed |
 | `dev` | in the machine's VM, over SSH | in the home of the VM's user: the worker, the plan's directory at its place in the project under `project/`, the change set of an apply held to one and, where the machine has secrets, the VM's own key and the secrets re-encrypted for it | the SSH session |
 | `remote` | on the machine, over SSH | in the stage, `/var/lib/lusid/stage`: the secrets re-encrypted for the machine's host key, the plan's directory at its place in the project under `project/` and the change set of an apply held to one; and the worker, root's, at `/var/lib/lusid/lusid-apply` | those secrets, that change set and the SSH session |
 
@@ -94,6 +96,19 @@ The three ways in, `local`, `dev` and `remote`, differ only in how they reach th
 - No way stages or gives back the record of a run. The worker keeps it itself, on its machine, in the state directory of the user it runs as: [`lusid-apply`](../lusid-apply/README.md#the-record) says where that is by each way in.
 - The dev and the remote way take every step on their machine through a `Session`: an SSH session, or in a test a stand-in that records each step and starts a worker of its own. So their steps run in a test with no connection.
 - A new way in is one more type that meets `Way`.
+
+## A run outlives lusid
+
+A run on this machine is its worker's own ([`lusid-apply`](../lusid-apply/README.md#a-run-outlives-its-watcher)). `lusid` watches it for as long as `lusid` runs, and the run goes to its end when `lusid` goes.
+
+- **How the local way starts it.** With `--carry-on`, and as the leader of a process group of its own (`Tied::ToItsRun` in [`src/reach.rs`](./src/reach.rs)). So what a terminal sends the group `lusid` runs in, Ctrl-C and a hangup, does not reach the worker. The worker stays in `lusid`'s session, with the terminal it was started on.
+- **A read of the records** is no run: its worker is started in `lusid`'s own group, without the flag.
+- **Leaving a run.** `lusid` leaves a run it watches where a signal ends `lusid`, where the operator leaves the TUI before the final event, and where anything else ends the watching while the run is in flight: the reader of `--json` or of the plain log has gone, or the stream is refused. Each time it says which run it leaves, with the worker's process and why, and exits 6 (`LeftRun` in [`src/leave.rs`](./src/leave.rs), and `left_or` in [`src/lib.rs`](./src/lib.rs) for all but a signal). An ending after the worker was seen to end is the run's own.
+- **The run's name.** `lusid` reads it off the second line of the worker's stdout as the bytes go by to the renderer (`NameTap`), so every renderer leaves a run the same way.
+- **The staged change set.** `lusid` removes it as it stops watching, once the worker has read it: the worker has ended, or has said its run's name. A run left before that keeps the file, in lusid's cache.
+- **Signals.** The first run by the local way has `lusid` take `SIGINT`, `SIGHUP` and `SIGTERM` for the rest of its life (`leave::watch`). One that comes while a watched run is in flight ends `lusid` with the line and exit 6: the worker was started, and was not seen to end. One that comes with none in flight, as on the screen of a run that has ended, ends it with 128 plus the signal's number. The line is written straight to stderr, since the terminal may be gone. A command that starts no worker on this machine keeps the system's own way with them.
+- **The dev and the remote way** start a worker without `--carry-on`, so their run ends with the session, at the worker's next line. A TUI left before such a run's end says nothing of a run that carries on, and exits 0, or 130 for the preview an apply shows first (`ends_with_its_session` in [`src/lib.rs`](./src/lib.rs)).
+- **In a test.** A test holds a run at a named event through the worker's own hold, which reaches the worker through `lusid`'s environment ([`lusid-apply`](../lusid-apply/README.md#the-hold)). `tests/main/held.rs` has them, and `Gate` in `tests/main/harness.rs`.
 
 ## `lusid.toml`
 

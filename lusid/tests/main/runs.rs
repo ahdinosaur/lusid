@@ -227,7 +227,8 @@ fn a_text_that_is_no_run_s_name_is_refused_before_any_worker_starts() {
 }
 
 #[test]
-fn a_record_with_no_final_event_is_listed_and_shown_as_a_run_that_has_not_ended() {
+fn a_record_with_no_final_event_that_no_worker_holds_is_listed_as_a_run_that_did_not_end_and_shown_as_far_as_it_goes()
+ {
     let project = ScratchProject::new();
     project.write_plan(&directory_plan(&project.target()));
     let apply = project.lusid(&["apply", MACHINE, "--yes", "--json"]);
@@ -247,7 +248,9 @@ fn a_record_with_no_final_event_is_listed_and_shown_as_a_run_that_has_not_ended(
     let listing = project.lusid(&["runs", MACHINE]);
 
     assert_eq!(listing.code, Some(0), "{listing}");
-    assert!(row(&listing, killed).contains("not ended"), "{listing}");
+    // No worker holds the record, so its run is not in flight: it did not
+    // end.
+    assert!(row(&listing, killed).contains("did not end"), "{listing}");
     assert!(
         row(&listing, &applied).contains("succeeded: changes applied"),
         "{listing}"

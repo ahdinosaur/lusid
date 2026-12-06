@@ -24,6 +24,10 @@
 //! Every line is kept too, as it is written, in the run's record on this
 //! machine (`record.rs`). A run whose record cannot be kept fails before
 //! anything of the plan is read.
+//!
+//! A run that was told to carry on ([`ApplyOptions::carry_on`]) goes to its
+//! end when stdout stops taking its lines, and the record holds the rest:
+//! the worker owns its run, and whoever reads stdout only watches it.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -53,7 +57,7 @@ use lusid_tree::{FlatTree, Tree};
 use rimu::{SourceId, Span};
 use rimu_interop::{ToRimuError, to_rimu};
 use thiserror::Error;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
 
@@ -104,6 +108,71 @@ pub struct ApplyOptions {
     pub guest_mode: bool,
     /// Whether the run applies, previews or only parses.
     pub mode: Mode,
+    /// Whether the run goes to its end when stdout stops taking its lines:
+    /// whoever read them, its watcher, has gone. The lines after that go
+    /// to the run's record alone. Without it the run ends at the first
+    /// line stdout does not take ([`ApplyError::WriteStdout`]).
+    ///
+    /// An ask that nobody is there to answer is still answered with a no:
+    /// a stdin that has closed aborts the run at that ask.
+    pub carry_on: bool,
+    /// Where a test holds the run, and none for every run a person starts.
+    pub hold: Option<Hold>,
+}
+
+/// A hold on a run, for a test: the run stops once it has written its
+/// first event of the name `event`, and writes no line after it, until the
+/// test lets it go. So a test can do something while a run stands at a
+/// point it knows, with no wait on a clock.
+///
+/// `gate` is a FIFO the test made. The run opens it to read, which waits
+/// until the test opens it to write: the test's open returns once the run
+/// is held. The run then reads to the gate's end, which comes when the
+/// test closes its side: the run is let go.
+///
+/// The worker's binary reads a hold from the environment and from nothing
+/// else ([`Hold::VARIABLE`]), so that a test reaches it through any
+/// program that starts the worker on this machine. Nothing a person is
+/// told of turns one on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hold {
+    /// The name of the event to hold at, as the stream writes it: the one
+    /// key of a line's `event`, as `OperationApplyStart`.
+    pub event: String,
+
+    /// The FIFO the run waits at.
+    pub gate: PathBuf,
+}
+
+/// Why the environment's hold could not be read.
+#[derive(Error, Debug, PartialEq, Eq)]
+#[error(
+    "{} is {value:?}, which is no hold: it reads <event>=<path of a FIFO>, with an absolute path",
+    Hold::VARIABLE
+)]
+pub struct NotAHold {
+    /// The variable's value.
+    pub value: String,
+}
+
+impl Hold {
+    /// The environment variable the worker's binary reads a hold from, as
+    /// `OperationApplyStart=/tmp/x/gate`.
+    pub const VARIABLE: &'static str = "LUSID_APPLY_HOLD";
+
+    /// The hold `value` asks for: an event's name, a `=`, and the gate's
+    /// absolute path.
+    pub fn parse(value: &str) -> Result<Self, NotAHold> {
+        match value.split_once('=') {
+            Some((event, gate)) if !event.is_empty() && Path::new(gate).is_absolute() => Ok(Hold {
+                event: event.to_owned(),
+                gate: PathBuf::from(gate),
+            }),
+            _ => Err(NotAHold {
+                value: value.to_owned(),
+            }),
+        }
+    }
 }
 
 /// Why the worker's `--root` and `--plan` name no plan file of a project.
@@ -292,6 +361,15 @@ pub enum ApplyError {
 
     #[error("failed to flush stdout: {0}")]
     FlushStdout(#[source] tokio::io::Error),
+
+    /// The gate of a test's hold could not be opened or read: it is not
+    /// there, or is no FIFO this user can read.
+    #[error("the gate of the run's hold, {}, cannot be waited at: {source}", gate.display())]
+    Hold {
+        gate: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
 
     /// The run's record cannot be kept. No run goes on with no record:
     /// one that cannot be begun ends the run before anything of the plan
@@ -574,6 +652,11 @@ fn gained_on_change(differences: &[Unapproved]) -> Vec<&PlanPath> {
 pub async fn apply(options: ApplyOptions) -> Result<(), ApplyError> {
     let root = options.root_path.clone();
     let plan_id = options.plan_id.clone();
+    {
+        let mut stream = STREAM.lock().await;
+        stream.carry_on = options.carry_on;
+        stream.hold = options.hold.clone();
+    }
     let begun = begin(&options).await;
     // The version opens the stream, before anything of the plan is read,
     // so a reader knows what it reads however the run goes on.
@@ -712,6 +795,7 @@ fn error_ending(
         | ApplyError::ReadOperationStdio(_)
         | ApplyError::WriteStdout(_)
         | ApplyError::FlushStdout(_)
+        | ApplyError::Hold { .. }
         | ApplyError::Record(_) => RunErrorKind::Environment,
 
         ApplyError::Plan(error) => plan_error_kind(error, root, plan_id, read_source),
@@ -874,6 +958,8 @@ async fn run(
         secrets_dir,
         guest_mode,
         mode,
+        carry_on: _,
+        hold: _,
     } = options;
 
     let mut ctx = Context::with_paths(&root_path, paths)?;
@@ -1690,7 +1776,7 @@ fn parse_ack(line: &str) -> AckAction {
 }
 
 /// Where the run's stream stands: the sequence number of its next line,
-/// and the record its lines are kept in.
+/// the record its lines are kept in, and whether stdout still takes them.
 struct Stream {
     next_seq: u64,
 
@@ -1698,6 +1784,17 @@ struct Stream {
     /// could not be: that run writes its version and its final event,
     /// which says so, to stdout alone.
     record: Option<Record>,
+
+    /// Whether the run goes on once stdout takes no line
+    /// ([`ApplyOptions::carry_on`]).
+    carry_on: bool,
+
+    /// Whether stdout has stopped taking lines, in a run that carries on:
+    /// no later line is written to it.
+    stdout_gone: bool,
+
+    /// The hold a test asked for, until the run has been held at it.
+    hold: Option<Hold>,
 }
 
 /// The run's stream, behind the lock that serializes access to stdout and
@@ -1713,6 +1810,9 @@ static STREAM: LazyLock<Mutex<Stream>> = LazyLock::new(|| {
     Mutex::new(Stream {
         next_seq: 0,
         record: None,
+        carry_on: false,
+        stdout_gone: false,
+        hold: None,
     })
 });
 
@@ -1730,9 +1830,16 @@ static STREAM: LazyLock<Mutex<Stream>> = LazyLock::new(|| {
 /// no later line ([`Record::write_line`]), so the lines after it, the final
 /// event among them, go to stdout alone.
 ///
+/// A run that carries on ([`ApplyOptions::carry_on`]) takes a stdout that
+/// fails as its watcher gone, and no failure: it says so once in its log,
+/// writes no later line there, and goes on with its record alone.
+///
 /// The flush is load-bearing: the TUI reads line-by-line with
 /// `AsyncBufRead::lines()`, so buffering would make progress updates
 /// invisible to the reader even though the work completed long before.
+///
+/// A test's hold is waited at here, once the line of its event is written
+/// and under the stream's lock, so the held run writes no line after it.
 //
 // Note(cc): a record is not synced to the disk, so a machine that loses
 // power may lose a record's last lines. The trigger to sync is a record
@@ -1740,6 +1847,10 @@ static STREAM: LazyLock<Mutex<Stream>> = LazyLock::new(|| {
 async fn emit(update: AppUpdate) -> Result<(), ApplyError> {
     let mut stream = STREAM.lock().await;
     let sequenced = Sequenced::at(stream.next_seq, Timestamp::now(), update);
+    let held_here = stream
+        .hold
+        .as_ref()
+        .is_some_and(|hold| hold.event == event_name(&sequenced.event));
     let mut line = serde_json::to_vec(&sequenced).map_err(ApplyError::JsonOutput)?;
     line.push(b'\n');
     stream.next_seq += 1;
@@ -1748,8 +1859,48 @@ async fn emit(update: AppUpdate) -> Result<(), ApplyError> {
         Some(record) => record.write_line(&line).await,
         None => Ok(()),
     };
-    let written = write_stdout(&line).await;
-    recorded.map_err(ApplyError::from).and(written)
+    let written = if stream.stdout_gone {
+        Ok(())
+    } else {
+        match write_stdout(&line).await {
+            Err(error) if stream.carry_on => {
+                info!(%error, "stdout takes no more of the stream: the run's watcher has gone, and the run carries on with its record alone");
+                stream.stdout_gone = true;
+                Ok(())
+            }
+            written => written,
+        }
+    };
+    let held = match stream.hold.take_if(|_| held_here) {
+        Some(hold) => wait_at(&hold).await,
+        None => Ok(()),
+    };
+    recorded.map_err(ApplyError::from).and(written).and(held)
+}
+
+/// The name of `update` as a line of the stream writes it: the one key of
+/// the line's `event`.
+fn event_name(update: &AppUpdate) -> String {
+    match serde_json::to_value(update) {
+        Ok(serde_json::Value::Object(event)) => event.keys().next().cloned().unwrap_or_default(),
+        _ => String::new(),
+    }
+}
+
+/// Wait at the gate of `hold` until the test that made it lets the run go:
+/// open the FIFO to read, which waits for the test to open it to write,
+/// then read to its end, which comes when the test closes it.
+async fn wait_at(hold: &Hold) -> Result<(), ApplyError> {
+    let unwaited = |source| ApplyError::Hold {
+        gate: hold.gate.clone(),
+        source,
+    };
+    info!(event = %hold.event, gate = %hold.gate.display(), "held at a test's gate");
+    let mut gate = tokio::fs::File::open(&hold.gate).await.map_err(unwaited)?;
+    let mut let_go = Vec::new();
+    gate.read_to_end(&mut let_go).await.map_err(unwaited)?;
+    info!(event = %hold.event, "let go");
+    Ok(())
 }
 
 /// Write `line` to stdout, and flush it.

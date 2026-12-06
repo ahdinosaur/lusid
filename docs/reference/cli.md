@@ -141,7 +141,7 @@ How the machine is reached is read from its entry, so the command is the same fo
 | The entry | The run |
 | --- | --- |
 | Has a [`remote`](./lusid-toml.md#remote) | Reaches the machine [over SSH](#over-ssh). |
-| Has no `remote` | Runs on this machine, as a child of lusid. The entry's `hostname` must be this machine's. |
+| Has no `remote` | Runs on this machine, as a child of lusid, and [goes on without it](#a-run-on-this-machine-goes-on-without-lusid). The entry's `hostname` must be this machine's. |
 
 - An entry with no `remote` whose `hostname` is not this machine's is refused, since nothing says how to reach it. Nothing is reached, lusid exits `1`, and the error names both hostnames:
 
@@ -162,6 +162,33 @@ How the machine is reached is read from its entry, so the command is the same fo
 | [`--change-set <file>`](#--change-set-file) | `apply` | Apply exactly the change set a `preview --json` of the same machine wrote. |
 
 What either writes is under [Output](#output), and what it exits with under [Exit codes](#exit-codes).
+
+### A run on this machine goes on without lusid
+
+A run on this machine, of an entry with no `remote`, belongs to its worker. lusid watches it. Once the run has started, it goes to its end when lusid goes: lusid is killed, its terminal is closed, or the program that reads `--json` or the plain log goes away. [Its record](#the-record-of-a-run) holds the rest, and ends with the final event. One run does not: [one that asks on the terminal](#a-command-that-asks-on-the-terminal).
+
+- **Ctrl-C reaches lusid, and not the run.** So does a terminal that closes. In the TUI, `q` and Ctrl-C leave the run.
+- **lusid says which run it leaves.** Where it goes before the run has ended, it prints one line on stderr, with the run's name and the worker's process, and exits `6`. Where a signal ended lusid the line is as below, and else it is a line of lusid's log, with the log's time and level before it:
+
+  ```
+  left the run 20261206-023643-123-apply of my-laptop in flight (lusid was ended by SIGINT): it goes on with nobody watching, as process 48211, and a signal to that process stops it. `lusid runs my-laptop 20261206-023643-123-apply` shows it.
+  ```
+
+- **Coming back to it.** [`runs <machine>`](#runs-machine) lists the run as `in flight` until it ends, and `runs <machine> <run>` shows it as far as it has got.
+- **Stopping it.** Send a signal to the worker's process, as `kill 48211`. The run ends where it stands, with no final event, and the listing then says `did not end`. Nothing it changed is put back, and an operation it had started may run on to its own end.
+- **Finding the process.** The line lusid printed names it. `pgrep -af lusid-apply` lists every worker with its command line: a run's holds `--carry-on`, and the project's directory after `--root`.
+- **An ask with nobody there is a no.** A run under `--step`, or one that asks about [a change the preview could not know](#a-change-the-preview-could-not-know), ends as aborted at the first ask after lusid has gone.
+- **One apply at a time.** An `apply` started while an apply is in flight on the machine, as the same user, is refused before it reads the plan: it exits `2`, and its error names the run in flight. A `preview` runs beside an apply.
+- **In a script.** A shell goes on to its next command after a lusid that Ctrl-C ended, since lusid exits `6` and is not ended by the signal. Check the exit code.
+- **Ctrl-Z and `Ctrl-\`, outside the TUI.** Ctrl-Z stops lusid and not the run, which goes on until the pipe to lusid is full, and then waits for lusid to read. `Ctrl-\` ends lusid with no line, and the run goes on.
+- **`sudo`.** The run keeps the terminal it was started on for as long as that terminal is there. Once it is closed, a `sudo` that leaned on that terminal's timestamp asks for a password and fails: a `sudo: true` item needs passwordless sudo, as [its page](./resources.md) says.
+- **The worker's log.** What the worker logs after lusid has gone is lost. Its events are in the record.
+
+#### A command that asks on the terminal
+
+A run cannot read the terminal. A command in it that tries, as a `sudo` that wants a password, is stopped by the terminal, and the whole run with it, with no word: the run stands still. Where lusid then goes, the system ends the stopped run, with no final event, though lusid's line says the run goes on. So give every command what it needs with no prompt, as `sudo -n` and `--noconfirm` do.
+
+A run in the dev VM or over SSH does not go on: it ends when lusid goes, at the worker's next line, as failed. Leaving the TUI before such a run has ended exits `0`, or `130` where the screen was the preview an `apply` [on a terminal](#on-a-terminal) shows first.
 
 ### `--dev`
 
@@ -221,13 +248,14 @@ What `ended` holds:
 | `failed (<kind>)` | Failed, with the kind of its error, as `failed (plan)`. |
 | `aborted at epoch <n>` | Was aborted at a confirm. |
 | `needs approval at epoch <n>` | Stopped at a change nobody was there to approve. |
-| `not ended` | Has no final event in its record: it is still going, or it was killed, or its record could not be written to the end. |
+| `in flight` | Is still going: its record holds no final event, and its worker still holds the record. |
+| `did not end` | Has no final event in its record, and no worker holds it: the worker was killed, or could not write the record to the end. Nothing more will be written to it. |
 | `unread: <why>` | Has a record this lusid cannot read, as one another version of lusid wrote. |
 
 Under `--json` the listing is one JSON object on one line:
 
 ```json
-{"runs":[{"run":"20261206-023643-123-apply","began":"2026-12-06T02:36:43.123Z","started":{"run":"20261206-023643-123-apply","kind":"Apply","plan":"plans/web.lusid","selection":[],"change_set":null},"ended":{"at":"2026-12-06T02:36:44.902Z","ending":{"Succeeded":{"had_changes":true}}},"unread":null}]}
+{"runs":[{"run":"20261206-023643-123-apply","began":"2026-12-06T02:36:43.123Z","started":{"run":"20261206-023643-123-apply","kind":"Apply","plan":"plans/web.lusid","selection":[],"change_set":null},"ended":{"at":"2026-12-06T02:36:44.902Z","ending":{"Succeeded":{"had_changes":true}}},"in_flight":false,"unread":null}]}
 ```
 
 - `runs` holds one object for each record, newest first.
@@ -235,6 +263,7 @@ Under `--json` the listing is one JSON object on one line:
 - `began` is when the record's first line was written.
 - `started` is what the run said of itself as it began: the payload of the `RunStarted` event of [its stream](#--json), with its `kind`, its `plan`, its `selection` and its `change_set`.
 - `ended` is `null` for a run that has not ended. Else its `at` is when the final event was written, and its `ending` is that event's payload, as the stream holds it: `Succeeded`, `Failed` with the error, `Aborted` or `NeedsApproval`.
+- `in_flight` is `true` for a run that has not ended and whose worker still holds its record. A run with no `ended` that is not in flight did not end: its worker was killed, or could not write the record to the end.
 - `unread` is `null` for a record that reads. Else it says why the record does not, and `began`, `started` and `ended` are `null`.
 - A record that holds no first line, or no second, has `null` for what that line would say.
 
@@ -426,7 +455,7 @@ With no flag that approves it, an apply on a terminal is two runs, one after the
 3. On a yes, an apply held to that change set, as [`--change-set`](#--change-set-file) holds an apply to one. The TUI shows that run.
 
 - The change set never leaves lusid: the one the screen showed is the one the apply is held to. No file is written for the operator to hand over.
-- A no applies nothing, and lusid exits `130`. So does leaving the preview's screen with `q` or Ctrl-C before a yes.
+- A no applies nothing, and lusid exits `130`. So does leaving the preview's screen with `q` or Ctrl-C at the ask. Leaving it while the preview still runs starts no apply either. In the dev VM or over SSH lusid exits `130` then too. On this machine it leaves that run, which [goes on without lusid](#a-run-on-this-machine-goes-on-without-lusid), and exits `6`.
 - A preview that finds nothing to change, with no atom unknown, says so in its footer, asks nothing and starts no apply. Leaving its screen exits `0`.
 - A preview that failed is shown as any failed run is, and lusid exits as for that run.
 - Each run reaches the machine anew. Between two of them the TUI gives the terminal back for a moment.
@@ -829,7 +858,7 @@ The worker keeps the stream of every `apply` and `preview`, and of every parse a
 
 - A set `XDG_STATE_HOME` moves the first and the last to `$XDG_STATE_HOME/lusid/runs`. An empty one counts as not set, and one that is no absolute path fails the run, naming the variable.
 - A record is named for its run: `20261206-023643-123-apply.jsonl` is an apply that began at 02:36:43 UTC on 6 December 2026. The names sort as the runs began. A record named ahead of the machine's clock holds every later name ahead of it until the clock passes it: remove every record named ahead to mend it sooner.
-- The newest 100 applies are kept, the newest 100 previews and the newest 100 parses. A run drops the oldest of its own kind beyond that, so no preview drops an apply's record.
+- The newest 100 applies are kept, the newest 100 previews and the newest 100 parses. A run drops the oldest of its own kind beyond that, so no preview drops an apply's record. The record of a run in flight is never dropped.
 - Only the user the worker ran as can read a record. It holds each change in full, and what it may hold of a secret is in [the secrets guide](../guides/secrets.md#where-plaintext-lives).
 - A run whose record cannot be kept fails before it reads the plan, and exits `2`. The error names the directory, the record whose name stands in the way of the run's, or the variable of the environment at fault.
 - Where a write to a record fails mid-run, the record ends there and holds no final event, and the run ends as one whose record cannot be kept.
@@ -872,8 +901,8 @@ For a program that reads it:
 - An empty stream with an exit code that is not `0` is a run that failed in lusid itself, before the worker wrote a line: a config that does not load, a machine that is not in it, no worker embedded for the target, a connection that fails. The error is on stderr.
 - An apply needs `--yes` or `--change-set`. With neither lusid exits `1` before it starts a worker, since it can show no preview and passes no answer on to an ask. An apply of a change set asks nothing under `--json`, so its stream holds no `EpochReady`, and where it finds a change the preview could not know it ends as `NeedsApproval`: see [Approving an apply](#approving-an-apply). A preview asks nothing, and takes no `--yes`.
 - A preview's stream holds the change set, the event `ChangeSet`, on the line before the final event: see [`preview`](#preview).
-- The exit code is the worker's, as [Exit codes](#exit-codes) gives it, except over a stream lusid refuses. lusid reads each line before it passes it on, and exits `1` over a stream that opens with a version it does not know or with none, over a line that is no event, and over a stream whose worker exited `0` with no final event. Over a version it does not know, the error on stderr names the version lusid read and the one it knows. A refused line is not passed on, and no line after it is. lusid embeds its worker, so the two are one version, and none of these happens in a run that works.
-- A stdout that lusid cannot write to exits `1`.
+- The exit code is the worker's, as [Exit codes](#exit-codes) gives it, except over a stream lusid refuses. lusid reads each line before it passes it on, and exits `1` over a stream that opens with a version it does not know or with none, over a line that is no event, and over a stream whose worker exited `0` with no final event. Over a version it does not know, the error on stderr names the version lusid read and the one it knows. A refused line is not passed on, and no line after it is. Where a run on this machine is still in flight as lusid refuses its stream, lusid exits `6` in place of `1`, since that run goes on. lusid embeds its worker, so the two are one version, and none of these happens in a run that works.
+- A stdout that lusid cannot write to exits `6` for a run on this machine that is still in flight, which [goes on without lusid](#a-run-on-this-machine-goes-on-without-lusid), and `1` for any other. So does a stream that lusid refuses while such a run is in flight.
 - The stream may change between versions of lusid, and the version on its first line changes with it. Nothing more is promised yet.
 
 ## Exit codes
@@ -888,7 +917,8 @@ For a program that reads it:
 | `3` | The change set of an apply's `--change-set` was not applied in full. The worker refused it before any probe, or the run stopped before the first operation of an epoch that is not as the change set holds it, as when the machine or the plan has changed since the preview. Epochs applied before it stay applied. lusid exits `3` itself, before any worker starts, over a file it read and can take no change set from. A fresh preview gives a change set that fits: see [Approving an apply](#approving-an-apply). |
 | `4` | An apply of a change set needs approval: it found a change the preview could not know, and nobody is watching the run to approve it. Nothing failed. Epochs applied before it stay applied, and no operation of that epoch has run. A fresh preview gives a change set that holds the change: see [A change the preview could not know](#a-change-the-preview-could-not-know). |
 | `130` | The run was aborted at a confirm, a per-epoch one or the one about a change the preview could not know: the operator said no, or the worker got no answer it could read. Epochs applied before it stay applied. lusid exits `130` itself where an apply [on a terminal](#on-a-terminal) got no yes to a preview it showed: no apply of that preview was started. |
-| `128 + n` | Signal `n` ended a local worker, e.g. `143` for `SIGTERM`. A worker ended by `SIGINT` gives `130` too. |
+| `6` | lusid left a run on this machine before the run had ended: a signal ended lusid, the TUI was left, the program that read `--json` or the plain log went away, or lusid could not go on watching for any other reason, as over a stream it refuses. Its line says which. The run [goes on without lusid](#a-run-on-this-machine-goes-on-without-lusid), and how it ends is in its record. No worker exits `6`. |
+| `128 + n` | Signal `n` ended a local worker, e.g. `143` for `SIGTERM`. A worker ended by `SIGINT` gives `130` too. Once lusid has started a worker on this machine, a signal that ends lusid itself with no run in flight gives this too. |
 | any other | The worker's own code, passed on as it is, e.g. `101` when the worker panicked. |
 
 A front end that drives a preview and then an apply reads three of these to pick its next step:
@@ -915,4 +945,9 @@ Every other failure exits `1`: a config that does not load, a machine `lusid.tom
 
 After a dev or a remote worker fails, lusid still closes its SSH session, and an apply over SSH still clears the secrets and the change set it staged on the target. After a local worker fails, lusid still removes the change set it wrote into its cache.
 
-One case exits `0` over a run that did not succeed: quitting the TUI, with `q` or Ctrl-C, before the worker has ended, or before lusid has read its stream to the end.
+Two cases exit `0` over a run that did not succeed. Both are of leaving the TUI, with `q` or Ctrl-C:
+
+- Before a run in the dev VM or over SSH has ended. That run ends with lusid's session. The preview an `apply` [on a terminal](#on-a-terminal) shows first is not one of these: leaving it exits `130`.
+- After any run's final event was read, or its worker was seen to end, and before lusid has read both.
+
+Leaving it before a run on this machine has ended exits `6`, as above.

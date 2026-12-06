@@ -12,7 +12,7 @@ use crate::{RunEnding, RunName, RunStart, to_the_millisecond_always};
 /// On the wire:
 ///
 /// ```json
-/// {"runs":[{"run":"20261206-023643-123-apply","began":"2026-12-06T02:36:43.123Z","started":{"run":"20261206-023643-123-apply","kind":"Apply","plan":"plans/web.lusid","selection":[],"change_set":null},"ended":{"at":"2026-12-06T02:36:44.001Z","ending":{"Succeeded":{"had_changes":true}}},"unread":null}]}
+/// {"runs":[{"run":"20261206-023643-123-apply","began":"2026-12-06T02:36:43.123Z","started":{"run":"20261206-023643-123-apply","kind":"Apply","plan":"plans/web.lusid","selection":[],"change_set":null},"ended":{"at":"2026-12-06T02:36:44.001Z","ending":{"Succeeded":{"had_changes":true}}},"in_flight":false,"unread":null}]}
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Runs {
@@ -40,10 +40,20 @@ pub struct ListedRun {
     pub started: Option<RunStart>,
 
     /// How the run ended, and when. `None` for a run that has not ended:
-    /// its record holds no final event, so the run is still in flight, or
-    /// was killed, or could not write its record to the end. `None` for a
-    /// record that is `unread` too.
+    /// its record holds no final event. [`in_flight`](Self::in_flight)
+    /// then says which of two it is. `None` for a record that is `unread`
+    /// too.
     pub ended: Option<Ended>,
+
+    /// Whether the run is in flight: its record holds no final event, and
+    /// its worker still holds the record, which a worker does from before
+    /// the record has its name until its process ends.
+    ///
+    /// So a row with no `ended` that is not in flight is a run that did
+    /// not end: its worker was killed, or could not write its record to
+    /// the end. Nothing more will be written to that record. For a record
+    /// that is `unread`, this is whether its worker still holds it.
+    pub in_flight: bool,
 
     /// Why the record does not read as a stream of this worker's version,
     /// where it does not: another version of lusid wrote it, or a line of
@@ -96,6 +106,7 @@ mod tests {
                         at: "2026-12-06T02:36:44.5Z".parse().unwrap(),
                         ending: RunEnding::Succeeded { had_changes: true },
                     }),
+                    in_flight: false,
                     unread: None,
                 },
                 ListedRun {
@@ -103,6 +114,7 @@ mod tests {
                     began: None,
                     started: None,
                     ended: None,
+                    in_flight: true,
                     unread: Some("another version wrote it".to_owned()),
                 },
             ],
@@ -127,6 +139,7 @@ mod tests {
                         "at": "2026-12-06T02:36:44.500Z",
                         "ending": { "Succeeded": { "had_changes": true } },
                     },
+                    "in_flight": false,
                     "unread": null,
                 },
                 {
@@ -134,6 +147,7 @@ mod tests {
                     "began": null,
                     "started": null,
                     "ended": null,
+                    "in_flight": true,
                     "unread": "another version wrote it",
                 },
             ] })

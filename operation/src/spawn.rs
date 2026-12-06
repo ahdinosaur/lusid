@@ -33,6 +33,7 @@ where
         stderr,
         stdin,
         status,
+        id: _,
     } = cmd.output().await?;
     // Nothing writes to an operation's command, so it reads end of input at
     // once rather than waiting on a pipe that never fills.

@@ -175,6 +175,15 @@ impl Command {
         self
     }
 
+    /// Start the child as the leader of a process group of its own, in
+    /// the session of this process. A signal sent to this process's group,
+    /// as a terminal sends Ctrl-C and a hangup, then does not reach the
+    /// child or anything it starts.
+    pub fn own_process_group(&mut self) -> &mut Command {
+        self.cmd.process_group(0);
+        self
+    }
+
     pub fn get_stdout(&self) -> bool {
         self.stdout
     }
@@ -239,6 +248,8 @@ impl Command {
 }
 
 pub struct CommandOutput {
+    /// The child's process id, as the system gave it at the spawn.
+    pub id: Option<u32>,
     pub stdout: ChildStdout,
     pub stderr: ChildStderr,
     pub stdin: ChildStdin,
@@ -265,6 +276,7 @@ impl Command {
         // > `wait_with_output` method on child.
         let mut child = self.spawn()?;
 
+        let id = child.id();
         let stdout = child.stdout.take().ok_or(CommandError::NoStdout)?;
         let stderr = child.stderr.take().ok_or(CommandError::NoStderr)?;
         let stdin = child.stdin.take().ok_or(CommandError::NoStdin)?;
@@ -278,6 +290,7 @@ impl Command {
         });
 
         Ok(CommandOutput {
+            id,
             stdout,
             stderr,
             stdin,
@@ -296,6 +309,7 @@ impl Command {
             stderr,
             stdin: _stdin,
             status,
+            id: _,
         } = self.output().await?;
         let (status, stdout, stderr) =
             tokio::try_join!(status, drain_stdout(stdout), drain_stderr(stderr))?;
@@ -314,6 +328,7 @@ impl Command {
             stderr,
             stdin: _stdin,
             status,
+            id: _,
         } = self.output().await?;
         let (status, stdout, stderr) =
             tokio::try_join!(status, drain_stdout(stdout), drain_stderr(stderr))?;
@@ -348,6 +363,7 @@ impl Command {
             stderr,
             stdin: _stdin,
             status,
+            id: _,
         } = self.output().await?;
         let (status, stdout, stderr) =
             tokio::try_join!(status, drain_stdout(stdout), drain_stderr(stderr))?;

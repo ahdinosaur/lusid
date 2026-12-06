@@ -386,6 +386,15 @@ impl WorkerCommand {
         }
     }
 
+    /// The same command, with the worker told to carry its run on when
+    /// nobody reads its stdout any more: `--carry-on`. The local way gives
+    /// it, whose worker owns its run. A dev or a remote run ends with its
+    /// session, so neither does.
+    pub fn carrying_on(mut self) -> Self {
+        self.args.push("--carry-on".to_owned());
+        self
+    }
+
     /// The command as one line for a POSIX shell, each word quoted where it
     /// needs to be.
     pub fn shell_line(&self) -> String {
@@ -407,6 +416,10 @@ pub(crate) struct Worker {
     /// Resolves once the worker has ended, with how its machine says it
     /// ended, or with why that could not be read.
     pub ended: Pin<Box<dyn Future<Output = Result<WorkerEnd, TuiError>> + Send>>,
+
+    /// The worker's process on this machine, where it is a child of this
+    /// one. `None` for a worker on another machine.
+    pub process: Option<u32>,
 }
 
 /// One way into a machine: what `lusid` needs of a machine to run a worker
@@ -451,6 +464,7 @@ where
         stdout,
         stderr,
         ended,
+        process: _,
     } = way.start().await?;
 
     let wait = Box::pin(async move {
@@ -465,19 +479,36 @@ where
     Ok(())
 }
 
+/// Whose a worker started on this machine is, once it runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Tied {
+    /// A worker that runs no plan, as a read of the records: it is this
+    /// process's, in its process group, and ends when this process does.
+    ToLusid,
+
+    /// A worker that runs a plan: the run is its own. It leads a process
+    /// group of its own, so a signal a terminal sends to `lusid`'s group,
+    /// Ctrl-C or a hangup, does not reach it or what it starts. It stays
+    /// in this session, with the terminal it was started on.
+    ToItsRun,
+}
+
 /// Start the worker `command` names as a child of this process, on this
-/// machine.
-pub(crate) async fn start_here(command: &WorkerCommand) -> Result<Worker, AppError> {
-    let output = Command::new(&command.program)
-        .args(&command.args)
-        .output()
-        .await?;
+/// machine, `tied` as it says.
+pub(crate) async fn start_here(command: &WorkerCommand, tied: Tied) -> Result<Worker, AppError> {
+    let mut child = Command::new(&command.program);
+    child.args(&command.args);
+    if tied == Tied::ToItsRun {
+        child.own_process_group();
+    }
+    let output = child.output().await?;
     let status = output.status;
     Ok(Worker {
         stdin: Box::pin(output.stdin),
         stdout: Box::pin(output.stdout),
         stderr: Box::pin(output.stderr),
         ended: Box::pin(async move { Ok(WorkerEnd::Status(status.await?)) }),
+        process: output.id,
     })
 }
 
@@ -542,6 +573,7 @@ impl Session for Ssh {
             stdout: Box::pin(handle.stdout),
             stderr: Box::pin(handle.stderr),
             ended: Box::pin(async move { Ok(WorkerEnd::Channel(channel.wait().await?)) }),
+            process: None,
         })
     }
 
@@ -657,6 +689,7 @@ pub(crate) mod stand_in {
                     steps.push("the worker ended".to_owned());
                     Ok(end)
                 }),
+                process: None,
             })
         }
 
@@ -699,6 +732,17 @@ os = {{ type = "linux", linux = "debian", debian = 13 }}
             dev,
             &Hostname::from(THIS_HOSTNAME.to_owned()),
         )
+    }
+
+    #[test]
+    fn a_command_told_to_carry_on_holds_the_flag_after_its_other_words() {
+        let words = vec!["--root".to_owned(), "/srv/project".to_owned()];
+        let command = WorkerCommand::new("/cache/lusid-apply", words);
+
+        assert_eq!(
+            command.carrying_on().shell_line(),
+            "/cache/lusid-apply --root /srv/project --carry-on"
+        );
     }
 
     #[test]

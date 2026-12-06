@@ -75,7 +75,7 @@ what a consumer does about a missing number is not decided.
 One document of this crate is no stream: [`Runs`](src/runs.rs), the listing of the runs a machine keeps a record of. The worker writes it for `lusid-apply --list-runs`, as one JSON object on one line, and `lusid runs <machine> --json` prints it.
 
 ```json
-{"runs":[{"run":"20261206-023643-123-apply","began":"2026-12-06T02:36:43.123Z","started":{"run":"20261206-023643-123-apply","kind":"Apply","plan":"plans/web.lusid","selection":[],"change_set":null},"ended":{"at":"2026-12-06T02:36:44.902Z","ending":{"Succeeded":{"had_changes":true}}},"unread":null}]}
+{"runs":[{"run":"20261206-023643-123-apply","began":"2026-12-06T02:36:43.123Z","started":{"run":"20261206-023643-123-apply","kind":"Apply","plan":"plans/web.lusid","selection":[],"change_set":null},"ended":{"at":"2026-12-06T02:36:44.902Z","ending":{"Succeeded":{"had_changes":true}}},"in_flight":false,"unread":null}]}
 ```
 
 Each entry is what three lines of one record hold, newest run first:
@@ -86,7 +86,8 @@ Each entry is what three lines of one record hold, newest run first:
 | `began` | The `at` of the record's first line. |
 | `started` | The payload of its second line, `RunStarted`. |
 | `ended` | The `at` of its last whole line, and under `ending` that line's payload, `RunEnded`. `null` where the last whole line is no final event: the run has not ended. |
-| `unread` | Why the record does not read as a stream of this version, and `null` where it does. The three fields above are then `null`. |
+| `in_flight` | Whether the run is in flight: it has not ended, and its worker still holds the record. A run with no `ended` that is not in flight did not end: it was killed, or could not write its record to the end. |
+| `unread` | Why the record does not read as a stream of this version, and `null` where it does. `began`, `started` and `ended` are then `null`. |
 
 A time is written as a line's `at` is, with three digits after the second. The listing has no version of its own: `lusid` embeds its worker, so the two are one build.
 

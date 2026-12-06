@@ -254,6 +254,7 @@ fn a_client_that_opens_with_initialize_is_served_too() {
 
     let ((tools, result), run) = project.mcp_with(
         &[],
+        &[],
         &["mcp"],
         ClientLifecycleMode::Initialize,
         async |client| {

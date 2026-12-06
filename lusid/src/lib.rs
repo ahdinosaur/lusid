@@ -39,6 +39,7 @@ mod change_set;
 mod check;
 mod config;
 mod embedded;
+mod leave;
 mod mcp;
 mod reach;
 #[cfg(test)]
@@ -53,7 +54,7 @@ use std::{
     net::Ipv4Addr,
     path::{Path, PathBuf},
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, atomic::Ordering},
     time::Duration,
 };
 
@@ -83,10 +84,11 @@ use crate::change_set::ChangeSetFileError;
 pub use crate::config::DEFAULT_LOG;
 use crate::config::{Config, ConfigError, ListedMachine, ListedRemote, MachineConfig};
 use crate::embedded::EmbeddedError;
+use crate::leave::{EXIT_LEFT_RUN, LeftRun, NameTap, Watched, Watching};
 use crate::mcp::McpError;
 use crate::reach::{
-    Approval, CHANGE_SET_FILE, Job, Mode, Session, Way, WayIn, Worker, run_worker, staged_secrets,
-    start_here, way_in,
+    Approval, CHANGE_SET_FILE, Job, Mode, Session, Tied, Way, WayIn, Worker, run_worker,
+    staged_secrets, start_here, way_in,
 };
 use crate::tui::{
     Screen, TuiError, collect, is_tty_stdout, keep, listed_ending, pass_through, plain,
@@ -334,11 +336,12 @@ pub enum Cmd {
     ///
     /// With no RUN, every run a record is kept of is listed on stdout,
     /// newest first: its name, what it was, when it began and how it
-    /// ended. A run whose record holds no final event has not ended: it
-    /// is in flight, or was killed. With a RUN, that run is shown from its
-    /// record as its live run was: the plain log on stderr, or under
-    /// --json the record's lines on stdout. Exits 0 once what was asked
-    /// for is read, whatever became of the run that is shown.
+    /// ended. A run whose record holds no final event has not ended: the
+    /// listing says whether it is in flight, or did not end. With a RUN,
+    /// that run is shown from its record as its live run was: the plain
+    /// log on stderr, or under --json the record's lines on stdout. Exits
+    /// 0 once what was asked for is read, whatever became of the run that
+    /// is shown.
     Runs {
         #[command(flatten)]
         machine: MachineArgs,
@@ -561,6 +564,12 @@ pub enum AppError {
     #[error("the terminal UI was left with no yes to the preview, so no apply of it was started")]
     NotApproved,
 
+    /// `lusid` left a run on this machine before the run had ended: a
+    /// signal ended `lusid`, the terminal UI was left, or the program that
+    /// read `--json` went away. The run is its worker's, and goes on.
+    #[error(transparent)]
+    LeftRun(LeftRun),
+
     /// The file `--change-set` names holds no change set an apply can
     /// take. No machine was reached. The reason says what to do.
     #[error("no change set can be taken from {}: {reason}", path.display())]
@@ -607,9 +616,9 @@ impl AppError {
     /// `WorkerFailure::exit_code`, a file that was read and holds no change
     /// set an apply can take gives the worker's code for a change set it
     /// refused, a preview that got no yes gives the worker's code for an
-    /// abort, and every other error gives 1. A file that could not be
-    /// read is one of those: no fresh preview mends a path that names
-    /// nothing.
+    /// abort, a run left in flight gives a code no worker exits with, and
+    /// every other error gives 1. A file that could not be read is one of
+    /// those: no fresh preview mends a path that names nothing.
     pub fn exit_code(&self) -> i32 {
         match self {
             AppError::Tui(TuiError::Worker(failure)) => failure.exit_code(),
@@ -621,6 +630,7 @@ impl AppError {
                 ..
             } => EXIT_CHANGE_SET_NOT_APPLIED,
             AppError::NotApproved => EXIT_NOT_APPROVED,
+            AppError::LeftRun(_) => EXIT_LEFT_RUN,
             _ => 1,
         }
     }
@@ -1195,13 +1205,40 @@ where
         mode,
     };
     let label = job.label(&machine_id, false);
+    let reads = job.mode.reads_the_records();
+    let watched = Watched::of(&machine_id);
     let way = LocalWay {
         job,
         secrets_dir: &secrets_dir,
         identity_path: identity_path.as_deref(),
-        staged_change_set: None,
+        watched: watched.clone(),
+        watching: None,
     };
-    run_worker(way, &label, renderer).await
+    let ended = run_worker(way, &label, renderer).await;
+    if reads {
+        // A read of the records is no run, and none is left.
+        return ended;
+    }
+    left_or(ended, &watched)
+}
+
+/// What a run by the local way came to, where `ended` is what watching it
+/// came to. The run is the worker's, and goes on when `lusid` stops
+/// watching. So whatever ended the watching while the run was in flight is
+/// a run `lusid` left, which it names with why: a terminal UI that was
+/// left, a stream or a log line that could not be passed on, a stream that
+/// was refused. An ending after the worker was seen to end is the run's
+/// own, and so is a start that failed.
+fn left_or(ended: Result<(), AppError>, watched: &Watched) -> Result<(), AppError> {
+    match ended {
+        Err(AppError::Tui(TuiError::Left)) => {
+            Err(AppError::LeftRun(watched.left("the terminal UI was left")))
+        }
+        Err(error) if watched.in_flight() => Err(AppError::LeftRun(
+            watched.left(format!("lusid stopped watching: {error}")),
+        )),
+        ended => ended,
+    }
 }
 
 /// The `local` way in: the worker is a child of this process. It stages the
@@ -1210,13 +1247,22 @@ where
 /// project's secrets where they are, in the project's own directory. It
 /// gives back the change set's file, which it removes. A read of the
 /// records is handed neither the project nor its secrets.
+///
+/// The worker of a run is started to own it ([`Tied::ToItsRun`], and
+/// `--carry-on`): the run goes to its end whatever becomes of this
+/// process, which watches it for as long as it lives ([`leave`]).
 struct LocalWay<'a> {
     job: Job<'a>,
     secrets_dir: &'a Path,
     identity_path: Option<&'a Path>,
 
-    /// The file this run wrote its change set to, which it then removes.
-    staged_change_set: Option<PathBuf>,
+    /// What this process knows of the run it watches: its name, once the
+    /// stream has said it, and its worker's process.
+    watched: Arc<Watched>,
+
+    /// The run is watched from its worker's start until this way is
+    /// dropped. `None` before the start, and for a read of the records.
+    watching: Option<Watching>,
 }
 
 /// Write `bytes` as the file at `path`, which only this user can read.
@@ -1235,9 +1281,10 @@ async fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 impl Way for LocalWay<'_> {
     async fn start(&mut self) -> Result<Worker, AppError> {
         let worker = embedded::resolve_or_extract_for_arch(Arch::get()).await?;
+        let reads = self.job.mode.reads_the_records();
 
         let mut secrets = Vec::new();
-        if !self.job.mode.reads_the_records() {
+        if !reads {
             secrets.push("--secrets-dir".to_owned());
             secrets.push(self.secrets_dir.to_string_lossy().into_owned());
             if let Some(identity_path) = self.identity_path {
@@ -1251,12 +1298,12 @@ impl Way for LocalWay<'_> {
             Some(bytes) => {
                 let path =
                     worker.with_file_name(format!("{}.{CHANGE_SET_FILE}", std::process::id()));
-                let staged = self.staged_change_set.insert(path);
-                if let Err(source) = write_private(staged, &bytes).await {
-                    let path = staged.clone();
+                if let Err(source) = write_private(&path, &bytes).await {
                     return Err(AppError::StageChangeSet { path, source });
                 }
-                Some(staged.to_string_lossy().into_owned())
+                let staged = path.to_string_lossy().into_owned();
+                let _ = self.watched.staged_change_set.set(path);
+                Some(staged)
             }
             None => None,
         };
@@ -1266,14 +1313,40 @@ impl Way for LocalWay<'_> {
             secrets,
             change_set.as_deref(),
         )?;
-        start_here(&command).await
+        let watched = self.watched.clone();
+        let seen_to_end = |worker: Worker| Worker {
+            ended: Box::pin(async move {
+                let ended = worker.ended.await;
+                watched.worker_ended.store(true, Ordering::Relaxed);
+                ended
+            }),
+            ..worker
+        };
+        if reads {
+            return Ok(seen_to_end(start_here(&command, Tied::ToLusid).await?));
+        }
+
+        // Watched from before the worker starts. A signal that comes
+        // before the worker's process is known finds no run in flight,
+        // and ends `lusid` with no line.
+        self.watching = Some(leave::watch(self.watched.clone()));
+        let mut worker = seen_to_end(start_here(&command.carrying_on(), Tied::ToItsRun).await?);
+        if let Some(process) = worker.process {
+            let _ = self.watched.process.set(process);
+        }
+        worker.stdout = Box::pin(NameTap::new(worker.stdout, self.watched.clone()));
+        Ok(worker)
     }
 
     /// Best-effort, and never shadows the run's result.
+    ///
+    /// Where the run was left in flight, the file goes only once the
+    /// worker has read it ([`Watched::change_set_to_remove`]).
     async fn give_back(&mut self) {
-        if let Some(path) = self.staged_change_set.take()
-            && let Err(err) = tokio::fs::remove_file(&path).await
-        {
+        let Some(path) = self.watched.change_set_to_remove() else {
+            return;
+        };
+        if let Err(err) = tokio::fs::remove_file(path).await {
             tracing::warn!(
                 ?err,
                 path = %path.display(),
@@ -1421,7 +1494,22 @@ where
         staged_change_set: None,
         tag: start_tag(),
     };
-    run_worker(way, &label, renderer).await
+    ends_with_its_session(run_worker(way, &label, renderer).await)
+}
+
+/// What a run in a dev VM or over SSH came to, where its worker does not
+/// own it: a terminal UI that the operator left before the run's end ends
+/// the command with no error, and the run ends with the session, at its
+/// worker's next line. `lusid` says nothing of a run that carries on,
+/// since none does.
+///
+/// TODO(cc): drop this once a dev and a remote run outlive their session,
+/// and say which run was left, as [`run_local`] does.
+fn ends_with_its_session(ended: Result<(), AppError>) -> Result<(), AppError> {
+    match ended {
+        Err(AppError::Tui(TuiError::Left)) => Ok(()),
+        ended => ended,
+    }
 }
 
 /// The `remote` way in: the worker runs on the target itself, over SSH. It
@@ -2058,7 +2146,7 @@ where
         )),
         tag: start_tag(),
     };
-    run_worker(way, &label, renderer).await
+    ends_with_its_session(run_worker(way, &label, renderer).await)
 }
 
 /// The `dev` way in, from the point where the machine's VM is up: the
@@ -2433,10 +2521,73 @@ mod tests {
     impl Way for Shell {
         async fn start(&mut self) -> Result<Worker, AppError> {
             let script = vec!["-c".to_owned(), self.0.clone()];
-            start_here(&WorkerCommand::new("sh", script)).await
+            start_here(&WorkerCommand::new("sh", script), Tied::ToLusid).await
         }
 
         async fn give_back(&mut self) {}
+    }
+
+    #[test]
+    fn a_local_run_left_in_flight_exits_6_and_names_the_run_and_a_dev_or_remote_one_ends_as_before()
+    {
+        let broken = || std::io::Error::from(std::io::ErrorKind::BrokenPipe);
+        let watched = Watched::of("web");
+        watched.process.set(4242).unwrap();
+        watched
+            .run
+            .set("20261206-023643-123-apply".parse().unwrap())
+            .unwrap();
+
+        // The terminal UI was left, and the reader of `--json` went away,
+        // each with the run in flight.
+        let left = [
+            AppError::Tui(TuiError::Left),
+            AppError::Tui(TuiError::PassStdout(broken())),
+        ];
+        for watching_ended in left {
+            let ended = left_or(Err(watching_ended), &watched).unwrap_err();
+
+            assert!(matches!(ended, AppError::LeftRun(_)), "{ended:?}");
+            assert_eq!(ended.exit_code(), 6);
+            let said = ended.to_string();
+            assert!(
+                said.contains("left the run 20261206-023643-123-apply of web in flight"),
+                "{said}"
+            );
+        }
+
+        // So did whatever else ended the watching while the run was in
+        // flight, as a stream that was refused: the line says why.
+        let refused = AppError::Tui(TuiError::Stream(StreamError::NoFinalEvent));
+        let ended = left_or(Err(refused), &watched).unwrap_err();
+        assert_eq!(ended.exit_code(), 6, "{ended:?}");
+        let said = ended.to_string();
+        assert!(
+            said.contains("lusid stopped watching: the worker's stream ended with no final event"),
+            "{said}"
+        );
+        assert!(left_or(Ok(()), &watched).is_ok());
+
+        // An ending after the worker was seen to end is the run's own: its
+        // worker's failure, and a stream that could not be passed on then.
+        watched.worker_ended.store(true, Ordering::Relaxed);
+        let failed = AppError::Tui(TuiError::Worker(WorkerFailure::Exited { code: 3 }));
+        let ended = left_or(Err(failed), &watched).unwrap_err();
+        assert_eq!(ended.exit_code(), 3, "{ended:?}");
+        let passed = left_or(Err(AppError::Tui(TuiError::PassStdout(broken()))), &watched);
+        let passed = passed.unwrap_err();
+        assert!(
+            matches!(passed, AppError::Tui(TuiError::PassStdout(_))),
+            "{passed:?}"
+        );
+        assert_eq!(passed.exit_code(), 1);
+
+        // A dev or a remote run that was left ends the command with no
+        // error, and names no run.
+        assert!(ends_with_its_session(Err(AppError::Tui(TuiError::Left))).is_ok());
+        let failed = AppError::Tui(TuiError::Worker(WorkerFailure::Exited { code: 3 }));
+        let ended = ends_with_its_session(Err(failed)).unwrap_err();
+        assert_eq!(ended.exit_code(), 3);
     }
 
     #[tokio::test]

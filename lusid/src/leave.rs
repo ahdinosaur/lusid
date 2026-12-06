@@ -1,0 +1,431 @@
+//! Leaving a run in flight. A run on this machine is its worker's own: it
+//! goes to its end whatever becomes of the `lusid` that started it, which
+//! only watches. So where `lusid` goes before a run it watches has ended,
+//! it says which run it leaves, and exits with a code of its own.
+//!
+//! `lusid` leaves a run three ways: a signal ends it, the operator leaves
+//! the terminal UI, or the program that reads `--json` goes away. Each
+//! ends in a [`LeftRun`].
+//!
+//! Only a run by the local way is one `lusid` leaves so: a run in a dev VM
+//! or over SSH ends when its session does.
+
+use std::{
+    fmt,
+    io::Write,
+    path::PathBuf,
+    pin::Pin,
+    sync::{
+        Arc, Mutex, Once, OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    task::{Context, Poll},
+};
+
+use serde::Deserialize;
+use tokio::{
+    io::{AsyncRead, ReadBuf},
+    signal::unix::{Signal, SignalKind, signal},
+};
+
+use lusid_apply_stdio::RunName;
+
+/// The code `lusid` exits with where it leaves a run in flight. The worker
+/// exits with none of it (`lusid-apply/src/main.rs`), so a caller reads it
+/// as one thing: the run was started, and how it ended is not known here.
+pub(crate) const EXIT_LEFT_RUN: i32 = 6;
+
+/// Whether the terminal UI holds the terminal, so that what is printed as
+/// `lusid` leaves on a signal is printed on the operator's own screen.
+pub(crate) static TERMINAL_TAKEN: AtomicBool = AtomicBool::new(false);
+
+/// A run on this machine that this process watches: what it says of the
+/// run it leaves.
+#[derive(Debug)]
+pub(crate) struct Watched {
+    /// The machine the run is of, by its id in `lusid.toml`.
+    pub machine_id: String,
+
+    /// The run's name, once the worker's stream has said it.
+    pub run: OnceLock<RunName>,
+
+    /// The worker's process, once it is started.
+    pub process: OnceLock<u32>,
+
+    /// The file this process staged the run's change set as. The worker
+    /// reads it before it says its name.
+    pub staged_change_set: OnceLock<PathBuf>,
+
+    /// Whether the worker was seen to end.
+    pub worker_ended: AtomicBool,
+}
+
+impl Watched {
+    pub fn of(machine_id: &str) -> Arc<Self> {
+        Arc::new(Self {
+            machine_id: machine_id.to_owned(),
+            run: OnceLock::new(),
+            process: OnceLock::new(),
+            staged_change_set: OnceLock::new(),
+            worker_ended: AtomicBool::new(false),
+        })
+    }
+
+    /// Whether the run is in flight, as far as this process has seen: its
+    /// worker was started, and was not seen to end. A screen that shows a
+    /// run after its end watches a run that is over.
+    pub fn in_flight(&self) -> bool {
+        self.process.get().is_some() && !self.worker_ended.load(Ordering::Relaxed)
+    }
+
+    /// The staged change set, where the worker no longer reads it: the
+    /// worker has ended, or has said its run's name, which it does after
+    /// it read the file. `None` while a worker that goes on may still read
+    /// it, and for a run with none staged. So `lusid` removes the file as
+    /// it stops watching and takes nothing from a run that goes on. A run
+    /// left before it said its name leaves the file in lusid's cache.
+    pub fn change_set_to_remove(&self) -> Option<&PathBuf> {
+        let read = self.worker_ended.load(Ordering::Relaxed) || self.run.get().is_some();
+        self.staged_change_set.get().filter(|_| read)
+    }
+
+    /// What `lusid` says of this run as it leaves it, for the reason `why`.
+    pub fn left(&self, why: impl Into<String>) -> LeftRun {
+        LeftRun {
+            machine_id: self.machine_id.clone(),
+            run: self.run.get().cloned(),
+            process: self.process.get().copied(),
+            why: why.into(),
+        }
+    }
+}
+
+/// A run `lusid` left in flight: which, why, and how to come back to it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeftRun {
+    machine_id: String,
+
+    /// `None` where `lusid` left before the worker's stream named the run.
+    run: Option<RunName>,
+
+    process: Option<u32>,
+
+    why: String,
+}
+
+impl fmt::Display for LeftRun {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            machine_id,
+            run,
+            process,
+            why,
+        } = self;
+        match run {
+            Some(run) => write!(f, "left the run {run} of {machine_id} in flight ({why})")?,
+            None => write!(
+                f,
+                "left a run of {machine_id} in flight before it said its name ({why})"
+            )?,
+        }
+        match process {
+            Some(process) => write!(
+                f,
+                ": it goes on with nobody watching, as process {process}, and a signal to that process stops it"
+            )?,
+            None => write!(f, ": it goes on with nobody watching")?,
+        }
+        match run {
+            Some(run) => write!(f, ". `lusid runs {machine_id} {run}` shows it."),
+            None => write!(f, ". `lusid runs {machine_id}` lists it."),
+        }
+    }
+}
+
+impl std::error::Error for LeftRun {}
+
+/// The runs this process watches now, each under the number it was given.
+static WATCHING: Mutex<Vec<(u64, Arc<Watched>)>> = Mutex::new(Vec::new());
+
+/// A run that is watched until this is dropped.
+#[derive(Debug)]
+pub(crate) struct Watching {
+    number: u64,
+}
+
+impl Drop for Watching {
+    fn drop(&mut self) {
+        if let Ok(mut watching) = WATCHING.lock() {
+            watching.retain(|(number, _)| *number != self.number);
+        }
+    }
+}
+
+/// Watch `run` until what this returns is dropped: a signal that ends
+/// `lusid` meanwhile has it say that it leaves the run.
+///
+/// The first call has this process take the signals a terminal and a
+/// service manager end a program with, for the rest of its life. From then
+/// on one that comes while no watched run is in flight ends `lusid` with
+/// 128 plus the signal's number, where the signal itself ended it before.
+/// A command that starts no worker on this machine never gets here, and
+/// keeps the system's own way with them.
+pub(crate) fn watch(run: Arc<Watched>) -> Watching {
+    static TAKEN: Once = Once::new();
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    // The listeners are made here, at the call, so that a signal which
+    // comes before the task is first polled is kept for it.
+    TAKEN.call_once(|| {
+        let listen = |kind: SignalKind| {
+            signal(kind).inspect_err(|error| {
+                tracing::warn!(%error, "a signal cannot be listened for: one that ends lusid will not say which run it leaves");
+            })
+        };
+        if let (Ok(interrupt), Ok(hangup), Ok(terminate)) = (
+            listen(SignalKind::interrupt()),
+            listen(SignalKind::hangup()),
+            listen(SignalKind::terminate()),
+        ) {
+            tokio::spawn(leave_on_a_signal(interrupt, hangup, terminate));
+        }
+    });
+    let number = NEXT.fetch_add(1, Ordering::Relaxed);
+    if let Ok(mut watching) = WATCHING.lock() {
+        watching.push((number, run));
+    }
+    Watching { number }
+}
+
+/// Wait for a signal that ends `lusid`, and end it: say which runs it
+/// leaves in flight and exit with [`EXIT_LEFT_RUN`], or with none in
+/// flight exit as the signal's own ending would read.
+async fn leave_on_a_signal(mut interrupt: Signal, mut hangup: Signal, mut terminate: Signal) {
+    // unbiased: the first signal ends the process, whichever it is.
+    let (name, number) = tokio::select! {
+        _ = interrupt.recv() => ("SIGINT", SignalKind::interrupt().as_raw_value()),
+        _ = hangup.recv() => ("SIGHUP", SignalKind::hangup().as_raw_value()),
+        _ = terminate.recv() => ("SIGTERM", SignalKind::terminate().as_raw_value()),
+    };
+
+    let watched: Vec<Arc<Watched>> = match WATCHING.lock() {
+        Ok(watching) => watching.iter().map(|(_, run)| run.clone()).collect(),
+        Err(_) => Vec::new(),
+    };
+    if TERMINAL_TAKEN.load(Ordering::Relaxed) {
+        // The terminal may be gone, as after a hangup.
+        let _ = ratatui::try_restore();
+    }
+    let mut left_a_run = false;
+    for run in watched {
+        if let Some(staged) = run.change_set_to_remove() {
+            let _ = std::fs::remove_file(staged);
+        }
+        if !run.in_flight() {
+            continue;
+        }
+        left_a_run = true;
+        // Written straight to stderr, and a stderr that is gone is no
+        // failure: a hangup comes from a terminal that has closed, and the
+        // log reports a line it cannot write in a way that panics there.
+        let left = run.left(format!("lusid was ended by {name}"));
+        let _ = writeln!(std::io::stderr(), "{left}");
+    }
+    std::process::exit(if left_a_run {
+        EXIT_LEFT_RUN
+    } else {
+        128 + number
+    });
+}
+
+/// A worker's stdout, read through to whoever renders it, with the run's
+/// name read off its second line on the way: the line of
+/// `AppUpdate::RunStarted`. Every byte is passed on as it came.
+pub(crate) struct NameTap<R> {
+    inner: R,
+    watched: Arc<Watched>,
+
+    /// The stream's bytes as far as its second newline, and `None` once
+    /// that line was read, or the stream holds no such line.
+    head: Option<Vec<u8>>,
+}
+
+impl<R> NameTap<R> {
+    pub fn new(inner: R, watched: Arc<Watched>) -> Self {
+        Self {
+            inner,
+            watched,
+            head: Some(Vec::new()),
+        }
+    }
+}
+
+/// The second line of a stream, read for the run's name alone.
+#[derive(Deserialize)]
+struct SecondLine {
+    event: Said,
+}
+
+#[derive(Deserialize)]
+enum Said {
+    RunStarted { run: RunName },
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for NameTap<R> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let polled = Pin::new(&mut self.inner).poll_read(cx, buf);
+        let this = &mut *self;
+        if let (Poll::Ready(Ok(())), Some(head)) = (&polled, &mut this.head) {
+            let read = &buf.filled()[before..];
+            head.extend_from_slice(read);
+            let mut lines = head.split_inclusive(|byte| *byte == b'\n');
+            let second = lines.nth(1).filter(|line| line.ends_with(b"\n"));
+            if let Some(second) = second {
+                // A stream whose second line is another event names no
+                // run: its record could not be begun.
+                if let Ok(SecondLine {
+                    event: Said::RunStarted { run },
+                }) = serde_json::from_slice(second)
+                {
+                    let _ = this.watched.run.set(run);
+                }
+                this.head = None;
+            } else if read.is_empty() {
+                // The stream ended before its second line.
+                this.head = None;
+            }
+        }
+        polled
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::AsyncReadExt;
+
+    use super::*;
+
+    const RUN: &str = "20261206-023643-123-apply";
+
+    fn stream() -> String {
+        format!(
+            "{{\"seq\":0,\"at\":\"2026-12-06T02:36:43.123Z\",\"event\":{{\"StreamVersion\":{{\"version\":17}}}}}}\n\
+             {{\"seq\":1,\"at\":\"2026-12-06T02:36:43.124Z\",\"event\":{{\"RunStarted\":{{\"run\":\"{RUN}\",\"kind\":\"Apply\",\"plan\":\"plans/web.lusid\",\"selection\":[],\"change_set\":null}}}}}}\n\
+             {{\"seq\":2,\"at\":\"2026-12-06T02:36:44.001Z\",\"event\":{{\"RunEnded\":{{\"Succeeded\":{{\"had_changes\":true}}}}}}}}\n"
+        )
+    }
+
+    /// Read `stream` through a tap a few bytes at a time, and return what
+    /// came through and the name the tap read.
+    async fn tapped(stream: &str) -> (String, Option<RunName>) {
+        let watched = Watched::of("web");
+        let mut tap = NameTap::new(stream.as_bytes(), watched.clone());
+        let mut through = Vec::new();
+        let mut chunk = [0; 7];
+        loop {
+            let read = tap.read(&mut chunk).await.unwrap();
+            if read == 0 {
+                break;
+            }
+            through.extend_from_slice(&chunk[..read]);
+        }
+        (
+            String::from_utf8(through).unwrap(),
+            watched.run.get().cloned(),
+        )
+    }
+
+    #[tokio::test]
+    async fn the_run_s_name_is_read_off_the_stream_s_second_line_and_every_byte_is_passed_on() {
+        let stream = stream();
+
+        let (through, run) = tapped(&stream).await;
+
+        assert_eq!(through, stream);
+        assert_eq!(run, Some(RUN.parse().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn a_stream_whose_second_line_names_no_run_gives_no_name() {
+        // The stream of a run whose record could not be begun, a stream
+        // cut in its second line, and one of one line.
+        let no_record = "{\"seq\":0,\"at\":\"2026-12-06T02:36:43.123Z\",\"event\":{\"StreamVersion\":{\"version\":17}}}\n{\"seq\":1,\"at\":\"2026-12-06T02:36:43.124Z\",\"event\":{\"RunEnded\":{\"Aborted\":{\"resource_epoch\":0}}}}\n";
+        let whole = stream();
+        let cut = &whole[..whole.len() / 2];
+        let one_line = whole.lines().next().unwrap();
+
+        for stream in [no_record, cut, one_line, ""] {
+            let (through, run) = tapped(stream).await;
+
+            assert_eq!(through, stream);
+            assert_eq!(run, None, "{stream}");
+        }
+    }
+
+    #[test]
+    fn a_staged_change_set_goes_only_once_the_worker_has_read_it_or_has_ended() {
+        let staged = PathBuf::from("/cache/1.change-set.json");
+        let watching = || {
+            let watched = Watched::of("web");
+            watched.staged_change_set.set(staged.clone()).unwrap();
+            watched
+        };
+
+        // A worker that goes on and has not said its name may still read
+        // the file.
+        assert_eq!(watching().change_set_to_remove(), None);
+
+        let named = watching();
+        named.run.set(RUN.parse().unwrap()).unwrap();
+        assert_eq!(named.change_set_to_remove(), Some(&staged));
+
+        let ended = watching();
+        ended.worker_ended.store(true, Ordering::Relaxed);
+        assert_eq!(ended.change_set_to_remove(), Some(&staged));
+
+        // A run with none staged has none to remove.
+        let none_staged = Watched::of("web");
+        none_staged.worker_ended.store(true, Ordering::Relaxed);
+        assert_eq!(none_staged.change_set_to_remove(), None);
+    }
+
+    #[test]
+    fn a_run_is_in_flight_from_its_worker_s_start_until_the_worker_is_seen_to_end() {
+        let watched = Watched::of("web");
+        assert!(!watched.in_flight(), "no worker is started yet");
+
+        watched.process.set(4242).unwrap();
+        assert!(watched.in_flight());
+
+        watched.worker_ended.store(true, Ordering::Relaxed);
+        assert!(!watched.in_flight(), "the worker was seen to end");
+    }
+
+    #[test]
+    fn a_left_run_is_said_by_its_name_its_machine_and_its_worker_s_process() {
+        let watched = Watched::of("web");
+        let unnamed = watched.left("lusid was ended by SIGINT");
+        watched.run.set(RUN.parse().unwrap()).unwrap();
+        watched.process.set(4242).unwrap();
+        let named = watched.left("the terminal UI was left");
+
+        assert_eq!(
+            named.to_string(),
+            format!(
+                "left the run {RUN} of web in flight (the terminal UI was left): it goes on with \
+                 nobody watching, as process 4242, and a signal to that process stops it. `lusid \
+                 runs web {RUN}` shows it."
+            )
+        );
+        assert_eq!(
+            unnamed.to_string(),
+            "left a run of web in flight before it said its name (lusid was ended by SIGINT): it \
+             goes on with nobody watching. `lusid runs web` lists it."
+        );
+    }
+}

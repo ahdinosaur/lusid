@@ -1,10 +1,17 @@
 //! The record of a run: every line of its stream, kept on the machine the
 //! run is on, in a file only the user the worker runs as can read. See the
 //! crate README, "The record".
+//!
+//! A run holds a lock on its record for as long as its process lives, which
+//! is what says a run is in flight ([`in_flight`]): a run that was killed
+//! holds none, with no mark left to clear. The lock is `flock`'s, which is
+//! the open file's and not the process's, so two runs of one test process
+//! hold two.
 
 use std::{
+    fs::TryLockError,
     io,
-    os::unix::fs::MetadataExt,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
 
@@ -29,6 +36,11 @@ pub const RECORDS_KEPT: usize = 100;
 /// What a record's file name ends in, after the run's name: the file holds
 /// one JSON object a line.
 const RECORD_SUFFIX: &str = ".jsonl";
+
+/// The file in the records' directory whose lock a run holds while it
+/// begins, and a listing while it reads which runs are in flight. It holds
+/// nothing. Its name is no record's, so nothing drops it.
+const BEGIN_LOCK: &str = "begin.lock";
 
 /// The directory the records of this machine's runs are kept in, as the
 /// user the worker runs as.
@@ -105,6 +117,55 @@ pub enum RecordError {
         path: PathBuf,
     },
 
+    /// The lock a run begins under cannot be made or taken in the
+    /// directory, so the run does not begin: it could not hold the count
+    /// kept, nor tell whether an apply is in flight.
+    #[error("the lock a run begins under, {}, cannot be taken: {source}", path.display())]
+    BeginLock {
+        /// The lock's file.
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+
+    /// Whether an apply is in flight cannot be read, so an apply does not
+    /// begin: the record of an earlier one cannot be opened, or its lock
+    /// cannot be tried.
+    #[error("whether the run of the record {} is in flight cannot be read: {source}", path.display())]
+    InFlightUnread {
+        /// The record's file.
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+
+    /// An apply is in flight on this machine, as this user, and two
+    /// applies do not run at once. The apply that was to begin does not,
+    /// and keeps no record. Wait for `run` to end, or stop it with a
+    /// signal to its worker's process.
+    #[error(
+        "the apply {run} is in flight on this machine as this user, whose record is {}, and two applies do not run at once: wait for it to end, or stop it with a signal to its worker's process",
+        path.display()
+    )]
+    ApplyInFlight {
+        /// The apply in flight.
+        run: RunName,
+        /// Its record.
+        path: PathBuf,
+    },
+
+    /// The run's own file was created, and its lock cannot be taken: the
+    /// file system refuses a lock, or something else holds one on a file
+    /// this run has just made. The run does not begin, and the file is
+    /// taken away again.
+    #[error("the record of this run, {}, cannot be locked: {source}", path.display())]
+    Lock {
+        /// The record's file.
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+
     /// A line cannot be written to the run's record, mid-run: the disk
     /// filled up, or went away. The run ends there.
     #[error("the record of this run, {}, cannot be written: {source}", path.display())]
@@ -153,14 +214,24 @@ impl Record {
     ///
     /// - `dir` is made where it is not there, for this user alone, and
     ///   refused where it is there and is not this user's alone.
+    /// - One run begins at a time: the rest is done under the lock of
+    ///   [`BEGIN_LOCK`], so the count kept is exact, and no reader that
+    ///   takes the lock sees a record its run does not yet hold.
+    /// - An apply does not begin while an apply is in flight
+    ///   ([`RecordError::ApplyInFlight`]). A preview and a parse begin
+    ///   beside one, and an apply beside them.
     /// - The name is the first that sorts after every record in `dir` and
     ///   that no other run has taken ([`RunName::after`]). The file is
     ///   created under it, and never opened where one is there. Where no
     ///   name sorts after a record's, the run does not begin.
+    /// - The run takes the lock on its record, and holds it until the
+    ///   record is dropped: for a worker, until its process ends.
     /// - Then the oldest records of `kind` are dropped, so that `keep` of
-    ///   them are left, this one among them. Where one cannot be dropped
-    ///   the run does not begin, and its own file is taken away again: a
-    ///   run that reads nothing of the plan leaves no empty record.
+    ///   them are left, this one among them, and beside them every older
+    ///   one whose run is in flight: no run in flight loses its record.
+    ///   Where one cannot be dropped the run does not begin, and its own
+    ///   file is taken away again: a run that reads nothing of the plan
+    ///   leaves no empty record.
     pub(crate) async fn begin(
         dir: &Path,
         kind: RunKind,
@@ -168,7 +239,25 @@ impl Record {
         keep: usize,
     ) -> Result<(RunName, Record), RecordError> {
         make_private_dir(dir).await?;
+        let _beginning = begin_lock(dir).await?;
         let kept = kept_in(dir).await?;
+        let of_kind: Vec<&RunName> = kept.iter().filter(|kept| kept.kind() == kind).collect();
+
+        if kind == RunKind::Apply {
+            for apply in of_kind.iter().rev() {
+                let path = record_path(dir, apply);
+                match in_flight(&path) {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        return Err(RecordError::ApplyInFlight {
+                            run: (*apply).clone(),
+                            path,
+                        });
+                    }
+                    Err(source) => return Err(RecordError::InFlightUnread { path, source }),
+                }
+            }
+        }
 
         let no_name = |no_later: NoLaterName| RecordError::NoName {
             path: record_path(dir, &no_later.newest),
@@ -184,23 +273,47 @@ impl Record {
                 .await;
             match created {
                 Ok(file) => break (path, file),
-                // A run that began in the same instant took the name.
+                // A file stands under the name that is listed as no
+                // record of this directory's: one made since the listing.
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                     name = name.later(kind).map_err(no_name)?;
                 }
                 Err(source) => return Err(RecordError::Create { path, source }),
             }
         };
+        // The record is this run's from here to the end of its process.
+        // Nothing else has opened a file made under the begin lock, so the
+        // lock is free.
+        let file = file.into_std().await;
+        if let Err(refused) = file.try_lock() {
+            let source = match refused {
+                TryLockError::WouldBlock => io::ErrorKind::WouldBlock.into(),
+                TryLockError::Error(source) => source,
+            };
+            let _ = tokio::fs::remove_file(&record).await;
+            return Err(RecordError::Lock {
+                path: record,
+                source,
+            });
+        }
+        let file = File::from_std(file);
         info!(run = %name, record = %record.display(), "keeping the run's record");
 
-        let of_kind: Vec<&RunName> = kept.iter().filter(|kept| kept.kind() == kind).collect();
         // One more than those listed is kept now: this run's own.
         let beyond = (of_kind.len() + 1).saturating_sub(keep).min(of_kind.len());
         for oldest in &of_kind[..beyond] {
             let path = record_path(dir, oldest);
-            match tokio::fs::remove_file(&path).await {
+            let dropped = match in_flight(&path) {
+                Ok(true) => {
+                    debug!(run = %oldest, "kept the record of an older run, which is in flight");
+                    continue;
+                }
+                Ok(false) => tokio::fs::remove_file(&path).await,
+                Err(source) => Err(source),
+            };
+            match dropped {
                 Ok(()) => debug!(run = %oldest, "dropped the record of an older run"),
-                // Another run that began meanwhile dropped it.
+                // It was taken away by hand meanwhile.
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(source) => {
                     // The refusal is the drop's, whatever becomes of this.
@@ -243,6 +356,77 @@ impl Record {
             }
         })
     }
+}
+
+/// Whether the run of the record at `path` is in flight: its worker holds
+/// the record's lock, which it does from the record's first moment under
+/// its name, less the instant [`Record::begin`] takes it in, to the end of
+/// its process. A caller that must not meet that instant holds the
+/// listing's lock ([`listing_lock`]).
+///
+/// So `false` is a run that is over: it ended, or was killed. A record
+/// that is not there is no run in flight.
+///
+/// Three system calls, none of which waits.
+pub(crate) fn in_flight(path: &Path) -> io::Result<bool> {
+    let record = match std::fs::File::open(path) {
+        Ok(record) => record,
+        Err(source) if source.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(source) => return Err(source),
+    };
+    // A shared lock is refused only where the run holds its own, and is
+    // given back as `record` closes.
+    match record.try_lock_shared() {
+        Ok(()) => Ok(false),
+        Err(TryLockError::WouldBlock) => Ok(true),
+        Err(TryLockError::Error(source)) => Err(source),
+    }
+}
+
+/// Take the begin lock of the records' directory `dir` as `shared` says,
+/// waiting for whoever holds it against that: a run's begin, which is a few
+/// system calls. It is held until what this returns is dropped. The lock's
+/// file is made where there is none.
+async fn lock_of_begins(dir: &Path, shared: bool) -> Result<std::fs::File, RecordError> {
+    let path = dir.join(BEGIN_LOCK);
+    let take = {
+        let path = path.clone();
+        move || -> io::Result<std::fs::File> {
+            let lock = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .open(&path)?;
+            if shared {
+                lock.lock_shared()?;
+            } else {
+                lock.lock()?;
+            }
+            Ok(lock)
+        }
+    };
+    // The lock may wait on another run's begin, so it is taken off the
+    // runtime's own threads.
+    let taken = tokio::task::spawn_blocking(take)
+        .await
+        .unwrap_or_else(|join| Err(io::Error::other(join)));
+    taken.map_err(|source| RecordError::BeginLock { path, source })
+}
+
+/// The lock a run begins under: no other run begins, and no listing reads,
+/// until what this returns is dropped.
+async fn begin_lock(dir: &Path) -> Result<std::fs::File, RecordError> {
+    lock_of_begins(dir, false).await
+}
+
+/// The lock a listing reads under which runs are in flight: any number
+/// read at once, and no run begins until what this returns is dropped. So
+/// every record the listing finds is its run's from its first moment. It
+/// makes the lock's file in `dir` where no run has yet, and nothing else.
+pub(crate) async fn listing_lock(dir: &Path) -> Result<std::fs::File, RecordError> {
+    lock_of_begins(dir, true).await
 }
 
 /// Make `dir`, and what is missing above it, for this user alone, and hold
@@ -319,11 +503,13 @@ mod tests {
         text.parse().expect("the test's time is one")
     }
 
-    /// The names of the files in `dir`, in order.
+    /// The names of the files in `dir`, in order, but the begin lock,
+    /// which the first run to begin there leaves.
     fn files_in(dir: &Path) -> Vec<String> {
         let mut names: Vec<String> = std::fs::read_dir(dir)
             .expect("read the records' directory")
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name != BEGIN_LOCK)
             .collect();
         names.sort();
         names
@@ -382,6 +568,90 @@ mod tests {
                 "notes.txt".to_owned(),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn a_run_that_begins_with_the_bound_at_one_leaves_the_record_of_a_run_in_flight() {
+        let scratch = TempDir::new().unwrap();
+        let dir = scratch.path().join("runs");
+        let now = at("2026-12-06T02:36:43Z");
+        // A run in flight holds its record, as a worker does to the end
+        // of its process.
+        let (held, in_flight_run) = Record::begin(&dir, RunKind::Preview, now, 1).await.unwrap();
+        assert!(in_flight(&record_path(&dir, &held)).unwrap());
+
+        let (second, _) = Record::begin(&dir, RunKind::Preview, now, 1).await.unwrap();
+
+        // The held run's record is beyond the one kept, and is left.
+        assert_eq!(
+            files_in(&dir),
+            [format!("{held}.jsonl"), format!("{second}.jsonl")]
+        );
+
+        // Once the run is over its record is one more beyond the count.
+        drop(in_flight_run);
+        assert!(!in_flight(&record_path(&dir, &held)).unwrap());
+        let (third, _) = Record::begin(&dir, RunKind::Preview, now, 1).await.unwrap();
+
+        assert_eq!(files_in(&dir), [format!("{third}.jsonl")]);
+    }
+
+    #[tokio::test]
+    async fn an_apply_does_not_begin_while_an_apply_is_in_flight_and_a_preview_and_a_parse_do() {
+        let scratch = TempDir::new().unwrap();
+        let dir = scratch.path().join("runs");
+        let now = at("2026-12-06T02:36:43Z");
+        let (first, in_flight_run) = Record::begin(&dir, RunKind::Apply, now, 10).await.unwrap();
+        let first_record = record_path(&dir, &first);
+
+        let refusal = Record::begin(&dir, RunKind::Apply, now, 10)
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(
+                &refusal,
+                RecordError::ApplyInFlight { run, path } if run == &first && path == &first_record
+            ),
+            "{refusal:?}"
+        );
+        assert!(
+            refusal.to_string().contains(&first.to_string()),
+            "{refusal}"
+        );
+        // The apply that was refused left no record.
+        assert_eq!(files_in(&dir), [format!("{first}.jsonl")]);
+
+        // A preview and a parse begin beside the apply.
+        let (preview, _) = Record::begin(&dir, RunKind::Preview, now, 10)
+            .await
+            .unwrap();
+        let (parse, _) = Record::begin(&dir, RunKind::Parse, now, 10).await.unwrap();
+
+        // Once the first is over, an apply begins.
+        drop(in_flight_run);
+        let (second, _) = Record::begin(&dir, RunKind::Apply, now, 10).await.unwrap();
+
+        assert_eq!(
+            files_in(&dir),
+            [
+                format!("{first}.jsonl"),
+                format!("{preview}.jsonl"),
+                format!("{parse}.jsonl"),
+                format!("{second}.jsonl"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_record_no_worker_holds_is_a_run_that_is_over_and_so_is_one_that_is_not_there() {
+        let scratch = TempDir::new().unwrap();
+        // A record a killed run left: a file, with no lock on it.
+        let left = scratch.path().join("20261206-023643-000-apply.jsonl");
+        std::fs::write(&left, "").unwrap();
+
+        assert!(!in_flight(&left).unwrap());
+        assert!(!in_flight(&scratch.path().join("20261206-023643-001-apply.jsonl")).unwrap());
     }
 
     #[tokio::test]
