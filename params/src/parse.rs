@@ -134,6 +134,12 @@ pub enum ParseError {
     /// Unit name "{value}" ends in no unit type's suffix, as ".service" or ".timer": write the unit's whole name, as "{value}.service" for a service
     UnitNameWithoutType { value: String },
 
+    /// Unit name "{value}" holds {character:?}, which no unit's name holds: before its type's suffix stand only ASCII letters, digits and ":", "-", "_", ".", "\" and "@"
+    UnitNameCharacter { value: String, character: char },
+
+    /// Unit name "{value}" names no unit: a unit's name is one or more characters, then its type's suffix
+    UnitNameEmpty { value: String },
+
     /// Failed to parse list at index {index}: {error}
     ListItem {
         index: usize,
@@ -182,6 +188,8 @@ impl ParseError {
             | Self::TargetPathNotAbsolute { .. }
             | Self::TargetPathNotOneSpelling { .. }
             | Self::UnitNameWithoutType { .. }
+            | Self::UnitNameCharacter { .. }
+            | Self::UnitNameEmpty { .. }
             | Self::MissingField { .. }
             | Self::UnknownField { .. }
             | Self::UnknownDiscriminator { .. }

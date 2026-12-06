@@ -231,16 +231,8 @@ impl ResourceType for Systemd {
         // from an active login session. A future apply over SSH without a tty
         // session may need `loginctl enable-linger` on the target account, or an
         // explicit `XDG_RUNTIME_DIR=/run/user/<uid>` in the apply environment.
-        let mut cmd = Command::new("systemctl");
-        if resource.user {
-            cmd.arg("--user");
-        }
-        let output = cmd
-            .args([
-                "show",
-                "--property=LoadState,ActiveState,UnitFileState",
-                &resource.name,
-            ])
+        let output = Command::new("systemctl")
+            .args(probe_args(resource))
             .run()
             .await?;
         let output = String::from_utf8_lossy(&output);
@@ -344,6 +336,23 @@ impl ResourceType for Systemd {
     }
 }
 
+/// The arguments `systemctl` is handed for a unit's probe. `--` stands before
+/// the unit's name, so a name that starts with `-`, as the root mount's
+/// `-.mount`, is read as a name and never as an option.
+fn probe_args(resource: &SystemdResource) -> Vec<&str> {
+    let mut args = Vec::new();
+    if resource.user {
+        args.push("--user");
+    }
+    args.extend([
+        "show",
+        "--property=LoadState,ActiveState,UnitFileState",
+        "--",
+        &resource.name,
+    ]);
+    args
+}
+
 /// Map systemd's `ActiveState` string to a boolean "is running" view.
 ///
 /// Transitional states (`activating`, `reloading`) are treated as `active` to avoid
@@ -431,6 +440,31 @@ mod key_tests {
             agreement(unit(Some(true), Some(true)), unit(Some(true), Some(false))),
             [format!("{key} differs")]
         );
+    }
+}
+
+#[cfg(test)]
+mod probe_tests {
+    use super::*;
+
+    /// A name that starts with `-`, as the root mount's `-.mount`, is read
+    /// by `systemctl` as an option unless `--` stands before it.
+    #[test]
+    fn the_probe_hands_systemctl_its_unit_s_name_after_a_double_dash() {
+        let unit = |user| SystemdResource {
+            name: "-.mount".into(),
+            enabled: true,
+            active: true,
+            user,
+        };
+        let show = [
+            "show",
+            "--property=LoadState,ActiveState,UnitFileState",
+            "--",
+            "-.mount",
+        ];
+        assert_eq!(probe_args(&unit(false)), show);
+        assert_eq!(probe_args(&unit(true)), [&["--user"][..], &show].concat());
     }
 }
 

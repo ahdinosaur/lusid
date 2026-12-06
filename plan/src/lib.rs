@@ -964,7 +964,8 @@ setup: (params, system) =>
     /// A unit is named whole, in an item and in an operation, so one unit
     /// has one name in every plan.
     #[tokio::test]
-    async fn a_unit_name_with_no_unit_type_is_a_plan_error_at_the_name_s_place() {
+    async fn a_unit_name_with_no_unit_type_or_a_stray_character_is_a_plan_error_at_the_name_s_place()
+     {
         let item = |name: &str| {
             format!(
                 r#"name: "scratch"
@@ -1015,6 +1016,28 @@ setup: (params, system) =>
             planned(&[("plan.lusid", &source)], None)
                 .await
                 .expect("a unit's whole name passes");
+        }
+
+        // `systemctl` reads each of these as a pattern or as another name,
+        // so each is refused where it is written.
+        for (name, told) in [
+            ("ss*.service", "'*'"),
+            ("ss?.service", "'?'"),
+            ("ss[h].service", "'['"),
+            ("a b.service", "' '"),
+            ("/home.mount", "'/'"),
+            ("/home", "'/'"),
+            (".service", "names no unit"),
+        ] {
+            for source in [item(name), operation(name)] {
+                let error = planned(&[("plan.lusid", &source)], None)
+                    .await
+                    .expect_err("no unit's name holds it");
+
+                let span = error.span().expect("the error is placed in the plan file");
+                assert_eq!(&source[span.range()], format!("\"{name}\""));
+                assert!(error.to_string().contains(told), "{error}");
+            }
         }
     }
 

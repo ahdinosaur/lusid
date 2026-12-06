@@ -628,7 +628,11 @@ Enable / start / stop a systemd unit.
 `name` ends in one of the eleven unit type suffixes of systemd.unit(5): `.service`, `.socket`, `.device`, `.mount`, `.automount`, `.swap`, `.target`, `.path`, `.timer`, `.slice` or `.scope`. A name that ends in none is an error at the name's place. For a short name such as `nginx`, the error names the service `systemctl` would read it as: `nginx.service`. Lusid appends nothing.
 
 - `systemctl` completes a short name with a suffix that depends on the command, so `nginx` is a second spelling of a unit. Refused, it cannot become a second [key](#keys) for one unit.
-- The rule goes by the suffix alone. What stands before it is systemd's to refuse.
+- What stands before the suffix is one or more of the ASCII letters, the digits, `:`, `-`, `_`, `.`, `\` and `@`: the characters systemd.unit(5) gives a unit's name, the `@` of a template and its instance among them. A name with nothing before its suffix, as `.service`, or with any other character there, is an error at the name's place. The error names the character, or says that the name names no unit, and gives no name to write in its place: lusid does not guess the unit, and escapes and rewrites nothing.
+- `systemctl` reads `ss*.service` as a pattern, so it would probe `ssh.service`, and it rewrites `a b.service` and `/home.mount` to other names. Each would be a second spelling of a unit, so each is refused.
+- A name with no suffix and a character no unit's name holds, as `/home`, is told of its character.
+- Where an `@` stands and how long a name is are left to `systemctl`, which refuses a name that starts with `@` and one that is too long, and takes `a@b@c.service` as written.
+- Lusid hands `systemctl` the name after `--`, so a name that starts with `-`, as the root mount's `-.mount`, is read as a name.
 - The same rule holds the `name` of [`@operation/systemd`](./operations.md#operationsystemd).
 
 ---

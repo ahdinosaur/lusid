@@ -45,7 +45,7 @@ See the resource counterpart's docs for the shape; the operation form mirrors it
     user: false         # optional; --user if true
 ```
 
-`name` is the unit's whole name, with its type's suffix, as a [`@resource/systemd`](./resources.md#a-units-whole-name) item's is. A name with none, as `nginx`, is a plan error at the name's place.
+`name` is the unit's whole name, with its type's suffix, as a [`@resource/systemd`](./resources.md#a-units-whole-name) item's is. A name with none, as `nginx`, is a plan error at the name's place, and so is a name with nothing before its suffix, as `.service`, or with a character before it that no unit's name holds, as `ss*.service`. [A unit's whole name](./resources.md#a-units-whole-name) gives the characters.
 
 ## `@operation/podman`
 

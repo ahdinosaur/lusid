@@ -53,17 +53,48 @@ const UNIT_TYPES: [&str; 11] = [
     ".scope",
 ];
 
-/// Parse a unit's name, which must be its whole name: one that ends in a
-/// unit type's suffix, as `nginx.service`.
+/// Whether a character may stand in a unit's name before its type's suffix:
+/// the seven kinds systemd.unit(5) gives a unit name prefix, and the `@` of a
+/// template and its instance.
+fn is_unit_name_character(character: char) -> bool {
+    character.is_ascii_alphanumeric() || matches!(character, ':' | '-' | '_' | '.' | '\\' | '@')
+}
+
+/// Parse a unit's name, which must be its whole name: one or more of a unit
+/// name's characters, then a unit type's suffix, as `nginx.service`.
 ///
 /// `systemctl` completes a name with no suffix, with one that depends on the
 /// command, so `nginx` is a second spelling of a unit and is refused, never
-/// completed. The rule goes by the suffix alone: what stands before it is
-/// systemd's to refuse.
+/// completed. It reads `*`, `?` and `[` as a pattern and escapes or rewrites
+/// some other characters, so a name that holds one could be a second
+/// spelling too, and is refused. Nothing is escaped or rewritten here. Where
+/// an `@` stands and how long a name is are left to `systemctl`.
 pub fn parse_unit_name(value: Spanned<Value>) -> Result<String, Spanned<ParseError>> {
     let span = value.span();
     let name = parse_string(value)?;
-    if !UNIT_TYPES.iter().any(|suffix| name.ends_with(suffix)) {
+    let suffix = UNIT_TYPES.iter().find(|suffix| name.ends_with(*suffix));
+    let before = match suffix {
+        Some(suffix) => &name[..name.len() - suffix.len()],
+        None => name.as_str(),
+    };
+    // A name with a stray character is told of it first, since the name it
+    // would be told to write with `.service` would be no unit's either.
+    if let Some(character) = before.chars().find(|c| !is_unit_name_character(*c)) {
+        return Err(Spanned::new(
+            ParseError::UnitNameCharacter {
+                value: name,
+                character,
+            },
+            span,
+        ));
+    }
+    if before.is_empty() {
+        return Err(Spanned::new(
+            ParseError::UnitNameEmpty { value: name },
+            span,
+        ));
+    }
+    if suffix.is_none() {
         return Err(Spanned::new(
             ParseError::UnitNameWithoutType { value: name },
             span,
@@ -94,6 +125,35 @@ impl ParseParams for SystemdOperation {
             "reload" => SystemdOperation::Reload { name, user },
             _ => unreachable!(),
         })
+    }
+}
+
+impl SystemdOperation {
+    fn parts(&self) -> (&'static str, &str, bool) {
+        match self {
+            SystemdOperation::Enable { name, user } => ("enable", name, *user),
+            SystemdOperation::Disable { name, user } => ("disable", name, *user),
+            SystemdOperation::Start { name, user } => ("start", name, *user),
+            SystemdOperation::Stop { name, user } => ("stop", name, *user),
+            SystemdOperation::Restart { name, user } => ("restart", name, *user),
+            SystemdOperation::Reload { name, user } => ("reload", name, *user),
+        }
+    }
+
+    /// The arguments `systemctl` is handed for this operation. `--` stands
+    /// before the unit's name, so a name that starts with `-`, as the root
+    /// mount's `-.mount`, is read as a name and never as an option.
+    fn systemctl_args(&self) -> Vec<&str> {
+        let (verb, name, user) = self.parts();
+        let mut args = Vec::new();
+        if user {
+            args.push("--user");
+        }
+        // `--no-ask-password` is kept for both buses: on the system bus it prevents
+        // sudo/polkit from blocking on a tty prompt; on the user bus it's a no-op
+        // because the per-user systemd instance never asks for a password.
+        args.extend(["--no-ask-password", verb, "--", name]);
+        args
     }
 }
 
@@ -137,26 +197,11 @@ impl OperationType for Systemd {
         _ctx: &mut Context,
         operation: &Self::Operation,
     ) -> Result<(Self::ApplyOutput, Self::ApplyStdout, Self::ApplyStderr), Self::ApplyError> {
-        let (verb, name, user) = match operation {
-            SystemdOperation::Enable { name, user } => ("enable", name, *user),
-            SystemdOperation::Disable { name, user } => ("disable", name, *user),
-            SystemdOperation::Start { name, user } => ("start", name, *user),
-            SystemdOperation::Stop { name, user } => ("stop", name, *user),
-            SystemdOperation::Restart { name, user } => ("restart", name, *user),
-            SystemdOperation::Reload { name, user } => ("reload", name, *user),
-        };
+        let (verb, name, user) = operation.parts();
         info!(user, "[systemd] {verb}: {name}");
 
         let mut cmd = Command::new("systemctl");
-
-        if user {
-            cmd.arg("--user");
-        }
-
-        // `--no-ask-password` is kept for both buses: on the system bus it prevents
-        // sudo/polkit from blocking on a tty prompt; on the user bus it's a no-op
-        // because the per-user systemd instance never asks for a password.
-        cmd.arg("--no-ask-password").arg(verb).arg(name);
+        cmd.args(operation.systemctl_args());
 
         // User-instance commands talk to `$XDG_RUNTIME_DIR/systemd/private` as the
         // invoking user - wrapping in `sudo` would target root's user instance (or
@@ -202,12 +247,115 @@ mod tests {
 
     #[test]
     fn a_unit_name_that_ends_in_no_unit_type_is_refused_at_its_place() {
-        for name in ["nginx", "nginx.conf", "getty@tty1", "nginx.service.d", ""] {
+        for name in ["nginx", "nginx.conf", "getty@tty1", "nginx.service.d"] {
             let error = parsed_unit_name(name).expect_err("no unit type ends the name");
             assert_eq!(error.span().range(), 3..9, "{name}");
             match error.inner() {
                 ParseError::UnitNameWithoutType { value } => assert_eq!(value, name),
                 error => panic!("expected UnitNameWithoutType, got {error:?}"),
+            }
+        }
+        let error = parsed_unit_name("nginx").expect_err("no unit type ends the name");
+        assert!(
+            error.inner().to_string().contains(r#"as "nginx.service""#),
+            "{}",
+            error.inner()
+        );
+    }
+
+    #[test]
+    fn a_unit_name_of_every_allowed_kind_of_character_passes() {
+        for name in [r"A:b_c.d\x2de@f1.service", "Z9.mount", "a.service.service"] {
+            assert_eq!(parsed_unit_name(name).ok().as_deref(), Some(name));
+        }
+    }
+
+    /// `systemctl` reads `ss*.service` as a pattern, escapes the space of
+    /// `a b.service` and makes `home.mount.mount` of `/home.mount`, so each
+    /// would be a second spelling of a unit that is there or of none.
+    #[test]
+    fn a_unit_name_with_a_character_no_unit_name_holds_is_refused_at_its_place() {
+        for (name, character) in [
+            ("ss*.service", '*'),
+            ("ss?.service", '?'),
+            ("ss[h].service", '['),
+            ("a b.service", ' '),
+            ("/home.mount", '/'),
+            ("/home", '/'),
+            ("nginx.sérvice", 'é'),
+        ] {
+            let error = parsed_unit_name(name).expect_err("the name holds a stray character");
+            assert_eq!(error.span().range(), 3..9, "{name}");
+            match error.inner() {
+                ParseError::UnitNameCharacter {
+                    value,
+                    character: found,
+                } => {
+                    assert_eq!(value, name);
+                    assert_eq!(*found, character, "{name}");
+                }
+                error => panic!("expected UnitNameCharacter for {name}, got {error:?}"),
+            }
+        }
+    }
+
+    /// Lusid does not guess the unit, so a name it cannot mend is told of
+    /// its fault and given no name to write in its place.
+    #[test]
+    fn the_error_for_a_stray_character_names_no_unit_to_write() {
+        let message = parsed_unit_name("/home")
+            .expect_err("the name holds a stray character")
+            .inner()
+            .to_string();
+        assert!(message.contains("'/'"), "{message}");
+        assert!(!message.contains(".service\""), "{message}");
+        assert!(!message.contains("write"), "{message}");
+    }
+
+    #[test]
+    fn a_unit_name_with_nothing_before_its_suffix_is_refused_at_its_place() {
+        for name in [".service", ".mount", ""] {
+            let error = parsed_unit_name(name).expect_err("nothing names the unit");
+            assert_eq!(error.span().range(), 3..9, "{name:?}");
+            match error.inner() {
+                ParseError::UnitNameEmpty { value } => assert_eq!(value, name),
+                error => panic!("expected UnitNameEmpty for {name:?}, got {error:?}"),
+            }
+        }
+    }
+
+    /// A name that starts with `-`, as the root mount's `-.mount`, is read
+    /// by `systemctl` as an option unless `--` stands before it.
+    #[test]
+    fn each_verb_hands_systemctl_its_unit_s_name_after_a_double_dash() {
+        type Make = fn(String, bool) -> SystemdOperation;
+        let verbs: [(Make, &str); 6] = [
+            (
+                |name, user| SystemdOperation::Enable { name, user },
+                "enable",
+            ),
+            (
+                |name, user| SystemdOperation::Disable { name, user },
+                "disable",
+            ),
+            (|name, user| SystemdOperation::Start { name, user }, "start"),
+            (|name, user| SystemdOperation::Stop { name, user }, "stop"),
+            (
+                |name, user| SystemdOperation::Restart { name, user },
+                "restart",
+            ),
+            (
+                |name, user| SystemdOperation::Reload { name, user },
+                "reload",
+            ),
+        ];
+        for user in [false, true] {
+            for (make, verb) in verbs {
+                let operation = make("-.mount".into(), user);
+                let args = operation.systemctl_args();
+                let scope: &[&str] = if user { &["--user"] } else { &[] };
+                let expected = [scope, &["--no-ask-password", verb, "--", "-.mount"]].concat();
+                assert_eq!(args, expected, "{operation}");
             }
         }
     }
