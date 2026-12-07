@@ -622,6 +622,26 @@ mod tests {
         );
     }
 
+    /// `again` requires `mid`, which requires `one`, and `one` and `again`
+    /// both declare `/m`: as one atom it waits on `/mid`, which waits on
+    /// it. `/mid` is on the cycle, and only `mid` declares it.
+    #[test]
+    fn a_merge_s_cycle_leaves_out_an_atom_on_it_that_one_item_alone_declares() {
+        let tree = root(vec![
+            item("one", &[], vec![file("/m")]),
+            item("mid", &["one"], vec![file("/mid")]),
+            item("again", &["mid"], vec![file("/m")]),
+        ]);
+
+        let error = merge_atoms(&tree).expect_err("the atom would wait on itself");
+
+        let MergeError::Cycle(cycle) = &error else {
+            panic!("a cycle: {error}");
+        };
+        let keys: Vec<String> = cycle.atoms.iter().map(|(key, _)| key.to_string()).collect();
+        assert_eq!(keys, ["file:/m"]);
+    }
+
     /// `one` and `again` require each other as written, which the epochs
     /// refuse. The merged atom is on that cycle and did not make it.
     #[test]

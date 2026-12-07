@@ -517,4 +517,34 @@ mod tests {
         assert_eq!(remaining, 5);
         assert_eq!(on_cycle, [1, 2, 3, 4]);
     }
+
+    /// `before` has an epoch, and `p`, on the cycle, requires it. `then` and
+    /// `last` wait on the cycle one after the other. Neither kind is on it.
+    #[test]
+    fn a_cycle_names_no_leaf_it_requires_nor_two_in_a_row_that_only_wait_on_it() {
+        let waits = |id, on| Meta {
+            id: Some(id),
+            requires: on,
+            ..Meta::default()
+        };
+        let tree = root(vec![
+            leaf(Meta::id("before"), "before"),
+            leaf(waits("p", vec!["q", "before"]), "p"),
+            leaf(waits("q", vec!["p"]), "q"),
+            leaf(waits("then", vec!["p"]), "then"),
+            leaf(Meta::requires(vec!["then"]), "last"),
+        ]);
+
+        let error = compute_epochs(tree).expect_err("the tree has no order");
+
+        let EpochError::CycleDetected {
+            remaining,
+            on_cycle,
+        } = error
+        else {
+            panic!("a cycle: {error}");
+        };
+        assert_eq!(remaining, 4);
+        assert_eq!(on_cycle, [1, 2]);
+    }
 }

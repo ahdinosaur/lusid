@@ -1138,3 +1138,38 @@ mod key_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod unknown_tests {
+    use std::io::{self, ErrorKind};
+
+    use super::*;
+
+    /// The probe starts no program, so none of the errors it can end with,
+    /// each a read of the file system that failed, is a program that a
+    /// change earlier in the run would install.
+    #[test]
+    fn no_error_of_an_apt_repo_atom_s_probe_says_it_cannot_be_probed_yet() {
+        let path = || PathBuf::from("/etc/apt/sources.list.d/docker.sources");
+        for kind in [ErrorKind::NotFound, ErrorKind::PermissionDenied] {
+            let errors = [
+                FsError::PathExists {
+                    path: path(),
+                    source: io::Error::from(kind),
+                },
+                FsError::ReadFile {
+                    path: path(),
+                    source: io::Error::from(kind),
+                },
+                FsError::Metadata {
+                    path: path(),
+                    source: io::Error::from(kind),
+                },
+            ];
+            for error in errors {
+                let reason = error.to_string();
+                assert!(!AptRepo::cannot_probe_yet(&error.into()), "{reason}");
+            }
+        }
+    }
+}
