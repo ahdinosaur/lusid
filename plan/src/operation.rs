@@ -48,11 +48,11 @@ pub fn operation_module(
     ctx: &ParamsContext,
 ) -> Result<Operation, PlanItemToResourceError> {
     match operation_module_id {
-        "command" => parse::<CommandOperation>(params, ctx).map(Operation::Command),
-        "systemd" => parse::<SystemdOperation>(params, ctx).map(Operation::Systemd),
-        "podman" => parse::<PodmanOperation>(params, ctx).map(Operation::Podman),
+        "command" => parse::<CommandOperation>(params, &span, ctx).map(Operation::Command),
+        "systemd" => parse::<SystemdOperation>(params, &span, ctx).map(Operation::Systemd),
+        "podman" => parse::<PodmanOperation>(params, &span, ctx).map(Operation::Podman),
         "podman-compose" => {
-            parse::<PodmanComposeOperation>(params, ctx).map(Operation::PodmanCompose)
+            parse::<PodmanComposeOperation>(params, &span, ctx).map(Operation::PodmanCompose)
         }
         other => Err(PlanItemToResourceError::UnsupportedOperationModuleId {
             id: other.to_string(),
@@ -62,10 +62,14 @@ pub fn operation_module(
     }
 }
 
+/// `span` is the module string's, which an operation with no params is
+/// placed by.
 fn parse<O: ParseParams>(
     params: Option<Spanned<Value>>,
+    span: &Span,
     ctx: &ParamsContext,
 ) -> Result<O, PlanItemToResourceError> {
-    let value = params.ok_or(PlanItemToResourceError::MissingParams)?;
+    let value =
+        params.ok_or_else(|| PlanItemToResourceError::MissingParams { span: span.clone() })?;
     O::parse_params(value, ctx).map_err(PlanItemToResourceError::Parse)
 }

@@ -24,7 +24,13 @@ pub enum EvalError {
     },
 
     /// Setup returned a non-list value
-    ReturnedNotList,
+    ReturnedNotList {
+        /// The value it returned. Rimu places a value at the expression
+        /// that gave it: a variable's where it is read, a rimu function's
+        /// result in that function's body, and a native function's where
+        /// it is called. So this span is in a plan file.
+        span: Span,
+    },
 
     /// Invalid PlanItem value: {0}
     InvalidPlanItem(Box<Spanned<IntoPlanItemError>>),
@@ -35,9 +41,9 @@ impl EvalError {
     pub fn span(&self) -> Option<Span> {
         match self {
             Self::RimuCall(error) => Some(rimu_eval_error_span(error)),
-            Self::NoUser { span } => Some(span.clone()),
+            Self::NoUser { span } | Self::ReturnedNotList { span } => Some(span.clone()),
             Self::InvalidPlanItem(error) => Some(innermost_span(error, IntoPlanItemError::span)),
-            Self::System(_) | Self::ReturnedNotList => None,
+            Self::System(_) => None,
         }
     }
 }
@@ -99,10 +105,10 @@ pub(crate) fn evaluate(
             EvalError::RimuCall(Box::new(error))
         }
     })?;
-    let (result, _result_span) = result.take();
+    let (result, result_span) = result.take();
 
     let Value::List(items) = result else {
-        return Err(EvalError::ReturnedNotList);
+        return Err(EvalError::ReturnedNotList { span: result_span });
     };
 
     let mut out = Vec::with_capacity(items.len());

@@ -197,7 +197,10 @@ async fn plan_recursive(
 #[derive(Debug, Error, Display)]
 pub enum PlanItemToResourceError {
     /// Missing required parameters in plan item
-    MissingParams,
+    MissingParams {
+        /// The item's module string.
+        span: Span,
+    },
 
     /// Failed to parse parameters for resource: {0}
     Parse(Spanned<ParseError>),
@@ -248,9 +251,9 @@ impl PlanItemToResourceError {
             | Self::OnChangeOnNonResource { span, .. }
             | Self::OnChangeItemModuleNotAnOperation { span, .. }
             | Self::UnsupportedOperationModuleId { span, .. }
-            | Self::Module { span, .. } => Some(span.clone()),
+            | Self::Module { span, .. }
+            | Self::MissingParams { span } => Some(span.clone()),
             Self::PlanSubtree { error, .. } => error.span(),
-            Self::MissingParams => None,
         }
     }
 }

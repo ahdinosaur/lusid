@@ -3118,6 +3118,151 @@ setup: (params, system) =>
         );
     }
 
+    /// A resource item with no `params`: the place is its module string,
+    /// `"@resource/directory"` on line 5 at columns 13 to 33.
+    #[tokio::test]
+    async fn a_resource_item_with_no_params_maps_to_the_place_of_its_module() {
+        let plan = r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/directory"
+    id: "directory"
+"#;
+        assert_placed(plan, (5, 13), (5, 34)).await;
+    }
+
+    /// An `on_change` operation with no `params`: the place is its module
+    /// string, `"@operation/command"` on line 11 at columns 17 to 36.
+    #[tokio::test]
+    async fn an_on_change_operation_with_no_params_maps_to_the_place_of_its_module() {
+        let plan = r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/directory"
+    id: "directory"
+    params:
+      state: "present"
+      path: "/tmp/x"
+    on_change:
+      - module: "@operation/command"
+"#;
+        assert_placed(plan, (11, 17), (11, 37)).await;
+    }
+
+    /// An item whose resource id is unknown and that has no `params` is
+    /// reported as the unknown id: the id is matched before the params
+    /// are read.
+    #[tokio::test]
+    async fn an_unknown_resource_id_with_no_params_is_reported_as_the_unknown_id() {
+        let plan = r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/nope"
+    id: "nope"
+"#;
+        let plans = ScratchPlans::new(&[("plan.lusid", plan)]);
+        let error = plans.failed().await;
+        assert_eq!(
+            error.kind,
+            RunErrorKind::Plan {
+                file: "plan.lusid".into(),
+                span: spanning((5, 13), (5, 29)),
+            },
+        );
+        assert!(
+            error
+                .message
+                .contains("unknown @resource/ module: \"nope\""),
+            "{}",
+            error.message
+        );
+    }
+
+    /// A `setup` that returns no list: the place is the value it returned,
+    /// `"nope"` on line 4 at columns 28 to 33.
+    #[tokio::test]
+    async fn a_setup_that_returns_no_list_maps_to_the_place_of_what_it_returned() {
+        let plan = r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) => "nope"
+"#;
+        assert_placed(plan, (4, 28), (4, 34)).await;
+    }
+
+    /// A params union with no case: the place is the schema, `[]` on line
+    /// 4 at columns 9 and 10.
+    #[tokio::test]
+    async fn an_empty_params_union_maps_to_the_place_of_the_schema() {
+        let plan = r#"name: "scratch"
+version: "0.1.0"
+
+params: []
+
+setup: (params, system) => []
+"#;
+        assert_placed(plan, (4, 9), (4, 11)).await;
+    }
+
+    /// A call of a nested plan whose `params` the nested plan cannot take:
+    /// the place is those `params`, in the file that gives them. A plan
+    /// that declares no params is given an object from line 8, column 7,
+    /// through the end of its block, and one that declares some is given
+    /// `5`, on line 7 at column 13.
+    #[tokio::test]
+    async fn params_a_nested_plan_cannot_take_map_to_the_place_they_are_given() {
+        let nested_without_params = r#"name: "nested"
+version: "0.1.0"
+
+setup: (params, system) => []
+"#;
+        let nested_with_params = r#"name: "nested"
+version: "0.1.0"
+
+params:
+  path:
+    type: "string"
+
+setup: (params, system) => []
+"#;
+        for (params, nested, span, case) in [
+            (
+                "\n      path: \"/tmp/x\"\n",
+                nested_without_params,
+                spanning((8, 7), (9, 1)),
+                "values for a plan with no params",
+            ),
+            (
+                " 5\n",
+                nested_with_params,
+                spanning((7, 13), (7, 14)),
+                "values that are no object",
+            ),
+        ] {
+            let root = format!(
+                r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "nested.lusid"
+    id: "nested"
+    params:{params}"#
+            );
+            let plans = ScratchPlans::new(&[("plan.lusid", &root), ("nested.lusid", nested)]);
+            assert_eq!(
+                plans.failed_kind().await,
+                RunErrorKind::Plan {
+                    file: "plan.lusid".into(),
+                    span,
+                },
+                "{case}",
+            );
+        }
+    }
+
     /// Rimu's offsets are a line's first byte plus characters into the
     /// line. A position counts lines and characters from 1, a multi-byte
     /// character as one, and an offset past the end of its line or of the

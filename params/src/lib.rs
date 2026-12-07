@@ -489,10 +489,17 @@ impl ParamsStructValidationError {
 #[derive(Debug, Clone, Error, Display)]
 pub enum ParamsValidationError {
     /// Parameter values without parameter types
-    ValuesWithoutTypes,
+    ValuesWithoutTypes {
+        /// The values.
+        span: Span,
+    },
 
     /// Expected an object for parameter values
-    ValuesNotAnObject,
+    ValuesNotAnObject {
+        /// The values, or the schema where the values are in no file, as
+        /// those given on the command line are.
+        span: Span,
+    },
 
     /// Parameter struct did not match all fields: {0}
     Struct(#[from] Box<ParamsStructValidationError>),
@@ -501,7 +508,10 @@ pub enum ParamsValidationError {
     Union(UnionCaseErrors),
 
     /// Parameter union type is empty
-    EmptyUnion,
+    EmptyUnion {
+        /// The schema.
+        span: Span,
+    },
 }
 
 impl ParamsValidationError {
@@ -514,7 +524,9 @@ impl ParamsValidationError {
                 .0
                 .iter()
                 .find_map(ParamsStructValidationError::span),
-            Self::ValuesWithoutTypes | Self::ValuesNotAnObject | Self::EmptyUnion => None,
+            Self::ValuesWithoutTypes { span }
+            | Self::ValuesNotAnObject { span }
+            | Self::EmptyUnion { span } => Some(span.clone()),
         }
     }
 }
@@ -752,8 +764,10 @@ pub fn validate(
             let empty = Spanned::new(Value::Object(ValueObject::new()), param_types.span());
             (param_types, empty)
         }
-        (None, Some(_)) => {
-            return Err(ParamsValidationError::ValuesWithoutTypes);
+        (None, Some(param_values)) => {
+            return Err(ParamsValidationError::ValuesWithoutTypes {
+                span: param_values.span(),
+            });
         }
         (None, None) => {
             return Ok(None);
@@ -762,7 +776,9 @@ pub fn validate(
 
     let (values_inner, values_span) = param_values.take();
     let Value::Object(values_map) = values_inner else {
-        return Err(ParamsValidationError::ValuesNotAnObject);
+        return Err(ParamsValidationError::ValuesNotAnObject {
+            span: in_a_file(values_span).unwrap_or_else(|| param_types.span()),
+        });
     };
 
     match param_types.inner() {
@@ -772,7 +788,9 @@ pub fn validate(
         }
         ParamTypes::Union(cases) => {
             if cases.is_empty() {
-                return Err(ParamsValidationError::EmptyUnion);
+                return Err(ParamsValidationError::EmptyUnion {
+                    span: param_types.span(),
+                });
             }
 
             // Try each case in declaration order. Each attempt consumes a
@@ -924,7 +942,10 @@ mod tests {
     fn errors_when_values_present_but_no_types() {
         let value = obj(vec![("path", Value::String("./foo".into()))], empty_span());
         let err = validate(None, Some(value), &ctx()).unwrap_err();
-        assert!(matches!(err, ParamsValidationError::ValuesWithoutTypes));
+        assert!(matches!(
+            err,
+            ParamsValidationError::ValuesWithoutTypes { .. }
+        ));
     }
 
     #[test]
@@ -1155,6 +1176,37 @@ mod tests {
         let schema = Spanned::new(ParamTypes::Union(Vec::new()), empty_span());
         let value = obj(vec![], empty_span());
         let err = validate(Some(&schema), Some(value), &ctx()).unwrap_err();
-        assert!(matches!(err, ParamsValidationError::EmptyUnion));
+        assert!(matches!(err, ParamsValidationError::EmptyUnion { .. }));
+    }
+
+    /// Values that are no object are placed where they are written, and
+    /// values written in no file, as those given on the command line, by
+    /// the schema they were checked against.
+    #[test]
+    fn values_that_are_no_object_are_placed_by_the_values_or_else_the_schema() {
+        let schema = Spanned::new(
+            struct_schema(vec![("path", ParamType::String, false)]).into_inner(),
+            Span::new(SourceId::from("plan.lusid".to_string()), 1, 2),
+        );
+        for (values_span, expected, case) in [
+            (
+                Span::new(SourceId::from("caller.lusid".to_string()), 5, 6),
+                Span::new(SourceId::from("caller.lusid".to_string()), 5, 6),
+                "values in a file",
+            ),
+            (
+                empty_span(),
+                Span::new(SourceId::from("plan.lusid".to_string()), 1, 2),
+                "values in no file",
+            ),
+        ] {
+            let values = Spanned::new(Value::Number(Number::from(5u32)), values_span);
+            let err = validate(Some(&schema), Some(values), &ctx()).unwrap_err();
+            assert!(
+                matches!(err, ParamsValidationError::ValuesNotAnObject { .. }),
+                "{case}: {err:?}"
+            );
+            assert_eq!(err.span(), Some(expected), "{case}");
+        }
     }
 }
