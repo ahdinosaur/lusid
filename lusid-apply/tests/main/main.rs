@@ -8,6 +8,7 @@ mod harness;
 mod held;
 mod output;
 mod plan_names;
+mod podman;
 mod preview;
 mod read;
 mod record;

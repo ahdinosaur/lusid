@@ -2,7 +2,6 @@ use std::{collections::BTreeSet, fmt::Display};
 
 use async_trait::async_trait;
 use lusid_causality::{CausalityMeta, CausalityTree};
-use lusid_cmd::{Command, CommandError};
 use lusid_ctx::Context;
 use lusid_operation::{Operation, operations::group::GroupOperation};
 use lusid_params::{DeclaredParams, Kind, Param, ParseError, Shape, StructFields};
@@ -138,17 +137,14 @@ impl Display for GroupState {
 
 #[derive(Error, Debug)]
 pub enum GroupStateError {
-    #[error(transparent)]
-    Command(#[from] CommandError),
-
-    #[error("failed to parse getent group output: {output}")]
-    ParseGroup { output: String },
-
-    #[error("failed to parse gid `{value}`: {source}")]
-    ParseGid {
-        value: String,
+    /// The lookup in the group database failed, so the probe cannot say
+    /// whether the group is there. The cause is the machine's: its
+    /// `nsswitch.conf`, or a service that file names.
+    #[error("could not look up the group `{name}`: {source}")]
+    Lookup {
+        name: String,
         #[source]
-        source: std::num::ParseIntError,
+        source: nix::Error,
     },
 }
 
@@ -230,9 +226,10 @@ impl ResourceType for Group {
     type State = GroupState;
     type StateError = GroupStateError;
 
-    /// The probe starts `getent`.
-    fn cannot_probe_yet(error: &Self::StateError) -> bool {
-        matches!(error, GroupStateError::Command(error) if error.program_not_found())
+    /// The probe starts no program: it asks the C library, which is always
+    /// there.
+    fn cannot_probe_yet(_error: &Self::StateError) -> bool {
+        false
     }
 
     async fn state(
@@ -242,15 +239,7 @@ impl ResourceType for Group {
         let name = match resource {
             GroupResource::Present { name, .. } | GroupResource::Absent { name } => name,
         };
-
-        let Some(entry) = get_group_entry(name).await? else {
-            return Ok(GroupState::Absent);
-        };
-
-        Ok(GroupState::Present {
-            gid: entry.gid,
-            members: entry.members,
-        })
+        read_group(name, nix::unistd::Group::from_name(name))
     }
 
     type Change = GroupChange;
@@ -409,51 +398,86 @@ impl ResourceType for Group {
     }
 }
 
-/// One entry from `/etc/group`, surfaced as typed fields.
-struct GroupEntry {
-    gid: u32,
-    members: Vec<String>,
+/// What a lookup of the group `name` in the group database said, as
+/// `getgrnam_r` gives it: an entry, no entry, or an error. No entry is the
+/// one answer that reads as absent. An error is a lookup that could not
+/// look, and gives no state.
+///
+/// glibc gives an error only where the last service `nsswitch.conf` lists
+/// for the database failed. Where an earlier one failed, such as a file
+/// that cannot be opened, and the last said "no entry", the lookup says
+/// "no entry" too, and nothing here can tell.
+///
+/// `getent group` cannot stand in for this: it exits 2 for a lookup that
+/// failed as it does for a group that is not there.
+fn read_group(
+    name: &str,
+    lookup: nix::Result<Option<nix::unistd::Group>>,
+) -> Result<GroupState, GroupStateError> {
+    match lookup {
+        Ok(Some(group)) => Ok(GroupState::Present {
+            gid: group.gid.as_raw(),
+            members: group.mem,
+        }),
+        Ok(None) => Ok(GroupState::Absent),
+        Err(source) => Err(GroupStateError::Lookup {
+            name: name.to_string(),
+            source,
+        }),
+    }
 }
 
-/// Read a single group from the NSS group database. `None` if the group doesn't
-/// exist (which `getent` signals by exiting non-zero).
-async fn get_group_entry(name: &str) -> Result<Option<GroupEntry>, GroupStateError> {
-    let outcome = Command::new("getent")
-        .args(["group", name])
-        .outcome()
-        .await?;
-    if !outcome.status.success() {
-        return Ok(None);
+#[cfg(test)]
+mod probe_tests {
+    use nix::errno::Errno;
+
+    use super::*;
+
+    #[test]
+    fn a_group_probe_that_could_not_look_fails_and_gives_no_state() {
+        let read = read_group("deploy", Err(Errno::EIO));
+        assert!(
+            matches!(
+                &read,
+                Err(GroupStateError::Lookup { name, source: Errno::EIO }) if name == "deploy"
+            ),
+            "{read:?}"
+        );
     }
 
-    let stdout = String::from_utf8_lossy(&outcome.stdout);
-
-    // group format: name:password:gid:member1,member2
-    // Note(cc): the member list after the third colon may contain commas but not
-    // further colons, so a 4-field split is safe.
-    let line = stdout.lines().next().unwrap_or("");
-    let parts: Vec<&str> = line.splitn(4, ':').collect();
-    if parts.len() < 4 {
-        return Err(GroupStateError::ParseGroup {
-            output: stdout.into_owned(),
-        });
+    #[test]
+    fn a_group_that_is_not_there_is_an_answer() {
+        let read = read_group("deploy", Ok(None));
+        assert!(matches!(read, Ok(GroupState::Absent)), "{read:?}");
     }
 
-    let gid = parts[2]
-        .parse::<u32>()
-        .map_err(|source| GroupStateError::ParseGid {
-            value: parts[2].to_string(),
-            source,
-        })?;
+    /// The lookup the probe makes, made for real: this machine's group
+    /// database says "no entry", and not an error, for a name it does not
+    /// hold.
+    #[test]
+    fn a_group_this_machine_does_not_hold_reads_as_absent() {
+        let name = "lusid-test-no-such-group";
+        let read = read_group(name, nix::unistd::Group::from_name(name));
+        assert!(matches!(read, Ok(GroupState::Absent)), "{read:?}");
+    }
 
-    let members: Vec<String> = parts[3]
-        .trim_end()
-        .split(',')
-        .filter(|member| !member.is_empty())
-        .map(str::to_string)
-        .collect();
-
-    Ok(Some(GroupEntry { gid, members }))
+    #[test]
+    fn a_group_that_is_there_reads_as_its_gid_and_its_members() {
+        let group = nix::unistd::Group {
+            name: "deploy".into(),
+            passwd: c"x".into(),
+            gid: 1500.into(),
+            mem: vec!["alice".into(), "bob".into()],
+        };
+        let read = read_group("deploy", Ok(Some(group)));
+        assert!(
+            matches!(
+                &read,
+                Ok(GroupState::Present { gid: 1500, members }) if members == &["alice", "bob"]
+            ),
+            "{read:?}"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -509,10 +533,13 @@ mod key_tests {
 #[cfg(test)]
 mod unknown_tests {
     use super::*;
-    use crate::probe::cannot_probe_yet_without_its_program;
 
-    #[tokio::test]
-    async fn a_group_atom_cannot_be_probed_yet_where_getent_is_not_there() {
-        cannot_probe_yet_without_its_program(|error| Group::cannot_probe_yet(&error.into())).await;
+    #[test]
+    fn a_group_atom_whose_probe_failed_can_never_be_probed_later() {
+        let error = GroupStateError::Lookup {
+            name: "deploy".into(),
+            source: nix::errno::Errno::EIO,
+        };
+        assert!(!Group::cannot_probe_yet(&error));
     }
 }

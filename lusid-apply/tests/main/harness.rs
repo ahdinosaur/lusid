@@ -1106,6 +1106,40 @@ pub(crate) fn run_worker_with_home(dir: &Path, plan: &str, args: &[&str], home: 
     read_run(wait_on(command, &[]))
 }
 
+/// Run the built worker as [`run_worker`] does, on a machine whose `podman`
+/// is the `sh` script `podman`, and its stdin closed, to its end. The
+/// script stands first on the worker's `PATH`, in a directory of its own
+/// inside `dir`, so `dir` must be one a program can be run from. Panics as
+/// [`run_worker`] does.
+pub(crate) fn run_worker_with_podman(dir: &Path, plan: &str, args: &[&str], podman: &str) -> Run {
+    let root = dir.join("project");
+    fs::create_dir_all(&root).expect("create the scratch project");
+    let plan_path = root.join("plan.lusid");
+    fs::write(&plan_path, plan).expect("write the plan file");
+    let bin = dir.join("bin");
+    fs::create_dir_all(&bin).expect("create the stub's directory");
+    // A shell writes the script, so this process never holds it open for
+    // writing: a child that another test forks meanwhile would inherit
+    // that, and the worker's start of the script would fail as "text file
+    // busy".
+    let written = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg("printf '%s' \"$1\" > \"$0\" && chmod 755 \"$0\"")
+        .arg(bin.join("podman"))
+        .arg(podman)
+        .status()
+        .expect("start the shell that writes the stub");
+    assert!(written.success(), "the stub was written");
+    let mut path = bin.into_os_string();
+    if let Some(rest) = std::env::var_os("PATH") {
+        path.push(":");
+        path.push(rest);
+    }
+    let mut command = worker_command(dir, &root, &plan_path, args, Stdio::piped());
+    command.env("PATH", path);
+    read_run(wait_on(command, &[]))
+}
+
 /// Run the built worker as [`run_worker`] does, on a machine with no CA
 /// certificates, and its stdin closed, to its end. The TLS stack reads its
 /// certificates from the file `SSL_CERT_FILE` names where it is set, and

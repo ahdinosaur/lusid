@@ -22,6 +22,7 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::io;
 
+use crate::resources::podman::{PodmanExistsError, podman_exists};
 use crate::{AtomKey, ChangeKind, ResourceChangeTrait, ResourceType, Scope};
 
 /// Wire-format version baked into [`compose_config_hash`]. Bumping this
@@ -307,6 +308,9 @@ pub enum PodmanComposeStateError {
     #[error(transparent)]
     Command(#[from] CommandError),
 
+    #[error(transparent)]
+    Exists(#[from] PodmanExistsError),
+
     #[error("failed to parse podman network inspect output: {source}\noutput: {output}")]
     ParseNetworkInspect {
         #[source]
@@ -558,31 +562,30 @@ impl ResourceType for PodmanCompose {
     }
 }
 
-/// Probe a compose project's state by inspecting its lusid marker network.
-/// `podman network inspect` exits non-zero when the network is missing;
-/// treat any non-success as `Absent` - distinguishing "absent" from "podman
-/// itself failed" via stderr is unreliable across versions, and a broken
-/// podman install surfaces at apply-time on the first up.
+/// Probe a compose project's state by its lusid marker network. Asks
+/// `podman network exists` first, which alone tells a network that is not
+/// there from a podman that failed. A marker that is there is then
+/// inspected for its hash, and an inspect that fails is the probe's error.
 async fn probe_state(
     project: &str,
     sudo: bool,
 ) -> Result<PodmanComposeState, PodmanComposeStateError> {
     let marker = marker_network_name(project);
-    let mut cmd = Command::new("podman");
-    cmd.args(["network", "inspect", &marker]);
-    let mut cmd = if sudo { cmd.sudo() } else { cmd };
-    let outcome = cmd.outcome().await?;
-    if !outcome.status.success() {
+    if !podman_exists::<PodmanComposeStateError>("network", &marker, sudo).await? {
         return Ok(PodmanComposeState::Absent);
     }
 
-    let networks: Vec<InspectNetwork> =
-        serde_json::from_slice(&outcome.stdout).map_err(|source| {
-            PodmanComposeStateError::ParseNetworkInspect {
-                source,
-                output: String::from_utf8_lossy(&outcome.stdout).into_owned(),
-            }
-        })?;
+    let mut cmd = Command::new("podman");
+    cmd.args(["network", "inspect", &marker]);
+    let mut cmd = if sudo { cmd.sudo() } else { cmd };
+    let stdout = cmd.run().await?;
+
+    let networks: Vec<InspectNetwork> = serde_json::from_slice(&stdout).map_err(|source| {
+        PodmanComposeStateError::ParseNetworkInspect {
+            source,
+            output: String::from_utf8_lossy(&stdout).into_owned(),
+        }
+    })?;
     let network = networks
         .into_iter()
         .next()

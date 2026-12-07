@@ -1,10 +1,11 @@
 use std::collections::BTreeMap;
 use std::fmt::Display;
 use std::fmt::Write;
+use std::process::ExitStatus;
 
 use async_trait::async_trait;
 use lusid_causality::{CausalityMeta, CausalityTree};
-use lusid_cmd::{Command, CommandError};
+use lusid_cmd::{Command, CommandError, CommandOutcome};
 use lusid_ctx::Context;
 use lusid_operation::{
     Operation,
@@ -46,8 +47,9 @@ pub enum PodmanParams {
         /// network; rootless: pasta or slirp4netns depending on version).
         network: Option<String>,
         running: Option<bool>,
-        /// When set, the state probe (`podman container inspect`) and every
-        /// emitted [`PodmanOperation`] run under `sudo -n`. Selects rootful
+        /// When set, the state probe (`podman container exists`, then
+        /// `inspect`) and every emitted [`PodmanOperation`] run under
+        /// `sudo -n`. Selects rootful
         /// podman: containers live in root's podman runtime and can
         /// bind-mount root-owned host paths or bind privileged ports.
         sudo: bool,
@@ -246,6 +248,9 @@ pub enum PodmanStateError {
     #[error(transparent)]
     Command(#[from] CommandError),
 
+    #[error(transparent)]
+    Exists(#[from] PodmanExistsError),
+
     #[error("failed to parse podman inspect output: {source}\noutput: {output}")]
     ParseInspect {
         #[source]
@@ -255,6 +260,49 @@ pub enum PodmanStateError {
 
     #[error("podman inspect returned empty array for container")]
     InspectEmpty,
+}
+
+/// `podman <kind> exists` ended in a way that says neither "there" nor "not
+/// there": podman failed, or a signal ended it.
+#[derive(Error, Debug)]
+#[error("could not ask whether it is there: {command} ({status})\n{stderr}")]
+pub struct PodmanExistsError {
+    command: String,
+    status: ExitStatus,
+    stderr: String,
+}
+
+/// Whether podman holds the `kind` (`container` or `network`) named `name`,
+/// among root's under `sudo`, asked with `podman <kind> exists`.
+pub(crate) async fn podman_exists<E>(kind: &str, name: &str, sudo: bool) -> Result<bool, E>
+where
+    E: From<CommandError> + From<PodmanExistsError>,
+{
+    let mut cmd = Command::new("podman");
+    cmd.args([kind, "exists", name]);
+    let mut cmd = if sudo { cmd.sudo() } else { cmd };
+    let outcome = cmd.outcome().await?;
+    Ok(read_exists(&cmd.to_string(), &outcome)?)
+}
+
+/// What an `exists` of podman said, by its exit code: 0 for there, 1 for
+/// not there. Every other ending is podman's own failure, 125 where it
+/// could not reach its storage, and is an error: the caller gets no answer
+/// to read a state from.
+///
+/// Under `sudo` a 1 may be `sudo`'s own, and still reads as not there.
+fn read_exists(command: &str, outcome: &CommandOutcome) -> Result<bool, PodmanExistsError> {
+    match outcome.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(PodmanExistsError {
+            command: command.to_string(),
+            status: outcome.status,
+            stderr: String::from_utf8_lossy(&outcome.stderr)
+                .trim_end()
+                .to_string(),
+        }),
+    }
 }
 
 /// Subset of `podman container inspect` JSON we care about. We deliberately
@@ -439,6 +487,10 @@ impl ResourceType for Podman {
         matches!(error, PodmanStateError::Command(error) if error.program_not_found())
     }
 
+    /// Asks `podman container exists` first, which alone tells a container
+    /// that is not there from a podman that failed: `podman container
+    /// inspect` exits 125 for both. A container that is there is then
+    /// inspected, and an inspect that fails is the probe's error.
     async fn state(
         _ctx: &mut Context,
         resource: &Self::Resource,
@@ -449,30 +501,23 @@ impl ResourceType for Podman {
             }
         };
 
-        // `podman container inspect` exits non-zero (125) when the container is
-        // missing, which `outcome()` surfaces without raising. Distinguishing
-        // "absent" from "podman itself failed" via stderr is unreliable across
-        // versions, so we treat any non-success as Absent. A broken podman
-        // install will then surface at apply-time on the first create.
-        //
         // Rootful and rootless podman are entirely separate runtimes, so the
         // probe must run under sudo when the resource declares it - otherwise
         // we'd inspect the worm-user runtime while the container actually
         // lives in root's, see "Absent" every time, and recreate forever.
-        let mut cmd = Command::new("podman");
-        cmd.args(["container", "inspect", name]);
-        let mut cmd = if sudo { cmd.sudo() } else { cmd };
-        let outcome = cmd.outcome().await?;
-        if !outcome.status.success() {
+        if !podman_exists::<PodmanStateError>("container", name, sudo).await? {
             return Ok(PodmanState::Absent);
         }
 
+        let mut cmd = Command::new("podman");
+        cmd.args(["container", "inspect", name]);
+        let mut cmd = if sudo { cmd.sudo() } else { cmd };
+        let stdout = cmd.run().await?;
+
         let containers: Vec<InspectContainer> =
-            serde_json::from_slice(&outcome.stdout).map_err(|source| {
-                PodmanStateError::ParseInspect {
-                    source,
-                    output: String::from_utf8_lossy(&outcome.stdout).into_owned(),
-                }
+            serde_json::from_slice(&stdout).map_err(|source| PodmanStateError::ParseInspect {
+                source,
+                output: String::from_utf8_lossy(&stdout).into_owned(),
             })?;
         let container = containers
             .into_iter()
@@ -1289,6 +1334,54 @@ mod tests {
             canonicalize_image("bitnami/redis@sha256:deadbeef"),
             "docker.io/bitnami/redis@sha256:deadbeef"
         );
+    }
+}
+
+#[cfg(test)]
+mod exists_tests {
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::ExitStatus;
+
+    use super::*;
+
+    const COMMAND: &str = "podman container exists redis";
+
+    /// The outcome of a command that exited with `code`.
+    fn exited(code: i32, stderr: &str) -> CommandOutcome {
+        CommandOutcome {
+            status: ExitStatus::from_raw(code << 8),
+            stdout: Vec::new(),
+            stderr: stderr.into(),
+        }
+    }
+
+    #[test]
+    fn an_exists_that_could_not_look_is_an_error_that_holds_what_podman_said() {
+        let error = read_exists(COMMAND, &exited(125, "Error: no storage\n"))
+            .expect_err("125 is podman's own failure");
+        let message = error.to_string();
+        assert!(message.contains(COMMAND), "{message}");
+        assert!(message.contains("exit status: 125"), "{message}");
+        assert!(message.contains("Error: no storage"), "{message}");
+    }
+
+    #[test]
+    fn an_exists_that_a_signal_ended_or_that_exited_with_any_other_code_is_an_error() {
+        let killed = CommandOutcome {
+            status: ExitStatus::from_raw(9),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        };
+        assert!(read_exists(COMMAND, &killed).is_err());
+        for code in [2, 126, 127, 255] {
+            assert!(read_exists(COMMAND, &exited(code, "")).is_err(), "{code}");
+        }
+    }
+
+    #[test]
+    fn an_exists_answers_there_with_0_and_not_there_with_1() {
+        assert!(read_exists(COMMAND, &exited(0, "")).expect("0 is an answer"));
+        assert!(!read_exists(COMMAND, &exited(1, "")).expect("1 is an answer"));
     }
 }
 

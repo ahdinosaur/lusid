@@ -11,7 +11,7 @@
 //!   same value type (e.g. apt's `dpkg-query` check classifying a package as
 //!   installed or not).
 //! - [`Command::outcome`] for commands where the caller wants to branch on the
-//!   exit status itself (e.g. `getent` returning non-zero for an absent name).
+//!   exit status itself (e.g. `podman container exists` exiting 1 for no container).
 //! - [`Command::from_str`] parses shell-style argument strings via `shell-words`, so
 //!   plan authors can write a single string instead of a vector.
 //
@@ -291,8 +291,8 @@ impl Command {
 
     /// Run the command to completion and return the exit status plus fully-captured
     /// stdout and stderr. Use when a non-zero exit carries information the caller
-    /// wants to branch on directly - e.g. `getent` returns non-zero for an absent
-    /// name. Unlike [`Self::handle`], the success and failure paths don't need to
+    /// wants to branch on directly - e.g. `podman container exists` exits 1 for no
+    /// container. Unlike [`Self::handle`], the success and failure paths don't need to
     /// share a return type; unlike [`Self::run`], non-zero exits are not errors.
     pub async fn outcome(&mut self) -> Result<CommandOutcome, CommandError> {
         let CommandOutput {

@@ -270,9 +270,9 @@ impl ResourceType for FlatpakRemote {
     /// repo isn't created until the first write (e.g. `remote-add`), and
     /// the probe exits non-zero. We detect that specific stderr and report
     /// Absent; other non-zero exits surface as probe failures. We do not
-    /// fall back to "any non-zero exit = Absent" (cf. `podman.rs`) because
-    /// flatpak's other failure modes - GPG trust problems, bad scope flags,
-    /// broken sudo - carry information operators need.
+    /// fall back to "any non-zero exit = Absent" because flatpak's other
+    /// failure modes - GPG trust problems, bad scope flags, broken sudo -
+    /// carry information operators need.
     ///
     /// Note(cc): an alternative signal would be `tokio::fs::metadata` on
     /// the repo path. That's a more durable check than libostree's error

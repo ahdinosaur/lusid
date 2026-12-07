@@ -139,10 +139,10 @@ What each type's probe does where what it rests on is not there:
 | `flatpak` | Runs `flatpak`. An application that is not installed is an answer. | `flatpak` is not on the machine. |
 | `flatpak-remote` | Runs `flatpak`. An installation that is not set up is an answer: the remote is absent. | `flatpak` is not on the machine. |
 | `git` | Where the checkout's directory is not there, answers absent and runs nothing. Otherwise runs `git`. | The directory is there, and `git` is not on the machine. |
-| `group` | Runs `getent`. A group that is not there is an answer. | `getent` is not on the machine. |
-| `podman`, `podman-compose` | Runs `podman`, and reads any non-zero exit as absent. Under `sudo: true` it runs under `sudo`, where a `podman` that is not there reads as absent too. | `podman` is not on the machine, or `sudo` under `sudo: true`. |
+| `group` | Asks the C library for the group, and starts no program. A group that is not there is an answer. A lookup that failed is not, and fails the probe. The C library reports a failure only of the last service `nsswitch.conf` lists for the database: where an earlier one fails and the last says no such group, the answer is still absent. | Never. |
+| `podman`, `podman-compose` | Runs `podman container exists`, or `podman network exists` for a project's marker network, and inspects what is there. An exit of 1 is an answer: absent. Any other failure of `podman` fails the probe. Under `sudo: true` it runs under `sudo`, where a `podman` that is not there, or a `sudo` that refuses, reads as absent too. | `podman` is not on the machine, or `sudo` under `sudo: true`. |
 | `systemd` | Runs `systemctl`. A unit that is not there is an answer: disabled and inactive. | `systemctl` is not on the machine. |
-| `user` | Runs `getent`, and `id` for an account that is there. An account that is not there is an answer. | `getent` or `id` is not on the machine. |
+| `user` | Asks the C library for the account and its primary group, and runs `id` for an account that is there. An account that is not there is an answer. A lookup that failed is not, as for `group`. | `id` is not on the machine. |
 
 ---
 

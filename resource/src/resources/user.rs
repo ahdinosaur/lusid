@@ -208,24 +208,23 @@ pub enum UserStateError {
     #[error(transparent)]
     Command(#[from] CommandError),
 
-    #[error("failed to parse getent passwd output: {output}")]
-    ParsePasswd { output: String },
-
-    #[error("failed to parse getent group output: {output}")]
-    ParseGroup { output: String },
-
-    #[error("failed to parse uid `{value}`: {source}")]
-    ParseUid {
-        value: String,
+    /// The lookup in the passwd database failed, so the probe cannot say
+    /// whether the user is there. The cause is the machine's: its
+    /// `nsswitch.conf`, or a service that file names.
+    #[error("could not look up the user `{name}`: {source}")]
+    LookupUser {
+        name: String,
         #[source]
-        source: std::num::ParseIntError,
+        source: nix::Error,
     },
 
-    #[error("failed to parse gid `{value}`: {source}")]
-    ParseGid {
-        value: String,
+    /// The lookup of the user's primary group in the group database
+    /// failed, as [`Self::LookupUser`] does for the user.
+    #[error("could not look up the group of gid {gid}: {source}")]
+    LookupGroup {
+        gid: u32,
         #[source]
-        source: std::num::ParseIntError,
+        source: nix::Error,
     },
 }
 
@@ -341,7 +340,8 @@ impl ResourceType for User {
     type State = UserState;
     type StateError = UserStateError;
 
-    /// The probe starts `getent`, and `id` for a user that is there.
+    /// The probe starts `id`, for a user that is there. The lookups before
+    /// it start no program.
     fn cannot_probe_yet(error: &Self::StateError) -> bool {
         matches!(error, UserStateError::Command(error) if error.program_not_found())
     }
@@ -354,27 +354,22 @@ impl ResourceType for User {
             UserResource::Present { name, .. } | UserResource::Absent { name, .. } => name,
         };
 
-        let Some(passwd_entry) = get_passwd_entry(name).await? else {
+        let Some(passwd_entry) = read_user(name, nix::unistd::User::from_name(name))? else {
             return Ok(UserState::Absent);
         };
 
-        // Note(cc): A user without a resolvable primary group shouldn't happen on a
-        // well-formed system, but we don't want to block on it - return an empty group
-        // name and let the change() logic treat it as a mismatch against whatever the
-        // plan declares.
-        let primary_group = get_group_name_for_gid(passwd_entry.gid)
-            .await?
-            .unwrap_or_default();
+        let gid = passwd_entry.gid;
+        let primary_group = read_primary_group(gid.as_raw(), nix::unistd::Group::from_gid(gid))?;
 
         let extra_groups = get_supplementary_groups(name, &primary_group).await?;
 
         Ok(UserState::Present {
-            uid: passwd_entry.uid,
+            uid: passwd_entry.uid.as_raw(),
             primary_group,
             extra_groups,
-            comment: passwd_entry.comment,
-            home: passwd_entry.home,
-            shell: passwd_entry.shell,
+            comment: passwd_entry.gecos.to_string_lossy().into_owned(),
+            home: passwd_entry.dir.to_string_lossy().into_owned(),
+            shell: passwd_entry.shell.to_string_lossy().into_owned(),
         })
     }
 
@@ -553,82 +548,44 @@ impl ResourceType for User {
     }
 }
 
-/// One entry from `/etc/passwd`, surfaced as typed fields.
-struct PasswdEntry {
-    uid: u32,
+/// What a lookup of the user `name` in the passwd database said, as
+/// `getpwnam_r` gives it: an entry, no entry, or an error. No entry is the
+/// one answer that reads as absent. An error is a lookup that could not
+/// look, and gives no state.
+///
+/// glibc gives an error only where the last service `nsswitch.conf` lists
+/// for the database failed. Where an earlier one failed, such as a file
+/// that cannot be opened, and the last said "no entry", the lookup says
+/// "no entry" too, and nothing here can tell.
+///
+/// `getent passwd` cannot stand in for this: it exits 2 for a lookup that
+/// failed as it does for a user that is not there.
+fn read_user(
+    name: &str,
+    lookup: nix::Result<Option<nix::unistd::User>>,
+) -> Result<Option<nix::unistd::User>, UserStateError> {
+    lookup.map_err(|source| UserStateError::LookupUser {
+        name: name.to_string(),
+        source,
+    })
+}
+
+/// The name of a user's primary group, from what a lookup of its `gid` in
+/// the group database said, as `getgrgid_r` gives it. A lookup that could
+/// not look is an error here too.
+fn read_primary_group(
     gid: u32,
-    comment: String,
-    home: String,
-    shell: String,
-}
-
-/// Read a single user from the NSS passwd database. `None` if the user doesn't exist
-/// (which `getent` signals by exiting non-zero).
-async fn get_passwd_entry(name: &str) -> Result<Option<PasswdEntry>, UserStateError> {
-    let outcome = Command::new("getent")
-        .args(["passwd", name])
-        .outcome()
-        .await?;
-    if !outcome.status.success() {
-        return Ok(None);
+    lookup: nix::Result<Option<nix::unistd::Group>>,
+) -> Result<String, UserStateError> {
+    match lookup {
+        Ok(Some(group)) => Ok(group.name),
+        // Note(cc): A user without a resolvable primary group shouldn't happen on a
+        // well-formed system, but we don't want to block on it - return an empty group
+        // name and let the change() logic treat it as a mismatch against whatever the
+        // plan declares.
+        Ok(None) => Ok(String::new()),
+        Err(source) => Err(UserStateError::LookupGroup { gid, source }),
     }
-
-    let stdout = String::from_utf8_lossy(&outcome.stdout);
-
-    // passwd format: name:password:uid:gid:gecos:home:shell
-    // Note(cc): the GECOS field itself can contain commas (full name, office, phone, etc.)
-    // but not colons, so a 7-field split is always safe.
-    let line = stdout.lines().next().unwrap_or("");
-    let parts: Vec<&str> = line.splitn(7, ':').collect();
-    if parts.len() < 7 {
-        return Err(UserStateError::ParsePasswd {
-            output: stdout.into_owned(),
-        });
-    }
-
-    let uid = parts[2]
-        .parse::<u32>()
-        .map_err(|source| UserStateError::ParseUid {
-            value: parts[2].to_string(),
-            source,
-        })?;
-    let gid = parts[3]
-        .parse::<u32>()
-        .map_err(|source| UserStateError::ParseGid {
-            value: parts[3].to_string(),
-            source,
-        })?;
-
-    Ok(Some(PasswdEntry {
-        uid,
-        gid,
-        comment: parts[4].to_string(),
-        home: parts[5].to_string(),
-        shell: parts[6].trim_end().to_string(),
-    }))
-}
-
-/// Resolve a numeric gid to its group name via `getent group <gid>`.
-async fn get_group_name_for_gid(gid: u32) -> Result<Option<String>, UserStateError> {
-    let outcome = Command::new("getent")
-        .args(["group", &gid.to_string()])
-        .outcome()
-        .await?;
-    if !outcome.status.success() {
-        return Ok(None);
-    }
-
-    let stdout = String::from_utf8_lossy(&outcome.stdout);
-
-    // group format: name:password:gid:members
-    let line = stdout.lines().next().unwrap_or("");
-    let name = line.split(':').next().unwrap_or("");
-    if name.is_empty() {
-        return Err(UserStateError::ParseGroup {
-            output: stdout.into_owned(),
-        });
-    }
-    Ok(Some(name.to_string()))
 }
 
 /// All supplementary groups for `name`, i.e. every group the user is a member of
@@ -716,12 +673,68 @@ mod key_tests {
 }
 
 #[cfg(test)]
+mod probe_tests {
+    use nix::errno::Errno;
+
+    use super::*;
+
+    #[test]
+    fn a_user_probe_that_could_not_look_fails_and_gives_no_state() {
+        let read = read_user("deploy", Err(Errno::EIO));
+        assert!(
+            matches!(
+                &read,
+                Err(UserStateError::LookupUser { name, source: Errno::EIO }) if name == "deploy"
+            ),
+            "{read:?}"
+        );
+    }
+
+    #[test]
+    fn a_user_probe_that_could_not_look_up_the_primary_group_fails_and_gives_no_state() {
+        let read = read_primary_group(1500, Err(Errno::EIO));
+        assert!(
+            matches!(
+                &read,
+                Err(UserStateError::LookupGroup {
+                    gid: 1500,
+                    source: Errno::EIO
+                })
+            ),
+            "{read:?}"
+        );
+    }
+
+    #[test]
+    fn a_user_that_is_not_there_is_an_answer() {
+        let read = read_user("deploy", Ok(None));
+        assert!(matches!(read, Ok(None)), "{read:?}");
+    }
+
+    /// The lookup the probe makes, made for real: this machine's passwd
+    /// database says "no entry", and not an error, for a name it does not
+    /// hold.
+    #[test]
+    fn a_user_this_machine_does_not_hold_reads_as_absent() {
+        let name = "lusid-test-no-such-user";
+        let read = read_user(name, nix::unistd::User::from_name(name));
+        assert!(matches!(read, Ok(None)), "{read:?}");
+    }
+
+    #[test]
+    fn a_primary_group_that_is_not_there_reads_as_no_name() {
+        let read = read_primary_group(1500, Ok(None));
+        assert!(matches!(&read, Ok(name) if name.is_empty()), "{read:?}");
+    }
+}
+
+#[cfg(test)]
 mod unknown_tests {
     use super::*;
     use crate::probe::cannot_probe_yet_without_its_program;
 
     #[tokio::test]
-    async fn a_user_atom_cannot_be_probed_yet_where_getent_or_id_is_not_there() {
+    async fn a_user_atom_cannot_be_probed_yet_where_id_is_not_there() {
         cannot_probe_yet_without_its_program(|error| User::cannot_probe_yet(&error.into())).await;
     }
 }
