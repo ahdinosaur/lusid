@@ -8,8 +8,11 @@
 //! is staged whole, and each of the others that lies in the project is
 //! staged at its own place there ([`beside`]). So the staged run finds the
 //! files of the project that a check of the plan found, but for a source
-//! under the secrets directory and a file reached through a symlink
-//! inside a directory that is staged whole.
+//! under the secrets directory.
+//!
+//! The copy holds no symlink, so the one thing a path asks the disk,
+//! whether a `..` in it follows a symlink, is answered here: a plan this
+//! read refuses for that is one no run is started for ([`read_beside`]).
 //!
 //! TODO(cc): a source under the secrets directory is staged all the same
 //! where a directory that is staged whole holds it: the plan file's
@@ -60,6 +63,12 @@ impl Left {
 /// lies under a directory listed here is staged with that, so neither is
 /// listed. That holds for a source under the secrets directory too: it
 /// is left only where no directory that is staged whole holds it.
+///
+/// The copy of a directory leaves out each symlink inside it. So what the
+/// plan reads through a symlink below such a directory is not staged with
+/// it, and is listed: put for itself, a file or a directory is read
+/// through a symlink, and stands at the place the plan's text gives it.
+/// This is the one read of the disk here.
 pub(crate) fn beside(
     reads: &Reads,
     root: &Path,
@@ -107,8 +116,8 @@ pub(crate) fn beside(
         let place = entry.place();
         let with_another = directories
             .iter()
-            .any(|directory| *directory != place && place.starts_with(directory));
-        if place.starts_with(plan_dir) || with_another {
+            .any(|directory| *directory != place && copied_with(root, directory, place));
+        if copied_with(root, plan_dir, place) || with_another {
             continue;
         }
         if among_secrets.contains(place) {
@@ -121,15 +130,47 @@ pub(crate) fn beside(
     (beside, left)
 }
 
+/// Whether the copy of the directory at `directory` holds what is at
+/// `place`, both places in the project at `root`: `place` lies under the
+/// directory, and no part of it below the directory is a symlink, the
+/// last part among them.
+///
+/// A part that is not there is no symlink: nothing is read through it. A
+/// part that cannot be read for another cause is taken as not copied, so
+/// that the place is put for itself, and a put that cannot read it fails
+/// by its name.
+fn copied_with(root: &Path, directory: &Path, place: &Path) -> bool {
+    let Ok(below) = place.strip_prefix(directory) else {
+        return false;
+    };
+    let mut part = root.join(directory);
+    below.components().all(|component| {
+        part.push(component);
+        match part.symlink_metadata() {
+            Ok(metadata) => !metadata.is_symlink(),
+            Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+        }
+    })
+}
+
 /// What a run in `mode` of the plan of `entry` stages beside the plan
 /// file's directory, in the project at `root`: [`beside`], of the plan as
 /// it reads on this machine for the machine the entry declares, as a check
 /// reads it. A read of the records stages no plan, and reads none here.
 ///
-/// A source that is left is logged by its path, with why. A plan that
-/// does not read here gives nothing to stage, and the mistake is logged:
-/// the worker reads the plan on its own machine, and its run says what is
-/// wrong with it there.
+/// A source that is left is logged by its path, with why.
+///
+/// A plan that this read refuses for a `..` that follows a symlink starts
+/// no run: the error is that refusal, as a check gives it
+/// ([`AppError::PlanRefused`]). The staged copy holds no symlink, so the
+/// worker would take the `..` out by the text and read another file.
+///
+/// A plan that does not read here for another cause gives nothing to
+/// stage, and the mistake is logged: the plan may read on its machine
+/// where it does not here, so the worker reads it there, and its run says
+/// what is wrong with it. Nothing has read the paths after that mistake,
+/// so the worker reads them by their text, in a copy of the plan file's
+/// directory with each symlink left out.
 pub(crate) async fn read_beside(
     root: &Path,
     entry: &MachineConfig,
@@ -145,20 +186,21 @@ pub(crate) async fn read_beside(
     // not `Send`. A run an MCP tool starts is a future that moves between
     // threads, so the read is driven to its end on one thread of its own.
     let runtime = tokio::runtime::Handle::current();
-    let read = move || {
-        runtime
-            .block_on(lusid_apply::reads(options))
-            .map_err(|mistake| mistake.message)
-    };
+    let read = move || runtime.block_on(lusid_apply::reads(options));
     let reads = tokio::task::spawn_blocking(read)
         .await
         .map_err(AppError::ReadBeside)?;
     let reads = match reads {
         Ok(reads) => reads,
-        Err(mistake) => {
+        Err(unread) if unread.dot_dot_after_symlink => {
+            return Err(AppError::PlanRefused {
+                error: Box::new(unread.mistake),
+            });
+        }
+        Err(unread) => {
             tracing::warn!(
                 plan = %plan,
-                mistake,
+                mistake = unread.mistake.message,
                 "the plan does not read on this machine, so what it reads outside its plan \
                  file's directory is not known, and that directory alone is staged"
             );
@@ -310,6 +352,59 @@ setup: (params, system) =>
                 Beside::File(PathBuf::from("files/motd")),
                 Beside::File(PathBuf::from("shared/tools.lusid")),
                 Beside::Directory(PathBuf::from("site")),
+            ]
+        );
+        assert_eq!(left, []);
+    }
+
+    /// The copy of a directory leaves out each symlink in it. So what a
+    /// plan reads through a symlink below a directory that is staged whole
+    /// is staged for itself, and a symlink that nothing is read through
+    /// is left out.
+    #[test]
+    fn what_a_plan_reads_through_a_symlink_inside_a_directory_that_is_staged_whole_is_staged_for_itself()
+     {
+        let project = tempfile::TempDir::new().expect("create the scratch project");
+        let root = project.path();
+        for directory in ["plans/plain", "shared", "site", "unread"] {
+            std::fs::create_dir_all(root.join(directory)).expect("make the directory");
+        }
+        let link = |link: &str, to: &str| {
+            std::os::unix::fs::symlink(to, root.join(link)).expect("create the symlink");
+        };
+        link("plans/ext", "../shared");
+        link("plans/web.lusid", "../shared/web.lusid");
+        link("plans/unread", "../unread");
+        link("site/assets", "../shared");
+        let at = |place: &str| root.join(place);
+        let reads = Reads {
+            plans: vec![
+                at("plans/web.lusid"),
+                at("plans/ext/tools.lusid"),
+                at("plans/plain/inner.lusid"),
+            ],
+            sources: vec![
+                HostSource::File(at("plans/ext/motd")),
+                HostSource::Directory(at("plans/ext/pages")),
+                HostSource::File(at("plans/plain/motd")),
+                HostSource::Directory(at("site")),
+                HostSource::File(at("site/index.html")),
+                HostSource::File(at("site/assets/logo")),
+            ],
+            secrets_dir: at("secrets"),
+        };
+
+        let (beside, left) = beside(&reads, root, &web());
+
+        assert_eq!(
+            beside,
+            [
+                Beside::File(PathBuf::from("plans/ext/motd")),
+                Beside::Directory(PathBuf::from("plans/ext/pages")),
+                Beside::File(PathBuf::from("plans/ext/tools.lusid")),
+                Beside::File(PathBuf::from("plans/web.lusid")),
+                Beside::Directory(PathBuf::from("site")),
+                Beside::File(PathBuf::from("site/assets/logo")),
             ]
         );
         assert_eq!(left, []);

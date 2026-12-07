@@ -76,6 +76,7 @@ A plan file is named by its place in the project: its location relative to the d
 - A `plan` that names the project's own directory, as `plan = "."`, is refused too: it names no file.
 - **A `plan` is relative.** An absolute path is refused too, wherever it leads, a file of the project among them: it names the file in one checkout, and through a symlink to the project it reads by how the project was reached.
 - A `..` that follows a symlink is refused, since the text and the disk lead to different files there.
+- A plan file may be a symlink, or lie below one, with no `..` after it: it is named by its text, and a run in a dev VM or over SSH is staged the file at that name.
 - A nested plan is held to the same rules: see [module forms](./plan-syntax.md#module-forms).
 
 ### `os`

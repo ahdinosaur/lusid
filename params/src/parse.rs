@@ -191,6 +191,31 @@ pub enum ParseError {
 }
 
 impl ParseError {
+    /// Whether this error, or the innermost error it wraps, refuses a
+    /// host path for a `..` that follows a symlink. The symlink is on the
+    /// machine the path was read on, so that machine alone can refuse it.
+    pub fn dot_dot_after_symlink(&self) -> bool {
+        match self {
+            Self::ListItem { error, .. } | Self::Field { error, .. } => {
+                error.inner().dot_dot_after_symlink()
+            }
+            Self::HostPathDotDotAfterSymlink { .. } => true,
+            Self::TypeMismatch { .. }
+            | Self::NumberOutOfRangeU32 { .. }
+            | Self::HostPathNotRelative { .. }
+            | Self::HostPathNoSourceDir { .. }
+            | Self::TargetPathNotAbsolute { .. }
+            | Self::TargetPathNotOneSpelling { .. }
+            | Self::UnitNameWithoutType { .. }
+            | Self::UnitNameCharacter { .. }
+            | Self::UnitNameEmpty { .. }
+            | Self::MissingField { .. }
+            | Self::UnknownField { .. }
+            | Self::UnknownDiscriminator { .. }
+            | Self::InvalidValue { .. } => false,
+        }
+    }
+
     /// The span of the innermost error this one wraps, where it wraps one.
     /// An error that wraps none is placed by the span it is carried under.
     pub fn span(&self) -> Option<Span> {
@@ -660,12 +685,15 @@ pub fn parse_host_path(value: Spanned<Value>) -> Result<PathBuf, Spanned<ParseEr
     resolve_by_text(&path).map_err(|error| {
         // Both are named from the plan file's directory where they are
         // under it, so the message holds no location on the worker's
-        // machine.
+        // machine. That directory itself has no name from there, so where
+        // it is the symlink it is named by where it is, as a symlink
+        // above it is.
         let source = span.source();
         let source_dir = Path::new(source.as_str()).parent();
         let written = |path: &Path| {
             source_dir
                 .and_then(|dir| path.strip_prefix(dir).ok())
+                .filter(|under| !under.as_os_str().is_empty())
                 .unwrap_or(path)
                 .to_string_lossy()
                 .into_owned()
@@ -935,6 +963,31 @@ mod tests {
             err.inner(),
             ParseError::HostPathNotRelative { .. }
         ));
+    }
+
+    /// From the plan file's directory that directory itself has no name,
+    /// so where it is the symlink the `..` follows, the refusal names it
+    /// by where it is: a name a reader can find.
+    #[test]
+    fn the_refusal_of_a_host_path_names_the_symlink_where_it_is_the_plan_file_s_own_directory() {
+        let dir = tempfile::tempdir().expect("create the temp dir");
+        std::fs::create_dir(dir.path().join("real")).expect("create the real directory");
+        let plans = dir.path().join("plans");
+        std::os::unix::fs::symlink("real", &plans).expect("create the symlink");
+        let plan_file = plans.join("web.lusid");
+        let source = plan_file.to_str().expect("the temp dir is UTF-8");
+
+        let value = Spanned::new(Value::String("../motd".into()), span(source));
+        let error = parse_host_path(value).unwrap_err();
+
+        match error.inner() {
+            ParseError::HostPathDotDotAfterSymlink { value, symlink } => {
+                assert_eq!(value, "../motd");
+                assert_eq!(Path::new(symlink), plans);
+            }
+            other => panic!("expected HostPathDotDotAfterSymlink, got {other:?}"),
+        }
+        assert!(error.inner().dot_dot_after_symlink());
     }
 
     /// Empty span source means the value has no anchoring file (CLI params,

@@ -698,6 +698,22 @@ pub enum AppError {
         source: std::io::Error,
     },
 
+    /// A path the plan writes holds a `..` that follows a symlink, in a
+    /// `module` or in a host path. A run in a dev VM or over SSH reads a
+    /// copy of the project that holds no symlink, and would read another
+    /// file there, so none was started. `error` is the mistake a check of
+    /// the plan gives. Write the path so that no symlink comes before the
+    /// `..`.
+    #[error(
+        "the plan has a mistake, and no run was started ({}): {}",
+        tui::kind_word(&error.kind),
+        tui::placed(&error.kind, &error.message)
+    )]
+    PlanRefused {
+        /// Boxed, so that a mistake's fields do not size every error.
+        error: Box<lusid_apply_stdio::RunError>,
+    },
+
     /// The read of a plan for what its run stages did not come back: the
     /// thread it ran on panicked. That is a fault of lusid's, and no
     /// mistake of the plan.
@@ -2845,6 +2861,11 @@ pub(crate) async fn boot_dev(config: &Config, machine_id: &str) -> Result<DevVm<
 
 /// The run of a machine's dev VM: boot the VM ([`boot_dev`]), then run the
 /// worker there ([`run_in_dev_vm`]).
+///
+/// Bringing the VM up may take minutes, and `stage::read_beside` may
+/// refuse the plan, which starts no run. So the plan is read once before
+/// the boot, for that refusal alone. `run_in_dev_vm` reads it again, as it
+/// stands once the VM is up, for what the way stages.
 async fn run_dev<Out>(
     config: Config,
     machine_id: String,
@@ -2856,6 +2877,8 @@ async fn run_dev<Out>(
 where
     Out: AsyncWrite + Unpin,
 {
+    let entry = config.get_machine(&machine_id)?;
+    stage::read_beside(config.root(), &entry, &secrets_dir, &mode).await?;
     let vm = boot_dev(&config, &machine_id).await?;
     run_in_dev_vm(
         vm,
@@ -4050,7 +4073,7 @@ mod tests {
 hostname = "web-a"
 arch = "x86-64"
 os = { type = "linux", linux = "debian", debian = 13 }
-remote = { host = "web-a.lan" }
+remote = { host = "web-a.invalid" }
 "#,
         )
         .expect("the test's entry is one");
@@ -4212,6 +4235,315 @@ setup: (params, system) =>
         let params: toml::Value = toml::from_str(r#"motd = "./files/motd""#).unwrap();
 
         a_staged_run_reads_what_a_check_calls_sound(project.path(), web_entry(Some(params))).await;
+    }
+
+    /// A symlink at `link` in `project` that leads to `to`, a path from
+    /// the symlink's own directory.
+    fn link_in(project: &Path, link: &str, to: &str) {
+        std::os::unix::fs::symlink(to, project.join(link)).expect("create the symlink");
+    }
+
+    /// The config of a project at `project` whose one machine, `web`, has
+    /// the entry `entry`.
+    fn config_of(project: &Path, entry: MachineConfig) -> Config {
+        Config {
+            path: project.join("lusid.toml"),
+            machines: std::collections::BTreeMap::from([("web".to_owned(), entry)]),
+            log: "info".to_owned(),
+        }
+    }
+
+    /// A parse of the machine `web` of `config` in its dev VM, from the
+    /// point where the VM is up, over `session`.
+    async fn parse_in_the_dev_vm(config: Config, session: StandIn) -> Result<(), AppError> {
+        let vm = DevVm {
+            session,
+            user: "debian".to_owned(),
+            ready_check: None,
+            worker: b"worker",
+            keypair: SshKeypair::create().expect("make the VM's keypair"),
+        };
+        let secrets_dir = config.root().join("secrets");
+        let run = run_in_dev_vm(
+            vm,
+            config,
+            "web".to_owned(),
+            secrets_dir,
+            None,
+            Mode::Parse,
+            PLAIN,
+        );
+        tokio::time::timeout(STAND_IN_BUDGET, run)
+            .await
+            .expect("the run returned")
+    }
+
+    /// Hold that a check calls the plan of `entry` in `project` a mistake,
+    /// and that a run in the dev VM and one over SSH each end with that
+    /// mistake before they take a step on their machine: the dev way's
+    /// session is asked for nothing, and the remote way opens none.
+    async fn a_staged_run_ends_with_the_plan_error_a_check_gives_and_puts_nothing(
+        project: &Path,
+        entry: MachineConfig,
+    ) -> lusid_apply_stdio::RunError {
+        let secrets_dir = project.join("secrets");
+        let options = check::check_options(project, &entry, &secrets_dir).unwrap();
+        let checked = lusid_apply::check(options)
+            .await
+            .expect_err("a check calls the plan a mistake");
+        assert!(
+            matches!(checked.kind, lusid_apply_stdio::RunErrorKind::Plan { .. }),
+            "{checked:?}"
+        );
+
+        let session = clean_session(Some(0));
+        let steps = session.steps();
+        let dev = parse_in_the_dev_vm(config_of(project, entry.clone()), session).await;
+        match dev {
+            Err(AppError::PlanRefused { error }) => assert_eq!(*error, checked),
+            other => panic!("the dev way was not refused: {other:?}"),
+        }
+        assert_eq!(steps.taken(), [] as [String; 0], "the dev way's steps");
+
+        // The entry's host is in a domain that names no machine, and the
+        // refusal comes before the connection, so none is tried.
+        let remote = run_remote(
+            config_of(project, entry),
+            "web".to_owned(),
+            secrets_dir,
+            None,
+            Mode::Parse,
+            PLAIN,
+        );
+        let remote = tokio::time::timeout(STAND_IN_BUDGET, remote)
+            .await
+            .expect("the run returned");
+        match remote {
+            Err(AppError::PlanRefused { error }) => assert_eq!(*error, checked),
+            other => panic!("the remote way was not refused: {other:?}"),
+        }
+        checked
+    }
+
+    /// A plan file that calls `module` as its one item.
+    fn calling(module: &str) -> String {
+        format!(
+            "name: \"web\"\nversion: \"0.1.0\"\n\nsetup: (params, system) =>\n  \
+             - module: \"{module}\"\n    id: \"tools\"\n"
+        )
+    }
+
+    /// A plan file whose one item sources the file at `source`.
+    fn sourcing(source: &str) -> String {
+        format!(
+            "name: \"web\"\nversion: \"0.1.0\"\n\nsetup: (params, system) =>\n  \
+             - module: \"@resource/file\"\n    id: \"motd\"\n    params:\n      \
+             state: \"sourced\"\n      source: \"{source}\"\n      path: \"/etc/motd\"\n"
+        )
+    }
+
+    /// By its text `./linked/../tools.lusid` is `plans/tools.lusid`, which
+    /// is there. On disk it is the `tools.lusid` above where the symlink
+    /// leads. The copy a way stages holds no symlink, so its worker would
+    /// read the first.
+    #[tokio::test]
+    async fn a_dot_dot_after_a_symlink_in_a_module_ends_a_dev_and_a_remote_run_with_the_plan_error_a_check_gives_and_the_way_puts_nothing()
+     {
+        let project = scratch_project(&[
+            ("plans/web.lusid", &calling("./linked/../tools.lusid")),
+            ("plans/tools.lusid", TOOLS_PLAN),
+            ("shared/real/keep", ""),
+        ]);
+        link_in(project.path(), "plans/linked", "../shared/real");
+
+        let refused = a_staged_run_ends_with_the_plan_error_a_check_gives_and_puts_nothing(
+            project.path(),
+            web_entry(None),
+        )
+        .await;
+
+        let lusid_apply_stdio::RunErrorKind::Plan { file, span } = &refused.kind else {
+            panic!("a plan error: {refused:?}");
+        };
+        assert_eq!(file, "plans/web.lusid");
+        assert!(span.is_some(), "the refusal is placed: {refused:?}");
+        assert!(
+            refused
+                .message
+                .contains(r#"a ".." in it follows the symlink "plans/linked""#),
+            "{}",
+            refused.message
+        );
+    }
+
+    #[tokio::test]
+    async fn a_dot_dot_after_a_symlink_in_a_host_path_ends_a_dev_and_a_remote_run_with_the_plan_error_a_check_gives_and_the_way_puts_nothing()
+     {
+        let project = scratch_project(&[
+            ("plans/web.lusid", &sourcing("./linked/../motd")),
+            ("plans/motd", "hello\n"),
+            ("shared/real/keep", ""),
+        ]);
+        link_in(project.path(), "plans/linked", "../shared/real");
+
+        let refused = a_staged_run_ends_with_the_plan_error_a_check_gives_and_puts_nothing(
+            project.path(),
+            web_entry(None),
+        )
+        .await;
+
+        let lusid_apply_stdio::RunErrorKind::Plan { file, span } = &refused.kind else {
+            panic!("a plan error: {refused:?}");
+        };
+        assert_eq!(file, "plans/web.lusid");
+        assert!(span.is_some(), "the refusal is placed: {refused:?}");
+        assert!(
+            refused
+                .message
+                .contains(r#"a ".." in it follows the symlink "linked""#),
+            "{}",
+            refused.message
+        );
+    }
+
+    /// The refusal of a path in a nested plan stops the run too, and is
+    /// placed in that plan's file.
+    #[tokio::test]
+    async fn a_dot_dot_after_a_symlink_in_a_nested_plan_ends_a_staged_run_as_one_in_the_machine_s_plan_does()
+     {
+        let project = scratch_project(&[
+            ("plans/web.lusid", &calling("./inner/call.lusid")),
+            ("plans/inner/call.lusid", &sourcing("./linked/../motd")),
+            ("plans/inner/motd", "hello\n"),
+            ("shared/real/keep", ""),
+        ]);
+        link_in(project.path(), "plans/inner/linked", "../../shared/real");
+
+        let refused = a_staged_run_ends_with_the_plan_error_a_check_gives_and_puts_nothing(
+            project.path(),
+            web_entry(None),
+        )
+        .await;
+
+        let lusid_apply_stdio::RunErrorKind::Plan { file, .. } = &refused.kind else {
+            panic!("a plan error: {refused:?}");
+        };
+        assert_eq!(file, "plans/inner/call.lusid");
+    }
+
+    /// A plan may read on its machine where it does not read here: the
+    /// entry declares no user, so a plan that reads `system.user` is a
+    /// mistake in a check, and none for a worker that reads its machine's
+    /// user. So such a mistake stops no run.
+    #[tokio::test]
+    async fn a_plan_a_check_calls_a_mistake_for_another_cause_is_still_staged_and_started() {
+        let web = r#"name: "web"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/directory"
+    id: "home"
+    params:
+      state: "present"
+      path: system.user.home + "/.config"
+"#;
+        let project = scratch_project(&[("plans/web.lusid", web)]);
+        let entry = web_entry(None);
+        let secrets_dir = project.path().join("secrets");
+        let options = check::check_options(project.path(), &entry, &secrets_dir).unwrap();
+        let checked = lusid_apply::check(options).await;
+        assert!(checked.is_err(), "a check calls the plan a mistake");
+
+        let staged_and_started = |steps: Vec<String>, label: &str| {
+            let plans = project.path().join("plans");
+            let put = format!("put the directory {} at ", plans.display());
+            assert!(
+                steps.iter().any(|step| step.starts_with(&put)),
+                "`{label}` staged the plan file's directory: {steps:#?}"
+            );
+            assert!(
+                steps.iter().any(|step| step.starts_with("start ")),
+                "`{label}` started its worker: {steps:#?}"
+            );
+        };
+
+        let session = clean_session(Some(0));
+        let steps = session.steps();
+        parse_in_the_dev_vm(config_of(project.path(), entry.clone()), session)
+            .await
+            .expect("the run in the dev VM went on");
+        staged_and_started(steps.taken(), "parse web --dev");
+
+        let session = clean_session(Some(0));
+        let steps = session.steps();
+        let beside = stage::read_beside(project.path(), &entry, &secrets_dir, &Mode::Parse)
+            .await
+            .expect("the read stops no run");
+        let job = Job {
+            root: project.path(),
+            plan: entry.plan.clone(),
+            beside,
+            mode: Mode::Parse,
+            ..job()
+        };
+        let remote = remote_as("root");
+        run_within_budget(remote_way(session, job, &remote, Vec::new()), "parse web")
+            .await
+            .expect("the run over SSH went on");
+        staged_and_started(steps.taken(), "parse web");
+    }
+
+    /// The copy of a directory leaves out each symlink inside it, so what
+    /// a plan reads through one is staged for itself, at the place the
+    /// plan's text gives it.
+    #[tokio::test]
+    async fn a_nested_plan_and_a_host_path_source_reached_through_a_symlink_inside_the_plan_file_s_directory_are_read_by_a_staged_run()
+     {
+        let web = r#"name: "web"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "./ext/tools.lusid"
+    id: "tools"
+  - module: "@resource/file"
+    id: "motd"
+    params:
+      state: "sourced"
+      source: "./ext/motd"
+      path: "/etc/motd"
+  - module: "@resource/directory"
+    id: "site"
+    params:
+      state: "sourced"
+      source: "./ext/site"
+      path: "/srv/site"
+  - module: "@resource/file"
+    id: "banner"
+    params:
+      state: "sourced"
+      source: "./banner"
+      path: "/etc/banner"
+"#;
+        let project = scratch_project(&[
+            ("plans/web.lusid", web),
+            ("shared/tools.lusid", TOOLS_PLAN),
+            ("shared/motd", "hello\n"),
+            ("shared/site/index.html", "<p>hello</p>\n"),
+            ("shared/banner", "welcome\n"),
+        ]);
+        link_in(project.path(), "plans/ext", "../shared");
+        // A source that is itself a symlink.
+        link_in(project.path(), "plans/banner", "../shared/banner");
+
+        a_staged_run_reads_what_a_check_calls_sound(project.path(), web_entry(None)).await;
+    }
+
+    #[tokio::test]
+    async fn a_machine_s_plan_file_that_is_a_symlink_is_read_by_a_staged_run() {
+        let project = scratch_project(&[("shared/web.lusid", TOOLS_PLAN), ("plans/keep", "")]);
+        link_in(project.path(), "plans/web.lusid", "../shared/web.lusid");
+
+        a_staged_run_reads_what_a_check_calls_sound(project.path(), web_entry(None)).await;
     }
 
     #[tokio::test]

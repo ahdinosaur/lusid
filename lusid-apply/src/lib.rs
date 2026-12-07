@@ -81,7 +81,7 @@ pub use crate::answers::AnswersError;
 use crate::answers::{Answered, Answers, Asked, Listener, Road, ask_token};
 use crate::approval::Approved;
 pub use crate::approval::OtherPlan;
-pub use crate::check::{CheckOptions, Reads, Sound, check, reads};
+pub use crate::check::{CheckOptions, Reads, Sound, Unread, check, reads};
 use crate::message::message_for_stream;
 use crate::output::{OUTPUT_BOUND, Written, read_output};
 pub use crate::read::{Read, ReadError, read_records};

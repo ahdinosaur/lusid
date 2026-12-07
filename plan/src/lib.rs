@@ -99,6 +99,22 @@ impl PlanError {
         span.and_then(in_a_file)
     }
 
+    /// Whether this error refuses a path for a `..` that follows a
+    /// symlink: a `module`, or a host path an item or a handler of its
+    /// `on_change` reads, in this plan or in a nested one. The symlink is
+    /// on the machine the plan was read on, so a read of the plan on a
+    /// copy of the project that holds no symlink does not meet it.
+    pub fn dot_dot_after_symlink(&self) -> bool {
+        match self {
+            Self::PlanItemToResource(error) => error.dot_dot_after_symlink(),
+            Self::StoreRead { .. }
+            | Self::InvalidUtf8(_)
+            | Self::Load(_)
+            | Self::Validate(_)
+            | Self::Eval(_) => false,
+        }
+    }
+
     /// The plan this error arose in: `root`, the plan that was planned, or
     /// the nested plan furthest down that failed.
     pub fn plan_id<'a>(&'a self, root: &'a PlanId) -> &'a PlanId {
@@ -242,6 +258,23 @@ pub enum PlanItemToResourceError {
 }
 
 impl PlanItemToResourceError {
+    /// As [`PlanError::dot_dot_after_symlink`].
+    fn dot_dot_after_symlink(&self) -> bool {
+        match self {
+            Self::Parse(error) => error.inner().dot_dot_after_symlink(),
+            Self::Module { error, .. } => {
+                matches!(error, PlanNameError::DotDotAfterSymlink { .. })
+            }
+            Self::PlanSubtree { error, .. } => error.dot_dot_after_symlink(),
+            Self::MissingParams { .. }
+            | Self::UnsupportedResourceModuleId { .. }
+            | Self::OperationModuleAsTopLevel { .. }
+            | Self::OnChangeOnNonResource { .. }
+            | Self::OnChangeItemModuleNotAnOperation { .. }
+            | Self::UnsupportedOperationModuleId { .. } => false,
+        }
+    }
+
     /// The span this error points at, where it has one: the innermost.
     pub fn span(&self) -> Option<Span> {
         match self {

@@ -80,23 +80,51 @@ pub struct Reads {
 /// for a plan error holds the plan file by its name and the place in it,
 /// and its message.
 pub async fn check(options: CheckOptions) -> Result<Sound, RunError> {
-    let (read, _) = read(options).await?;
+    let root_path = options.root_path.clone();
+    let plan_id = options.plan_id.clone();
+    let (read, _) = read(options)
+        .await
+        .map_err(|error| mistake(&error, &root_path, &plan_id))?;
     Ok(Sound {
         atoms: read.atom_epochs.iter().map(Vec::len).sum(),
         epochs: read.atom_epochs.len(),
     })
 }
 
+/// Why a plan gave no [`Reads`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unread {
+    /// The mistake, as [`check`] gives it.
+    pub mistake: RunError,
+
+    /// Whether the mistake is a `..` that follows a symlink, in a
+    /// `module` or in a host path. A copy of the project that holds no
+    /// symlink reads such a path by its text, to another file than this
+    /// machine's disk leads to. So a way in that stages such a copy
+    /// starts no run of this plan.
+    pub dot_dot_after_symlink: bool,
+}
+
 /// Say what a sound plan reads on this machine: [`Reads`]. The plan is
 /// read as [`check`] reads it, and a plan with a mistake gives the mistake
-/// a check gives.
-pub async fn reads(options: CheckOptions) -> Result<Reads, RunError> {
-    let (_, reads) = read(options).await?;
-    Ok(reads)
+/// a check gives. It is boxed, so that it does not size the result.
+pub async fn reads(options: CheckOptions) -> Result<Reads, Box<Unread>> {
+    let root_path = options.root_path.clone();
+    let plan_id = options.plan_id.clone();
+    match read(options).await {
+        Ok((_, reads)) => Ok(reads),
+        Err(error) => Err(Box::new(Unread {
+            mistake: mistake(&error, &root_path, &plan_id),
+            dot_dot_after_symlink: matches!(
+                &error,
+                ApplyError::Plan(error) if error.dot_dot_after_symlink()
+            ),
+        })),
+    }
 }
 
 /// Read the plan `options` names, for [`check`] and [`reads`].
-async fn read(options: CheckOptions) -> Result<(PlanRead, Reads), RunError> {
+async fn read(options: CheckOptions) -> Result<(PlanRead, Reads), ApplyError> {
     let CheckOptions {
         root_path,
         plan_id,
@@ -131,7 +159,6 @@ async fn read(options: CheckOptions) -> Result<(PlanRead, Reads), RunError> {
         Ok((read, reads))
     };
     read.await
-        .map_err(|error| mistake(&error, &root_path, &plan_id))
 }
 
 /// `error` as a failed run's final event would hold it. A check decrypts
@@ -645,7 +672,8 @@ setup: (params, system) =>
         let read = reads(options(dir.path())).await;
         let checked = check(options(dir.path())).await;
 
-        assert!(read.is_err(), "the plan has a mistake");
-        assert_eq!(read.err(), checked.err());
+        let unread = read.expect_err("the plan has a mistake");
+        assert_eq!(Some(unread.mistake), checked.err());
+        assert!(!unread.dot_dot_after_symlink, "no path was refused");
     }
 }

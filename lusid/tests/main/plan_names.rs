@@ -215,6 +215,62 @@ fn a_dot_dot_that_follows_a_symlink_is_a_plan_error_that_names_the_symlink() {
     );
 }
 
+/// A run in a dev VM or over SSH reads a copy of the project that holds
+/// no symlink, so it would take the `..` out by the text. `lusid` reads
+/// the plan here first, and starts no such run: no VM is brought up and no
+/// connection is tried, and the error is the one a check gives.
+#[test]
+fn a_dot_dot_that_follows_a_symlink_starts_no_run_in_a_dev_vm_or_over_ssh() {
+    let project = ScratchProject::new();
+    let elsewhere = project.target();
+    fs::create_dir_all(elsewhere.join("real")).expect("create where the symlink leads");
+    symlink(elsewhere.join("real"), project.project_dir().join("linked"))
+        .expect("create the symlink");
+    project.write_at("tools.lusid", &directory_plan(&elsewhere.join("made")));
+    // A host in a domain that names no machine.
+    project.add_machine("web", "web-a", r#"remote = { host = "web-a.invalid" }"#);
+
+    let plans = [
+        calling("./linked/../tools.lusid", "tools"),
+        sourcing("motd", "./linked/../motd", &elsewhere.join("made")),
+    ];
+    for plan in plans {
+        project.write_plan(&plan);
+        let checked = project.lusid(&["check", "web"]);
+        assert_eq!(checked.code, Some(1), "{checked}");
+        let mistake = checked
+            .stdout
+            .trim_end()
+            .strip_prefix("[mistake] web ")
+            .unwrap_or_else(|| panic!("a check calls the plan a mistake: {checked}"));
+        assert!(
+            mistake.contains(r#"follows the symlink "linked""#),
+            "{checked}"
+        );
+
+        // The run in the dev VM is told no directory to keep a VM under,
+        // so one that went on past the refusal would stop there, with
+        // another error and before any VM.
+        let no_data_dir: [&str; 2] = ["HOME", "XDG_DATA_HOME"];
+        let runs: [(&[&str], &[&str]); 3] = [
+            (&[], &["preview", "web", "--json"]),
+            (&[], &["--no-tui", "apply", "web", "-y"]),
+            (&no_data_dir, &["preview", MACHINE, "--dev", "--json"]),
+        ];
+        for (unset, args) in runs {
+            let run = project.lusid_without(unset, args);
+            assert_eq!(run.code, Some(1), "{args:?}: {run}");
+            assert_eq!(run.stdout, "", "{args:?}: {run}");
+            assert!(
+                run.stderr
+                    .contains("the plan has a mistake, and no run was started")
+                    && run.stderr.contains(mistake),
+                "{args:?}: {run}"
+            );
+        }
+    }
+}
+
 #[test]
 fn no_id_in_the_tree_a_preview_sends_holds_an_absolute_path() {
     let project = ScratchProject::new();
