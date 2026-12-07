@@ -2,6 +2,7 @@
 name = "lusid-apply"
 version = "0.2.0"
 edition = "2024"
+license.workspace = true
 
 [dependencies]
 lusid-apply-stdio = { path = "../apply-stdio", version = "0.2" }

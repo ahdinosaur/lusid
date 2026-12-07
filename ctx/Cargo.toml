@@ -2,6 +2,7 @@
 name = "lusid-ctx"
 version = "0.2.0"
 edition = "2024"
+license.workspace = true
 
 [dependencies]
 lusid-http = { path = "../http", version = "0.2" }

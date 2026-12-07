@@ -2,6 +2,7 @@
 name = "lusid-system"
 version = "0.2.0"
 edition = "2024"
+license.workspace = true
 
 [dependencies]
 etc-os-release = "0.1.1"

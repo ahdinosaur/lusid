@@ -2,6 +2,7 @@
 name = "lusid-fs"
 version = "0.2.0"
 edition = "2024"
+license.workspace = true
 
 [dependencies]
 filetime = "0.2.29"

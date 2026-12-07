@@ -2,6 +2,7 @@
 name = "lusid-params"
 version = "0.2.0"
 edition = "2024"
+license.workspace = true
 
 [dependencies]
 rimu-interop = { path = "../rimu-interop", version = "0.2" }

@@ -2,6 +2,7 @@
 name = "lusid-operation"
 version = "0.2.0"
 edition = "2024"
+license.workspace = true
 
 [dependencies]
 lusid-cmd = { path = "../cmd", version = "0.2" }
