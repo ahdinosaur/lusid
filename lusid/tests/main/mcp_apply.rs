@@ -85,7 +85,7 @@ async fn read_to_its_end(client: &McpClient, run: &str) -> Vec<Value> {
 }
 
 /// The names of the applies the project's machine keeps a record of.
-fn applies(project: &ScratchProject) -> Vec<String> {
+pub(crate) fn applies(project: &ScratchProject) -> Vec<String> {
     let records = project.records().into_iter();
     let names = records.map(|(name, _)| name);
     names.filter(|name| name.ends_with("-apply")).collect()

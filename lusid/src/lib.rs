@@ -419,8 +419,16 @@ pub enum Cmd {
         command: SecretsCommand,
     },
     /// Serve the project to an agent over the Model Context Protocol, on
-    /// stdin and stdout. Its tools change nothing a plan manages.
-    Mcp,
+    /// stdin and stdout. Its reading tools change nothing a plan manages,
+    /// and its writing tools may.
+    Mcp {
+        /// Serve the reading tools alone: list no writing tool, and answer
+        /// a call of one as a call of a tool the server does not have. For
+        /// a session that is to read and nothing else, such as one with
+        /// nobody at it.
+        #[arg(long)]
+        reading: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -981,7 +989,7 @@ pub async fn run(cli: Cli, config: Config) -> Result<(), AppError> {
             MachinesCmd::List { json } => cmd_machines_list(config, json).await,
         },
         Cmd::Secrets { command } => cmd_secrets(command, secrets_dir, identity_path).await,
-        Cmd::Mcp => mcp::serve(config, secrets_dir, identity_path)
+        Cmd::Mcp { reading } => mcp::serve(config, secrets_dir, identity_path, reading)
             .await
             .map_err(AppError::Mcp),
     }

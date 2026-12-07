@@ -490,6 +490,7 @@ setup: (params, system) =>
             at_start,
             secrets_dir: project.path().join("secrets"),
             identity_path: None,
+            reading: false,
             one_run: Mutex::new(()),
             previewed: std::sync::Mutex::default(),
             one_boot: Arc::default(),

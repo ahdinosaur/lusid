@@ -666,10 +666,16 @@ lusid --config ./lusid.toml mcp
 
 An MCP client starts this command as a stdio server, for the project `--config` names.
 
+| Flag | Effect |
+| --- | --- |
+| `--reading` | Serve the [reading tools](#tools) alone. The server lists no writing tool, and answers a call of one as it answers a call of any name it does not list. |
+
+`--reading` is for a session that is to read and nothing else, such as one with nobody at it. A tool is served under it by its kind alone, the `lusid/kind` of its `_meta`, so a writing tool lusid gains later is left out too. The reading tools answer under it as they do without it, and `plan_preview` still returns a digest, which nothing in that session can apply. The flag guards the server's tools and nothing else: an agent that can run a shell can run `lusid apply`, or `lusid mcp` without the flag. A client's own setting that denies a tool by its name is the client's rule, and this one is the server's. Without the flag the server serves every tool.
+
 - Stdout carries the protocol's messages, one JSON object per line, and nothing else. lusid's log goes to stderr, at the level `--log` gives.
 - The server takes a client that opens with `server/discover`, as the 2026-07-28 revision of the protocol has it, and one that opens with `initialize`, as the revisions before it do.
 - It runs until the client closes stdin, and then exits `0`, whatever the client asked before: a client may send `server/discover` and go. A stdin that can no longer be read counts as closed. Where an apply the session started is in flight then, the run goes on, and the server names it on stderr as it goes: the session's end is no failure, so the code is `0` and not the `6` of a command that leaves a run.
-- `lusid.toml` is read when the server starts, as for every command, and again at each call of a tool that reads the project, so a tool answers for the file as it stands. A tool that fails returns a tool error, a result with `isError` set and the message as its text: a `lusid.toml` that no longer loads is one. The one exception is a call of [`change_set_apply`](#change_set_apply) from a client on revision 2026-07-28 or later that declares no form, which gets the protocol's own error, as the protocol demands.
+- `lusid.toml` is read when the server starts, as for every command, and again at each call of a tool that reads the project, so a tool answers for the file as it stands. A tool that fails returns a tool error, a result with `isError` set and the message as its text: a `lusid.toml` that no longer loads is one. The one exception is a call of [`change_set_apply`](#change_set_apply) from a client on revision 2026-07-28 or later that declares no form, which gets the protocol's own error, as the protocol demands. A call of a tool the server does not list, a writing tool under `--reading` among them, is no tool that fails: it gets the protocol's error for an unknown tool.
 - The server starts one worker at a time. A call that needs a run, or a read of a machine's records, waits while another call's goes on. An apply is not waited out: [`change_set_apply`](#change_set_apply) and [`plan_rehearse`](#plan_rehearse) each return once their run has said its name, and later calls go on beside the run.
 - One dev VM boots at a time. A call that reaches a dev VM waits while one boots. A call that reaches none does not wait on a VM that `plan_rehearse` boots. It does wait where another tool's call boots a VM, since that boot is part of that call's start.
 
@@ -678,7 +684,7 @@ An MCP client starts this command as a stdio server, for the project `--config` 
 A tool is of one of two kinds, and the tools list marks every tool with its kind: the tool's `_meta` holds `lusid/kind`, as `reading` or `writing`.
 
 - A **reading** tool changes nothing a plan manages, and its description says so in those words.
-- A **writing** tool may change what a plan manages. Its description says so, and never holds the reading tools' sentence. `change_set_apply` and `plan_rehearse` are the writing tools.
+- A **writing** tool may change what a plan manages. Its description says so, and never holds the reading tools' sentence. `change_set_apply` and `plan_rehearse` are the writing tools, and `--reading` serves neither.
 
 The protocol's `readOnlyHint` does not tell the kinds apart. It is a hint, and it is false for a reading tool that reaches a machine, which stages lusid's own files there. No tool runs a command its caller hands it.
 

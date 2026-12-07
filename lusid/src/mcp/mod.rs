@@ -8,7 +8,8 @@
 //! A tool is a `#[tool]` method of [`Server`], and is of one of two kinds,
 //! which the tools list tells apart by each tool's `_meta` ([`KIND`]). A
 //! reading tool changes nothing a plan manages, and its description says so
-//! in those words. A writing tool may, and its description says that. A
+//! in those words. A writing tool may, and its description says that. Under
+//! `--reading` the server has the reading tools alone ([`Server::tools`]). A
 //! reading tool bounds its list through [`bound::fit`]. Every tool answers
 //! a failure of its own with [`tool_error`], and one that reads the project
 //! reads it through [`Server::project`].
@@ -48,13 +49,14 @@ use std::sync::Arc;
 use rmcp::{
     ErrorData, RoleServer, ServerHandler, ServiceExt,
     handler::server::{
+        router::tool::ToolRouter,
         tool::{InputResponses, RequestState},
         wrapper::Parameters,
     },
     model::{
         CallToolResponse, CallToolResult, ClientCapabilities, ContentBlock, ElicitRequest,
         ElicitRequestParams, ElicitationCapability, ElicitationSchema, FormElicitationCapability,
-        InputRequest, InputRequests, InputRequiredResult, MetaObject, ProtocolVersion,
+        InputRequest, InputRequests, InputRequiredResult, MetaObject, ProtocolVersion, Tool,
     },
     schemars::JsonSchema,
     service::{QuitReason, RequestContext, ServerInitializeError},
@@ -114,15 +116,21 @@ pub enum McpError {
 /// A client that closes stdin has ended the session, whatever it asked
 /// before: a client of the 2026-07-28 revision may send `server/discover`
 /// and go, and one that sends nothing has been refused nothing.
+///
+/// Where `reading` is set the server has the reading tools alone: it lists
+/// no writing tool, and answers a call of one as a call of a tool it does
+/// not have.
 pub async fn serve(
     config: Config,
     secrets_dir: PathBuf,
     identity_path: Option<PathBuf>,
+    reading: bool,
 ) -> Result<(), McpError> {
     let server = Server {
         at_start: config,
         secrets_dir,
         identity_path,
+        reading,
         one_run: Mutex::new(()),
         previewed: std::sync::Mutex::default(),
         one_boot: Arc::default(),
@@ -167,6 +175,10 @@ struct Server<V: DevVms> {
     /// every command that runs a worker is given them.
     secrets_dir: PathBuf,
     identity_path: Option<PathBuf>,
+
+    /// Whether the server has the reading tools alone, as `--reading` asks:
+    /// [`Server::tools`].
+    reading: bool,
 
     /// Held while a worker is started, and to the end of a call that waits
     /// on its worker, so that the session starts one at a time. A client
@@ -2003,7 +2015,30 @@ impl<V: DevVms> Server<V> {
     }
 }
 
-#[tool_handler(name = "lusid")]
+impl<V: DevVms> Server<V> {
+    /// The tools the session has: every tool, or under `--reading` each
+    /// whose kind is [`READING`], and no other. The kind is read off the
+    /// mark alone, so a writing tool added later is left out with no change
+    /// here. A tool left out is neither listed nor called: a call of one is
+    /// a call of a name the server does not have.
+    fn tools(&self) -> ToolRouter<Self> {
+        let mut tools = Self::tool_router();
+        if self.reading {
+            tools
+                .map
+                .retain(|_, route| kind_of(&route.attr) == Some(READING));
+        }
+        tools
+    }
+}
+
+/// The kind a tool's `_meta` gives it under [`KIND`], where it gives one.
+fn kind_of(tool: &Tool) -> Option<&str> {
+    let meta = tool.meta.as_ref()?;
+    meta.0.get(KIND)?.as_str()
+}
+
+#[tool_handler(name = "lusid", router = self.tools())]
 impl<V: DevVms> ServerHandler for Server<V> {}
 
 #[cfg(test)]

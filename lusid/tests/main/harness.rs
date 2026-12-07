@@ -769,7 +769,7 @@ fn runs_a_program(dir: &Path) -> bool {
 }
 
 /// How an MCP client starts as the 2026-07-28 revision has it.
-fn discover() -> ClientLifecycleMode {
+pub fn discover() -> ClientLifecycleMode {
     ClientLifecycleMode::Discover {
         preferred_versions: vec![ProtocolVersion::V_2026_07_28],
     }
