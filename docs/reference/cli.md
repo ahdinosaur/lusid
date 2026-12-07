@@ -221,7 +221,7 @@ A run has no terminal. A command in it that opens one fails at once, by its own 
 
 lusid copies what one run reads onto the run's machine, into a directory of that run's own, and the run removes the directory at its end.
 
-- **Where.** `stage/runs/<start>` beside the worker: under `/var/lib/lusid` over SSH, and in the home of the VM's user in a dev VM. `<start>` names the one start, and no two runs share it.
+- **Where.** `stage/runs/<start>` beside the worker: under `/var/lib/lusid` over SSH and in a dev VM [whose worker is root](#--dev), and in the home of the VM's login in any other dev VM. `<start>` names the one start, and no two runs share it.
 - **What.** The plan directory and what the plan reads of the project outside it, the plan's secrets where it has any, re-encrypted for the machine, the change set of an apply held to one, and in a dev VM the VM's own key.
 - **Held from its making.** lusid keeps a small process on the machine for as long as its connection is open, which makes the directory and holds it until that connection closes. The run holds it too once it has begun. So the machine knows whose each directory is, and one that nobody holds is removed.
 - **Its end.** The run removes the directory once it has ended, however it ended, with lusid there or not. lusid removes nothing of a run's.
@@ -238,6 +238,19 @@ lusid --config ./lusid.toml apply my-server --dev
 ```
 
 With `--dev` the run goes to the machine's dev VM, in place of the machine: a QEMU VM on this machine that matches the entry, which lusid reaches over SSH. The VM is made where there is none, booted where it is not running, and left running, so a later run reuses it. Cloud images are cached under `~/.cache/lusid/vm/images/`. The machine itself is not reached, whatever its entry holds, so `--dev` rehearses a plan for a machine with a `remote` and for one with none.
+
+The worker in the VM is who the entry's own way would have it be, so that what passes in the rehearsal passes on the machine:
+
+| The entry | The worker in its VM |
+| --- | --- |
+| Has a [`remote`](./lusid-toml.md#remote) | Root, as [over SSH](#over-ssh), whatever [`user`](./lusid-toml.md#user) it declares. |
+| Has no `remote`, and declares the `user` root | Root. |
+| Any other | The VM's login, the user of the cloud image. |
+
+- lusid logs in to the VM as the image's user, by every row. Where the worker is root, lusid starts it under `sudo -n`, as it does over SSH for an SSH user who is not root, puts it at `/var/lib/lusid/lusid-apply`, and stages under `/var/lib/lusid/stage`.
+- [`runs <machine> --dev`](#runs-machine), with `--cancel` and without, starts its worker as the run's was, so it reads the records that run kept.
+- An item with no `sudo` that writes where only root can passes in such a rehearsal as it passes over SSH.
+- A VM that an earlier lusid ran such an entry in keeps those runs' records in the home of its login, where `runs <machine> --dev` no longer reads. Nothing removes them, and a person may.
 
 A change set is of the machine its preview probed. Hand `apply --dev` the stream of a `preview --dev`, and `apply` that of a `preview`.
 
@@ -424,7 +437,7 @@ run aborted at epoch 2, before its operation 3.1: it was canceled
 - [On a terminal](#a-run-on-a-terminal) the TUI of `runs <machine> <run>` cancels with `x`, which asks first.
 - An agent cancels through [`lusid mcp`](#run_cancel-and-dev_run_cancel): `run_cancel` for a run on a machine, which asks a person, and `dev_run_cancel` for one in a dev VM.
 
-The records are those of the user the worker runs as: root's over SSH, whatever the SSH user, and on this machine and in the dev VM those of the user who ran the runs. One machine reached two ways has two sets.
+The records are those of the user the worker runs as: root's over SSH, whatever the SSH user, and on this machine those of the user who ran the runs. In the dev VM they are root's where [the worker there is root](#--dev), and else those of the VM's login. One machine reached two ways has two sets.
 
 ## `ssh <machine>`
 
@@ -1400,9 +1413,9 @@ The worker keeps the stream of every `apply` and `preview`, and of every parse a
 | --- | --- |
 | This machine | `~/.local/state/lusid/runs` on this machine, or `/var/lib/lusid/runs` where lusid runs as root |
 | Over SSH | `/var/lib/lusid/runs` on the machine, readable by root alone |
-| The dev VM | `~/.local/state/lusid/runs` in the VM |
+| The dev VM | `/var/lib/lusid/runs` in the VM where [the worker there is root](#--dev), and else `~/.local/state/lusid/runs` of the VM's login |
 
-- A set `XDG_STATE_HOME` moves the first and the last to `$XDG_STATE_HOME/lusid/runs`. An empty one counts as not set, and one that is no absolute path fails the run, naming the variable.
+- A set `XDG_STATE_HOME` moves the first, and the last where the worker there is the VM's login, to `$XDG_STATE_HOME/lusid/runs`. An empty one counts as not set, and one that is no absolute path fails the run, naming the variable.
 - A record is named for its run: `20261206-023643-123-apply.jsonl` is an apply that began at 02:36:43 UTC on 6 December 2026. The names sort as the runs began. A record named ahead of the machine's clock holds every later name ahead of it until the clock passes it: remove every record named ahead to mend it sooner.
 - The newest 100 applies are kept, the newest 100 previews and the newest 100 parses. A run drops the oldest of its own kind beyond that, so no preview drops an apply's record. The record of a run in flight is never dropped.
 - A record holds a bounded part of what each operation printed, on its stdout and on its stderr apart. The first of an output is kept as it comes, up to 1 MiB counted with 128 bytes more for each chunk, which is a line or 8 KiB of one. Of an output that prints more, the record says where it stops, `OperationApplyOutputCut`, and holds the end: the last 256 KiB, counted the same way, behind `OperationApplyOutputLeftOut`, which says how many chunks and bytes are in no record. The bytes are counted as a record would hold them, so what is no UTF-8 counts as the U+FFFD it is written as, three bytes for as little as one. The end is written when the operation's output ends. [`lusid-apply`](../../lusid-apply/README.md#what-the-stream-holds-of-an-output) has the rest.

@@ -28,7 +28,7 @@ use lusid_cmd::Command;
 use lusid_machine::Machine;
 use lusid_plan::{PlanId, SelectionName};
 use lusid_ssh::{Ssh, SshVolume};
-use lusid_system::{Hostname, System};
+use lusid_system::{Hostname, System, User};
 
 use crate::config::ConfigError;
 use crate::leave::Watched;
@@ -82,6 +82,50 @@ pub(crate) fn way_in(
     }
     Ok(WayIn::Local)
 }
+
+/// Who the worker of a run in a machine's dev VM is: who the entry's own
+/// way in would have it be, so that a rehearsal's worker is the real run's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DevWorker<'a> {
+    /// Root, as over SSH and as on a machine whose declared user is root.
+    /// The VM's login stays the image's, which starts the worker under
+    /// `sudo -n`.
+    Root,
+
+    /// The user the entry declares, as on the machine itself, where the
+    /// entry is written for whoever runs `lusid`.
+    ///
+    /// TODO(cc): the dev way does not run as this user yet. It runs such
+    /// an entry as the image's login, until a VM is made with the
+    /// declared user as its login.
+    Declared(&'a User),
+
+    /// The image's login: the entry says nothing of who runs there.
+    ImagesLogin,
+}
+
+/// Who the worker of a run in the dev VM of `machine` is, a pure function
+/// of the machine's entry.
+///
+/// - An entry with a `remote`: root, whatever user it declares. Over SSH
+///   the worker is root whoever logs in.
+/// - An entry with none that declares a user: that user, and root where
+///   that user is root.
+/// - An entry with neither: the image's login.
+///
+/// A run, a read of the records and a cancel each start their worker by
+/// this, so that a read finds the state directory the run wrote.
+pub(crate) fn dev_worker(machine: &Machine) -> DevWorker<'_> {
+    match (&machine.remote, &machine.user) {
+        (Some(_), _) => DevWorker::Root,
+        (None, Some(user)) if user.name == ROOT => DevWorker::Root,
+        (None, Some(user)) => DevWorker::Declared(user),
+        (None, None) => DevWorker::ImagesLogin,
+    }
+}
+
+/// The name of the user who needs no `sudo`.
+pub(crate) const ROOT: &str = "root";
 
 /// What approves the operations of an apply.
 ///
@@ -1076,6 +1120,38 @@ os = {{ type = "linux", linux = "debian", debian = 13 }}
         assert_eq!(way(&elsewhere_with_remote, true).unwrap(), WayIn::Dev);
         assert_eq!(way(&here_with_none, true).unwrap(), WayIn::Dev);
         assert_eq!(way(&entry("web-a", false), true).unwrap(), WayIn::Dev);
+    }
+
+    /// The user an entry declares under the name `name`.
+    fn declared(name: &str) -> User {
+        User {
+            name: name.to_owned(),
+            home: PathBuf::from("/srv").join(name),
+            primary_group: name.to_owned(),
+        }
+    }
+
+    #[test]
+    fn the_worker_of_a_dev_run_is_who_the_entry_s_own_way_gives_root_the_declared_user_or_the_image_s_login()
+     {
+        let with = |remote: bool, user: Option<&str>| Machine {
+            user: user.map(declared),
+            ..entry("web-a", remote)
+        };
+        let deploy = declared("deploy");
+
+        // Over SSH the worker is root, whatever user the entry declares.
+        assert_eq!(dev_worker(&with(true, Some("deploy"))), DevWorker::Root);
+        assert_eq!(dev_worker(&with(true, None)), DevWorker::Root);
+        // On the machine itself the worker is whoever runs `lusid`, whom
+        // the entry declares: root, or another user.
+        assert_eq!(dev_worker(&with(false, Some("root"))), DevWorker::Root);
+        assert_eq!(
+            dev_worker(&with(false, Some("deploy"))),
+            DevWorker::Declared(&deploy)
+        );
+        // An entry that says neither leaves the image's login.
+        assert_eq!(dev_worker(&with(false, None)), DevWorker::ImagesLogin);
     }
 
     #[test]

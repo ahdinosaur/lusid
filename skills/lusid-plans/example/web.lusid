@@ -16,8 +16,9 @@ setup: (params, system) =>
   # `requires` names an item of this file by its `id`. `sourced` copies the
   # file onto the machine, so it is still there once a rehearsal has ended.
   #
-  # `sudo: true`, since only root writes under /etc, and a rehearsal's
-  # worker runs as the VM's user.
+  # `sudo: true`, since only root writes under /etc. Under an entry with a
+  # `remote` the worker is root already, over SSH and in a rehearsal. Under
+  # an entry with none it is whoever runs lusid, and the item needs it.
   - module: "@resource/file"
     id: "site"
     requires: ["nginx"]

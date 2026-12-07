@@ -96,8 +96,8 @@ use crate::embedded::EmbeddedError;
 use crate::leave::{EXIT_LEFT_RUN, LeftRun, NameTap, Watched, Watching};
 use crate::mcp::McpError;
 use crate::reach::{
-    Approval, CHANGE_SET_FILE, Job, Mode, Session, Way, WayIn, Worker, WorkerCommand, run_worker,
-    staged_secrets, start_here, way_in,
+    Approval, CHANGE_SET_FILE, DevWorker, Job, Mode, ROOT, Session, Way, WayIn, Worker,
+    WorkerCommand, dev_worker, run_worker, staged_secrets, start_here, way_in,
 };
 use crate::tui::{
     Canceling, PassedOn, PassedTo, Screen, TuiError, collect, is_tty_stdout, keep, listed_ending,
@@ -2388,58 +2388,22 @@ struct RemoteWay<'a, S> {
 
 impl<S: Session> Way for RemoteWay<'_, S> {
     async fn start(&mut self) -> Result<Worker, AppError> {
-        let remote = self.remote;
-        let guest_apply_path = format!("{REMOTE_ROOT}/lusid-apply");
-        let stage = RunStage::of(&guest_apply_path, &self.tag);
-        let guest_project = stage.project();
+        let login = self.remote.user();
         let reads_the_records = self.job.mode.reads_the_records();
 
-        // 1. Bootstrap: make lusid's directory root's and the stage the SSH
-        //    user's alone, so SFTP can write into the stage and nowhere else.
-        bootstrap_remote_dirs(&mut self.session, remote.user(), remote.is_root()).await?;
-
-        // 2. Put the worker, and never by a write to the path a worker is
-        //    started from: a run in flight runs from the file there. Root
-        //    puts it beside that path and renames it. For any other user it
-        //    is uploaded to the stage, then installed root-owned via sudo
-        //    beside the path in lusid's directory, which only root can
-        //    change, and renamed there: what root starts is what was
-        //    installed.
-        if remote.is_root() {
-            put_worker_beside(&mut self.session, self.worker, &guest_apply_path, &self.tag).await?;
-        } else {
-            let upload_path = format!("{REMOTE_STAGE}/lusid-apply.{}.upload", self.tag);
-            let beside = format!("{guest_apply_path}.{}.new", self.tag);
-            self.session
-                .put(SshVolume::FileBytes {
-                    local: Cow::Borrowed(self.worker),
-                    permissions: Some(0o755),
-                    remote: upload_path.clone(),
-                })
-                .await?;
-            let install_cmd = format!(
-                "sudo -n install -m 0755 -o root -g root {upload} {beside} \
-                 && sudo -n mv -f {beside} {path} && rm -f {upload}",
-                upload = shell_words::quote(&upload_path),
-                beside = shell_words::quote(&beside),
-                path = shell_words::quote(&guest_apply_path),
-            );
-            let (exit, _, stderr) = self.session.run(&install_cmd).await?;
-            if exit != Some(0) {
-                return Err(AppError::InstallApplyBinary { exit, stderr });
-            }
-        }
+        // 1. Make lusid's directory, and 2. put the worker in it, root's.
+        let guest_apply_path =
+            put_roots_worker(&mut self.session, self.worker, login, &self.tag).await?;
+        let stage = RunStage::of(&guest_apply_path, &self.tag);
+        let guest_project = stage.project();
 
         // A read of the records stages nothing of a run: its worker is
         // started as it is.
         if reads_the_records {
-            let mut command =
+            let command =
                 self.job
                     .command(&guest_apply_path, &guest_project, Vec::new(), None, None)?;
-            if !remote.is_root() {
-                command = command.under_sudo();
-            }
-            return self.session.start(&command).await;
+            return self.session.start(&started_as_root(command, login)).await;
         }
 
         // 3. Have the directory of this run's own made and held, as the
@@ -2479,7 +2443,6 @@ impl<S: Session> RemoteWay<'_, S> {
         stage: &RunStage,
         guest_apply_path: &str,
     ) -> Result<Worker, AppError> {
-        let remote = self.remote;
         let guest_secrets_dir = stage.secrets();
         let guest_project = stage.project();
 
@@ -2524,7 +2487,7 @@ impl<S: Session> RemoteWay<'_, S> {
         } else {
             Vec::new()
         };
-        let mut command = self
+        let command = self
             .job
             .command(
                 guest_apply_path,
@@ -2534,11 +2497,9 @@ impl<S: Session> RemoteWay<'_, S> {
                 Some(&stage.name),
             )?
             .carrying_on();
-        if !remote.is_root() {
-            command = command.under_sudo();
-        }
 
         // 8. Start the worker.
+        let command = started_as_root(command, self.remote.user());
         let worker = self.session.start(&command).await?;
         Ok(watched_from_its_start(worker, &self.watched))
     }
@@ -2802,6 +2763,65 @@ async fn put_worker_beside<S: Session>(
     Ok(())
 }
 
+/// Put `worker` where a worker that runs as root is started from, the
+/// `lusid-apply` of [`REMOTE_ROOT`], over a session whose user is `login`,
+/// and return that path. The steps of every way whose worker is root and
+/// whose login may not be: the remote way, and the dev way for an entry
+/// whose worker is root.
+///
+/// First lusid's directory is made root's and the stage the login's alone
+/// ([`bootstrap_remote_dirs`]), so that SFTP can write into the stage and
+/// nowhere else. Then the worker is put, and never by a write to the path
+/// a worker is started from: a run in flight runs from the file there.
+/// Root puts it beside that path and renames it. For any other login it is
+/// uploaded to the stage, then installed root-owned via `sudo -n` beside
+/// the path in lusid's directory, which only root can change, and renamed
+/// there: what root starts is what was installed.
+async fn put_roots_worker<S: Session>(
+    session: &mut S,
+    worker: &'static [u8],
+    login: &str,
+    tag: &str,
+) -> Result<String, AppError> {
+    let path = format!("{REMOTE_ROOT}/lusid-apply");
+    bootstrap_remote_dirs(session, login, login == ROOT).await?;
+    if login == ROOT {
+        put_worker_beside(session, worker, &path, tag).await?;
+        return Ok(path);
+    }
+    let upload_path = format!("{REMOTE_STAGE}/lusid-apply.{tag}.upload");
+    let beside = format!("{path}.{tag}.new");
+    session
+        .put(SshVolume::FileBytes {
+            local: Cow::Borrowed(worker),
+            permissions: Some(0o755),
+            remote: upload_path.clone(),
+        })
+        .await?;
+    let install_cmd = format!(
+        "sudo -n install -m 0755 -o root -g root {upload} {beside} \
+         && sudo -n mv -f {beside} {path} && rm -f {upload}",
+        upload = shell_words::quote(&upload_path),
+        beside = shell_words::quote(&beside),
+        path = shell_words::quote(&path),
+    );
+    let (exit, _, stderr) = session.run(&install_cmd).await?;
+    if exit != Some(0) {
+        return Err(AppError::InstallApplyBinary { exit, stderr });
+    }
+    Ok(path)
+}
+
+/// `command` as a session whose user is `login` starts it for a worker
+/// that runs as root: under `sudo -n` for any login but root.
+fn started_as_root(command: WorkerCommand, login: &str) -> WorkerCommand {
+    if login == ROOT {
+        command
+    } else {
+        command.under_sudo()
+    }
+}
+
 /// Make [`REMOTE_ROOT`] root's with mode `0755`, and [`REMOTE_STAGE`] and
 /// its `runs` the SSH user's, the stage with mode `0700`, under `sudo -n`
 /// for a user other than root. Idempotent, and run on every
@@ -3043,6 +3063,7 @@ where
     let way = DevWay {
         session,
         job,
+        worker_is: dev_worker(&machine),
         user: &user,
         ready_check: ready_check.as_deref(),
         worker,
@@ -3060,9 +3081,18 @@ where
 }
 
 /// The `dev` way in, from the point where the machine's VM is up: the
-/// worker runs in the VM, over SSH. It puts the worker in the home of the
-/// VM's user, and stages in a directory of the run's own in the stage
-/// beside it ([`RunStage`]) the plan's directory and what the plan reads
+/// worker runs in the VM, over SSH, as who the machine's entry gives
+/// ([`dev_worker`]). The session is the VM's login's.
+///
+/// Where the worker is root, the way takes the remote way's steps for a
+/// login that is not root ([`put_roots_worker`]): the worker goes in
+/// [`REMOTE_ROOT`] and is started under `sudo -n`, and the stage is
+/// [`REMOTE_STAGE`]. So such a run stages and keeps its record where a run
+/// over SSH does. Else the worker goes in the home of the VM's login and
+/// is started as that login.
+///
+/// It stages in a directory of the run's own in the stage beside the
+/// worker ([`RunStage`]) the plan's directory and what the plan reads
 /// of the project beside it, each at its place in a project directory
 /// there ([`Job::staged`]), the change set of an apply held to one and,
 /// where the project has secrets for the machine, the VM's own key and the
@@ -3078,7 +3108,10 @@ struct DevWay<'a, S> {
 
     job: Job<'a>,
 
-    /// The VM's login user.
+    /// Who the worker is, as the machine's entry gives it ([`dev_worker`]).
+    worker_is: DevWorker<'a>,
+
+    /// The VM's login user, whom the session is open as.
     user: &'a str,
 
     /// The image's snippet that waits out the guest's first boot.
@@ -3105,20 +3138,27 @@ impl<S: Session> Way for DevWay<'_, S> {
     async fn start(&mut self) -> Result<Worker, AppError> {
         wait_for_vm_ready(&mut self.session, self.ready_check).await?;
 
-        let dev_dir = format!("/home/{}", self.user);
-        let guest_apply_path = format!("{dev_dir}/lusid-apply");
+        // The worker first, and never by a write to the path a worker is
+        // started from: a run in flight in the VM runs from the file there.
+        let guest_apply_path = if self.runs_as_root() {
+            // The steps the remote way takes for a login that is not root.
+            put_roots_worker(&mut self.session, self.worker, self.user, &self.tag).await?
+        } else {
+            let path = format!("/home/{}/lusid-apply", self.user);
+            put_worker_beside(&mut self.session, self.worker, &path, &self.tag).await?;
+            path
+        };
         let stage = RunStage::of(&guest_apply_path, &self.tag);
         let guest_project = stage.project();
 
-        // The worker first, and never by a write to the path a worker is
-        // started from: a run in flight in the VM runs from the file there.
-        put_worker_beside(&mut self.session, self.worker, &guest_apply_path, &self.tag).await?;
-
-        // A read of the records stages nothing of a run.
+        // A read of the records stages nothing of a run. Its worker is
+        // started as the run's was, so it reads the state directory the
+        // run wrote.
         if self.job.mode.reads_the_records() {
             let command =
                 self.job
                     .command(&guest_apply_path, &guest_project, Vec::new(), None, None)?;
+            let command = self.started(command);
             return self.session.start(&command).await;
         }
 
@@ -3150,6 +3190,31 @@ impl<S: Session> Way for DevWay<'_, S> {
 }
 
 impl<S: Session> DevWay<'_, S> {
+    /// `command` as the VM's login starts it for the worker this way runs:
+    /// under `sudo -n` where the worker is root, and as it is where the
+    /// worker is the login.
+    fn started(&self, command: WorkerCommand) -> WorkerCommand {
+        if self.runs_as_root() {
+            started_as_root(command, self.user)
+        } else {
+            command
+        }
+    }
+
+    /// Whether the worker runs as root, and so from lusid's own directory
+    /// in the VM. Any other worker runs as the VM's login, from that
+    /// login's home.
+    fn runs_as_root(&self) -> bool {
+        match self.worker_is {
+            DevWorker::Root => true,
+            // TODO(cc): a declared user who is not root is to be the VM's
+            // login, with the worker in the home the entry declares. Until
+            // a VM is made with that login, such a run is the image's
+            // login's, as one of an entry that declares no user is.
+            DevWorker::Declared(_) | DevWorker::ImagesLogin => false,
+        }
+    }
+
     /// Stage what the run reads in `stage`, its own directory, which is
     /// made, and start the worker at `guest_apply_path`.
     async fn stage_and_start(
@@ -3213,6 +3278,7 @@ impl<S: Session> DevWay<'_, S> {
             self.session.put(volume).await?;
         }
 
+        let command = self.started(command);
         let worker = self.session.start(&command).await?;
         Ok(watched_from_its_start(worker, &self.watched))
     }
@@ -3694,6 +3760,7 @@ mod tests {
         DevWay {
             session,
             job,
+            worker_is: DevWorker::ImagesLogin,
             user: "debian",
             ready_check: Some("cloud-init status --wait"),
             worker: b"worker",
@@ -4142,6 +4209,234 @@ mod tests {
         );
     }
 
+    /// The entry of [`web_entry`] with no `remote`, which declares the
+    /// user named `user`, or none.
+    fn local_entry(user: Option<&str>) -> MachineConfig {
+        let mut entry = web_entry(None);
+        entry.machine.remote = None;
+        entry.machine.user = user.map(|name| lusid_system::User {
+            name: name.to_owned(),
+            home: PathBuf::from("/srv").join(name),
+            primary_group: name.to_owned(),
+        });
+        entry
+    }
+
+    /// The dev way of [`dev_way`], whose worker is who the entry `machine`
+    /// gives.
+    fn dev_way_of<'a>(
+        session: StandIn,
+        job: Job<'a>,
+        machine: &'a lusid_machine::Machine,
+        secrets: Option<VmSecrets>,
+    ) -> DevWay<'a, StandIn> {
+        DevWay {
+            worker_is: dev_worker(machine),
+            ..dev_way(session, job, secrets)
+        }
+    }
+
+    /// What a dev run whose worker is root takes first, as the image's
+    /// login `debian`: the step of a remote run as a user other than root.
+    fn bootstrap_as_debian() -> String {
+        BOOTSTRAP_AS_DEPLOY.replace("chown deploy ", "chown debian ")
+    }
+
+    /// The words a worker is told what its plan reads as `system` by, for
+    /// the entry `machine`.
+    fn system_of(machine: &lusid_machine::Machine) -> String {
+        let system = serde_json::to_string(&check::declared_system(machine)).unwrap();
+        format!("--system {}", shell_words::quote(&system))
+    }
+
+    /// Hold that a dev run of `entry`, whose worker is root, takes the
+    /// steps a run over SSH takes for a login that is not root: lusid's
+    /// directory first, the worker installed there as root's, the run's
+    /// own directory in the stage under it, and the worker started under
+    /// `sudo -n`.
+    async fn a_dev_run_as_root_takes_the_steps_of_a_run_over_ssh(entry: MachineConfig) {
+        let session = clean_session(Some(0));
+        let steps = session.steps();
+        let system = system_of(&entry.machine);
+        let job = Job {
+            system: check::declared_system(&entry.machine),
+            ..job()
+        };
+
+        let way = dev_way_of(session, job, &entry.machine, None);
+        run_within_budget(way, "apply web --dev").await.unwrap();
+
+        assert_eq!(
+            steps.taken(),
+            [
+                "run cloud-init status --wait".to_owned(),
+                bootstrap_as_debian(),
+                DEPLOY_PUTS_THE_WORKER[0].to_owned(),
+                DEPLOY_PUTS_THE_WORKER[1].to_owned(),
+                REMOTE_HOLDS_ITS_RUN.to_owned(),
+                format!("put the directory /project/plans at {REMOTE_RUN}/project/plans"),
+                format!(
+                    "start sudo -n /var/lib/lusid/lusid-apply --root {REMOTE_RUN}/project \
+                     --plan {REMOTE_RUN}/project/plans/web.lusid --log info {system} --yes \
+                     --staged t --carry-on"
+                ),
+                "the worker ended".to_owned(),
+                "close".to_owned(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_dev_run_of_an_entry_with_a_remote_makes_lusid_s_directory_stages_under_it_and_starts_its_worker_under_sudo()
+     {
+        a_dev_run_as_root_takes_the_steps_of_a_run_over_ssh(web_entry(None)).await;
+    }
+
+    #[tokio::test]
+    async fn a_dev_run_of_an_entry_with_no_remote_whose_declared_user_is_root_makes_lusid_s_directory_stages_under_it_and_starts_its_worker_under_sudo()
+     {
+        a_dev_run_as_root_takes_the_steps_of_a_run_over_ssh(local_entry(Some("root"))).await;
+    }
+
+    #[tokio::test]
+    async fn a_dev_run_of_an_entry_with_no_remote_and_no_user_starts_its_worker_beside_the_login_s_home_with_no_sudo()
+     {
+        let entry = local_entry(None);
+        let session = clean_session(Some(0));
+        let steps = session.steps();
+
+        let way = dev_way_of(session, job(), &entry.machine, None);
+        run_within_budget(way, "apply web --dev").await.unwrap();
+
+        assert_eq!(
+            steps.taken(),
+            [
+                "run cloud-init status --wait".to_owned(),
+                DEV_PUTS_THE_WORKER[0].to_owned(),
+                DEV_PUTS_THE_WORKER[1].to_owned(),
+                DEV_HOLDS_ITS_RUN.to_owned(),
+                format!("put the directory /project/plans at {DEV_RUN}/project/plans"),
+                format!(
+                    "start /home/debian/lusid-apply --root {DEV_RUN}/project \
+                     --plan {DEV_RUN}/project/plans/web.lusid --log info {SYSTEM} --yes \
+                     --staged t --carry-on"
+                ),
+                "the worker ended".to_owned(),
+                "close".to_owned(),
+            ]
+        );
+    }
+
+    /// A read and a cancel find a run's record in the state directory of
+    /// the user the run's worker ran as, so each is started as the run
+    /// was.
+    #[tokio::test]
+    async fn a_read_of_the_records_and_a_cancel_under_dev_for_an_entry_with_a_remote_start_the_worker_under_sudo_from_lusid_s_directory()
+     {
+        const LISTING: &str = "{\"runs\":[]}\n";
+        let entry = web_entry(None);
+
+        for (read, reading) in reads() {
+            let job = Job {
+                mode: Mode::Runs(read),
+                ..job()
+            };
+            let session = StandIn::new(LISTING, WorkerEnd::Channel(Some(0)));
+            let steps = session.steps();
+            let way = DevWay {
+                secrets: no_secrets_are_asked_for(),
+                ..dev_way_of(session, job, &entry.machine, None)
+            };
+            kept_of(way, "runs web --dev").await;
+
+            assert_eq!(
+                steps.taken(),
+                [
+                    "run cloud-init status --wait".to_owned(),
+                    bootstrap_as_debian(),
+                    DEPLOY_PUTS_THE_WORKER[0].to_owned(),
+                    DEPLOY_PUTS_THE_WORKER[1].to_owned(),
+                    format!("start sudo -n /var/lib/lusid/lusid-apply --log info {reading}"),
+                    "the worker ended".to_owned(),
+                    "close".to_owned(),
+                ],
+                "{reading}"
+            );
+        }
+    }
+
+    /// A VM's host key is new at each boot, so no secret is encrypted for
+    /// it: the dev way keeps its own key, whoever the worker is.
+    #[tokio::test]
+    async fn a_dev_run_of_an_entry_with_a_remote_whose_plan_has_a_secret_stages_the_secrets_with_the_vm_s_own_key_and_names_that_key_to_the_worker()
+     {
+        let entry = web_entry(None);
+        let session = clean_session(Some(0));
+        let steps = session.steps();
+        let secrets = VmSecrets {
+            identity: "the vm's key".to_owned(),
+            secrets: sealed_secret(),
+        };
+
+        let way = dev_way_of(session, job(), &entry.machine, Some(secrets));
+        run_within_budget(way, "apply web --dev").await.unwrap();
+
+        let steps = steps.taken();
+        let staged: Vec<&String> = steps
+            .iter()
+            .filter(|step| step.contains("identity") || step.contains("secrets"))
+            .collect();
+        assert_eq!(
+            staged,
+            [
+                &format!(r#"put "the vm's key" at {REMOTE_RUN}/identity, mode 600"#),
+                &format!(r#"put "sealed" at {REMOTE_RUN}/secrets/api_token.age"#),
+                &format!(
+                    "start sudo -n /var/lib/lusid/lusid-apply --root {REMOTE_RUN}/project \
+                     --plan {REMOTE_RUN}/project/plans/web.lusid --log info {SYSTEM} --guest-mode \
+                     --identity {REMOTE_RUN}/identity --secrets-dir {REMOTE_RUN}/secrets --yes \
+                     --staged t --carry-on"
+                ),
+            ],
+            "{steps:#?}"
+        );
+    }
+
+    /// [`run_in_dev_vm`] reads who the worker is from the machine's entry,
+    /// for a run and for a read of the records alike.
+    #[tokio::test]
+    async fn a_run_and_a_read_in_the_dev_vm_start_their_worker_as_who_the_machine_s_entry_gives() {
+        let project = scratch_project(&[("plans/web.lusid", TOOLS_PLAN)]);
+        let as_root = "start sudo -n /var/lib/lusid/lusid-apply ";
+        let as_the_login = "start /home/debian/lusid-apply ";
+        let entries = [
+            (web_entry(None), as_root),
+            (local_entry(Some("root")), as_root),
+            // A declared user who is not root is not the VM's login yet.
+            (local_entry(Some("deploy")), as_the_login),
+            (local_entry(None), as_the_login),
+        ];
+
+        for (entry, start) in entries {
+            for mode in [Mode::Parse, Mode::Runs(Read::List)] {
+                let session = clean_session(Some(0));
+                let steps = session.steps();
+                let config = config_of(project.path(), entry.clone());
+                // A listing is no stream, which fails the read here once
+                // its worker has been started.
+                let _ = in_the_dev_vm(config, session, mode.clone()).await;
+
+                let steps = steps.taken();
+                let started: Vec<&String> = steps
+                    .iter()
+                    .filter(|step| step.starts_with("start "))
+                    .collect();
+                assert_eq!(started.len(), 1, "{mode:?}: {steps:#?}");
+                assert!(started[0].starts_with(start), "{mode:?}: {steps:#?}");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn the_dev_and_the_remote_way_put_what_a_plan_reads_beside_its_directory_at_its_place_after_that_directory()
      {
@@ -4461,6 +4756,13 @@ setup: (params, system) =>
     /// A parse of the machine `web` of `config` in its dev VM, from the
     /// point where the VM is up, over `session`.
     async fn parse_in_the_dev_vm(config: Config, session: StandIn) -> Result<(), AppError> {
+        in_the_dev_vm(config, session, Mode::Parse).await
+    }
+
+    /// A start of the worker in the mode `mode` for the machine `web` of
+    /// `config` in its dev VM, from the point where the VM is up, over
+    /// `session`.
+    async fn in_the_dev_vm(config: Config, session: StandIn, mode: Mode) -> Result<(), AppError> {
         let vm = DevVm {
             session,
             user: "debian".to_owned(),
@@ -4469,15 +4771,7 @@ setup: (params, system) =>
             keypair: SshKeypair::create().expect("make the VM's keypair"),
         };
         let secrets_dir = config.root().join("secrets");
-        let run = run_in_dev_vm(
-            vm,
-            config,
-            "web".to_owned(),
-            secrets_dir,
-            None,
-            Mode::Parse,
-            PLAIN,
-        );
+        let run = run_in_dev_vm(vm, config, "web".to_owned(), secrets_dir, None, mode, PLAIN);
         tokio::time::timeout(STAND_IN_BUDGET, run)
             .await
             .expect("the run returned")
@@ -5606,8 +5900,9 @@ setup: (params, system) =>
             .unwrap()
             .carrying_on();
         assert!(local.shell_line().ends_with(" --yes --carry-on"));
+        let entry = web_entry(None);
 
-        for user in ["the dev VM's user", "root", "deploy"] {
+        for user in ["the dev VM's user", "root in the dev VM", "root", "deploy"] {
             for mode in every_mode() {
                 let case = format!("{user}, {mode:?}");
                 let reads = mode.reads_the_records();
@@ -5617,6 +5912,9 @@ setup: (params, system) =>
                 let run = if user == "the dev VM's user" {
                     kept_of(dev_way(session, job, None), "web --dev").await;
                     DEV_RUN
+                } else if user == "root in the dev VM" {
+                    kept_of(dev_way_of(session, job, &entry.machine, None), "web --dev").await;
+                    REMOTE_RUN
                 } else {
                     let remote = remote_as(user);
                     kept_of(remote_way(session, job, &remote, sealed_secret()), "web").await;
@@ -5646,7 +5944,8 @@ setup: (params, system) =>
     #[tokio::test]
     async fn no_start_of_the_dev_or_the_remote_way_writes_in_place_to_the_path_its_worker_is_started_from()
      {
-        for user in ["the dev VM's user", "root", "deploy"] {
+        let entry = web_entry(None);
+        for user in ["the dev VM's user", "root in the dev VM", "root", "deploy"] {
             for mode in every_mode() {
                 let case = format!("{user}, {mode:?}");
                 let job = Job { mode, ..job() };
@@ -5654,6 +5953,8 @@ setup: (params, system) =>
                 let steps = session.steps();
                 if user == "the dev VM's user" {
                     kept_of(dev_way(session, job, None), "web --dev").await;
+                } else if user == "root in the dev VM" {
+                    kept_of(dev_way_of(session, job, &entry.machine, None), "web --dev").await;
                 } else {
                     let remote = remote_as(user);
                     kept_of(remote_way(session, job, &remote, sealed_secret()), "web").await;
@@ -6266,11 +6567,15 @@ setup: (params, system) =>
     async fn the_dev_and_the_remote_way_hold_their_run_s_directory_before_anything_is_staged_into_it_and_a_start_that_fails_lets_it_go()
      {
         let remote = remote_as("deploy");
+        let entry = web_entry(None);
+        let login = local_entry(None);
+        // The dev way twice: as the VM's login, and as root.
         let ways = [
-            ("apply web --dev", DEV_RUN, DEV_HOLDS_ITS_RUN),
-            ("apply web", REMOTE_RUN, REMOTE_HOLDS_ITS_RUN),
+            ("apply web --dev", &login, DEV_RUN, DEV_HOLDS_ITS_RUN),
+            ("apply web --dev", &entry, REMOTE_RUN, REMOTE_HOLDS_ITS_RUN),
+            ("apply web", &entry, REMOTE_RUN, REMOTE_HOLDS_ITS_RUN),
         ];
-        for (label, run, holds_it) in ways {
+        for (label, entry, run, holds_it) in ways {
             let dev = label.ends_with("--dev");
             let start = async |session: StandIn| {
                 if dev {
@@ -6278,7 +6583,8 @@ setup: (params, system) =>
                         identity: "the vm's key".to_owned(),
                         secrets: sealed_secret(),
                     };
-                    run_within_budget(dev_way(session, job(), Some(secrets)), label).await
+                    let way = dev_way_of(session, job(), &entry.machine, Some(secrets));
+                    run_within_budget(way, label).await
                 } else {
                     let way = remote_way(session, job(), &remote, sealed_secret());
                     run_within_budget(way, label).await

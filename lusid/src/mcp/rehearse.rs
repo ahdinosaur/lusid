@@ -555,10 +555,12 @@ setup: (params, system) =>
             }))
         );
         let started = started(&rehearsed.steps).expect("a worker was started");
-        // The dev way's worker, in the home of the VM's user, over the
-        // copy of the project staged for this run.
+        // The dev way's worker, which is root for an entry with a
+        // `remote`, over the copy of the project staged for this run.
         assert!(
-            started.starts_with("start /home/debian/lusid-apply --root /home/debian/stage/runs/"),
+            started.starts_with(
+                "start sudo -n /var/lib/lusid/lusid-apply --root /var/lib/lusid/stage/runs/"
+            ),
             "{started}"
         );
         // Approved as `--yes` approves an apply, and by nothing else.

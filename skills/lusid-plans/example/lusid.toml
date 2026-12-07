@@ -1,6 +1,7 @@
 # One Debian server, reached over SSH. `lusid check` reads this entry and
 # reaches nothing, and `--dev` rehearses in a local VM of the same shape.
-# The worker runs as root over SSH, and as the VM's user in a rehearsal.
+# The entry has a `remote`, so the worker runs as root, over SSH and in a
+# rehearsal.
 
 [machines.web]
 hostname = "web-a"
