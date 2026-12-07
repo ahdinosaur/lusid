@@ -1,12 +1,12 @@
 //! The worker names a plan file by its location within its `--root`,
 //! whatever that directory is on its machine.
 
-use std::fs;
+use std::{fs, path::Path};
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use crate::harness::{run_refused_at, run_worker_at};
+use crate::harness::{Run, run_refused_at, run_worker_at, within_budget};
 
 /// A plan whose one item has a mistake: no directory has the state
 /// "presnt", on line 8 from column 14.
@@ -124,6 +124,134 @@ setup: (params, system) =>
             "{}: every mark of the file says secret, {marks:?}: {run}",
             root.display()
         );
+    }
+}
+
+/// What the file under the staged project's secrets directory holds.
+const STAGED_PLAINTEXT: &str = "plaintext-of-the-staged-file";
+
+/// [`STAGED_PLAINTEXT`] in base64, which is how the stream holds the
+/// content of a file that is not marked.
+const STAGED_PLAINTEXT_BASE64: &str = "cGxhaW50ZXh0LW9mLXRoZS1zdGFnZWQtZmlsZQ==";
+
+/// Preview a plan whose one file is sourced from `secrets/token.txt` of a
+/// project staged under `stage` in `dir`, with a worker started as the dev
+/// and the remote way start one with staged secrets: the secrets it reads
+/// are in a directory beside the staged project, and it is told where the
+/// project's own secrets directory is.
+fn preview_of_a_file_sourced_from_the_staged_project_s_secrets(dir: &Path, stage: &str) -> Run {
+    let staged = dir.join(stage);
+    let root = staged.join("project");
+    fs::create_dir_all(root.join("secrets")).expect("stage the project's secrets directory");
+    fs::write(root.join("secrets/token.txt"), STAGED_PLAINTEXT).expect("stage the file");
+    let plan = format!(
+        r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/file"
+    id: "token"
+    params:
+      state: "sourced"
+      source: "./secrets/token.txt"
+      path: "{}"
+"#,
+        dir.join("never-made").display()
+    );
+    fs::write(root.join("plan.lusid"), plan).expect("stage the plan file");
+
+    // The staged secrets hold no bundle: the mark is what is under test.
+    let secrets = staged.join("secrets");
+    fs::create_dir_all(&secrets).expect("stage the secrets");
+    let identity = staged.join("identity");
+    let mut keygen = std::process::Command::new("ssh-keygen");
+    keygen
+        .args(["-q", "-t", "ed25519", "-N", "", "-C", "lusid-test", "-f"])
+        .arg(&identity)
+        .stdin(std::process::Stdio::null());
+    let made = within_budget("ssh-keygen to make the identity", move || {
+        keygen
+            .status()
+            .expect("start ssh-keygen, which makes the identity the staged secrets are read with")
+    });
+    assert!(made.success(), "ssh-keygen made the identity");
+
+    let run = run_worker_at(
+        dir,
+        &root,
+        &root.join("plan.lusid"),
+        &[
+            "--guest-mode",
+            "--identity",
+            identity.to_str().expect("the scratch path is UTF-8"),
+            "--secrets-dir",
+            secrets.to_str().expect("the scratch path is UTF-8"),
+            "--project-secrets-dir",
+            root.join("secrets")
+                .to_str()
+                .expect("the scratch path is UTF-8"),
+            "--preview",
+        ],
+    );
+    assert_eq!(run.code, Some(0), "{stage}: {run}");
+    run
+}
+
+/// The directories the remote and the dev way stage a run in.
+const STAGES: [&str; 2] = ["var/lib/lusid/stage/runs/t", "home/debian/stage/runs/t"];
+
+/// The secrets a worker in a dev VM or over SSH decrypts are staged beside
+/// the staged project, so its `--secrets-dir` is no directory of the
+/// project. The mark is compared with `--project-secrets-dir`.
+#[test]
+fn a_worker_started_as_the_dev_and_the_remote_way_start_one_with_staged_secrets_marks_a_file_sourced_from_the_staged_project_s_secrets_directory()
+ {
+    for stage in STAGES {
+        let dir = TempDir::new().expect("create the temp dir");
+        let run = preview_of_a_file_sourced_from_the_staged_project_s_secrets(dir.path(), stage);
+
+        let marks: Vec<String> = run
+            .events
+            .iter()
+            .flat_map(|event| fields_named(event, "is_secret"))
+            .map(Value::to_string)
+            .collect();
+        assert!(
+            !marks.is_empty() && marks.iter().all(|mark| mark == "true"),
+            "{stage}: every mark of the file says secret, {marks:?}: {run}"
+        );
+    }
+}
+
+#[test]
+fn no_event_of_a_staged_run_holds_the_content_of_a_file_sourced_from_the_staged_project_s_secrets_directory()
+ {
+    for stage in STAGES {
+        let dir = TempDir::new().expect("create the temp dir");
+        let run = preview_of_a_file_sourced_from_the_staged_project_s_secrets(dir.path(), stage);
+
+        // The preview probed the file and predicted its write, which is
+        // where a file's content goes on the stream. The content is there
+        // as its length and its hash.
+        let lengths: Vec<String> = run
+            .events
+            .iter()
+            .flat_map(|event| fields_named(event, "Redacted"))
+            .map(|redacted| redacted["len"].to_string())
+            .collect();
+        assert!(
+            !lengths.is_empty()
+                && lengths
+                    .iter()
+                    .all(|length| *length == STAGED_PLAINTEXT.len().to_string()),
+            "{stage}: the stream holds the content by its length, {lengths:?}: {run}"
+        );
+        for content in [STAGED_PLAINTEXT, STAGED_PLAINTEXT_BASE64] {
+            assert!(
+                !run.stdout.contains(content),
+                "{stage}: the stream holds the file's content as {content:?}: {run}"
+            );
+        }
     }
 }
 

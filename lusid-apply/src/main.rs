@@ -95,12 +95,13 @@ use lusid_apply_stdio::RunName;
 
 /// Every argument that says something of a plan or of a run of one, which
 /// a read of the records takes none of.
-const OF_A_RUN: [&str; 14] = [
+const OF_A_RUN: [&str; 15] = [
     "root_path",
     "plan_path",
     "params_json",
     "identity_path",
     "secrets_dir",
+    "project_secrets_dir",
     "guest_mode",
     "parse_only",
     "preview",
@@ -151,6 +152,14 @@ struct Cli {
     /// Defaults to `<root>/secrets`.
     #[arg(long = "secrets-dir")]
     secrets_dir: Option<PathBuf>,
+
+    /// The project's secrets directory on this machine, where that is not
+    /// `--secrets-dir`: a file sourced from under it is marked as a
+    /// secret, and nothing is read from it. A way that stages the secrets
+    /// beside the staged project passes it, since `--secrets-dir` is then
+    /// no directory of the project. Defaults to `--secrets-dir`.
+    #[arg(long = "project-secrets-dir")]
+    project_secrets_dir: Option<PathBuf>,
 
     /// Decrypt every `*.age` under `--secrets-dir` with `--identity`,
     /// ignoring `lusid-secrets.toml`. Used on targets reached over SSH or
@@ -510,6 +519,7 @@ async fn run(cli: Cli) -> i32 {
         params_json: cli.params_json,
         identity_path: cli.identity_path,
         secrets_dir: cli.secrets_dir,
+        project_secrets_dir: cli.project_secrets_dir,
         guest_mode: cli.guest_mode,
         mode: if cli.parse_only {
             Mode::ParseOnly

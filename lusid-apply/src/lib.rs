@@ -126,12 +126,19 @@ mod staged;
 /// has already re-encrypted ciphertexts per-target, so whatever landed in
 /// `secrets_dir` is exactly the subset this guest is supposed to see.
 /// Requires `identity_path` to be set.
+///
+/// A file sourced from under the project's secrets directory is marked as
+/// a secret. That directory is `project_secrets_dir`, as this machine
+/// holds the project, and `secrets_dir` with none given. A way that stages
+/// the secrets beside the staged project gives it, so that the mark does
+/// not rest on where the secrets were staged.
 pub struct ApplyOptions {
     pub root_path: PathBuf,
     pub plan_id: PlanId,
     pub params_json: Option<String>,
     pub identity_path: Option<PathBuf>,
     pub secrets_dir: Option<PathBuf>,
+    pub project_secrets_dir: Option<PathBuf>,
     pub guest_mode: bool,
     /// Whether the run applies, previews or only parses.
     pub mode: Mode,
@@ -1205,6 +1212,7 @@ async fn run(
         params_json,
         identity_path,
         secrets_dir,
+        project_secrets_dir,
         guest_mode,
         mode,
         carry_on: _,
@@ -1246,7 +1254,8 @@ async fn run(
     // so the directory's existence is irrelevant.
     let secrets_dir = secrets_dir.unwrap_or_else(|| root_path.join("secrets"));
     let secrets_dir_for_mark =
-        secrets_dir_for_mark(&secrets_dir).map_err(ApplyError::SecretsDir)?;
+        secrets_dir_for_mark(project_secrets_dir.as_deref().unwrap_or(&secrets_dir))
+            .map_err(ApplyError::SecretsDir)?;
     // The redactor is built alongside `Secrets`, for an operation's output
     // and every error's message from here on. It holds `Arc` clones of the
     // plaintexts, so moving `secrets` into `ctx` after is safe.
@@ -1408,7 +1417,7 @@ async fn run(
 /// here would spell the two apart for a project reached through one,
 /// and void redaction with no word of it. A path that cannot be made
 /// absolute is an empty one, which holds no file.
-fn secrets_dir_for_mark(secrets_dir: &Path) -> Result<PathBuf, DotDotAfterSymlink> {
+pub fn secrets_dir_for_mark(secrets_dir: &Path) -> Result<PathBuf, DotDotAfterSymlink> {
     match std::path::absolute(secrets_dir) {
         Ok(dir) => resolve_by_text(&dir),
         Err(_) => Ok(secrets_dir.to_path_buf()),

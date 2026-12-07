@@ -66,10 +66,6 @@ pub struct Reads {
     /// handlers', once for each that names it. A source may lie outside
     /// the project.
     pub sources: Vec<HostSource>,
-
-    /// The secrets directory as a file's secret mark spells it: a source
-    /// under it is marked as a secret.
-    pub secrets_dir: PathBuf,
 }
 
 /// Say whether a plan is sound: it loads, its params and its `host-path`
@@ -154,7 +150,6 @@ async fn read(options: CheckOptions) -> Result<(PlanRead, Reads), ApplyError> {
         let reads = Reads {
             plans: store.local_files_read().to_vec(),
             sources: read.sources.clone(),
-            secrets_dir,
         };
         Ok((read, reads))
     };
@@ -330,7 +325,6 @@ setup: (params, system) => []
                     HostSource::File(root.join("files/motd")),
                     HostSource::Directory(root.join("plans/site")),
                 ],
-                secrets_dir: root.join("secrets"),
             }
         );
     }

@@ -225,6 +225,16 @@ pub(crate) struct Job<'a> {
     /// whose worker reads the project where it stands is handed none.
     pub beside: Vec<Beside>,
 
+    /// The place of the project's secrets directory in the project, for a
+    /// way that stages the plan (`stage::secrets_place`): its worker is
+    /// told the directory at that place in the staged project, as
+    /// `--project-secrets-dir`, and marks a file sourced from under it as
+    /// a secret. `None` where the directory lies outside the project, so
+    /// that nothing under it is staged, and for a way whose worker reads
+    /// the project where it stands, which is told the directory itself as
+    /// `--secrets-dir`.
+    pub secrets_place: Option<PathBuf>,
+
     pub log: &'a str,
 
     /// The machine's `params` in `lusid.toml`, handed to the worker as
@@ -317,8 +327,11 @@ impl Job<'_> {
     /// name, which is how every way in names one plan file one way: the
     /// worker names a file by its location within `--root`. `secrets` is
     /// the arguments that say where the worker's secrets are, which each
-    /// way in gives its own. `change_set` is where the way staged the file
-    /// of [`change_set_file`](Self::change_set_file), as the worker's
+    /// way in gives its own. Where the job holds the place of the
+    /// project's secrets directory ([`secrets_place`](Self::secrets_place)),
+    /// the worker is told that directory under `project` too, as
+    /// `--project-secrets-dir`. `change_set` is where the way staged the
+    /// file of [`change_set_file`](Self::change_set_file), as the worker's
     /// machine names it. `staged` is the name of the directory the way
     /// staged for this run alone, which holds all of those, and `None` for
     /// a way that stages no such directory: the worker is told the name as
@@ -390,6 +403,15 @@ impl Job<'_> {
             self.log.to_owned(),
         ];
         args.extend(secrets);
+        if let Some(place) = &self.secrets_place {
+            args.push("--project-secrets-dir".to_owned());
+            args.push(
+                Path::new(project)
+                    .join(place)
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
         debug_assert!(
             change_set.is_none()
                 || matches!(

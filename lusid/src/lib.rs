@@ -719,6 +719,14 @@ pub enum AppError {
     /// mistake of the plan.
     #[error("failed to read the plan for what its run stages: {0}")]
     ReadBeside(#[source] tokio::task::JoinError),
+
+    /// The secrets directory holds a `..` that follows a symlink. A run in
+    /// a dev VM or over SSH reads a copy of the project that holds no
+    /// symlink, where the directory's text leads elsewhere, so none was
+    /// started. Name the directory so that no symlink comes before the
+    /// `..`.
+    #[error("the secrets directory cannot be spelled one way, and no run was started: {0}")]
+    SecretsDir(#[source] lusid_params::DotDotAfterSymlink),
 }
 
 /// The code `lusid` exits with where an apply's change set was not applied
@@ -1549,8 +1557,10 @@ where
     let job = Job {
         root: config.root(),
         plan,
-        // The worker reads the project where it stands.
+        // The worker reads the project where it stands, and is told its
+        // secrets directory as it is.
         beside: Vec::new(),
+        secrets_place: None,
         log: &config.log,
         params: params.as_ref(),
         mode,
@@ -2171,6 +2181,7 @@ where
     Out: PassedTo,
 {
     let entry = config.get_machine(&machine_id)?;
+    let secrets_place = stage::secrets_place(config.root(), &secrets_dir, &mode)?;
     let beside = stage::read_beside(config.root(), &entry, &secrets_dir, &mode).await?;
     let MachineConfig {
         plan,
@@ -2192,6 +2203,7 @@ where
         root: config.root(),
         plan,
         beside,
+        secrets_place,
         log: &config.log,
         params: params.as_ref(),
         mode,
@@ -2863,8 +2875,9 @@ pub(crate) async fn boot_dev(config: &Config, machine_id: &str) -> Result<DevVm<
 /// worker there ([`run_in_dev_vm`]).
 ///
 /// Bringing the VM up may take minutes, and `stage::read_beside` may
-/// refuse the plan, which starts no run. So the plan is read once before
-/// the boot, for that refusal alone. `run_in_dev_vm` reads it again, as it
+/// refuse the plan, which starts no run, as `stage::secrets_place` may
+/// refuse the secrets directory. So the directory is spelled and the
+/// plan read once before the boot, for those refusals alone. `run_in_dev_vm` reads it again, as it
 /// stands once the VM is up, for what the way stages.
 async fn run_dev<Out>(
     config: Config,
@@ -2878,6 +2891,7 @@ where
     Out: PassedTo,
 {
     let entry = config.get_machine(&machine_id)?;
+    stage::secrets_place(config.root(), &secrets_dir, &mode)?;
     stage::read_beside(config.root(), &entry, &secrets_dir, &mode).await?;
     let vm = boot_dev(&config, &machine_id).await?;
     run_in_dev_vm(
@@ -2911,6 +2925,7 @@ where
 {
     let root = config.root();
     let entry = config.get_machine(&machine_id)?;
+    let secrets_place = stage::secrets_place(root, &secrets_dir, &mode)?;
     let beside = stage::read_beside(root, &entry, &secrets_dir, &mode).await?;
     let MachineConfig { plan, params, .. } = entry;
     let DevVm {
@@ -2925,6 +2940,7 @@ where
         root,
         plan,
         beside,
+        secrets_place,
         log: &config.log,
         params: params.as_ref(),
         mode,
@@ -3503,6 +3519,7 @@ mod tests {
             root: Path::new("/project"),
             plan: PlanId::Path(PathBuf::from("plans/web.lusid")),
             beside: Vec::new(),
+            secrets_place: None,
             log: "info",
             params: None,
             mode: Mode::Apply {
@@ -4250,6 +4267,70 @@ setup: (params, system) =>
             path: project.join("lusid.toml"),
             machines: std::collections::BTreeMap::from([("web".to_owned(), entry)]),
             log: "info".to_owned(),
+        }
+    }
+
+    /// The worker's own secrets are staged beside the staged project, so
+    /// its `--secrets-dir` is no directory of that project. A plan file at
+    /// the top of the project has the project as its directory, which is
+    /// staged whole, the secrets directory in it. The worker's test
+    /// `a_worker_started_as_the_dev_and_the_remote_way_start_one_with_staged_secrets_marks_a_file_sourced_from_the_staged_project_s_secrets_directory`
+    /// holds that a worker started with this line marks the file.
+    #[tokio::test]
+    async fn the_dev_and_the_remote_way_stage_a_file_sourced_from_the_project_s_secrets_directory_and_tell_a_worker_with_staged_secrets_where_the_staged_project_holds_that_directory()
+     {
+        let project = scratch_project(&[
+            ("plan.lusid", &sourcing("./secrets/token")),
+            ("secrets/token", "plaintext\n"),
+        ]);
+        let project = project.path();
+        let entry = MachineConfig {
+            plan: PlanId::Path(PathBuf::from("plan.lusid")),
+            ..web_entry(None)
+        };
+        let secrets_dir = project.join("secrets");
+
+        let remote = remote_as("root");
+        let ways = [("parse web", REMOTE_RUN), ("parse web --dev", DEV_RUN)];
+        for (label, run) in ways {
+            let disk = tempfile::TempDir::new().expect("create the stand-in disk");
+            let session = clean_session(Some(0)).onto(disk.path());
+            let steps = session.steps();
+            let job = Job {
+                root: project,
+                plan: entry.plan.clone(),
+                beside: stage::read_beside(project, &entry, &secrets_dir, &Mode::Parse)
+                    .await
+                    .unwrap(),
+                secrets_place: stage::secrets_place(project, &secrets_dir, &Mode::Parse).unwrap(),
+                mode: Mode::Parse,
+                ..job()
+            };
+            if label.ends_with("--dev") {
+                let secrets = VmSecrets {
+                    identity: "the vm's key".to_owned(),
+                    secrets: sealed_secret(),
+                };
+                run_within_budget(dev_way(session, job, Some(secrets)), label).await
+            } else {
+                run_within_budget(remote_way(session, job, &remote, sealed_secret()), label).await
+            }
+            .unwrap();
+
+            let staged = disk.path().join(run.trim_start_matches('/'));
+            assert_eq!(
+                std::fs::read_to_string(staged.join("project/secrets/token")).ok(),
+                Some("plaintext\n".to_owned()),
+                "`{label}` staged the file at its place in the project"
+            );
+            let steps = steps.taken();
+            let line = steps
+                .iter()
+                .find_map(|step| step.strip_prefix("start "))
+                .unwrap_or_else(|| panic!("`{label}` started its worker: {steps:#?}"));
+            let told =
+                format!("--secrets-dir {run}/secrets --project-secrets-dir {run}/project/secrets ");
+            assert!(line.contains(&told), "`{label}` started its worker: {line}");
         }
     }
 

@@ -362,6 +362,8 @@ An apply asks before each epoch that has something to do, and `--yes` answers ea
 
 `--carry-on` has any run go to its end when stdout stops taking its lines: see [A run outlives its watcher](#a-run-outlives-its-watcher). `--staged` gives the name of the directory that was staged for the run alone, which the run removes at its end: see [What was staged for a run](#what-was-staged-for-a-run). A name that is not one part of a path, or that no directory of the stage beside the worker stands under, is refused, with exit 2 and no stream.
 
+`--project-secrets-dir <path>` is the project's secrets directory as this machine holds the project: a file sourced from under it is marked as a secret, and nothing is read from it. With none given it is `--secrets-dir`, the directory the run's secrets are decrypted from, and `<root>/secrets` with neither. A run in a dev VM or over SSH is given both, since its secrets are staged beside the staged project. A read of the records takes neither.
+
 `--root` is the project's directory as this machine holds it, and `--plan` is a plan file in it. A `--plan` that lies outside the root, or names the root itself, is refused as a command line that does not read: with exit 2 and no stream.
 
 `--list-runs` and `--show-run` read [the records](#the-record) of this machine's runs, and run no plan. Each takes `--log` and no argument that says something of a plan or of a run: one is refused beside either. `--show-run` takes `--from` and `--follow` too, and each of those is refused without it. With `--follow` and no `--from` it takes `--answers`. Stdout is then the listing, or the record's lines, and no stream of the start's own.
