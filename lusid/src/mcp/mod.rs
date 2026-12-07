@@ -72,8 +72,8 @@ use tokio::task::JoinHandle;
 
 use lusid_apply::Read;
 use lusid_apply_stdio::{
-    Answer, AppUpdate, AtomAnswer, ChangeSet, FiredHandler, RunEnding, RunError, RunErrorKind,
-    RunName, RunStart, Runs,
+    Answer, AppUpdate, AtomAnswer, ChangeSet, FiredHandler, ListedRun, RunEnding, RunError,
+    RunErrorKind, RunName, RunStart, Runs,
 };
 use lusid_machine::Remote;
 use lusid_plan::{
@@ -340,6 +340,28 @@ struct RehearseArgs {
     /// the whole plan.
     #[serde(default)]
     select: Vec<String>,
+}
+
+/// What the history tool takes: the machine and `dev`, as [`MachineArgs`]
+/// has them, and the cursor to list the runs from.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+#[serde(deny_unknown_fields)]
+struct RunsListArgs {
+    /// The machine's id in `lusid.toml`, as `machines_list` gives it.
+    machine: String,
+
+    /// Read the records of the machine's dev VM, in place of the
+    /// machine's. False where it is not given.
+    #[serde(default)]
+    dev: bool,
+
+    /// The cursor: a run's name, as `20261206-023643-123-apply`. The list
+    /// then holds the runs that began before that run, and not the run.
+    /// Not given, or null, for the list from the newest run, and else the
+    /// `next` of a result of this tool for the same machine.
+    #[serde(default)]
+    before: Option<String>,
 }
 
 /// What the events tool takes: the machine and `dev`, as [`MachineArgs`]
@@ -1328,15 +1350,47 @@ fn not_read(machine: &str, error: &AppError) -> String {
 }
 
 /// The rows of a listing of a machine's runs, as the history tool returns
-/// them: as many as make a list of at most `max_bytes`, and the cut.
-fn runs_listed(listing: &Runs, max_bytes: usize) -> Result<serde_json::Value, serde_json::Error> {
-    let rows: Vec<runs::Row> = listing
+/// them: of the runs that began before the run `before`, or of every run
+/// where it is `None`, as many as make a list of at most `max_bytes`, the
+/// cut, and under `next` the cursor to ask for the rest with: the last run
+/// of a list that was cut.
+///
+/// The cursor is a name and no place in the list, and is held to the order
+/// of the names alone. So it need not name a run the machine still keeps,
+/// and a run that begins between two calls shifts nothing: its name sorts
+/// after every record kept as it began (`RunName::after`), so it is before
+/// no cursor a result gave, and the next call goes on with the same runs. Asked from each
+/// `next` to a list that is whole, a caller reads every run the machine
+/// kept throughout, once each. It reads no run that began after its first
+/// call, and may miss an old run whose record a new run of its kind took
+/// the place of meanwhile.
+///
+/// No row is over the bound by itself, since `runs::row` cuts each text of
+/// any length, so a list that was cut holds a run, and the cursor always
+/// moves on.
+fn runs_listed(
+    listing: &Runs,
+    before: Option<&RunName>,
+    max_bytes: usize,
+) -> Result<serde_json::Value, serde_json::Error> {
+    let older: Vec<&ListedRun> = listing
         .runs
         .iter()
-        .map(runs::row)
+        .filter(|listed| before.is_none_or(|before| listed.run < *before))
+        .collect();
+    let rows: Vec<runs::Row> = older
+        .iter()
+        .map(|listed| runs::row(listed))
         .collect::<Result<_, _>>()?;
     let (runs, cut) = bound::fit(&rows, max_bytes)?;
-    Ok(json!({ "runs": runs, "cut": cut }))
+    let next = cut
+        .and_then(|cut| cut.returned.checked_sub(1))
+        .map(|last| &older[last].run);
+    debug_assert!(
+        cut.is_none() || next.is_some(),
+        "a list that was cut holds a run to go on from"
+    );
+    Ok(json!({ "runs": runs, "cut": cut, "next": next }))
 }
 
 /// The catalog as the resource types tool returns it: each resource type,
@@ -1778,9 +1832,10 @@ impl<V: DevVms> Server<V> {
         description = concat!(
             "List the runs a machine keeps a record of, newest first: the history of what lusid \
             ran there, as `lusid runs <machine>` lists it. \
-            Takes `machine`, the machine's id in `lusid.toml`, and `dev`, \
+            Takes `machine`, the machine's id in `lusid.toml`, `dev`, \
             true to read the records of the machine's dev VM in place of the machine's, \
-            false where it is not given. \
+            false where it is not given, and `before`, the cursor: a run's name, \
+            for the runs that began before that run, and not given for the list from the newest. \
             Returns `runs`: for each run its `run`, the name `run_events` takes, \
             its `kind`, `apply`, `preview` or `parse`, `began`, when it began, in UTC, \
             its `plan` file, by its place in the project, its `selection`, \
@@ -1804,20 +1859,37 @@ impl<V: DevVms> Server<V> {
             are null. \
             A machine keeps the newest 100 runs of each kind. ",
             reaching_to_read!(),
-            "An `unread` over 4 KiB as a JSON string is cut to its first 4 KiB, \
+            "A `plan` or an `unread` over 4 KiB as a JSON string is cut to its first 4 KiB, \
             and the row's `shortened` then holds its `field` and its whole length in `bytes`. \
             A `selection` over 4 KiB is left out whole, and `shortened` says so the same way. \
             A list over 24 KiB is cut at a whole run: `cut` is then `returned` and `total`, \
-            how many of how many runs the list holds, the newest first, \
-            and is null for a whole list."
+            how many of how many runs the list holds of those before the cursor, the newest first, \
+            and is null for a whole list. \
+            `next` is then the cursor to ask for the rest with, the last run the list holds: \
+            ask again with `before` set to `next`, until `cut` is null, where `next` is null too. \
+            Asked so to the end, the tool gives every run the machine kept throughout, \
+            none missing and none twice. A run that begins between two calls is newer than \
+            every `next` given before it, so it shifts nothing and is in none of the later lists: \
+            ask again with no `before` to read it. \
+            A `before` need not name a run the machine still keeps, \
+            and one that is no run's name is a tool error, before any machine is reached."
         ),
         annotations(read_only_hint = false),
         meta = reading()
     )]
     async fn runs_list(
         &self,
-        Parameters(MachineArgs { machine, dev }): Parameters<MachineArgs>,
+        Parameters(RunsListArgs {
+            machine,
+            dev,
+            before,
+        }): Parameters<RunsListArgs>,
     ) -> Result<CallToolResult, ErrorData> {
+        // The cursor is read as a run's name before any machine is reached.
+        let before: Option<RunName> = match before.map(|before| before.parse()).transpose() {
+            Ok(before) => before,
+            Err(error) => return Ok(tool_error("runs_list", error)),
+        };
         let config = match self.project().await {
             Ok(config) => config,
             Err(error) => return Ok(tool_error("runs_list", error)),
@@ -1832,13 +1904,15 @@ impl<V: DevVms> Server<V> {
             Ok(listing) => listing,
             Err(error) => return Ok(tool_error("runs_list", not_read(&machine, &error))),
         };
-        Ok(match runs_listed(&listing, bound::MAX_LIST_BYTES) {
-            Ok(listed) => CallToolResult::structured(listed),
-            Err(error) => tool_error(
-                "runs_list",
-                format!("failed to encode the runs as JSON: {error}"),
-            ),
-        })
+        Ok(
+            match runs_listed(&listing, before.as_ref(), bound::MAX_LIST_BYTES) {
+                Ok(listed) => CallToolResult::structured(listed),
+                Err(error) => tool_error(
+                    "runs_list",
+                    format!("failed to encode the runs as JSON: {error}"),
+                ),
+            },
+        )
     }
 
     #[tool(
@@ -2044,7 +2118,7 @@ impl<V: DevVms> ServerHandler for Server<V> {}
 #[cfg(test)]
 mod tests {
     use lusid_apply_stdio::{
-        AbortedAt, AbortedBy, Difference, EpochAsk, SourcePosition, SourceSpan, Unapproved,
+        AbortedAt, AbortedBy, Difference, EpochAsk, RunKind, SourcePosition, SourceSpan, Unapproved,
     };
     use lusid_operation::Operation;
     use lusid_operation::operations::file::FilePath;
@@ -2488,31 +2562,54 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_listing_over_the_bound_is_cut_at_a_whole_run_the_newest_first_and_says_so() {
-        // Newest first, as the worker lists them.
-        let runs = (0..300)
+    /// A run's name, of the millisecond `at` of one second.
+    fn run_at(at: usize, kind: &str) -> RunName {
+        format!("20261206-023643-{at:03}-{kind}")
+            .parse()
+            .expect("a run's name")
+    }
+
+    /// A listing of the runs `names`, newest first, as the worker lists
+    /// them, each as a record with no whole line.
+    fn listing_of(mut names: Vec<RunName>) -> Runs {
+        names.sort();
+        let runs = names
+            .into_iter()
             .rev()
-            .map(|at| {
-                let run: RunName = format!("20261206-023643-{at:03}-apply")
-                    .parse()
-                    .expect("a run's name");
-                lusid_apply_stdio::ListedRun {
-                    began: None,
-                    started: None,
-                    ended: None,
-                    in_flight: false,
-                    unread: None,
-                    run,
-                }
+            .map(|run| ListedRun {
+                began: None,
+                started: None,
+                ended: None,
+                in_flight: false,
+                unread: None,
+                run,
             })
             .collect();
-        let listing = Runs { runs };
+        Runs { runs }
+    }
 
-        let whole = runs_listed(&listing, usize::MAX).expect("encode");
-        let cut = runs_listed(&listing, bound::MAX_LIST_BYTES).expect("encode");
+    /// The names of the runs a result lists, in its order.
+    fn listed_names(result: &serde_json::Value) -> Vec<RunName> {
+        let rows = result["runs"].as_array().expect("an array");
+        rows.iter()
+            .map(|row| serde_json::from_value(row["run"].clone()).expect("a run's name"))
+            .collect()
+    }
+
+    /// The cursor a result gives, and `None` for a whole list.
+    fn next_of(result: &serde_json::Value) -> Option<RunName> {
+        serde_json::from_value(result["next"].clone()).expect("a run's name, or null")
+    }
+
+    #[test]
+    fn a_listing_over_the_bound_is_cut_at_a_whole_run_the_newest_first_and_says_so() {
+        let listing = listing_of((0..300).map(|at| run_at(at, "apply")).collect());
+
+        let whole = runs_listed(&listing, None, usize::MAX).expect("encode");
+        let cut = runs_listed(&listing, None, bound::MAX_LIST_BYTES).expect("encode");
 
         assert_eq!(whole["cut"], json!(null));
+        assert_eq!(whole["next"], json!(null));
         assert_eq!(whole["runs"].as_array().map(Vec::len), Some(300));
         let rows = cut["runs"].as_array().expect("an array");
         assert_eq!(cut["cut"], json!({ "returned": rows.len(), "total": 300 }));
@@ -2527,6 +2624,113 @@ mod tests {
         // with its comma.
         let one_more = rows[0].to_string().len() + 1;
         assert!(bytes + one_more > bound::MAX_LIST_BYTES, "cut at the bound");
+    }
+
+    #[test]
+    fn a_listing_that_was_cut_gives_its_last_run_as_the_cursor_and_asked_before_each_cursor_gives_every_run_once()
+     {
+        let listing = listing_of((0..300).map(|at| run_at(at, "apply")).collect());
+        let every: Vec<RunName> = listing.runs.iter().map(|run| run.run.clone()).collect();
+
+        let mut results = Vec::new();
+        let mut before = None;
+        loop {
+            let result =
+                runs_listed(&listing, before.as_ref(), bound::MAX_LIST_BYTES).expect("encode");
+            let names = listed_names(&result);
+            let next = next_of(&result);
+            // A list that was cut names its last run, and a whole one none.
+            assert_eq!(next.is_some(), !result["cut"].is_null(), "{result}");
+            if next.is_some() {
+                assert_eq!(next.as_ref(), names.last(), "the last run listed");
+            }
+            results.push(names);
+            match next {
+                Some(next) => before = Some(next),
+                None => break,
+            }
+        }
+
+        assert!(results.len() > 2, "{} result(s)", results.len());
+        assert_eq!(results.concat(), every, "none missing and none twice");
+        // The total is of the runs before the cursor.
+        let from = results[0].len();
+        let second = runs_listed(&listing, results[0].last(), bound::MAX_LIST_BYTES).unwrap();
+        assert_eq!(
+            second["cut"],
+            json!({ "returned": results[1].len(), "total": 300 - from })
+        );
+    }
+
+    #[test]
+    fn a_cursor_is_held_to_the_order_of_the_names_whether_or_not_the_machine_keeps_its_run() {
+        let listing = listing_of(vec![
+            run_at(1, "apply"),
+            run_at(3, "preview"),
+            run_at(5, "apply"),
+        ]);
+        let names = |before: RunName| {
+            let result = runs_listed(&listing, Some(&before), usize::MAX).expect("encode");
+            assert_eq!(result["cut"], json!(null));
+            assert_eq!(result["next"], json!(null));
+            listed_names(&result)
+        };
+
+        // The run itself is left out.
+        assert_eq!(
+            names(run_at(5, "apply")),
+            [run_at(3, "preview"), run_at(1, "apply")]
+        );
+        // No record is kept of the cursor's run.
+        assert_eq!(
+            names(run_at(4, "parse")),
+            [run_at(3, "preview"), run_at(1, "apply")]
+        );
+        assert_eq!(names(run_at(9, "apply")).len(), 3);
+        assert_eq!(names(run_at(1, "apply")), []);
+        assert_eq!(names(run_at(0, "apply")), []);
+    }
+
+    #[test]
+    fn a_run_that_begins_between_two_calls_is_in_no_later_list_and_the_lists_go_on_with_the_same_runs()
+     {
+        let kept: Vec<RunName> = (0..300).map(|at| run_at(at, "apply")).collect();
+        let first = runs_listed(&listing_of(kept.clone()), None, bound::MAX_LIST_BYTES).unwrap();
+        let mut read = listed_names(&first);
+        let mut before = next_of(&first);
+        assert!(before.is_some(), "the first list was cut");
+
+        // Before each later call a run begins, named after every record
+        // kept, and its record takes the place of the oldest.
+        let mut kept = kept;
+        let mut began = Vec::new();
+        while let Some(cursor) = before {
+            let newest = kept.iter().max().expect("a record");
+            // As `RunName::after` names a run on a clock that stands still.
+            let new = newest.later(RunKind::Apply).expect("a later name");
+            kept.remove(0);
+            kept.push(new.clone());
+            began.push(new);
+
+            let result = runs_listed(
+                &listing_of(kept.clone()),
+                Some(&cursor),
+                bound::MAX_LIST_BYTES,
+            )
+            .unwrap();
+            read.extend(listed_names(&result));
+            before = next_of(&result);
+        }
+
+        assert!(began.len() >= 2, "{} later call(s)", began.len());
+        // Every run kept from the first call to the last, newest first,
+        // once each: none of those that began meanwhile, and none of the
+        // oldest, whose records those took the place of.
+        let throughout: Vec<RunName> = (began.len()..300)
+            .rev()
+            .map(|at| run_at(at, "apply"))
+            .collect();
+        assert_eq!(read, throughout);
     }
 
     #[test]

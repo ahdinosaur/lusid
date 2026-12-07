@@ -759,7 +759,12 @@ fn each_tool_that_reaches_a_machine_takes_the_machine_and_dev_and_refuses_via() 
             json!({}),
             "one of `machine`, `dev`, `select`",
         ),
-        ("runs_list", &[], json!({}), two),
+        (
+            "runs_list",
+            &["before"],
+            json!({}),
+            "one of `machine`, `dev`, `before`",
+        ),
         (
             "run_events",
             &["from", "run"],

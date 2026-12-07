@@ -8,8 +8,10 @@
 //! A tool whose item holds a text of any length cuts the text first,
 //! through [`shorten`], so that no item is over the list's bound by itself.
 //!
-//! A tool whose list is read from a cursor holds each item to
-//! [`MAX_ITEM_BYTES`] too, so that no item keeps the cursor from moving on.
+//! A tool whose list is read from a cursor holds each item under the
+//! list's bound, so that no item keeps the cursor from moving on: an event
+//! to [`MAX_ITEM_BYTES`], since how its run ended stands beside the list,
+//! and a row of a machine's runs by cutting each of its texts.
 
 use serde::Serialize;
 use serde_json::Value;

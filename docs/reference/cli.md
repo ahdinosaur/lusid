@@ -697,7 +697,7 @@ The protocol's `readOnlyHint` does not tell the kinds apart. It is a hint, and i
 | `machines_list` | None. | The project's machines, as [`machines list --json`](#machines-list) prints them. |
 | `plan_tree` | `machine`, a machine's id. `dev`, true to run in the machine's dev VM in place of it, false where it is not given. | The tree of atoms the machine's plan makes, as a list of its nodes. |
 | `plan_preview` | The same two, and `select`, the names of a part of the plan, none for the whole plan. | The change set of the machine's plan, or of that part, with nothing applied: for each atom whether it would change, each handler that would fire, and the digest. |
-| `runs_list` | `machine` and `dev`, as above. | The runs the machine keeps a record of, newest first, each with how it ended. |
+| `runs_list` | `machine` and `dev`, as above. `before`, a cursor: a run's name, not given for the list from the newest run. | The runs the machine keeps a record of that began before the cursor's run, newest first, each with how it ended, and the cursor to ask for the rest with. |
 | `run_events` | `machine` and `dev`, as above. `run`, a run's name. `from`, a cursor, `0` where it is not given. | The run's events from the cursor on, the cursor to ask from next, and how the run ended. |
 | `resource_types` | None. | The resource types a plan can declare, each with the params it takes. |
 | `change_set_apply` | `machine` and `dev`, as above. `change_set`, the `digest` a `plan_preview` of this session returned for the machine. | The name of the run that started, once a person has said yes. See [`change_set_apply`](#change_set_apply). |
@@ -877,6 +877,7 @@ It sets `readOnlyHint` to `false` and leaves `destructiveHint` unset, as `plan_t
 ```json
 {
   "cut": null,
+  "next": null,
   "runs": [
     {
       "began": "2026-12-06T02:41:05.007Z",
@@ -909,8 +910,11 @@ It sets `readOnlyHint` to `false` and leaves `destructiveHint` unset, as `plan_t
   - Each of the three is `null` where it does not apply.
 - A row holds no message and no difference, so that a failed run takes no more of the list than another. `run_events` returns both for one run, in its `ended`.
 - `in_flight` is `true` for a run that has not ended and whose worker still holds its record. A run with no `ended` that is not in flight did not end: its worker was killed, or could not write its record to the end.
-- `unread` is `null` for a record that reads. Else it says why the record does not, as one another version of lusid wrote, and `began`, `plan`, `change_set` and `ended` are `null`. `shortened` says whether that text was cut, or the `selection` left out: see [A bounded result](#a-bounded-result).
-- A machine keeps the newest 100 runs of each kind. A list that was cut holds the newest, and the tool takes no argument that reaches the rest.
+- `unread` is `null` for a record that reads. Else it says why the record does not, as one another version of lusid wrote, and `began`, `plan`, `change_set` and `ended` are `null`. `shortened` says whether that text or the `plan` was cut, or the `selection` left out: see [A bounded result](#a-bounded-result).
+- A machine keeps the newest 100 runs of each kind, which is more than one result holds. A list that was cut holds the newest, and `next` is then the cursor to ask for the rest with: the name of the last run the list holds. It is `null` for a whole list.
+- `before` is the cursor. With it the list holds the runs that began before the run it names, and not that run, and the `total` of `cut` counts those alone. Call again with `before` set to each `next` until `cut` is `null`: the tool has then given every run the machine kept throughout, none missing and none twice.
+- A run that begins between two calls shifts nothing. Its name sorts after every record the machine kept as it began, so it is before no `next` a result gave, and no later list holds it: call with no `before` to read it. A new run's record may take the place of the oldest of its kind, which the later lists then do not hold.
+- The cursor is held to the order of the names alone, so it need not name a run the machine still keeps. A `before` that is no run's name is a tool error, before any machine is reached.
 
 `run_events` returns the events of one run from its record, under `events`, from the cursor `from` on. It reads a run that is over, and a run in flight as far as it has got. Here the end of an apply, asked from `19`:
 
@@ -1215,7 +1219,7 @@ A reading tool's result holds one list, and the list's JSON is at most 24 KiB, 2
 
 The cut falls at a whole item, so the list is always valid JSON. An item that is over the bound by itself is left out with every item after it, so `returned` can be `0`. The bound is on the list alone: the result carries it twice, as structured content and as text. `machines list --json` prints every machine, whatever their number.
 
-An entry of `plan_preview` holds one text that can be of any length: an atom's `change`, or a handler's `operations`. So does an entry of `run_events`, a `change`, a `state`, an `operations` or an `error`, its `ended`, the `message`, and a row of `runs_list`, its `unread`. Such a text is cut to its first 4 KiB, 4,096 bytes, counted as the JSON string it makes, so that no text puts an entry over the list's bound by itself. The `shortened` beside it then names the text that was cut and gives its whole length:
+An entry of `plan_preview` holds one text that can be of any length: an atom's `change`, or a handler's `operations`. So does an entry of `run_events`, a `change`, a `state`, an `operations` or an `error`, its `ended`, the `message`, and a row of `runs_list`, its `plan` and its `unread`. Such a text is cut to its first 4 KiB, 4,096 bytes, counted as the JSON string it makes, so that no text puts an entry over the list's bound by itself. The `shortened` beside it then names the text that was cut and gives its whole length:
 
 - `[]`: the text is whole.
 - `[{ "field": "change", "bytes": 51234 }]`: `change` holds the first of a text of 51,234 bytes.
@@ -1224,7 +1228,7 @@ An entry's `key`, `paths`, `item` and `atoms` are names, so they are never cut. 
 
 The `digest` and the `counts` of `plan_preview` are no part of its list. They are of the whole change set, however many entries the list was cut to.
 
-A row of `runs_list` whose `selection` is over 4 KiB holds no name of it: a name is whole or it is no name, so the list is left out whole, and the row's `shortened` holds `selection` and its length. So no run keeps the runs before it out of the list.
+A row of `runs_list` whose `selection` is over 4 KiB holds no name of it: a name is whole or it is no name, so the list is left out whole, and the row's `shortened` holds `selection` and its length. So no row is over the bound by itself, a list that was cut holds a run, and its `next` is always a cursor that moves on.
 
 `run_events` is read from a cursor, so its bound holds three things more:
 

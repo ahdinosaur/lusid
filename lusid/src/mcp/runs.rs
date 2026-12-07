@@ -53,7 +53,8 @@ pub(super) struct Row {
     /// When the run began, and `None` for a record with no first line.
     began: Option<String>,
 
-    /// The plan file the run was given, by its name.
+    /// The plan file the run was given, by its name, cut where it is over
+    /// [`bound::MAX_TEXT_BYTES`], which `shortened` then says.
     plan: Option<String>,
 
     /// The names of the part of the plan the run covers, and none for the
@@ -75,8 +76,9 @@ pub(super) struct Row {
     /// Why the record does not read as this lusid's stream.
     unread: Option<String>,
 
-    /// The `unread`, where it was cut to fit [`bound::MAX_TEXT_BYTES`],
-    /// and the `selection`, where it was left out.
+    /// The `plan` and the `unread`, where each was cut to fit
+    /// [`bound::MAX_TEXT_BYTES`], and the `selection`, where it was left
+    /// out.
     shortened: Vec<Shortened>,
 }
 
@@ -107,8 +109,10 @@ fn time(at: impl std::fmt::Display) -> String {
 
 /// What a listing says of one run, as the history tool returns it. So
 /// that no row is over the list's bound by itself, and keeps every older
-/// run out of the list with it, a selection of a great many names is left
-/// out, and the row says so.
+/// run out of the list with it, each text of any length is held to
+/// [`bound::MAX_TEXT_BYTES`], and the row says so: a long plan name and a
+/// long `unread` are cut, and a selection of a great many names is left
+/// out. Three such texts and the words of a fixed length are under 13 KiB.
 pub(super) fn row(listed: &ListedRun) -> Result<Row, serde_json::Error> {
     let mut shortened = Vec::new();
     let unread = listed.unread.as_deref();
@@ -132,7 +136,7 @@ pub(super) fn row(listed: &ListedRun) -> Result<Row, serde_json::Error> {
         run: listed.run.clone(),
         kind: listed.run.kind().word(),
         began: listed.began.map(time),
-        plan,
+        plan: plan.map(|plan| shorten("plan", &plan, &mut shortened)),
         selection,
         change_set,
         ended: listed
@@ -1664,5 +1668,34 @@ mod tests {
             json!([{ "field": "selection", "bytes": names_bytes }])
         );
         assert_eq!(many["plan"], "plans/web.lusid");
+    }
+
+    #[test]
+    fn a_row_of_three_texts_of_any_length_is_under_the_list_s_bound_and_says_what_it_cut() {
+        let long = "p".repeat(2 * bound::MAX_LIST_BYTES);
+        let names: Vec<SelectionName> = (0..2000)
+            .map(|at| format!("web/item-{at:05}").parse().expect("a path"))
+            .collect();
+        let listed = ListedRun {
+            run: run(),
+            began: Some(AT.parse().expect("the test's time is one")),
+            started: Some(RunStart::new(run(), long.clone(), names)),
+            ended: None,
+            in_flight: false,
+            unread: Some(long.clone()),
+        };
+
+        let row = serde_json::to_value(row(&listed).expect("a row")).expect("encode");
+
+        let bytes = row.to_string().len();
+        assert!(bytes < bound::MAX_LIST_BYTES - 2, "{bytes} bytes");
+        assert_eq!(row["plan"], long[..bound::MAX_TEXT_BYTES]);
+        let fields: Vec<&Value> = row["shortened"]
+            .as_array()
+            .expect("an array")
+            .iter()
+            .map(|shortened| &shortened["field"])
+            .collect();
+        assert_eq!(fields, ["selection", "plan", "unread"]);
     }
 }

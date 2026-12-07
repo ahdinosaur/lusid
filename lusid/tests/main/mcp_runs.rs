@@ -25,6 +25,13 @@ pub(crate) async fn runs_list(client: &McpClient, machine: &str) -> CallToolResu
     call_with(client, "runs_list", json!({ "machine": machine })).await
 }
 
+/// Call the history tool for `machine`, for the runs before the run
+/// `before`.
+async fn runs_list_before(client: &McpClient, machine: &str, before: &str) -> CallToolResult {
+    let arguments = json!({ "machine": machine, "before": before });
+    call_with(client, "runs_list", arguments).await
+}
+
 /// Call the events tool for the run `run` of `machine`, from the cursor
 /// `from`.
 pub(crate) async fn run_events(
@@ -179,6 +186,7 @@ fn after_an_apply_of_a_scratch_plan_the_runs_tool_lists_the_run_with_how_it_ende
                 ),
             ],
             "cut": null,
+            "next": null,
         }),
         "{server}"
     );
@@ -189,6 +197,120 @@ fn after_an_apply_of_a_scratch_plan_the_runs_tool_lists_the_run_with_how_it_ende
     }
     // A read is no run: the machine still keeps the two applies' records.
     assert_eq!(project.records().len(), 2, "{server}");
+}
+
+/// A scratch project whose machine keeps a record of more runs than one
+/// result of the history tool holds: one apply's, and 240 that no run left,
+/// each older than it, 80 of each kind.
+fn many_records() -> ScratchProject {
+    let project = ScratchProject::new();
+    project.write_plan(&directory_plan(&project.target()));
+    // A run makes the directory its record is kept in.
+    let applied = project.lusid(&["--no-tui", "apply", MACHINE, "--yes"]);
+    assert_eq!(applied.code, Some(0), "{applied}");
+    for at in 0..240 {
+        let kind = ["apply", "preview", "parse"][at % 3];
+        project.write_record(&format!("20200101-000000-{at:03}-{kind}"), "");
+    }
+    project
+}
+
+/// The names of the runs `lusid runs <machine> --json` lists, in its order.
+fn runs_of_the_command(project: &ScratchProject) -> Vec<Value> {
+    let listed = project.lusid(&["runs", MACHINE, "--json"]);
+    assert_eq!(listed.code, Some(0), "{listed}");
+    let listed: Value = serde_json::from_str(&listed.stdout).expect("one JSON object");
+    let runs = listed["runs"].as_array().expect("an array");
+    runs.iter().map(|run| run["run"].clone()).collect()
+}
+
+#[test]
+fn with_more_records_than_one_result_holds_the_runs_tool_asked_before_each_cursor_to_the_end_gives_every_run_of_the_command_none_missing_and_none_twice()
+ {
+    let project = many_records();
+    let every = runs_of_the_command(&project);
+    assert_eq!(every.len(), 241);
+
+    let (results, server) = project.mcp(&["mcp"], async |client| {
+        let mut results = vec![value(&runs_list(client, MACHINE).await).clone()];
+        while let Some(next) = results.last().and_then(|last| last["next"].as_str()) {
+            let result = value(&runs_list_before(client, MACHINE, next).await).clone();
+            results.push(result);
+        }
+        results
+    });
+
+    assert_eq!(server.code, Some(0), "{server}");
+    assert!(
+        results.len() > 1,
+        "the records are over the bound of one result: {} result(s)",
+        results.len()
+    );
+    let mut read = Vec::new();
+    for result in &results {
+        let runs = result["runs"].as_array().expect("an array");
+        let bytes = result["runs"].to_string().len();
+        assert!(bytes <= MAX_LIST_BYTES, "{bytes} bytes");
+        read.extend(runs.iter().map(|run| run["run"].clone()));
+    }
+    assert_eq!(read, every, "{server}");
+    // A read is no run.
+    assert_eq!(project.records().len(), 241, "{server}");
+}
+
+#[test]
+fn a_result_of_the_runs_tool_that_was_cut_says_how_to_ask_for_the_rest_and_asked_so_the_tool_goes_on_with_the_next_run()
+ {
+    let project = many_records();
+    let every = runs_of_the_command(&project);
+
+    let ((cut, rest), server) = project.mcp(&["mcp"], async |client| {
+        let cut = value(&runs_list(client, MACHINE).await).clone();
+        let next = cut["next"].as_str().expect("a cut list has its cursor");
+        let rest = value(&runs_list_before(client, MACHINE, next).await).clone();
+        (cut, rest)
+    });
+
+    assert_eq!(server.code, Some(0), "{server}");
+    let rows = cut["runs"].as_array().expect("an array");
+    assert_eq!(
+        cut["cut"],
+        json!({ "returned": rows.len(), "total": 241 }),
+        "{server}"
+    );
+    // The cursor is the last run the list holds.
+    assert_eq!(Some(&cut["next"]), rows.last().map(|row| &row["run"]));
+    // The second list is of the runs before the cursor alone: it goes on
+    // with the run after the last of the first, and counts those left.
+    let left = 241 - rows.len();
+    assert_eq!(rest["runs"][0]["run"], every[rows.len()], "{rest}");
+    let rest_rows = rest["runs"].as_array().expect("an array");
+    if rest["cut"].is_null() {
+        assert_eq!(rest_rows.len(), left, "{rest}");
+        assert_eq!(rest["next"], json!(null), "{rest}");
+    } else {
+        let returned = rest_rows.len();
+        assert_eq!(rest["cut"], json!({ "returned": returned, "total": left }));
+    }
+}
+
+#[test]
+fn the_runs_tool_refuses_a_cursor_that_is_no_run_s_name_before_any_machine_is_reached() {
+    let project = ScratchProject::new();
+
+    let (refused, server) = project.mcp(&["mcp"], async |client| {
+        // No machine is named either: the cursor is read first.
+        runs_list_before(client, "nowhere", "../../etc/passwd").await
+    });
+
+    assert_eq!(server.code, Some(0), "{server}");
+    assert_eq!(refused.is_error, Some(true), "{refused:?}");
+    assert_eq!(
+        text(&refused),
+        "\"../../etc/passwd\" is no run's name: a name is a time and what the run is, \
+         as 20261206-023643-123-apply",
+        "{server}"
+    );
 }
 
 #[test]
