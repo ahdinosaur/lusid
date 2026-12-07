@@ -31,7 +31,8 @@
 //! and forwarded into a tokio mpsc channel so the main select loop stays
 //! responsive. Terminal raw-mode is acquired via `ratatui::init` and
 //! restored in the [`TerminalSession`]'s `Drop` so panics don't leave the
-//! terminal in a bad state.
+//! terminal in a bad state. [`tui`] takes both and hands them to the loop,
+//! [`show_on`], which a test runs over a test backend and a channel of keys.
 //!
 //! [`plain`] is the non-interactive sibling: it folds the same `AppUpdate`s
 //! into the same [`AppView`] but emits a human digest to stderr instead of
@@ -65,6 +66,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::io;
 use std::io::{IsTerminal, Write};
+use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
 use std::sync::atomic::Ordering;
 
@@ -81,7 +83,7 @@ use lusid_render::{DiffOptions, Palette as RenderPalette, Render, RenderedNode, 
 use lusid_resource::AtomKey;
 use lusid_ssh::SshError;
 use ratatui::{
-    CompletedFrame, DefaultTerminal, Frame,
+    DefaultTerminal, Frame,
     layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span, Text},
@@ -411,7 +413,7 @@ where
 pub async fn tui<Stdin, Stdout, Stderr, Wait, WaitError>(
     screen: &mut Screen,
     subcommand: &str,
-    mut stdin: Stdin,
+    stdin: Stdin,
     stdout: Stdout,
     stderr: Stderr,
     wait: Pin<Box<Wait>>,
@@ -423,9 +425,43 @@ where
     Wait: Future<Output = Result<(), WaitError>>,
     WaitError: Into<TuiError>,
 {
-    let mut terminal = TerminalSession::init();
-    let Screen { app, keys, cancel } = screen;
-    app.subcommand = subcommand.to_string();
+    screen.app.subcommand = subcommand.to_string();
+    let terminal = TerminalSession::init();
+    show_on(terminal, read_events, screen, stdin, stdout, stderr, wait).await
+}
+
+/// The loop of [`tui`], with nothing of the operator's terminal in it: the
+/// run is drawn on `terminal`, and its keys are those `screen` reads
+/// already, or else those `keys` starts reading.
+///
+/// `terminal` is held while the screen is up and dropped as the screen is
+/// left, which is where [`tui`] gives the operator's terminal back. A test
+/// hands it a terminal over `TestBackend` and a channel of keys.
+async fn show_on<Terminal, Backend, Keys, Stdin, Stdout, Stderr, Wait, WaitError>(
+    mut terminal: Terminal,
+    keys: Keys,
+    screen: &mut Screen,
+    mut stdin: Stdin,
+    stdout: Stdout,
+    stderr: Stderr,
+    wait: Pin<Box<Wait>>,
+) -> Result<(), TuiError>
+where
+    Terminal: DerefMut<Target = ratatui::Terminal<Backend>>,
+    Backend: ratatui::backend::Backend,
+    TuiError: From<Backend::Error>,
+    Keys: FnOnce() -> UnboundedReceiver<Event>,
+    Stdin: AsyncWrite + Unpin,
+    Stdout: AsyncRead + Unpin,
+    Stderr: AsyncRead + Unpin,
+    Wait: Future<Output = Result<(), WaitError>>,
+    WaitError: Into<TuiError>,
+{
+    let Screen {
+        app,
+        keys: read,
+        cancel,
+    } = screen;
     // The cancel a yes sent, until it is written or refused.
     let mut canceling: Option<Canceling> = None;
 
@@ -434,7 +470,7 @@ where
     let mut stdout_done = false;
     let mut stderr_done = false;
 
-    let events = keys.get_or_insert_with(read_events);
+    let events = read.get_or_insert_with(keys);
     // A key pressed while no screen was up answers nothing on this one.
     while events.try_recv().is_ok() {}
 
@@ -464,7 +500,8 @@ where
             {
                 canceling = None;
                 // What the cancel's worker wrote on stderr is on the
-                // terminal, so the whole screen is drawn anew.
+                // terminal, so what the terminal holds is forgotten, and
+                // the next draw is of the whole screen.
                 //
                 // Note(cc): those words are lost with it, and the screen
                 // shows the error `cancel_run` returned, which names a run
@@ -578,18 +615,19 @@ impl TerminalSession {
         TERMINAL_TAKEN.store(true, Ordering::Relaxed);
         Self { terminal }
     }
+}
 
-    pub fn draw<F>(&mut self, render_callback: F) -> Result<CompletedFrame<'_>, TuiError>
-    where
-        F: FnOnce(&mut Frame),
-    {
-        Ok(self.terminal.draw(render_callback)?)
+impl Deref for TerminalSession {
+    type Target = DefaultTerminal;
+
+    fn deref(&self) -> &DefaultTerminal {
+        &self.terminal
     }
+}
 
-    /// Forget what is on the terminal, so that the next draw is of the
-    /// whole screen.
-    fn clear(&mut self) -> Result<(), TuiError> {
-        Ok(self.terminal.clear()?)
+impl DerefMut for TerminalSession {
+    fn deref_mut(&mut self) -> &mut DefaultTerminal {
+        &mut self.terminal
     }
 }
 
@@ -4912,6 +4950,9 @@ fn walk_branch_leaves<F: FnMut(&AtomKey, &LeafState)>(
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    use std::time::Duration;
 
     use lusid_apply_stdio::{
         AbortedAt, AbortedBy, AppUpdate, AtomAnswer, ChangeSet, ConflictPlace, Difference,
@@ -4924,6 +4965,12 @@ mod tests {
         Resource, ResourceState,
         file::{FileResource, FileState},
     };
+    use ratatui::backend::{Backend, ClearType, TestBackend, WindowSize};
+    use ratatui::buffer::Cell;
+    use ratatui::layout::{Position, Size};
+    use tokio::io::DuplexStream;
+    use tokio::sync::mpsc::UnboundedSender;
+    use tokio::sync::{oneshot, watch};
 
     use super::*;
     use crate::test_stream::{SUCCEEDED_LINE, version_line};
@@ -7086,7 +7133,11 @@ mod tests {
 
     /// Every row of a drawn screen, top to bottom.
     fn screen_text(terminal: &ratatui::Terminal<ratatui::backend::TestBackend>) -> String {
-        let buffer = terminal.backend().buffer();
+        buffer_text(terminal.backend().buffer())
+    }
+
+    /// Every row of `buffer`, top to bottom.
+    fn buffer_text(buffer: &ratatui::buffer::Buffer) -> String {
         (0..buffer.area.height)
             .map(|y| row_text(buffer, y))
             .collect::<Vec<_>>()
@@ -10366,5 +10417,448 @@ mod tests {
         assert!(!back.app.follow, "f toggled follow");
         assert!(!back.app.show_help, "? opened the help");
         assert_eq!(back.app.cancel, Cancel::Idle, "x asked to cancel");
+    }
+
+    // ------------------------------------------------------------------
+    // The loop, over a test backend
+    // ------------------------------------------------------------------
+
+    // A test backend never fails, and `show_on` returns what its terminal
+    // refused as a `TuiError`.
+    impl From<std::convert::Infallible> for TuiError {
+        fn from(never: std::convert::Infallible) -> Self {
+            match never {}
+        }
+    }
+
+    /// What a test sees of the terminal [`show_on`] draws on.
+    #[derive(Debug, Clone, Default)]
+    struct Seen {
+        /// The screen, as it was last drawn.
+        text: String,
+
+        /// How many times the terminal was told to forget what is on it,
+        /// each of which makes the next draw one of the whole screen.
+        cleared: usize,
+
+        /// The terminal was dropped, which is where `tui` gives the
+        /// operator's terminal back.
+        given_back: bool,
+    }
+
+    /// A `TestBackend` that tells the test what is done to it, while
+    /// [`show_on`] holds the terminal.
+    struct Watched {
+        inner: TestBackend,
+        seen: watch::Sender<Seen>,
+    }
+
+    impl Backend for Watched {
+        type Error = std::convert::Infallible;
+
+        fn draw<'a, I>(&mut self, content: I) -> Result<(), Self::Error>
+        where
+            I: Iterator<Item = (u16, u16, &'a Cell)>,
+        {
+            self.inner.draw(content)
+        }
+
+        fn hide_cursor(&mut self) -> Result<(), Self::Error> {
+            self.inner.hide_cursor()
+        }
+
+        fn show_cursor(&mut self) -> Result<(), Self::Error> {
+            self.inner.show_cursor()
+        }
+
+        fn get_cursor_position(&mut self) -> Result<Position, Self::Error> {
+            self.inner.get_cursor_position()
+        }
+
+        fn set_cursor_position<P: Into<Position>>(&mut self, at: P) -> Result<(), Self::Error> {
+            self.inner.set_cursor_position(at)
+        }
+
+        fn clear(&mut self) -> Result<(), Self::Error> {
+            self.inner.clear()
+        }
+
+        // How a terminal that fills the screen forgets what is on it.
+        fn clear_region(&mut self, clear_type: ClearType) -> Result<(), Self::Error> {
+            if clear_type == ClearType::All {
+                self.seen.send_modify(|seen| seen.cleared += 1);
+            }
+            self.inner.clear_region(clear_type)
+        }
+
+        fn size(&self) -> Result<Size, Self::Error> {
+            self.inner.size()
+        }
+
+        fn window_size(&mut self) -> Result<WindowSize, Self::Error> {
+            self.inner.window_size()
+        }
+
+        // The last call of each draw.
+        fn flush(&mut self) -> Result<(), Self::Error> {
+            let text = buffer_text(self.inner.buffer());
+            self.seen.send_modify(|seen| seen.text = text);
+            self.inner.flush()
+        }
+    }
+
+    impl Drop for Watched {
+        fn drop(&mut self) {
+            self.seen.send_modify(|seen| seen.given_back = true);
+        }
+    }
+
+    /// The test's ends of what [`show_on`] is handed: the keys, the
+    /// worker and the terminal.
+    struct Hands {
+        keys: UnboundedSender<Event>,
+
+        /// The worker's stdout, until its stream ends.
+        stdout: Option<DuplexStream>,
+
+        /// How the worker ends, until it has.
+        ends: Option<oneshot::Sender<Result<(), TuiError>>>,
+
+        seen: watch::Receiver<Seen>,
+
+        /// Whether [`show_on`] has returned.
+        returned: Arc<AtomicBool>,
+    }
+
+    impl Hands {
+        fn press(&self, code: KeyCode) {
+            self.send(key_event(code));
+        }
+
+        fn send(&self, event: Event) {
+            self.keys.send(event).expect("the screen reads its keys");
+        }
+
+        /// The worker writes `lines` on its stdout.
+        async fn writes(&mut self, lines: &[String]) {
+            let stdout = self.stdout.as_mut().expect("the stream has not ended");
+            for line in lines {
+                let line = format!("{line}\n");
+                stdout.write_all(line.as_bytes()).await.unwrap();
+            }
+        }
+
+        /// The worker's stream ends.
+        fn stream_ends(&mut self) {
+            self.stdout = None;
+        }
+
+        /// The worker ends as `end` says.
+        fn worker_ends(&mut self, end: Result<(), TuiError>) {
+            let ends = self.ends.take().expect("the worker ends once");
+            ends.send(end).expect("the screen waits on its worker");
+        }
+
+        /// Wait until the screen is drawn with `text` on it.
+        async fn sees(&mut self, text: &str) -> Seen {
+            let seen = self.seen.wait_for(|seen| seen.text.contains(text)).await;
+            match seen {
+                Ok(seen) => seen.clone(),
+                Err(_) => panic!("the screen was left before it showed {text:?}"),
+            }
+        }
+
+        /// Wait until the terminal is given back.
+        async fn sees_the_terminal_given_back(&mut self) {
+            let seen = self.seen.wait_for(|seen| seen.given_back).await;
+            seen.expect("the terminal says so as it is dropped");
+        }
+
+        /// The worker writes [`web_record`] but for its final event, and
+        /// the screen shows that run in flight.
+        async fn shows_a_run_in_flight(&mut self) {
+            let lines = web_record();
+            self.writes(&lines[..lines.len() - 1]).await;
+            self.sees("applying").await;
+        }
+
+        /// The operator presses the key that cancels and says yes at its
+        /// ask, and the screen says that the cancel is on its way.
+        async fn says_yes_to_a_cancel(&mut self) {
+            self.press(KeyCode::Char(CANCEL_KEY));
+            self.sees("Tell this run to stop?").await;
+            self.press(KeyCode::Char('y'));
+            self.sees("sending the cancel").await;
+        }
+    }
+
+    /// How long a test gives [`show_on`] and its script. All of it is in
+    /// memory, so only a screen that waits on what never comes takes this
+    /// long.
+    const LOOP_BUDGET: Duration = Duration::from_secs(120);
+
+    /// Run [`show_on`] over `screen` with a test backend, a channel of
+    /// keys and a worker held in memory, while `script` plays the operator
+    /// and the worker. Returns what the screen came to, and what was
+    /// written on the worker's stdin.
+    ///
+    /// The worker is not seen to end, and its stream does not end, unless
+    /// the script says so.
+    async fn shown<Script>(screen: &mut Screen, script: Script) -> (Result<(), TuiError>, String)
+    where
+        Script: AsyncFnOnce(&mut Hands),
+    {
+        let (keys, read) = unbounded_channel();
+        let (stdout, worker_stdout) = tokio::io::duplex(1 << 20);
+        let (ends, ended) = oneshot::channel();
+        let (seen, sees) = watch::channel(Seen::default());
+        let returned = Arc::new(AtomicBool::new(false));
+        let mut hands = Hands {
+            keys,
+            stdout: Some(stdout),
+            ends: Some(ends),
+            seen: sees,
+            returned: returned.clone(),
+        };
+        let backend = Watched {
+            inner: TestBackend::new(160, 50),
+            seen,
+        };
+        let terminal = Box::new(ratatui::Terminal::new(backend).unwrap());
+        let mut stdin = Vec::new();
+        let wait = Box::pin(async {
+            match ended.await {
+                Ok(end) => end,
+                Err(_) => std::future::pending().await,
+            }
+        });
+        let no_stderr = tokio::io::empty();
+        let show = async {
+            let read = move || read;
+            let left = show_on(
+                terminal,
+                read,
+                screen,
+                &mut stdin,
+                worker_stdout,
+                no_stderr,
+                wait,
+            );
+            let left = left.await;
+            returned.store(true, Ordering::SeqCst);
+            left
+        };
+        let both = async { tokio::join!(show, script(&mut hands)) };
+        let (left, ()) = tokio::time::timeout(LOOP_BUDGET, both)
+            .await
+            .expect("the screen is left, and the script ends");
+        let stdin = String::from_utf8(stdin).expect("an answer is JSON");
+        (left, stdin)
+    }
+
+    /// A [`Canceler`] that counts its calls. Each cancel it starts comes
+    /// back as the test next sends.
+    fn counted_cancel() -> (
+        Canceler,
+        Arc<AtomicUsize>,
+        UnboundedSender<Result<(), AppError>>,
+    ) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (comes_back, came_back) = unbounded_channel();
+        let came_back = Arc::new(tokio::sync::Mutex::new(came_back));
+        let counted = calls.clone();
+        let cancel: Canceler = Box::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            let came_back = came_back.clone();
+            Box::pin(async move {
+                let told = came_back.lock().await.recv().await;
+                told.expect("the test says what each cancel comes to")
+            })
+        });
+        (cancel, calls, comes_back)
+    }
+
+    #[tokio::test]
+    async fn a_yes_at_the_ask_before_a_cancel_calls_the_canceler_once_and_q_and_ctrl_c_never_call_it()
+     {
+        let ctrl_c = Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        for leaves in [key_event(KeyCode::Char('q')), ctrl_c] {
+            // With no ask up, and at the ask before a cancel.
+            for asking in [false, true] {
+                let (cancel, calls, _comes_back) = counted_cancel();
+                let mut back = Screen::of_a_record(cancel);
+                let (left, _) = shown(&mut back, async |hands| {
+                    hands.shows_a_run_in_flight().await;
+                    if asking {
+                        hands.press(KeyCode::Char(CANCEL_KEY));
+                        hands.sees("Tell this run to stop?").await;
+                    }
+                    hands.send(leaves.clone());
+                })
+                .await;
+                assert!(matches!(left, Err(TuiError::Left)), "{leaves:?}: {left:?}");
+                assert_eq!(calls.load(Ordering::SeqCst), 0, "{leaves:?}");
+            }
+        }
+
+        let (cancel, calls, comes_back) = counted_cancel();
+        let mut back = Screen::of_a_record(cancel);
+        let (left, _) = shown(&mut back, async |hands| {
+            hands.shows_a_run_in_flight().await;
+            hands.press(KeyCode::Char(CANCEL_KEY));
+            hands.sees("Tell this run to stop?").await;
+            assert_eq!(calls.load(Ordering::SeqCst), 0, "the key asks first");
+            hands.press(KeyCode::Char('y'));
+            hands.sees("sending the cancel").await;
+            assert_eq!(calls.load(Ordering::SeqCst), 1, "a yes sends the cancel");
+
+            // Once it is written, a second yes has no ask to answer.
+            comes_back.send(Ok(())).unwrap();
+            hands.sees("told to stop").await;
+            hands.press(KeyCode::Char(CANCEL_KEY));
+            hands.press(KeyCode::Char('y'));
+            hands.press(KeyCode::Char('q'));
+        })
+        .await;
+        assert!(matches!(left, Err(TuiError::Left)), "{left:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_cancel_that_is_refused_shows_why_and_leaves_the_key_offered_and_one_that_is_written_says_the_run_was_told_to_stop()
+     {
+        let (cancel, calls, comes_back) = counted_cancel();
+        let mut back = Screen::of_a_record(cancel);
+        let (left, _) = shown(&mut back, async |hands| {
+            hands.shows_a_run_in_flight().await;
+            hands.says_yes_to_a_cancel().await;
+            let cleared = hands.seen.borrow().cleared;
+
+            comes_back.send(Err(AppError::NotApproved)).unwrap();
+            let seen = hands.sees(CANCEL_NOT_SENT).await;
+            let why = AppError::NotApproved.to_string();
+            assert!(seen.text.contains(&why), "why:\n{}", seen.text);
+            assert!(seen.text.contains("x cancel"), "the key:\n{}", seen.text);
+            // What the cancel's worker wrote on the terminal is drawn
+            // over: the whole screen, once.
+            assert_eq!(seen.cleared, cleared + 1);
+
+            hands.says_yes_to_a_cancel().await;
+            comes_back.send(Ok(())).unwrap();
+            let seen = hands.sees("told to stop").await;
+            assert!(!seen.text.contains("x cancel"), "no key:\n{}", seen.text);
+            assert!(!seen.text.contains(CANCEL_NOT_SENT), "{}", seen.text);
+            assert_eq!(seen.cleared, cleared + 2);
+            hands.press(KeyCode::Char('q'));
+        })
+        .await;
+        assert!(matches!(left, Err(TuiError::Left)), "{left:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "one cancel to each yes");
+    }
+
+    #[tokio::test]
+    async fn a_screen_left_while_a_cancel_is_on_its_way_returns_only_once_the_cancel_has_come_back()
+    {
+        let (cancel, calls, comes_back) = counted_cancel();
+        let mut back = Screen::of_a_record(cancel);
+        let (left, _) = shown(&mut back, async |hands| {
+            hands.shows_a_run_in_flight().await;
+            hands.says_yes_to_a_cancel().await;
+            hands.press(KeyCode::Char('q'));
+
+            // The terminal is the operator's again while the cancel is
+            // waited on.
+            hands.sees_the_terminal_given_back().await;
+            assert!(
+                !hands.returned.load(Ordering::SeqCst),
+                "the screen returned with its cancel on its way"
+            );
+            comes_back.send(Ok(())).unwrap();
+        })
+        .await;
+        assert!(matches!(left, Err(TuiError::Left)), "{left:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// On the screen of a run `lusid` started, and on that of one it came
+    /// back to, whose worker passes the line on to the run. A no is
+    /// written the same way.
+    #[tokio::test]
+    async fn a_yes_at_a_run_s_ask_writes_one_ask_answer_line_on_the_worker_s_stdin() {
+        let screens = [Screen::new(), came_back(), came_back()];
+        let answers = [
+            (KeyCode::Char('y'), AckAction::Apply),
+            (KeyCode::Char('y'), AckAction::Apply),
+            (KeyCode::Esc, AckAction::Abort),
+        ];
+        for (mut screen, (key, action)) in screens.into_iter().zip(answers) {
+            let mut events = web_apply_begins();
+            events.extend(probed("/b", Some(write_of("/b"))));
+            events.push(AppUpdate::EpochReady {
+                resource_epoch: 1,
+                token: token_of(1),
+                summary: summary_of(1),
+            });
+            let (left, stdin) = shown(&mut screen, async |hands| {
+                hands.writes(&stream_of(events)).await;
+                hands.sees("apply this epoch?").await;
+                // The second press has no ask to answer.
+                hands.press(key);
+                hands.press(key);
+                hands.press(KeyCode::Char('q'));
+            })
+            .await;
+            assert!(matches!(left, Err(TuiError::Left)), "{left:?}");
+
+            let answer = AskAnswer {
+                token: token_of(1),
+                action,
+            };
+            let line = serde_json::to_string(&answer).unwrap();
+            assert_eq!(stdin, format!("{line}\n"));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_read_that_was_refused_leaves_the_screen_with_the_worker_s_failure_and_no_key_pressed()
+     {
+        let mut back = came_back();
+        let (left, _) = shown(&mut back, async |hands| {
+            hands.stream_ends();
+            hands.worker_ends(Err(WorkerFailure::Exited { code: 1 }.into()));
+        })
+        .await;
+        let failure = match left {
+            Err(TuiError::Worker(failure)) => failure,
+            left => panic!("{left:?}"),
+        };
+        assert!(matches!(failure, WorkerFailure::Exited { code: 1 }));
+    }
+
+    /// A stream that ended with no final event fails the run `lusid`
+    /// started, whose worker exited 0, and is no failed read of a run it
+    /// came back to.
+    #[tokio::test]
+    async fn a_screen_left_after_its_worker_ended_comes_to_what_the_worker_and_the_stream_s_end_say()
+     {
+        for (mut screen, says, did_not_end) in [
+            (Screen::new(), "failed: ", false),
+            (came_back(), plain::NOT_ENDED_LINE, true),
+        ] {
+            let (left, _) = shown(&mut screen, async |hands| {
+                hands.shows_a_run_in_flight().await;
+                hands.stream_ends();
+                hands.sees(says).await;
+                hands.worker_ends(Ok(()));
+                hands.sees("q quit").await;
+                hands.press(KeyCode::Char('q'));
+            })
+            .await;
+            match left {
+                Ok(()) => assert!(did_not_end, "the stream holds no final event"),
+                Err(TuiError::Stream(StreamError::NoFinalEvent)) => assert!(!did_not_end),
+                Err(error) => panic!("{error:?}"),
+            }
+        }
     }
 }
