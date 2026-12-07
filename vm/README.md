@@ -13,7 +13,8 @@ reachable over SSH at `127.0.0.1:<ssh_port>`. Behind that single call:
    mint an ed25519 SSH keypair, and produce a cloud-init seed ISO that
    injects the hostname, the public key, and `openssh` at first boot.
 3. **Save** - serialize [`Vm`] to `<instance_dir>/state.json` so future calls
-   with the same `instance_id` skip setup.
+   with the same `instance_id` skip setup. It is written last, and whole or
+   not at all where the process is cut, and it alone says the setup ended.
 4. **Start** ([`instance/start.rs`](src/instance/start.rs)) - assemble and
    daemonize `qemu-system-<arch>` via [`qemu/mod.rs`](src/qemu/mod.rs):
    UEFI pflash, overlay + cloud-init virtio drives, QMP socket, KVM +
@@ -24,14 +25,34 @@ reachable over SSH at `127.0.0.1:<ssh_port>`. Behind that single call:
    "just work" on the next boot.
 5. **Wait** - poll `127.0.0.1:<ssh_port>` until SSH accepts TCP.
 
-[`Vm::stop`] kills qemu via `SIGKILL` on the pid in `qemu.pid`; [`Vm::remove`]
-deletes the whole instance directory.
+[`Vm::stop`] kills qemu via `SIGKILL` on the pid in `qemu.pid`, and does
+nothing where no QEMU of the instance runs; [`Vm::remove`] deletes the whole
+instance directory.
+
+## What a start reads of an instance
+
+- **A VM exists** where its `state.json` does. A directory without one is what
+  a setup that was cut left, a part-written overlay among it. The next
+  [`Vm::run`] removes it and makes the VM again. This holds for a process
+  that is cut. A machine that goes down during a setup, or just after one, is
+  not held: nothing syncs the instance's files.
+- **A VM is running** where something answers on its QMP socket, `qmp.sock`,
+  which QEMU listens on for as long as it runs. `qemu.pid` does not say so: a
+  QEMU that was killed, or a machine that went down, leaves the file, and its
+  number may by then be another process's. The socket's file is left too, and
+  a connect to it is refused.
+- **One start at a time.** [`Vm::run`] holds a lock on
+  `<data_dir>/vm/locks/<id>` from before it looks to after the VM answers. A
+  second start of the same instance, from any process, waits for the first
+  and then finds the VM it made. The lock is the kernel's, so it goes with
+  the process that holds it, however that ends. The file is never removed.
 
 ## File layout
 
 - Cached, shared across instances: `<cache_dir>/vm/images/{arch}_{os}.{qcow2,shaNsums}`
 - Per-instance, disposable: `<data_dir>/vm/instances/<id>/` - see
   [`instance/paths.rs`](src/instance/paths.rs) for the full list.
+- Per-instance, kept: `<data_dir>/vm/locks/<id>`, the empty file a start locks.
 
 ## Dependencies
 

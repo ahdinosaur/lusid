@@ -6,7 +6,8 @@ use which::which_global;
 /// Base paths specialised for this crate. Cacheable downloads (guest images +
 /// sums) live under `cache_dir/vm/images`; per-VM mutable state (overlays,
 /// OVMF vars, kernel, cloud-init, keypair, pid) lives under
-/// `data_dir/vm/instances/<id>`.
+/// `data_dir/vm/instances/<id>`, and the file a start of that VM locks at
+/// `data_dir/vm/locks/<id>`.
 #[derive(Debug, Clone)]
 pub struct Paths {
     base: BasePaths,
@@ -31,6 +32,12 @@ impl Paths {
 
     pub fn instance_dir(&self, instance_id: &str) -> PathBuf {
         self.instances_dir().join(instance_id)
+    }
+
+    /// The file a start of this instance locks. Beside the instance
+    /// directories and in none, since a start may remove one.
+    pub fn instance_lock(&self, instance_id: &str) -> PathBuf {
+        self.base.data_dir().join("vm/locks").join(instance_id)
     }
 }
 

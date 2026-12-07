@@ -12,7 +12,8 @@
 //!   cloud-init-{meta,user}-data, cloud-init.iso - seed ISO for first boot
 //!   id_ed25519[.pub]        - SSH keypair (written by lusid_ssh::SshKeypair)
 //!   qemu.pid                - pid of the daemonized qemu process
-//!   qmp.sock                - QMP control socket (currently unused by lusid)
+//!   qmp.sock                - QMP control socket; a connect to it is how
+//!                             lusid reads whether qemu runs
 //! ```
 //!
 //! `ovmf_*_system_path` point at the read-only firmware files shipped by the

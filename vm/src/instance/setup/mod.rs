@@ -1,7 +1,10 @@
 //! One-time per-instance setup: download the guest image, build the overlay,
-//! make UEFI vars writeable, mint SSH keys, seed cloud-init. Each sub-step is
-//! idempotent (skips work if the output file already exists), so partial runs
-//! can be resumed by re-invoking.
+//! make UEFI vars writeable, mint SSH keys, seed cloud-init. Each sub-step
+//! skips work if its output file already exists, which is no proof the file
+//! is whole. So a setup that was cut is never resumed: [`Vm::run`] removes
+//! what it left and runs the setup from nothing.
+//!
+//! [`Vm::run`]: crate::Vm::run
 
 mod cloud_init;
 mod overlay;
