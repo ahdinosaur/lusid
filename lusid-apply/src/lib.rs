@@ -979,8 +979,14 @@ fn error_ending(
             RunErrorKind::Dependencies
         }
         ApplyError::Secrets(_) => RunErrorKind::Secrets,
-        ApplyError::HostPathValidation(error) => host_path_kind(error, root, read_source),
-        ApplyError::ResourcePrepare(_) => RunErrorKind::ResourcePrepare,
+        ApplyError::HostPathValidation(error) => {
+            let (file, span) = source_place(error.span(), root, &read_source);
+            RunErrorKind::HostPath { file, span }
+        }
+        ApplyError::ResourcePrepare(error) => {
+            let (file, span) = source_place(error.span(), root, &read_source);
+            RunErrorKind::ResourcePrepare { file, span }
+        }
         ApplyError::Selection(nothing_named) => RunErrorKind::Selection {
             names: nothing_named.names.clone(),
         },
@@ -1031,29 +1037,28 @@ fn plan_error_kind(
     }
 }
 
-/// The kind of a host-path error, which holds where the plan writes the
-/// source, as a plan error's kind holds where the error is. A source
-/// written in no file, as an entry of a list the run's parameters give, is
-/// placed nowhere, and so is an error that reached no source.
-fn host_path_kind(
-    error: &HostPathValidationError,
+/// Where the plan writes a source an error names, as a plan error's kind
+/// holds where the error is: the plan file, by its name, and the place in
+/// it, from the error's `span`. A source written in no file, as an entry of
+/// a list the run's parameters give, is placed nowhere, and so is an error
+/// that reached no source. A host-path error and a resource-prepare error
+/// are placed so.
+fn source_place(
+    span: Option<Span>,
     root: &Path,
-    read_source: impl Fn(&str) -> Option<String>,
-) -> RunErrorKind {
-    let place = error
-        .span()
-        .and_then(|span| place(&span, root, &read_source));
-    let (file, span) = match place {
+    read_source: &impl Fn(&str) -> Option<String>,
+) -> (Option<String>, Option<SourceSpan>) {
+    match span.and_then(|span| place(&span, root, read_source)) {
         Some((file, span)) => (Some(file), span),
         None => (None, None),
-    };
-    RunErrorKind::HostPath { file, span }
+    }
 }
 
 /// Where `span` is: the plan file it is in, by its name, and the span as
 /// lines and columns where the file reads again. `None` for a span in a
 /// file with no name in the project. A span in no file is the caller's to
-/// drop first, as `PlanError::span` and `HostPathValidationError::span` do.
+/// drop first, as `PlanError::span`, `HostPathValidationError::span` and
+/// `ResourcePrepareError::span` do.
 ///
 /// A span names its file by where the file is, in the project at `root`,
 /// and `read_source` reads it there.
@@ -2325,7 +2330,12 @@ mod tests {
                     source: io_error(),
                 })
                 .into(),
-                RunErrorKind::ResourcePrepare,
+                // A source written in no file, as an entry of a list the
+                // params give.
+                RunErrorKind::ResourcePrepare {
+                    file: None,
+                    span: None,
+                },
             ),
             (
                 ApplyError::ResourceState {

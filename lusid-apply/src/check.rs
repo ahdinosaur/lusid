@@ -506,6 +506,106 @@ setup: (params, system) =>
         );
     }
 
+    /// A compose file at `compose/app.yaml` under `root` that is there and
+    /// that this user cannot read, so the check of its host paths passes
+    /// and the read that hashes it fails.
+    fn unreadable_compose_file(root: &std::path::Path) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir(root.join("compose")).expect("make the compose directory");
+        let file = root.join("compose/app.yaml");
+        std::fs::write(&file, "services: {}\n").expect("write the compose file");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000))
+            .expect("take away every mode bit");
+        assert!(
+            std::fs::read(&file).is_err(),
+            "a file of mode 000 is read here: this test needs a user other than root"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_compose_file_that_cannot_be_read_is_a_resource_prepare_error_at_its_place_in_the_plan()
+     {
+        let dir = tempfile::TempDir::new().expect("create the scratch project");
+        let root = dir.path();
+        unreadable_compose_file(root);
+        let plan = r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/podman-compose"
+    id: "app"
+    params:
+      state: "present"
+      project: "app"
+      files: ["./compose/app.yaml"]
+"#;
+        std::fs::write(root.join("plan.lusid"), plan).expect("write the plan file");
+
+        let error = check(options(root))
+            .await
+            .expect_err("the compose file cannot be read");
+
+        // The entry of `files` that names the file, `"./compose/app.yaml"`
+        // on line 10.
+        assert_eq!(
+            error.kind,
+            RunErrorKind::ResourcePrepare {
+                file: Some("plan.lusid".into()),
+                span: Some(at(10, 15, 35)),
+            },
+            "{error:?}"
+        );
+        assert_eq!(
+            error.message,
+            "resource preparation failed: @resource/podman-compose: failed to read compose file \
+             compose/app.yaml (entry 0 of `files:`): Permission denied (os error 13)"
+        );
+    }
+
+    /// A source the plan reads within a value the params give, as an entry
+    /// of a list, is written in no file, so it is placed nowhere.
+    #[tokio::test]
+    async fn a_compose_file_given_in_the_params_that_cannot_be_read_is_a_resource_prepare_error_with_no_place()
+     {
+        let dir = tempfile::TempDir::new().expect("create the scratch project");
+        let root = dir.path();
+        unreadable_compose_file(root);
+        let plan = r#"name: "scratch"
+version: "0.1.0"
+
+params:
+  files:
+    type: "list"
+    item:
+      type: "host-path"
+
+setup: (params, system) =>
+  - module: "@resource/podman-compose"
+    id: "app"
+    params:
+      state: "present"
+      project: "app"
+      files: params.files
+"#;
+        std::fs::write(root.join("plan.lusid"), plan).expect("write the plan file");
+
+        let error = check(CheckOptions {
+            params_json: Some(r#"{"files":["./compose/app.yaml"]}"#.into()),
+            ..options(root)
+        })
+        .await
+        .expect_err("the compose file the params give cannot be read");
+
+        assert_eq!(
+            error.kind,
+            RunErrorKind::ResourcePrepare {
+                file: None,
+                span: None,
+            },
+            "{error:?}"
+        );
+    }
+
     #[tokio::test]
     async fn the_reads_of_a_plan_list_each_source_a_handler_reads_as_a_file_or_a_directory() {
         let dir = tempfile::TempDir::new().expect("create the scratch project");

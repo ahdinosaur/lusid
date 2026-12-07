@@ -746,7 +746,7 @@ fn compose_config_hash(
 /// Span-aware errors surfaced by [`PodmanComposeParams::prepare`].
 #[derive(Debug, Error)]
 pub enum PodmanComposePrepareError {
-    #[error("failed to read compose file {path} (entry {index} of `files:`)")]
+    #[error("failed to read compose file {path} (entry {index} of `files:`): {source}")]
     ComposeFileRead {
         path: SourceName,
         span: Span,
@@ -755,7 +755,7 @@ pub enum PodmanComposePrepareError {
         source: io::Error,
     },
 
-    #[error("failed to read compose env_file {path}")]
+    #[error("failed to read compose env_file {path}: {source}")]
     ComposeEnvFileRead {
         path: SourceName,
         span: Span,

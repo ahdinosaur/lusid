@@ -1552,6 +1552,40 @@ mod tests {
         );
     }
 
+    /// A resource-prepare error is placed as a host-path error is, and its
+    /// message stands alone where no plan file writes its source.
+    #[test]
+    fn digest_failed_resource_prepare_gives_the_file_and_the_place_where_it_has_them() {
+        let failed = |file: Option<&str>, span| {
+            let error = RunError {
+                kind: RunErrorKind::ResourcePrepare {
+                    file: file.map(Into::into),
+                    span,
+                },
+                message: "failed to read compose file compose/app.yaml".into(),
+            };
+            digest(&ended(RunEnding::Failed { error }), &AppView::default()).unwrap()
+        };
+        let span = SourceSpan {
+            start: SourcePosition {
+                line: 10,
+                column: 15,
+            },
+            end: SourcePosition {
+                line: 10,
+                column: 35,
+            },
+        };
+        assert_eq!(
+            failed(Some("plan.lusid"), Some(span)),
+            "run failed (resource-prepare): plan.lusid:10:15: failed to read compose file compose/app.yaml"
+        );
+        assert_eq!(
+            failed(None, None),
+            "run failed (resource-prepare): failed to read compose file compose/app.yaml"
+        );
+    }
+
     #[test]
     fn digest_failed_operation_names_each_atom() {
         let app = changed_leaf_view();

@@ -123,7 +123,7 @@ pub use unapproved::{Difference, Unapproved};
 /// renamed, removed or given another meaning, or a kind of a failed run's
 /// error added. A [`StreamReader`] refuses an event it does not know, and
 /// so a kind of error it does not know, and skips a field it does not know.
-pub const STREAM_VERSION: u32 = 26;
+pub const STREAM_VERSION: u32 = 27;
 
 /// One line of the stream: an event, its place in the run's stream, and
 /// when it was written.
@@ -509,7 +509,7 @@ impl RunEnding {
                 | RunErrorKind::Dependencies
                 | RunErrorKind::Secrets
                 | RunErrorKind::HostPath { .. }
-                | RunErrorKind::ResourcePrepare
+                | RunErrorKind::ResourcePrepare { .. }
                 | RunErrorKind::Probe { .. }
                 | RunErrorKind::Operation { .. } => 1,
 
@@ -586,8 +586,14 @@ pub enum RunErrorKind {
         span: Option<SourceSpan>,
     },
 
-    /// A resource could not be prepared for expansion.
-    ResourcePrepare,
+    /// A resource could not be prepared for expansion: a compose file or
+    /// an `env_file` that passed its check could not be read. `file` and
+    /// `span` place the source where the plan writes it, as
+    /// [`Self::HostPath`] places one, and are `None` where it does.
+    ResourcePrepare {
+        file: Option<String>,
+        span: Option<SourceSpan>,
+    },
 
     /// The state of an atom could not be probed. `atom` is the key of that
     /// atom, which was sent [`AppUpdate::ResourceStatesNodeStart`] and no

@@ -1035,9 +1035,9 @@ fn worker_end(worker: Option<&AppError>) -> String {
 }
 
 /// A failed run's message with where the error is before it: a plan
-/// error's place in its file, a host-path error's place where a plan file
-/// writes its source, and the key of the atom whose probe failed,
-/// as the plan tree tool gives that atom's.
+/// error's place in its file, a host-path or a resource-prepare error's
+/// place where a plan file writes its source, and the key of the atom
+/// whose probe failed, as the plan tree tool gives that atom's.
 fn with_place(error: &RunError) -> String {
     match &error.kind {
         RunErrorKind::Probe { atom } => format!("atom {atom}: {}", error.message),

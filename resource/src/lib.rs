@@ -746,8 +746,25 @@ impl Resource {
 /// carry the source span for diagnostics.
 #[derive(Debug, Error)]
 pub enum ResourcePrepareError {
-    #[error(transparent)]
+    #[error("@resource/podman-compose: {0}")]
     PodmanCompose(#[from] crate::resources::podman_compose::PodmanComposePrepareError),
+}
+
+impl ResourcePrepareError {
+    /// Where the plan wrote the source that could not be read: an entry of
+    /// a compose resource's `files`, or its `env_file`. `None` for a source
+    /// written in no file, as an entry of a list the run's parameters give.
+    pub fn span(&self) -> Option<Span> {
+        use crate::resources::podman_compose::PodmanComposePrepareError::{
+            ComposeEnvFileRead, ComposeFileRead,
+        };
+        let span = match self {
+            Self::PodmanCompose(ComposeFileRead { span, .. } | ComposeEnvFileRead { span, .. }) => {
+                span
+            }
+        };
+        in_a_file(span.clone())
+    }
 }
 
 /// A `host-path` source that is not there, or is not what its field takes.
