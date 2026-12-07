@@ -19,7 +19,6 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     os::unix::fs::{FileTypeExt, MetadataExt},
     path::Path,
-    process::{Child, ChildStdout},
 };
 
 use nix::{
@@ -30,9 +29,9 @@ use serde_json::{Value, json};
 
 use crate::approved::{FIRES, ProgramThenCommand};
 use crate::harness::{
-    Gate, Machine, Run, Scratch, answer_line, guessed_yes, read_with, records, records_dir,
-    run_on_a_terminal, start_read, start_worker, start_worker_under, wait_for, wait_until_over,
-    within_budget,
+    Gate, Machine, Reading, Run, Scratch, Worker, answer_line, guessed_yes, read_with, records,
+    records_dir, run_on_a_terminal, start_read, start_worker, start_worker_under, wait_for,
+    wait_until_over, within_budget,
 };
 use crate::staged::{holds, one_directory_plan};
 
@@ -80,7 +79,7 @@ fn a_run_is_held_at_a_named_event_writes_no_line_after_it_and_let_go_finishes() 
         &["--yes"],
         &[gate.hold_at(BEFORE_THE_CHANGE)],
     );
-    let held = gate.held();
+    let held = gate.held(&worker);
 
     // The run stands at the event: it is the record's last line, and the
     // change it announces is not made.
@@ -103,6 +102,75 @@ fn a_run_is_held_at_a_named_event_writes_no_line_after_it_and_let_go_finishes() 
     assert_eq!(record, stdout);
 }
 
+/// A plan that holds `count` directories under `target` present.
+fn directories_plan(target: &Path, count: usize) -> String {
+    let mut plan =
+        String::from("name: \"scratch\"\nversion: \"0.1.0\"\n\nsetup: (params, system) =>\n");
+    for number in 0..count {
+        plan.push_str(&format!(
+            r#"  - module: "@resource/directory"
+    id: "dir{number}"
+    params:
+      state: "present"
+      path: "{}/made{number}"
+"#,
+            target.display()
+        ));
+    }
+    plan
+}
+
+/// A run is held however much it writes before its hold. A pipe holds
+/// 65536 bytes at most as Linux makes one, and less for a user with many
+/// pipes, so a run that wrote more than that before its hold, to a stdout
+/// nobody read, would never get there.
+#[test]
+fn a_run_that_writes_more_than_a_pipe_holds_before_its_hold_is_held_all_the_same() {
+    let scratch = Scratch::new();
+    let gate = Gate::new(scratch.dir.path());
+    let plan = directories_plan(&scratch.target(), 300);
+
+    let worker = start_worker(
+        scratch.dir.path(),
+        &plan,
+        &["--preview"],
+        &[gate.hold_at(ONCE_THE_PLAN_IS_READ)],
+    );
+    let held = gate.held(&worker);
+
+    drop(held);
+    let (code, stdout, stderr) = wait_for(worker);
+    assert_eq!(code, Some(0), "{stderr}");
+    let before_the_hold = stdout
+        .find(&format!("{{\"{ONCE_THE_PLAN_IS_READ}\""))
+        .expect("the run wrote the event it was held at");
+    assert!(
+        before_the_hold > 65536,
+        "the run wrote {before_the_hold} bytes before its hold, which a pipe holds"
+    );
+}
+
+/// A worker that ends before its hold is a test's failure at once, which
+/// says how the worker ended: a preview applies nothing, so one held
+/// before a change never gets to its gate.
+#[test]
+#[should_panic(
+    expected = "the run ended before it was held at its gate: lusid-apply exited with Some(0)"
+)]
+fn a_wait_for_a_run_to_be_held_fails_with_how_the_worker_ended_where_it_ended_before_its_hold() {
+    let scratch = Scratch::new();
+    let gate = Gate::new(scratch.dir.path());
+    let plan = one_directory_plan(&scratch.target());
+
+    let worker = start_worker(
+        scratch.dir.path(),
+        &plan,
+        &["--preview"],
+        &[gate.hold_at(BEFORE_THE_CHANGE)],
+    );
+    gate.held(&worker);
+}
+
 #[test]
 fn a_run_told_to_carry_on_finishes_once_nobody_reads_its_stdout_and_its_record_holds_the_rest() {
     let scratch = Scratch::new();
@@ -115,11 +183,10 @@ fn a_run_told_to_carry_on_finishes_once_nobody_reads_its_stdout_and_its_record_h
         &["--yes", "--carry-on"],
         &[gate.hold_at(BEFORE_THE_CHANGE)],
     );
-    let held = gate.held();
+    let held = gate.held(&worker);
     // The watcher goes: nobody reads the run's stdout or its log, and its
     // stdin is closed.
-    drop(worker.stdout.take());
-    drop(worker.stderr.take());
+    worker.leave();
     drop(worker.stdin.take());
     let record = only_record_file(&scratch);
 
@@ -161,7 +228,7 @@ fn a_listing_says_how_each_run_ended_with_no_worker_s_exit_to_read_and_tells_a_r
         &["--yes"],
         &[gate.hold_at(BEFORE_THE_CHANGE)],
     );
-    let held = gate.held();
+    let held = gate.held(&worker);
 
     let rows = listed(&scratch);
     let said: Vec<(Value, Value)> = rows
@@ -220,7 +287,7 @@ fn an_apply_started_while_an_apply_is_held_is_refused_by_that_run_s_name_and_a_p
         &["--yes"],
         &[gate.hold_at(BEFORE_THE_CHANGE)],
     );
-    let held = gate.held();
+    let held = gate.held(&worker);
     let (first, _) = records(scratch.dir.path()).remove(0);
 
     let second = scratch.run(&plan, &["--yes"]);
@@ -288,7 +355,7 @@ fn a_worker_told_to_carry_on_leads_a_session_of_its_own_with_no_terminal_and_one
             args,
             &[gate.hold_at(BEFORE_THE_CHANGE)],
         );
-        let held = gate.held();
+        let held = gate.held(&worker);
 
         let (session, terminal) = session_and_terminal(worker.id());
         if carry_on {
@@ -356,10 +423,7 @@ fn a_hold_that_does_not_read_starts_no_run() {
 
 /// Read `count` lines of what a follow writes, and return them with the
 /// reader. Panics where the follow ends before it has written them.
-fn next_lines(
-    mut followed: BufReader<ChildStdout>,
-    count: usize,
-) -> (BufReader<ChildStdout>, Vec<String>) {
+fn next_lines(mut followed: BufReader<Reading>, count: usize) -> (BufReader<Reading>, Vec<String>) {
     within_budget("a follow to write its lines", move || {
         let lines = (0..count)
             .map(|_| {
@@ -374,7 +438,7 @@ fn next_lines(
 }
 
 /// What a follow writes from here to its end.
-fn the_rest(mut followed: BufReader<ChildStdout>) -> String {
+fn the_rest(mut followed: BufReader<Reading>) -> String {
     within_budget("a follow to end", move || {
         let mut rest = String::new();
         followed.read_to_string(&mut rest).expect("read the follow");
@@ -395,7 +459,7 @@ fn a_follow_of_a_held_run_from_a_point_writes_the_version_then_each_line_from_th
         &["--yes"],
         &[gate.hold_at(BEFORE_THE_CHANGE)],
     );
-    let held = gate.held();
+    let held = gate.held(&worker);
     let (name, at_the_hold) = records(scratch.dir.path()).remove(0);
     let at_the_hold: Vec<&str> = at_the_hold.split_inclusive('\n').collect();
     assert!(at_the_hold.len() > POINT, "the run is past the point");
@@ -404,7 +468,7 @@ fn a_follow_of_a_held_run_from_a_point_writes_the_version_then_each_line_from_th
         scratch.dir.path(),
         &["--show-run", &name, "--follow", "--from", "3"],
     );
-    let followed = BufReader::new(follow.stdout.take().expect("the follow's stdout is a pipe"));
+    let followed = BufReader::new(follow.stdout());
 
     // While the run is held, the follow has written what the record holds
     // from the point, with the version ahead of it, and has not ended.
@@ -445,10 +509,10 @@ fn a_follow_of_a_run_that_is_killed_where_it_is_held_returns_with_the_lines_the_
         &["--yes"],
         &[gate.hold_at(BEFORE_THE_CHANGE)],
     );
-    let held = gate.held();
+    let held = gate.held(&worker);
     let (name, at_the_hold) = records(scratch.dir.path()).remove(0);
-    let mut follow = start_read(scratch.dir.path(), &["--show-run", &name, "--follow"]);
-    let followed = BufReader::new(follow.stdout.take().expect("the follow's stdout is a pipe"));
+    let follow = start_read(scratch.dir.path(), &["--show-run", &name, "--follow"]);
+    let followed = BufReader::new(follow.stdout());
     let (followed, seen) = next_lines(followed, at_the_hold.lines().count());
 
     // The run is killed outright, where it stands.
@@ -491,7 +555,7 @@ fn a_run_that_begins_removes_what_was_staged_for_a_killed_run_and_nothing_of_a_r
     let killed = machine.stage("killed", &plan);
     let gate = gate_in("gate-of-the-killed");
     let mut worker = machine.start("killed", &["--yes"], &[gate.hold_at(BEFORE_THE_CHANGE)]);
-    let held = gate.held();
+    let held = gate.held(&worker);
     assert_eq!(holder.let_go(), Some(0));
     worker.kill().expect("kill the worker");
     within_budget("the killed worker to end", move || {
@@ -508,7 +572,7 @@ fn a_run_that_begins_removes_what_was_staged_for_a_killed_run_and_nothing_of_a_r
     let in_flight = machine.stage("in-flight", &plan);
     let gate = gate_in("gate-of-the-one-in-flight");
     let going = machine.start("in-flight", &["--preview"], &[gate.hold_at("RunStarted")]);
-    let held = gate.held();
+    let held = gate.held(&going);
     assert_eq!(holder.let_go(), Some(0));
     let staging = machine.hold("staging");
     let still_staged = machine.stage("staging", &plan);
@@ -549,7 +613,7 @@ fn a_directory_whose_start_lets_go_after_the_run_s_worker_took_it_is_left_to_the
     let holder = machine.hold("run");
     let staged = machine.stage("run", &plan);
     let going = machine.start("run", &["--yes"], &[gate.hold_at(BEFORE_THE_CHANGE)]);
-    let held = gate.held();
+    let held = gate.held(&going);
 
     assert_eq!(holder.let_go(), Some(0));
     assert_eq!(holds(&staged), ["project", "secrets"]);
@@ -574,7 +638,7 @@ fn an_apply_refused_beside_one_in_flight_gives_back_what_was_staged_for_it_and_t
 
     let first = machine.stage("first", &plan);
     let going = machine.start("first", &["--yes"], &[gate.hold_at(BEFORE_THE_CHANGE)]);
-    let held = gate.held();
+    let held = gate.held(&going);
 
     let second = machine.stage("second", &plan);
     let refused = machine.run("second", &["--yes"]);
@@ -604,14 +668,14 @@ const AT_THE_ASK: &str = "EpochReady";
 fn held_at_its_ask(
     fixture: &ProgramThenCommand,
     gate: &Gate,
-) -> (Child, crate::harness::Held, String) {
+) -> (Worker, crate::harness::Held, String) {
     let worker = start_worker(
         fixture.scratch.dir.path(),
         &fixture.plan,
         &["--change-set", &fixture.approved],
         &[gate.hold_at(AT_THE_ASK)],
     );
-    let held = gate.held();
+    let held = gate.held(&worker);
     // The preview's record is there too: the apply's is the newest.
     let (name, record) = records(fixture.scratch.dir.path())
         .pop()
@@ -633,7 +697,7 @@ fn attached_at_the_ask(
     scratch: &Scratch,
     run: &str,
     flags: &[&str],
-) -> (Child, BufReader<ChildStdout>, Value) {
+) -> (Worker, BufReader<Reading>, Value) {
     let (front_end, followed, ask) = attached_as_far_as(scratch, run, flags, AT_THE_ASK);
     (front_end, followed, ask["token"].clone())
 }
@@ -645,15 +709,10 @@ fn attached_as_far_as(
     run: &str,
     flags: &[&str],
     event: &'static str,
-) -> (Child, BufReader<ChildStdout>, Value) {
+) -> (Worker, BufReader<Reading>, Value) {
     let args = [&["--show-run", run, "--follow"], flags].concat();
-    let mut front_end = start_read(scratch.dir.path(), &args);
-    let followed = BufReader::new(
-        front_end
-            .stdout
-            .take()
-            .expect("the follow's stdout is a pipe"),
-    );
+    let front_end = start_read(scratch.dir.path(), &args);
+    let followed = BufReader::new(front_end.stdout());
     let (followed, read) = within_budget("a front end to read the event", move || {
         let mut followed = followed;
         loop {
@@ -670,7 +729,7 @@ fn attached_as_far_as(
 
 /// Write `answer` on the stdin of `front_end`, as the terminal UI writes
 /// its answer on the stdin of the worker it started.
-fn answer(front_end: &mut Child, answer: &str) {
+fn answer(front_end: &mut Worker, answer: &str) {
     let stdin = front_end
         .stdin
         .as_mut()
@@ -810,7 +869,7 @@ fn a_yes_that_holds_a_token_it_guessed_written_onto_the_road_before_the_ask_or_o
             &["--change-set", &fixture.approved],
             &[gate.hold_at(held_at)],
         );
-        let held = gate.held();
+        let held = gate.held(&worker);
         // The preview's record is there too: the apply's is the newest.
         let (run, _) = records(fixture.scratch.dir.path())
             .pop()
@@ -889,7 +948,7 @@ fn the_road_of_a_run_in_flight_is_a_fifo_of_this_user_s_with_mode_0600_in_the_re
         &[gate.hold_at(AT_THE_ASK)],
         Some("000"),
     );
-    let held = gate.held();
+    let held = gate.held(&worker);
     let (run, _) = records(fixture.scratch.dir.path())
         .pop()
         .expect("the apply keeps a record");
@@ -996,7 +1055,7 @@ fn a_run_held_between_two_operations_of_an_epoch_and_canceled_by_its_name_ends_a
         &["--yes"],
         &[gate.hold_at(AFTER_AN_OPERATION)],
     );
-    let held = gate.held();
+    let held = gate.held(&worker);
     assert_eq!(scratch.target_holds(), ["made"], "the first operation ran");
 
     cancel(&scratch, &only_run(&scratch));
@@ -1050,7 +1109,7 @@ fn a_run_canceled_while_an_operation_is_out_lets_it_run_to_its_end_and_starts_no
     let worker = start_worker(scratch.dir.path(), &plan, &["--yes"], &[]);
     // The open returns once the handler's command has opened the other
     // end: the operation is out.
-    let out = gate.held();
+    let out = gate.held(&worker);
     assert_eq!(scratch.target_holds(), ["made"]);
 
     cancel(&scratch, &only_run(&scratch));
@@ -1093,13 +1152,13 @@ fn sigterm_to_the_process_of_a_held_run_ends_it_as_aborted_with_a_final_event_in
         &["--yes"],
         &[gate.hold_at(AFTER_AN_OPERATION)],
     );
-    let held = gate.held();
+    let held = gate.held(&worker);
 
     let pid = Pid::from_raw(worker.id().try_into().expect("a process id"));
     kill(pid, Signal::SIGTERM).expect("signal the worker");
     // The worker says in its log that it took the signal, which is what
     // the test waits on: no clock says when a signal has been taken.
-    let log = BufReader::new(worker.stderr.take().expect("the worker's stderr is a pipe"));
+    let log = BufReader::new(worker.stderr());
     let logged = within_budget("the worker to take the signal", move || {
         let mut log = log;
         let mut logged = String::new();
@@ -1107,9 +1166,6 @@ fn sigterm_to_the_process_of_a_held_run_ends_it_as_aborted_with_a_final_event_in
             let read = log.read_line(&mut logged).expect("read the worker's log");
             assert_ne!(read, 0, "the worker ended before it took the signal");
             if logged.contains("a signal told the worker to stop") {
-                // The rest of the log is read to its end, so the worker
-                // never waits on a pipe that is full.
-                std::thread::spawn(move || std::io::copy(&mut log, &mut std::io::sink()));
                 return logged;
             }
         }
@@ -1171,7 +1227,7 @@ fn a_cancel_of_a_run_that_has_ended_is_refused_by_the_run_s_name_and_changes_not
         &["--yes"],
         &[gate.hold_at(ONCE_THE_PLAN_IS_READ)],
     );
-    let held = gate.held();
+    let held = gate.held(&worker);
     worker.kill().expect("kill the worker");
     worker.wait().expect("wait on the worker");
     drop(held);
@@ -1201,7 +1257,7 @@ fn a_cancel_and_a_signal_each_end_a_run_that_stands_at_an_ask_its_front_end_neve
         let plan = one_directory_plan(&scratch.target());
 
         let mut worker = start_worker(scratch.dir.path(), &plan, &["--answers"], &[]);
-        let stream = BufReader::new(worker.stdout.take().expect("the worker's stdout is a pipe"));
+        let stream = BufReader::new(worker.stdout());
         let (mut stream, mut read) = within_budget("the run to ask", move || {
             let mut stream = stream;
             let mut read = String::new();
@@ -1254,7 +1310,7 @@ fn a_preview_canceled_before_its_probes_ends_as_aborted_and_sends_no_change_set(
         &["--preview"],
         &[gate.hold_at(ONCE_THE_PLAN_IS_READ)],
     );
-    let held = gate.held();
+    let held = gate.held(&worker);
     cancel(&scratch, &only_run(&scratch));
     drop(held);
     let (code, stdout, stderr) = wait_for(worker);

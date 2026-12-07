@@ -2,11 +2,19 @@
 
 use std::{
     fmt, fs,
+    io::{PipeReader, PipeWriter, Read},
+    os::fd::AsFd,
     path::{Path, PathBuf},
     process::{Output, Stdio},
+    sync::{Arc, Condvar, Mutex, mpsc},
+    thread,
     time::Duration,
 };
 
+use nix::{
+    errno::Errno,
+    poll::{PollFd, PollFlags, PollTimeout, poll},
+};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::{
@@ -450,15 +458,10 @@ impl Machine {
 
     /// Start the worker as [`run`](Self::run) does, with `env` added to
     /// its environment, and do not wait on it.
-    pub(crate) fn start(
-        &self,
-        start: &str,
-        args: &[&str],
-        env: &[(&str, String)],
-    ) -> std::process::Child {
+    pub(crate) fn start(&self, start: &str, args: &[&str], env: &[(&str, String)]) -> Worker {
         let mut command = self.worker_of(start, args).into_std();
         command.envs(env.iter().map(|(name, value)| (name, value)));
-        command.spawn().expect("start the lusid-apply binary")
+        Worker::start(command)
     }
 
     /// Run this machine's worker over the plan file of the run `start`,
@@ -487,12 +490,8 @@ impl Machine {
     /// has said that the directory is made. A test then stages into it
     /// ([`stage`](Self::stage)).
     pub(crate) fn hold(&self, start: &str) -> StartHold {
-        let mut holder = self
-            .holder_of(start)
-            .into_std()
-            .spawn()
-            .expect("start the lusid-apply binary");
-        let stdout = holder.stdout.take().expect("the holder's stdout is a pipe");
+        let holder = Worker::start(self.holder_of(start).into_std());
+        let stdout = holder.stdout();
         let said = within_budget("a run's directory to be held for its start", move || {
             let mut said = String::new();
             let _ = std::io::BufRead::read_line(&mut std::io::BufReader::new(stdout), &mut said);
@@ -523,7 +522,7 @@ impl Machine {
 /// in its holding mode, whose stdin the test holds as a start's session
 /// does. Dropping it ends that stdin.
 pub(crate) struct StartHold {
-    holder: std::process::Child,
+    holder: Worker,
 }
 
 impl StartHold {
@@ -532,8 +531,9 @@ impl StartHold {
     /// code.
     pub(crate) fn let_go(mut self) -> Option<i32> {
         drop(self.holder.stdin.take());
+        let mut holder = self.holder;
         within_budget("what held a run's directory to end", move || {
-            self.holder.wait().expect("wait on the holder")
+            holder.wait().expect("wait on the holder")
         })
         .code()
     }
@@ -541,8 +541,9 @@ impl StartHold {
     /// Kill the holder outright, where it stands, and wait for its end.
     pub(crate) fn kill(mut self) {
         self.holder.kill().expect("kill the holder");
+        let mut holder = self.holder;
         within_budget("the killed holder to end", move || {
-            self.holder.wait().expect("wait on the holder")
+            holder.wait().expect("wait on the holder")
         });
     }
 }
@@ -581,18 +582,42 @@ impl Gate {
         )
     }
 
-    /// Wait until a run is held at this gate, with no wait on a clock: the
-    /// open returns once the run has opened the gate's other end. A run
-    /// that never gets there within [`RUN_BUDGET`] fails the test.
-    pub(crate) fn held(&self) -> Held {
+    /// Wait until the run of `worker` is held at this gate, with no wait
+    /// on a clock: the open returns once the run has opened the gate's
+    /// other end. A worker that ends before it gets there closes its
+    /// stdout, which fails the test at once with how the worker ended and
+    /// what it wrote. One that does neither within [`RUN_BUDGET`] fails
+    /// the test with what it has written so far, and so does one whose
+    /// end is not known within the budget once its stdout is closed.
+    pub(crate) fn held(&self, worker: &Worker) -> Held {
+        let (said, heard) = mpsc::channel();
         let path = self.path.clone();
-        let gate = within_budget("a run to be held at its gate", move || {
-            fs::OpenOptions::new()
-                .write(true)
-                .open(path)
-                .expect("open the gate")
+        let opened = said.clone();
+        // Where the run never opens its end, this open returns once the
+        // gate is dropped, which opens the other end itself.
+        thread::spawn(move || {
+            let gate = fs::OpenOptions::new().write(true).open(path);
+            let _ = opened.send(Some(gate));
         });
-        Held { _gate: gate }
+        let stdout = worker.stdout.clone();
+        thread::spawn(move || {
+            stdout.wait_to_end();
+            let _ = said.send(None);
+        });
+        match heard.recv_timeout(RUN_BUDGET) {
+            Ok(Some(gate)) => Held {
+                _gate: gate.expect("open the gate"),
+            },
+            Ok(None) => panic!(
+                "the run ended before it was held at its gate: {}",
+                worker.ended()
+            ),
+            Err(_) => panic!(
+                "waited for a run to be held at its gate for {RUN_BUDGET:?}, and its stdout is still open\n--- stdout so far ---\n{}\n--- stderr so far ---\n{}",
+                worker.stdout.so_far(),
+                worker.stderr.so_far()
+            ),
+        }
     }
 }
 
@@ -638,15 +663,250 @@ pub(crate) fn wait_until_over(record: &Path) {
     });
 }
 
+/// What a started process has written on one of its streams so far, and
+/// whether the stream is over: the process closed it, or the test stopped
+/// reading it ([`Worker::leave`]).
+#[derive(Clone, Default)]
+struct Written(Arc<(Mutex<Stream>, Condvar)>);
+
+#[derive(Default)]
+struct Stream {
+    bytes: Vec<u8>,
+    over: bool,
+}
+
+impl Written {
+    /// Read `stream` on a thread of its own, to its end or until the other
+    /// end of `staying` closes, whichever comes first. The stream is
+    /// dropped as the thread ends.
+    fn read(
+        &self,
+        mut stream: impl Read + AsFd + Send + 'static,
+        staying: PipeReader,
+    ) -> thread::JoinHandle<()> {
+        let written = self.clone();
+        thread::spawn(move || {
+            let mut chunk = [0; 8192];
+            let read = loop {
+                let told = {
+                    let mut waited = [
+                        PollFd::new(stream.as_fd(), PollFlags::POLLIN),
+                        PollFd::new(staying.as_fd(), PollFlags::POLLIN),
+                    ];
+                    match poll(&mut waited, PollTimeout::NONE) {
+                        Err(Errno::EINTR) => continue,
+                        Err(error) => break Err(error.into()),
+                        // Nothing is ever written to `staying`: anything
+                        // at all there is its other end's closing.
+                        Ok(_) => waited[1].revents() != Some(PollFlags::empty()),
+                    }
+                };
+                if told {
+                    break Ok(());
+                }
+                match stream.read(&mut chunk) {
+                    Ok(0) => break Ok(()),
+                    Ok(read) => written.with(|stream| stream.bytes.extend(&chunk[..read])),
+                    Err(error) => break Err(error),
+                }
+            };
+            drop(stream);
+            // Said before the thread fails, so that nothing waits on a
+            // stream no thread reads.
+            written.with(|stream| stream.over = true);
+            read.expect("read a started process's stream");
+        })
+    }
+
+    /// Change what is held, and wake everything that waits on it.
+    fn with(&self, change: impl FnOnce(&mut Stream)) {
+        let (stream, changed) = &*self.0;
+        change(&mut stream.lock().expect("lock a stream"));
+        changed.notify_all();
+    }
+
+    /// Wait until `ready` holds of the stream, and return what `take`
+    /// makes of it then.
+    fn once<T>(&self, ready: impl Fn(&Stream) -> bool, take: impl FnOnce(&Stream) -> T) -> T {
+        let (stream, changed) = &*self.0;
+        let stream = changed
+            .wait_while(stream.lock().expect("lock a stream"), |stream| {
+                !ready(stream)
+            })
+            .expect("lock a stream");
+        take(&stream)
+    }
+
+    /// Wait until the stream is over.
+    fn wait_to_end(&self) {
+        self.once(|stream| stream.over, |_| ());
+    }
+
+    /// Everything written, once the stream is over.
+    fn to_end(&self) -> String {
+        self.once(
+            |stream| stream.over,
+            |stream| String::from_utf8_lossy(&stream.bytes).into_owned(),
+        )
+    }
+
+    /// Everything written so far.
+    fn so_far(&self) -> String {
+        let stream = self.0.0.lock().expect("lock a stream");
+        String::from_utf8_lossy(&stream.bytes).into_owned()
+    }
+}
+
+/// A read of one stream of a [`Worker`] from its start, as the process
+/// writes it: a read waits for the next of it, and returns 0 once the
+/// stream is over and all of it is read.
+pub(crate) struct Reading {
+    written: Written,
+    at: usize,
+}
+
+impl Read for Reading {
+    fn read(&mut self, into: &mut [u8]) -> std::io::Result<usize> {
+        let at = self.at;
+        let read = self.written.once(
+            |stream| stream.over || stream.bytes.len() > at,
+            |stream| {
+                let rest = &stream.bytes[at..];
+                let read = rest.len().min(into.len());
+                into[..read].copy_from_slice(&rest[..read]);
+                read
+            },
+        );
+        self.at += read;
+        Ok(read)
+    }
+}
+
+/// A process a test started and does not wait on at once: the worker over
+/// a plan, or as a read of the records. The test holds its stdin.
+///
+/// Its stdout and its stderr are read from its start, each by a thread of
+/// its own, so that the process never waits on a pipe that is full while
+/// the test waits on the process. A pipe can hold less than a run writes
+/// before its hold: Linux makes one smaller than its usual 65536 bytes
+/// for a user whose pipes together have reached
+/// `fs.pipe-user-pages-soft` (pipe(7)), as on a machine that runs many
+/// tests at once. Measured on Linux 6.12, such a pipe holds 8192 bytes.
+pub(crate) struct Worker {
+    /// Shared and behind a lock so that [`Gate::held`] can wait, on a
+    /// thread it bounds, for the end of a worker it only borrows.
+    child: Arc<Mutex<std::process::Child>>,
+    id: u32,
+    pub(crate) stdin: Option<std::process::ChildStdin>,
+    stdout: Written,
+    stderr: Written,
+    /// The two reading threads stay for as long as this is open.
+    staying: Option<PipeWriter>,
+    readers: Vec<thread::JoinHandle<()>>,
+}
+
+impl Worker {
+    /// Start `command`, whose three streams are pipes.
+    fn start(mut command: std::process::Command) -> Self {
+        let mut child = command.spawn().expect("start the lusid-apply binary");
+        let (left, staying) = std::io::pipe().expect("make a pipe");
+        let stdin = child.stdin.take();
+        let stdout = Written::default();
+        let stderr = Written::default();
+        let readers = vec![
+            stdout.read(
+                child.stdout.take().expect("the stdout is a pipe"),
+                left.try_clone().expect("clone a pipe's end"),
+            ),
+            stderr.read(child.stderr.take().expect("the stderr is a pipe"), left),
+        ];
+        Self {
+            id: child.id(),
+            child: Arc::new(Mutex::new(child)),
+            stdin,
+            stdout,
+            stderr,
+            staying: Some(staying),
+            readers,
+        }
+    }
+
+    fn child(&mut self) -> std::sync::MutexGuard<'_, std::process::Child> {
+        self.child.lock().expect("lock the process")
+    }
+
+    pub(crate) fn id(&self) -> u32 {
+        self.id
+    }
+
+    pub(crate) fn kill(&mut self) -> std::io::Result<()> {
+        self.child().kill()
+    }
+
+    pub(crate) fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        self.child().wait()
+    }
+
+    pub(crate) fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        self.child().try_wait()
+    }
+
+    /// What the process writes to its stdout, from its start.
+    pub(crate) fn stdout(&self) -> Reading {
+        Reading {
+            written: self.stdout.clone(),
+            at: 0,
+        }
+    }
+
+    /// What the process writes to its stderr, from its start.
+    pub(crate) fn stderr(&self) -> Reading {
+        Reading {
+            written: self.stderr.clone(),
+            at: 0,
+        }
+    }
+
+    /// Stop reading the process's stdout and its stderr, as a watcher that
+    /// goes does: this returns once both pipes are closed at this end, so
+    /// nobody reads what the process writes from here on.
+    pub(crate) fn leave(&mut self) {
+        drop(self.staying.take());
+        let readers = std::mem::take(&mut self.readers);
+        within_budget("a process's streams to be closed", move || {
+            for reader in readers {
+                reader.join().expect("a stream's reader ended");
+            }
+        });
+    }
+
+    /// How the process ended and everything it wrote, for a process whose
+    /// stdout is over. Panics where it has not ended, or its stderr is
+    /// still open, within [`RUN_BUDGET`].
+    fn ended(&self) -> String {
+        let (child, stdout, stderr) =
+            (self.child.clone(), self.stdout.clone(), self.stderr.clone());
+        within_budget("a process whose stdout is closed to end", move || {
+            let mut child = child.lock().expect("lock the process");
+            let status = child.wait().expect("wait on the lusid-apply binary");
+            format!(
+                "lusid-apply exited with {:?}\n--- stdout ---\n{}\n--- stderr ---\n{}",
+                status.code(),
+                stdout.to_end(),
+                stderr.to_end()
+            )
+        })
+    }
+}
+
 /// A worker started over `plan` in `dir`, with `args` after the root and
-/// the plan and `env` added to its environment, and not waited on: its
-/// three streams are pipes the test holds.
+/// the plan and `env` added to its environment, and not waited on.
 pub(crate) fn start_worker(
     dir: &Path,
     plan: &str,
     args: &[&str],
     env: &[(&str, String)],
-) -> std::process::Child {
+) -> Worker {
     start_worker_under(dir, plan, args, env, None)
 }
 
@@ -657,7 +917,7 @@ pub(crate) fn start_worker_under(
     args: &[&str],
     env: &[(&str, String)],
     umask: Option<&str>,
-) -> std::process::Child {
+) -> Worker {
     let root = dir.join("project");
     fs::create_dir_all(&root).expect("create the scratch project");
     let plan_path = root.join("plan.lusid");
@@ -671,24 +931,22 @@ pub(crate) fn start_worker_under(
         .args(args);
     let mut command = command.into_std();
     command.envs(env.iter().map(|(name, value)| (name, value)));
-    command.spawn().expect("start the lusid-apply binary")
+    Worker::start(command)
 }
 
-/// Wait on a worker that [`start_worker`] started, to its end, and return
-/// its exit code and what it wrote to stdout and to stderr. Its stdin is
-/// closed first.
-pub(crate) fn wait_for(mut worker: std::process::Child) -> (Option<i32>, String, String) {
+/// Wait on a process that was started and not waited on, to its end, and
+/// return its exit code and everything it wrote to stdout and to stderr.
+/// Its stdin is closed first.
+pub(crate) fn wait_for(mut worker: Worker) -> (Option<i32>, String, String) {
     drop(worker.stdin.take());
-    let output = within_budget("a worker to end", move || {
-        worker
-            .wait_with_output()
-            .expect("wait on the lusid-apply binary")
-    });
-    (
-        output.status.code(),
-        String::from_utf8_lossy(&output.stdout).into_owned(),
-        String::from_utf8_lossy(&output.stderr).into_owned(),
-    )
+    within_budget("a worker to end", move || {
+        let status = worker.wait().expect("wait on the lusid-apply binary");
+        (
+            status.code(),
+            worker.stdout.to_end(),
+            worker.stderr.to_end(),
+        )
+    })
 }
 
 /// Run the built worker in `dir` with `args` alone, with no `--root` and no
@@ -706,11 +964,11 @@ pub(crate) fn read_with(dir: &Path, args: &[&str]) -> (Option<i32>, String, Stri
 }
 
 /// A worker started in `dir` with `args` alone, as a read of the records is
-/// started, and not waited on: its three streams are pipes the test holds.
-pub(crate) fn start_read(dir: &Path, args: &[&str]) -> std::process::Child {
+/// started, and not waited on.
+pub(crate) fn start_read(dir: &Path, args: &[&str]) -> Worker {
     let mut command = worker_in(dir, Stdio::piped()).into_std();
     command.args(args);
-    command.spawn().expect("start the lusid-apply binary")
+    Worker::start(command)
 }
 
 /// Start `command` and wait on it to its end, answering it as a front end
