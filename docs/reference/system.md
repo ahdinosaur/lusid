@@ -54,7 +54,7 @@ setup: (params, system) =>
 | `arch` | Compile-time `cfg(target_arch)`. |
 | `os.type` / `os.linux` / version | `/etc/os-release` on Linux, via the `etc-os-release` crate. Unknown distros error rather than silently defaulting. |
 | `user.name` | `$USER` on Unix, else the name of the real uid's entry in the user database. `$USERNAME` on Windows. |
-| `user.home` | `$HOME` on Unix, `$USERPROFILE` on Windows. |
+| `user.home` | `$HOME` on Unix, `$USERPROFILE` on Windows. Every run reads it, whether its plan does or not: a `$HOME` that is not set, is not unicode, is empty or is no absolute path ends the run, as failed with the kind `Environment`, by a message that names `HOME`. |
 | `user.primary_group` | `getgid()` + NSS group lookup. |
 
 ## In a check

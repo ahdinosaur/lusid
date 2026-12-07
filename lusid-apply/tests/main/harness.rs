@@ -834,6 +834,20 @@ pub(crate) fn run_worker_without_user(dir: &Path, plan: &str, args: &[&str]) -> 
     read_run(wait_on(command, &[]))
 }
 
+/// Run the built worker as [`run_worker`] does, with `home` as its `HOME`
+/// and its stdin closed, to its end. Every XDG directory stays set, so
+/// only the user's home is read from `HOME`. Panics as [`run_worker`]
+/// does.
+pub(crate) fn run_worker_with_home(dir: &Path, plan: &str, args: &[&str], home: &str) -> Run {
+    let root = dir.join("project");
+    fs::create_dir_all(&root).expect("create the scratch project");
+    let plan_path = root.join("plan.lusid");
+    fs::write(&plan_path, plan).expect("write the plan file");
+    let mut command = worker_command(dir, &root, &plan_path, args, Stdio::piped());
+    command.env("HOME", home);
+    read_run(wait_on(command, &[]))
+}
+
 /// Run the built worker as [`run_worker`] does, on a machine with no CA
 /// certificates, and its stdin closed, to its end. The TLS stack reads its
 /// certificates from the file `SSL_CERT_FILE` names where it is set, and

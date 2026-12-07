@@ -2,9 +2,44 @@
 
 use std::{fs, process::Command};
 
+use serde_json::json;
 use tempfile::TempDir;
 
-use crate::harness::run_worker_without_user;
+use crate::harness::{run_worker_with_home, run_worker_without_user};
+
+/// A `HOME` that is empty, or no absolute path, ends a parse as a run with
+/// no home ends, by a final event that names `HOME` and its value, though
+/// no directory of lusid's is read from it. Every run reads the user's
+/// home, whether its plan reads it or not: this plan does, as one that
+/// writes under it does.
+#[test]
+fn a_home_that_is_empty_or_relative_ends_a_parse_by_naming_home() {
+    let plan = r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/directory"
+    id: "config"
+    params:
+      state: "present"
+      path: system.user.home + "/.config"
+"#;
+    for home in ["", "rel/home"] {
+        let dir = TempDir::new().expect("create the temp dir");
+
+        let run = run_worker_with_home(dir.path(), plan, &["--parse-only"], home);
+
+        assert_eq!(run.code, Some(2), "{home:?}: {run}");
+        let ended = run.events.last().expect("a run ends with an event");
+        let error = &ended["RunEnded"]["Failed"]["error"];
+        assert_eq!(error["kind"], json!("Environment"), "{home:?}: {run}");
+        let message = error["message"].as_str().expect("an error has a message");
+        assert!(
+            message.contains(&format!("HOME is {home:?}")),
+            "{home:?}: {run}"
+        );
+    }
+}
 
 /// The worker started with no `USER`, as a system unit starts a process
 /// with no login session, names its user by the real uid. The plan makes
