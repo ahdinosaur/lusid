@@ -1,6 +1,6 @@
 # lusid
 
-User-facing CLI. Reads `lusid.toml`, spawns the [`lusid-apply`](../lusid-apply) worker (embedded in this binary at build time), and renders its progress as a live [ratatui](https://docs.rs/ratatui) TUI.
+User-facing CLI. Reads `lusid.toml`, spawns the [`lusid-apply`](../lusid-apply) worker (embedded in this binary at build time), and reads the stream of events the worker writes on its stdout. On a terminal it draws the run from them as a live [ratatui](https://docs.rs/ratatui) TUI. With no terminal, or under `--no-tui`, it prints a plain log on stderr, and under `--json` it passes the stream on to its own stdout. A tool of `lusid mcp` that runs a worker reads the stream too.
 
 ## Subcommands
 
@@ -18,15 +18,17 @@ User-facing CLI. Reads `lusid.toml`, spawns the [`lusid-apply`](../lusid-apply) 
 ## Architecture
 
 ```
-lusid CLI ──spawn──> lusid-apply ──stdout: AppUpdate JSON──> TUI (ratatui)
-                                 ──stderr: text lines ─────> stderr pane
+lusid CLI ──spawn──> lusid-apply ──stdout: AppUpdate JSON──> TUI (ratatui), plain log,
+                                                             --json or an MCP tool
+                                 ──stderr: text lines ─────> TUI's stderr pane,
+                                                             else lusid's stderr
 ```
 
 `lusid` watches a run, and the worker owns it: a run goes on when `lusid` goes, on this machine, in a dev VM and over SSH alike. See [A run outlives lusid](#a-run-outlives-lusid).
 
 `check` is the one command that starts no worker: it calls [`lusid_apply::check`](../lusid-apply/README.md#check) in this process ([`src/check.rs`](./src/check.rs)), which reads a plan and writes no stream.
 
-`lusid-apply` ships the structured domain types ([`ResourceParams`](../resource), [`Resource`](../resource), [`Operation`](../operation), …) on the wire; the TUI folds them into [`AppView`](../apply-stdio) and lowers them to ratatui text through [`lusid-render`](../render).
+`lusid-apply` ships the structured domain types ([`ResourceParams`](../resource), [`Resource`](../resource), [`Operation`](../operation), …) on the wire; the TUI and the plain log fold them into [`AppView`](../apply-stdio) and lower them to text through [`lusid-render`](../render).
 
 ### A run's screen
 

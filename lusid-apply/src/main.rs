@@ -173,11 +173,12 @@ struct Cli {
     #[arg(long = "preview", conflicts_with_all = ["parse_only", "yes"])]
     preview: bool,
 
-    /// Answer every ask of the run yes, unseen. Without this flag, and
-    /// with no change set, the apply emits `EpochReady` before each epoch
-    /// that has something to do, and goes on once a front end that is
-    /// attached as one that answers says yes. Where none is attached, the
-    /// run ends there as one that needs approval, with exit code 4.
+    /// Answer every ask of the run yes, unseen: the apply still emits
+    /// `EpochReady` before each epoch that has something to do, and reads
+    /// no answer. Without this flag, and with no change set, it goes on
+    /// once a front end that is attached as one that answers says yes.
+    /// Where none is attached, the run ends there as one that needs
+    /// approval, with exit code 4.
     #[arg(long = "yes", short = 'y')]
     yes: bool,
 

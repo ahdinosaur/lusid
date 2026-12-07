@@ -917,8 +917,11 @@ fn an_apply_with_no_change_set_and_none_attached_ends_at_its_first_ask_as_needin
     assert_eq!(scratch.target_holds(), [] as [&str; 0], "{run}");
 }
 
+/// Under `--yes` the worker still sends the ask of each epoch that changes
+/// something, where a front end that answers would read it: before the
+/// epoch's first operations. It reads no answer.
 #[test]
-fn an_apply_under_yes_applies_every_epoch_and_reads_no_answer() {
+fn an_apply_under_yes_asks_before_each_epoch_and_reads_no_answer() {
     let scratch = Scratch::new();
     let plan = chain_plan(&scratch.target());
 
@@ -927,8 +930,20 @@ fn an_apply_under_yes_applies_every_epoch_and_reads_no_answer() {
     let run = scratch.run_answering(&plan, &["--yes"], &[Say::No]);
 
     assert_eq!(run.code, Some(0), "{run}");
-    // Each epoch still says what it is about to apply.
-    assert_eq!(run.events_named("EpochReady").len(), 2, "{run}");
+    let asked: Vec<&Value> = run
+        .events_named("EpochReady")
+        .iter()
+        .map(|ask| &ask["resource_epoch"])
+        .collect();
+    assert_eq!(asked, [&json!(0), &json!(1)], "one ask an epoch: {run}");
+    for resource_epoch in [0, 1] {
+        let ask = first_at(&run, "EpochReady", resource_epoch);
+        let added = first_at(&run, "OperationsApplyEpochAdded", resource_epoch);
+        assert!(
+            ask < added,
+            "epoch {resource_epoch} is asked about before its operations: {run}"
+        );
+    }
     assert_eq!(
         scratch.target_holds(),
         ["fired", "first", "second"],
@@ -936,6 +951,17 @@ fn an_apply_under_yes_applies_every_epoch_and_reads_no_answer() {
     );
     let succeeded = json!({ "RunEnded": { "Succeeded": { "had_changes": true } } });
     assert_eq!(run.events.last(), Some(&succeeded), "{run}");
+}
+
+/// The place in `run`'s stream of its first event `name` of the epoch
+/// `resource_epoch`. Panics where there is none.
+fn first_at(run: &Run, name: &str, resource_epoch: usize) -> usize {
+    let at = run.events.iter().position(|event| {
+        event
+            .get(name)
+            .is_some_and(|payload| payload["resource_epoch"] == json!(resource_epoch))
+    });
+    at.unwrap_or_else(|| panic!("no {name} of epoch {resource_epoch}: {run}"))
 }
 
 /// The token of each ask `run` wrote, in order.

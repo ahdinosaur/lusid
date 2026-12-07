@@ -2,8 +2,10 @@
 //!
 //! Architecture: the CLI doesn't run the apply pipeline in-process. It
 //! spawns [`lusid-apply`](lusid_apply) (locally, in a dev VM, or over SSH
-//! to a remote machine) and pipes its stdout JSON into the [`tui`] module
-//! to render a live pipeline view. stderr is buffered into a separate pane.
+//! to a remote machine) and hands its stdout JSON to a reader in the
+//! [`tui`] module, which the [`Renderer`] names: it draws the terminal UI's
+//! live pipeline view, prints the plain log, or passes the stream on. The
+//! terminal UI holds the worker's stderr in a pane of its own.
 //!
 //! On a terminal `lusid apply` runs two workers, one after the other: a
 //! preview, which the terminal UI shows whole and asks about once, and on a

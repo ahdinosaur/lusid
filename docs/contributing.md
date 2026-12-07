@@ -60,7 +60,7 @@ For someone new to the codebase, [`AGENTS.md`](../AGENTS.md) at the repo root ha
 2. `plan/src/lib.rs` - how a `.lusid` becomes a tree.
 3. `params/src/lib.rs` - schema and validation.
 4. `causality/src/epoch.rs` - Kahn's algorithm in lusid form.
-5. `lusid/src/tui.rs` - TUI rendering.
+5. `lusid/src/tui/mod.rs` - TUI rendering.
 
 ## Pipeline summary
 
@@ -77,10 +77,10 @@ lusid-apply
   │ 6. compute_epochs()                         → Vec<Vec<Operation>>
   │ 7. per epoch: merge + apply (stream output)
   ▼
-TUI (ratatui)        - folds AppUpdate JSON into a live view
+a reader           - the TUI (ratatui), the plain log, --json or an MCP tool
 ```
 
-Each phase emits start / per-node / complete events as newline-delimited JSON on stdout. The TUI deserializes them and renders.
+Each phase emits start / per-node / complete events as newline-delimited JSON on stdout. The TUI and the plain log fold them into a view and render it, `--json` passes them on to `lusid`'s stdout, and an MCP tool that runs a worker reads them itself.
 
 ## Project conventions
 
