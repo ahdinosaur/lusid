@@ -39,7 +39,7 @@ The examples below show the `event` alone.
 The first line of every stream is the version:
 
 ```json
-{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":28}}}
+{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":29}}}
 ```
 
 `version` is [`STREAM_VERSION`](src/lib.rs), a whole number. It goes up by
@@ -87,7 +87,7 @@ record's first line, the version, and then the line whose `seq` is the
 point and every line after it:
 
 ```json
-{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":28}}}
+{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":29}}}
 {"seq":7,"at":"2026-12-06T02:36:43.151Z","event":{"ResourceStatesNodeStart":{"atom":"apt:curl"}}}
 {"seq":8,"at":"2026-12-06T02:36:43.160Z","event":{"ResourceStatesNodeComplete":{"atom":"apt:curl","state":"..."}}}
 ```
@@ -323,6 +323,8 @@ Outline:
 
       One epoch is neither: all that is not as approved in it is an atom the preview could not probe, answered `Unknown`, that turns out to change. The run sends `EpochReady` for it, and is answered as above. The summary's `ask` is then `Unknown`, and it holds what is asked and no other change of the epoch: `atoms_changed` and `change_labels` are those atoms, and `handlers` the handlers their changes fire, in this epoch or a later one, each with those atoms alone under `atoms`. `atoms_total` counts the epoch's atoms, as ever. A yes approves both. With nobody there to answer, the run ends as `NeedsApproval` (5), before any of the epoch's ops.
 
+      On a machine that is not booted such a run asks nobody. In the ask's place it sends `UnknownsAppliedOffline { resource_epoch, summary }`, once for the epoch, and goes straight on to (e): no approval covers those changes, and the event is what says so. Its `summary` is the one the ask would have held, with the `ask` as `Unknown`.
+
    e. **Change phase**:
       `OperationsApplyEpochAdded { epoch_index, resource_epoch, phase: Change, operations }`
       with merged change ops, then per-op
@@ -502,7 +504,7 @@ Outline:
      done other to the atom than the preview predicted. Where it is
      `false`, the run made no change before it probed the atom, so the
      machine or the plan has changed since the preview.
-   - `{"WasUnknown":{}}`: the atom would change, and the preview could not probe it, so nothing approved the change. It has no mark. It is here only beside another difference: alone in its epoch it is asked about, or ends the run as `NeedsApproval`.
+   - `{"WasUnknown":{}}`: the atom would change, and the preview could not probe it, so nothing approved the change. It has no mark. It is here only beside another difference: alone in its epoch it is asked about, or ends the run as `NeedsApproval`, and on a machine that is not booted it is applied with nothing asked (`UnknownsAppliedOffline`).
    - `{"Handlers":{"item":"web/conf"}}`: the atom's change fires the
      `on_change` of that item, and no approval covers that: the change set
      does not hold the handler for this atom with the operations it would
@@ -630,7 +632,7 @@ per-leaf events trigger transitions and invalid (state, event) pairs return
 `AppViewError::InvalidLeafTransition`. `Failed` is terminal and only
 reachable from `Changed { ops: Some }`. See [`LeafState`](src/lib.rs).
 
-A leaf holds what the run leaves of its atom on a machine that is not booted, `left_offline`, once a `ResourceLeftOffline` names the atom, which the view takes between the atom's probe and its change. `AppView::left_offline_of_atom` reads it. A reader shows a `NoChange` leaf that holds one as not as wanted: the plain log gives it a `[left]` line in place of `[ok]`, and the TUI a badge of its own. The view keeps each `OperationsLeftOffline` under `operations_left_offline`.
+A leaf holds what the run leaves of its atom on a machine that is not booted, `left_offline`, once a `ResourceLeftOffline` names the atom, which the view takes between the atom's probe and its change. `AppView::left_offline_of_atom` reads it. A reader shows a `NoChange` leaf that holds one as not as wanted: the plain log gives it a `[left]` line in place of `[ok]`, and the TUI a badge of its own. The view keeps each `OperationsLeftOffline` under `operations_left_offline`, and each `UnknownsAppliedOffline` under `unknowns_applied_offline`.
 
 An atom that several items declare is one leaf of the tree, so the view
 holds it once, where it stands, and the TUI's tree and the plain log each

@@ -301,6 +301,15 @@ The flag names a way in, as `--dev` does. So the entry's `remote` and its `hostn
 - **What an ended build exits with.** Never `6`: no run is left. A TUI that is left while the run is in flight exits `1`, and says `the terminal UI was left before the run had ended`. A signal that ends lusid ends it as the system does, which a shell reads as `128 + n`. A build that runs to its end exits as [any run](#exit-codes).
 - **A root is run as root, and is no sandbox.** lusid's own steps follow every link inside the root, so nothing lusid stages, mounts or takes out lands on this machine. What the plan's operations and the root's own programs do, they do as root with this machine's `/dev` and `/sys` in reach, and a link in the root that leads under `/proc`, `/sys` or `/dev` leads a write of theirs onto this machine. Enter a root you would run a program from as root. Nothing follows a run in a root: [`runs`](#runs-machine) takes no `--root`, and no [MCP tool](#mcp) builds into one.
 - **A change set** is of the root its preview probed. Hand `apply --root` the stream of a `preview --root` of the same root.
+- **A build runs to its end.** A build into a root is a rehearsal of an image, and no run in a dev VM: [`plan_rehearse`](#plan_rehearse) and `--dev` rehearse a machine there, and build into no root. Held to a change set, it does not stop at [a change the preview could not know](#a-change-the-preview-could-not-know): where an apply to a live machine would ask, and end as one that needs approval, a build applies the change and the handlers it fires, asks nobody, and goes on. It never exits `4`.
+  - The run says that it applies the change with no approval, and why, before the epoch's first operation. The plain log has a line for the epoch, and the stream the event `UnknownsAppliedOffline`, which names each such atom and each handler it fires:
+
+    ```
+    [unapproved] resource 4: applies with no approval, since the machine is not booted: 1 change(s) the preview could not know, of command:check, and the `on_change` of check
+    ```
+
+  - Nothing else of the change set is loosened. A change it does not hold that is no unknown still stops the build as [not as approved](#--change-set-file), with exit `3`.
+- **Who may build.** An agent runs a build from a shell with no yes of the operator's: `--yes` beside `--root` approves a rehearsal, and what it changes is the root you handed it. Releasing an image made from a root is the operator's to say yes to. No [MCP tool](#mcp) builds into a root.
 
 ### Over SSH
 
@@ -593,7 +602,7 @@ lusid --config ./lusid.toml apply my-laptop --change-set preview.jsonl
 
 ## Approving an apply
 
-No operation of an apply runs that no approval covers. `apply <machine>` takes an approval in one of four ways:
+No operation of an apply to a machine runs that no approval covers. `apply <machine>` takes an approval in one of four ways:
 
 | Approval | What it approves | What it needs |
 | --- | --- | --- |
@@ -603,6 +612,7 @@ No operation of an apply runs that no approval covers. `apply <machine>` takes a
 | `--step` | One epoch at a time, with no preview: the changes that epoch's prompt showed, and the handlers they fire. A no ends the run before that epoch's first operation, as aborted. A screen that is left at the prompt ends it there too, as one that needs approval. | The TUI. |
 
 - An apply with no terminal and neither `--yes` nor `--change-set` is refused before any worker starts, and exits `1`: nothing can show a preview or a prompt.
+- A build [inside a root](#--root-dir) is the one apply that runs an operation no approval covers: held to a change set, it applies a change its preview could not know, and says so.
 - Two of the three flags together are refused as a command line lusid cannot read, and exit `2`. `--yes` beside `--change-set` would approve what the change set does not hold, and `--step` asks where each of the other two asks nothing.
 
 ### On a terminal
@@ -719,6 +729,7 @@ run needs approval at epoch 4: command:check would change, which the preview cou
 - An answer names its ask by a token that the run makes up at random as it asks. Under [`--json`](#--json) the ask's `EpochReady` holds it under `token`. So nothing written before the run asked answers it: an answer comes only from what has read the ask.
 - [`runs <machine> <run>`](#runs-machine) follows a run. Its plain log and its `--json` answer none of the run's asks, and [its TUI](#a-run-on-a-terminal) answers them as the run's own does.
 - An epoch that holds such a change beside an atom that is not as approved stops as [not as approved](#--change-set-file), and asks nothing.
+- A run [inside a root](#--root-dir) asks nothing here: it applies the change, says that no approval covered it, and goes on.
 
 ## `secrets <subcommand>`
 
@@ -1094,6 +1105,7 @@ It sets `readOnlyHint` to `false` and leaves `destructiveHint` unset, as `plan_t
   | `OperationApplyStart`, `OperationApplyComplete` | The `operation`, and for the second its `error`, `null` where it succeeded. |
   | `OperationOutput` | What an operation printed, and what the stream left out of it: see below. |
   | `ResourceApplyFailed` | The `atom` an operation failed for, and the `error`. |
+  | `UnknownsAppliedOffline` | The `epoch`, counted from `1`, in which a run held to a change set applies changes with no approval, since the machine is not booted and the preview could not know them: how many atoms the epoch holds, `atoms_total`, how many of them those are, `atoms_changed`, their keys under `atoms`, the first sixteen, and how many handlers they fire, `handlers_total`. |
   | `EpochReady` | The `epoch`, counted from `1`, which `ask` it is, and how many atoms the epoch holds, `atoms_total`, how many of them would change, `atoms_changed`, and how many handlers a yes would approve, `handlers_total`. A run under `--yes` writes the event too, and answers it itself. |
   | `ChangeSet` | A preview's change set: its `digest`, its `counts` and its `selection`, as `plan_preview` has them. The entries of a past preview's change set are in no result. |
   | `RunEnded` | `how`. The result's `ended` has the rest. |
@@ -1442,7 +1454,7 @@ Stdout is then the stream of the `lusid-apply` worker: one JSON object per line,
 Four lines of one run's sixteen:
 
 ```json
-{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":28}}}
+{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":29}}}
 {"seq":1,"at":"2026-12-06T02:36:43.123Z","event":{"RunStarted":{"run":"20261206-023643-123-apply","kind":"Apply","plan":"plans/web.lusid","selection":[],"change_set":null}}}
 {"seq":3,"at":"2026-12-06T02:36:43.151Z","event":{"ResourcesStart":{}}}
 {"seq":15,"at":"2026-12-06T02:36:44.902Z","event":{"RunEnded":{"Succeeded":{"had_changes":true}}}}

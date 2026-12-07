@@ -46,10 +46,21 @@ lusid apply web --change-set preview.jsonl
 ```
 
 - `web` is the machine's id in `lusid.toml`. `--config <path>` names a project that is not the working directory.
-- **`--yes` approves every epoch unseen.** Give it only beside `--dev`.
+- **`--yes` approves every epoch unseen.** Give it only beside `--dev`, or beside `--root` in [a build](#a-build-into-a-root).
 - **Step 4.** `preview.jsonl` holds the preview's events, a JSON object a line. The line before the last is the `ChangeSet` event: each atom's answer, the handlers that would fire, and the digest. Tell the operator each change, and wait for their yes. Or have them run `lusid apply web` at their own terminal, which previews, shows the whole preview and asks once.
 - **Exit `3`**: the change set was not applied in full, as where the machine or the plan is not as it holds them. **Exit `4`**: a change the preview could not know needs approval. After either, preview again, show the operator what is new, and apply that change set.
 - Every flag and exit code: [docs/reference/cli.md](https://github.com/ahdinosaur/lusid/blob/main/docs/reference/cli.md).
+
+### A build into a root
+
+```sh
+lusid apply web --root /mnt/image --yes
+```
+
+- `--root <dir>` applies the plan inside a root that no machine is booted from, such as the mounted root of an image, in place of the machine.
+- **A build is free, as a rehearsal is.** It is no step of the loop above, and `plan_rehearse` builds into no root. Run one freely from a shell, with no yes of the operator's. It runs to its end, and held to a change set it applies a change the preview could not know and says so, where an apply to a machine would stop with exit `4`.
+- **Releasing an image is the operator's.** A build that ran to its end approves nothing: wait for their yes before an image made from the root goes anywhere.
+- Run it as root, as under `sudo`: entering a root takes root's privileges. A root is no sandbox, so build only into a root the operator handed you. No MCP tool builds into a root.
 
 ### By the MCP tools
 

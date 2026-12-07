@@ -430,6 +430,17 @@ enum EventEntry {
         handlers_total: usize,
     },
 
+    /// The changes an epoch applied with no approval, since the machine
+    /// is not booted and the preview could not know them: how many, the
+    /// keys of those the event names, and how many handlers they fire.
+    UnknownsAppliedOffline {
+        epoch: usize,
+        atoms_total: usize,
+        atoms_changed: usize,
+        atoms: Vec<AtomKey>,
+        handlers_total: usize,
+    },
+
     /// A preview's change set: what names it and how much it holds. The
     /// preview tool returns a change set's entries.
     ChangeSet {
@@ -685,6 +696,23 @@ fn event_entry(seq: u64, event: AppUpdate, shortened: &mut Vec<Shortened>) -> Ev
             ask: ask_word(summary.ask),
             atoms_total: summary.atoms_total,
             atoms_changed: summary.atoms_changed,
+            handlers_total: summary.handlers.len(),
+        },
+        AppUpdate::UnknownsAppliedOffline {
+            resource_epoch,
+            summary,
+        } => EventEntry::UnknownsAppliedOffline {
+            epoch: resource_epoch + 1,
+            atoms_total: summary.atoms_total,
+            atoms_changed: summary.atoms_changed,
+            // The worker cuts the event's list of changes
+            // (`EpochSummary::truncated_count`), so this one is bounded
+            // as it comes.
+            atoms: summary
+                .change_labels
+                .into_iter()
+                .map(|label| label.atom)
+                .collect(),
             handlers_total: summary.handlers.len(),
         },
         AppUpdate::ChangeSet(change_set) => EventEntry::ChangeSet {

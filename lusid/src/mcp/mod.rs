@@ -2462,6 +2462,8 @@ impl<V: DevVms> Server<V> {
             `ResourceLeftOffline` holds under `left` what an atom wants that the run leaves, \
             and `OperationsLeftOffline` the `on_change` `operations` an epoch starts none of, \
             each since the machine is not booted. \
+            `UnknownsAppliedOffline` holds the `atoms` an epoch changes with no approval, \
+            since the machine is not booted and the preview could not know those changes. \
             `OperationApplyComplete` holds the `error` of an operation that failed, or null. \
             No result holds what an operation printed: an `OperationOutput` entry stands for \
             each chunk of output from its `seq` through its `through`, and holds how many \

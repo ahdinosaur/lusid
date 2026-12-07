@@ -12,9 +12,9 @@ use std::io::Write;
 use std::pin::Pin;
 
 use lusid_apply_stdio::{
-    Answer, AppUpdate, AppView, AtomAnswer, ChangeKind, ChangeSet, Covered, FiredHandler,
-    LeafState, ListedRun, OutputStream, Phase, RunEnding, RunErrorKind, RunKind, StreamError,
-    StreamReader,
+    Answer, AppUpdate, AppView, AtomAnswer, ChangeKind, ChangeSet, Covered, EpochSummary,
+    FiredHandler, LeafState, ListedRun, OutputStream, Phase, RunEnding, RunErrorKind, RunKind,
+    StreamError, StreamReader,
 };
 use lusid_plan::SelectionName;
 use lusid_render::Render;
@@ -376,6 +376,14 @@ pub(crate) fn digest(update: &AppUpdate, app: &AppView) -> Option<String> {
             summary.atoms_changed,
             summary.handlers.len(),
         )),
+        AppUpdate::UnknownsAppliedOffline {
+            resource_epoch,
+            summary,
+        } => Some(format!(
+            "[unapproved] resource {}: {}",
+            resource_epoch + 1,
+            applied_offline_words(summary)
+        )),
         AppUpdate::ChangeSet(change_set) => Some(change_set_lines(change_set, app)),
         AppUpdate::RunEnded(ending) => {
             let line = ending_line(ending, app);
@@ -587,6 +595,37 @@ pub(super) fn left_offline_words<T: Render>(operations: &[T]) -> String {
     format!(
         "nothing to do on a machine that is not booted: {}",
         operations.join(", ")
+    )
+}
+
+/// What a run says of the changes it applies with no approval, since its
+/// machine is not booted and its preview could not know them, as the plain
+/// log and the terminal UI give it: each atom by its key, then each item
+/// whose handlers those changes fire.
+pub(super) fn applied_offline_words(summary: &EpochSummary) -> String {
+    let mut atoms: Vec<String> = summary
+        .change_labels
+        .iter()
+        .map(|label| label.atom.to_string())
+        .collect();
+    if summary.truncated_count > 0 {
+        atoms.push(format!("{} more", summary.truncated_count));
+    }
+    let fires = if summary.handlers.is_empty() {
+        String::new()
+    } else {
+        let items: Vec<String> = summary
+            .handlers
+            .iter()
+            .map(|handler| handler.item.to_string())
+            .collect();
+        format!(", and the `on_change` of {}", items.join(", "))
+    };
+    format!(
+        "applies with no approval, since the machine is not booted: \
+         {} change(s) the preview could not know, of {}{fires}",
+        summary.atoms_changed,
+        atoms.join(", ")
     )
 }
 
@@ -872,8 +911,8 @@ fn count_changed_leaves(app: &AppView) -> usize {
 mod tests {
     use super::*;
     use lusid_apply_stdio::{
-        AbortedAt, AbortedBy, AppUpdate, AskToken, AtomAnswer, ChangeSet, Covered, Difference,
-        Ended, EpochAsk, EpochSummary, FiredHandler, RunError, RunKind, RunName, RunStart,
+        AbortedAt, AbortedBy, AppUpdate, AskToken, AtomAnswer, ChangeLabel, ChangeSet, Covered,
+        Difference, Ended, EpochAsk, FiredHandler, RunError, RunKind, RunName, RunStart,
         SourcePosition, SourceSpan, Unapproved,
     };
     use lusid_operation::Operation;
@@ -1693,6 +1732,38 @@ mod tests {
         let ops = digest(&epoch_of_operations(4, 2), &AppView::default()).unwrap();
         assert!(ready.starts_with("[epoch 3 ready] "), "{ready}");
         assert!(ops.starts_with("[epoch] #4 (resource 3 phase "), "{ops}");
+    }
+
+    /// A build's log says of a change its preview could not know that
+    /// the run applied it with no approval, why, and what it fires.
+    #[test]
+    fn digest_of_an_unknown_applied_offline_says_it_had_no_approval_and_that_the_machine_is_not_booted()
+     {
+        let applied = AppUpdate::UnknownsAppliedOffline {
+            resource_epoch: 3,
+            summary: EpochSummary {
+                ask: EpochAsk::Unknown,
+                atoms_total: 2,
+                atoms_changed: 1,
+                handlers: vec![FiredHandler {
+                    item: "check".parse().expect("a path"),
+                    atoms: vec!["command:check".parse().expect("a key")],
+                    operations: vec![restart_nginx()],
+                    left_offline: Vec::new(),
+                }],
+                change_labels: vec![ChangeLabel {
+                    atom: "command:check".parse().expect("a key"),
+                    kind: ChangeKind::Added,
+                    summary: "install".into(),
+                }],
+                truncated_count: 0,
+            },
+        };
+        assert_eq!(
+            digest(&applied, &AppView::default()).unwrap(),
+            "[unapproved] resource 4: applies with no approval, since the machine is not booted: \
+             1 change(s) the preview could not know, of command:check, and the `on_change` of check"
+        );
     }
 
     /// The line names the epoch from 1, then where in it the run stood

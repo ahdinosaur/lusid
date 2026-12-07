@@ -123,7 +123,7 @@ pub use unapproved::{Difference, Unapproved};
 /// renamed, removed or given another meaning, or a kind of a failed run's
 /// error added. A [`StreamReader`] refuses an event it does not know, and
 /// so a kind of error it does not know, and skips a field it does not know.
-pub const STREAM_VERSION: u32 = 28;
+pub const STREAM_VERSION: u32 = 29;
 
 /// One line of the stream: an event, its place in the run's stream, and
 /// when it was written.
@@ -436,6 +436,25 @@ pub enum AppUpdate {
     EpochReady {
         resource_epoch: usize,
         token: AskToken,
+        summary: EpochSummary,
+    },
+
+    /// A run held to a change set, on a machine that is not booted, found
+    /// in `resource_epoch` a change its preview could not know, and
+    /// applies it with no approval. On a live machine the run would ask
+    /// here ([`AppUpdate::EpochReady`], with the `ask` as
+    /// [`EpochAsk::Unknown`]). A run into a root is a rehearsal, which
+    /// runs to its end and asks nobody: no approval covers these changes,
+    /// and this event is what says so.
+    ///
+    /// `summary` is what that ask would have shown, with its `ask` as
+    /// [`EpochAsk::Unknown`]: `atoms_changed` and `change_labels` are the
+    /// atoms the preview could not probe, and `handlers` the handlers
+    /// their changes fire, in this epoch or a later one. Sent once for
+    /// such an epoch, after its last atom's change and before its first
+    /// operation.
+    UnknownsAppliedOffline {
+        resource_epoch: usize,
         summary: EpochSummary,
     },
 
@@ -1370,6 +1389,10 @@ pub struct AppView {
     /// machine is not booted, each list with its resource epoch: an entry
     /// for each [`AppUpdate::OperationsLeftOffline`] folded.
     pub operations_left_offline: Vec<(usize, Vec<Operation>)>,
+    /// What the run applied with no approval, since the machine is not
+    /// booted, each summary with its resource epoch: an entry for each
+    /// [`AppUpdate::UnknownsAppliedOffline`] folded.
+    pub unknowns_applied_offline: Vec<(usize, EpochSummary)>,
     /// How the run ended, with the error of a failed run: `Some` once
     /// [`AppUpdate::RunEnded`] is folded. The view cannot see its stream
     /// end, so `None` is a run still going or one that ended with no final
@@ -1594,6 +1617,13 @@ impl AppView {
             } => {
                 self.operations_left_offline
                     .push((resource_epoch, operations));
+            }
+            UnknownsAppliedOffline {
+                resource_epoch,
+                summary,
+            } => {
+                self.unknowns_applied_offline
+                    .push((resource_epoch, summary));
             }
             OperationApplyStart { index: (e, o) } => {
                 let op = self.op_mut(e, o)?;
@@ -2371,6 +2401,29 @@ mod tests {
         let (epoch, operations) = &v.operations_left_offline[0];
         assert_eq!((*epoch, operations.len()), (1, 1));
         assert!(v.operations_epochs.is_empty(), "none of them is run");
+    }
+
+    /// The view keeps what a run applied with no approval, under its
+    /// epoch.
+    #[test]
+    fn what_a_run_applied_with_no_approval_offline_is_folded_with_its_epoch() {
+        let v = AppView::default()
+            .update(AppUpdate::UnknownsAppliedOffline {
+                resource_epoch: 3,
+                summary: EpochSummary {
+                    ask: EpochAsk::Unknown,
+                    atoms_total: 2,
+                    atoms_changed: 1,
+                    handlers: vec![],
+                    change_labels: vec![change_label("/a")],
+                    truncated_count: 0,
+                },
+            })
+            .unwrap();
+        assert_eq!(v.unknowns_applied_offline.len(), 1);
+        let (epoch, summary) = &v.unknowns_applied_offline[0];
+        assert_eq!((*epoch, summary.atoms_changed), (3, 1));
+        assert_eq!(summary.change_labels[0].atom, key("/a"));
     }
 
     #[test]
@@ -3804,6 +3857,20 @@ mod tests {
                     },
                 },
                 r#"{"EpochReady":{"resource_epoch":0,"token":"a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5","summary":{"ask":"Epoch","atoms_total":1,"atoms_changed":1,"handlers":[],"change_labels":[{"atom":"file:/a","kind":"Modified","summary":"change /a"}],"truncated_count":0}}}"#,
+            ),
+            (
+                AppUpdate::UnknownsAppliedOffline {
+                    resource_epoch: 3,
+                    summary: EpochSummary {
+                        ask: EpochAsk::Unknown,
+                        atoms_total: 2,
+                        atoms_changed: 1,
+                        handlers: vec![],
+                        change_labels: vec![change_label("/a")],
+                        truncated_count: 0,
+                    },
+                },
+                r#"{"UnknownsAppliedOffline":{"resource_epoch":3,"summary":{"ask":"Unknown","atoms_total":2,"atoms_changed":1,"handlers":[],"change_labels":[{"atom":"file:/a","kind":"Modified","summary":"change /a"}],"truncated_count":0}}}"#,
             ),
         ];
         for (event, line) in cases {

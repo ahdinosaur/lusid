@@ -10,11 +10,12 @@
 
 use std::fs;
 
-use lusid_apply_stdio::AppUpdate;
+use lusid_apply_stdio::{Answer, AppUpdate, RunEnding};
 use lusid_system::Hostname;
 
 use crate::harness::{
-    MACHINE, PLAN_NAME, Run, ScratchProject, ScratchRoot, events, wait_for, within_budget,
+    MACHINE, PLAN_NAME, Run, ScratchProject, ScratchRoot, ending, events,
+    program_then_command_plan, wait_for, within_budget,
 };
 
 /// The file the plan of [`file_plan`] makes, as a path inside the root.
@@ -563,4 +564,119 @@ fn what_lusid_made_in_a_root_is_taken_out_where_a_run_turned_its_directory_into_
     // The file lusid made went with the directory, and is taken out there.
     assert!(root.at("usr/sbin-moved").is_dir(), "{run}");
     assert_eq!(fs::read_dir(root.at("usr/sbin-moved")).unwrap().count(), 0);
+}
+
+/// The directory the plan of the test below builds in, as a path inside
+/// the root.
+const BUILT: &str = "/var/lib/built";
+
+/// A build into a root runs to its end. The plan writes a program into
+/// the root and then probes a command through it, so the preview answers
+/// unknown for the command. The apply held to that change set finds that
+/// the command would change, which nothing approved. On a live machine
+/// the run would ask, and with no terminal end as one that needs
+/// approval, with exit 4. In a root it asks nobody: it applies the change
+/// and the handler it fires, says in its stream that it did so with no
+/// approval, and exits 0.
+#[test]
+fn a_build_into_a_root_held_to_a_change_set_applies_a_change_its_preview_could_not_know_and_exits_0()
+ {
+    let root = ScratchRoot::new();
+    let project = ScratchProject::new();
+    // The program exits 0 once the command has run. The root holds no
+    // `dirname`, so it names the file by its whole path.
+    project.write_source("tool", &format!("#!/bin/sh\ntest -e {BUILT}/installed\n"));
+    let plan = program_then_command_plan(BUILT.as_ref(), &format!("{BUILT}/tool"));
+    project.write_plan(&format!(
+        r#"{plan}    on_change:
+      - module: "@operation/command"
+        params:
+          command: "touch {BUILT}/fired"
+"#
+    ));
+
+    let root_arg = root.arg();
+    let preview = project.lusid_as_root(&["preview", MACHINE, "--root", &root_arg, "--json"]);
+    assert_eq!(preview.code, Some(0), "{preview}");
+    let unknown: Vec<String> = events(&preview)
+        .iter()
+        .filter_map(|event| match event {
+            AppUpdate::ChangeSet(change_set) => Some(change_set.answers().to_vec()),
+            _ => None,
+        })
+        .flatten()
+        .filter(|answer| matches!(answer.answer, Answer::Unknown {}))
+        .map(|answer| answer.atom.to_string())
+        .collect();
+    assert_eq!(unknown, ["command:check"], "{preview}");
+    assert!(
+        !root.at(BUILT).exists(),
+        "a preview built in the root: {preview}"
+    );
+    let change_set = project.keep("preview.jsonl", &preview.stdout);
+    let change_set = change_set.display().to_string();
+
+    let args = [
+        "apply",
+        MACHINE,
+        "--root",
+        &root_arg,
+        "--change-set",
+        &change_set,
+        "--json",
+    ];
+    let run = project.lusid_as_root(&args);
+
+    assert_eq!(run.code, Some(0), "{run}");
+    assert_eq!(
+        ending(&run),
+        RunEnding::Succeeded { had_changes: true },
+        "{run}"
+    );
+    let events = events(&run);
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, AppUpdate::EpochReady { .. })),
+        "a build asked: {run}"
+    );
+    let unapproved: Vec<(usize, Vec<String>, Vec<String>)> = events
+        .iter()
+        .filter_map(|event| match event {
+            AppUpdate::UnknownsAppliedOffline {
+                resource_epoch,
+                summary,
+            } => Some((
+                *resource_epoch,
+                summary
+                    .change_labels
+                    .iter()
+                    .map(|label| label.atom.to_string())
+                    .collect(),
+                summary
+                    .handlers
+                    .iter()
+                    .map(|handler| handler.item.to_string())
+                    .collect(),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        unapproved,
+        [(
+            3,
+            vec!["command:check".to_owned()],
+            vec!["check".to_owned()]
+        )],
+        "{run}"
+    );
+    // The change is applied in the root, with the handler it fires, and
+    // nothing of it on this machine.
+    assert!(root.at(BUILT).join("installed").is_file(), "{run}");
+    assert!(root.at(BUILT).join("fired").is_file(), "{run}");
+    assert!(
+        !std::path::Path::new(BUILT).exists(),
+        "the build wrote on this machine"
+    );
 }

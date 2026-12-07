@@ -66,6 +66,13 @@
 //! fire, in this epoch or a later one. An epoch that also holds an atom
 //! that is not as approved stops as any such epoch does.
 //!
+//! On a machine that is not booted ([`Machine::Offline`]) such an epoch
+//! is not asked about: a run into a root is a rehearsal, which runs to
+//! its end. The run applies those changes and the handlers they fire, and
+//! says that it did so with no approval
+//! ([`AppUpdate::UnknownsAppliedOffline`]). Nothing else of the change set
+//! is loosened there: an epoch that is not as approved stops the run.
+//!
 //! A preview is the same run with the writes off ([`Writes::Off`]). Every
 //! epoch is probed and diffed as above, and none asks and none runs an
 //! operation, so each atom is probed before any change is made. The run
@@ -133,7 +140,8 @@ pub(crate) enum Writes {
     /// it began: an epoch found as the change set holds it is applied with
     /// nothing asked, and the run stops before the first operation of one
     /// that is not. It asks about one thing: an atom the preview could not
-    /// probe that turns out to change.
+    /// probe that turns out to change. On a machine that is not booted it
+    /// asks about nothing, and applies that change.
     Approved { approved: Approved },
 
     /// A preview: every epoch is probed and diffed, and the run asks for
@@ -349,7 +357,9 @@ pub(crate) struct Run {
     found_changes: bool,
     /// The atoms whose change an ask approved in a run held to a change
     /// set: the preview could not probe them. A yes to that ask covers the
-    /// handlers they fire, which may be due in a later epoch.
+    /// handlers they fire, which may be due in a later epoch. On a machine
+    /// that is not booted nobody is asked, and such an atom is here from
+    /// the epoch that found its change.
     asked: BTreeSet<usize>,
     writes: Writes,
     /// A preview's answer for each atom diffed so far. An apply keeps
@@ -1006,16 +1016,30 @@ impl Run {
                         .iter()
                         .any(|unapproved| unapproved.atom == label.atom)
                 });
-                unapproved.extend(fires.iter().cloned().flat_map(not_held));
+                let summary = build_epoch_summary(
+                    EpochAsk::Unknown,
+                    atoms_total,
+                    unknown.len(),
+                    fires.clone(),
+                    change_labels,
+                );
+                // A run on a machine that is not booted is a rehearsal:
+                // it runs to its end and asks nobody. No approval covers
+                // these changes, so the stream says that they are applied
+                // without one, and they count from here as a yes would
+                // have them, for the handlers they fire in a later epoch.
+                if self.machine == Machine::Offline {
+                    effects.push(Effect::Emit(AppUpdate::UnknownsAppliedOffline {
+                        resource_epoch,
+                        summary,
+                    }));
+                    self.asked.extend(unknown);
+                    return self.begin_phase(resource_epoch, Phase::Change, changes, effects);
+                }
+                unapproved.extend(fires.into_iter().flat_map(not_held));
                 effects.push(Effect::AskApproval {
                     resource_epoch,
-                    summary: build_epoch_summary(
-                        EpochAsk::Unknown,
-                        atoms_total,
-                        unknown.len(),
-                        fires,
-                        change_labels,
-                    ),
+                    summary,
                 });
                 self.stage = Stage::Asking {
                     resource_epoch,
@@ -1798,6 +1822,15 @@ mod tests {
                 )
             }
             AppUpdate::OperationsNode { atom, .. } => format!("OperationsNode {atom}"),
+            AppUpdate::UnknownsAppliedOffline {
+                resource_epoch,
+                summary,
+            } => format!(
+                "UnknownsAppliedOffline {resource_epoch}: {} of {} atoms change, {} handlers fire",
+                summary.atoms_changed,
+                summary.atoms_total,
+                summary.handlers.len(),
+            ),
             AppUpdate::OperationsApplyEpochAdded {
                 epoch_index,
                 resource_epoch,
@@ -2970,13 +3003,30 @@ mod tests {
     /// [`three_epochs_with`], over `tree`: [`three_epochs_tree`], or that
     /// tree with other handlers.
     fn three_epochs_of(tree: PlanTree<Atom>, writes: Writes) -> (Run, Vec<Effect<Failure>>) {
+        three_epochs_on(Machine::Live, tree, writes)
+    }
+
+    /// [`three_epochs_of`], on a machine that is booted or not.
+    fn three_epochs_on(
+        machine: Machine,
+        tree: PlanTree<Atom>,
+        writes: Writes,
+    ) -> (Run, Vec<Effect<Failure>>) {
         let epochs = vec![
             vec![(2, file("/a"))],
             vec![(4, file("/b")), (5, file("/c"))],
             vec![(7, file("/d"))],
         ];
         let requires = requires(&[(4, 2), (5, 2), (7, 5)]);
-        started(tree, epochs, requires, None, writes)
+        Run::start(
+            tree,
+            epochs,
+            requires,
+            None,
+            writes,
+            Redactor::empty(),
+            machine,
+        )
     }
 
     fn three_epochs_tree() -> PlanTree<Atom> {
@@ -2997,14 +3047,21 @@ mod tests {
     /// `/b` and `/d` would change, `/c` is unknown, and the handler of
     /// `web` would fire for `/b`.
     fn three_epochs_with_an_unknown() -> Run {
+        three_epochs_with_an_unknown_on(Machine::Live)
+    }
+
+    /// [`three_epochs_with_an_unknown`], with the preview and the apply
+    /// both on a machine that is booted or not.
+    fn three_epochs_with_an_unknown_on(machine: Machine) -> Run {
         let found = |atom| match atom {
             5 => cannot_probe_yet(5),
             _ => probed(atom, absent()),
         };
-        let preview = stepped_to_its_end(three_epochs_with(Writes::Off), found);
+        let preview = three_epochs_on(machine, three_epochs_tree(), Writes::Off);
+        let preview = stepped_to_its_end(preview, found);
         let approved = Approved::of(&change_set_of(&preview), &three_epochs_tree(), None)
             .expect("the change set is of this plan");
-        let (mut run, _) = three_epochs_with(Writes::Approved { approved });
+        let (mut run, _) = three_epochs_on(machine, three_epochs_tree(), held_to(approved));
         // Epoch 0 is as approved, and is applied.
         assert_eq!(
             step(&mut run, probed(2, absent()))
@@ -3189,6 +3246,174 @@ mod tests {
         assert_eq!(
             step(&mut run, Input::Canceled { by: AbortedBy::No }),
             ["-> end: aborted at epoch 1, at its ask: a front end said no"],
+        );
+    }
+
+    /// On a machine that is not booted the same run asks nobody: a build
+    /// into a root is a rehearsal, which runs to its end. The unknown `/c`
+    /// turns out to change, and its change is applied beside the approved
+    /// change to `/b`, then the handler it fires, and the run goes on to
+    /// its end, held to its change set as before. It never waits on an
+    /// answer, so nothing can end it as one that needs approval.
+    #[test]
+    fn offline_an_unknown_that_turns_out_to_be_a_change_is_applied_with_its_handlers_and_the_run_does_not_end_as_needing_approval()
+     {
+        let mut run = three_epochs_with_an_unknown_on(Machine::Offline);
+        step(&mut run, probed(4, absent()));
+        let diffed = run.step(probed(5, absent()));
+        assert_eq!(
+            told(&diffed)[6..],
+            [
+                "UnknownsAppliedOffline 1: 1 of 2 atoms change, 1 handlers fire",
+                "OperationsApplyEpochAdded 1: epoch 1, Change, 2 operations",
+                "OperationApplyStart 1.0",
+                "-> run 1.0",
+            ],
+        );
+        let mut all = diffed;
+        all.extend(run.step(Input::OperationDone(Ok(()))));
+        let on_change = run.step(Input::OperationDone(Ok(())));
+        assert_eq!(commands(&on_change), ["reload web"]);
+        let fired_for = on_change.iter().find_map(|effect| match effect {
+            Effect::RunOperation { atoms, .. } => Some(atoms.clone()),
+            _ => None,
+        });
+        assert_eq!(
+            fired_for,
+            Some(vec![AtomKey::new("file", "/b"), AtomKey::new("file", "/c")]),
+        );
+        all.extend(on_change);
+        all.extend(run.step(Input::OperationDone(Ok(()))));
+        // The rest of the run is held to the change set as before.
+        all.extend(run.step(probed(7, absent())));
+        all.extend(run.step(Input::OperationDone(Ok(()))));
+        assert_eq!(
+            told(&all).last().map(String::as_str),
+            Some("-> end: succeeded, with changes"),
+        );
+        assert!(
+            !all.iter().any(|effect| matches!(
+                effect,
+                Effect::AskApproval { .. } | Effect::End(Ending::NeedsApproval { .. })
+            )),
+            "an offline run asked, or ended as one that needs approval",
+        );
+    }
+
+    /// What the stream says of such a change: that the run applied it
+    /// with no approval, since its machine is not booted. The event's name
+    /// is the why, and its summary is what a live run would have asked
+    /// about: the change the preview could not know and no other change
+    /// of the epoch, and the handler that change fires, with its item's
+    /// path, the unknown atom alone and its operations. It stands after
+    /// the epoch's last change and before its first operation.
+    #[test]
+    fn offline_the_stream_says_which_changes_were_applied_with_no_approval_and_that_the_machine_is_not_booted()
+     {
+        let mut run = three_epochs_with_an_unknown_on(Machine::Offline);
+        step(&mut run, probed(4, absent()));
+        let effects = run.step(probed(5, absent()));
+        let said: Vec<(usize, &EpochSummary)> = effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::Emit(AppUpdate::UnknownsAppliedOffline {
+                    resource_epoch,
+                    summary,
+                }) => Some((*resource_epoch, summary)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(said.len(), 1, "said once for the epoch");
+        let (resource_epoch, summary) = said[0];
+        assert_eq!(resource_epoch, 1);
+        assert_eq!(summary.ask, EpochAsk::Unknown);
+        assert_eq!((summary.atoms_changed, summary.atoms_total), (1, 2));
+        let shown: Vec<String> = summary
+            .change_labels
+            .iter()
+            .map(|label| label.atom.to_string())
+            .collect();
+        assert_eq!(shown, ["file:/c"]);
+        assert_eq!(
+            handlers_of(summary),
+            [(
+                "web".to_string(),
+                vec!["file:/c".to_string()],
+                vec!["reload web".to_string()],
+            )],
+        );
+
+        // A live run says no such thing: it asks. And an offline run in
+        // which the unknown is no change has nothing to say.
+        let mut live = three_epochs_with_an_unknown();
+        step(&mut live, probed(4, absent()));
+        let mut stands = three_epochs_with_an_unknown_on(Machine::Offline);
+        step(&mut stands, probed(4, absent()));
+        for told in [
+            step(&mut live, probed(5, absent())),
+            step(&mut stands, probed(5, present())),
+        ] {
+            assert!(
+                !told
+                    .iter()
+                    .any(|line| line.starts_with("UnknownsAppliedOffline")),
+                "{told:?}",
+            );
+        }
+    }
+
+    /// Everything else of an approved change set stands on a machine that
+    /// is not booted. `/b` was predicted to stand and is found to change,
+    /// which is no unknown: the run stops before the epoch's first
+    /// operation, with no unknown in the epoch and beside one that turns
+    /// out to change, and applies neither.
+    #[test]
+    fn offline_a_change_the_change_set_does_not_hold_that_is_no_unknown_still_stops_the_run_as_not_as_approved()
+     {
+        let held = |unknown: bool| {
+            let found = |atom| match atom {
+                4 => probed(4, present()),
+                5 if unknown => cannot_probe_yet(5),
+                _ => probed(atom, absent()),
+            };
+            let preview = three_epochs_on(Machine::Offline, three_epochs_tree(), Writes::Off);
+            let change_set = change_set_of(&stepped_to_its_end(preview, found));
+            let approved = Approved::of(&change_set, &three_epochs_tree(), None)
+                .expect("the change set is of this plan");
+            let (mut run, _) =
+                three_epochs_on(Machine::Offline, three_epochs_tree(), held_to(approved));
+            step(&mut run, probed(2, absent()));
+            step(&mut run, Input::OperationDone(Ok(())));
+            step(&mut run, probed(4, absent()));
+            step(&mut run, probed(5, absent()))
+        };
+
+        assert_eq!(
+            held(false).last().map(String::as_str),
+            Some(
+                "-> end: not as approved at epoch 1: \
+                 file:/b would change, where no change was approved \
+                 (a prediction, made ahead of an earlier change); \
+                 file:/b would fire the `on_change` of web, which was not approved as it would fire"
+            ),
+        );
+        let beside_an_unknown = held(true);
+        assert_eq!(
+            beside_an_unknown.last().map(String::as_str),
+            Some(
+                "-> end: not as approved at epoch 1: \
+                 file:/b would change, where no change was approved \
+                 (a prediction, made ahead of an earlier change); \
+                 file:/c would change, which the preview could not know; \
+                 file:/b would fire the `on_change` of web, which was not approved as it would fire; \
+                 file:/c would fire the `on_change` of web, which was not approved as it would fire"
+            ),
+        );
+        assert!(
+            !beside_an_unknown.iter().any(
+                |line| line.starts_with("UnknownsAppliedOffline") || line.starts_with("-> run")
+            ),
+            "{beside_an_unknown:?}",
         );
     }
 

@@ -527,6 +527,84 @@ fn an_unknown_that_turns_out_to_be_a_change_ends_a_run_with_none_attached_as_nee
     assert_eq!(applied_epochs(&run), [0, 1, 2], "{run}");
 }
 
+/// A worker told that its machine is not booted asks nobody about that
+/// change: a build into a root is a rehearsal, which runs to its end. It
+/// applies the change and the handler it fires, says in its stream that
+/// it did so with no approval, and succeeds. The same run with no
+/// `--offline`, and nobody attached, needs approval as before.
+#[test]
+fn an_offline_worker_applies_an_unknown_that_turns_out_to_be_a_change_with_its_handler_and_says_so_where_a_live_one_needs_approval()
+ {
+    let fixture = ProgramThenCommand::previewed(FIRES);
+    let run = fixture.apply(&["--offline"], &[]);
+
+    assert_eq!(run.code, Some(0), "{run}");
+    assert!(run.events_named("EpochReady").is_empty(), "{run}");
+    let said = run.events_named("UnknownsAppliedOffline");
+    assert_eq!(said.len(), 1, "{run}");
+    assert_eq!(said[0]["resource_epoch"], 3, "{run}");
+    let summary = &said[0]["summary"];
+    assert_eq!(summary["ask"], "Unknown", "{run}");
+    assert_eq!(summary["atoms_changed"], 1, "{run}");
+    assert_eq!(
+        summary["change_labels"][0]["atom"], "command:check",
+        "{run}"
+    );
+    assert_eq!(summary["handlers"][0]["item"], "check", "{run}");
+    assert_eq!(
+        summary["handlers"][0]["atoms"],
+        json!(["command:check"]),
+        "{run}"
+    );
+    // It stands just before the operations of the epoch it is of.
+    let said_at = run
+        .events
+        .iter()
+        .position(|event| event.get("UnknownsAppliedOffline").is_some());
+    let applied_at = run
+        .events
+        .iter()
+        .position(|event| event["OperationsApplyEpochAdded"]["resource_epoch"] == 3);
+    assert_eq!(said_at.map(|at| at + 1), applied_at, "{run}");
+    assert!(fixture.target.join("installed").is_file(), "{run}");
+    assert!(fixture.target.join("fired").is_file(), "{run}");
+    assert_eq!(applied_epochs(&run), [0, 1, 2, 3, 3], "{run}");
+    let succeeded = json!({ "RunEnded": { "Succeeded": { "had_changes": true } } });
+    assert_eq!(run.events.last(), Some(&succeeded), "{run}");
+
+    let fixture = ProgramThenCommand::previewed(FIRES);
+    let live = fixture.apply(&[], &[]);
+    assert_eq!(live.code, Some(4), "{live}");
+    assert!(
+        live.events_named("UnknownsAppliedOffline").is_empty(),
+        "{live}"
+    );
+    assert!(!fixture.target.join("installed").exists(), "{live}");
+}
+
+/// The rest of the change set holds an offline worker as it holds any.
+/// The plan's directory is made behind the run's back, so its approved
+/// change is not needed, on an answer that was no prediction: the run
+/// stops there as not as approved, and applies nothing.
+#[test]
+fn an_offline_worker_held_to_a_change_set_still_stops_as_not_as_approved_where_a_change_that_is_no_unknown_differs()
+ {
+    let fixture = ProgramThenCommand::previewed(FIRES);
+    fs::create_dir_all(&fixture.target).expect("make the directory behind the run's back");
+
+    let run = fixture.apply(&["--offline"], &[]);
+
+    assert_eq!(run.code, Some(3), "{run}");
+    let error = &run.events.last().expect("a final event")["RunEnded"]["Failed"]["error"];
+    assert_eq!(error["kind"], "NotAsApproved", "{run}");
+    assert_eq!(error["resource_epoch"], 0, "{run}");
+    assert!(
+        run.events_named("UnknownsAppliedOffline").is_empty(),
+        "{run}"
+    );
+    assert!(!fixture.target.join("tool").exists(), "{run}");
+}
+
 /// The command of the fixture, with a handler on its item. The preview
 /// could not know that the command would change, so it could not know
 /// that the handler would fire either: the change set does not hold it.

@@ -1362,7 +1362,8 @@ impl TuiApp {
                 view.epoch_of_atom(view.index_of_atom(atom)?)
             }
             AppUpdate::OperationsApplyEpochAdded { resource_epoch, .. }
-            | AppUpdate::OperationsLeftOffline { resource_epoch, .. } => Some(*resource_epoch),
+            | AppUpdate::OperationsLeftOffline { resource_epoch, .. }
+            | AppUpdate::UnknownsAppliedOffline { resource_epoch, .. } => Some(*resource_epoch),
             AppUpdate::OperationApplyStart { index }
             | AppUpdate::OperationApplyStdout { index, .. }
             | AppUpdate::OperationApplyStderr { index, .. }
@@ -4373,6 +4374,17 @@ fn detail_for_epoch_header(view: &AppView, epoch: usize) -> Text<'static> {
         .filter(|(of_epoch, _)| *of_epoch == epoch)
     {
         lines.push(field_line("left", &plain::left_offline_words(operations)));
+    }
+    // What the epoch applied that no approval covers.
+    for (_, summary) in view
+        .unknowns_applied_offline
+        .iter()
+        .filter(|(of_epoch, _)| *of_epoch == epoch)
+    {
+        lines.push(field_line(
+            "unapproved",
+            &plain::applied_offline_words(summary),
+        ));
     }
 
     Text::from(lines)

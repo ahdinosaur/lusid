@@ -18,7 +18,8 @@ pub(crate) enum Machine {
     Live,
 
     /// A root no machine is booted from. An item that cannot be applied
-    /// there ends the run before any probe.
+    /// there ends the run before any probe, and a run held to a change
+    /// set asks nobody about a change its preview could not know.
     Offline,
 }
 
