@@ -2938,7 +2938,9 @@ impl<S: Session> DevVm<S> {
 
 /// Boot the dev VM of the machine `machine_id` names, a local QEMU VM
 /// matching the machine spec, where it is not running, and connect to it
-/// over SSH. A VM that does not exist yet is made first. The first step of
+/// over SSH as its login. A VM that does not exist yet is made first, with
+/// the login the entry's worker gives ([`DevWorker::login`]), and one that
+/// was made with another login is refused. The first step of
 /// every road into a dev VM but the shell's ([`ssh_dev`]), which boots
 /// the VM itself: a shell needs no worker, and this refuses a machine
 /// whose architecture this `lusid` embeds none for.
@@ -2951,6 +2953,7 @@ pub(crate) async fn boot_dev(config: &Config, machine_id: &str) -> Result<DevVm<
         instance_id: machine_id,
         machine: &machine,
         ports: vec![],
+        login: dev_worker(&machine).login(),
     };
     let vm = Vm::run(&mut ctx, options).await?;
 
@@ -3088,8 +3091,9 @@ where
 /// login that is not root ([`put_roots_worker`]): the worker goes in
 /// [`REMOTE_ROOT`] and is started under `sudo -n`, and the stage is
 /// [`REMOTE_STAGE`]. So such a run stages and keeps its record where a run
-/// over SSH does. Else the worker goes in the home of the VM's login and
-/// is started as that login.
+/// over SSH does. Else the worker is the VM's login: it goes in that
+/// login's home, the one the entry declares or `/home/<login>` of the
+/// image's own, and is started with no `sudo`.
 ///
 /// It stages in a directory of the run's own in the stage beside the
 /// worker ([`RunStage`]) the plan's directory and what the plan reads
@@ -3140,13 +3144,14 @@ impl<S: Session> Way for DevWay<'_, S> {
 
         // The worker first, and never by a write to the path a worker is
         // started from: a run in flight in the VM runs from the file there.
-        let guest_apply_path = if self.runs_as_root() {
+        let guest_apply_path = match self.logins_home() {
             // The steps the remote way takes for a login that is not root.
-            put_roots_worker(&mut self.session, self.worker, self.user, &self.tag).await?
-        } else {
-            let path = format!("/home/{}/lusid-apply", self.user);
-            put_worker_beside(&mut self.session, self.worker, &path, &self.tag).await?;
-            path
+            None => put_roots_worker(&mut self.session, self.worker, self.user, &self.tag).await?,
+            Some(home) => {
+                let path = home.join("lusid-apply").display().to_string();
+                put_worker_beside(&mut self.session, self.worker, &path, &self.tag).await?;
+                path
+            }
         };
         let stage = RunStage::of(&guest_apply_path, &self.tag);
         let guest_project = stage.project();
@@ -3205,13 +3210,18 @@ impl<S: Session> DevWay<'_, S> {
     /// in the VM. Any other worker runs as the VM's login, from that
     /// login's home.
     fn runs_as_root(&self) -> bool {
+        matches!(self.worker_is, DevWorker::Root)
+    }
+
+    /// The home of the VM's login where the worker runs as that login,
+    /// which is where it is put and where it stages: the home the entry
+    /// declares, as written, and `/home/<login>` of the image's own login.
+    /// `None` where the worker is root.
+    fn logins_home(&self) -> Option<PathBuf> {
         match self.worker_is {
-            DevWorker::Root => true,
-            // TODO(cc): a declared user who is not root is to be the VM's
-            // login, with the worker in the home the entry declares. Until
-            // a VM is made with that login, such a run is the image's
-            // login's, as one of an entry that declares no user is.
-            DevWorker::Declared(_) | DevWorker::ImagesLogin => false,
+            DevWorker::Root => None,
+            DevWorker::Declared(user) => Some(user.home.clone()),
+            DevWorker::ImagesLogin => Some(Path::new("/home").join(self.user)),
         }
     }
 
@@ -3286,7 +3296,9 @@ impl<S: Session> DevWay<'_, S> {
 
 /// Boot the machine's dev VM (idempotent - reuses the instance if it
 /// already exists) and attach the local TTY to a remote interactive shell
-/// via `Ssh::terminal`. No TUI, no apply - just a shell inside the guest.
+/// via `Ssh::terminal`. No TUI, no apply - just a shell inside the guest,
+/// as the VM's login: the user the entry declares where a run's worker is
+/// that user ([`DevWorker::login`]), and else the image's own.
 async fn ssh_dev(config: Config, machine_id: String) -> Result<(), AppError> {
     let MachineConfig {
         plan: _,
@@ -3303,6 +3315,7 @@ async fn ssh_dev(config: Config, machine_id: String) -> Result<(), AppError> {
         instance_id,
         machine: &machine,
         ports,
+        login: dev_worker(&machine).login(),
     };
     let vm = Vm::run(&mut ctx, options).await?;
 
@@ -4327,6 +4340,47 @@ mod tests {
         );
     }
 
+    /// The declared user of [`local_entry`] has a home that is not under
+    /// `/home`. The VM's login is that user, so the session's user is.
+    #[tokio::test]
+    async fn a_dev_run_of_an_entry_with_no_remote_and_a_declared_user_stages_in_the_declared_home_and_starts_its_worker_there_with_no_sudo()
+     {
+        const RUN: &str = "/srv/deploy/stage/runs/t";
+        let entry = local_entry(Some("deploy"));
+        let system = system_of(&entry.machine);
+        let session = clean_session(Some(0));
+        let steps = session.steps();
+
+        let job = Job {
+            system: check::declared_system(&entry.machine),
+            ..job()
+        };
+
+        let way = DevWay {
+            user: "deploy",
+            ..dev_way_of(session, job, &entry.machine, None)
+        };
+        run_within_budget(way, "apply web --dev").await.unwrap();
+
+        assert_eq!(
+            steps.taken(),
+            [
+                "run cloud-init status --wait".to_owned(),
+                r#"put "worker" at /srv/deploy/lusid-apply.t.new, mode 755"#.to_owned(),
+                "run mv -f /srv/deploy/lusid-apply.t.new /srv/deploy/lusid-apply".to_owned(),
+                "hold /srv/deploy/lusid-apply --hold-staged t".to_owned(),
+                format!("put the directory /project/plans at {RUN}/project/plans"),
+                format!(
+                    "start /srv/deploy/lusid-apply --root {RUN}/project \
+                     --plan {RUN}/project/plans/web.lusid --log info {system} --yes \
+                     --staged t --carry-on"
+                ),
+                "the worker ended".to_owned(),
+                "close".to_owned(),
+            ]
+        );
+    }
+
     /// A read and a cancel find a run's record in the state directory of
     /// the user the run's worker ran as, so each is started as the run
     /// was.
@@ -4408,13 +4462,13 @@ mod tests {
     async fn a_run_and_a_read_in_the_dev_vm_start_their_worker_as_who_the_machine_s_entry_gives() {
         let project = scratch_project(&[("plans/web.lusid", TOOLS_PLAN)]);
         let as_root = "start sudo -n /var/lib/lusid/lusid-apply ";
-        let as_the_login = "start /home/debian/lusid-apply ";
+        let as_the_image_s_login = "start /home/debian/lusid-apply ";
+        let as_the_declared_user = "start /srv/deploy/lusid-apply ";
         let entries = [
             (web_entry(None), as_root),
             (local_entry(Some("root")), as_root),
-            // A declared user who is not root is not the VM's login yet.
-            (local_entry(Some("deploy")), as_the_login),
-            (local_entry(None), as_the_login),
+            (local_entry(Some("deploy")), as_the_declared_user),
+            (local_entry(None), as_the_image_s_login),
         ];
 
         for (entry, start) in entries {

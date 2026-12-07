@@ -13,6 +13,7 @@ mod ovmf;
 use lusid_fs::{self as fs, FsError};
 use lusid_machine::{Machine, MachineVmOptions};
 use lusid_ssh::{SshKeypair, SshKeypairError};
+use lusid_system::User;
 use thiserror::Error;
 
 use crate::utils::get_free_tcp_port;
@@ -33,6 +34,8 @@ pub struct VmSetupOptions<'a> {
     pub instance_id: &'a str,
     pub machine: &'a Machine,
     pub ports: Vec<VmPort>,
+    /// The login the VM is made with, or `None` for the image's own.
+    pub login: Option<&'a User>,
 }
 
 #[derive(Error, Debug)]
@@ -72,6 +75,7 @@ pub async fn setup_instance(
         instance_id,
         machine,
         ports,
+        login,
     } = options;
 
     let source_image = get_image(ctx, machine).await?;
@@ -108,6 +112,7 @@ pub async fn setup_instance(
         instance_id,
         &machine.hostname,
         &ssh_keypair.public_key,
+        login,
     )
     .await?;
 
@@ -116,7 +121,9 @@ pub async fn setup_instance(
         dir: instance_dir,
         arch,
         linux,
-        user,
+        user: login.map_or(user, |login| login.name.clone()),
+        home: login.map(|login| login.home.clone()),
+        primary_group: login.map(|login| login.primary_group.clone()),
         ssh_port,
         memory_size,
         cpu_count,

@@ -12,7 +12,7 @@ use lusid_ctx::Context as BaseContext;
 use lusid_fs::{self as fs, FsError};
 use lusid_machine::Machine;
 use lusid_ssh::{SshKeypair, SshKeypairError};
-use lusid_system::{Arch, CpuCount, DiskSize, Linux, MemorySize};
+use lusid_system::{Arch, CpuCount, DiskSize, Linux, MemorySize, User};
 use nix::{
     sys::signal::{Signal, kill},
     unistd::Pid,
@@ -22,7 +22,7 @@ use std::io::ErrorKind;
 use std::num::ParseIntError;
 use std::time::Duration;
 use std::{
-    fmt::Display,
+    fmt::{self, Display},
     net::Ipv4Addr,
     path::{Path, PathBuf},
     str::FromStr,
@@ -33,15 +33,21 @@ use tokio::time::sleep;
 
 use crate::{
     context::{Context, ContextError},
+    image::{VmImageError, image_user},
     utils::is_tcp_port_open,
 };
 
 /// Inputs for [`Vm::run`]: which instance to (re)use, what [`Machine`] image
-/// to run, and any additional guest ports to forward beyond SSH.
+/// to run, any additional guest ports to forward beyond SSH, and who the
+/// VM's login is.
 pub struct VmOptions<'a> {
     pub instance_id: &'a str,
     pub machine: &'a Machine,
     pub ports: Vec<VmPort>,
+    /// The login the VM is made with, in the place of the image's own: its
+    /// name, its home and its primary group. `None` for the image's own
+    /// login. A VM that is there already is held to it ([`OtherLogin`]).
+    pub login: Option<&'a User>,
 }
 
 #[derive(Error, Debug)]
@@ -99,6 +105,101 @@ pub enum VmError {
 
     #[error("failed to kill pid")]
     KillPid(#[source] nix::errno::Errno),
+
+    /// The login of the machine's image could not be read, for the check
+    /// of a VM that is there against it.
+    #[error("failed to read the login of the machine's image: {0}")]
+    Image(#[from] VmImageError),
+
+    /// The VM that is there was made with another login than the one asked
+    /// for now. The refusal is the whole message.
+    #[error("{0}")]
+    OtherLogin(#[from] Box<OtherLogin>),
+}
+
+/// The refusal of a VM whose login is not the one asked for now. A VM's
+/// login is fixed when the VM is made, by its seed, so such a VM is made
+/// again or not used: no session is opened as the login it was made with.
+#[derive(Error, Debug, Clone, PartialEq, Eq)]
+pub struct OtherLogin {
+    /// The instance id of the VM.
+    pub id: String,
+    /// The VM's directory, which a person removes to have the VM made again.
+    pub dir: PathBuf,
+    /// The login the VM was made with.
+    pub kept: User,
+    /// The login asked for now.
+    pub given: User,
+    /// The process of the VM's QEMU where it runs, which a person ends
+    /// before the directory is removed.
+    pub qemu: Option<i32>,
+}
+
+impl Display for OtherLogin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            id,
+            dir,
+            kept,
+            given,
+            qemu,
+        } = self;
+        let user = |user: &User| {
+            format!(
+                "`{}` (home `{}`, primary group `{}`)",
+                user.name,
+                user.home.display(),
+                user.primary_group
+            )
+        };
+        write!(
+            f,
+            "the VM `{id}` was made with the login {}, and its machine's entry now gives {}: \
+             a VM's login is fixed when the VM is made, and no session was opened. \
+             To have the VM made again, with its disk lost: ",
+            user(kept),
+            user(given),
+        )?;
+        match qemu {
+            Some(pid) => write!(
+                f,
+                "stop it with `kill {pid}`, its QEMU process, then remove its directory, {}",
+                dir.display()
+            )?,
+            None => write!(
+                f,
+                "remove its directory, {}, the VM being stopped",
+                dir.display()
+            )?,
+        }
+        write!(
+            f,
+            ", and run this again. No command of lusid stops or removes a VM"
+        )
+    }
+}
+
+/// The login an image makes for itself, by the name `images.toml` gives
+/// it: the home is `/home/<name>` and the primary group is named as the
+/// user is. cloud-init makes its default user with both where the image's
+/// configuration names neither, and no image of `images.toml` names one.
+///
+/// Note(cc): the group rests on `USERGROUPS_ENAB` in the image's
+/// `login.defs`, which was read in neither image. It bears on one case: a
+/// VM kept with a name alone whose entry declares the image's login by
+/// its name. The trigger to close it: a look inside a booted image.
+fn images_login(name: &str) -> User {
+    User {
+        name: name.to_owned(),
+        home: Path::new("/home").join(name),
+        primary_group: name.to_owned(),
+    }
+}
+
+/// The login a caller asks a VM to have: the one it names, or the image's
+/// own, whose name is `image_user`.
+fn asked_login(login: Option<&User>, image_user: &str) -> User {
+    login.cloned().unwrap_or_else(|| images_login(image_user))
 }
 
 /// A configured (and usually running) VM instance. Serialized to
@@ -110,8 +211,17 @@ pub struct Vm {
     pub dir: PathBuf,
     pub arch: Arch,
     pub linux: Linux,
-    /// Default SSH login user (e.g. `debian`); image-dependent.
+    /// The name of the VM's login, whom a session is opened as: the image's
+    /// own (e.g. `debian`), or the one the caller gave when the VM was made.
     pub user: String,
+    /// The home of a login the caller gave. `None` where the login is the
+    /// image's own, as in the state of a VM made before a caller could give
+    /// one. [`Vm::login`] reads either.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home: Option<PathBuf>,
+    /// The primary group of a login the caller gave, `None` as `home` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_group: Option<String>,
     /// Host-side TCP port forwarded to the guest's port 22. Chosen once at
     /// setup time via [`get_free_tcp_port`](crate::utils::get_free_tcp_port)
     /// and persisted so reruns stay reachable at the same address.
@@ -142,6 +252,9 @@ impl Vm {
     /// it is removed and the VM made again. One start of an instance runs at
     /// a time, across processes, under a lock on a file of the instance's;
     /// another waits its turn, and then finds the VM the first one made.
+    ///
+    /// A VM that is there with another login than `options.login` asks for
+    /// is refused ([`OtherLogin`]) before it is started or reached.
     pub async fn run(ctx: &mut BaseContext, options: VmOptions<'_>) -> Result<Vm, VmError> {
         let mut ctx = Context::create(ctx)?;
 
@@ -149,18 +262,33 @@ impl Vm {
             instance_id,
             machine,
             ports,
+            login,
         } = options;
 
         let _lock = StartLock::take(&ctx.paths().instance_lock(instance_id)).await?;
 
         let instance_dir = ctx.paths().instance_dir(instance_id);
         let instance = match Vm::load_or_clear(&instance_dir).await? {
-            Some(instance) => instance,
+            Some(instance) => {
+                let given = asked_login(login, &image_user(machine).await?);
+                if instance.has_another_login_than(&given) {
+                    return Err(Box::new(OtherLogin {
+                        id: instance.id.clone(),
+                        dir: instance.dir.clone(),
+                        kept: instance.login(),
+                        given,
+                        qemu: instance.qemu_pid().await?.map(Pid::as_raw),
+                    })
+                    .into());
+                }
+                instance
+            }
             None => {
                 let setup_options = VmSetupOptions {
                     instance_id,
                     machine,
                     ports,
+                    login,
                 };
                 let inst = Vm::setup(&mut ctx, setup_options).await?;
                 inst.save().await?;
@@ -185,6 +313,24 @@ impl Vm {
 
     fn paths(&self) -> VmPaths<'_> {
         VmPaths::new(&self.dir)
+    }
+
+    /// The login this VM was made with: its name, its home and its primary
+    /// group. A VM kept with a name alone was made with an image's own
+    /// login, and is read as that login is ([`images_login`]).
+    pub fn login(&self) -> User {
+        let image = images_login(&self.user);
+        User {
+            name: image.name,
+            home: self.home.clone().unwrap_or(image.home),
+            primary_group: self.primary_group.clone().unwrap_or(image.primary_group),
+        }
+    }
+
+    /// Whether this VM was made with another login than `given`: another
+    /// name, another home or another primary group.
+    fn has_another_login_than(&self, given: &User) -> bool {
+        self.login() != *given
     }
 
     async fn setup(ctx: &mut Context, options: VmSetupOptions<'_>) -> Result<Self, VmError> {
@@ -286,17 +432,25 @@ impl Vm {
     /// disk absorbs the damage), but worth revisiting if guests ever carry
     /// state worth flushing.
     pub async fn stop(&self) -> Result<(), VmError> {
+        if let Some(pid) = self.qemu_pid().await? {
+            kill(pid, Some(Signal::SIGKILL)).map_err(VmError::KillPid)?;
+        }
+        Ok(())
+    }
+
+    /// The process of this instance's QEMU, as `qemu.pid` names it, or
+    /// `None` where no QEMU of the instance runs: the pid a dead one left
+    /// may be another process's by now.
+    async fn qemu_pid(&self) -> Result<Option<Pid>, VmError> {
         if !self.is_qemu_running().await? {
-            return Ok(());
+            return Ok(None);
         }
         let pid_str = fs::read_file_to_string(&self.paths().qemu_pid_path())
             .await
             .map_err(VmError::ReadPid)?;
         // QEMU ends the number with a newline.
         let pid_int: i32 = FromStr::from_str(pid_str.trim()).map_err(VmError::ParsePid)?;
-        let pid = Pid::from_raw(pid_int);
-        kill(pid, Some(Signal::SIGKILL)).map_err(VmError::KillPid)?;
-        Ok(())
+        Ok(Some(Pid::from_raw(pid_int)))
     }
 
     /// Load (or create on first call) the instance's ed25519 SSH keypair from
@@ -354,6 +508,8 @@ mod tests {
             arch: Arch::X86_64,
             linux: Linux::Debian { version: 13 },
             user: "debian".to_owned(),
+            home: None,
+            primary_group: None,
             ssh_port: 2222,
             memory_size: None,
             cpu_count: None,
@@ -363,6 +519,116 @@ mod tests {
             kvm: None,
             ready_check: None,
         }
+    }
+
+    fn user(name: &str, home: &str, primary_group: &str) -> User {
+        User {
+            name: name.to_owned(),
+            home: PathBuf::from(home),
+            primary_group: primary_group.to_owned(),
+        }
+    }
+
+    /// A VM made with `login` in the place of the image's own.
+    fn vm_made_with(login: &User) -> Vm {
+        Vm {
+            user: login.name.clone(),
+            home: Some(login.home.clone()),
+            primary_group: Some(login.primary_group.clone()),
+            ..vm_in(Path::new("/data/vm/instances/desk"))
+        }
+    }
+
+    #[test]
+    fn a_vm_kept_under_one_login_whose_entry_now_gives_another_name_another_home_or_another_primary_group_has_another_login()
+     {
+        let kept = user("mikey", "/srv/people/mikey", "staff");
+        let vm = vm_made_with(&kept);
+
+        assert!(!vm.has_another_login_than(&asked_login(Some(&kept), "debian")));
+        for given in [
+            user("deploy", "/srv/people/mikey", "staff"),
+            user("mikey", "/home/mikey", "staff"),
+            user("mikey", "/srv/people/mikey", "mikey"),
+        ] {
+            assert!(
+                vm.has_another_login_than(&asked_login(Some(&given), "debian")),
+                "{given:?}"
+            );
+        }
+        // An entry that declares no user any more gives the image's login.
+        assert!(vm.has_another_login_than(&asked_login(None, "debian")));
+    }
+
+    /// The state of a VM made before a caller could give a login holds a
+    /// name and neither a home nor a group.
+    #[test]
+    fn a_vm_kept_with_a_name_alone_whose_entry_gives_the_image_s_login_has_no_other_login() {
+        let state = serde_json::to_value(vm_in(Path::new("/data/vm/instances/machine")))
+            .expect("the state");
+        assert_eq!(state.get("home"), None, "{state}");
+        assert_eq!(state.get("primary_group"), None, "{state}");
+        let vm: Vm = serde_json::from_value(state).expect("a VM of a state with a name alone");
+
+        assert!(!vm.has_another_login_than(&asked_login(None, "debian")));
+    }
+
+    /// An entry may declare the image's login by its name, as `arch` with
+    /// the home `/home/arch`. A VM kept with a name alone is that login
+    /// where the home and the group are the image's own too, and no other.
+    #[test]
+    fn a_vm_kept_with_a_name_alone_whose_entry_declares_the_image_s_login_by_name_home_and_group_has_no_other_login()
+     {
+        let vm = vm_in(Path::new("/data/vm/instances/machine"));
+
+        let declared = user("debian", "/home/debian", "debian");
+        assert!(!vm.has_another_login_than(&asked_login(Some(&declared), "debian")));
+        for given in [
+            user("debian", "/srv/debian", "debian"),
+            user("debian", "/home/debian", "users"),
+        ] {
+            assert!(
+                vm.has_another_login_than(&asked_login(Some(&given), "debian")),
+                "{given:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_refusal_of_a_vm_with_another_login_names_the_vm_both_users_how_the_vm_is_stopped_and_the_vm_s_directory()
+     {
+        let refusal = OtherLogin {
+            id: "desk".to_owned(),
+            dir: PathBuf::from("/data/vm/instances/desk"),
+            kept: user("debian", "/home/debian", "debian"),
+            given: user("mikey", "/srv/people/mikey", "staff"),
+            qemu: Some(4242),
+        };
+
+        assert_eq!(
+            refusal.to_string(),
+            "the VM `desk` was made with the login `debian` (home `/home/debian`, primary group \
+             `debian`), and its machine's entry now gives `mikey` (home `/srv/people/mikey`, \
+             primary group `staff`): a VM's login is fixed when the VM is made, and no session \
+             was opened. To have the VM made again, with its disk lost: stop it with \
+             `kill 4242`, its QEMU process, then remove its directory, \
+             /data/vm/instances/desk, and run this again. No command of lusid stops or removes \
+             a VM"
+        );
+
+        let stopped = OtherLogin {
+            qemu: None,
+            ..refusal
+        };
+        assert_eq!(
+            stopped.to_string(),
+            "the VM `desk` was made with the login `debian` (home `/home/debian`, primary group \
+             `debian`), and its machine's entry now gives `mikey` (home `/srv/people/mikey`, \
+             primary group `staff`): a VM's login is fixed when the VM is made, and no session \
+             was opened. To have the VM made again, with its disk lost: remove its directory, \
+             /data/vm/instances/desk, the VM being stopped, and run this again. No command of \
+             lusid stops or removes a VM"
+        );
     }
 
     /// What a setup leaves when it is cut after the overlay and before the

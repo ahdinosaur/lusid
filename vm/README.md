@@ -11,7 +11,8 @@ reachable over SSH at `127.0.0.1:<ssh_port>`. Behind that single call:
 2. **Setup** ([`instance/setup/`](src/instance/setup)) - create `overlay.qcow2`
    backed by the cached image, copy OVMF UEFI vars into a per-VM qcow2,
    mint an ed25519 SSH keypair, and produce a cloud-init seed ISO that
-   injects the hostname, the public key, and `openssh` at first boot.
+   injects the hostname, the public key, and `openssh` at first boot, and
+   the login where the caller gives one ("The login").
 3. **Save** - serialize [`Vm`] to `<instance_dir>/state.json` so future calls
    with the same `instance_id` skip setup. It is written last, and whole or
    not at all where the process is cut, and it alone says the setup ended.
@@ -28,6 +29,16 @@ reachable over SSH at `127.0.0.1:<ssh_port>`. Behind that single call:
 [`Vm::stop`] kills qemu via `SIGKILL` on the pid in `qemu.pid`, and does
 nothing where no QEMU of the instance runs; [`Vm::remove`] deletes the whole
 instance directory.
+
+## The login
+
+A VM's login is the user a session is opened as. The caller picks it with `VmOptions::login`.
+
+- **`None` is the image's own login**, the `user` of the image's row in [`images.toml`](images.toml). The seed says nothing of a user, and cloud-init makes the image's default one and gives it the key.
+- **A login the caller gives** is a name, a home and a primary group. The seed names it under cloud-init's `user` key, with a `sudo` rule that asks nothing, and lists the group under `groups`. `user` overrides the image's default user key by key, so the login keeps the shell, the locked password and the other groups the image gives its own, and the image's own login is not made. The key at the top level goes to the default user, so to this one. `user_data` in [`instance/setup/cloud_init.rs`](src/instance/setup/cloud_init.rs) is the seed's text, a pure function.
+- **The login is fixed when the VM is made**: the seed is read at the first boot. `state.json` keeps the name, and the home and the group of a login the caller gave. A VM kept with a name alone was made with an image's own login, and is read as `<name>`, `/home/<name>` and the group `<name>`.
+- **[`Vm::run`] refuses a VM kept with another login** than the one it is handed, by the name, the home or the primary group, before it starts or reaches the VM (`OtherLogin`). The refusal names the VM, both logins, the `kill` that ends its QEMU where it runs, and the directory to remove. It never remakes a VM unasked, since the disk goes with it.
+- **A home that is in the image already is left whose it was.** `useradd` makes a home that is not there, with its parents, and does not take over one that is.
 
 ## What a start reads of an instance
 

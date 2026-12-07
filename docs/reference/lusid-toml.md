@@ -113,7 +113,7 @@ The user a plan reads as [`system.user`](./system.md), in a [`lusid check`](./cl
 - All three are required, and nothing is filled in: no machine is read to find a home or a group from a name. A key that is none of the three is refused.
 - An entry with no `user` gives a plan no `system.user`, and a plan that reads it has a mistake at the read, in a check and in a run. A plan that reads no user needs none declared.
 - It is no login. [`remote.user`](#remote) is the user SSH connects as, and no plan reads that one.
-- The worker reads it and does not act as it. An operation runs as the user the worker runs as: whoever runs lusid for an entry with no `remote`, and root for one reached over SSH. Under [`--dev`](./cli.md#--dev) it is root for an entry with a `remote`, and for one with none whose `user` is root, and else the VM's login. What an item makes with no owner named is that user's. Declare the user the plan is written for.
+- The worker reads it and does not act as it. An operation runs as the user the worker runs as: whoever runs lusid for an entry with no `remote`, and root for one reached over SSH. Under [`--dev`](./cli.md#--dev) it is root for an entry with a `remote`. For one with none it is this `user`, whom the dev VM is made with as its login where it is not root, and the user of the cloud image where none is declared. A change of the name, the home or the primary group has the VM made with the old one refused until it is removed. What an item makes with no owner named is that user's. Declare the user the plan is written for.
 
 ### `remote`
 

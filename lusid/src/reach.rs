@@ -93,15 +93,24 @@ pub(crate) enum DevWorker<'a> {
     Root,
 
     /// The user the entry declares, as on the machine itself, where the
-    /// entry is written for whoever runs `lusid`.
-    ///
-    /// TODO(cc): the dev way does not run as this user yet. It runs such
-    /// an entry as the image's login, until a VM is made with the
-    /// declared user as its login.
+    /// entry is written for whoever runs `lusid`. The VM is made with
+    /// this user as its login, and the image's own login is not made.
     Declared(&'a User),
 
     /// The image's login: the entry says nothing of who runs there.
     ImagesLogin,
+}
+
+impl<'a> DevWorker<'a> {
+    /// The login the machine's dev VM is made with for this worker: the
+    /// declared user where the worker is that user, and `None`, the
+    /// image's own login, for every other.
+    pub(crate) fn login(self) -> Option<&'a User> {
+        match self {
+            DevWorker::Declared(user) => Some(user),
+            DevWorker::Root | DevWorker::ImagesLogin => None,
+        }
+    }
 }
 
 /// Who the worker of a run in the dev VM of `machine` is, a pure function
@@ -1152,6 +1161,29 @@ os = {{ type = "linux", linux = "debian", debian = 13 }}
         );
         // An entry that says neither leaves the image's login.
         assert_eq!(dev_worker(&with(false, None)), DevWorker::ImagesLogin);
+    }
+
+    /// `None` is the image's own login, of which the VM's seed says
+    /// nothing.
+    #[test]
+    fn the_dev_vm_of_an_entry_with_no_remote_and_a_declared_user_is_made_with_that_user_as_its_login_and_every_other_with_the_image_s()
+     {
+        let with = |remote: bool, user: Option<&str>| Machine {
+            user: user.map(declared),
+            ..entry("web-a", remote)
+        };
+        let login = |machine: &Machine| dev_worker(machine).login().cloned();
+
+        assert_eq!(
+            login(&with(false, Some("deploy"))),
+            Some(declared("deploy"))
+        );
+        // An entry with no declared user, and one with a `remote`.
+        assert_eq!(login(&with(false, None)), None);
+        assert_eq!(login(&with(true, None)), None);
+        assert_eq!(login(&with(true, Some("deploy"))), None);
+        // Root is no login: the image's starts the worker under `sudo`.
+        assert_eq!(login(&with(false, Some("root"))), None);
     }
 
     #[test]

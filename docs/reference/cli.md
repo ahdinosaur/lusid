@@ -245,9 +245,13 @@ The worker in the VM is who the entry's own way would have it be, so that what p
 | --- | --- |
 | Has a [`remote`](./lusid-toml.md#remote) | Root, as [over SSH](#over-ssh), whatever [`user`](./lusid-toml.md#user) it declares. |
 | Has no `remote`, and declares the `user` root | Root. |
-| Any other | The VM's login, the user of the cloud image. |
+| Has no `remote`, and declares another `user` | That user, as on the machine itself. |
+| Has no `remote` and no `user` | The user of the cloud image: `debian` or `arch`. |
 
-- lusid logs in to the VM as the image's user, by every row. Where the worker is root, lusid starts it under `sudo -n`, as it does over SSH for an SSH user who is not root, puts it at `/var/lib/lusid/lusid-apply`, and stages under `/var/lib/lusid/stage`.
+- **Where the worker is root**, lusid logs in to the VM as the image's user and starts the worker under `sudo -n`, as it does over SSH for an SSH user who is not root. It puts the worker at `/var/lib/lusid/lusid-apply`, and stages under `/var/lib/lusid/stage`. The VM holds no user the entry declares.
+- **Where the worker is the declared user**, the VM is made with that user as its login: the name, the home and the primary group as the entry writes them, the VM's own key, and a `sudo` that asks nothing. The image's own user is not made. lusid logs in as the declared user, puts the worker in the declared home and stages there. What a run makes with no owner named is that user's, as on the machine.
+- **A VM's login is fixed when the VM is made.** Where a machine's VM was made with another login than its entry gives now, by the name, the home or the primary group, lusid refuses it before it reaches it, and opens no session as the old login. The error names the VM, both users and the VM's directory. No command of lusid stops or removes a VM: end its QEMU process where it runs, with the `kill` the error gives, then remove the directory, and the next `--dev` makes the VM again. What its disk holds goes with it.
+  - A VM that an earlier lusid made has the image's user as its login. So it is refused once where its entry has no `remote` and declares a user who is not root. One entry keeps such a VM: the one that declares the image's own user as it is, by its name, the home `/home/<name>` and the primary group `<name>`.
 - [`runs <machine> --dev`](#runs-machine), with `--cancel` and without, starts its worker as the run's was, so it reads the records that run kept.
 - An item with no `sudo` that writes where only root can passes in such a rehearsal as it passes over SSH.
 - A VM that an earlier lusid ran such an entry in keeps those runs' records in the home of its login, where `runs <machine> --dev` no longer reads. Nothing removes them, and a person may.
@@ -460,7 +464,7 @@ lusid --config ./lusid.toml ssh my-server --dev
 The machine is reached as its entry says, as for [`preview` and `apply`](#preview-machine-and-apply-machine):
 
 - An entry with a `remote` is reached [over SSH](#over-ssh).
-- With `--dev` the shell is in the machine's dev VM, for an entry of either kind. The VM is made, booted and left running as under [`--dev`](#--dev).
+- With `--dev` the shell is in the machine's dev VM, for an entry of either kind. The VM is made, booted and left running as under [`--dev`](#--dev). The shell is the VM's login's: the entry's `user` where it has no `remote` and declares one who is not root, and else the user of the cloud image. A VM made with another login is [refused](#--dev) as a run refuses it.
 - An entry with no `remote` is this machine, and lusid opens no shell on it: it exits `1`, and the error says to use `--dev` for a shell in the dev VM. One whose `hostname` is not this machine's is refused as `apply` refuses it.
 
 ## `preview`

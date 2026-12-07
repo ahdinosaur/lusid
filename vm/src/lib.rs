@@ -10,7 +10,8 @@
 //! 1. **Setup** (first run only) - download + hash-validate the guest image
 //!    ([`image`]), build a qcow2 overlay on top of it, convert OVMF UEFI vars to
 //!    qcow2, mint an ed25519 SSH keypair, and produce a cloud-init ISO seeding
-//!    hostname + authorized key + `openssh` package.
+//!    hostname + authorized key + `openssh` package, and the login where the
+//!    caller gives one in the place of the image's own.
 //! 2. **Save** - serialize [`Vm`] to `<instance_dir>/state.json`, written
 //!    last, and whole or not at all where the process is cut. That file
 //!    alone says the setup ended.
@@ -25,7 +26,9 @@
 //!    and nothing where no QEMU of the instance runs.
 //!
 //! Subsequent runs with the same `instance_id` skip setup and only re-`start`
-//! if qemu isn't already running.
+//! if qemu isn't already running. A VM that was made with another login than
+//! the caller asks for now is refused ([`OtherLogin`]): the login is fixed
+//! when the VM is made.
 //!
 //! ## What a start reads of an instance
 //!
@@ -55,4 +58,4 @@ mod paths;
 mod qemu;
 mod utils;
 
-pub use instance::{Vm, VmError, VmOptions};
+pub use instance::{OtherLogin, Vm, VmError, VmOptions};

@@ -40,6 +40,10 @@ pub enum VmImageError {
 
     #[error(transparent)]
     Fs(#[from] FsError),
+
+    /// `images.toml` lists no image for the machine's architecture and OS.
+    #[error("lusid has no VM image for a machine of the architecture {arch} and the OS {os}")]
+    NoImage { arch: Arch, os: Os },
 }
 
 pub async fn get_images_list() -> Result<VmImagesList, VmImageError> {
@@ -90,14 +94,6 @@ impl VmImage {
 pub async fn get_image(ctx: &mut Context, machine: &Machine) -> Result<VmImage, VmImageError> {
     let image_index = find_image_index_for_machine(machine).await?;
 
-    // TODO(cc): turn this into a proper `VmImageError::NoMatchingImage { arch,
-    // os }` variant. As-is, an unsupported (arch, os) pair from user config
-    // crashes the process with a generic panic message that doesn't even name
-    // the offending machine.
-    let Some(image_index) = image_index else {
-        panic!("Unable to find matching image for machine");
-    };
-
     info!("image: {:?}", image_index);
 
     info!("fetching...");
@@ -111,14 +107,21 @@ pub async fn get_image(ctx: &mut Context, machine: &Machine) -> Result<VmImage, 
     Ok(image)
 }
 
-async fn find_image_index_for_machine(
-    machine: &Machine,
-) -> Result<Option<VmImageIndex>, VmImageError> {
+/// The name of the login the image of `machine` makes for itself, read from
+/// `images.toml` alone: nothing is fetched.
+pub async fn image_user(machine: &Machine) -> Result<String, VmImageError> {
+    Ok(find_image_index_for_machine(machine).await?.user)
+}
+
+async fn find_image_index_for_machine(machine: &Machine) -> Result<VmImageIndex, VmImageError> {
     let images_list = get_images_list().await?;
-    let image_index = images_list
+    images_list
         .into_values()
-        .find(|image_index| image_index.os == machine.os && image_index.arch == machine.arch);
-    Ok(image_index)
+        .find(|image_index| image_index.os == machine.os && image_index.arch == machine.arch)
+        .ok_or_else(|| VmImageError::NoImage {
+            arch: machine.arch,
+            os: machine.os.clone(),
+        })
 }
 
 async fn fetch_image(ctx: &mut Context, image_index: &VmImageIndex) -> Result<(), VmImageError> {

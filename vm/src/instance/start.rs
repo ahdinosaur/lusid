@@ -37,6 +37,8 @@ pub(super) async fn instance_start(
         arch,
         linux: _,
         user: _,
+        home: _,
+        primary_group: _,
         ssh_port,
         memory_size,
         cpu_count,
