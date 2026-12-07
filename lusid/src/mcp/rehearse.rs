@@ -493,6 +493,7 @@ setup: (params, system) =>
             reading: false,
             one_run: Mutex::new(()),
             previewed: std::sync::Mutex::default(),
+            cancels: std::sync::Mutex::default(),
             one_boot: Arc::default(),
             rehearsals: Rehearsals::of(vms, wait),
         };

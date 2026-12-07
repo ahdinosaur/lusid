@@ -23,6 +23,7 @@ use thiserror::Error;
 
 use lusid_apply_stdio::{Answer, ChangeSet};
 
+use super::ask::Asks;
 use super::bound;
 use crate::tui::{counts_in_words, kind_of_change};
 
@@ -103,9 +104,10 @@ pub enum NotYes {
     #[error("the ask was dismissed with no answer")]
     Canceled,
 
-    /// The form was submitted without its one field set.
-    #[error("the form was submitted without `{APPLY}` set to true")]
-    NotTicked,
+    /// The form was submitted without its one field, which this names,
+    /// set.
+    #[error("the form was submitted without `{0}` set to true")]
+    NotTicked(&'static str),
 }
 
 /// A machine, or its dev VM, in the words of a refusal.
@@ -141,7 +143,7 @@ struct Ask {
 #[derive(Debug, Default)]
 pub struct Previewed {
     by_target: BTreeMap<(String, bool), ChangeSet>,
-    asks: BTreeMap<String, Ask>,
+    asks: Asks<Ask>,
 }
 
 impl Previewed {
@@ -174,7 +176,7 @@ impl Previewed {
             dev,
             reached,
         };
-        self.asks.insert(state, ask);
+        self.asks.open(state, ask);
         self.named(machine, dev, digest)
     }
 
@@ -199,7 +201,7 @@ impl Previewed {
             machine: machine.to_owned(),
             dev,
         };
-        let ask = self.asks.remove(state).ok_or_else(no_such_ask)?;
+        let ask = self.asks.close(state).ok_or_else(no_such_ask)?;
         if (ask.machine.as_str(), ask.dev) != (machine, dev) {
             return Err(no_such_ask());
         }
@@ -215,7 +217,7 @@ impl Previewed {
     /// Close the ask that is open for `machine`, where one is.
     fn close_the_ask_of(&mut self, machine: &str, dev: bool) {
         self.asks
-            .retain(|_, ask| (ask.machine.as_str(), ask.dev) != (machine, dev));
+            .close_each(|ask| (ask.machine.as_str(), ask.dev) == (machine, dev));
     }
 
     /// The change set kept for `machine`, where it is the one `digest`
@@ -341,10 +343,10 @@ pub fn asking(
     Ok(lines.join("\n"))
 }
 
-/// Whether a retry's `responses` hold a yes to the ask: the form under
-/// [`ASK`] was accepted with [`APPLY`] set to true. Anything else is no
-/// yes, and says which.
-pub fn said_yes(responses: Option<&InputResponses>) -> Result<(), NotYes> {
+/// Whether a retry's `responses` hold a yes to an ask whose form has the
+/// one field `field`, as [`APPLY`]: the form under [`ASK`] was accepted
+/// with that field set to true. Anything else is no yes, and says which.
+pub fn said_yes(responses: Option<&InputResponses>, field: &'static str) -> Result<(), NotYes> {
     let answer = responses
         .and_then(|responses| responses.get(ASK))
         .ok_or(NotYes::NoAnswer)?;
@@ -360,10 +362,10 @@ pub fn said_yes(responses: Option<&InputResponses>) -> Result<(), NotYes> {
     let ticked = answer
         .content
         .as_ref()
-        .and_then(|content| content.get(APPLY));
+        .and_then(|content| content.get(field));
     match ticked {
         Some(Value::Bool(true)) => Ok(()),
-        _ => Err(NotYes::NotTicked),
+        _ => Err(NotYes::NotTicked(field)),
     }
 }
 
@@ -516,7 +518,7 @@ mod tests {
     #[test]
     fn only_an_accepted_form_with_apply_set_to_true_is_a_yes() {
         let yes = responses(json!({ "action": "accept", "content": { "apply": true } }));
-        assert_eq!(said_yes(Some(&yes)), Ok(()));
+        assert_eq!(said_yes(Some(&yes), APPLY), Ok(()));
 
         let cases = [
             (None, NotYes::NoAnswer),
@@ -541,23 +543,32 @@ mod tests {
                 Some(responses(
                     json!({ "action": "accept", "content": { "apply": false } }),
                 )),
-                NotYes::NotTicked,
+                NotYes::NotTicked(APPLY),
             ),
             (
                 Some(responses(json!({ "action": "accept" }))),
-                NotYes::NotTicked,
+                NotYes::NotTicked(APPLY),
             ),
             (
                 Some(responses(
                     json!({ "action": "accept", "content": { "apply": "true" } }),
                 )),
-                NotYes::NotTicked,
+                NotYes::NotTicked(APPLY),
             ),
         ];
         for (responses, expected) in cases {
-            assert_eq!(said_yes(responses.as_ref()), Err(expected), "{responses:?}");
+            assert_eq!(
+                said_yes(responses.as_ref(), APPLY),
+                Err(expected),
+                "{responses:?}"
+            );
         }
-        let unread = said_yes(Some(&responses(json!("yes"))));
+        let unread = said_yes(Some(&responses(json!("yes"))), APPLY);
+        // A yes to another ask's field is none to this one's.
+        assert_eq!(
+            said_yes(Some(&yes), "cancel"),
+            Err(NotYes::NotTicked("cancel"))
+        );
         assert!(matches!(unread, Err(NotYes::Unread(_))), "{unread:?}");
     }
 

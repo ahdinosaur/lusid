@@ -112,7 +112,7 @@ fn new_file_text(project: &ScratchProject, contents: &str) -> String {
 /// A plan of two epochs: the directory at the scratch target, then the
 /// directory `child` in it, which requires the first. A change to the
 /// child fires a handler, which makes the file `fired` in the first.
-fn two_epochs_plan(project: &ScratchProject) -> String {
+pub(crate) fn two_epochs_plan(project: &ScratchProject) -> String {
     format!(
         r#"name: "scratch"
 version: "0.1.0"
@@ -235,11 +235,13 @@ fn a_client_lists_the_tools_and_each_that_returns_a_list_says_what_the_list_is_b
         names,
         [
             "change_set_apply",
+            "dev_run_cancel",
             "machines_list",
             "plan_preview",
             "plan_rehearse",
             "plan_tree",
             "resource_types",
+            "run_cancel",
             "run_events",
             "runs_list"
         ],
@@ -254,8 +256,15 @@ fn a_client_lists_the_tools_and_each_that_returns_a_list_says_what_the_list_is_b
             tool.name
         );
     }
-    // Each tool that starts an apply returns a run's name, and no list.
-    let lists = |tool: &&Tool| !["change_set_apply", "plan_rehearse"].contains(&&*tool.name);
+    // Each tool that starts an apply returns a run's name, and each that
+    // cancels a run how the run stands: neither returns a list.
+    let no_list = [
+        "change_set_apply",
+        "plan_rehearse",
+        "run_cancel",
+        "dev_run_cancel",
+    ];
+    let lists = |tool: &&Tool| !no_list.contains(&&*tool.name);
     for tool in tools.iter().filter(lists) {
         let description = tool.description.as_deref().unwrap_or_default();
         assert!(
@@ -282,7 +291,7 @@ fn a_client_that_opens_with_initialize_is_served_too() {
     );
 
     assert_eq!(run.code, Some(0), "{run}");
-    assert_eq!(tools.len(), 8, "{run}");
+    assert_eq!(tools.len(), 10, "{run}");
     assert_eq!(value(&result)["machines"][0]["id"], "scratch", "{run}");
 }
 
@@ -737,7 +746,7 @@ fn each_tool_that_reaches_a_machine_says_what_that_does_each_way() {
 }
 
 /// The name of a run that no machine here keeps a record of.
-const NO_SUCH_RUN: &str = "20261206-023643-123-apply";
+pub(crate) const NO_SUCH_RUN: &str = "20261206-023643-123-apply";
 
 /// Each tool that reaches a machine takes the machine and `dev`, the name
 /// of the verbs' flag for the dev VM, and beside them only what is its

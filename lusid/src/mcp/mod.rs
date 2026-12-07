@@ -1,6 +1,6 @@
 //! `lusid mcp`: a Model Context Protocol server over stdin and stdout, for
 //! an agent to read a project through, to apply one approved change set,
-//! and to rehearse a plan in a machine's dev VM.
+//! to rehearse a plan in a machine's dev VM, and to cancel a run.
 //!
 //! Stdout carries the protocol and nothing else, so nothing here prints:
 //! the log goes to stderr, as for every command.
@@ -22,13 +22,18 @@
 //! one that needs approval, and that reader writes a no to an epoch that
 //! asks all the same. So no reading tool can apply one.
 //!
-//! Two tools write. `change_set_apply` applies the change set the
+//! Four tools write, two that apply and two that cancel a run.
+//! `change_set_apply` applies the change set the
 //! session's own preview gave, through [`Server::start_apply`], and only
 //! after a person said yes to an ask of the server's own ([`apply`]).
 //! `plan_rehearse` applies a plan in the machine's dev VM, with nobody
 //! asked, and is handed no way in to the machine itself ([`rehearse`]).
 //! The run each starts is its worker's: the tool returns the run's name
 //! once the run has said it, and the run goes on with nobody watching.
+//! `run_cancel` tells a run on a machine to stop, after a person said yes
+//! to an ask of the server's own, and `dev_run_cancel` one in a machine's
+//! dev VM, with nobody asked ([`cancel`]). Both go through
+//! [`Server::tell_to_stop`], which holds each to [`cancel::asks`].
 //!
 //! A tool that reads what a machine has run starts the worker in its
 //! reading mode, through [`Server::read`]: the listing of the machine's
@@ -37,7 +42,9 @@
 //! what an operation printed.
 
 mod apply;
+mod ask;
 mod bound;
+mod cancel;
 mod rehearse;
 mod runs;
 
@@ -73,7 +80,7 @@ use tokio::task::JoinHandle;
 use lusid_apply::Read;
 use lusid_apply_stdio::{
     Answer, AppUpdate, AtomAnswer, ChangeSet, FiredHandler, ListedRun, RunEnding, RunError,
-    RunErrorKind, RunName, RunStart, Runs,
+    RunErrorKind, RunName, RunNameError, RunStart, Runs,
 };
 use lusid_machine::Remote;
 use lusid_plan::{
@@ -88,7 +95,7 @@ use crate::config::{Config, ConfigError};
 use crate::leave;
 use crate::reach::{Approval, Mode, WayIn};
 use crate::tui::{kind_word, placed};
-use crate::{AppError, Renderer, cmd_run, is_no_record, runs_listing, way_in_to};
+use crate::{AppError, Renderer, cancel_run, cmd_run, is_no_record, runs_listing, way_in_to};
 
 /// Why `lusid mcp` ended, where it was not its client closing stdin.
 #[derive(Error, Debug)]
@@ -133,6 +140,7 @@ pub async fn serve(
         reading,
         one_run: Mutex::new(()),
         previewed: std::sync::Mutex::default(),
+        cancels: std::sync::Mutex::default(),
         one_boot: Arc::default(),
         rehearsals: Rehearsals::of(rehearse::Qemu, rehearse::BOOT_WAIT),
     };
@@ -195,6 +203,9 @@ struct Server<V: DevVms> {
     /// open for each: what `change_set_apply` may apply, and nothing else.
     /// Held for the length of a look and never across an await.
     previewed: std::sync::Mutex<apply::Previewed>,
+
+    /// The asks `run_cancel` has open. Held as `previewed` is.
+    cancels: std::sync::Mutex<cancel::Cancels>,
 
     /// Held while something of the session may boot a dev VM: by a boot
     /// the rehearsal tool started, to its end, and by a call of another
@@ -320,6 +331,22 @@ struct ApplyArgs {
     /// this session returned for the machine, as `sha256:` and 64 hex
     /// digits.
     change_set: String,
+}
+
+/// What each of the two cancel tools takes: the machine and the run. It
+/// holds no `dev` and nothing else that picks a way in: which tool the
+/// call is of says whether the run is on the machine or in its dev VM, and
+/// so whether a person is asked.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+#[serde(deny_unknown_fields)]
+struct CancelArgs {
+    /// The machine's id in `lusid.toml`, as `machines_list` gives it.
+    machine: String,
+
+    /// The name of the run to cancel, as the tool that started it and
+    /// `runs_list` give it: as `20261206-023643-123-apply`.
+    run: String,
 }
 
 /// What the rehearsal tool takes: the machine, and the names of the part
@@ -750,16 +777,58 @@ enum NoRun {
     NotStarted(#[from] NotStarted),
 }
 
+/// Why nothing says where a tool that asks would reach its machine. Each
+/// tool that asks has a variant of its own for each, with the message.
+#[derive(Debug)]
+enum Unreached {
+    /// `lusid.toml` does not load, or gives no way in to the machine the
+    /// call names.
+    NoWayIn(ConfigError),
+
+    /// The machine's way in is SSH, and its entry holds no `remote` to say
+    /// where.
+    NoRemote(String),
+}
+
+impl From<ConfigError> for Unreached {
+    fn from(error: ConfigError) -> Self {
+        Self::NoWayIn(error)
+    }
+}
+
+impl From<Unreached> for NoRun {
+    fn from(unreached: Unreached) -> Self {
+        match unreached {
+            Unreached::NoWayIn(error) => Self::NoWayIn(error),
+            Unreached::NoRemote(machine) => Self::NoRemote(machine),
+        }
+    }
+}
+
+impl From<Unreached> for NoCancel {
+    fn from(unreached: Unreached) -> Self {
+        match unreached {
+            Unreached::NoWayIn(error) => Self::NoWayIn(error),
+            Unreached::NoRemote(machine) => Self::NoRemote(machine),
+        }
+    }
+}
+
 impl<V: DevVms> Server<V> {
-    /// The project as it stands, the way in to the call's machine, and
-    /// where the apply would run, as the ask says it ([`reached`]). The
-    /// machine is looked up before anything is asked or answered.
-    async fn where_it_would_run(&self, call: &ApplyArgs) -> Result<(Config, WayIn, String), NoRun> {
+    /// The project as it stands, the way in to `machine`, or to its dev VM
+    /// where `dev` is set, and where that is, as an ask says it
+    /// ([`reached`]). The machine is looked up before anything is asked or
+    /// answered.
+    async fn where_it_would_run(
+        &self,
+        machine: &str,
+        dev: bool,
+    ) -> Result<(Config, WayIn, String), Unreached> {
         let config = self.project().await?;
-        let way = way_in_to(&config, &call.machine, call.dev)?;
-        let remote = config.get_machine(&call.machine)?.machine.remote;
+        let way = way_in_to(&config, machine, dev)?;
+        let remote = config.get_machine(machine)?.machine.remote;
         let reached =
-            reached(way, remote.as_ref()).ok_or_else(|| NoRun::NoRemote(call.machine.clone()))?;
+            reached(way, remote.as_ref()).ok_or_else(|| Unreached::NoRemote(machine.to_owned()))?;
         Ok((config, way, reached))
     }
 
@@ -771,22 +840,22 @@ impl<V: DevVms> Server<V> {
         call: &ApplyArgs,
         context: &RequestContext<RoleServer>,
     ) -> Result<InputRequiredResult, NoRun> {
-        let (_, _, reached) = self.where_it_would_run(call).await?;
-        let revision = context.protocol_version();
-        let capabilities = context.client_capabilities();
-        can_be_asked(revision.as_ref(), capabilities.as_ref())?;
-        let state = ask_state()?;
         let ApplyArgs {
             machine,
             dev,
             change_set: digest,
         } = call;
+        let (_, _, reached) = self.where_it_would_run(machine, *dev).await?;
+        let revision = context.protocol_version();
+        let capabilities = context.client_capabilities();
+        can_be_asked(revision.as_ref(), capabilities.as_ref())?;
+        let state = ask_state()?;
         let message = {
             let mut previewed = self.previewed();
             let asked = previewed.open(machine, *dev, digest, state.clone(), reached.clone());
             apply::asking(machine, *dev, &reached, asked?)?
         };
-        let requests = ask_requests(message).map_err(NoRun::NoForm)?;
+        let requests = ask_requests(message, &APPLY_BOX).map_err(NoRun::NoForm)?;
         Ok(InputRequiredResult::new(Some(requests), Some(state)))
     }
 
@@ -810,9 +879,9 @@ impl<V: DevVms> Server<V> {
         // First of all, before anything that may fail: an answer closes
         // its ask whatever becomes of the call.
         let closed = self.previewed().close(machine, *dev, digest, state);
-        let (config, way, reached) = self.where_it_would_run(call).await?;
+        let (config, way, reached) = self.where_it_would_run(machine, *dev).await?;
         let change_set = closed?.still_reached(&reached)?;
-        apply::said_yes(responses).map_err(apply::Refused::NotApproved)?;
+        apply::said_yes(responses, apply::APPLY).map_err(apply::Refused::NotApproved)?;
         let started = self.start_apply(way, config, machine.clone(), change_set);
         let start = started.await?;
         Ok(CallToolResult::structured(json!({
@@ -821,6 +890,238 @@ impl<V: DevVms> Server<V> {
             "dev": dev,
             "change_set": digest,
         })))
+    }
+}
+
+/// Why a call of a cancel tool tells no run to stop, or tells one and
+/// cannot say how it stands. Its message is a tool error's text, or the
+/// protocol error's where [`CannotAsk::refusal`] says so.
+#[derive(Error, Debug)]
+enum NoCancel {
+    /// The call's `run` is no run's name.
+    #[error("the call names no run: {0}")]
+    NoRunName(#[from] RunNameError),
+
+    /// `lusid.toml` does not load, or gives no way in to the machine.
+    #[error("the project gives no way in to the machine: {0}")]
+    NoWayIn(#[from] ConfigError),
+
+    /// The machine's way in is SSH, and its entry holds no `remote`.
+    #[error("machine {0:?} is reached over SSH, and its entry holds no `remote`")]
+    NoRemote(String),
+
+    /// Nobody can be asked through the call's client.
+    #[error("nobody can be asked through this client: {0}")]
+    CannotAsk(#[from] CannotAsk),
+
+    /// The system gave no random bytes for the ask's state.
+    #[error("no ask could be made, for want of a state for it: {0}")]
+    NoState(#[from] getrandom::Error),
+
+    /// The ask's form was refused as it was built.
+    #[error("no ask could be made: {0}")]
+    NoForm(&'static str),
+
+    /// The call holds no yes to an ask that is open for the run.
+    #[error("the call was refused: {0}")]
+    Refused(#[from] cancel::Refused),
+
+    /// The cancel would reach a machine itself, and no person said yes to
+    /// it. No road of the server's comes here: each that asks nobody takes
+    /// the way of a dev VM.
+    #[error("a cancel that reaches a machine itself asks a person, and none was asked")]
+    NobodyAsked,
+
+    /// The cancel was not written: the machine was not reached, or keeps
+    /// no record of the run.
+    #[error("the run was not told to stop: {0}")]
+    NotTold(#[source] Box<AppError>),
+
+    /// The cancel was written, and the read of how the run stands failed.
+    #[error("the run {run} was told to stop, and how it stands was not read: {error}")]
+    ToldAndNotRead {
+        run: RunName,
+        #[source]
+        error: Box<AppError>,
+    },
+
+    /// The run is over, so no cancel was written, and the read of how it
+    /// ended failed.
+    #[error("the run {run} is over, and how it ended was not read: {error}")]
+    OverAndNotRead {
+        run: RunName,
+        #[source]
+        error: Box<AppError>,
+    },
+}
+
+impl NoCancel {
+    /// The text of the tool's answer: the message, and for every refusal
+    /// that left the run untold, that none was told.
+    fn text(&self) -> String {
+        match self {
+            Self::ToldAndNotRead { .. } => format!("{self}."),
+            _ => format!("{self}. No run was told to stop."),
+        }
+    }
+}
+
+/// The run a cancel tool's call names, read as a run's name before any
+/// machine is reached: the worker builds a record's path from nothing
+/// else.
+fn run_named(run: &str) -> Result<RunName, NoCancel> {
+    Ok(run.parse::<RunName>()?)
+}
+
+/// What a cancel tool returns: the run, whether it was told to stop, and
+/// how it stands as the tool returns.
+#[derive(Debug, Serialize)]
+struct Canceled {
+    run: RunName,
+    machine: String,
+    dev: bool,
+
+    /// Whether the cancel was written to the run, which was in flight
+    /// then. False for a run that was over: nothing was written.
+    told: bool,
+
+    /// How the run ended, as a row of the listing says it, and `None`
+    /// for one that has not ended.
+    ended: Option<runs::HowEnded>,
+
+    /// Whether the run is in flight still.
+    in_flight: bool,
+}
+
+impl<V: DevVms> Server<V> {
+    /// The asks `run_cancel` has open, taken as [`Server::previewed`] is.
+    fn cancels(&self) -> std::sync::MutexGuard<'_, cancel::Cancels> {
+        self.cancels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Tell the run `run` of the machine `machine` names to stop, by
+    /// `way`, and return how the run stands once the cancel is written.
+    /// The one road by which the server cancels a run, through
+    /// [`cancel_run`], the one function that cancels one.
+    ///
+    /// A cancel that reaches a machine itself asks a person
+    /// ([`cancel::asks`]), and `yes` is the proof that one said yes to this
+    /// call, which only an answered ask makes ([`cancel::Closed::yes`]). So
+    /// a road that asks nobody tells a run in a dev VM to stop and no
+    /// other, whatever else it was handed ([`cancel::may_go`]).
+    ///
+    /// The cancel is written and not waited out: the run takes it once
+    /// what it has out has ended. A run that is over is told nothing, and
+    /// is returned as it ended. How the run stands is read off the
+    /// machine's listing, after the cancel.
+    async fn tell_to_stop(
+        &self,
+        way: WayIn,
+        config: Config,
+        machine: &str,
+        run: RunName,
+        yes: Option<cancel::PersonSaidYes>,
+    ) -> Result<Canceled, NoCancel> {
+        if !cancel::may_go(way, yes.as_ref()) {
+            return Err(NoCancel::NobodyAsked);
+        }
+        let dev = way == WayIn::Dev;
+        let told = {
+            let _no_boot = self.no_boot_beside(dev).await;
+            let _one_run = self.one_run.lock().await;
+            let (config, id) = (config.clone(), machine.to_owned());
+            let secrets_dir = self.secrets_dir.clone();
+            match cancel_run(way, config, id, secrets_dir, run.clone()).await {
+                Ok(()) => true,
+                Err(AppError::RunOver { .. }) => false,
+                Err(error) => return Err(NoCancel::NotTold(Box::new(error))),
+            }
+        };
+        tracing::info!(machine, %run, told, "a tool's cancel was written, or found its run over");
+        let mut written = Vec::new();
+        let renderer = Renderer::<tokio::io::Sink>::Kept(&mut written);
+        let read = self.read(config, machine.to_owned(), dev, Read::List, renderer);
+        let listed = read.await.and_then(|()| runs_listing(&written));
+        let listed = listed.and_then(|listing| {
+            let found = listing.runs.into_iter().find(|listed| listed.run == run);
+            found.ok_or_else(|| AppError::NoRecord {
+                machine_id: machine.to_owned(),
+                run: run.clone(),
+            })
+        });
+        match listed {
+            Ok(listed) => Ok(Canceled {
+                run,
+                machine: machine.to_owned(),
+                dev,
+                told,
+                ended: runs::ended_of(&listed),
+                in_flight: listed.in_flight,
+            }),
+            Err(error) if told => Err(NoCancel::ToldAndNotRead {
+                run,
+                error: Box::new(error),
+            }),
+            Err(error) => Err(NoCancel::OverAndNotRead {
+                run,
+                error: Box::new(error),
+            }),
+        }
+    }
+
+    /// The first half of a call of `run_cancel`: open an ask about the
+    /// run the call names, and return it for the client to show a person.
+    /// No run is told anything here.
+    async fn ask_to_cancel(
+        &self,
+        call: &CancelArgs,
+        context: &RequestContext<RoleServer>,
+    ) -> Result<InputRequiredResult, NoCancel> {
+        let CancelArgs { machine, run } = call;
+        run_named(run)?;
+        let (_, _, reached) = self.where_it_would_run(machine, false).await?;
+        let revision = context.protocol_version();
+        let capabilities = context.client_capabilities();
+        can_be_asked(revision.as_ref(), capabilities.as_ref())?;
+        let state = ask_state()?;
+        let message = cancel::asking(machine, run, &reached);
+        self.cancels().open(machine, run, state.clone(), reached);
+        let requests = ask_requests(message, &CANCEL_BOX).map_err(NoCancel::NoForm)?;
+        Ok(InputRequiredResult::new(Some(requests), Some(state)))
+    }
+
+    /// The second half: a call that came back with `state` and, in
+    /// `responses`, an answer. The ask is closed before anything else is
+    /// read, so that a state is good for one answer. Only a yes to the
+    /// ask this server made for this run, where its machine is still
+    /// reached as the ask said, goes on to [`Server::tell_to_stop`].
+    async fn answered_to_cancel(
+        &self,
+        call: &CancelArgs,
+        state: &str,
+        responses: Option<&rmcp::model::InputResponses>,
+    ) -> Result<Canceled, NoCancel> {
+        let CancelArgs { machine, run } = call;
+        // First of all, before anything that may fail.
+        let closed = self.cancels().close(machine, run, state);
+        let (config, way, reached) = self.where_it_would_run(machine, false).await?;
+        let yes = closed?.yes(&reached, responses)?;
+        let run = run_named(run)?;
+        self.tell_to_stop(way, config, machine, run, Some(yes))
+            .await
+    }
+
+    /// A call of `dev_run_cancel`: tell the run to stop in the machine's
+    /// dev VM, with nobody asked. The way in is the dev VM's, whatever the
+    /// machine's entry holds.
+    async fn cancel_in_the_dev_vm(&self, call: &CancelArgs) -> Result<Canceled, NoCancel> {
+        let run = run_named(&call.run)?;
+        let config = self.project().await?;
+        let way = way_in_to(&config, &call.machine, true)?;
+        self.tell_to_stop(way, config, &call.machine, run, None)
+            .await
     }
 }
 
@@ -870,7 +1171,7 @@ enum NotStarted {
     Task(#[source] tokio::task::JoinError),
 }
 
-/// Why the client of a call cannot be asked, so that the apply tool
+/// Why the client of a call cannot be asked, so that a tool that asks
 /// refuses the call before it asks anything. Its message is the text of
 /// the refusal, which [`CannotAsk::refusal`] makes.
 #[derive(Error, Debug, PartialEq, Eq)]
@@ -908,10 +1209,6 @@ impl CannotAsk {
     /// A caller may show a protocol error without its message, as
     /// [`tool_error`] says, so the message is lusid's own for a caller
     /// that does show it. The protocol leaves no choice of error here.
-    ///
-    /// Note(cc): the apply tool is the one caller. The cancel tool, which
-    /// asks a person too, is to be the second, and its refusal comes from
-    /// here.
     fn refusal(&self, tool: &str, message: String) -> Result<CallToolResult, ErrorData> {
         match self {
             Self::NoForm => {
@@ -966,16 +1263,38 @@ fn ask_state() -> Result<String, getrandom::Error> {
     Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
+/// The one field of an ask's form: a box to tick, by its name in the
+/// answer and the words a person reads beside it.
+struct TickBox {
+    field: &'static str,
+    title: &'static str,
+    description: &'static str,
+}
+
+/// The box of the apply tool's ask.
+const APPLY_BOX: TickBox = TickBox {
+    field: apply::APPLY,
+    title: "Apply this change set",
+    description: "Tick to apply it. Left unticked, nothing is applied.",
+};
+
+/// The box of the cancel tool's ask.
+const CANCEL_BOX: TickBox = TickBox {
+    field: cancel::CANCEL,
+    title: "Cancel this run",
+    description: "Tick to tell the run to stop. Left unticked, the run goes on.",
+};
+
 /// The server's ask as the protocol carries it: one form, under
-/// [`apply::ASK`], whose text is `message` and whose one field is a box to
-/// tick, false as it comes. So a client that sends the form back as it
+/// [`apply::ASK`], whose text is `message` and whose one field is the box
+/// `tick`, false as it comes. So a client that sends the form back as it
 /// came has said no.
-fn ask_requests(message: String) -> Result<InputRequests, &'static str> {
+fn ask_requests(message: String, tick: &TickBox) -> Result<InputRequests, &'static str> {
     let schema = ElicitationSchema::builder()
-        .required_bool_property(apply::APPLY, |field| {
+        .required_bool_property(tick.field, |field| {
             field
-                .title("Apply this change set")
-                .description("Tick to apply it. Left unticked, nothing is applied.")
+                .title(tick.title)
+                .description(tick.description)
                 .with_default(false)
         })
         .build()?;
@@ -1466,6 +1785,49 @@ macro_rules! reaching_to_read {
     };
 }
 
+/// What a cancel does to a run and what a cancel tool returns: the words
+/// the two tools that cancel share.
+macro_rules! canceling {
+    () => {
+        "A cancel cuts nothing in the middle. The run takes it wherever it stands: \
+        the probes or the operation it has out run to their own end, \
+        the run starts nothing more, and it ends as `aborted`. \
+        So the tool cannot end what is out: the run may go on after the tool returns, \
+        for as long as its operation does, and a command that never ends holds the run. \
+        A cancel sent twice is one cancel, so a call made again does no harm. \
+        What the run changed stays changed: the epochs before the cancel stay applied, \
+        and so do the operations that ran. \
+        A cancel that comes while a change is out lets the change end \
+        and starts no handler that the change fires, and no later apply fires that handler. \
+        A run that ends before it takes the cancel ends as it would have, as `succeeded` among it. \
+        A preview takes a cancel too, and then gives no change set. \
+        Returns `run`, `machine` and `dev`, and `told`: true where the cancel was written \
+        to the run, which was in flight then. \
+        The tool returns once the cancel is written and does not wait for the run to end. \
+        `ended` is null where the run has not ended as the tool returns, \
+        and else says how it ended, as a row of `runs_list` says it: \
+        `at`, `how`, `had_changes`, `kind` and `epoch`. \
+        `in_flight` is whether the run is in flight still: \
+        read it with `run_events` until its `ended` is set. \
+        A run that is over is told nothing, and nothing changes: \
+        `told` is false, and `ended` says how the run ended, \
+        or is null for a run that did not end, whose worker was killed. \
+        A run the machine keeps no record of is a tool error, \
+        and so is a `run` that is no run's name, before any machine is reached. \
+        A tool error ends with `No run was told to stop.`, \
+        but the one that says the run was told and how it stands was not read. \
+        Arguments that do not read are refused before the tool runs, \
+        in words of the protocol's library. \
+        The tool runs no command of its caller's. \
+        The cancel starts lusid's worker where the run is, \
+        which writes the cancel beside the run's record and ends: \
+        it runs no plan, is no run and keeps no record of its own. \
+        A second start of the worker then reads the machine's listing of its runs. \
+        What reaching the run stages there is lusid's worker, and nothing else: \
+        no plan and no secrets. "
+    };
+}
+
 #[tool_router]
 impl<V: DevVms> Server<V> {
     #[tool(
@@ -1824,6 +2186,111 @@ impl<V: DevVms> Server<V> {
                 let error = format!("{error}. No run was started.");
                 tool_error("plan_rehearse", error)
             }
+        })
+    }
+
+    #[tool(
+        name = "run_cancel",
+        description = concat!(
+            "Cancel one run of a machine that is in flight, by its name: tell it to stop. \
+            Changes what a plan manages: this is a writing tool. \
+            Takes `machine`, the machine's id in `lusid.toml`, and `run`, the run's name, \
+            as the tool that started it and `runs_list` give it. \
+            It takes no `dev`: this tool reaches the machine itself, \
+            and `dev_run_cancel` cancels a run in a machine's dev VM. \
+            A person is asked on every call, and no run is told to stop without their yes. \
+            The client asks before the call, where it knows this tool's \
+            `anthropic/requiresUserInteraction`. \
+            The server asks for itself as well, whatever the client did: \
+            it answers the call with the protocol's `input_required`, which holds a form. \
+            The form names the run and the machine, says how the machine is reached, \
+            and says what a cancel leaves. \
+            The client shows the form to a person and sends the call again with the answer. \
+            Only a form accepted with `cancel` set to true is a yes, and it is good for that one call. \
+            A no, a form that was dismissed, an answer to no ask the server has open, \
+            an answer that comes once the machine's entry is reached another way than the ask said, \
+            and a client on a revision of the protocol before 2026-07-28 are each a tool error, \
+            and no run is told to stop. A client on 2026-07-28 or later that declares no elicitation \
+            in form mode gets the protocol's error for a missing capability, `-32021`, \
+            and no run is told to stop. So a person may be asked twice for one call. \
+            The server does not look for the run before it asks. ",
+            canceling!(),
+            "How the machine is reached is read from its entry, as `lusid runs <machine>` reads it: \
+            over SSH where the entry has a `remote`, and else on this machine, \
+            which must then be the machine named. \
+            On this machine, each start writes lusid's worker into lusid's cache directory here. \
+            Over SSH, it connects to the machine and puts the worker under /var/lib/lusid there, \
+            with sudo for a user other than root, and sets whose that directory and \
+            lusid's stage in it are. \
+            A host key seen for the first time is added to ~/.ssh/known_hosts here. \
+            The runs are those of the user the worker runs as, and of no other user: \
+            root's over SSH, and on this machine those of the user lusid runs as."
+        ),
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true
+        ),
+        meta = writing_and_asks_a_person()
+    )]
+    async fn run_cancel(
+        &self,
+        Parameters(call): Parameters<CancelArgs>,
+        RequestState(state): RequestState,
+        InputResponses(responses): InputResponses,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let outcome = match state {
+            // A call that answers no ask is asked, whatever it holds.
+            None => self.ask_to_cancel(&call, &context).await.map(Into::into),
+            Some(state) => self
+                .answered_to_cancel(&call, &state, responses.as_ref())
+                .await
+                .map(|canceled| CallToolResult::structured(json!(canceled)).into()),
+        };
+        outcome.or_else(|error| {
+            let message = error.text();
+            match error {
+                NoCancel::CannotAsk(why) => why.refusal("run_cancel", message).map(Into::into),
+                _ => Ok(tool_error("run_cancel", message).into()),
+            }
+        })
+    }
+
+    #[tool(
+        name = "dev_run_cancel",
+        description = concat!(
+            "Cancel one run in a machine's dev VM that is in flight, by its name: \
+            tell it to stop, with nobody asked. \
+            Changes what a plan manages: this is a writing tool. \
+            The cancel reaches the machine's dev VM, the VM lusid keeps for the machine \
+            on this machine, and nothing else: the machine itself is never reached, \
+            and no argument of this tool picks a way in. \
+            Takes `machine`, the machine's id in `lusid.toml`, and `run`, the run's name, \
+            as `plan_rehearse` and `runs_list` with `dev` set to true give it. \
+            `run_cancel` cancels a run on a machine itself, and asks a person. ",
+            canceling!(),
+            "A VM that is not running is booted first, as `lusid runs <machine> --dev` boots it, \
+            and the worker is copied into it. \
+            A VM that does not exist yet is made first, from a cloud image lusid downloads, \
+            and the VM is left running: such a VM holds no run, so the call is then a tool error. \
+            A call waits while another call of the session boots a VM. \
+            The runs are those of the VM's own user."
+        ),
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true
+        ),
+        meta = writing()
+    )]
+    async fn dev_run_cancel(
+        &self,
+        Parameters(call): Parameters<CancelArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        Ok(match self.cancel_in_the_dev_vm(&call).await {
+            Ok(canceled) => CallToolResult::structured(json!(canceled)),
+            Err(error) => tool_error("dev_run_cancel", error.text()),
         })
     }
 

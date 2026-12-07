@@ -71,4 +71,5 @@ Beside the loop:
 - `machines_list` gives the machines' ids.
 - `plan_tree` gives each atom's key and path. `select`, on a rehearsal or a preview, takes those to cover a part of the plan.
 - `runs_list` names the runs a machine keeps.
+- `dev_run_cancel` tells a run in the dev VM to stop, and `run_cancel` one on the machine, which asks the operator. Neither cuts an operation that is out.
 - Each tool's arguments and results: [docs/reference/cli.md](https://github.com/ahdinosaur/lusid/blob/main/docs/reference/cli.md#tools).

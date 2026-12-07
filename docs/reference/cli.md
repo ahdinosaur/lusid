@@ -366,6 +366,7 @@ run aborted at epoch 2, before its operation 3.1: it was canceled
 - **A preview takes a cancel too**, and then sends no change set. A run that only parses takes none: it is over in a moment.
 - `--cancel` takes a run, and goes with `--json` and `--from`. lusid's line that the run was told to stop is on stderr.
 - [On a terminal](#a-run-on-a-terminal) the TUI of `runs <machine> <run>` cancels with `x`, which asks first.
+- An agent cancels through [`lusid mcp`](#run_cancel-and-dev_run_cancel): `run_cancel` for a run on a machine, which asks a person, and `dev_run_cancel` for one in a dev VM.
 
 The records are those of the user the worker runs as: root's over SSH, whatever the SSH user, and on this machine and in the dev VM those of the user who ran the runs. One machine reached two ways has two sets.
 
@@ -679,7 +680,7 @@ An MCP client starts this command as a stdio server, for the project `--config` 
 - Stdout carries the protocol's messages, one JSON object per line, and nothing else. lusid's log goes to stderr, at the level `--log` gives.
 - The server takes a client that opens with `server/discover`, as the 2026-07-28 revision of the protocol has it, and one that opens with `initialize`, as the revisions before it do.
 - It runs until the client closes stdin, and then exits `0`, whatever the client asked before: a client may send `server/discover` and go. A stdin that can no longer be read counts as closed. Where an apply the session started is in flight then, the run goes on, and the server names it on stderr as it goes: the session's end is no failure, so the code is `0` and not the `6` of a command that leaves a run.
-- `lusid.toml` is read when the server starts, as for every command, and again at each call of a tool that reads the project, so a tool answers for the file as it stands. A tool that fails returns a tool error, a result with `isError` set and the message as its text: a `lusid.toml` that no longer loads is one. The one exception is a call of [`change_set_apply`](#change_set_apply) from a client on revision 2026-07-28 or later that declares no form, which gets the protocol's own error, as the protocol demands. A call of a tool the server does not list, a writing tool under `--reading` among them, is no tool that fails: it gets the protocol's error for an unknown tool.
+- `lusid.toml` is read when the server starts, as for every command, and again at each call of a tool that reads the project, so a tool answers for the file as it stands. A tool that fails returns a tool error, a result with `isError` set and the message as its text: a `lusid.toml` that no longer loads is one. The one exception is a call of [`change_set_apply`](#change_set_apply) or of [`run_cancel`](#run_cancel-and-dev_run_cancel) from a client on revision 2026-07-28 or later that declares no form, which gets the protocol's own error, as the protocol demands. A call of a tool the server does not list, a writing tool under `--reading` among them, is no tool that fails: it gets the protocol's error for an unknown tool.
 - The server starts one worker at a time. A call that needs a run, or a read of a machine's records, waits while another call's goes on. An apply is not waited out: [`change_set_apply`](#change_set_apply) and [`plan_rehearse`](#plan_rehearse) each return once their run has said its name, and later calls go on beside the run.
 - One dev VM boots at a time. A call that reaches a dev VM waits while one boots. A call that reaches none does not wait on a VM that `plan_rehearse` boots. It does wait where another tool's call boots a VM, since that boot is part of that call's start.
 
@@ -688,7 +689,7 @@ An MCP client starts this command as a stdio server, for the project `--config` 
 A tool is of one of two kinds, and the tools list marks every tool with its kind: the tool's `_meta` holds `lusid/kind`, as `reading` or `writing`.
 
 - A **reading** tool changes nothing a plan manages, and its description says so in those words.
-- A **writing** tool may change what a plan manages. Its description says so, and never holds the reading tools' sentence. `change_set_apply` and `plan_rehearse` are the writing tools, and `--reading` serves neither.
+- A **writing** tool may change what a plan manages. Its description says so, and never holds the reading tools' sentence. `change_set_apply`, `plan_rehearse`, `run_cancel` and `dev_run_cancel` are the writing tools, and `--reading` serves none of them.
 
 The protocol's `readOnlyHint` does not tell the kinds apart. It is a hint, and it is false for a reading tool that reaches a machine, which stages lusid's own files there. No tool runs a command its caller hands it.
 
@@ -702,6 +703,8 @@ The protocol's `readOnlyHint` does not tell the kinds apart. It is a hint, and i
 | `resource_types` | None. | The resource types a plan can declare, each with the params it takes. |
 | `change_set_apply` | `machine` and `dev`, as above. `change_set`, the `digest` a `plan_preview` of this session returned for the machine. | The name of the run that started, once a person has said yes. See [`change_set_apply`](#change_set_apply). |
 | `plan_rehearse` | `machine`, a machine's id, and `select`, as `plan_preview` takes it. No `dev`: it runs in the machine's dev VM and nowhere else. | The name of the run that started in the dev VM, with nobody asked, or that the VM is booting still. See [`plan_rehearse`](#plan_rehearse). |
+| `run_cancel` | `machine`, a machine's id, and `run`, a run's name. No `dev`: it reaches the machine itself. | Whether the run was told to stop, once a person has said yes, and how the run stands. See [`run_cancel` and `dev_run_cancel`](#run_cancel-and-dev_run_cancel). |
+| `dev_run_cancel` | The same two. No `dev`: it reaches the machine's dev VM and nowhere else. | The same, with nobody asked. |
 
 A result is one JSON object, as the call's `structuredContent`, and the same JSON as its one block of text.
 
@@ -1099,7 +1102,7 @@ It sets `readOnlyHint`, as `machines_list` does.
 
 ### `change_set_apply`
 
-`change_set_apply` applies one approved change set to one machine. Of the server's two writing tools, it is the one that can reach a machine itself.
+`change_set_apply` applies one approved change set to one machine. Of the server's two tools that apply, it is the one that can reach a machine itself.
 
 **What it applies.** The change set `plan_preview` returned in this session for that machine, named by its `digest`. The server keeps the change set itself, since a preview's result is text and no client could hand one back.
 
@@ -1209,6 +1212,63 @@ Each of these is a tool error, and no run starts. Every tool error the tool make
 - a run that ended before it said its name, as beside an apply in flight in the VM
 
 Arguments that do not read are refused before the tool runs, with a tool error in the words of the protocol's library.
+
+### `run_cancel` and `dev_run_cancel`
+
+Two tools cancel a run that is in flight, by its name, as [`runs <machine> <run> --cancel`](#canceling-a-run) does. Which tool a call is of says where the run is, and so whether a person is asked:
+
+| Tool | Reaches | Who is asked |
+| --- | --- | --- |
+| `run_cancel` | The machine itself: this machine, or the host it is reached at over SSH. | A person, on every call. |
+| `dev_run_cancel` | The machine's dev VM, and nothing else. | Nobody. |
+
+Each takes `machine` and `run`, and no `dev`. No argument picks a way in, and an argument a tool does not name is refused. So no cancel that asks nobody can reach a machine itself. Each is a writing tool.
+
+**What a cancel does.** What [Canceling a run](#canceling-a-run) says of the command holds here:
+
+- **Nothing is cut in the middle.** The probes or the operation the run has out run to their own end. The run starts nothing more, and ends as `aborted`.
+- **The tool cannot end what is out.** The run may go on after the tool returns, for as long as its operation does. A command that never ends holds the run, and a second cancel changes nothing.
+- **What the run changed stays changed.** A cancel that comes while a change is out lets the change end, and starts no handler that the change fires. No later apply fires that handler.
+- **A run that ends first ends as it would have**, as `succeeded` among it.
+- A cancel sent twice is one cancel, so a call made again does no harm.
+
+**What it returns.** How the run stands, once the cancel is written:
+
+```json
+{ "dev": false, "ended": null, "in_flight": true, "machine": "web", "run": "20261206-023643-123-apply", "told": true }
+```
+
+- `told` is true where the cancel was written to the run, which was in flight then.
+- The tool does not wait for the run to end. `ended` is null where the run has not ended as the tool returns, and else says how it ended, as a row of `runs_list` says it. `in_flight` is whether the run is in flight still.
+- Read the run with `run_events` until its `ended` is set.
+- **A run that is over is told nothing.** `told` is false, `ended` says how the run ended, and nothing changes. `ended` is null there for a run that did not end, whose worker was killed.
+
+Each of these is a tool error, and no run is told to stop. Such an error ends with the sentence "No run was told to stop.":
+
+- a `run` that is no run's name, before any machine is reached and before anybody is asked
+- a run the machine keeps no record of
+- a machine that was not reached
+
+One tool error does not end so: the one that says the run was told to stop, and that the read of how it stands failed.
+
+What reaching the run stages is lusid's worker, and nothing else: no plan and no secrets. The worker is started twice, once to write the cancel beside the run's record and once to read the machine's listing of its runs. `dev_run_cancel` boots a VM that is not running, as `runs <machine> --dev` does, and a VM made so holds no run.
+
+**`run_cancel` asks a person on every call**, and no run is told to stop without their yes. The run may be one the operator started at their own terminal. The two asks are those of [`change_set_apply`](#change_set_apply): the client's, by `_meta["anthropic/requiresUserInteraction"]`, and the server's own form, by the protocol's `input_required`. The form says what the yes is to:
+
+```text
+lusid: cancel the run 20261206-023643-123-apply of machine "web"?
+It is reached over SSH, at root@web-a.lan:22.
+A yes tells the run to stop. It cuts nothing in the middle: what the run has out runs to its own end, the run starts nothing more, and it ends as aborted.
+What the run has changed stays changed, and a handler that its last change fires may be left unfired.
+```
+
+- Its one field is a box, `cancel`, which comes unticked. Only a form accepted with `cancel` set to `true` is a yes.
+- A yes is good for one call: for that run of that machine, reached as the ask said, and the ask it answers. An answer closes the ask it names, whatever else the call names. One ask is open for a machine at a time.
+- The server does not look for the run before it asks. A yes to a run that is over, or that the machine keeps no record of, tells no run to stop.
+- A no, a form that was dismissed or sent back unticked, an answer to no ask the server has open, an answer that comes after `lusid.toml` changed how the machine is reached, and a client on a revision before 2026-07-28 are each a tool error.
+- A client on revision 2026-07-28 or later that declares no `elicitation` in form mode gets the protocol's error `-32021`, as for `change_set_apply`, and its message ends "No run was told to stop.".
+
+**`dev_run_cancel` asks nobody.** It carries the kind `writing` and no `anthropic/requiresUserInteraction`, as [`plan_rehearse`](#plan_rehearse) does. An agent may apply in a dev VM with nobody asked, and so may stop what runs there. It cancels any run in the VM, one that `change_set_apply` started with `dev` set among them.
 
 ### A bounded result
 

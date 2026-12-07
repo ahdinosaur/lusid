@@ -68,7 +68,7 @@ async fn apply_once(
 /// Every result of the events tool for the run `run`, read in this
 /// session from its start until a result says the run ended and its list
 /// is whole. The run is over: [`wait_until_over`] said so.
-async fn read_to_its_end(client: &McpClient, run: &str) -> Vec<Value> {
+pub(crate) async fn read_to_its_end(client: &McpClient, run: &str) -> Vec<Value> {
     let mut results = Vec::new();
     let mut from = 0;
     loop {
@@ -140,7 +140,16 @@ fn the_tools_list_keeps_the_reading_tools_apart_from_the_writing_ones_by_a_mark_
             ),
         }
     }
-    assert_eq!(writing, ["change_set_apply", "plan_rehearse"], "{run}");
+    assert_eq!(
+        writing,
+        [
+            "change_set_apply",
+            "dev_run_cancel",
+            "plan_rehearse",
+            "run_cancel"
+        ],
+        "{run}"
+    );
     assert_eq!(
         reading,
         [
@@ -177,7 +186,9 @@ fn the_apply_tool_carries_the_mark_that_has_a_client_ask_a_person_on_every_call_
         })
         .map(|tool| tool.name.as_ref())
         .collect();
-    assert_eq!(asked_about, ["change_set_apply"], "{run}");
+    // The two that reach a machine itself. `mcp_cancel.rs` holds the
+    // cancel tool's.
+    assert_eq!(asked_about, ["change_set_apply", "run_cancel"], "{run}");
     let tool = tools
         .iter()
         .find(|tool| tool.name == "change_set_apply")

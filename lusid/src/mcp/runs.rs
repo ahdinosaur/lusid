@@ -139,14 +139,18 @@ pub(super) fn row(listed: &ListedRun) -> Result<Row, serde_json::Error> {
         plan: plan.map(|plan| shorten("plan", &plan, &mut shortened)),
         selection,
         change_set,
-        ended: listed
-            .ended
-            .as_ref()
-            .map(|ended| how_ended(time(ended.at), &ended.ending)),
+        ended: ended_of(listed),
         in_flight: listed.in_flight,
         unread: unread.map(|why| shorten("unread", why, &mut shortened)),
         shortened,
     })
+}
+
+/// How a listed run ended, as its row says it, and `None` for one that
+/// has not.
+pub(super) fn ended_of(listed: &ListedRun) -> Option<HowEnded> {
+    let ended = listed.ended.as_ref()?;
+    Some(how_ended(time(ended.at), &ended.ending))
 }
 
 /// How the run whose final event was written at `at` ended.
