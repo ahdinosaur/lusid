@@ -44,6 +44,7 @@ mod embedded;
 mod leave;
 mod mcp;
 mod reach;
+mod root;
 mod stage;
 #[cfg(test)]
 mod test_stream;
@@ -227,6 +228,82 @@ pub struct MachineArgs {
     pub dev: bool,
 }
 
+/// The root a `preview` or an `apply` runs inside, in place of the machine.
+#[derive(Args, Debug, Clone, PartialEq, Eq)]
+pub struct RootArgs {
+    /// Run inside the root at DIR, in place of the machine.
+    ///
+    /// DIR holds a root file system that no machine is booted from, such
+    /// as the mounted root of an image. The worker runs inside it as
+    /// root, in mount, process and host-name spaces of its own, and is
+    /// told it is offline: nothing is started there. The machine's entry
+    /// gives the plan and what the plan reads as `system`, and neither
+    /// its `remote` nor its `hostname` is read. Needs root's privileges,
+    /// which lusid does not raise. Refused beside --dev.
+    #[arg(long = "root", value_name = "DIR", conflicts_with = "dev")]
+    pub root: Option<PathBuf>,
+}
+
+/// How a `preview` or an `apply` reaches what it runs on: by a way in to
+/// the machine, or inside a root that stands for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Reached {
+    By(WayIn),
+
+    InRoot(PathBuf),
+}
+
+impl Reached {
+    /// What `machine` and `root` name. A root names a way, as the dev
+    /// VM's flag does, so with one the entry is looked up and neither its
+    /// `remote` nor its `hostname` is read: an entry of any machine is
+    /// built alike.
+    fn read(config: &Config, machine: &MachineArgs, root: RootArgs) -> Result<Self, ConfigError> {
+        match root.root {
+            Some(root) => {
+                config.get_machine(&machine.machine_id)?;
+                Ok(Reached::InRoot(root))
+            }
+            None => machine.way_in(config).map(Reached::By),
+        }
+    }
+
+    /// Run the worker for the machine `machine_id` names, by the way in
+    /// or inside the root ([`cmd_run`], [`root::run_root`]).
+    async fn run<Out>(
+        &self,
+        config: Config,
+        machine_id: String,
+        secrets_dir: PathBuf,
+        identity_path: Option<PathBuf>,
+        mode: Mode,
+        renderer: Renderer<'_, Out>,
+    ) -> Result<(), AppError>
+    where
+        Out: PassedTo,
+    {
+        match self {
+            Reached::By(way) => {
+                cmd_run(
+                    *way,
+                    config,
+                    machine_id,
+                    secrets_dir,
+                    identity_path,
+                    mode,
+                    renderer,
+                )
+                .await
+            }
+            // A root holds no key of the machine's to decrypt for, so the
+            // identity is not read.
+            Reached::InRoot(root) => {
+                root::run_root(root, config, machine_id, secrets_dir, mode, renderer).await
+            }
+        }
+    }
+}
+
 impl MachineArgs {
     /// The way in to the machine these name ([`way_in_to`]).
     fn way_in(&self, config: &Config) -> Result<WayIn, ConfigError> {
@@ -308,6 +385,8 @@ pub enum Cmd {
         #[command(flatten)]
         machine: MachineArgs,
         #[command(flatten)]
+        root: RootArgs,
+        #[command(flatten)]
         select: SelectArgs,
         #[command(flatten)]
         output: OutputArgs,
@@ -328,6 +407,8 @@ pub enum Cmd {
     Apply {
         #[command(flatten)]
         machine: MachineArgs,
+        #[command(flatten)]
+        root: RootArgs,
         #[command(flatten)]
         approval: ApprovalArgs,
         #[command(flatten)]
@@ -478,6 +559,10 @@ pub enum AppError {
 
     #[error(transparent)]
     Embedded(#[from] EmbeddedError),
+
+    /// A run into a root was refused, or went wrong inside the root.
+    #[error(transparent)]
+    Root(#[from] root::RootError),
 
     /// A run or a shell in a dev VM could not find lusid's own directories
     /// on this machine, where a VM is kept, or could not make its HTTP client.
@@ -918,61 +1003,51 @@ pub async fn run(cli: Cli, config: Config) -> Result<(), AppError> {
         Cmd::Check { machine_id, json } => cmd_check(config, machine_id, secrets_dir, json).await,
         Cmd::Preview {
             machine,
+            root,
             select,
             output,
         } => {
-            let way = machine.way_in(&config)?;
+            let reached = Reached::read(&config, &machine, root)?;
             let mode = Mode::Preview {
                 selection: select.select,
             };
-            cmd_run(
-                way,
-                config,
-                machine.machine_id,
-                secrets_dir,
-                identity_path,
-                mode,
-                pick(output),
-            )
-            .await
+            let id = machine.machine_id;
+            reached
+                .run(config, id, secrets_dir, identity_path, mode, pick(output))
+                .await
         }
         Cmd::Apply {
             machine,
+            root,
             approval,
             select,
             output,
         } => {
             // The machine first, so that a name `lusid.toml` does not hold
             // is refused as that, whatever else the command line holds.
-            let way = machine.way_in(&config)?;
+            let reached = Reached::read(&config, &machine, root)?;
             let renderer = pick(output);
             match approval.settle(renderer.answers(), select.select).await? {
                 ApplyFlow::Start(approval) => {
-                    cmd_run(
-                        way,
-                        config,
-                        machine.machine_id,
-                        secrets_dir,
-                        identity_path,
-                        Mode::Apply { approval },
-                        renderer,
-                    )
-                    .await
+                    let (id, mode) = (machine.machine_id, Mode::Apply { approval });
+                    reached
+                        .run(config, id, secrets_dir, identity_path, mode, renderer)
+                        .await
                 }
                 // Each run of the flow reaches the machine anew, as a
                 // `preview` and then an `apply --change-set` would.
                 ApplyFlow::PreviewFirst { selection } => {
                     let run = async |mode: Mode, screen: &mut Screen| {
-                        cmd_run(
-                            way,
-                            config.clone(),
-                            machine.machine_id.clone(),
-                            secrets_dir.clone(),
-                            identity_path.clone(),
-                            mode,
-                            Renderer::<tokio::io::Stdout>::Tui(Some(screen)),
-                        )
-                        .await
+                        reached
+                            .run(
+                                config.clone(),
+                                machine.machine_id.clone(),
+                                secrets_dir.clone(),
+                                identity_path.clone(),
+                                mode,
+                                Renderer::<tokio::io::Stdout>::Tui(Some(screen)),
+                            )
+                            .await
                     };
                     preview_then_apply(selection, run).await
                 }

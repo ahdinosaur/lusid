@@ -1,6 +1,6 @@
 # Apply modes
 
-lusid has three ways to apply a plan: on this machine, in a machine's dev VM, and over SSH. The command is `lusid apply <machine>` for each, where `<machine>` is its id in `lusid.toml`. Its entry says whether it is this machine or one reached over SSH, and `--dev` takes its dev VM instead. `lusid preview <machine>` reaches the machine the same way, shows what the plan would change there, and changes nothing a plan manages: see [Preview first](#preview-first).
+lusid has four ways to apply a plan: on this machine, in a machine's dev VM, over SSH, and into a root that no machine is booted from. The command is `lusid apply <machine>` for each, where `<machine>` is its id in `lusid.toml`. Its entry says whether it is this machine or one reached over SSH, `--dev` takes its dev VM instead, and `--root <dir>` takes [a root](#into-a-root). `lusid preview <machine>` reaches the machine the same way, shows what the plan would change there, and changes nothing a plan manages: see [Preview first](#preview-first).
 
 ## Local
 
@@ -136,6 +136,23 @@ An apply is approved in one of four ways, and the [CLI reference](../reference/c
 - **`--change-set <file>`**: the whole change set a preview gave is approved, and nothing else.
 - **`--step`**, on a terminal: no preview, and a prompt before each epoch. A yes approves the changes that prompt showed.
 
+## Into a root
+
+With `--root <dir>`, run the plan inside a root file system that no machine is booted from. This is how an image is built from the plan that changes the live machine: mount the image's root, apply into it, and close the image.
+
+```sh
+sudo lusid --config ./lusid.toml preview my-server --root /mnt/image
+sudo lusid --config ./lusid.toml apply my-server --root /mnt/image --yes
+```
+
+lusid is handed the directory. Mounting the image there and unmounting it are yours. The entry's `remote` and `hostname` are not read, so the same command builds any machine's entry, and the plan reads the hostname and the user the entry declares.
+
+- It needs root's privileges, and lusid raises none: run it under `sudo`. Without them it refuses before it writes anything.
+- Nothing is started in a root. A unit is enabled and not started, a package cannot start its service, and a plan that holds a secret, a container or a flatpak is refused by name: leave those to the live machine, with `--select` for the rest.
+- A root is no sandbox: the plan's operations run as root there. Enter a root you trust.
+- A build ends with lusid: Ctrl-C ends it where it stands, and so does `q` in the TUI. No `lusid runs` follows it.
+- A root built this way is not ready to release as an image yet. The build leaves its own record under `/var/lib/lusid` in the root, and [the reference](../reference/cli.md#--root-dir) lists what else.
+
 ## Which one when
 
 | Use case | Command |
@@ -143,6 +160,7 @@ An apply is approved in one of four ways, and the [CLI reference](../reference/c
 | Editing your own laptop's config | `apply <machine>`, an entry with no `remote` |
 | Iterating on a plan before deploying it | `apply <machine> --dev` |
 | Seeing what an apply would change, before it | `preview <machine>`, with `--dev` for the dev VM |
+| Building a machine's image from its plan | `apply <machine> --root <dir>`, as root |
 | Configuring a real server (cloud, homelab, SBC) | `apply <machine>`, an entry with a `remote` |
 | Seeing what an earlier run did, and how it ended | `runs <machine>`, then `runs <machine> <run>`, with `--dev` for the dev VM |
 | Coming back to a run that is still going | `runs <machine> <run>`, which follows it to its end and exits as it ended |

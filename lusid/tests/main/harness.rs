@@ -352,6 +352,28 @@ plan = "./{PLAN_NAME}"
         self.lusid_without(&[], args)
     }
 
+    /// As [`lusid`](Self::lusid), with `lusid` run as root, which a run
+    /// that enters a root needs: as it is where the test is root, and
+    /// else as root in a user namespace ([`AS_ROOT`]). Panics, by name,
+    /// on a machine that gives the test neither: a test that enters a
+    /// root fails there, and is never skipped.
+    pub fn lusid_as_root(&self, args: &[&str]) -> Run {
+        let wrapper = as_root();
+        self.run_to_its_end(self.command_under(wrapper, args), args)
+    }
+
+    /// As [`lusid`](Self::lusid), with `lusid` run as a user that is not
+    /// root, wherever the test runs: as it is where the test is no root,
+    /// and else as another user in a user namespace.
+    pub fn lusid_as_no_root(&self, args: &[&str]) -> Run {
+        let wrapper: &[&str] = if this_user_id() == 0 {
+            &["unshare", "--user", "--map-user=65534", "--"]
+        } else {
+            &[]
+        };
+        self.run_to_its_end(self.command_under(wrapper, args), args)
+    }
+
     /// As [`lusid`](Self::lusid), with each variable in `unset` left out of
     /// the environment.
     pub fn lusid_without(&self, unset: &[&str], args: &[&str]) -> Run {
@@ -359,6 +381,12 @@ plan = "./{PLAN_NAME}"
         for name in unset {
             command.env_remove(name);
         }
+        self.run_to_its_end(command, args)
+    }
+
+    /// Run `command`, a `lusid` over this project with `args`, to its
+    /// end, with its stdin closed.
+    fn run_to_its_end(&self, mut command: Command, args: &[&str]) -> Run {
         command.stdin(Stdio::null());
         let output = block_on(async { timeout(RUN_BUDGET, command.output()).await })
             .unwrap_or_else(|_| panic!("`lusid` with {args:?} had not ended after {RUN_BUDGET:?}"))
@@ -537,6 +565,21 @@ plan = "./{PLAN_NAME}"
         command.spawn().expect("start the lusid binary")
     }
 
+    /// As [`start`](Self::start), with `lusid` run as root, as
+    /// [`lusid_as_root`](Self::lusid_as_root) runs it.
+    pub fn start_as_root(&self, args: &[&str]) -> std::process::Child {
+        use std::os::unix::process::CommandExt;
+
+        let wrapper = as_root();
+        let mut command = self.command_under(wrapper, args).into_std();
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0);
+        command.spawn().expect("start the lusid binary")
+    }
+
     /// Attach to the run `run` of a local worker here as a front end that
     /// answers, in place of the terminal UI, which no test has a terminal
     /// for: start what such a front end's `lusid` starts, the worker
@@ -592,7 +635,22 @@ plan = "./{PLAN_NAME}"
 
     /// The `lusid` binary over this project with `args`, not yet started.
     fn command(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_lusid"));
+        self.command_under(&[], args)
+    }
+
+    /// As [`command`](Self::command), with the binary started by the
+    /// words of `wrapper`, a program and its arguments, where it holds
+    /// any.
+    fn command_under(&self, wrapper: &[&str], args: &[&str]) -> Command {
+        let lusid = env!("CARGO_BIN_EXE_lusid");
+        let mut command = match wrapper.split_first() {
+            Some((program, words)) => {
+                let mut command = Command::new(program);
+                command.args(words).arg(lusid);
+                command
+            }
+            None => Command::new(lusid),
+        };
         command
             .arg("--config")
             .arg(self.root())
@@ -614,6 +672,253 @@ plan = "./{PLAN_NAME}"
 
     fn root(&self) -> PathBuf {
         self.dir.path().join("project")
+    }
+}
+
+/// What starts a program as root in a user namespace of its own, with
+/// the user's range of other ids mapped in (`unshare(1)`, util-linux): the
+/// privilege a test that enters a root has, on a machine where it is no
+/// root.
+const AS_ROOT: [&str; 5] = ["unshare", "--user", "--map-root-user", "--map-auto", "--"];
+
+/// The words that start a program as root: none where the test is root,
+/// and else [`AS_ROOT`]. Panics, by name, on a machine that gives the
+/// test neither ([`assert_root_in_a_user_namespace`]).
+fn as_root() -> &'static [&'static str] {
+    if this_user_id() == 0 {
+        return &[];
+    }
+    assert_root_in_a_user_namespace();
+    &AS_ROOT
+}
+
+/// The id of the user the test runs as.
+fn this_user_id() -> u32 {
+    use std::os::unix::fs::MetadataExt;
+
+    fs::metadata("/proc/self")
+        .expect("read this process's own entry in /proc")
+        .uid()
+}
+
+/// Panics, by name, unless this machine gives the test root in a user
+/// namespace: what a test that enters a root runs `lusid` as.
+fn assert_root_in_a_user_namespace() {
+    static GIVEN: OnceLock<Result<(), String>> = OnceLock::new();
+    let given = GIVEN.get_or_init(|| {
+        let mut probe = std::process::Command::new(AS_ROOT[0]);
+        probe.args(&AS_ROOT[1..]).arg("true").stdin(Stdio::null());
+        let probed = within_budget("the probe of a user namespace", move || probe.output());
+        match probed {
+            Ok(output) if output.status.success() => Ok(()),
+            Ok(output) => Err(String::from_utf8_lossy(&output.stderr).trim().to_owned()),
+            Err(error) => Err(error.to_string()),
+        }
+    });
+    if let Err(why) = given {
+        panic!(
+            "this machine gives the test no root in a user namespace, which a test that enters \
+             a root needs: `{}` failed ({why}). Run the suite as root, or give the user a range \
+             in /etc/subuid and /etc/subgid on a kernel that lets a user make a user namespace",
+            [&AS_ROOT[..], &["true"]].concat().join(" ")
+        );
+    }
+}
+
+/// What a [`ScratchRoot`] holds, by its place.
+pub type Listing = std::collections::BTreeMap<String, String>;
+
+/// A root in a temp dir for a run to enter: a root file system no machine
+/// is booted from, made with no network, of this machine's own files.
+///
+/// It holds a copy of each program of [`ScratchRoot::PROGRAMS`] in
+/// `/usr/bin`, with `/bin` a link to it, and each library `ldd` says one
+/// of them or the worker is linked against, the C library among them, at
+/// the library's own path. It holds this machine's `/etc/os-release`, so that
+/// it is of the OS the scratch project's entries declare, a user database
+/// with root alone, whose home is [`ScratchRoot::HOME`], the empty
+/// directories a run mounts over, and an `/etc/resolv.conf` that is a
+/// link into `/run`, as in Debian's image. No package manager and no
+/// `systemctl` is in it.
+pub struct ScratchRoot {
+    dir: TempDir,
+}
+
+impl ScratchRoot {
+    /// Root's home in the root's user database, which is no home on the
+    /// test's machine.
+    pub const HOME: &str = "/var/lib/home-of-root";
+
+    /// The root's own `/etc/resolv.conf`: a link into `/run`.
+    pub const RESOLVER_LINK: &str = "../run/systemd/resolve/stub-resolv.conf";
+
+    /// The programs the root holds: a shell, and what a plan's probes and
+    /// its own commands start in the tests.
+    const PROGRAMS: [&str; 17] = [
+        "sh", "cat", "chmod", "chown", "env", "false", "find", "id", "ln", "ls", "mkdir", "mv",
+        "readlink", "sleep", "stat", "touch", "true",
+    ];
+
+    pub fn new() -> Self {
+        // A program is run from the root, so it is made where one runs.
+        let mut dir = TempDir::new().expect("create the scratch root's temp dir");
+        if !runs_a_program(dir.path()) {
+            let fallback = Path::new(env!("CARGO_TARGET_TMPDIR"));
+            dir = TempDir::new_in(fallback).expect("create the scratch root's temp dir");
+            assert!(
+                runs_a_program(dir.path()),
+                "no scratch directory on this machine runs a program written into it"
+            );
+        }
+        let root = Self { dir };
+        for place in [
+            "dev", "etc", "proc", "run", "sys", "tmp", "usr/bin", "usr/sbin", "var/lib",
+        ] {
+            fs::create_dir_all(root.at(place)).expect("create a directory of the root");
+        }
+        std::os::unix::fs::symlink("usr/bin", root.at("bin")).expect("link /bin");
+        std::os::unix::fs::symlink(Self::RESOLVER_LINK, root.at("etc/resolv.conf"))
+            .expect("link the resolver file");
+        fs::copy("/etc/os-release", root.at("etc/os-release")).expect("copy os-release");
+        let users = format!("root:x:0:0:root:{}:/bin/sh\n", Self::HOME);
+        fs::write(root.at("etc/passwd"), users).expect("write the user database");
+        fs::write(root.at("etc/group"), "root:x:0:\n").expect("write the group database");
+        for program in Self::PROGRAMS {
+            root.copy_program(program);
+        }
+        // The worker `lusid` brings is linked against this machine's
+        // libraries, as the one built beside the `lusid` under test is.
+        let worker = Path::new(env!("CARGO_BIN_EXE_lusid")).with_file_name("lusid-apply");
+        root.copy_libraries_of(&worker);
+        root
+    }
+
+    /// Copy the program `name` of this machine's `PATH` into the root's
+    /// `/usr/bin`, and each library it is linked against to its own path.
+    fn copy_program(&self, name: &str) {
+        let path = std::env::var_os("PATH").expect("the test has a PATH");
+        let program = std::env::split_paths(&path)
+            .map(|dir| dir.join(name))
+            .find(|program| program.is_file())
+            .unwrap_or_else(|| panic!("the program {name} is on this machine's PATH"));
+        fs::copy(&program, self.at("usr/bin").join(name)).expect("copy a program into the root");
+        self.copy_libraries_of(&program);
+    }
+
+    /// Copy each library `program` is linked against into the root, to
+    /// the library's own path.
+    fn copy_libraries_of(&self, program: &Path) {
+        let mut ldd = std::process::Command::new("ldd");
+        ldd.arg(program).stdin(Stdio::null());
+        let linked = within_budget("ldd to say what a program is linked against", move || {
+            ldd.output().expect("start ldd")
+        });
+        assert!(
+            linked.status.success(),
+            "ldd read {}: for the worker, run the suite with `just test`, which builds it",
+            program.display()
+        );
+        // Each library is named by its path, after `=>` or alone on its
+        // line, and the kernel's own has no path.
+        for library in String::from_utf8_lossy(&linked.stdout)
+            .split_whitespace()
+            .filter(|word| word.starts_with('/'))
+        {
+            let place = self.at(library);
+            if !place.exists() {
+                fs::create_dir_all(place.parent().expect("a library is in a directory"))
+                    .expect("create a library's directory");
+                fs::copy(library, place).expect("copy a library into the root");
+            }
+        }
+    }
+
+    /// The root's directory on the test's machine: what `--root` takes.
+    pub fn path(&self) -> &Path {
+        self.dir.path()
+    }
+
+    /// The root's directory as an argument.
+    pub fn arg(&self) -> String {
+        self.path().display().to_string()
+    }
+
+    /// Make a FIFO at `place` inside the root, for an operation there and
+    /// the test to meet at, and return its path on the test's machine.
+    pub fn fifo(&self, place: &str) -> PathBuf {
+        let path = self.at(place);
+        let made = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .expect("start mkfifo");
+        assert!(made.success(), "mkfifo made {}", path.display());
+        path
+    }
+
+    /// The file of the test's machine that `place` names inside the root,
+    /// a path with or without its leading `/`.
+    pub fn at(&self, place: &str) -> PathBuf {
+        self.path().join(place.trim_start_matches('/'))
+    }
+
+    /// What differs in the root since `before`, a [`listing`](Self::listing)
+    /// of it: a line for each place that was added, is gone or holds
+    /// another thing. Empty where the root is as it was.
+    pub fn changed_since(&self, before: &Listing) -> Vec<String> {
+        let after = self.listing();
+        let mut changed = Vec::new();
+        for (place, was) in before {
+            match after.get(place) {
+                None => changed.push(format!("gone: {place}")),
+                Some(is) if is != was => changed.push(format!("changed: {place}")),
+                Some(_) => {}
+            }
+        }
+        for place in after.keys().filter(|place| !before.contains_key(*place)) {
+            changed.push(format!("added: {place}"));
+        }
+        changed.sort();
+        changed
+    }
+
+    /// Everything the root holds, by its place: each directory, each
+    /// link with where it leads, and each file with its mode and a hash
+    /// of its bytes. Two listings are equal where the root is as it was.
+    pub fn listing(&self) -> Listing {
+        use std::os::unix::fs::PermissionsExt;
+
+        fn walk(root: &Path, dir: &Path, found: &mut Listing) {
+            for entry in fs::read_dir(dir).expect("read a directory of the root") {
+                let path = entry.expect("read an entry of the root").path();
+                let place = path.strip_prefix(root).expect("an entry is in the root");
+                let place = format!("/{}", place.display());
+                let kind = fs::symlink_metadata(&path).expect("read an entry's kind");
+                if kind.is_symlink() {
+                    let leads = fs::read_link(&path).expect("read a link");
+                    found.insert(place, format!("link to {}", leads.display()));
+                } else if kind.is_dir() {
+                    found.insert(place, "directory".to_owned());
+                    walk(root, &path, found);
+                } else if !kind.is_file() {
+                    // Never read: a FIFO waits for its other end.
+                    found.insert(place, "neither a file, a directory nor a link".to_owned());
+                } else {
+                    use std::hash::{Hash, Hasher};
+
+                    let bytes = fs::read(&path).expect("read a file of the root");
+                    let mode = kind.permissions().mode() & 0o7777;
+                    // A hash stands for the bytes: a library is megabytes.
+                    let mut hasher = std::hash::DefaultHasher::new();
+                    bytes.hash(&mut hasher);
+                    let hash = hasher.finish();
+                    let what = format!("file, mode {mode:o}, {} byte(s), {hash:x}", bytes.len());
+                    found.insert(place, what);
+                }
+            }
+        }
+        let mut found = Listing::new();
+        walk(self.path(), self.path(), &mut found);
+        found
     }
 }
 

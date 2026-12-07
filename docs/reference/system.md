@@ -1,6 +1,6 @@
 # The `system` object
 
-`system` is the second argument every plan's `setup` function receives. It is what the machine's entry in `lusid.toml` declares: its `hostname`, its `arch`, its `os`, and its [`user`](./lusid-toml.md#user) where it declares one. A plan can branch on any of them. A [`lusid check`](./cli.md#check), a preview and an apply of one entry read the same `system`, by every way in: on this machine, in the dev VM and over SSH. Nothing of it is detected on a machine.
+`system` is the second argument every plan's `setup` function receives. It is what the machine's entry in `lusid.toml` declares: its `hostname`, its `arch`, its `os`, and its [`user`](./lusid-toml.md#user) where it declares one. A plan can branch on any of them. A [`lusid check`](./cli.md#check), a preview and an apply of one entry read the same `system`, by every way in: on this machine, in the dev VM, over SSH and inside a root. Nothing of it is detected on a machine.
 
 ```yaml
 setup: (params, system) =>

@@ -152,7 +152,7 @@ What each type's probe does where what it rests on is not there:
 
 ## Offline
 
-A machine is **offline** where it is not booted: a root, a directory that holds a root file system. The worker is told so, by `lusid-apply --offline`, and detects nothing. No command of `lusid` passes the flag yet.
+A machine is **offline** where it is not booted: a root, a directory that holds a root file system. The worker is told so, by `lusid-apply --offline`, and detects nothing. `lusid preview` and `lusid apply` pass the flag where they run inside a root, under [`--root`](./cli.md#--root-dir), and nowhere else.
 
 Each resource type says what an atom of it does offline, from the atom alone:
 

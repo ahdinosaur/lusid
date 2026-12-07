@@ -198,6 +198,14 @@ impl Command {
         self
     }
 
+    /// Start the command with none of this process's environment: it finds
+    /// the variables [`env`](Self::env) and [`envs`](Self::envs) gave it,
+    /// and no other.
+    pub fn env_clear(&mut self) -> &mut Self {
+        self.cmd.env_clear();
+        self
+    }
+
     pub fn current_dir<P: AsRef<Path>>(&mut self, dir: P) -> &mut Command {
         self.cmd.current_dir(dir);
         self

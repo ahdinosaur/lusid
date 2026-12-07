@@ -4,10 +4,13 @@
 //! type in the crate root, and [`run_worker`] runs a worker by any of them:
 //! it is the one place a worker is started. [`way_in`] says which of the
 //! three a run of a machine takes, from the machine's entry in `lusid.toml`.
+//! A fourth, the way into a root that is not booted, is in
+//! [`root`](crate::root), and a flag names it.
 //!
 //! The dev and the remote way hold a [`Session`], which every step they
-//! take on their machine goes through: an SSH session, or in a test a
-//! stand-in that records each step and starts a worker of its own. So the
+//! take on their machine goes through, and so does the way into a root: an
+//! SSH session, a root that is entered, or in a test a stand-in that
+//! records each step and starts a worker of its own. So the
 //! steps before a worker starts, and what a way gives back after it, run in
 //! a test with no connection.
 
@@ -529,6 +532,19 @@ impl WorkerCommand {
         self
     }
 
+    /// The same command, with the worker told that its machine is not
+    /// booted: `--offline`. The way into a root gives it, and no other.
+    pub fn told_offline(mut self) -> Self {
+        self.args.push("--offline".to_owned());
+        self
+    }
+
+    /// The command's words, the program first: for a way in that starts
+    /// the worker by no shell.
+    pub fn words(&self) -> impl Iterator<Item = &std::ffi::OsStr> {
+        std::iter::once(self.program.as_os_str()).chain(self.args.iter().map(std::ffi::OsStr::new))
+    }
+
     /// The command as one line for a POSIX shell, each word quoted where it
     /// needs to be.
     pub fn shell_line(&self) -> String {
@@ -672,9 +688,9 @@ pub(crate) async fn start_here(command: &WorkerCommand) -> Result<Worker, AppErr
 /// of its stderr.
 pub(crate) type Ran = (Option<u32>, String, String);
 
-/// The connection the dev and the remote way reach their machine over.
-/// Every step either takes on its machine is one of these five, so a
-/// stand-in for the session sees them all.
+/// The connection the dev and the remote way reach their machine over,
+/// and the way into a root its root. Every step one of them takes there
+/// is one of these five, so a stand-in for the session sees them all.
 pub(crate) trait Session {
     /// Run a short **one-shot** command to its end, where the caller wants
     /// to inspect the output (bootstrap, install, cleanup).

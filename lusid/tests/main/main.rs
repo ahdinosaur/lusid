@@ -23,6 +23,7 @@ mod plan_names;
 mod preview;
 mod record;
 mod requires_key;
+mod root_apply;
 mod runs;
 mod selection;
 mod skill;

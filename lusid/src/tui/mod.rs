@@ -212,7 +212,8 @@ pub enum TuiError {
     /// The operator left the terminal UI before the run had ended: no
     /// final event was read, and the worker was not seen to end. What
     /// becomes of the run is its way in's to say: a run on this machine
-    /// goes on, and one in a dev VM or over SSH ends with its session.
+    /// goes on, one in a dev VM or over SSH ends with its session, and
+    /// one inside a root ends with `lusid`.
     #[error("the terminal UI was left before the run had ended")]
     Left,
 
@@ -281,6 +282,13 @@ impl Screen {
         screen.app.came_back = true;
         screen.cancel = Some(cancel);
         screen
+    }
+
+    /// Say that the run this screen shows next is `lusid`'s own, as a run
+    /// inside a root is: it ends when `lusid` does, where every other
+    /// run goes on. The screen then says that leaving ends the run.
+    pub(crate) fn of_a_run_that_ends_with_lusid(&mut self) {
+        self.app.ends_with_lusid = true;
     }
 
     /// How the run ended, once the screen has read its final event.
@@ -932,6 +940,10 @@ struct TuiApp {
     /// stream that ends with no final event is a run that did not end.
     came_back: bool,
 
+    /// The run ends when `lusid` does ([`Screen::of_a_run_that_ends_with_lusid`]),
+    /// so leaving the screen while it is in flight ends it.
+    ends_with_lusid: bool,
+
     /// Where this screen stands with telling its run to stop.
     cancel: Cancel,
 
@@ -1033,6 +1045,7 @@ impl TuiApp {
             answer: None,
             stream_ended: false,
             came_back: false,
+            ends_with_lusid: false,
             cancel: Cancel::Idle,
             ended_at: None,
             stderr_buffer: String::new(),
@@ -3000,6 +3013,9 @@ fn footer_hint(app: &TuiApp) -> String {
         Cancel::Told => " · told to stop, and stops once what it has out has ended".to_string(),
         _ => String::new(),
     };
+    if app.ends_with_lusid {
+        return format!("q quit, which ends the run · ? help · {pages}");
+    }
     format!("q leave, the run goes on{cancel} · ? help · {pages}")
 }
 
@@ -3010,7 +3026,9 @@ fn draw_help_overlay(frame: &mut Frame, body: Rect, app: &TuiApp) {
     // What `q` does to the run, and the key that cancels only while it
     // would: the help lists no key that does nothing.
     let cancel = format!("{CANCEL_KEY}            cancel the run (asks first)");
-    let mut quit = if app.leaves_a_run_in_flight() {
+    let mut quit = if app.leaves_a_run_in_flight() && app.ends_with_lusid {
+        vec!["q / Ctrl-C   quit lusid, which ends the run"]
+    } else if app.leaves_a_run_in_flight() {
         vec!["q / Ctrl-C   leave: the run goes on"]
     } else {
         vec!["q / Ctrl-C   quit lusid"]
@@ -10351,6 +10369,20 @@ mod tests {
             assert!(footer.contains("q quit"), "{footer:?}");
             assert!(!footer.contains("leave"), "{footer:?}");
         }
+    }
+
+    #[test]
+    fn the_footer_of_a_run_that_ends_with_lusid_says_that_leaving_ends_the_run() {
+        let lines = web_record();
+        let in_flight = &lines[..lines.len() - 1];
+        let mut screen = Screen::new();
+        screen.of_a_run_that_ends_with_lusid();
+
+        read(&mut screen, "apply web --root /mnt/root", in_flight);
+
+        let footer = render_footer(120, &screen.app);
+        assert!(footer.contains("q quit, which ends the run"), "{footer:?}");
+        assert!(!footer.contains("the run goes on"), "{footer:?}");
     }
 
     #[test]

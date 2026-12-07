@@ -172,6 +172,7 @@ How the machine is reached is read from its entry, so the command is the same fo
 | Flag | On | What |
 | --- | --- | --- |
 | [`--dev`](#--dev) | both | Rehearse in the machine's dev VM, in place of the machine. |
+| [`--root <dir>`](#--root-dir) | both | Run inside a root that no machine is booted from, in place of the machine. |
 | [`--select <name>`](#selecting-a-part-of-a-plan) | both | Cover a part of the plan. May be given more than once. |
 | [`--json`](#--json) | both | Write the worker's event stream on stdout, and nothing else there. |
 | `--yes` / `-y` | `apply` | Preview nothing, and approve every epoch, unseen. See [Approving an apply](#approving-an-apply). |
@@ -182,7 +183,7 @@ What either writes is under [Output](#output), and what it exits with under [Exi
 
 ### A run goes on without lusid
 
-A run belongs to its worker, by every way in: on this machine, in a dev VM and over SSH. lusid watches it. Once the run has started, it goes to its end when lusid goes: lusid is killed, its terminal is closed, the program that reads `--json` or the plain log goes away, or the SSH session to the run's machine closes. [Its record](#the-record-of-a-run) holds the rest, and ends with the final event.
+A run belongs to its worker, on this machine, in a dev VM and over SSH, and lusid watches it. This section is of those three ways in: a run [inside a root](#--root-dir) is lusid's own, and ends with it. Once the run has started, it goes to its end when lusid goes: lusid is killed, its terminal is closed, the program that reads `--json` or the plain log goes away, or the SSH session to the run's machine closes. [Its record](#the-record-of-a-run) holds the rest, and ends with the final event.
 
 - **Ctrl-C reaches lusid, and not the run.** So does a terminal that closes. The run has a session of its own, with no terminal, from its first instant. In the TUI, `q` and Ctrl-C leave the run, and while the run is in flight the footer says so: `q leave, the run goes on`.
 - **A Ctrl-C in the first instant of a run on this machine** reaches the run too, before it has its session, and ends it before it has begun anything. lusid then says nothing of a run it leaves, and exits `130`.
@@ -239,6 +240,54 @@ lusid --config ./lusid.toml apply my-server --dev
 With `--dev` the run goes to the machine's dev VM, in place of the machine: a QEMU VM on this machine that matches the entry, which lusid reaches over SSH. The VM is made where there is none, booted where it is not running, and left running, so a later run reuses it. Cloud images are cached under `~/.cache/lusid/vm/images/`. The machine itself is not reached, whatever its entry holds, so `--dev` rehearses a plan for a machine with a `remote` and for one with none.
 
 A change set is of the machine its preview probed. Hand `apply --dev` the stream of a `preview --dev`, and `apply` that of a `preview`.
+
+### `--root <dir>`
+
+```sh
+sudo lusid --config ./lusid.toml preview my-server --root /mnt/image
+sudo lusid --config ./lusid.toml apply my-server --root /mnt/image --yes
+```
+
+With `--root` the run goes inside the root at `<dir>`, in place of the machine. A root is a directory that holds a root file system no machine is booted from, such as the mounted root of an image. lusid is handed the directory: opening the image and closing it again are yours.
+
+The flag names a way in, as `--dev` does. So the entry's `remote` and its `hostname` are not read, and an entry of any machine is built alike. The entry gives the plan and what the plan reads as its [`system`](./system.md). `--root` is refused beside `--dev`.
+
+- **What it takes.** Root's privileges, which lusid does not raise: run lusid as root, as under `sudo`, or as root in a user namespace, as under `unshare --user --map-root-user --map-auto`. A lusid that is not root refuses before it stages anything, and exits `1`:
+
+  ```
+  entering the root /mnt/image takes root's privileges, and lusid runs as the user id 1000: nothing was staged. Run lusid as root, as under `sudo`, or as root in a user namespace, as under `unshare --user --map-root-user --map-auto`
+  ```
+
+  Root in a user namespace is root over your own files alone: what the plan makes as root is yours on the disk, and a file that is root's on the disk is nobody's inside. So it suits a root you made as yourself, as a test's scratch root is. The mounted root of an image, whose files are root's, takes real root.
+
+  This machine needs `unshare`, `nsenter`, `mount` and `umount` of util-linux, `sh`, and `cat`, `chmod`, `cp`, `dirname`, `mkdir` and `rm` of coreutils.
+- **What the root has to hold.** A root that lacks one of these is refused, or its run ends as the worker starts, by a message that names what is missing:
+  - The directories `/run`, `/proc`, `/sys` and `/dev`, each a directory and no link.
+  - An `/etc/passwd` that gives the user with the id 0 a home.
+  - An `/usr/sbin`, where `policy-rc.d` goes.
+  - The libraries the worker is linked against: a C library, glibc, no older than the one the worker was built against, and `libgcc_s`. The message for these is the loader's own.
+  - Programs this machine can run: the worker lusid brings is the one built for the entry's `arch`, and nothing emulates another.
+  - The OS the entry declares, in its `/etc/os-release`. The worker reads the root's file and not this machine's, and a root of another OS is [refused by name](#preview-machine-and-apply-machine) before any probe, with exit `2`.
+- **How the worker runs.** As root, with the root as its root directory, in mount, process and host-name spaces of its own. `/proc` is that process space's, `/sys` and `/dev` are this machine's, and `/run` is a file system in memory that the run alone has. The worker is told it is [offline](./resources.md#offline): nothing is started, and a plan that holds what cannot be applied there, a secret among it, ends as a plan error that names the item.
+- **Its environment** holds nothing of yours. lusid sets `PATH`, to `/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`, and `HOME`, to root's home as the root's own `/etc/passwd` gives it. The worker adds `SYSTEMD_OFFLINE=1` and `SYSTEMD_IN_CHROOT=1`.
+- **The plan reads the entry.** Its `system.hostname` and `system.user` are the entry's, never the hostname of the run's host-name space, which is this machine's, and never root.
+- **A resolver file** is where the root's `/etc/resolv.conf` reads one, with what this machine's `/etc/resolv.conf` holds. Each link is followed inside the root, never onto this machine. A root whose link leads under `/proc`, `/sys` or `/dev` is refused by name, and so is one whose `/usr/sbin/policy-rc.d` does: those are this machine's own during the run.
+  - Where it leads into `/run`, as in Debian's image, the file is written on the run's own `/run`, and is gone with it. The link is as it was.
+  - Where it is a file of the root's own, this machine's is bound over it for the run. The root's file is as it was after, to the byte.
+  - Where the root has none, an empty file is made to bind over, and taken out after.
+- **No package starts a service.** For the run, `/usr/sbin/policy-rc.d` answers 101, which forbids every action `invoke-rc.d` asks about. lusid's is bound over the root's own, which is as it was after. Where the root has none, an empty file is made to bind over, and taken out after.
+- **Where lusid stages.** Under `/run/lusid` inside the root, on the run's own `/run`: the worker, the plan directory and what the plan reads of the project outside it, and the change set of an apply held to one. None of it is written to the root's disk. No secret is staged for decrypting: a root holds no host key.
+- **After the run** nothing of these is in the root: no worker, no plan, no `policy-rc.d` and no resolver file of lusid's, no mount, and no process. The run's spaces end with it, and every process started inside them ends there, one that a package's script left behind included.
+- **What a build still leaves.** A root built this way is no image to release yet. A later lusid takes these out too:
+  - The run's record, `/var/lib/lusid/runs/<run>.jsonl`, the `begin.lock` beside it, the directories made to hold them, and beside the record of a run that was ended the road it was answered on, `<run>.answers`.
+  - The worker's cache, `.cache/lusid` under root's home, where an item stages a download there, as an `apt-repo` item does.
+  - `/etc/machine-id`, `/var/lib/systemd/random-seed` and `/var/lib/systemd/credential.secret`, where a script of the run made one.
+
+  What an operation of the plan left stays, as on a live machine: apt's lists and archives, and lines in the logs.
+- **The run is lusid's.** The worker is not told to carry on. A lusid that is ended takes the run's spaces with it, and so the worker, where it stands: Ctrl-C ends a build, and so does a terminal that closes. What lusid made in the root to bind over is taken out then too, unless what holds the run's spaces is itself killed, as by `SIGKILL` to lusid's process group, or an operation of the plan unmounted what it reaches them through: an empty `/usr/sbin/policy-rc.d` or resolver file may then be left. In the TUI the footer of a run in flight says so: `q quit, which ends the run`.
+- **What an ended build exits with.** Never `6`: no run is left. A TUI that is left while the run is in flight exits `1`, and says `the terminal UI was left before the run had ended`. A signal that ends lusid ends it as the system does, which a shell reads as `128 + n`. A build that runs to its end exits as [any run](#exit-codes).
+- **A root is run as root, and is no sandbox.** lusid's own steps follow every link inside the root, so nothing lusid stages, mounts or takes out lands on this machine. What the plan's operations and the root's own programs do, they do as root with this machine's `/dev` and `/sys` in reach, and a link in the root that leads under `/proc`, `/sys` or `/dev` leads a write of theirs onto this machine. Enter a root you would run a program from as root. Nothing follows a run in a root: [`runs`](#runs-machine) takes no `--root`, and no [MCP tool](#mcp) builds into one.
+- **A change set** is of the root its preview probed. Hand `apply --root` the stream of a `preview --root` of the same root.
 
 ### Over SSH
 
@@ -1415,7 +1464,7 @@ For a program that reads it:
 | `3` | The change set of an apply's `--change-set` was not applied in full. The worker refused it before any probe, or the run stopped before the first operation of an epoch that is not as the change set holds it, as when the machine or the plan has changed since the preview. Epochs applied before it stay applied. lusid exits `3` itself, before any worker starts, over a file it read and can take no change set from. A fresh preview gives a change set that fits: see [Approving an apply](#approving-an-apply). |
 | `4` | The run needs approval: it asked, and nobody was there to answer. An apply of a change set asks about a change the preview could not know, and an apply under `--step` before each epoch. Nothing failed. Epochs applied before it stay applied, and no operation of that epoch has run. For a change the preview could not know, a fresh preview gives a change set that holds the change: see [A change the preview could not know](#a-change-the-preview-could-not-know). For an epoch of `--step`, apply again and answer. |
 | `130` | The run was aborted. At an ask, a per-epoch one or the one about a change the preview could not know, the operator said no. Or the run was [canceled](#canceling-a-run), by `runs <machine> <run> --cancel`, by `x` in [the TUI of that command](#a-run-on-a-terminal), or by `SIGTERM` or `SIGINT` to its worker, and stopped before the next thing it would have started. The final event says which, and where the run stood. Epochs applied before it stay applied. lusid exits `130` itself where an apply [on a terminal](#on-a-terminal) got no yes to a preview it showed: no apply of that preview was started. |
-| `6` | lusid left a run before the run had ended, by any way in: a signal ended lusid, the TUI was left, the program that read `--json` or the plain log went away, the SSH session to the run's machine closed with no exit status of the worker, or lusid could not go on watching for any other reason, as over a stream it refuses. Its line says which. The run [goes on without lusid](#a-run-goes-on-without-lusid), and how it ends is in its record. Or lusid followed a run with [`runs <machine> <run>`](#runs-machine), and stopped watching before it had shown how that run ended, in flight or over. No worker exits `6`, and no run ends with it. |
+| `6` | lusid left a run before the run had ended, by any way in but [the one into a root](#--root-dir): a signal ended lusid, the TUI was left, the program that read `--json` or the plain log went away, the SSH session to the run's machine closed with no exit status of the worker, or lusid could not go on watching for any other reason, as over a stream it refuses. Its line says which. The run [goes on without lusid](#a-run-goes-on-without-lusid), and how it ends is in its record. Or lusid followed a run with [`runs <machine> <run>`](#runs-machine), and stopped watching before it had shown how that run ended, in flight or over. No worker exits `6`, and no run ends with it. |
 | `128 + n` | Signal `n` ended a local worker, e.g. `137` for `SIGKILL`. The worker of an apply or a preview takes `SIGTERM` and `SIGINT` as a cancel, and exits `130` with its final event written. Once lusid has started a worker on this machine, a signal that ends lusid itself with no run in flight gives this too, and so does one in a run's first instant that ended the run with lusid. |
 | any other | The worker's own code, passed on as it is, e.g. `101` when the worker panicked. |
 

@@ -97,6 +97,12 @@ lusid --config ./lusid.toml apply my-server --dev
 lusid --config ./lusid.toml ssh   my-server --dev   # shell inside the VM
 ```
 
+**Into a root** - with `--root <dir>`, run the plan inside a root file system that no machine is booted from, such as the mounted root of an image. It needs root's privileges, and nothing is started there. See [the reference](./docs/reference/cli.md#--root-dir) for what a build leaves in the root:
+
+```sh
+sudo lusid --config ./lusid.toml apply my-server --root /mnt/image --yes
+```
+
 **Over SSH** - an entry with a `remote` is a real machine reached over SSH, from any machine, its own included. Add a `remote = { host = "..." }` block to the machine entry, then:
 
 ```sh
