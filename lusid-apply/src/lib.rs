@@ -3390,7 +3390,7 @@ setup: (params, system) => []
         assert!(
             message.contains(
                 "Invalid parameter \"paths\": Invalid list item at index 1: \
-                 Value does not match expected type"
+                 Expected target-path or absolute string, got value 3"
             ),
             "{message}"
         );
@@ -3430,7 +3430,7 @@ setup: (params, system) => []
                  case at index 0: Missing required parameter \"packages\", \
                  Unknown parameter \"package\"; \
                  case at index 1: Invalid parameter \"package\": \
-                 Value does not match expected type"
+                 Expected string, got value 3"
             ),
             "{message}"
         );

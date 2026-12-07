@@ -29,6 +29,8 @@ use rimu::{Span, Spanned, Value, ValueObject};
 use rimu_interop::FromRimu;
 use thiserror::Error;
 
+use crate::parse::expected;
+
 /// Coercion context for [`validate`], and what a parser of params is handed
 /// ([`ParseParams`]): the project's directory, which a `host-path` is named
 /// within ([`SourceName`]).
@@ -377,12 +379,28 @@ impl FromRimu for ParamTypes {
     }
 }
 
+/// What a value of the type must be, in the words a resource's parse error
+/// uses for the same type, as `number` or `target-path or absolute string`.
+impl fmt::Display for ParamType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Boolean => expected::BOOLEAN,
+            Self::String => expected::STRING,
+            Self::Number => expected::NUMBER,
+            Self::List { .. } => expected::LIST,
+            Self::Object { .. } => expected::OBJECT,
+            Self::HostPath => expected::HOST_PATH,
+            Self::TargetPath => expected::TARGET_PATH,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Error, Display)]
 pub enum ValidateValueError {
-    /// Value does not match expected type
+    /// Expected {expected_type}, got value {got_value}
     TypeMismatch {
         expected_type: Box<Spanned<ParamType>>,
-        got_value: Box<Spanned<Value>>,
+        got_value: Box<Spanned<QuotedValue>>,
     },
 
     /// Invalid list item at index {index}: {error}
@@ -400,7 +418,7 @@ pub enum ValidateValueError {
     },
 
     /// {error}
-    TargetPath {
+    Parse {
         expected_type: Box<Spanned<ParamType>>,
         error: Box<Spanned<ParseError>>,
     },
@@ -416,7 +434,7 @@ impl ValidateValueError {
                 expected_type,
                 got_value,
             } => Some(in_a_file(got_value.span()).unwrap_or_else(|| expected_type.span())),
-            Self::TargetPath {
+            Self::Parse {
                 expected_type,
                 error,
             } => Some(in_a_file(error.span()).unwrap_or_else(|| expected_type.span())),
@@ -561,10 +579,10 @@ pub fn innermost_span<E: Clone>(error: &Spanned<E>, inner: impl Fn(&E) -> Option
     inner(error.inner()).unwrap_or_else(|| error.span())
 }
 
-fn mismatch(typ: &Spanned<ParamType>, value: &Spanned<Value>) -> ValidateValueError {
+fn mismatch(typ: &Spanned<ParamType>, value: Value, span: Span) -> ValidateValueError {
     ValidateValueError::TypeMismatch {
         expected_type: Box::new(typ.clone()),
-        got_value: Box::new(value.clone()),
+        got_value: Box::new(Spanned::new(QuotedValue::new(value), span)),
     }
 }
 
@@ -612,7 +630,13 @@ fn coerce_type(
         (ParamType::HostPath, Value::String(s)) => {
             let path = Path::new(&s);
             if !path.is_relative() {
-                return Err(mismatch(param_type, &Spanned::new(Value::String(s), span)));
+                return Err(ValidateValueError::Parse {
+                    expected_type: Box::new(param_type.clone()),
+                    error: Box::new(Spanned::new(
+                        ParseError::HostPathNotRelative { value: s },
+                        span,
+                    )),
+                });
             }
             let origin = coerce_origin(&span, ctx);
             Ok(Spanned::new(Value::HostPath(origin.join(path)), span))
@@ -625,7 +649,7 @@ fn coerce_type(
         (ParamType::TargetPath, val @ (Value::TargetPath(_) | Value::String(_))) => {
             let path =
                 parse_target_path(Spanned::new(val.clone(), span.clone())).map_err(|error| {
-                    ValidateValueError::TargetPath {
+                    ValidateValueError::Parse {
                         expected_type: Box::new(param_type.clone()),
                         error: Box::new(error),
                     }
@@ -671,7 +695,7 @@ fn coerce_type(
             Ok(Spanned::new(Value::Object(out), span))
         }
 
-        (_, value_inner) => Err(mismatch(param_type, &Spanned::new(value_inner, span))),
+        (_, value_inner) => Err(mismatch(param_type, value_inner, span)),
     }
 }
 
@@ -1009,16 +1033,61 @@ mod tests {
         let ParamsValidationError::Struct(boxed) = err else {
             panic!("expected Struct error");
         };
-        // Pin down the *cause* - `TypeMismatch` (absolute string failed
-        // host-path coercion), not e.g. a structural `MissingParam`.
+        // Pin down the *cause* - the rule a resource's host path is held
+        // to, not e.g. a structural `MissingParam`.
         match boxed.errors.first() {
             Some(ParamValidationError::InvalidParam { error, .. }) => {
                 assert!(
-                    matches!(error.as_ref(), ValidateValueError::TypeMismatch { .. }),
-                    "expected TypeMismatch, got {error:?}"
+                    matches!(
+                        error.as_ref(),
+                        ValidateValueError::Parse { error, .. }
+                            if matches!(error.inner(), ParseError::HostPathNotRelative { .. })
+                    ),
+                    "expected HostPathNotRelative, got {error:?}"
                 );
             }
             other => panic!("expected InvalidParam, got {other:?}"),
+        }
+    }
+
+    /// A value the type refuses is said as a resource's parse error says it:
+    /// one of the wrong type by the type it wants and the value it got, as a
+    /// plan writes it.
+    #[test]
+    fn a_value_the_type_refuses_says_why_as_a_resource_s_parse_error_does() {
+        for (typ, value, says) in [
+            (
+                ParamType::Boolean,
+                Value::Number(Number::from(1u32)),
+                r#"Invalid parameter "p": Expected boolean, got value 1"#,
+            ),
+            (
+                ParamType::HostPath,
+                Value::Boolean(false),
+                r#"Invalid parameter "p": Expected host-path or relative string, got value false"#,
+            ),
+            (
+                ParamType::HostPath,
+                Value::String("/abs/path".into()),
+                r#"Invalid parameter "p": Host-path string "/abs/path" must be relative"#,
+            ),
+            (
+                ParamType::TargetPath,
+                Value::Boolean(true),
+                r#"Invalid parameter "p": Expected target-path or absolute string, got value true"#,
+            ),
+        ] {
+            let schema = struct_schema(vec![("p", typ, false)]);
+            let error = validate(
+                Some(&schema),
+                Some(obj(vec![("p", value)], empty_span())),
+                &ctx(),
+            )
+            .expect_err("the type refuses the value");
+            assert_eq!(
+                error.to_string(),
+                format!("Parameter struct did not match all fields: {says}")
+            );
         }
     }
 
@@ -1069,8 +1138,8 @@ mod tests {
         };
         match boxed.errors.as_slice() {
             [ParamValidationError::InvalidParam { error, .. }] => match error.as_ref() {
-                ValidateValueError::TargetPath { error, .. } => (error.inner().clone(), span),
-                error => panic!("expected TargetPath, got {error:?}"),
+                ValidateValueError::Parse { error, .. } => (error.inner().clone(), span),
+                error => panic!("expected Parse, got {error:?}"),
             },
             errors => panic!("expected one InvalidParam, got {errors:?}"),
         }

@@ -104,6 +104,24 @@ fn write_quoted(value: &Value, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     }
 }
 
+/// What a value of each type must be, as an error says it: here, and for
+/// a plan's declared param by `ParamType`'s `Display`.
+pub(crate) mod expected {
+    pub const BOOLEAN: &str = "boolean";
+
+    pub const STRING: &str = "string";
+
+    pub const NUMBER: &str = "number";
+
+    pub const LIST: &str = "list";
+
+    pub const OBJECT: &str = "object";
+
+    pub const HOST_PATH: &str = "host-path or relative string";
+
+    pub const TARGET_PATH: &str = "target-path or absolute string";
+}
+
 /// Failures while parsing a Rimu value into a typed Rust value.
 #[derive(Debug, Clone, Error, Display)]
 pub enum ParseError {
@@ -273,7 +291,7 @@ impl StructFields {
             }),
             other => Err(Spanned::new(
                 ParseError::TypeMismatch {
-                    expected: "object",
+                    expected: expected::OBJECT,
                     got: QuotedValue::new(other),
                 },
                 span,
@@ -536,7 +554,7 @@ pub fn parse_string(value: Spanned<Value>) -> Result<String, Spanned<ParseError>
         Value::String(s) => Ok(s),
         other => Err(Spanned::new(
             ParseError::TypeMismatch {
-                expected: "string",
+                expected: expected::STRING,
                 got: QuotedValue::new(other),
             },
             span,
@@ -551,7 +569,7 @@ pub fn parse_bool(value: Spanned<Value>) -> Result<bool, Spanned<ParseError>> {
         Value::Boolean(b) => Ok(b),
         other => Err(Spanned::new(
             ParseError::TypeMismatch {
-                expected: "boolean",
+                expected: expected::BOOLEAN,
                 got: QuotedValue::new(other),
             },
             span,
@@ -566,7 +584,7 @@ pub fn parse_number(value: Spanned<Value>) -> Result<Number, Spanned<ParseError>
         Value::Number(n) => Ok(n),
         other => Err(Spanned::new(
             ParseError::TypeMismatch {
-                expected: "number",
+                expected: expected::NUMBER,
                 got: QuotedValue::new(other),
             },
             span,
@@ -632,7 +650,7 @@ pub fn parse_host_path(value: Spanned<Value>) -> Result<PathBuf, Spanned<ParseEr
         other => {
             return Err(Spanned::new(
                 ParseError::TypeMismatch {
-                    expected: "host-path or relative string",
+                    expected: expected::HOST_PATH,
                     got: QuotedValue::new(other),
                 },
                 span,
@@ -686,7 +704,7 @@ pub fn parse_target_path(value: Spanned<Value>) -> Result<String, Spanned<ParseE
         other => {
             return Err(Spanned::new(
                 ParseError::TypeMismatch {
-                    expected: "target-path or absolute string",
+                    expected: expected::TARGET_PATH,
                     got: QuotedValue::new(other),
                 },
                 span,
@@ -734,7 +752,7 @@ where
     let Value::List(items) = value else {
         return Err(Spanned::new(
             ParseError::TypeMismatch {
-                expected: "list",
+                expected: expected::LIST,
                 got: QuotedValue::new(value),
             },
             span,
@@ -790,7 +808,7 @@ mod tests {
             at(Value::List(vec![])),
         ]);
         let error = ParseError::TypeMismatch {
-            expected: "string",
+            expected: expected::STRING,
             got: QuotedValue::new(value),
         };
         assert_eq!(

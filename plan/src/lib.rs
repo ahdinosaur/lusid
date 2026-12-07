@@ -1078,7 +1078,43 @@ setup: (params, system) =>
             let span = error.span().expect("the error is placed in the plan file");
             assert_eq!(&source[span.range()], written);
             assert!(span.source().as_str().ends_with("/plan.lusid"), "{span:?}");
+
+            let message = error.to_string();
+            assert!(message.contains(r#"Invalid parameter "root""#), "{message}");
+            assert!(message.contains("must be spelled one way"), "{message}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_param_of_the_wrong_type_is_a_plan_error_that_names_the_param_the_type_and_the_value()
+    {
+        const COUNTED: &str = r#"name: "counted"
+version: "0.1.0"
+
+params:
+  count:
+    type: "number"
+
+setup: (params, system) => []
+"#;
+        let source = r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "./counted.lusid"
+    id: "counted"
+    params:
+      count: "three"
+"#;
+        let error = planned(&[("plan.lusid", source), ("counted.lusid", COUNTED)], None)
+            .await
+            .expect_err("a string is no number");
+
+        let message = error.to_string();
+        assert!(
+            message.contains(r#"Invalid parameter "count": Expected number, got value "three""#),
+            "{message}"
+        );
     }
 
     #[tokio::test]
