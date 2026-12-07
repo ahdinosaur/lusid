@@ -85,7 +85,7 @@ pub use crate::check::{CheckOptions, Reads, Sound, Unread, check, reads};
 use crate::message::message_for_stream;
 use crate::output::{OUTPUT_BOUND, Written, read_output};
 pub use crate::read::{Read, ReadError, read_records};
-use crate::record::Record;
+use crate::record::{Held, Record};
 pub use crate::record::{RECORDS_KEPT, RecordError};
 use crate::run::{Effect, Ending, Input, Probe, Run, Writes};
 pub use crate::session::{OwnSessionError, own_session};
@@ -779,8 +779,13 @@ pub async fn apply(options: ApplyOptions) -> Result<(), RunNotSucceeded> {
             let started = emit(AppUpdate::RunStarted(begun.start)).await;
             match opened.and(started).and(signalled) {
                 Ok(signalled) => {
-                    let (paths, change_set) = (begun.paths, begun.change_set);
-                    run(options, paths, name, change_set, signalled, &mut redactor).await
+                    let began = Began {
+                        paths: begun.paths,
+                        records: begun.records,
+                        name,
+                        change_set: begun.change_set,
+                    };
+                    run(options, began, signalled, &mut redactor).await
                 }
                 Err(error) => Err(error),
             }
@@ -835,8 +840,29 @@ struct Begun {
     /// read from.
     paths: Paths,
 
+    /// The records' directory, held open since the run made sure of it:
+    /// the run's record was begun through it, and its road is made
+    /// through it.
+    records: Held,
+
     /// What the run says of itself, as its second event.
     start: RunStart,
+
+    /// The change set of an apply held to one, as it read.
+    change_set: Option<Result<ChangeSet, ChangeSetRefusal>>,
+}
+
+/// What a run that has said what it is goes on with: what [`begin`] found,
+/// less what the run said of itself.
+struct Began {
+    /// This user's directories on this machine.
+    paths: Paths,
+
+    /// The records' directory, as the run holds it.
+    records: Held,
+
+    /// The run's name.
+    name: RunName,
 
     /// The change set of an apply held to one, as it read.
     change_set: Option<Result<ChangeSet, ChangeSetRefusal>>,
@@ -850,9 +876,16 @@ struct Begun {
 /// that does not read fails the run once the tree of atoms is built.
 async fn begin(options: &ApplyOptions) -> Result<Begun, ApplyError> {
     let paths = Paths::create().map_err(ContextError::from)?;
-    let dir = record::records_dir(&paths);
-    let (name, record) =
-        Record::begin(&dir, options.mode.kind(), Timestamp::now(), RECORDS_KEPT).await?;
+    // The run's one open of its records' directory: nothing of it is
+    // opened by its path after.
+    let records = Held::make(&record::records_dir(&paths))?;
+    let (name, record) = Record::begin(
+        &records,
+        options.mode.kind(),
+        Timestamp::now(),
+        RECORDS_KEPT,
+    )
+    .await?;
     STREAM.lock().await.record = Some(record);
 
     let plan = options.plan_id.name();
@@ -875,6 +908,7 @@ async fn begin(options: &ApplyOptions) -> Result<Begun, ApplyError> {
     };
     Ok(Begun {
         paths,
+        records,
         start,
         change_set,
     })
@@ -1146,21 +1180,24 @@ fn source_position(source: &str, offset: usize) -> SourcePosition {
 
 /// The pipeline itself, without the final event. `Ok` holds whether the run
 /// changed anything, which a preview and a [`Mode::ParseOnly`] run never
-/// do. `paths` and `change_set` are what [`begin`] found, `name` is the
-/// run's name, and `signalled` says once a signal has told the worker to
-/// stop ([`stop_signalled`]), for a run that steps its epochs.
+/// do. `began` is what [`begin`] found. `signalled` says once a signal has told the worker to stop
+/// ([`stop_signalled`]), for a run that steps its epochs.
 ///
 /// `redactor` is the caller's, to make the final event with: it is filled
 /// here once the run's secrets are decrypted, so it holds them however the
 /// run then ends.
 async fn run(
     options: ApplyOptions,
-    paths: Paths,
-    name: RunName,
-    change_set: Option<Result<ChangeSet, ChangeSetRefusal>>,
+    began: Began,
     signalled: Option<watch::Receiver<bool>>,
     redactor: &mut Redactor,
 ) -> Result<bool, ApplyError> {
+    let Began {
+        paths,
+        records,
+        name,
+        change_set,
+    } = began;
     info!("starting");
     let ApplyOptions {
         root_path,
@@ -1181,7 +1218,7 @@ async fn run(
     // cancel written then is read as the first epoch begins. It is
     // listened on to the end of the run, and removed with it. A run that
     // only parses steps no epoch, and has none.
-    let road = || Road::open(&record::records_dir(&paths), &name);
+    let road = || Road::open(records, &name);
     let heard = match &mode {
         Mode::ParseOnly => None,
         Mode::Preview { .. } => Some(Answers::of(None, Some(road()?))),

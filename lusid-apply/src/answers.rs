@@ -60,13 +60,12 @@ use std::{
         fd::{AsFd, BorrowedFd},
         unix::fs::{FileTypeExt, MetadataExt},
     },
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::mpsc,
     thread::JoinHandle,
 };
 
 use nix::{
-    dir::Dir,
     errno::Errno,
     fcntl::{FcntlArg, OFlag, fcntl, openat},
     libc,
@@ -80,7 +79,7 @@ use tracing::{debug, info, warn};
 
 use lusid_apply_stdio::{AckAction, AskAnswer, AskToken, CancelRun, RunName};
 
-use crate::record::{Held, RecordError};
+use crate::record::Held;
 
 /// What a road's file name ends in, after the run's name.
 const ROAD_SUFFIX: &str = ".answers";
@@ -109,19 +108,11 @@ fn road_name(run: &RunName) -> String {
 /// comes later, at an ask.
 #[derive(Error, Debug)]
 pub enum AnswersError {
-    /// The records' directory cannot be opened to make the road in, or
-    /// what was opened is not this user's alone: a road made in it could
-    /// be written on by another user. The run has just made sure of the
-    /// directory by its path, so something changed it since: look at what
-    /// stands at the path the cause names, give it back to this user
-    /// alone, and run again.
-    #[error("the road an answer to this run travels cannot be made in the records' directory: {0}")]
-    Records(#[source] RecordError),
-
     /// The records' directory cannot be listed for the roads that runs
-    /// which were killed left in it. The run has just made sure of the
-    /// directory, so something changed it since: look at what stands at
-    /// `dir`, and run again.
+    /// which were killed left in it. The run holds the directory open,
+    /// and has just made sure of it, so something changed it since: look
+    /// at what stands at `dir`, the path the run opened it by, and run
+    /// again.
     #[error("the records' directory {} cannot be read for the roads left in it: {source}", dir.display())]
     ReadDir {
         /// The records' directory.
@@ -553,14 +544,14 @@ impl Road {
     /// Make the road of the run `run` in the records' directory `dir`,
     /// and open it to read.
     ///
-    /// `dir` is opened once, and held: what was opened is checked to be
-    /// this user's alone, the road is made in it, and what the road's
-    /// name then opens is checked to be a road ([`held_as_a_road`]).
+    /// `dir` is the directory the run holds, the one it began its record
+    /// through, and the road keeps it: the road is made in what was
+    /// checked as it was opened, and what the road's name then opens is
+    /// checked to be a road ([`held_as_a_road`]).
     ///
     /// First every road in the directory whose run is not in flight is
     /// removed: it was left by a run that was killed.
-    pub(crate) fn open(dir: &Path, run: &RunName) -> Result<Self, AnswersError> {
-        let dir = Held::open(dir).map_err(AnswersError::Records)?;
+    pub(crate) fn open(dir: Held, run: &RunName) -> Result<Self, AnswersError> {
         clear_left(&dir)?;
         let name = road_name(run);
         let made = mkfifoat(&dir, name.as_str(), Mode::S_IRUSR | Mode::S_IWUSR)
@@ -687,10 +678,7 @@ fn clear_left(dir: &Held) -> Result<(), AnswersError> {
         dir: dir.path().to_owned(),
         source: source.into(),
     };
-    // A listing takes a descriptor of its own, since it reads a place in
-    // the directory: `.` through the one that is held is that directory.
-    let flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC;
-    let mut listing = Dir::openat(dir, ".", flags, Mode::empty()).map_err(unread)?;
+    let mut listing = dir.listing().map_err(unread)?;
     for entry in listing.iter() {
         let entry = entry.map_err(unread)?;
         let Ok(name) = entry.file_name().to_str() else {
@@ -731,31 +719,24 @@ fn clear_left(dir: &Held) -> Result<(), AnswersError> {
 /// plan's epochs, one that is over, or one that has not made its road yet.
 ///
 /// What is attached to is a road, in a directory of this user's alone:
-/// `dir` is opened and checked as what was opened, the road is opened
-/// through it, and what was opened is checked to be a road
-/// ([`held_as_a_road`]). `Err` is a directory or a road that is not so,
-/// and nothing is attached to: whoever answers by this start is told an
-/// ask by the run's record, and their yes goes nowhere another user could
-/// have put in the road's place.
-pub(crate) fn attach(dir: &Path, run: &RunName) -> io::Result<Option<File>> {
-    let dir = match Held::open(dir) {
-        Ok(dir) => dir,
-        // No directory, so no road.
-        Err(RecordError::ReadDir { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
-            return Ok(None);
-        }
-        Err(error) => return Err(io::Error::other(error)),
-    };
+/// `dir` is the directory this start holds, which was checked as it was
+/// opened and is the one the run's record is read through. The road is
+/// opened through it, and what was opened is checked to be a road
+/// ([`held_as_a_road`]). `Err` is a road that is not so, and nothing is
+/// attached to: whoever answers by this start is told an ask by the run's
+/// record, and their yes goes nowhere another user could have put in the
+/// road's place.
+pub(crate) fn attach(dir: &Held, run: &RunName) -> io::Result<Option<File>> {
     let name = road_name(run);
     // The open does not wait for a reader: with none it is refused, as a
     // road whose run has gone (`ENXIO`, fifo(7)).
     let flags = OFlag::O_WRONLY | OFlag::O_NONBLOCK | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
-    let road: File = match openat(&dir, name.as_str(), flags, Mode::empty()) {
+    let road: File = match openat(dir, name.as_str(), flags, Mode::empty()) {
         Ok(road) => road.into(),
         Err(Errno::ENOENT | Errno::ENXIO) => return Ok(None),
         Err(error) => return Err(error.into()),
     };
-    held_as_a_road(&road, &dir, &name)?;
+    held_as_a_road(&road, dir, &name)?;
     // A write waits for the run to read, where the road is full: an
     // answer is never dropped on the way.
     fcntl(&road, FcntlArg::F_SETFL(OFlag::empty()))?;
@@ -769,7 +750,7 @@ pub(crate) fn attach(dir: &Path, run: &RunName) -> io::Result<Option<File>> {
 /// Whoever cancels is there for the instant it holds the road open, which
 /// changes nothing of the run: the cancel ends it. The road is opened as
 /// [`attach`] opens it, and refused where that refuses it.
-pub(crate) fn cancel(dir: &Path, run: &RunName) -> io::Result<bool> {
+pub(crate) fn cancel(dir: &Held, run: &RunName) -> io::Result<bool> {
     let Some(mut road) = attach(dir, run)? else {
         return Ok(false);
     };
@@ -1032,6 +1013,7 @@ mod tests {
         fs::{DirBuilder, OpenOptions},
         io::PipeWriter,
         os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+        path::Path,
         time::Duration,
     };
 
@@ -1042,6 +1024,7 @@ mod tests {
     use lusid_apply_stdio::RunKind;
 
     use super::*;
+    use crate::record::RecordError;
 
     /// How long an ask may wait in a test. Each is answered at once, so
     /// only one that hangs meets it.
@@ -1311,14 +1294,14 @@ mod tests {
     fn what_was_read_unended_is_dropped_once_the_run_has_seen_every_front_end_gone() {
         let (dir, run, road) = a_road();
         let mut answers = Bounded::of(None, Some(road));
-        let mut left = attach(dir.path(), &run)
+        let mut left = attach_at(dir.path(), &run)
             .unwrap()
             .expect("a road to attach to");
         left.write_all(YES.trim_end().as_bytes()).unwrap();
         drop(left);
         assert_eq!(answers.next(1), Answered::Nobody);
 
-        let mut next = attach(dir.path(), &run)
+        let mut next = attach_at(dir.path(), &run)
             .unwrap()
             .expect("a road to attach to");
         next.write_all(b"\n").unwrap();
@@ -1346,6 +1329,27 @@ mod tests {
         }
     }
 
+    /// Attach to the run `run` as a reading worker does whose records'
+    /// directory is at `dir`: it opens the directory once, and attaches
+    /// through what it opened. No directory is no road.
+    fn attach_at(dir: &Path, run: &RunName) -> io::Result<Option<File>> {
+        match Held::open(dir) {
+            Ok(dir) => attach(&dir, run),
+            Err(RecordError::ReadDir { source, .. })
+                if source.kind() == io::ErrorKind::NotFound =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(io::Error::other(error)),
+        }
+    }
+
+    /// Cancel the run `run` as a reading worker does whose records'
+    /// directory is at `dir`, which is there.
+    fn cancel_at(dir: &Path, run: &RunName) -> io::Result<bool> {
+        cancel(&Held::open(dir).unwrap(), run)
+    }
+
     /// Make `dir`, with no bit for group or other.
     fn private_dir(dir: &Path) {
         DirBuilder::new().mode(0o700).create(dir).unwrap();
@@ -1355,7 +1359,7 @@ mod tests {
     fn a_road() -> (Records, RunName, Road) {
         let dir = Records::new();
         let run = run_name();
-        let road = Road::open(dir.path(), &run).unwrap();
+        let road = Road::open(Held::open(dir.path()).unwrap(), &run).unwrap();
         (dir, run, road)
     }
 
@@ -1372,7 +1376,7 @@ mod tests {
         let (dir, run, road) = a_road();
         let mut answers = Bounded::of(None, Some(road));
 
-        let mut front_end = attach(dir.path(), &run)
+        let mut front_end = attach_at(dir.path(), &run)
             .unwrap()
             .expect("a road to attach to");
         front_end.write_all(YES.as_bytes()).unwrap();
@@ -1382,7 +1386,7 @@ mod tests {
         // says no.
         drop(front_end);
         assert_eq!(answers.next(2), Answered::Nobody);
-        let mut second = attach(dir.path(), &run)
+        let mut second = attach_at(dir.path(), &run)
             .unwrap()
             .expect("a road to attach to");
         second.write_all(no(3).as_bytes()).unwrap();
@@ -1397,7 +1401,7 @@ mod tests {
         let (dir, run, road) = a_road();
         let (stdin, mut starter) = starter();
         let mut answers = Bounded::of(Some(stdin), Some(road));
-        let mut later = attach(dir.path(), &run)
+        let mut later = attach_at(dir.path(), &run)
             .unwrap()
             .expect("a road to attach to");
 
@@ -1417,7 +1421,7 @@ mod tests {
     fn an_ask_waits_for_a_front_end_that_is_there_and_takes_its_answer() {
         let (dir, run, road) = a_road();
         let mut answers = Bounded::of(None, Some(road));
-        let mut front_end = attach(dir.path(), &run)
+        let mut front_end = attach_at(dir.path(), &run)
             .unwrap()
             .expect("a road to attach to");
         let answering = std::thread::spawn(move || {
@@ -1435,7 +1439,7 @@ mod tests {
         let (dir, run, road) = a_road();
         let (stdin, starter) = starter();
         let mut answers = Bounded::of(Some(stdin), Some(road));
-        let mut later = attach(dir.path(), &run)
+        let mut later = attach_at(dir.path(), &run)
             .unwrap()
             .expect("a road to attach to");
         drop(starter);
@@ -1461,7 +1465,7 @@ mod tests {
         drop(road);
         assert!(!path.exists());
         // A run that is over has no road to attach to.
-        assert!(attach(dir.path(), &run).unwrap().is_none());
+        assert!(attach_at(dir.path(), &run).unwrap().is_none());
     }
 
     /// A run that ends removes the road it made, and nothing else that
@@ -1485,13 +1489,13 @@ mod tests {
         let killed = run_name();
         let left = road_path(dir.path(), &killed);
         mkfifo(&left, Mode::S_IRUSR | Mode::S_IWUSR).unwrap();
-        assert!(attach(dir.path(), &killed).unwrap().is_none());
+        assert!(attach_at(dir.path(), &killed).unwrap().is_none());
         // A file that is no road is left as it is.
         let beside = dir.path().join("notes.answers");
         std::fs::write(&beside, "").unwrap();
 
         let next = killed.later(RunKind::Apply).unwrap();
-        let _road = Road::open(dir.path(), &next).unwrap();
+        let _road = Road::open(Held::open(dir.path()).unwrap(), &next).unwrap();
         assert!(!left.exists());
         assert!(beside.exists());
         assert!(road_path(dir.path(), &next).exists());
@@ -1504,7 +1508,7 @@ mod tests {
     fn lines_passed_on_reach_the_run_and_the_end_of_them_leaves_nobody_there() {
         let (dir, run, road) = a_road();
         let mut answers = Bounded::of(None, Some(road));
-        let front_end = attach(dir.path(), &run)
+        let front_end = attach_at(dir.path(), &run)
             .unwrap()
             .expect("a road to attach to");
 
@@ -1521,7 +1525,7 @@ mod tests {
     fn a_line_of_the_longest_size_is_passed_on_whole() {
         let (dir, run, road) = a_road();
         let mut answers = Bounded::of(None, Some(road));
-        let front_end = attach(dir.path(), &run)
+        let front_end = attach_at(dir.path(), &run)
             .unwrap()
             .expect("a road to attach to");
         let padded = format!("{:<width$}\n", YES.trim_end(), width = LINE_MAX - 1);
@@ -1545,7 +1549,7 @@ mod tests {
         for long in [LINE_MAX, LINE_MAX + 1, LINE_MAX * 3] {
             let (dir, run, road) = a_road();
             let mut answers = Bounded::of(None, Some(road));
-            let front_end = attach(dir.path(), &run)
+            let front_end = attach_at(dir.path(), &run)
                 .unwrap()
                 .expect("a road to attach to");
             let padded = format!("{:<long$}junk\n", YES.trim_end());
@@ -1575,7 +1579,7 @@ mod tests {
 
         let (dir, run, road) = a_road();
         let mut answers = Bounded::of(None, Some(road));
-        let front_end = attach(dir.path(), &run)
+        let front_end = attach_at(dir.path(), &run)
             .unwrap()
             .expect("a road to attach to");
         pass_on(unended.as_bytes(), front_end);
@@ -1588,7 +1592,7 @@ mod tests {
     fn a_front_end_that_leaves_while_the_ask_waits_leaves_nobody_there() {
         let (dir, run, road) = a_road();
         let mut answers = Bounded::of(None, Some(road));
-        let front_end = attach(dir.path(), &run)
+        let front_end = attach_at(dir.path(), &run)
             .unwrap()
             .expect("a road to attach to");
         let leaving = std::thread::spawn(move || drop(front_end));
@@ -1687,6 +1691,28 @@ mod tests {
         reads_no_yes_once_its_records_directory_is_swapped_for(Swap::Link);
     }
 
+    /// A run makes its road in the directory it began its record
+    /// through, which it holds: a swap between the two leaves the road
+    /// where the record is, and nothing at the path.
+    #[test]
+    fn a_run_whose_records_directory_is_swapped_before_its_road_is_made_makes_the_road_in_the_directory_it_opened()
+     {
+        let records = Records::new();
+        let run = run_name();
+        let held = Held::open(records.path()).unwrap();
+        let moved = records.scratch.path().join("moved");
+        std::fs::rename(records.path(), &moved).unwrap();
+        private_dir(records.path());
+
+        let _road = Road::open(held, &run).unwrap();
+
+        let made = std::fs::symlink_metadata(road_path(&moved, &run)).unwrap();
+        assert!(made.file_type().is_fifo());
+        assert_eq!(std::fs::read_dir(records.path()).unwrap().count(), 0);
+        assert!(attach_at(&moved, &run).unwrap().is_some());
+        assert!(attach_at(records.path(), &run).unwrap().is_none());
+    }
+
     /// A front end that attached before the swap holds the road the run
     /// made, and still answers. Once it leaves, the run opens that road
     /// again, through the directory it holds: the next ask has nobody,
@@ -1697,7 +1723,7 @@ mod tests {
         for swap in [Swap::Directory, Swap::Link] {
             let (records, run, road) = a_road();
             let mut answers = Bounded::of(None, Some(road));
-            let mut front_end = attach(records.path(), &run)
+            let mut front_end = attach_at(records.path(), &run)
                 .unwrap()
                 .expect("a road to attach to");
             let (_theirs, moved) = swapped(&records, &run, swap);
@@ -1712,7 +1738,7 @@ mod tests {
             assert_eq!(answers.next(2), Answered::Nobody, "{swap:?}");
             assert!(answers.reads_its_road(), "{swap:?}");
 
-            let mut found = attach(&moved, &run)
+            let mut found = attach_at(&moved, &run)
                 .unwrap()
                 .expect("the road the run made, where its directory went");
             found.write_all(yes(3).as_bytes()).unwrap();
@@ -1757,7 +1783,7 @@ mod tests {
         for mode in [0o660, 0o620, 0o606, 0o602, 0o640, 0o604, 0o700] {
             let records = Records::new();
             let reader = a_fifo_read_at(&road_path(records.path(), &run), mode);
-            let refused = attach(records.path(), &run);
+            let refused = attach_at(records.path(), &run);
             assert!(refused.is_err(), "mode {mode:o}: {refused:?}");
             assert!(!has_a_writer(&reader), "mode {mode:o}");
         }
@@ -1765,7 +1791,7 @@ mod tests {
         // A file that is no FIFO.
         let records = Records::new();
         std::fs::write(road_path(records.path(), &run), "").unwrap();
-        let refused = attach(records.path(), &run);
+        let refused = attach_at(records.path(), &run);
         assert!(refused.is_err(), "a file: {refused:?}");
 
         // A link to a road, which is not the road.
@@ -1773,7 +1799,7 @@ mod tests {
         let elsewhere = records.scratch.path().join("elsewhere");
         let reader = a_fifo_read_at(&elsewhere, 0o600);
         std::os::unix::fs::symlink(&elsewhere, road_path(records.path(), &run)).unwrap();
-        let refused = attach(records.path(), &run);
+        let refused = attach_at(records.path(), &run);
         assert!(refused.is_err(), "a link: {refused:?}");
         assert!(!has_a_writer(&reader), "a link");
 
@@ -1781,7 +1807,7 @@ mod tests {
         let records = Records::new();
         let reader = a_fifo_read_at(&road_path(records.path(), &run), 0o600);
         std::fs::set_permissions(records.path(), std::fs::Permissions::from_mode(0o750)).unwrap();
-        let refused = attach(records.path(), &run);
+        let refused = attach_at(records.path(), &run);
         assert!(
             refused.is_err(),
             "a directory a group may read: {refused:?}"
@@ -1790,7 +1816,7 @@ mod tests {
 
         // And the road a run makes takes one.
         let (records, run, _road) = a_road();
-        let attached = attach(records.path(), &run).unwrap();
+        let attached = attach_at(records.path(), &run).unwrap();
         assert!(attached.is_some());
     }
 
@@ -1804,16 +1830,16 @@ mod tests {
 
         let (dir, run, road) = a_road();
         let mut answers = Bounded::of(None, Some(road));
-        assert!(cancel(dir.path(), &run).unwrap(), "a road to cancel by");
+        assert!(cancel_at(dir.path(), &run).unwrap(), "a road to cancel by");
         assert_eq!(answers.heard_at(1), Heard::Cancel);
 
         let (dir, run, road) = a_road();
         let mut answers = Bounded::of(None, Some(road));
-        let mut front_end = attach(dir.path(), &run)
+        let mut front_end = attach_at(dir.path(), &run)
             .unwrap()
             .expect("a road to attach to");
         front_end.write_all(YES.as_bytes()).unwrap();
-        assert!(cancel(dir.path(), &run).unwrap(), "a road to cancel by");
+        assert!(cancel_at(dir.path(), &run).unwrap(), "a road to cancel by");
         assert_eq!(answers.next(1), Answered::Yes);
         assert_eq!(answers.heard_at(2), Heard::Cancel);
     }
@@ -1827,10 +1853,10 @@ mod tests {
         assert_eq!(answers.next(0), Answered::Yes);
         assert!(!answers.canceled_between_asks());
 
-        assert!(cancel(dir.path(), &run).unwrap(), "a road to cancel by");
+        assert!(cancel_at(dir.path(), &run).unwrap(), "a road to cancel by");
         assert_eq!(answers.heard_at(1), Heard::Cancel);
 
-        assert!(cancel(dir.path(), &run).unwrap(), "a road to cancel by");
+        assert!(cancel_at(dir.path(), &run).unwrap(), "a road to cancel by");
         assert!(answers.canceled_between_asks());
     }
 
@@ -1840,7 +1866,7 @@ mod tests {
     fn whoever_cancels_is_no_front_end_once_the_cancel_is_written() {
         let (dir, run, road) = a_road();
         let mut answers = Bounded::of(None, Some(road));
-        assert!(cancel(dir.path(), &run).unwrap(), "a road to cancel by");
+        assert!(cancel_at(dir.path(), &run).unwrap(), "a road to cancel by");
         assert!(answers.canceled_between_asks());
         assert_eq!(answers.next(1), Answered::Nobody);
     }
@@ -1887,14 +1913,14 @@ mod tests {
     #[test]
     fn the_road_of_a_run_in_flight_is_left_as_another_run_makes_its_own() {
         let (dir, run, _road) = a_road();
-        let record = File::create(crate::record::record_path(dir.path(), &run)).unwrap();
+        let record = File::create(dir.path().join(format!("{run}.jsonl"))).unwrap();
         record.lock().unwrap();
 
         let beside = run.later(RunKind::Preview).unwrap();
-        let _preview = Road::open(dir.path(), &beside).unwrap();
+        let _preview = Road::open(Held::open(dir.path()).unwrap(), &beside).unwrap();
         assert!(road_path(dir.path(), &run).exists());
         assert!(
-            attach(dir.path(), &run).unwrap().is_some(),
+            attach_at(dir.path(), &run).unwrap().is_some(),
             "the run in flight still takes a front end"
         );
     }
@@ -1917,7 +1943,7 @@ mod tests {
         let looks = async {
             assert!(!listener.canceled().await);
 
-            assert!(cancel(dir.path(), &run).unwrap(), "a road to cancel by");
+            assert!(cancel_at(dir.path(), &run).unwrap(), "a road to cancel by");
             assert!(listener.canceled().await);
             // It stands: every later look says so, and an ask is ended by
             // it.
@@ -1941,7 +1967,7 @@ mod tests {
     async fn an_answer_written_once_the_ask_stands_counts_and_one_read_before_it_is_dropped() {
         let (dir, run, road) = a_road();
         let listener = Listener::start(Answers::of(None, Some(road))).unwrap();
-        let mut front_end = attach(dir.path(), &run)
+        let mut front_end = attach_at(dir.path(), &run)
             .unwrap()
             .expect("a road to attach to");
 
@@ -1979,14 +2005,14 @@ mod tests {
 
         // Before the ask stands. Whenever the run reads the line, with no
         // ask standing or at the ask, it holds no token of that ask.
-        let mut early = attach(dir.path(), &run)
+        let mut early = attach_at(dir.path(), &run)
             .unwrap()
             .expect("a road to attach to");
         early.write_all(yes(1).as_bytes()).unwrap();
         drop(early);
 
         // Once it stands.
-        let mut front_end = attach(dir.path(), &run)
+        let mut front_end = attach_at(dir.path(), &run)
             .unwrap()
             .expect("a road to attach to");
         let asks = async {
@@ -2006,7 +2032,7 @@ mod tests {
                 listener.stand().await;
             }
 
-            let front_end = attach(dir.path(), &run)
+            let front_end = attach_at(dir.path(), &run)
                 .unwrap()
                 .expect("a road to attach to");
             pass_on(NAMES_AN_EPOCH.as_bytes(), front_end);
@@ -2024,7 +2050,7 @@ mod tests {
     async fn a_listener_at_an_ask_nobody_answers_ends_with_its_run() {
         let (dir, run, road) = a_road();
         let listener = Listener::start(Answers::of(None, Some(road))).unwrap();
-        let _silent = attach(dir.path(), &run)
+        let _silent = attach_at(dir.path(), &run)
             .unwrap()
             .expect("a road to attach to");
         listener.stand().await;

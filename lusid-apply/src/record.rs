@@ -3,7 +3,7 @@
 //! crate README, "The record".
 //!
 //! A run holds a lock on its record for as long as its process lives, which
-//! is what says a run is in flight ([`in_flight`]): a run that was killed
+//! is what says a run is in flight ([`Held::in_flight`]): a run that was killed
 //! holds none, with no mark left to clear. The lock is `flock`'s, which is
 //! the open file's and not the process's, so two runs of one test process
 //! hold two.
@@ -13,7 +13,7 @@ use std::{
     io,
     os::{
         fd::{AsFd, BorrowedFd},
-        unix::fs::{MetadataExt, OpenOptionsExt},
+        unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     },
     path::{Path, PathBuf},
 };
@@ -22,16 +22,15 @@ use jiff::Timestamp;
 use lusid_apply_stdio::{NoLaterName, RunKind, RunName};
 use lusid_ctx::Paths;
 use nix::{
+    dir::Dir,
     errno::Errno,
     fcntl::{OFlag, openat},
     libc,
     sys::stat::Mode,
+    unistd::{UnlinkatFlags, unlinkat},
 };
 use thiserror::Error;
-use tokio::{
-    fs::{DirBuilder, File, OpenOptions},
-    io::AsyncWriteExt,
-};
+use tokio::{fs::File, io::AsyncWriteExt};
 use tracing::{debug, info};
 
 /// How many records of each kind are kept: of the applies, of the previews
@@ -57,14 +56,10 @@ pub(crate) fn records_dir(paths: &Paths) -> PathBuf {
     paths.state_dir().join("runs")
 }
 
-/// The file the record of the run `name` is kept in, in `dir`. The path is
-/// built from a [`RunName`] alone, never from a text that was not read as
-/// one, so it is a file of `dir` itself.
-pub(crate) fn record_path(dir: &Path, name: &RunName) -> PathBuf {
-    dir.join(record_name(name))
-}
-
-/// The name of the file the record of the run `name` is kept in.
+/// The name of the file the record of the run `name` is kept in, in the
+/// records' directory. It is built from a [`RunName`] alone, never from a
+/// text that was not read as one, so it names a file of that directory
+/// itself.
 fn record_name(name: &RunName) -> String {
     format!("{name}{RECORD_SUFFIX}")
 }
@@ -226,8 +221,11 @@ impl Record {
     /// Begin the record of a run of `kind` that begins at `now`, in `dir`,
     /// and return the run's name with it.
     ///
-    /// - `dir` is made where it is not there, for this user alone, and
-    ///   refused where it is there and is not this user's alone.
+    /// - Everything is done through `dir` as the run holds it
+    ///   ([`Held::make`]), and nothing by its path: the lock is taken, the
+    ///   records are listed, each lock is read, and the record is created
+    ///   in the directory that was checked, whatever stands at its path by
+    ///   then.
     /// - One run begins at a time: the rest is done under the lock of
     ///   [`BEGIN_LOCK`], so the count kept is exact, and no reader that
     ///   takes the lock sees a record its run does not yet hold.
@@ -247,20 +245,19 @@ impl Record {
     ///   file is taken away again: a run that reads nothing of the plan
     ///   leaves no empty record.
     pub(crate) async fn begin(
-        dir: &Path,
+        dir: &Held,
         kind: RunKind,
         now: Timestamp,
         keep: usize,
     ) -> Result<(RunName, Record), RecordError> {
-        make_private_dir(dir).await?;
-        let _beginning = begin_lock(dir).await?;
-        let kept = kept_in(dir).await?;
+        let _beginning = dir.begin_lock().await?;
+        let kept = dir.kept()?;
         let of_kind: Vec<&RunName> = kept.iter().filter(|kept| kept.kind() == kind).collect();
 
         if kind == RunKind::Apply {
             for apply in of_kind.iter().rev() {
-                let path = record_path(dir, apply);
-                match in_flight(&path) {
+                let path = dir.record_path(apply);
+                match dir.in_flight(apply) {
                     Ok(false) => {}
                     Ok(true) => {
                         return Err(RecordError::ApplyInFlight {
@@ -274,37 +271,35 @@ impl Record {
         }
 
         let no_name = |no_later: NoLaterName| RecordError::NoName {
-            path: record_path(dir, &no_later.newest),
+            path: dir.record_path(&no_later.newest),
         };
         let mut name = RunName::after(kept.last(), now, kind).map_err(no_name)?;
-        let (record, file) = loop {
-            let path = record_path(dir, &name);
-            let created = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&path)
-                .await;
-            match created {
-                Ok(file) => break (path, file),
+        let file = loop {
+            match dir.create_record(&name) {
+                Ok(file) => break file,
                 // A file stands under the name that is listed as no
                 // record of this directory's: one made since the listing.
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                     name = name.later(kind).map_err(no_name)?;
                 }
-                Err(source) => return Err(RecordError::Create { path, source }),
+                Err(source) => {
+                    return Err(RecordError::Create {
+                        path: dir.record_path(&name),
+                        source,
+                    });
+                }
             }
         };
+        let record = dir.record_path(&name);
         // The record is this run's from here to the end of its process.
         // Nothing else has opened a file made under the begin lock, so the
         // lock is free.
-        let file = file.into_std().await;
         if let Err(refused) = file.try_lock() {
             let source = match refused {
                 TryLockError::WouldBlock => io::ErrorKind::WouldBlock.into(),
                 TryLockError::Error(source) => source,
             };
-            let _ = tokio::fs::remove_file(&record).await;
+            let _ = dir.remove_record(&name);
             return Err(RecordError::Lock {
                 path: record,
                 source,
@@ -316,13 +311,12 @@ impl Record {
         // One more than those listed is kept now: this run's own.
         let beyond = (of_kind.len() + 1).saturating_sub(keep).min(of_kind.len());
         for oldest in &of_kind[..beyond] {
-            let path = record_path(dir, oldest);
-            let dropped = match in_flight(&path) {
+            let dropped = match dir.in_flight(oldest) {
                 Ok(true) => {
                     debug!(run = %oldest, "kept the record of an older run, which is in flight");
                     continue;
                 }
-                Ok(false) => tokio::fs::remove_file(&path).await,
+                Ok(false) => dir.remove_record(oldest),
                 Err(source) => Err(source),
             };
             match dropped {
@@ -331,8 +325,11 @@ impl Record {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(source) => {
                     // The refusal is the drop's, whatever becomes of this.
-                    let _ = tokio::fs::remove_file(&record).await;
-                    return Err(RecordError::Drop { path, source });
+                    let _ = dir.remove_record(&name);
+                    return Err(RecordError::Drop {
+                        path: dir.record_path(oldest),
+                        source,
+                    });
                 }
             }
         }
@@ -372,24 +369,6 @@ impl Record {
     }
 }
 
-/// Whether the run of the record at `path` is in flight: its worker holds
-/// the record's lock, which it does from the record's first moment under
-/// its name, less the instant [`Record::begin`] takes it in, to the end of
-/// its process. A caller that must not meet that instant holds the
-/// listing's lock ([`listing_lock`]).
-///
-/// So `false` is a run that is over: it ended, or was killed. A record
-/// that is not there is no run in flight.
-///
-/// Three system calls, none of which waits.
-pub(crate) fn in_flight(path: &Path) -> io::Result<bool> {
-    match std::fs::File::open(path) {
-        Ok(record) => locked_by_its_run(&record),
-        Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(source) => Err(source),
-    }
-}
-
 /// Whether a run holds its lock on `record`, which was opened to ask.
 fn locked_by_its_run(record: &std::fs::File) -> io::Result<bool> {
     // A shared lock is refused only where the run holds its own, and is
@@ -399,83 +378,6 @@ fn locked_by_its_run(record: &std::fs::File) -> io::Result<bool> {
         Err(TryLockError::WouldBlock) => Ok(true),
         Err(TryLockError::Error(source)) => Err(source),
     }
-}
-
-/// Take the begin lock of the records' directory `dir` as `shared` says,
-/// waiting for whoever holds it against that: a run's begin, which is a few
-/// system calls. It is held until what this returns is dropped. The lock's
-/// file is made where there is none.
-async fn lock_of_begins(dir: &Path, shared: bool) -> Result<std::fs::File, RecordError> {
-    let path = dir.join(BEGIN_LOCK);
-    let take = {
-        let path = path.clone();
-        move || -> io::Result<std::fs::File> {
-            let lock = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .mode(0o600)
-                .open(&path)?;
-            if shared {
-                lock.lock_shared()?;
-            } else {
-                lock.lock()?;
-            }
-            Ok(lock)
-        }
-    };
-    // The lock may wait on another run's begin, so it is taken off the
-    // runtime's own threads.
-    let taken = tokio::task::spawn_blocking(take)
-        .await
-        .unwrap_or_else(|join| Err(io::Error::other(join)));
-    taken.map_err(|source| RecordError::BeginLock { path, source })
-}
-
-/// The lock a run begins under: no other run begins, and no listing reads,
-/// until what this returns is dropped.
-async fn begin_lock(dir: &Path) -> Result<std::fs::File, RecordError> {
-    lock_of_begins(dir, false).await
-}
-
-/// The lock a listing reads under which runs are in flight: any number
-/// read at once, and no run begins until what this returns is dropped. So
-/// every record the listing finds is its run's from its first moment. It
-/// makes the lock's file in `dir` where no run has yet, and nothing else.
-pub(crate) async fn listing_lock(dir: &Path) -> Result<std::fs::File, RecordError> {
-    lock_of_begins(dir, true).await
-}
-
-/// Make `dir`, and what is missing above it, for this user alone, and hold
-/// that it is this user's alone where it was there.
-async fn make_private_dir(dir: &Path) -> Result<(), RecordError> {
-    DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)
-        .await
-        .map_err(|source| RecordError::MakeDir {
-            dir: dir.to_owned(),
-            source,
-        })?;
-    held_private(dir).await
-}
-
-/// Hold that `dir` is a directory of this user's alone: a record written
-/// into any other could be read, or replaced, by another user, and a
-/// record read out of one may be no record of a run. A `dir` that is not
-/// there is refused as one that cannot be read.
-pub(crate) async fn held_private(dir: &Path) -> Result<(), RecordError> {
-    // The link itself is read, not what it leads to: a link another user
-    // put in the directory's place is theirs.
-    let found = tokio::fs::symlink_metadata(dir)
-        .await
-        .map_err(|source| RecordError::ReadDir {
-            dir: dir.to_owned(),
-            source,
-        })?;
-    private(dir, &found)
 }
 
 /// Hold that `found`, which was read of what stands or stood at `dir`, is
@@ -496,17 +398,18 @@ fn private(dir: &Path, found: &Metadata) -> Result<(), RecordError> {
 
 /// The records' directory, held open, and checked as what is held.
 ///
-/// [`held_private`] reads what stands at a path, and a later open by that
-/// path may reach another directory: a user who can write a directory
-/// above this one can move it away and put their own in its place. What is
-/// opened through a `Held` is in the directory that was checked, whatever
-/// has become of its path since. A run's road is made, opened and removed
-/// so, and a reading worker attaches to one so
-/// ([`Road`](crate::answers::Road), [`attach`](crate::answers::attach)).
+/// A check of what stands at a path says nothing of a later open by that
+/// path, which may reach another directory: a user who can write a
+/// directory above this one can move it away and put their own in its
+/// place. What is opened through a `Held` is in the directory that was
+/// checked, whatever has become of its path since.
 ///
-/// Note(cc): a run's record and the begin lock are still opened by the
-/// path. They move here when a run is to hold its record in the directory
-/// it checked.
+/// One start holds one. A run makes it ([`Held::make`]), begins its record
+/// through it ([`Record::begin`]) and makes its road through it
+/// ([`Road`](crate::answers::Road)). A reading worker opens it
+/// ([`Held::open`]), and lists, locks, reads, follows and attaches through
+/// it ([`attach`](crate::answers::attach)). Neither opens a file of the
+/// directory by a path.
 #[derive(Debug)]
 pub(crate) struct Held {
     dir: std::fs::File,
@@ -517,10 +420,31 @@ pub(crate) struct Held {
 }
 
 impl Held {
+    /// Make `dir`, and what is missing above it, for this user alone, and
+    /// hold it open: a run's one open of its records' directory. A `dir`
+    /// that was there is refused where it is not this user's alone, as
+    /// [`Held::open`] says.
+    pub(crate) fn make(dir: &Path) -> Result<Self, RecordError> {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .map_err(|source| RecordError::MakeDir {
+                dir: dir.to_owned(),
+                source,
+            })?;
+        Self::open(dir)
+    }
+
     /// Open `dir`, and hold that what was opened is a directory of this
-    /// user's alone. A link at `dir` is refused, as [`held_private`]
-    /// refuses one, and so is a `dir` that is not there: each as a
-    /// directory that cannot be read.
+    /// user's alone: a record written into any other could be read, or
+    /// replaced, by another user, and a record read out of one may be no
+    /// record of a run.
+    ///
+    /// A link at `dir` is not followed, since a link another user put in
+    /// the directory's place is theirs: it is refused as no directory of
+    /// this user's alone, and so is a file. A `dir` that is not there is
+    /// refused as one that cannot be read.
     pub(crate) fn open(dir: &Path) -> Result<Self, RecordError> {
         let unread = |source| RecordError::ReadDir {
             dir: dir.to_owned(),
@@ -530,7 +454,7 @@ impl Held {
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
             .open(dir)
-            .map_err(unread)?;
+            .map_err(|source| not_a_directory(dir, &source).unwrap_or_else(|| unread(source)))?;
         // Of the open directory (fstat(2)), not of the path.
         let found = held.metadata().map_err(unread)?;
         private(dir, &found)?;
@@ -546,15 +470,128 @@ impl Held {
         &self.path
     }
 
-    /// As [`in_flight`], of the record of the run `name` in this
-    /// directory.
-    pub(crate) fn in_flight(&self, name: &RunName) -> io::Result<bool> {
-        let flags = OFlag::O_RDONLY | OFlag::O_CLOEXEC;
-        match openat(self, record_name(name).as_str(), flags, Mode::empty()) {
-            Ok(record) => locked_by_its_run(&record.into()),
-            Err(Errno::ENOENT) => Ok(false),
-            Err(source) => Err(source.into()),
+    /// Where the record of the run `name` was when this directory was
+    /// opened, to name it in a message: nothing is opened by it.
+    pub(crate) fn record_path(&self, name: &RunName) -> PathBuf {
+        self.path.join(record_name(name))
+    }
+
+    /// A listing of this directory. It takes a descriptor of its own, since
+    /// a listing reads a place in the directory: `.` through the one that
+    /// is held is that directory.
+    pub(crate) fn listing(&self) -> nix::Result<Dir> {
+        let flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC;
+        Dir::openat(self, ".", flags, Mode::empty())
+    }
+
+    /// The names of the records kept in this directory, oldest first. A
+    /// file that is not named as a record is not one, and is left as it
+    /// is.
+    pub(crate) fn kept(&self) -> Result<Vec<RunName>, RecordError> {
+        let unread = |source: Errno| RecordError::ReadDir {
+            dir: self.path.clone(),
+            source: source.into(),
+        };
+        let mut listing = self.listing().map_err(unread)?;
+        let mut kept = Vec::new();
+        for entry in listing.iter() {
+            let entry = entry.map_err(unread)?;
+            let name = entry
+                .file_name()
+                .to_str()
+                .ok()
+                .and_then(|name| name.strip_suffix(RECORD_SUFFIX))
+                .and_then(|name| name.parse::<RunName>().ok());
+            kept.extend(name);
         }
+        kept.sort();
+        Ok(kept)
+    }
+
+    /// Create the record of the run `name` in this directory, for this
+    /// user alone, and open it to write. Refused where a file stands under
+    /// its name.
+    fn create_record(&self, name: &RunName) -> io::Result<std::fs::File> {
+        let flags = OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_CLOEXEC;
+        let mode = Mode::S_IRUSR | Mode::S_IWUSR;
+        Ok(openat(self, record_name(name).as_str(), flags, mode)?.into())
+    }
+
+    /// Open the record of the run `name` in this directory, to read.
+    pub(crate) fn open_record(&self, name: &RunName) -> io::Result<std::fs::File> {
+        let flags = OFlag::O_RDONLY | OFlag::O_CLOEXEC;
+        Ok(openat(self, record_name(name).as_str(), flags, Mode::empty())?.into())
+    }
+
+    /// Remove the record of the run `name` from this directory.
+    fn remove_record(&self, name: &RunName) -> io::Result<()> {
+        let name = record_name(name);
+        Ok(unlinkat(self, name.as_str(), UnlinkatFlags::NoRemoveDir)?)
+    }
+
+    /// Whether the run `name`, whose record is in this directory, is in
+    /// flight: its worker holds the record's lock, which it does from the
+    /// record's first moment under its name, less the instant
+    /// [`Record::begin`] takes it in, to the end of its process. A caller
+    /// that must not meet that instant holds the listing's lock
+    /// ([`Held::listing_lock`]).
+    ///
+    /// So `false` is a run that is over: it ended, or was killed. A record
+    /// that is not there is no run in flight.
+    ///
+    /// Three system calls, none of which waits.
+    pub(crate) fn in_flight(&self, name: &RunName) -> io::Result<bool> {
+        match self.open_record(name) {
+            Ok(record) => locked_by_its_run(&record),
+            Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(source) => Err(source),
+        }
+    }
+
+    /// Take the begin lock of this directory as `shared` says, waiting for
+    /// whoever holds it against that: a run's begin, which is a few system
+    /// calls. It is held until what this returns is dropped. The lock's
+    /// file is made where there is none.
+    async fn lock_of_begins(&self, shared: bool) -> Result<std::fs::File, RecordError> {
+        let flags = OFlag::O_RDWR | OFlag::O_CREAT | OFlag::O_CLOEXEC;
+        let mode = Mode::S_IRUSR | Mode::S_IWUSR;
+        let opened = openat(self, BEGIN_LOCK, flags, mode)
+            .map(std::fs::File::from)
+            .map_err(io::Error::from);
+        let taken = match opened {
+            // The lock may wait on another run's begin, so it is taken off
+            // the runtime's own threads.
+            Ok(lock) => tokio::task::spawn_blocking(move || {
+                if shared {
+                    lock.lock_shared()?;
+                } else {
+                    lock.lock()?;
+                }
+                Ok(lock)
+            })
+            .await
+            .unwrap_or_else(|join| Err(io::Error::other(join))),
+            Err(source) => Err(source),
+        };
+        taken.map_err(|source| RecordError::BeginLock {
+            path: self.path.join(BEGIN_LOCK),
+            source,
+        })
+    }
+
+    /// The lock a run begins under: no other run begins, and no listing
+    /// reads, until what this returns is dropped.
+    async fn begin_lock(&self) -> Result<std::fs::File, RecordError> {
+        self.lock_of_begins(false).await
+    }
+
+    /// The lock a listing reads under which runs are in flight: any number
+    /// read at once, and no run begins until what this returns is dropped.
+    /// So every record the listing finds is its run's from its first
+    /// moment. It makes the lock's file where no run has yet, and nothing
+    /// else.
+    pub(crate) async fn listing_lock(&self) -> Result<std::fs::File, RecordError> {
+        self.lock_of_begins(true).await
     }
 }
 
@@ -564,25 +601,19 @@ impl AsFd for Held {
     }
 }
 
-/// The names of the records kept in `dir`, oldest first. A file that is
-/// not named as a record is not one, and is left as it is.
-pub(crate) async fn kept_in(dir: &Path) -> Result<Vec<RunName>, RecordError> {
-    let unread = |source| RecordError::ReadDir {
-        dir: dir.to_owned(),
-        source,
-    };
-    let mut entries = tokio::fs::read_dir(dir).await.map_err(unread)?;
-    let mut kept = Vec::new();
-    while let Some(entry) = entries.next_entry().await.map_err(unread)? {
-        let name = entry.file_name();
-        let name = name
-            .to_str()
-            .and_then(|name| name.strip_suffix(RECORD_SUFFIX))
-            .and_then(|name| name.parse::<RunName>().ok());
-        kept.extend(name);
+/// The refusal of what stands at `dir`, where the open of it as a directory
+/// failed with `refused` because it is a link or no directory. What stands
+/// there is read for the message alone, and is refused whatever it reads
+/// as. `None` for any other failure, and where nothing that explains it
+/// stands there now.
+fn not_a_directory(dir: &Path, refused: &io::Error) -> Option<RecordError> {
+    let raw = refused.raw_os_error()?;
+    if raw != libc::ELOOP && raw != libc::ENOTDIR {
+        return None;
     }
-    kept.sort();
-    Ok(kept)
+    // The link itself is read, not what it leads to.
+    let found = std::fs::symlink_metadata(dir).ok()?;
+    private(dir, &found).err()
 }
 
 #[cfg(test)]
@@ -595,6 +626,34 @@ mod tests {
 
     fn at(text: &str) -> Timestamp {
         text.parse().expect("the test's time is one")
+    }
+
+    /// Begin a run as a worker does: make sure of `dir` and hold it open,
+    /// then begin the run's record through what is held.
+    async fn begin(
+        dir: &Path,
+        kind: RunKind,
+        now: Timestamp,
+        keep: usize,
+    ) -> Result<(RunName, Record), RecordError> {
+        Record::begin(&Held::make(dir)?, kind, now, keep).await
+    }
+
+    /// Where the record of the run `name` stands in `dir`, for a test to
+    /// look at it or to put something in its place.
+    fn record_path(dir: &Path, name: &RunName) -> PathBuf {
+        dir.join(record_name(name))
+    }
+
+    /// Whether the run `name` is in flight, as a start that opens `dir`
+    /// now reads it.
+    fn in_flight(dir: &Path, name: &RunName) -> bool {
+        Held::open(dir).unwrap().in_flight(name).unwrap()
+    }
+
+    /// Make `dir`, with no bit for group or other.
+    fn private_dir(dir: &Path) {
+        std::fs::DirBuilder::new().mode(0o700).create(dir).unwrap();
     }
 
     /// The names of the files in `dir`, in order, but the begin lock,
@@ -610,8 +669,9 @@ mod tests {
     }
 
     /// What is held is checked as it was opened: a directory of this
-    /// user's alone is held, and one a group may read, a link to a private
-    /// directory, a file and nothing at all are each refused.
+    /// user's alone is held. One a group may read, a link to a private
+    /// directory and a file are each refused as no directory of this
+    /// user's alone, and nothing at all as a directory that cannot be read.
     #[test]
     fn a_directory_is_held_only_where_what_was_opened_is_this_user_s_alone() {
         let scratch = TempDir::new().unwrap();
@@ -633,14 +693,19 @@ mod tests {
         std::os::unix::fs::symlink(&private, &linked).unwrap();
         let file = scratch.path().join("file");
         std::fs::write(&file, "").unwrap();
-        let missing = scratch.path().join("missing");
-        for dir in [linked, file, missing] {
+        for dir in [linked, file] {
             let refusal = Held::open(&dir).unwrap_err();
             assert!(
-                matches!(&refusal, RecordError::ReadDir { dir: named, .. } if *named == dir),
+                matches!(&refusal, RecordError::NotPrivate { dir: named, .. } if *named == dir),
                 "{refusal}"
             );
         }
+        let missing = scratch.path().join("missing");
+        let refusal = Held::open(&missing).unwrap_err();
+        assert!(
+            matches!(&refusal, RecordError::ReadDir { dir, .. } if *dir == missing),
+            "{refusal}"
+        );
     }
 
     /// Whether a run is in flight is read in the directory that is held,
@@ -658,9 +723,9 @@ mod tests {
 
         let moved = scratch.path().join("moved");
         std::fs::rename(&dir, &moved).unwrap();
-        std::fs::create_dir(&dir).unwrap();
+        private_dir(&dir);
         std::fs::write(record_path(&dir, &run), "").unwrap();
-        assert!(!in_flight(&record_path(&dir, &run)).unwrap());
+        assert!(!in_flight(&dir, &run));
         assert!(held.in_flight(&run).unwrap());
 
         drop(record);
@@ -669,19 +734,110 @@ mod tests {
         assert!(!held.in_flight(&other).unwrap(), "no record, so no run");
     }
 
+    /// Play a user who can write the directory above the records', once a
+    /// start has opened `dir`: move the records' directory away, and put
+    /// an empty directory at its path, one a check of the path would
+    /// pass. Returns where the directory that was opened went.
+    fn swapped(scratch: &TempDir, dir: &Path) -> PathBuf {
+        let moved = scratch.path().join("moved");
+        std::fs::rename(dir, &moved).unwrap();
+        private_dir(dir);
+        moved
+    }
+
+    /// Point 2 of the decision on a run of this machine holds across a
+    /// swap: an apply looks for an apply in flight in the directory it
+    /// opened, and not in the empty one put at its path since.
+    #[tokio::test]
+    async fn an_apply_whose_records_directory_is_swapped_for_an_empty_one_once_it_is_opened_is_refused_where_an_apply_is_in_flight_in_the_one_it_opened()
+     {
+        let scratch = TempDir::new().unwrap();
+        let dir = scratch.path().join("runs");
+        let now = at("2026-12-06T02:36:43Z");
+        let (first, _in_flight_run) = begin(&dir, RunKind::Apply, now, 10).await.unwrap();
+
+        let held = Held::make(&dir).unwrap();
+        let moved = swapped(&scratch, &dir);
+        let refusal = Record::begin(&held, RunKind::Apply, now, 10)
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(&refusal, RecordError::ApplyInFlight { run, .. } if run == &first),
+            "{refusal:?}"
+        );
+        assert_eq!(files_in(&moved), [format!("{first}.jsonl")]);
+        assert!(files_in(&dir).is_empty(), "a record was begun at the path");
+    }
+
+    /// A run's record is where a reader of the directory it checked
+    /// looks: in the directory it opened, with nothing made in the one at
+    /// the path, the begin lock among what is not made there.
+    #[tokio::test]
+    async fn a_run_whose_records_directory_is_swapped_once_it_is_opened_creates_its_record_in_the_one_it_opened_and_nothing_in_the_one_at_the_path()
+     {
+        let scratch = TempDir::new().unwrap();
+        let dir = scratch.path().join("runs");
+        let now = at("2026-12-06T02:36:43Z");
+        // Two parses are kept, and the directory holds two: the run drops
+        // the oldest.
+        let (oldest, _) = begin(&dir, RunKind::Parse, now, 2).await.unwrap();
+        let (older, _) = begin(&dir, RunKind::Parse, now, 2).await.unwrap();
+
+        let held = Held::make(&dir).unwrap();
+        let moved = swapped(&scratch, &dir);
+        // A record under the oldest's name at the path is not the run's
+        // to drop.
+        std::fs::write(record_path(&dir, &oldest), "theirs").unwrap();
+        let (name, _record) = Record::begin(&held, RunKind::Parse, now, 2).await.unwrap();
+
+        assert_eq!(
+            files_in(&moved),
+            [format!("{older}.jsonl"), format!("{name}.jsonl")]
+        );
+        assert!(held.in_flight(&name).unwrap());
+        let at_the_path: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(at_the_path, [format!("{oldest}.jsonl")]);
+    }
+
+    /// The lock a run begins under is the one in the directory it opened.
+    /// One another user holds locked in a directory they put at the path
+    /// keeps no run from beginning.
+    #[tokio::test]
+    async fn a_run_does_not_wait_on_a_begin_lock_that_is_held_in_a_directory_put_at_its_records_path_once_it_opened_its_own()
+     {
+        let scratch = TempDir::new().unwrap();
+        let dir = scratch.path().join("runs");
+        let now = at("2026-12-06T02:36:43Z");
+
+        let held = Held::make(&dir).unwrap();
+        swapped(&scratch, &dir);
+        let theirs = std::fs::File::create(dir.join(BEGIN_LOCK)).unwrap();
+        theirs.lock().unwrap();
+
+        // A begin is a few system calls, so only one that waits on their
+        // lock meets this.
+        let waits = std::time::Duration::from_secs(60);
+        let begun = tokio::time::timeout(waits, Record::begin(&held, RunKind::Apply, now, 10))
+            .await
+            .expect("the run began, and did not wait on their lock");
+        assert!(begun.is_ok(), "{begun:?}");
+    }
+
     #[tokio::test]
     async fn two_runs_that_begin_in_one_instant_have_two_names_and_two_records() {
         let scratch = TempDir::new().unwrap();
         let dir = scratch.path().join("runs");
         let now = at("2026-12-06T02:36:43.123Z");
 
-        let (first, _) = Record::begin(&dir, RunKind::Apply, now, 10).await.unwrap();
-        let (second, _) = Record::begin(&dir, RunKind::Preview, now, 10)
-            .await
-            .unwrap();
+        let (first, _) = begin(&dir, RunKind::Apply, now, 10).await.unwrap();
+        let (second, _) = begin(&dir, RunKind::Preview, now, 10).await.unwrap();
         // A clock that was set back names a run after the newest record
         // all the same.
-        let (third, _) = Record::begin(&dir, RunKind::Apply, at("2020-01-01T00:00:00Z"), 10)
+        let (third, _) = begin(&dir, RunKind::Apply, at("2020-01-01T00:00:00Z"), 10)
             .await
             .unwrap();
 
@@ -703,13 +859,13 @@ mod tests {
         let scratch = TempDir::new().unwrap();
         let dir = scratch.path().join("runs");
         let now = at("2026-12-06T02:36:43Z");
-        let (apply, _) = Record::begin(&dir, RunKind::Apply, now, 2).await.unwrap();
+        let (apply, _) = begin(&dir, RunKind::Apply, now, 2).await.unwrap();
         std::fs::write(dir.join("notes.txt"), "not a record").unwrap();
 
         // Three previews, where two of a kind are kept.
         let mut previews = Vec::new();
         for _ in 0..3 {
-            let (name, _) = Record::begin(&dir, RunKind::Preview, now, 2).await.unwrap();
+            let (name, _) = begin(&dir, RunKind::Preview, now, 2).await.unwrap();
             previews.push(name);
         }
 
@@ -731,10 +887,10 @@ mod tests {
         let now = at("2026-12-06T02:36:43Z");
         // A run in flight holds its record, as a worker does to the end
         // of its process.
-        let (held, in_flight_run) = Record::begin(&dir, RunKind::Preview, now, 1).await.unwrap();
-        assert!(in_flight(&record_path(&dir, &held)).unwrap());
+        let (held, in_flight_run) = begin(&dir, RunKind::Preview, now, 1).await.unwrap();
+        assert!(in_flight(&dir, &held));
 
-        let (second, _) = Record::begin(&dir, RunKind::Preview, now, 1).await.unwrap();
+        let (second, _) = begin(&dir, RunKind::Preview, now, 1).await.unwrap();
 
         // The held run's record is beyond the one kept, and is left.
         assert_eq!(
@@ -744,8 +900,8 @@ mod tests {
 
         // Once the run is over its record is one more beyond the count.
         drop(in_flight_run);
-        assert!(!in_flight(&record_path(&dir, &held)).unwrap());
-        let (third, _) = Record::begin(&dir, RunKind::Preview, now, 1).await.unwrap();
+        assert!(!in_flight(&dir, &held));
+        let (third, _) = begin(&dir, RunKind::Preview, now, 1).await.unwrap();
 
         assert_eq!(files_in(&dir), [format!("{third}.jsonl")]);
     }
@@ -755,12 +911,10 @@ mod tests {
         let scratch = TempDir::new().unwrap();
         let dir = scratch.path().join("runs");
         let now = at("2026-12-06T02:36:43Z");
-        let (first, in_flight_run) = Record::begin(&dir, RunKind::Apply, now, 10).await.unwrap();
+        let (first, in_flight_run) = begin(&dir, RunKind::Apply, now, 10).await.unwrap();
         let first_record = record_path(&dir, &first);
 
-        let refusal = Record::begin(&dir, RunKind::Apply, now, 10)
-            .await
-            .unwrap_err();
+        let refusal = begin(&dir, RunKind::Apply, now, 10).await.unwrap_err();
 
         assert!(
             matches!(
@@ -777,14 +931,12 @@ mod tests {
         assert_eq!(files_in(&dir), [format!("{first}.jsonl")]);
 
         // A preview and a parse begin beside the apply.
-        let (preview, _) = Record::begin(&dir, RunKind::Preview, now, 10)
-            .await
-            .unwrap();
-        let (parse, _) = Record::begin(&dir, RunKind::Parse, now, 10).await.unwrap();
+        let (preview, _) = begin(&dir, RunKind::Preview, now, 10).await.unwrap();
+        let (parse, _) = begin(&dir, RunKind::Parse, now, 10).await.unwrap();
 
         // Once the first is over, an apply begins.
         drop(in_flight_run);
-        let (second, _) = Record::begin(&dir, RunKind::Apply, now, 10).await.unwrap();
+        let (second, _) = begin(&dir, RunKind::Apply, now, 10).await.unwrap();
 
         assert_eq!(
             files_in(&dir),
@@ -800,12 +952,15 @@ mod tests {
     #[tokio::test]
     async fn a_record_no_worker_holds_is_a_run_that_is_over_and_so_is_one_that_is_not_there() {
         let scratch = TempDir::new().unwrap();
+        let dir = scratch.path().join("runs");
+        private_dir(&dir);
         // A record a killed run left: a file, with no lock on it.
-        let left = scratch.path().join("20261206-023643-000-apply.jsonl");
-        std::fs::write(&left, "").unwrap();
+        let left: RunName = "20261206-023643-000-apply".parse().unwrap();
+        std::fs::write(record_path(&dir, &left), "").unwrap();
+        let none: RunName = "20261206-023643-001-apply".parse().unwrap();
 
-        assert!(!in_flight(&left).unwrap());
-        assert!(!in_flight(&scratch.path().join("20261206-023643-001-apply.jsonl")).unwrap());
+        assert!(!in_flight(&dir, &left));
+        assert!(!in_flight(&dir, &none));
     }
 
     #[tokio::test]
@@ -813,16 +968,14 @@ mod tests {
         let scratch = TempDir::new().unwrap();
         let dir = scratch.path().join("runs");
         let now = at("2026-12-06T02:36:43Z");
-        Record::begin(&dir, RunKind::Parse, now, 1).await.unwrap();
+        begin(&dir, RunKind::Parse, now, 1).await.unwrap();
         std::fs::remove_file(dir.join("20261206-023643-000-parse.jsonl")).unwrap();
         // A directory stands where the older record was, which no removal
         // of a file takes away.
         let stuck = dir.join("20261206-023643-000-parse.jsonl");
         std::fs::create_dir(&stuck).unwrap();
 
-        let refusal = Record::begin(&dir, RunKind::Parse, now, 1)
-            .await
-            .unwrap_err();
+        let refusal = begin(&dir, RunKind::Parse, now, 1).await.unwrap_err();
 
         assert!(
             matches!(&refusal, RecordError::Drop { path, .. } if path == &stuck),
@@ -837,12 +990,12 @@ mod tests {
         let dir = scratch.path().join("runs");
         let now = at("2026-12-06T02:36:43Z");
         // The newest record holds the last millisecond a timestamp takes.
-        Record::begin(&dir, RunKind::Parse, now, 10).await.unwrap();
+        begin(&dir, RunKind::Parse, now, 10).await.unwrap();
         let last = dir.join("99991230-220000-999-apply.jsonl");
         std::fs::write(&last, "").unwrap();
 
         for kind in RunKind::ALL {
-            let refusal = Record::begin(&dir, kind, now, 10).await.unwrap_err();
+            let refusal = begin(&dir, kind, now, 10).await.unwrap_err();
 
             assert!(
                 matches!(&refusal, RecordError::NoName { path } if path == &last),
@@ -882,7 +1035,11 @@ mod tests {
         );
 
         // The file would now take a line: the record writes none to it.
-        record.file = OpenOptions::new().append(true).open(&path).await.unwrap();
+        record.file = tokio::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .await
+            .unwrap();
         let refusal = record.write_line(b"{\"seq\":1}\n").await.unwrap_err();
 
         assert!(
@@ -908,9 +1065,7 @@ mod tests {
         std::os::unix::fs::symlink(&private, &linked).unwrap();
 
         for dir in [&open, &linked] {
-            let refusal = Record::begin(dir, RunKind::Apply, now, 10)
-                .await
-                .unwrap_err();
+            let refusal = begin(dir, RunKind::Apply, now, 10).await.unwrap_err();
 
             assert!(
                 matches!(&refusal, RecordError::NotPrivate { dir: named, .. } if named == dir),

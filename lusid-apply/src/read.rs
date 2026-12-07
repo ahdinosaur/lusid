@@ -23,9 +23,7 @@ use lusid_apply_stdio::{
 use lusid_ctx::{Paths, PathsError};
 
 use crate::answers;
-use crate::record::{
-    RecordError, held_private, in_flight, kept_in, listing_lock, record_path, records_dir,
-};
+use crate::record::{Held, RecordError, records_dir};
 
 /// What the worker reads of the records, in place of running a plan.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -172,9 +170,9 @@ pub async fn read_records(read: Read) -> Result<(), ReadError> {
             // `None` until the first try, then whether this start is
             // attached. Why it is not is said once, at the first try.
             let mut attached = None;
-            let attach = || {
+            let attach = |dir: &Held| {
                 if answers && attached != Some(true) {
-                    let now = match attach_stdin(&dir, &run) {
+                    let now = match attach_stdin(dir, &run) {
                         Ok(now) => {
                             if !now && attached.is_none() {
                                 info!(%run, "the run has no road to answer it by: it asks nothing, or has not made its road yet. This start tries again for as long as the run is in flight");
@@ -198,47 +196,68 @@ pub async fn read_records(read: Read) -> Result<(), ReadError> {
     stdout.flush().await.map_err(ReadError::WriteStdout)
 }
 
-/// Whether the records' directory `dir` is there to read. One that is
-/// there and is not this user's alone is refused, as a run refuses to
-/// write its record into it: what it holds may be another user's doing.
-async fn is_there(dir: &Path) -> Result<bool, ReadError> {
-    match held_private(dir).await {
-        Ok(()) => Ok(true),
+/// The records' directory at `dir`, held open, or `None` where it is not
+/// there: a reading worker's one open of it. Everything such a start then
+/// lists, locks, reads, follows and attaches to goes through what this
+/// returns, and nothing by `dir`. One that is there and is not this user's
+/// alone is refused, as a run refuses to write its record into it: what it
+/// holds may be another user's doing.
+fn held_if_there(dir: &Path) -> Result<Option<Held>, ReadError> {
+    match Held::open(dir) {
+        Ok(held) => Ok(Some(held)),
         Err(RecordError::ReadDir { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
-            Ok(false)
+            Ok(None)
         }
         Err(error) => Err(ReadError::Records(error)),
     }
 }
 
+/// The records' directory at `dir`, held open to read the record of `run`
+/// in. A directory that is not there holds no record of it.
+fn held_for(dir: &Path, run: &RunName) -> Result<Held, ReadError> {
+    held_if_there(dir)?.ok_or_else(|| ReadError::NoRecord {
+        run: run.clone(),
+        dir: dir.to_owned(),
+    })
+}
+
 /// The runs a record is kept of in `dir`, newest first. A directory that is
 /// not there holds none: no run has been on this machine as this user.
 async fn list(dir: &Path) -> Result<Runs, ReadError> {
-    if !is_there(dir).await? {
-        return Ok(Runs { runs: Vec::new() });
+    match held_if_there(dir)? {
+        Some(dir) => list_in(&dir).await,
+        None => Ok(Runs { runs: Vec::new() }),
     }
+}
+
+/// As [`list`], of the directory that is held.
+async fn list_in(dir: &Held) -> Result<Runs, ReadError> {
     // No run begins while the records are listed, so each record is its
     // run's from its first line: one that no worker holds is a run that is
     // over.
-    let _no_run_begins = listing_lock(dir).await.map_err(ReadError::Records)?;
-    let mut kept = kept_in(dir).await.map_err(ReadError::Records)?;
+    let _no_run_begins = dir.listing_lock().await.map_err(ReadError::Records)?;
+    let mut kept = dir.kept().map_err(ReadError::Records)?;
     kept.reverse();
 
     let mut runs = Vec::with_capacity(kept.len());
     for run in kept {
-        let path = record_path(dir, &run);
-        match listed(&path, run).await {
+        match listed(dir, &run).await {
             Ok(listed) => runs.push(listed),
             // It was taken away by hand meanwhile: no run begins, and so
             // none drops a record, while the listing holds its lock.
             Err(source) if source.kind() == io::ErrorKind::NotFound => {}
-            Err(source) => return Err(ReadError::Read { path, source }),
+            Err(source) => {
+                return Err(ReadError::Read {
+                    path: dir.record_path(&run),
+                    source,
+                });
+            }
         }
     }
     Ok(Runs { runs })
 }
 
-/// What the record at `path` says of the run `run`, from three of its
+/// What the record in `dir` says of the run `run`, from three of its
 /// lines: the first says when the run began, the second what the run is,
 /// and the last whole one how it ended, where it is the final event. A run
 /// with no final event is in flight where its worker holds the record.
@@ -251,9 +270,9 @@ async fn list(dir: &Path) -> Result<Runs, ReadError> {
 /// record could not be written, so only the lines that end in a newline
 /// are read. A line that does not read as the stream of this version makes
 /// the whole record `unread`, with why.
-async fn listed(path: &Path, run: RunName) -> io::Result<ListedRun> {
-    let held = in_flight(path)?;
-    let mut file = File::open(path).await?;
+async fn listed(dir: &Held, run: &RunName) -> io::Result<ListedRun> {
+    let held = dir.in_flight(run)?;
+    let mut file = File::from_std(dir.open_record(run)?);
     let len = file.metadata().await?.len();
     let whole = whole_lines_end(&mut file, len).await?;
     let last = last_whole_line(&mut file, whole).await?;
@@ -367,7 +386,8 @@ async fn final_event_at(file: &mut File, whole: u64) -> io::Result<Option<u64>> 
 ///
 /// `attach` is called each time the run is seen to be in flight, before the
 /// record is looked at: a read that answers the run's asks attaches there,
-/// so it is attached before it writes the line of an ask.
+/// so it is attached before it writes the line of an ask. It is handed the
+/// directory the record is read through, to attach through it.
 ///
 /// Note(cc): a follow whose reader has gone learns of it at its next
 /// write, so it stays until the run writes a line or is over. Trigger: a
@@ -377,40 +397,48 @@ async fn show(
     run: &RunName,
     from: u64,
     follow: bool,
-    mut attach: impl FnMut(),
+    attach: impl FnMut(&Held),
     out: &mut (impl AsyncWrite + Unpin),
 ) -> Result<(), ReadError> {
-    let path = record_path(dir, run);
+    show_in(&held_for(dir, run)?, run, from, follow, attach, out).await
+}
+
+/// As [`show`], of the directory that is held: the record is opened, and
+/// its lock read at each look, through `dir`.
+async fn show_in(
+    dir: &Held,
+    run: &RunName,
+    from: u64,
+    follow: bool,
+    mut attach: impl FnMut(&Held),
+    out: &mut (impl AsyncWrite + Unpin),
+) -> Result<(), ReadError> {
     let unread = |source| ReadError::Read {
-        path: path.clone(),
+        path: dir.record_path(run),
         source,
     };
-    let no_record = || ReadError::NoRecord {
-        run: run.clone(),
-        dir: dir.to_owned(),
-    };
-    if !is_there(dir).await? {
-        return Err(no_record());
-    }
-    let open = async || match File::open(&path).await {
-        Ok(file) => Ok(file),
-        Err(source) if source.kind() == io::ErrorKind::NotFound => Err(no_record()),
+    let open = || match dir.open_record(run) {
+        Ok(file) => Ok(File::from_std(file)),
+        Err(source) if source.kind() == io::ErrorKind::NotFound => Err(ReadError::NoRecord {
+            run: run.clone(),
+            dir: dir.path().to_owned(),
+        }),
         Err(source) => Err(unread(source)),
     };
     // Whether the run is going is first read while no run begins, so a
     // record that is there is its run's from its first moment: one that no
     // worker holds is a run that is over.
     let (mut file, mut going) = if follow {
-        let _no_run_begins = listing_lock(dir).await.map_err(ReadError::Records)?;
-        (open().await?, in_flight(&path).map_err(unread)?)
+        let _no_run_begins = dir.listing_lock().await.map_err(ReadError::Records)?;
+        (open()?, dir.in_flight(run).map_err(unread)?)
     } else {
-        (open().await?, false)
+        (open()?, false)
     };
 
     let mut written = Written { bytes: 0, lines: 0 };
     loop {
         if going {
-            attach();
+            attach(dir);
         }
         // `going` was read before the lines are: a worker writes its final
         // event before it lets go, so a record that is seen let go holds
@@ -440,7 +468,7 @@ async fn show(
             return Ok(());
         }
         tokio::time::sleep(FOLLOW_POLL).await;
-        going = in_flight(&path).map_err(unread)?;
+        going = dir.in_flight(run).map_err(unread)?;
     }
 }
 
@@ -453,23 +481,26 @@ async fn show(
 /// is over in a moment. Whether the run is going is first read while no run
 /// begins, as a follow's is.
 async fn cancel(dir: &Path, run: &RunName) -> Result<(), ReadError> {
-    let path = record_path(dir, run);
+    cancel_in(&held_for(dir, run)?, run).await
+}
+
+/// As [`cancel`], of the directory that is held: the record's lock is
+/// read, and the road opened, through `dir`.
+async fn cancel_in(dir: &Held, run: &RunName) -> Result<(), ReadError> {
     let unread = |source| ReadError::Read {
-        path: path.clone(),
+        path: dir.record_path(run),
         source,
     };
-    let no_record = || ReadError::NoRecord {
-        run: run.clone(),
-        dir: dir.to_owned(),
-    };
-    if !is_there(dir).await? {
-        return Err(no_record());
-    }
     let mut going = {
-        let _no_run_begins = listing_lock(dir).await.map_err(ReadError::Records)?;
-        match tokio::fs::try_exists(&path).await {
-            Ok(true) => in_flight(&path).map_err(unread)?,
-            Ok(false) => return Err(no_record()),
+        let _no_run_begins = dir.listing_lock().await.map_err(ReadError::Records)?;
+        match dir.open_record(run) {
+            Ok(_record) => dir.in_flight(run).map_err(unread)?,
+            Err(source) if source.kind() == io::ErrorKind::NotFound => {
+                return Err(ReadError::NoRecord {
+                    run: run.clone(),
+                    dir: dir.path().to_owned(),
+                });
+            }
             Err(source) => return Err(unread(source)),
         }
     };
@@ -497,12 +528,13 @@ async fn cancel(dir: &Path, run: &RunName) -> Result<(), ReadError> {
             }
         }
         tokio::time::sleep(FOLLOW_POLL).await;
-        going = in_flight(&path).map_err(unread)?;
+        going = dir.in_flight(run).map_err(unread)?;
     }
 }
 
 /// Attach this start to the run `run` as a front end that answers, and
-/// return whether it is attached: the run's road in `dir` is opened, and a
+/// return whether it is attached: the run's road is opened through `dir`,
+/// the directory this start reads the run's record through, and a
 /// thread passes each line of this process's stdin on into it, until that
 /// stdin closes. Then the road is closed, which the run reads as this
 /// front end gone, as it does where this process ends.
@@ -513,7 +545,7 @@ async fn cancel(dir: &Path, run: &RunName) -> Result<(), ReadError> {
 ///
 /// The thread is the process's own and no task of the runtime, so a stdin
 /// that never closes does not keep this start from ending.
-fn attach_stdin(dir: &Path, run: &RunName) -> io::Result<bool> {
+fn attach_stdin(dir: &Held, run: &RunName) -> io::Result<bool> {
     let Some(road) = answers::attach(dir, run)? else {
         return Ok(false);
     };
@@ -677,7 +709,7 @@ mod tests {
 
     async fn shown(dir: &Path, run: &str) -> String {
         let mut out = Vec::new();
-        show(dir, &name(run), 0, false, || {}, &mut out)
+        show(dir, &name(run), 0, false, |_| {}, &mut out)
             .await
             .unwrap();
         String::from_utf8(out).unwrap()
@@ -851,7 +883,7 @@ mod tests {
             let mut out = Vec::new();
             let refusals = [
                 list(dir).await.map(drop).unwrap_err(),
-                show(dir, &name(RUN), 0, false, || {}, &mut out)
+                show(dir, &name(RUN), 0, false, |_| {}, &mut out)
                     .await
                     .unwrap_err(),
             ];
@@ -875,13 +907,95 @@ mod tests {
         assert_eq!(shown(&private, RUN).await, record);
     }
 
+    /// A reading worker reads the directory it opened. A user who can
+    /// write the directory above the records' moves it away once it is
+    /// opened, and puts their own at its path: a run of their making, and
+    /// another text under the name of a run that was kept.
+    #[tokio::test]
+    async fn a_listing_and_a_show_with_the_records_directory_swapped_once_it_is_opened_give_the_runs_of_the_one_that_was_opened_and_none_of_the_one_at_the_path()
+     {
+        const THEIRS: &str = "20261206-023643-999-apply";
+        let scratch = TempDir::new().unwrap();
+        let dir = scratch.path().join("runs");
+        let private = std::fs::Permissions::from_mode(0o700);
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, private.clone()).unwrap();
+        let ours = format!(
+            "{}{}{ENDED_LINE}",
+            version_line(STREAM_VERSION),
+            started_line(RUN)
+        );
+        std::fs::write(dir.join(format!("{RUN}.jsonl")), &ours).unwrap();
+
+        let held = held_if_there(&dir).unwrap().expect("a directory to hold");
+        std::fs::rename(&dir, scratch.path().join("moved")).unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, private).unwrap();
+        let theirs = format!("{}{}", version_line(STREAM_VERSION), started_line(THEIRS));
+        std::fs::write(dir.join(format!("{THEIRS}.jsonl")), &theirs).unwrap();
+        std::fs::write(dir.join(format!("{RUN}.jsonl")), &theirs).unwrap();
+
+        let listing = list_in(&held).await.unwrap();
+        let listed: Vec<String> = listing.runs.iter().map(|run| run.run.to_string()).collect();
+        assert_eq!(listed, [RUN]);
+        assert!(listing.runs[0].ended.is_some(), "{:?}", listing.runs[0]);
+
+        for follow in [false, true] {
+            let mut out = Vec::new();
+            show_in(&held, &name(RUN), 0, follow, |_| {}, &mut out)
+                .await
+                .unwrap();
+            assert_eq!(String::from_utf8(out).unwrap(), ours, "follow: {follow}");
+
+            let mut out = Vec::new();
+            let refusal = show_in(&held, &name(THEIRS), 0, follow, |_| {}, &mut out)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&refusal, ReadError::NoRecord { run, .. } if *run == name(THEIRS)),
+                "{refusal:?}"
+            );
+            assert!(out.is_empty(), "a record of theirs was shown");
+        }
+        // A cancel reads the run's record where the listing does. Their
+        // run is in flight at the path, and has no record to cancel by.
+        // The run that was kept is over, whatever holds its name there.
+        let in_flight_at_the_path = [THEIRS, RUN].map(|run| {
+            let record = std::fs::File::open(dir.join(format!("{run}.jsonl"))).unwrap();
+            record.lock().unwrap();
+            record
+        });
+        // A cancel that read the path would find a run in flight with no
+        // road, and wait on it: only that meets the budget.
+        let refusal = tokio::time::timeout(BUDGET, cancel_in(&held, &name(THEIRS)))
+            .await
+            .expect("the cancel returned")
+            .unwrap_err();
+        assert!(
+            matches!(&refusal, ReadError::NoRecord { run, .. } if *run == name(THEIRS)),
+            "{refusal:?}"
+        );
+        let refusal = tokio::time::timeout(BUDGET, cancel_in(&held, &name(RUN)))
+            .await
+            .expect("the cancel returned")
+            .unwrap_err();
+        assert!(
+            matches!(&refusal, ReadError::RunOver { run } if *run == name(RUN)),
+            "{refusal:?}"
+        );
+        drop(in_flight_at_the_path);
+
+        // The listing's lock was taken in the directory that was opened.
+        assert!(!dir.join("begin.lock").exists());
+    }
+
     #[tokio::test]
     async fn a_run_with_no_record_is_refused_by_its_name_and_the_directory() {
         let dir = kept(RUN, "");
         let other = name("20261206-023643-999-preview");
         let mut out = Vec::new();
 
-        let refusal = show(dir.path(), &other, 0, false, || {}, &mut out)
+        let refusal = show(dir.path(), &other, 0, false, |_| {}, &mut out)
             .await
             .unwrap_err();
 
@@ -930,7 +1044,7 @@ mod tests {
         for from in [0, 1] {
             for follow in [false, true] {
                 let mut out = Vec::new();
-                show(dir.path(), &name(RUN), from, follow, || {}, &mut out)
+                show(dir.path(), &name(RUN), from, follow, |_| {}, &mut out)
                     .await
                     .unwrap();
                 assert_eq!(String::from_utf8(out).unwrap(), lines.concat(), "{from}");
@@ -940,7 +1054,7 @@ mod tests {
         for from in [2, 4, 5] {
             for follow in [false, true] {
                 let mut out = Vec::new();
-                show(dir.path(), &name(RUN), from, follow, || {}, &mut out)
+                show(dir.path(), &name(RUN), from, follow, |_| {}, &mut out)
                     .await
                     .unwrap();
                 let expected = format!("{}{}", lines[0], lines[from as usize..].concat());
@@ -950,7 +1064,7 @@ mod tests {
         // Past the last line the record holds no line to show, and the
         // reader is still given the version.
         let mut out = Vec::new();
-        show(dir.path(), &name(RUN), 6, false, || {}, &mut out)
+        show(dir.path(), &name(RUN), 6, false, |_| {}, &mut out)
             .await
             .unwrap();
         assert_eq!(String::from_utf8(out).unwrap(), lines[0]);
@@ -973,7 +1087,7 @@ mod tests {
 
         for from in [2, 3] {
             let mut out = Vec::new();
-            show(dir.path(), &name(RUN), from, false, || {}, &mut out)
+            show(dir.path(), &name(RUN), from, false, |_| {}, &mut out)
                 .await
                 .unwrap();
             let expected = format!("{}{}", lines[0], lines[from as usize..].concat());
@@ -987,7 +1101,7 @@ mod tests {
         let dir = kept(RUN, &lines.concat());
         let mut out = Vec::new();
 
-        let refusal = show(dir.path(), &name(RUN), 6, true, || {}, &mut out)
+        let refusal = show(dir.path(), &name(RUN), 6, true, |_| {}, &mut out)
             .await
             .unwrap_err();
 
@@ -1014,7 +1128,7 @@ mod tests {
         let dir = kept(RUN, &format!("{whole}{}", lines[4].trim_end()));
 
         let mut out = Vec::new();
-        show(dir.path(), &name(RUN), 0, true, || {}, &mut out)
+        show(dir.path(), &name(RUN), 0, true, |_| {}, &mut out)
             .await
             .unwrap();
         assert_eq!(String::from_utf8(out).unwrap(), whole);
@@ -1022,7 +1136,7 @@ mod tests {
         // From a point past its last whole line it has nothing to write
         // but the version, and is no refusal: the run did not end.
         let mut out = Vec::new();
-        show(dir.path(), &name(RUN), 4, true, || {}, &mut out)
+        show(dir.path(), &name(RUN), 4, true, |_| {}, &mut out)
             .await
             .unwrap();
         assert_eq!(String::from_utf8(out).unwrap(), lines[0]);
@@ -1078,7 +1192,7 @@ mod tests {
         let mut followed = BufReader::new(followed).lines();
 
         let follow =
-            tokio::spawn(async move { show(&dir, &name(RUN), 2, true, || {}, &mut out).await });
+            tokio::spawn(async move { show(&dir, &name(RUN), 2, true, |_| {}, &mut out).await });
 
         // What the record holds from the point: the version ahead of it.
         assert_eq!(next_line(&mut followed).await.as_ref(), Some(&lines[0]));
@@ -1110,7 +1224,7 @@ mod tests {
         let mut followed = BufReader::new(followed).lines();
 
         let follow =
-            tokio::spawn(async move { show(&dir, &name(RUN), 7, true, || {}, &mut out).await });
+            tokio::spawn(async move { show(&dir, &name(RUN), 7, true, |_| {}, &mut out).await });
         // The run has not reached the point: the reader is given the
         // version, and the follow waits.
         assert_eq!(next_line(&mut followed).await.as_ref(), Some(&lines[0]));
@@ -1147,7 +1261,7 @@ mod tests {
         let mut followed = BufReader::new(followed).lines();
 
         let follow =
-            tokio::spawn(async move { show(&dir, &name(RUN), 0, true, || {}, &mut out).await });
+            tokio::spawn(async move { show(&dir, &name(RUN), 0, true, |_| {}, &mut out).await });
         assert_eq!(next_line(&mut followed).await.as_ref(), Some(&lines[0]));
         assert_eq!(next_line(&mut followed).await.as_ref(), Some(&lines[1]));
 

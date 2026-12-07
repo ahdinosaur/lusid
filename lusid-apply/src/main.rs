@@ -281,7 +281,7 @@ struct Cli {
     /// on one line: for each record the run's name, when it began, what it
     /// said of itself as it began and how it ended. A record with no final
     /// event is a run that has not ended: one in flight, or one that was
-    /// killed, which `in_flight` tells apart. This is no run, and keeps no
+    /// killed, which `Held::in_flight` tells apart. This is no run, and keeps no
     /// record. Takes `--log` and no other argument.
     #[arg(long = "list-runs", conflicts_with_all = OF_A_RUN, conflicts_with_all = ["show_run", "cancel_run"])]
     list_runs: bool,
