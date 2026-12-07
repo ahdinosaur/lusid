@@ -224,35 +224,74 @@ struct Stat {
     terminal: u32,
 }
 
-/// What `/proc/<pid>/stat` says of the process `pid`, or `None` where it
-/// has no such file: the process is gone.
-fn stat_of(pid: &str) -> Option<Stat> {
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+/// What one line of a `stat` file says, or `None` where the line does not
+/// read. A process in state `X`, dead and for an instant still listed,
+/// was seen with a `pgrp` and a `session` of -1, which is no process id.
+fn read_stat(line: &str) -> Option<Stat> {
     // The second field, the command's name, is in parentheses and may hold
     // a space or a parenthesis, so the fields are counted after its last.
-    let after_name = &stat[stat.rfind(')')? + 1..];
+    let after_name = &line[line.rfind(')')? + 1..];
     let fields: Vec<&str> = after_name.split_whitespace().collect();
     // The fields after the name: state, ppid, pgrp, session, tty_nr.
-    let field = |index: usize| fields[index].parse().expect("a field is a number");
+    let field = |index: usize| fields.get(index)?.parse().ok();
     Some(Stat {
-        parent: field(1),
-        group: field(2),
-        session: field(3),
-        terminal: field(4),
+        parent: field(1)?,
+        group: field(2)?,
+        session: field(3)?,
+        terminal: field(4)?,
     })
 }
 
-/// The process id of the one child of the process `parent`.
+/// The text of `/proc/<pid>/stat`, or `None` where the process `pid` has
+/// no such file: it is gone.
+fn stat_line(pid: &str) -> Option<String> {
+    fs::read_to_string(format!("/proc/{pid}/stat")).ok()
+}
+
+/// What `/proc/<pid>/stat` says of a process the test names, or `None`
+/// where it is gone. A line of its that does not read fails the test.
+fn stat_of(pid: u32, name: &str) -> Option<Stat> {
+    let line = stat_line(&pid.to_string())?;
+    let stat = read_stat(&line);
+    Some(stat.unwrap_or_else(|| panic!("the stat of {name} reads: {line:?}")))
+}
+
+/// The process id of the one child of the process `parent`. The search
+/// reads every process on the machine, so a process whose line does not
+/// read is skipped, like a process that is gone: it is none of the test's.
 fn only_child_of(parent: u32) -> u32 {
     let children: Vec<u32> = fs::read_dir("/proc")
         .expect("read /proc")
         .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
         .filter(|name| name.bytes().all(|byte| byte.is_ascii_digit()))
-        .filter(|pid| stat_of(pid).is_some_and(|stat| stat.parent == parent))
+        .filter(|pid| {
+            let stat = stat_line(pid).and_then(|line| read_stat(&line));
+            stat.is_some_and(|stat| stat.parent == parent)
+        })
         .map(|pid| pid.parse().expect("a process id"))
         .collect();
     assert_eq!(children.len(), 1, "one child of {parent}: {children:?}");
     children[0]
+}
+
+#[test]
+fn a_stat_line_whose_command_holds_a_space_and_a_parenthesis_gives_its_parent_group_session_and_terminal()
+ {
+    let stat = read_stat("412 (tmux: a) b) S 7 412 398 34816 412 4194560 185 0\n");
+    let stat = stat.expect("the line reads");
+    assert_eq!(stat.parent, 7);
+    assert_eq!(stat.group, 412);
+    assert_eq!(stat.session, 398);
+    assert_eq!(stat.terminal, 34816);
+}
+
+/// The first line is a process in state `X`, the second is cut short and
+/// the third has no command.
+#[test]
+fn a_stat_line_with_a_field_that_is_no_number_or_is_missing_does_not_read_and_is_no_panic() {
+    assert!(read_stat("2414660 (git) X 0 -1 -1 0 -1 4227084 185 0\n").is_none());
+    assert!(read_stat("5 (cut short) S 7 5\n").is_none());
+    assert!(read_stat("no name in parentheses").is_none());
 }
 
 /// The worker of a run leads a session of its own, with no terminal, so
@@ -269,8 +308,8 @@ fn a_held_run_s_worker_leads_a_session_of_its_own_which_is_not_lusid_s_and_has_n
     let (_stdout, _run) = read_to(&mut lusid, BEFORE_THE_CHANGE);
 
     let worker = only_child_of(lusid.id());
-    let of_worker = stat_of(&worker.to_string()).expect("the worker runs");
-    let of_lusid = stat_of(&lusid.id().to_string()).expect("lusid runs");
+    let of_worker = stat_of(worker, "the worker").expect("the worker runs");
+    let of_lusid = stat_of(lusid.id(), "lusid").expect("lusid runs");
     assert_eq!(of_worker.session, worker, "the worker leads its session");
     assert_eq!(of_worker.group, worker, "and the group it makes");
     assert_ne!(of_worker.session, of_lusid.session, "which is not lusid's");
@@ -1030,7 +1069,7 @@ fn a_follower_sent_sigterm_alone_exits_6_and_its_reading_worker_is_gone_by_the_t
     assert!(said.contains("SIGTERM"), "{said}");
     assert!(said.contains(&format!("`lusid runs {MACHINE} {run}`")));
     // Read at once, with no wait: the follower waited on it.
-    let reader = stat_of(&reader.to_string());
+    let reader = stat_of(reader, "the reading worker");
     assert!(reader.is_none(), "the reading worker is gone");
 
     drop(held.held);
@@ -1060,7 +1099,7 @@ fn a_follower_under_json_whose_reader_goes_away_exits_6_and_says_which_run_it_st
     assert_eq!(follower.code, Some(6), "{follower}");
     let said = stopped_following(&follower, run);
     assert!(said.contains(&format!("`lusid runs {MACHINE} {run}`")));
-    let reader = stat_of(&reader.to_string());
+    let reader = stat_of(reader, "the reading worker");
     assert!(reader.is_none(), "the reading worker is gone");
     assert!(!project.target().exists(), "the change is not made yet");
 
