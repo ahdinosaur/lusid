@@ -14,4 +14,5 @@ mod read;
 mod record;
 mod sources;
 mod staged;
+mod sudo;
 mod user;

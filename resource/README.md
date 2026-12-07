@@ -41,6 +41,7 @@ Every atom has a key, an [`AtomKey`](./src/key.rs): its resource type, what name
 5. Say when its atom cannot be probed yet, in `ResourceType::cannot_probe_yet`, with a test beside it for each case in which it says so:
    - It is true of a probe's error that says something the atom rests on is not on the machine, such as the program the probe starts: `CommandError::program_not_found`.
    - It reads the error's variants and never a message's text. Where only a message could tell, it says no, and the probe has failed.
+   - A probe under `sudo` that reads its answer from how a program exited asks with `Command::ask_under_sudo`, never with `Command::sudo`: `sudo` exits 1 where it ran nothing, so a plain exit of 1 says nothing of the program. A `sudo` that ran nothing is then the probe's error, and a program that is not there is a `program_not_found`.
    - A probe that can answer for a machine without the thing answers, with a state, and returns no error.
    - It decides nothing more. The run makes the atom unknown only in a preview, and only where something the atom requires is still to be applied.
 6. Declare its params in its impl of `DeclaredParams`, beside the parser: `MEANS`, what the type manages, and `SHAPES`, each shape its params take, with a line for every param. This is the type's entry in the catalog:

@@ -2,7 +2,7 @@ use std::{fmt::Display, str::FromStr};
 
 use async_trait::async_trait;
 use lusid_causality::{CausalityMeta, CausalityTree};
-use lusid_cmd::{Command as RunCommand, CommandError as RunCommandError};
+use lusid_cmd::{Command as RunCommand, CommandError as RunCommandError, ExitUnderSudo};
 use lusid_ctx::Context;
 use lusid_operation::{
     Operation,
@@ -28,11 +28,13 @@ pub enum CommandParams {
         /// root-owned config or `timedatectl set-timezone` without
         /// wrapping every command string by hand.
         ///
-        /// Probe asymmetry: `is_installed` runs through `Direct`
-        /// (argv-split, no shell), so under sudo it becomes
-        /// `sudo -n <prog> <args>`. Plan authors who want shell
-        /// features in the probe (`&&`, pipes, globs) must write
-        /// `sh -c "..."` themselves. The install/uninstall side runs
+        /// Probe asymmetry: `is_installed` is split into words and
+        /// handed to no shell as a line, so under sudo it is one
+        /// program and its arguments
+        /// (`lusid_cmd::Command::ask_under_sudo`), where a name the
+        /// shell has built in, such as `test`, is the shell's. Plan
+        /// authors who want shell features in the probe (`&&`, pipes,
+        /// globs) must write `sh -c "..."` themselves. The install/uninstall side runs
         /// through `Shell` and gets `sudo -n sh -c "..."`.
         sudo: bool,
     },
@@ -309,10 +311,9 @@ impl ResourceType for Command {
     type StateError = CommandStateError;
 
     /// The probe starts the program `is_installed` names, which the plan may
-    /// itself put in place, or `sudo` under `sudo: true`. Under `sudo` a
-    /// program that is not there reads as not installed, since `sudo` starts
-    /// and exits non-zero: the type cannot tell that case without reading
-    /// `sudo`'s message.
+    /// itself put in place, or `sudo` under `sudo: true`. Under `sudo` the
+    /// probe asks in a way that tells a program that is not there from one
+    /// that ran, so a missing program is this error with `sudo` and without.
     fn cannot_probe_yet(error: &Self::StateError) -> bool {
         matches!(error, CommandStateError::Command(error) if error.program_not_found())
     }
@@ -329,11 +330,17 @@ impl ResourceType for Command {
             return Ok(CommandState::Unchecked);
         };
 
-        let cmd = RunCommand::from_str(is_installed).map_err(CommandStateError::ParseCommand)?;
-        let mut cmd = if resource.sudo { cmd.sudo() } else { cmd };
-        let output = cmd.output().await?;
-        let status = output.status.await?;
-        let state = if status.success() {
+        let mut cmd =
+            RunCommand::from_str(is_installed).map_err(CommandStateError::ParseCommand)?;
+        // Under `sudo` a non-zero exit is an answer only where `is_installed`
+        // ran: a `sudo` that ran nothing exits non-zero too.
+        let installed = if resource.sudo {
+            cmd.ask_under_sudo().await?.exit == ExitUnderSudo::Zero
+        } else {
+            let output = cmd.output().await?;
+            output.status.await?.success()
+        };
+        let state = if installed {
             CommandState::Installed
         } else {
             CommandState::NotInstalled

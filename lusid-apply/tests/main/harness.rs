@@ -1107,29 +1107,43 @@ pub(crate) fn run_worker_with_home(dir: &Path, plan: &str, args: &[&str], home: 
 }
 
 /// Run the built worker as [`run_worker`] does, on a machine whose `podman`
-/// is the `sh` script `podman`, and its stdin closed, to its end. The
-/// script stands first on the worker's `PATH`, in a directory of its own
-/// inside `dir`, so `dir` must be one a program can be run from. Panics as
-/// [`run_worker`] does.
+/// is the `sh` script `podman`, and its stdin closed, to its end. As
+/// [`run_worker_with_programs`].
 pub(crate) fn run_worker_with_podman(dir: &Path, plan: &str, args: &[&str], podman: &str) -> Run {
+    run_worker_with_programs(dir, plan, args, &[("podman", podman)])
+}
+
+/// Run the built worker as [`run_worker`] does, on a machine that holds
+/// each of `programs`, a name and the `sh` script of that name, and its
+/// stdin closed, to its end. The scripts stand first on the worker's
+/// `PATH`, in a directory of their own inside `dir`, so `dir` must be one a
+/// program can be run from. Panics as [`run_worker`] does.
+pub(crate) fn run_worker_with_programs(
+    dir: &Path,
+    plan: &str,
+    args: &[&str],
+    programs: &[(&str, &str)],
+) -> Run {
     let root = dir.join("project");
     fs::create_dir_all(&root).expect("create the scratch project");
     let plan_path = root.join("plan.lusid");
     fs::write(&plan_path, plan).expect("write the plan file");
     let bin = dir.join("bin");
-    fs::create_dir_all(&bin).expect("create the stub's directory");
-    // A shell writes the script, so this process never holds it open for
-    // writing: a child that another test forks meanwhile would inherit
-    // that, and the worker's start of the script would fail as "text file
-    // busy".
-    let written = std::process::Command::new("/bin/sh")
-        .arg("-c")
-        .arg("printf '%s' \"$1\" > \"$0\" && chmod 755 \"$0\"")
-        .arg(bin.join("podman"))
-        .arg(podman)
-        .status()
-        .expect("start the shell that writes the stub");
-    assert!(written.success(), "the stub was written");
+    fs::create_dir_all(&bin).expect("create the stubs' directory");
+    for (name, script) in programs {
+        // A shell writes the script, so this process never holds it open
+        // for writing: a child that another test forks meanwhile would
+        // inherit that, and the worker's start of the script would fail as
+        // "text file busy".
+        let written = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg("printf '%s' \"$1\" > \"$0\" && chmod 755 \"$0\"")
+            .arg(bin.join(name))
+            .arg(script)
+            .status()
+            .expect("start the shell that writes the stub");
+        assert!(written.success(), "the stub {name} was written");
+    }
     let mut path = bin.into_os_string();
     if let Some(rest) = std::env::var_os("PATH") {
         path.push(":");

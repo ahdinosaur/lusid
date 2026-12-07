@@ -124,7 +124,11 @@ So give the item its order: an item whose probe runs a program that another item
 
 - An atom whose probe can answer is never unknown. Its change is predicted from what is on the machine now, and marked `follows_a_change`.
 - Where nothing the atom requires is still to be applied, nothing in the plan can put the missing thing there. The probe has failed, and the preview fails as an apply does.
-- A probe that fails any other way has failed, whatever its atom requires. A program that started and then failed is never read for why.
+- A probe that fails any other way has failed, whatever its atom requires. A program that started and then failed is never read for why: its message is never read, and its exit is an answer only where the table below says so.
+- Under `sudo: true` the program that starts is `sudo`, which exits 1 where it refused and where the program it was to run is not there, and 1 is a program's own exit too. So a probe that reads its answer from an exit asks through `sh`: `sudo -n sh -c <script> <program> <arguments>`. The script looks for the program, runs it, and exits with a code of its own for each ending, none of them 1. The probe then answers only where the program ran:
+  - A `sudo` that ran nothing has failed the probe, whatever the reason: it asked for a password, its policy said no, or it may not run `sh`. Its message is in the error and is never read.
+  - A program that is not there, as the user `sudo` runs it as finds it, is a program that is not on the machine: the atom is unknown or its probe has failed, as above.
+  - So `sudo` must grant the user `sh`, and not the program alone.
 - An apply probes an atom once what it requires has been applied, so no atom is unknown in an apply.
 
 What each type's probe does where what it rests on is not there:
@@ -134,13 +138,13 @@ What each type's probe does where what it rests on is not there:
 | `apt` | Runs `dpkg-query`. A package that is not installed is an answer. | `dpkg-query` is not on the machine. |
 | `apt-repo` | Reads the sources file and the key file. A file that is not there is an answer. | Never. |
 | `aur`, `pacman` | Runs `pacman`. A package that is not installed is an answer. | `pacman` is not on the machine. |
-| `command` | Runs `is_installed`. A non-zero exit is an answer: not installed. With no `is_installed` it runs nothing. | The program `is_installed` names is not on the machine. Under `sudo: true` it is `sudo` that must be there, and a program that is not reads as not installed. |
+| `command` | Runs `is_installed`. A non-zero exit is an answer: not installed. With no `is_installed` it runs nothing. Under `sudo: true` it runs under `sudo`, and a `sudo` that ran nothing fails the probe. | The program `is_installed` names is not on the machine, or `sudo` under `sudo: true`. |
 | `directory`, `file`, `secret` | Reads the file system. A path that is not there is an answer, for the thing and for its mode and its owners. Under `sudo: true` each read runs under `sudo`. | Under `sudo: true`, `sudo` is not on the machine. Otherwise never. |
 | `flatpak` | Runs `flatpak`. An application that is not installed is an answer. | `flatpak` is not on the machine. |
 | `flatpak-remote` | Runs `flatpak`. An installation that is not set up is an answer: the remote is absent. | `flatpak` is not on the machine. |
 | `git` | Where the checkout's directory is not there, answers absent and runs nothing. Otherwise runs `git`. | The directory is there, and `git` is not on the machine. |
 | `group` | Asks the C library for the group, and starts no program. A group that is not there is an answer. A lookup that failed is not, and fails the probe. The C library reports a failure only of the last service `nsswitch.conf` lists for the database: where an earlier one fails and the last says no such group, the answer is still absent. | Never. |
-| `podman`, `podman-compose` | Runs `podman container exists`, or `podman network exists` for a project's marker network, and inspects what is there. An exit of 1 is an answer: absent. Any other failure of `podman` fails the probe. Under `sudo: true` it runs under `sudo`, where a `podman` that is not there, or a `sudo` that refuses, reads as absent too. | `podman` is not on the machine, or `sudo` under `sudo: true`. |
+| `podman`, `podman-compose` | Runs `podman container exists`, or `podman network exists` for a project's marker network, and inspects what is there. An exit of 1 is an answer: absent. Any other failure of `podman` fails the probe. Under `sudo: true` it runs under `sudo`, and a `sudo` that ran nothing fails the probe. | `podman` is not on the machine, or `sudo` under `sudo: true`. |
 | `systemd` | Runs `systemctl`. A unit that is not there is an answer: disabled and inactive. | `systemctl` is not on the machine. |
 | `user` | Asks the C library for the account and its primary group, and runs `id` for an account that is there. An account that is not there is an answer. A lookup that failed is not, as for `group`. | `id` is not on the machine. |
 
@@ -277,7 +281,7 @@ Run a shell command idempotently - gated by an `is_installed` probe.
 | `install` | string | when `status = "install"` | Shell command to run when not installed. |
 | `is_installed` | string | optional | Command, run with no shell; non-zero exit means "not installed, run `install`". |
 | `uninstall` | string | when `status = "uninstall"` | Shell command to run when installed. |
-| `sudo` | boolean | optional | Default `false`. `true` runs `is_installed`, `install` and `uninstall` under `sudo -n`. |
+| `sudo` | boolean | optional | Default `false`. `true` runs `is_installed`, `install` and `uninstall` under `sudo -n`, each through `sh`. For `is_installed` see [Probes a preview cannot make yet](#probes-a-preview-cannot-make-yet): a name the shell has built in, such as `test`, is then the shell's. |
 
 Without `is_installed`, the `install` command runs on every apply - use it only for genuinely idempotent operations.
 

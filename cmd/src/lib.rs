@@ -12,6 +12,8 @@
 //!   installed or not).
 //! - [`Command::outcome`] for commands where the caller wants to branch on the
 //!   exit status itself (e.g. `podman container exists` exiting 1 for no container).
+//! - [`Command::ask_under_sudo`] for a probe under `sudo`, whose answer must not
+//!   be `sudo`'s own failure or a program that is not there.
 //! - [`Command::from_str`] parses shell-style argument strings via `shell-words`, so
 //!   plan authors can write a single string instead of a vector.
 //
@@ -59,6 +61,19 @@ pub enum CommandError {
     #[error("command failed: {command} ({status})")]
     Status { command: String, status: ExitStatus },
 
+    /// `sudo` started and ran nothing: it refused, its policy or its
+    /// configuration is at fault, or it could not run `sh`. `stderr` holds
+    /// which, for a person. The fix is on the machine: `sudo` grants the
+    /// user `sh` with no password.
+    #[error("sudo did not run the command: {command}\n{stderr}")]
+    SudoRanNothing { command: String, stderr: String },
+
+    /// `sudo` granted the command, and its program is not on the machine as
+    /// the user `sudo` runs it as finds it. The fix is to install it, or to
+    /// put it on the `PATH` that `sudo` gives.
+    #[error("no such program under sudo: {command}")]
+    NotThereUnderSudo { command: String },
+
     #[error("unable to capture stdout")]
     NoStdout,
 
@@ -83,13 +98,16 @@ impl CommandError {
     /// to start in a directory that is not there, and a script whose `#!`
     /// line names an interpreter that is not there.
     ///
-    /// A command under `sudo` starts `sudo`, so this says whether `sudo` is
-    /// there, and nothing of the program `sudo` was to run.
+    /// A command under [`Command::sudo`] starts `sudo`, so this says whether
+    /// `sudo` is there, and nothing of the program `sudo` was to run. A
+    /// command asked with [`Command::ask_under_sudo`] says it of that
+    /// program too.
     pub fn program_not_found(&self) -> bool {
-        matches!(
-            self,
-            CommandError::Spawn { error, .. } if error.kind() == std::io::ErrorKind::NotFound
-        )
+        match self {
+            CommandError::Spawn { error, .. } => error.kind() == std::io::ErrorKind::NotFound,
+            CommandError::NotThereUnderSudo { .. } => true,
+            _ => false,
+        }
     }
 }
 
@@ -238,6 +256,77 @@ impl Command {
     }
 }
 
+/// What `sudo` runs for [`Command::ask_under_sudo`], as `sh -c <this>
+/// <program> <args>`. Every ending of it is a code of its own, and none is
+/// 1, which `sudo` exits with where it ran nothing: `sudo(8)`, "EXIT
+/// VALUE". The program runs in a subshell, so one that is the shell's own
+/// `exit` or `exec` still ends here.
+const ASKED_UNDER_SUDO: &str = r#"command -v -- "$0" >/dev/null 2>&1 || exit 3
+( "$0" "$@" )
+case $? in 0) exit 0 ;; 1) exit 2 ;; *) exit 4 ;; esac"#;
+
+/// How a program that ran under `sudo` exited: as much of its exit status
+/// as [`Command::ask_under_sudo`] passes on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExitUnderSudo {
+    /// It exited 0.
+    Zero,
+
+    /// It exited 1.
+    One,
+
+    /// It exited with any other code, or a signal ended it.
+    Other,
+}
+
+/// What a program that ran under `sudo` came to. Produced by
+/// [`Command::ask_under_sudo`].
+#[derive(Debug)]
+pub struct AskedUnderSudo {
+    pub exit: ExitUnderSudo,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+/// What [`ASKED_UNDER_SUDO`] under `sudo -n` came to, read from its exit
+/// status alone. `command` is the command that was asked, for the error.
+fn read_asked_under_sudo(
+    command: &str,
+    outcome: CommandOutcome,
+) -> Result<AskedUnderSudo, CommandError> {
+    let exit = match outcome.status.code() {
+        Some(0) => ExitUnderSudo::Zero,
+        Some(2) => ExitUnderSudo::One,
+        Some(4) => ExitUnderSudo::Other,
+        Some(3) => {
+            return Err(CommandError::NotThereUnderSudo {
+                command: command.to_string(),
+            });
+        }
+        Some(1) => {
+            return Err(CommandError::SudoRanNothing {
+                command: command.to_string(),
+                stderr: String::from_utf8_lossy(&outcome.stderr)
+                    .trim_end()
+                    .to_string(),
+            });
+        }
+        _ => {
+            return Err(CommandError::Failure {
+                command: format!("{command} (under sudo, {})", outcome.status),
+                stderr: String::from_utf8_lossy(&outcome.stderr)
+                    .trim_end()
+                    .to_string(),
+            });
+        }
+    };
+    Ok(AskedUnderSudo {
+        exit,
+        stdout: outcome.stdout,
+        stderr: outcome.stderr,
+    })
+}
+
 pub struct CommandOutput {
     /// The child's process id, as the system gave it at the spawn.
     pub id: Option<u32>,
@@ -309,6 +398,44 @@ impl Command {
             stdout,
             stderr,
         })
+    }
+
+    /// Run the command to completion under `sudo -n`, for a caller that reads
+    /// an answer from how the program exited, as a probe does. A plain
+    /// [`Self::sudo`] cannot give one: `sudo` exits 1 where it refused and
+    /// where the program is not there, and 1 is a program's own code too.
+    ///
+    /// So `sudo` runs `sh`, which looks for the program and passes on how it
+    /// exited in codes of its own: see [`ASKED_UNDER_SUDO`]. An answer is
+    /// returned only where the program ran. A `sudo` that ran nothing is
+    /// [`CommandError::SudoRanNothing`], and a program that is not there is
+    /// [`CommandError::NotThereUnderSudo`]. No message is read.
+    ///
+    /// What it asks of the machine: `sudo` must grant `sh` to the user, and
+    /// not the program alone. A name the shell has built in, such as `test`,
+    /// is the shell's. A program that is found and cannot be started, as a
+    /// script whose interpreter is not there, reads as one that ran and
+    /// exited with the shell's code for it, 126 or 127. Whether a file with
+    /// no execute bit is found differs by shell.
+    pub async fn ask_under_sudo(self) -> Result<AskedUnderSudo, CommandError> {
+        let command = self.to_string();
+        let cmd = self.cmd.as_std();
+        let mut asked = Command::new("sh");
+        asked
+            .arg("-c")
+            .arg(ASKED_UNDER_SUDO)
+            .arg(cmd.get_program())
+            .args(cmd.get_args());
+        for (key, value) in cmd.get_envs() {
+            if let Some(value) = value {
+                asked.env(key, value);
+            }
+        }
+        if let Some(dir) = cmd.get_current_dir() {
+            asked.current_dir(dir);
+        }
+        let outcome = asked.sudo().outcome().await?;
+        read_asked_under_sudo(&command, outcome)
     }
 
     /// Run the command to completion, returning captured stdout on success or a
@@ -425,6 +552,8 @@ impl Command {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::process::ExitStatusExt;
+
     use super::*;
 
     #[test]
@@ -470,6 +599,95 @@ mod tests {
 
         let failed = Command::new("false").run().await.expect_err("it exits 1");
         assert!(!failed.program_not_found(), "{failed}");
+    }
+
+    const ASKED: &str = "podman container exists redis";
+
+    fn exited(code: i32, stderr: &str) -> CommandOutcome {
+        CommandOutcome {
+            status: ExitStatus::from_raw(code << 8),
+            stdout: Vec::new(),
+            stderr: stderr.as_bytes().to_vec(),
+        }
+    }
+
+    /// The codes of [`ASKED_UNDER_SUDO`] for a program that ran.
+    #[test]
+    fn a_program_that_ran_under_sudo_is_read_for_how_it_exited() {
+        for (code, exit) in [
+            (0, ExitUnderSudo::Zero),
+            (2, ExitUnderSudo::One),
+            (4, ExitUnderSudo::Other),
+        ] {
+            let asked = read_asked_under_sudo(ASKED, exited(code, "said")).expect("it ran");
+            assert_eq!(asked.exit, exit, "{code}");
+            assert_eq!(asked.stderr, b"said", "{code}");
+        }
+    }
+
+    /// 1 is `sudo`'s own code, and the script never exits with it.
+    #[test]
+    fn a_sudo_that_ran_nothing_is_an_error_that_holds_what_sudo_said_and_is_no_program_not_found() {
+        let error = read_asked_under_sudo(ASKED, exited(1, "sudo: a password is required\n"))
+            .expect_err("sudo ran nothing");
+
+        assert!(
+            matches!(&error, CommandError::SudoRanNothing { .. }),
+            "{error}"
+        );
+        assert!(!error.program_not_found(), "{error}");
+        let message = error.to_string();
+        assert!(message.contains(ASKED), "{message}");
+        assert!(message.contains("a password is required"), "{message}");
+    }
+
+    #[test]
+    fn a_program_that_is_not_there_under_sudo_is_a_program_not_found() {
+        let error = read_asked_under_sudo(ASKED, exited(3, "")).expect_err("it is not there");
+
+        assert!(error.program_not_found(), "{error}");
+    }
+
+    #[test]
+    fn an_ending_under_sudo_that_is_no_code_of_the_script_is_an_error() {
+        let killed = CommandOutcome {
+            status: ExitStatus::from_raw(9),
+            stdout: Vec::new(),
+            stderr: b"what it wrote\n".to_vec(),
+        };
+        let error = read_asked_under_sudo(ASKED, killed).expect_err("a signal ended it");
+        assert!(!error.program_not_found(), "{error}");
+        for code in [5, 125, 126, 127] {
+            let error = read_asked_under_sudo(ASKED, exited(code, "what it wrote\n"))
+                .expect_err("no code of it");
+            assert!(!error.program_not_found(), "{code}: {error}");
+            let message = error.to_string();
+            assert!(message.contains(ASKED), "{message}");
+            assert!(message.contains("what it wrote"), "{message}");
+        }
+    }
+
+    /// The script itself, run by `sh` with no `sudo`: each ending is the
+    /// code [`read_asked_under_sudo`] reads, and none is 1.
+    #[tokio::test]
+    async fn the_script_asked_under_sudo_exits_with_a_code_of_its_own_for_each_ending() {
+        for (program, args, code) in [
+            ("true", vec![], 0),
+            ("false", vec![], 2),
+            ("sh", vec!["-c", "exit 1"], 2),
+            ("sh", vec!["-c", "exit 3"], 4),
+            ("sh", vec!["-c", "exit 125"], 4),
+            ("sh", vec!["-c", "kill -9 $$"], 4),
+            ("exit", vec!["1"], 2),
+            ("exec", vec!["false"], 2),
+            ("lusid-test-no-such-program", vec![], 3),
+            ("/lusid-test-no-such-dir/program", vec![], 3),
+        ] {
+            let mut cmd = Command::new("sh");
+            cmd.arg("-c").arg(ASKED_UNDER_SUDO).arg(program).args(&args);
+            let outcome = cmd.outcome().await.expect("sh runs");
+            assert_eq!(outcome.status.code(), Some(code), "{program} {args:?}");
+        }
     }
 
     /// Regression: pre-fix, `run`/`outcome`/`handle` awaited `child.wait()`

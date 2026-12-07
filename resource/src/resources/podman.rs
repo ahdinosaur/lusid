@@ -1,11 +1,10 @@
 use std::collections::BTreeMap;
 use std::fmt::Display;
 use std::fmt::Write;
-use std::process::ExitStatus;
 
 use async_trait::async_trait;
 use lusid_causality::{CausalityMeta, CausalityTree};
-use lusid_cmd::{Command, CommandError, CommandOutcome};
+use lusid_cmd::{AskedUnderSudo, Command, CommandError, CommandOutcome, ExitUnderSudo};
 use lusid_ctx::Context;
 use lusid_operation::{
     Operation,
@@ -265,43 +264,75 @@ pub enum PodmanStateError {
 /// `podman <kind> exists` ended in a way that says neither "there" nor "not
 /// there": podman failed, or a signal ended it.
 #[derive(Error, Debug)]
-#[error("could not ask whether it is there: {command} ({status})\n{stderr}")]
+#[error("could not ask whether it is there: {command} ({ended})\n{stderr}")]
 pub struct PodmanExistsError {
     command: String,
-    status: ExitStatus,
+    /// How it ended, in words: under `sudo` the exit status is not passed
+    /// on whole.
+    ended: String,
     stderr: String,
+}
+
+impl PodmanExistsError {
+    fn new(command: &str, ended: impl Display, stderr: &[u8]) -> Self {
+        Self {
+            command: command.to_string(),
+            ended: ended.to_string(),
+            stderr: String::from_utf8_lossy(stderr).trim_end().to_string(),
+        }
+    }
 }
 
 /// Whether podman holds the `kind` (`container` or `network`) named `name`,
 /// among root's under `sudo`, asked with `podman <kind> exists`.
+///
+/// Under `sudo` the question is asked so that a `sudo` that ran nothing and
+/// a `podman` that is not there are each an error, and never the 1 that
+/// says "not there": [`Command::ask_under_sudo`].
 pub(crate) async fn podman_exists<E>(kind: &str, name: &str, sudo: bool) -> Result<bool, E>
 where
     E: From<CommandError> + From<PodmanExistsError>,
 {
     let mut cmd = Command::new("podman");
     cmd.args([kind, "exists", name]);
-    let mut cmd = if sudo { cmd.sudo() } else { cmd };
+    let command = cmd.to_string();
+    if sudo {
+        let asked = cmd.ask_under_sudo().await?;
+        return Ok(read_exists_under_sudo(&command, &asked)?);
+    }
     let outcome = cmd.outcome().await?;
-    Ok(read_exists(&cmd.to_string(), &outcome)?)
+    Ok(read_exists(&command, &outcome)?)
 }
 
 /// What an `exists` of podman said, by its exit code: 0 for there, 1 for
 /// not there. Every other ending is podman's own failure, 125 where it
 /// could not reach its storage, and is an error: the caller gets no answer
 /// to read a state from.
-///
-/// Under `sudo` a 1 may be `sudo`'s own, and still reads as not there.
 fn read_exists(command: &str, outcome: &CommandOutcome) -> Result<bool, PodmanExistsError> {
     match outcome.status.code() {
         Some(0) => Ok(true),
         Some(1) => Ok(false),
-        _ => Err(PodmanExistsError {
-            command: command.to_string(),
-            status: outcome.status,
-            stderr: String::from_utf8_lossy(&outcome.stderr)
-                .trim_end()
-                .to_string(),
-        }),
+        _ => Err(PodmanExistsError::new(
+            command,
+            outcome.status,
+            &outcome.stderr,
+        )),
+    }
+}
+
+/// As [`read_exists`], of an `exists` that ran under `sudo`.
+fn read_exists_under_sudo(
+    command: &str,
+    asked: &AskedUnderSudo,
+) -> Result<bool, PodmanExistsError> {
+    match asked.exit {
+        ExitUnderSudo::Zero => Ok(true),
+        ExitUnderSudo::One => Ok(false),
+        ExitUnderSudo::Other => Err(PodmanExistsError::new(
+            command,
+            "under sudo, neither exit 0 nor exit 1",
+            &asked.stderr,
+        )),
     }
 }
 
@@ -481,8 +512,8 @@ impl ResourceType for Podman {
     type State = PodmanState;
     type StateError = PodmanStateError;
 
-    /// The probe starts `podman`, or `sudo` under `sudo: true`. Under `sudo`
-    /// a `podman` that is not there reads as a container that is absent.
+    /// The probe starts `podman`, or `sudo` under `sudo: true`, where it
+    /// asks in a way that tells a `podman` that is not there too.
     fn cannot_probe_yet(error: &Self::StateError) -> bool {
         matches!(error, PodmanStateError::Command(error) if error.program_not_found())
     }
@@ -1376,6 +1407,22 @@ mod exists_tests {
         for code in [2, 126, 127, 255] {
             assert!(read_exists(COMMAND, &exited(code, "")).is_err(), "{code}");
         }
+    }
+
+    #[test]
+    fn an_exists_under_sudo_answers_only_where_podman_exited_0_or_1() {
+        let asked = |exit| AskedUnderSudo {
+            exit,
+            stdout: Vec::new(),
+            stderr: b"Error: no storage\n".to_vec(),
+        };
+        assert!(read_exists_under_sudo(COMMAND, &asked(ExitUnderSudo::Zero)).expect("there"));
+        assert!(!read_exists_under_sudo(COMMAND, &asked(ExitUnderSudo::One)).expect("not there"));
+        let error = read_exists_under_sudo(COMMAND, &asked(ExitUnderSudo::Other))
+            .expect_err("podman failed")
+            .to_string();
+        assert!(error.contains(COMMAND), "{error}");
+        assert!(error.contains("Error: no storage"), "{error}");
     }
 
     #[test]

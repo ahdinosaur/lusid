@@ -449,8 +449,8 @@ impl ResourceType for PodmanCompose {
     type State = PodmanComposeState;
     type StateError = PodmanComposeStateError;
 
-    /// The probe starts `podman`, or `sudo` under `sudo: true`. Under `sudo`
-    /// a `podman` that is not there reads as a project that is absent.
+    /// The probe starts `podman`, or `sudo` under `sudo: true`, where it
+    /// asks in a way that tells a `podman` that is not there too.
     fn cannot_probe_yet(error: &Self::StateError) -> bool {
         matches!(error, PodmanComposeStateError::Command(error) if error.program_not_found())
     }
