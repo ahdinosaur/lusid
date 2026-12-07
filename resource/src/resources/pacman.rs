@@ -10,7 +10,7 @@ use rimu::Spanned;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::{AtomKey, ChangeKind, ResourceChangeTrait, ResourceType};
+use crate::{AtomKey, ChangeKind, Offline, ResourceChangeTrait, ResourceType};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum PacmanParams {
@@ -148,6 +148,10 @@ impl ResourceType for Pacman {
         }
     }
 
+    fn offline(_resource: &Self::Resource) -> Offline {
+        Offline::PlanError
+    }
+
     fn key(resource: &Self::Resource, _path: &impl Display) -> AtomKey {
         AtomKey::new(Self::ID, &resource.package)
     }
@@ -263,5 +267,16 @@ mod unknown_tests {
     #[tokio::test]
     async fn a_pacman_atom_cannot_be_probed_yet_where_pacman_is_not_there() {
         cannot_probe_yet_without_its_program(|error| Pacman::cannot_probe_yet(&error.into())).await;
+    }
+
+    #[test]
+    fn a_pacman_atom_is_a_plan_error_offline() {
+        let params = PacmanParams::Package {
+            package: "curl".into(),
+        };
+        assert_eq!(
+            crate::key::offline_answers::<Pacman>(params),
+            [Offline::PlanError]
+        );
     }
 }

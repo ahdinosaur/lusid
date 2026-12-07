@@ -9,7 +9,7 @@ use rimu::Spanned;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::{AtomKey, ChangeKind, ResourceChangeTrait, ResourceType};
+use crate::{AtomKey, ChangeKind, Offline, ResourceChangeTrait, ResourceType};
 
 /// Plan-level parameters for the `@resource/group` resource.
 ///
@@ -216,6 +216,10 @@ impl ResourceType for Group {
             GroupParams::Absent { name } => GroupResource::Absent { name },
         };
         vec![CausalityTree::leaf(CausalityMeta::default(), resource)]
+    }
+
+    fn offline(_resource: &Self::Resource) -> Offline {
+        Offline::AsLive
     }
 
     fn key(resource: &Self::Resource, _path: &impl Display) -> AtomKey {
@@ -541,5 +545,16 @@ mod unknown_tests {
             source: nix::errno::Errno::EIO,
         };
         assert!(!Group::cannot_probe_yet(&error));
+    }
+
+    #[test]
+    fn a_group_atom_applies_offline_as_on_a_live_machine() {
+        let params = GroupParams::Absent {
+            name: "deploy".into(),
+        };
+        assert_eq!(
+            crate::key::offline_answers::<Group>(params),
+            [Offline::AsLive]
+        );
     }
 }

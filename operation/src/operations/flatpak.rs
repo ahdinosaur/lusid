@@ -7,8 +7,8 @@ use thiserror::Error;
 use tokio::process::{ChildStderr, ChildStdout};
 use tracing::info;
 
-use crate::OperationType;
 use crate::spawn::{CommandFuture, spawn_checked};
+use crate::{Offline, OperationType};
 
 /// Operations against the `flatpak(1)` CLI.
 ///
@@ -133,6 +133,10 @@ pub struct Flatpak;
 #[async_trait]
 impl OperationType for Flatpak {
     type Operation = FlatpakOperation;
+
+    fn offline(_operation: &Self::Operation) -> Offline {
+        Offline::PlanError
+    }
 
     /// Coalesce installs/uninstalls within an epoch. Remote-management ops
     /// pass through untouched (each targets a single remote by name).

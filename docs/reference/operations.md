@@ -23,6 +23,16 @@ Available operation modules are listed in `plan/src/operation.rs::AVAILABLE_OPER
 - [`@operation/podman`](#operationpodman) - container actions.
 - [`@operation/podman-compose`](#operationpodman-compose) - compose project actions.
 
+## Offline
+
+A worker that is told its machine is not booted (see the [resources reference](./resources.md#offline)) asks each operation what it does there, before any probe. It asks the `on_change` operations of each item that has an atom the run covers.
+
+| Operation | Offline |
+| --- | --- |
+| `@operation/command` | Runs, as on a live machine. |
+| `@operation/systemd` | Not built yet. Until it is, the operation runs `systemctl`, which under `SYSTEMD_OFFLINE=1` starts, stops, restarts and reloads nothing and exits 0: the operation reads as done and did nothing. |
+| `@operation/podman`, `@operation/podman-compose` | A plan error that names the item, whatever the action. |
+
 ## `@operation/command`
 
 See the resource counterpart's docs for the shape; the operation form mirrors it.

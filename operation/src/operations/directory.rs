@@ -10,12 +10,12 @@ use thiserror::Error;
 use tokio::io::AsyncRead;
 use tracing::info;
 
-use crate::OperationType;
 use crate::operations::file::{FileGroup, FileMode, FilePath, FileUser};
 use crate::sudo::{
     SUDO_DEFAULT_DIR_MODE, UnsafeSudoPath, check_path_under_sudo, chown_spec, empty_stderr,
     empty_stdout, run_sudo_apply,
 };
+use crate::{Offline, OperationType};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum DirectoryOperation {
@@ -188,6 +188,10 @@ pub struct Directory;
 #[async_trait]
 impl OperationType for Directory {
     type Operation = DirectoryOperation;
+
+    fn offline(_operation: &Self::Operation) -> Offline {
+        Offline::AsLive
+    }
 
     fn merge(operations: Vec<Self::Operation>) -> Vec<Self::Operation> {
         operations

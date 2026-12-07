@@ -10,6 +10,9 @@
 //!   exits `0` whether or not its change set holds a change.
 //! - `1` on plan / validation / cycle / secrets / host-path errors - the
 //!   plan or its declared targets are wrong.
+//!   Under `--offline`, a run that covers an item that cannot be applied
+//!   to a machine that is not booted is such a plan error, before any
+//!   probe.
 //! - `2` on IO / context / system / JSON-parameter errors - the operator's
 //!   environment is wrong - a run's record that cannot be kept among them,
 //!   and on a `--select` name that names no atom of
@@ -99,10 +102,11 @@ use lusid_system::System;
 
 /// Every argument that says something of a plan or of a run of one, which
 /// a read of the records takes none of.
-const OF_A_RUN: [&str; 16] = [
+const OF_A_RUN: [&str; 17] = [
     "root_path",
     "plan_path",
     "system",
+    "offline",
     "params_json",
     "identity_path",
     "secrets_dir",
@@ -150,6 +154,23 @@ struct Cli {
     /// operation runs as the user this worker runs as.
     #[arg(long = "system", value_name = "JSON", value_parser = parse_system)]
     system: Option<System>,
+
+    /// This machine is not booted: the worker was started inside a root,
+    /// a directory that holds a root file system, as root. The worker is
+    /// told so here and detects nothing.
+    ///
+    /// A run that covers an item that cannot be applied to such a machine
+    /// ends as a plan error that names the item, before any probe: a
+    /// podman, podman-compose, flatpak, flatpak-remote, pacman or aur
+    /// item, a secret, and an item whose `on_change` holds an
+    /// `@operation/podman` or an `@operation/podman-compose`. An item
+    /// that `--select` leaves out raises none. Every command the worker
+    /// starts has `SYSTEMD_OFFLINE=1` and `SYSTEMD_IN_CHROOT=1` in its
+    /// environment, and none is wrapped in `sudo`, an item's `sudo: true`
+    /// among them. Refused beside `--parse-only`, which reads nothing of
+    /// a machine.
+    #[arg(long = "offline", conflicts_with = "parse_only")]
+    offline: bool,
 
     /// Parameters as a JSON string (top-level object).
     ///
@@ -370,9 +391,34 @@ struct Cli {
     log: String,
 }
 
-#[tokio::main]
-async fn main() {
+/// The environment every command of a worker that is told it is offline
+/// is started with. With either set, `systemctl` does not talk to PID 1,
+/// and `start` and its like are no-ops (systemd 257.13,
+/// `docs/ENVIRONMENT.md`, "All tools").
+const OFFLINE_ENVIRONMENT: [(&str, &str); 2] =
+    [("SYSTEMD_OFFLINE", "1"), ("SYSTEMD_IN_CHROOT", "1")];
+
+fn main() {
     let cli = Cli::parse();
+    if cli.offline {
+        for (name, value) in OFFLINE_ENVIRONMENT {
+            // SAFETY: the process has one thread: the runtime, which
+            // starts every other, is built below, and nothing above
+            // starts one.
+            unsafe { std::env::set_var(name, value) };
+        }
+        lusid_cmd::told_offline();
+    }
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("the worker's runtime starts")
+        .block_on(start(cli));
+}
+
+/// Do what `cli` says, in the runtime. The process's environment is as
+/// every command it starts is to find it.
+async fn start(cli: Cli) {
     install_tracing(&cli.log);
     debug!(cli = ?cli, "parsed cli");
 
@@ -558,6 +604,7 @@ async fn run(cli: Cli) -> i32 {
         project_secrets_dir: cli.project_secrets_dir,
         guest_mode: cli.guest_mode,
         system,
+        offline: cli.offline,
         mode: if cli.parse_only {
             Mode::ParseOnly
         } else if cli.preview {

@@ -14,7 +14,7 @@ use rimu::Spanned;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::{AtomKey, ChangeKind, ResourceChangeTrait, ResourceType};
+use crate::{AtomKey, ChangeKind, Offline, ResourceChangeTrait, ResourceType};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GitParams {
@@ -222,6 +222,10 @@ impl ResourceType for Git {
                 force: params.force.unwrap_or(false),
             },
         )]
+    }
+
+    fn offline(_resource: &Self::Resource) -> Offline {
+        Offline::AsLive
     }
 
     fn key(resource: &Self::Resource, _path: &impl Display) -> AtomKey {
@@ -754,5 +758,20 @@ mod unknown_tests {
     #[tokio::test]
     async fn a_git_atom_cannot_be_probed_yet_where_git_is_not_there() {
         cannot_probe_yet_without_its_program(|error| Git::cannot_probe_yet(&error.into())).await;
+    }
+
+    #[test]
+    fn a_git_atom_applies_offline_as_on_a_live_machine() {
+        let params = GitParams {
+            repo: "https://example.com/dotfiles.git".into(),
+            path: FilePath::new("/home/me/dotfiles"),
+            version: None,
+            update: None,
+            force: None,
+        };
+        assert_eq!(
+            crate::key::offline_answers::<Git>(params),
+            [Offline::AsLive]
+        );
     }
 }

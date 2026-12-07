@@ -13,7 +13,7 @@ use rimu::Spanned;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::{AtomKey, ChangeKind, ResourceChangeTrait, ResourceType, Scope};
+use crate::{AtomKey, ChangeKind, Offline, ResourceChangeTrait, ResourceType, Scope};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SystemdParams {
@@ -196,6 +196,13 @@ impl ResourceType for Systemd {
                 user: params.user.unwrap_or(false),
             },
         )]
+    }
+
+    // Note(cc): what the part is, is not built: the probe still runs
+    // `systemctl show`, which gives no answer under `SYSTEMD_OFFLINE=1`.
+    // Trigger: the first way in that tells a worker it is offline.
+    fn offline(_resource: &Self::Resource) -> Offline {
+        Offline::InPart
     }
 
     fn key(resource: &Self::Resource, _path: &impl Display) -> AtomKey {
@@ -477,5 +484,19 @@ mod unknown_tests {
     async fn a_systemd_atom_cannot_be_probed_yet_where_systemctl_is_not_there() {
         cannot_probe_yet_without_its_program(|error| Systemd::cannot_probe_yet(&error.into()))
             .await;
+    }
+
+    #[test]
+    fn a_systemd_atom_applies_in_part_offline() {
+        let unit = SystemdParams {
+            name: "nginx.service".into(),
+            enabled: Some(true),
+            active: Some(true),
+            user: None,
+        };
+        assert_eq!(
+            crate::key::offline_answers::<Systemd>(unit),
+            [Offline::InPart]
+        );
     }
 }

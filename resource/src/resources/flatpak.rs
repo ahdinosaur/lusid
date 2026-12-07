@@ -10,7 +10,7 @@ use rimu::Spanned;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::{AtomKey, ChangeKind, ResourceChangeTrait, ResourceType, Scope};
+use crate::{AtomKey, ChangeKind, Offline, ResourceChangeTrait, ResourceType, Scope};
 
 /// Default remote name used when a `state: "present"` declaration omits `remote`.
 /// `flathub` is by far the dominant flatpak remote; explicit other remotes
@@ -265,6 +265,10 @@ impl ResourceType for Flatpak {
             },
         };
         vec![CausalityTree::leaf(CausalityMeta::default(), resource)]
+    }
+
+    fn offline(_resource: &Self::Resource) -> Offline {
+        Offline::PlanError
     }
 
     fn key(resource: &Self::Resource, _path: &impl Display) -> AtomKey {
@@ -560,5 +564,18 @@ mod unknown_tests {
     async fn a_flatpak_atom_cannot_be_probed_yet_where_flatpak_is_not_there() {
         cannot_probe_yet_without_its_program(|error| Flatpak::cannot_probe_yet(&error.into()))
             .await;
+    }
+
+    #[test]
+    fn a_flatpak_atom_is_a_plan_error_offline() {
+        let params = FlatpakParams::Absent {
+            name: "org.signal.Signal".into(),
+            user: None,
+            delete_data: None,
+        };
+        assert_eq!(
+            crate::key::offline_answers::<Flatpak>(params),
+            [Offline::PlanError]
+        );
     }
 }

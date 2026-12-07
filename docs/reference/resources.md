@@ -150,6 +150,27 @@ What each type's probe does where what it rests on is not there:
 
 ---
 
+## Offline
+
+A machine is **offline** where it is not booted: a root, a directory that holds a root file system. The worker is told so, by `lusid-apply --offline`, and detects nothing. No command of `lusid` passes the flag yet.
+
+Each resource type says what an atom of it does offline, from the atom alone:
+
+| Resource | Offline |
+| --- | --- |
+| `apt`, `apt-repo`, `command`, `directory`, `file`, `git`, `group`, `user` | Applies as on a live machine. |
+| `systemd` | Applies in part. What the part is, is not built yet. Until it is, a unit is probed with `systemctl show`, which gives no answer under `SYSTEMD_OFFLINE=1`, so the probe fails. |
+| `aur`, `flatpak`, `flatpak-remote`, `pacman`, `podman`, `podman-compose` | A plan error. |
+| `secret` | A plan error, for the file that holds the secret. A secret is decrypted with the machine's own key, which a root has none of, and its plaintext would be in every machine made from the root. The file's mode and owners answer as a `file`'s do. |
+
+- The plan error ends the run before any probe, an apply and a preview alike. Its message names each such item by its path and its plan file, with the key of the atom.
+- Only an atom the run covers is asked. An item that a [selection](./cli.md#selecting-a-part-of-a-plan) leaves out raises nothing, so a plan that holds such an item is applied offline as the part that names the rest.
+- An `on_change` operation answers too: see the [operations reference](./operations.md#offline).
+- Offline, every command the worker starts has `SYSTEMD_OFFLINE=1` and `SYSTEMD_IN_CHROOT=1` in its environment, and none runs under `sudo`: an item's `sudo: true` changes nothing there, since the worker is root in the root.
+- A plan is not told whether its machine is booted: `system` holds no such fact, and one plan reads to one tree either way.
+
+---
+
 ## `@resource/apt`
 
 Install Debian/Ubuntu packages.

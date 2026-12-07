@@ -44,15 +44,19 @@ Every atom has a key, an [`AtomKey`](./src/key.rs): its resource type, what name
    - A probe under `sudo` that reads its answer from how a program exited asks with `Command::ask_under_sudo`, never with `Command::sudo`: `sudo` exits 1 where it ran nothing, so a plain exit of 1 says nothing of the program. A `sudo` that ran nothing is then the probe's error, and a program that is not there is a `program_not_found`.
    - A probe that can answer for a machine without the thing answers, with a state, and returns no error.
    - It decides nothing more. The run makes the atom unknown only in a preview, and only where something the atom requires is still to be applied.
-6. Declare its params in its impl of `DeclaredParams`, beside the parser: `MEANS`, what the type manages, and `SHAPES`, each shape its params take, with a line for every param. This is the type's entry in the catalog:
+6. Say what its atom does on a machine that is not booted, in `ResourceType::offline`, with a test beside it that holds the answer:
+   - It is a pure function of the atom: `Offline::AsLive` where the probe and the operations only read and write files, or run a program that needs nothing running; `Offline::PlanError` where they need a running machine, or would leave in a root what must differ on every machine made from it.
+   - `Offline::InPart` is for a type whose probe and operations themselves do less offline, and show what they left.
+   - Give it its place in the table of the [resources reference](../docs/reference/resources.md#offline).
+7. Declare its params in its impl of `DeclaredParams`, beside the parser: `MEANS`, what the type manages, and `SHAPES`, each shape its params take, with a line for every param. This is the type's entry in the catalog:
    - A shape is what one arm of the parser reads: the params it asks for as required, and those it asks for as optional.
    - A shape that a param's value picks, as `state: "present"`, says so with `Shape::when`.
    - The parser asks for every key through the `StructFields` it is handed, and never calls `finish`: `ParseParams::parse_params` does.
-7. Give it its line in `each_type` in [`src/catalog.rs`](./src/catalog.rs), in the order of the ids. That lists it in the catalog and puts it under the test that holds its shapes to its parser.
-8. Give it its section in the [resources reference](../docs/reference/resources.md), which names every param and every state.
-9. Add a variant to each of: `ResourceParams`, `Resource`, `ResourceState`, `ResourceStateError`, `ResourceChange`.
-10. Thread it through the match arms in `src/lib.rs`, `Resource::key` and `ResourceStateError::cannot_probe_yet` among them. A type that reads a `host-path` holds it as the `SourceName` its `StructFields` gives, in its params, its atom, its change and its operation, and joins the name to the project's directory only where it reads the source (`SourceName::location`, with `Context::root` in a probe or an operation): a path on the worker's machine in any of those would make the change another change in the next start. It checks the source in `ResourceParams::validate_host_paths` and lists it in `ResourceParams::host_sources`, as a file or as a directory: a run in a dev VM or over SSH is staged the sources listed there, and finds no other.
-11. Register the module in [`lusid-plan`](../plan) so plans can reference `@resource/<id>`.
+8. Give it its line in `each_type` in [`src/catalog.rs`](./src/catalog.rs), in the order of the ids. That lists it in the catalog and puts it under the test that holds its shapes to its parser.
+9. Give it its section in the [resources reference](../docs/reference/resources.md), which names every param and every state.
+10. Add a variant to each of: `ResourceParams`, `Resource`, `ResourceState`, `ResourceStateError`, `ResourceChange`.
+11. Thread it through the match arms in `src/lib.rs`, `Resource::key`, `Resource::offline` and `ResourceStateError::cannot_probe_yet` among them. A type that reads a `host-path` holds it as the `SourceName` its `StructFields` gives, in its params, its atom, its change and its operation, and joins the name to the project's directory only where it reads the source (`SourceName::location`, with `Context::root` in a probe or an operation): a path on the worker's machine in any of those would make the change another change in the next start. It checks the source in `ResourceParams::validate_host_paths` and lists it in `ResourceParams::host_sources`, as a file or as a directory: a run in a dev VM or over SSH is staged the sources listed there, and finds no other.
+12. Register the module in [`lusid-plan`](../plan) so plans can reference `@resource/<id>`.
 
 ## Notes
 

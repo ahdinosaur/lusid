@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::probe::{self, ProbeError};
-use crate::{AtomKey, ChangeKind, ResourceChangeTrait, ResourceType};
+use crate::{AtomKey, ChangeKind, Offline, ResourceChangeTrait, ResourceType};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum DirectoryParams {
@@ -595,6 +595,10 @@ impl ResourceType for Directory {
                 DirectoryResource::Absent { path, sudo },
             )],
         }
+    }
+
+    fn offline(_resource: &Self::Resource) -> Offline {
+        Offline::AsLive
     }
 
     /// The directory itself, however it is asked to be, has no aspect.
@@ -1468,5 +1472,21 @@ mod unknown_tests {
             Directory::cannot_probe_yet(&ProbeError::from(error).into())
         })
         .await;
+    }
+
+    #[test]
+    fn a_directory_atom_applies_offline_as_on_a_live_machine() {
+        let params = DirectoryParams::Present {
+            path: FilePath::new("/srv/www"),
+            mode: None,
+            user: None,
+            group: None,
+            keep_only: None,
+            sudo: true,
+        };
+        assert_eq!(
+            crate::key::offline_answers::<Directory>(params),
+            [Offline::AsLive]
+        );
     }
 }

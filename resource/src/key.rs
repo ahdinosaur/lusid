@@ -253,6 +253,16 @@ pub(crate) fn written_keys<R: crate::ResourceType>(params: R::Params) -> Vec<Str
         .collect()
 }
 
+/// What each atom `params` expands into does on a machine that is not
+/// booted, in the order the type makes them.
+#[cfg(test)]
+pub(crate) fn offline_answers<R: crate::ResourceType>(params: R::Params) -> Vec<crate::Offline> {
+    leaves(R::resources(params))
+        .iter()
+        .map(R::offline)
+        .collect()
+}
+
 /// For each atom `one` expands into whose key an atom of `other` has too,
 /// in the order `one` makes them: the written key, then `agrees` where the
 /// two atoms are equal and `differs` where they are not. Both items are

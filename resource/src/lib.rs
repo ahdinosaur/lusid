@@ -12,6 +12,7 @@ use async_trait::async_trait;
 use lusid_causality::CausalityTree;
 use lusid_ctx::Context;
 use lusid_fs::FsError;
+pub use lusid_operation::Offline;
 use lusid_operation::Operation;
 use lusid_operation::operations::podman_compose::PodmanComposeOperation;
 use lusid_params::{DeclaredParams, SourceName, in_a_file};
@@ -144,6 +145,11 @@ pub trait ResourceType {
 
     /// Lower a change into concrete operations (apt install, write file, …) to execute.
     fn operations(change: Self::Change) -> Vec<CausalityTree<Operation>>;
+
+    /// What `resource` does on a machine that is not booted, read from
+    /// the atom alone. A worker that is told it is offline asks it of each
+    /// atom its run covers, before any probe.
+    fn offline(resource: &Self::Resource) -> Offline;
 
     /// What `resource` is on the machine: this type, what names the thing
     /// there and, where one item makes several atoms, which aspect of the
@@ -700,6 +706,28 @@ impl Resource {
                 typed::<Group>(resource, state, ResourceChange::Group)
             }
             _ => panic!("Unmatched resource and state"),
+        }
+    }
+
+    /// What this atom does on a machine that is not booted:
+    /// [`ResourceType::offline`], asked of the atom's type.
+    pub fn offline(&self) -> Offline {
+        match self {
+            Resource::Apt(resource) => Apt::offline(resource),
+            Resource::AptRepo(resource) => AptRepo::offline(resource),
+            Resource::Aur(resource) => Aur::offline(resource),
+            Resource::File(resource) => File::offline(resource),
+            Resource::Directory(resource) => Directory::offline(resource),
+            Resource::Flatpak(resource) => Flatpak::offline(resource),
+            Resource::FlatpakRemote(resource) => FlatpakRemote::offline(resource),
+            Resource::Pacman(resource) => Pacman::offline(resource),
+            Resource::Podman(resource) => Podman::offline(resource),
+            Resource::PodmanCompose(resource) => PodmanCompose::offline(resource),
+            Resource::Command(resource) => Command::offline(resource),
+            Resource::Git(resource) => Git::offline(resource),
+            Resource::Systemd(resource) => Systemd::offline(resource),
+            Resource::User(resource) => User::offline(resource),
+            Resource::Group(resource) => Group::offline(resource),
         }
     }
 

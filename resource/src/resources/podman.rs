@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-use crate::{AtomKey, ChangeKind, ResourceChangeTrait, ResourceType, Scope};
+use crate::{AtomKey, ChangeKind, Offline, ResourceChangeTrait, ResourceType, Scope};
 
 /// Plan-level parameters for the `@resource/podman` resource.
 ///
@@ -499,6 +499,10 @@ impl ResourceType for Podman {
             PodmanParams::Absent { name, sudo } => PodmanResource::Absent { name, sudo },
         };
         vec![CausalityTree::leaf(CausalityMeta::default(), resource)]
+    }
+
+    fn offline(_resource: &Self::Resource) -> Offline {
+        Offline::PlanError
     }
 
     /// `sudo` picks root's containers, and without it the name is one of
@@ -1516,5 +1520,17 @@ mod unknown_tests {
     #[tokio::test]
     async fn a_podman_atom_cannot_be_probed_yet_where_podman_is_not_there() {
         cannot_probe_yet_without_its_program(|error| Podman::cannot_probe_yet(&error.into())).await;
+    }
+
+    #[test]
+    fn a_podman_atom_is_a_plan_error_offline() {
+        let params = PodmanParams::Absent {
+            name: "redis".into(),
+            sudo: false,
+        };
+        assert_eq!(
+            crate::key::offline_answers::<Podman>(params),
+            [Offline::PlanError]
+        );
     }
 }

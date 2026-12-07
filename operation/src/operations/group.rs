@@ -7,8 +7,8 @@ use thiserror::Error;
 use tokio::process::{ChildStderr, ChildStdout};
 use tracing::info;
 
-use crate::OperationType;
 use crate::spawn::spawn_checked;
+use crate::{Offline, OperationType};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum GroupOperation {
@@ -60,6 +60,10 @@ pub struct Group;
 #[async_trait]
 impl OperationType for Group {
     type Operation = GroupOperation;
+
+    fn offline(_operation: &Self::Operation) -> Offline {
+        Offline::AsLive
+    }
 
     // Note(cc): group operations mutate a single named group per call. As with
     // `UserOperation::merge`, ordering of add/modify/delete/add-user for the

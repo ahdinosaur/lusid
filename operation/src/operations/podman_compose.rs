@@ -9,8 +9,8 @@ use thiserror::Error;
 use tokio::process::{ChildStderr, ChildStdout};
 use tracing::info;
 
-use crate::OperationType;
 use crate::spawn::spawn_checked;
+use crate::{Offline, OperationType};
 
 /// Label key written on the lusid-owned marker network for a compose project.
 /// Its presence identifies the project as lusid-managed; the companion
@@ -166,6 +166,10 @@ pub struct PodmanCompose;
 #[async_trait]
 impl OperationType for PodmanCompose {
     type Operation = PodmanComposeOperation;
+
+    fn offline(_operation: &Self::Operation) -> Offline {
+        Offline::PlanError
+    }
 
     // Note(cc): merge is a no-op. Each op targets a single named project and
     // intra-project ordering matters (down before up, marker uninstall before
@@ -485,6 +489,25 @@ fn check_project_name(value: &str, span: &Span) -> Result<(), Spanned<ParseError
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_podman_compose_operation_is_a_plan_error_offline_whatever_it_does() {
+        let pull = PodmanComposeOperation::Pull {
+            project: "app".into(),
+            files: vec![SourceName::Outside("/srv/app/compose.yaml".into())],
+            working_dir: SourceName::Outside("/srv/app".into()),
+            env_file: None,
+            sudo: false,
+            spans: ComposeSpans::default(),
+        };
+        let down = PodmanComposeOperation::Down {
+            project: "app".into(),
+            sudo: true,
+        };
+        for operation in [pull, down] {
+            assert_eq!(PodmanCompose::offline(&operation), Offline::PlanError);
+        }
+    }
 
     /// A source outside the project, at `path`.
     fn at(path: &str) -> SourceName {

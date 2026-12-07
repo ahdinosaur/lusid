@@ -16,11 +16,11 @@ use thiserror::Error;
 use tokio::io::AsyncRead;
 use tracing::info;
 
-use crate::OperationType;
 use crate::sudo::{
     SUDO_DEFAULT_FILE_MODE, SUDO_SECRET_FILE_MODE, UnsafeSudoPath, check_path_under_sudo,
     chown_spec, empty_stderr, empty_stdout, run_sudo_apply, sudo_stage_path,
 };
+use crate::{Offline, OperationType};
 
 /// Errors from applying a [`FileOperation`]: filesystem I/O, a sudo
 /// shell-out, or a missing secret lookup during [`FileSource::Secret`]
@@ -288,6 +288,10 @@ pub struct File;
 #[async_trait]
 impl OperationType for File {
     type Operation = FileOperation;
+
+    fn offline(_operation: &Self::Operation) -> Offline {
+        Offline::AsLive
+    }
 
     fn merge(operations: Vec<Self::Operation>) -> Vec<Self::Operation> {
         operations

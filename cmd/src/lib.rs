@@ -5,7 +5,9 @@
 //! - Boolean `stdout` / `stderr` knobs that toggle between piped (captured) and
 //!   inherited (streamed directly to the parent's stdio).
 //! - A [`Command::sudo`] helper that rewraps the command under `sudo -n`, preserving
-//!   explicitly-set env vars and the working directory.
+//!   explicitly-set env vars and the working directory. It is the one place a
+//!   command is wrapped, and wraps nothing once the process is
+//!   [told it is offline](told_offline).
 //! - Uniform `CommandError` variants for the common failure modes.
 //! - [`Command::handle`] for commands where success and failure both produce the
 //!   same value type (e.g. apt's `dpkg-query` check classifying a package as
@@ -32,10 +34,24 @@ use std::path::Path;
 use std::pin::Pin;
 use std::process::{ExitStatus, Stdio};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::io::AsyncReadExt;
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command as BaseCommand};
 
 use thiserror::Error;
+
+/// Whether this process was told that its machine is not booted.
+static OFFLINE: AtomicBool = AtomicBool::new(false);
+
+/// Say that this process runs on a machine that is not booted: a root it
+/// was started inside, as root. From here on [`Command::sudo`] wraps
+/// nothing, in every command of the process.
+///
+/// The worker calls it once, as it starts, where its command line says
+/// so. Nothing detects it, and nothing takes it back.
+pub fn told_offline() {
+    OFFLINE.store(true, Ordering::Relaxed);
+}
 
 #[derive(Error, Debug)]
 pub enum CommandError {
@@ -205,7 +221,15 @@ impl Command {
     /// env vars (passed as `KEY=VALUE` args so sudo forwards them) and the working
     /// directory. The `-n` flag makes sudo fail fast rather than block for a password
     /// prompt - lusid operations must be non-interactive.
+    ///
+    /// In a process that was [told it is offline](told_offline) the
+    /// command is returned as it is: the process is root in a root, where
+    /// `sudo` has nothing to raise and may not be installed.
     pub fn sudo(self) -> Self {
+        if OFFLINE.load(Ordering::Relaxed) {
+            return self;
+        }
+
         let mut privileged_cmd = Command::new("sudo");
 
         let cmd = self.cmd.as_std();

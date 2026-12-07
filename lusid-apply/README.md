@@ -343,13 +343,13 @@ A record is not synced to the disk as it is written.
 
 ```
 lusid-apply --root <path> --plan <path.lusid> --system '<json>' [--params '{"k":"v"}'] [--log info]
-             [--carry-on] [--staged <name>] [--yes | --answers] [--select <name>]...
+             [--carry-on] [--staged <name>] [--offline] [--yes | --answers] [--select <name>]...
 lusid-apply --root <path> --plan <path.lusid> --system '<json>' [--params '{"k":"v"}'] [--log info]
              [--carry-on] [--staged <name>] --parse-only
 lusid-apply --root <path> --plan <path.lusid> --system '<json>' [--params '{"k":"v"}'] [--log info]
-             [--carry-on] [--staged <name>] --preview [--select <name>]...
+             [--carry-on] [--staged <name>] [--offline] --preview [--select <name>]...
 lusid-apply --root <path> --plan <path.lusid> --system '<json>' [--params '{"k":"v"}'] [--log info]
-             [--carry-on] [--staged <name>] --change-set <file> [--change-set-name <name>]
+             [--carry-on] [--staged <name>] [--offline] --change-set <file> [--change-set-name <name>]
              [--answers]
 lusid-apply [--log info] --list-runs
 lusid-apply [--log info] --show-run <run> [--from <seq>] [--follow]
@@ -371,6 +371,14 @@ An apply asks before each epoch that has something to do, and `--yes` answers ea
 - **The OS is held against the machine.** An apply or a preview reads the machine's OS from `/etc/os-release` before it reads the plan, and one handed another ends as failed with the kind `Environment` and exit 2, by a message that names both: nothing is probed. `--parse-only` probes nothing and holds the OS against nothing.
 - **The hostname is held against nothing.** An entry may stand for many machines made from one image. `lusid` holds it against its own machine for an entry with no `remote`, before any worker starts.
 - **The user is read, never acted as.** An operation runs as the user the worker runs as.
+
+`--offline` tells the worker that its machine is not booted: it was started inside a root, a directory that holds a root file system, as root. The worker is told, and detects nothing. No way in of `lusid` passes it yet.
+
+- **What cannot be applied there is refused before any probe.** Each resource type says what an atom of it does offline, and each operation what it does, from the atom or the operation alone (`ResourceType::offline`, `OperationType::offline`). The core asks it as it starts (`Run::start`), of each atom the run covers and of each `on_change` operation of an item that has such an atom. Where one answers that it cannot be applied, the run ends there as a plan error, an apply and a preview alike: failed with the kind `Plan`, whose `file` is the plan file of the first such item and whose `span` is none, and exit 1. The message names each item by its path and its plan file, with the atom's key or the operation. The [resources reference](../docs/reference/resources.md#offline) and the [operations reference](../docs/reference/operations.md#offline) have each answer.
+- **A selection leaves it to the live machine.** An atom `--select` leaves out is not asked, and neither are the handlers of an item whose atoms are all left out.
+- **Every command has `SYSTEMD_OFFLINE=1` and `SYSTEMD_IN_CHROOT=1`.** The worker sets both in its own environment as it starts, before its first thread, so each command it starts inherits them, whatever starts it.
+- **Nothing runs under `sudo`.** `Command::sudo` in `lusid-cmd` is the one place a command is wrapped, and it wraps nothing once the worker has said it is offline (`lusid_cmd::told_offline`). So an item's `sudo: true` runs its commands as the worker, which is root in the root.
+- **Beside other flags.** Refused beside `--parse-only`, which reads nothing of a machine, and by a read of the records.
 
 `--carry-on` has any run go to its end when stdout stops taking its lines: see [A run outlives its watcher](#a-run-outlives-its-watcher). `--staged` gives the name of the directory that was staged for the run alone, which the run removes at its end: see [What was staged for a run](#what-was-staged-for-a-run). A name that is not one part of a path, or that no directory of the stage beside the worker stands under, is refused, with exit 2 and no stream.
 

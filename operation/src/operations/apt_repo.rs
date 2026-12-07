@@ -10,10 +10,10 @@ use thiserror::Error;
 use tokio::process::{ChildStderr, ChildStdout};
 use tracing::info;
 
-use crate::OperationType;
 use crate::openpgp::{Fingerprint, KeyNotHeld, check_holds_exactly};
 use crate::operations::file::FilePath;
 use crate::spawn::spawn_checked;
+use crate::{Offline, OperationType};
 
 const STAGE_SUBDIR: &str = "apt-repo";
 
@@ -109,6 +109,10 @@ pub struct AptRepo;
 #[async_trait]
 impl OperationType for AptRepo {
     type Operation = AptRepoOperation;
+
+    fn offline(_operation: &Self::Operation) -> Offline {
+        Offline::AsLive
+    }
 
     fn merge(operations: Vec<Self::Operation>) -> Vec<Self::Operation> {
         operations

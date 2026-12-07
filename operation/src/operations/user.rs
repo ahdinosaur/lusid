@@ -7,8 +7,8 @@ use thiserror::Error;
 use tokio::process::{ChildStderr, ChildStdout};
 use tracing::info;
 
-use crate::OperationType;
 use crate::spawn::spawn_checked;
+use crate::{Offline, OperationType};
 
 use crate::operations::file::FilePath;
 
@@ -72,6 +72,10 @@ pub struct User;
 #[async_trait]
 impl OperationType for User {
     type Operation = UserOperation;
+
+    fn offline(_operation: &Self::Operation) -> Offline {
+        Offline::AsLive
+    }
 
     // Note(cc): user operations mutate a single named account per call. Merging across
     // operations would require reasoning about ordering of add/modify/delete for the same

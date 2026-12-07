@@ -7,8 +7,8 @@ use thiserror::Error;
 use tokio::process::{ChildStderr, ChildStdout};
 use tracing::info;
 
-use crate::OperationType;
 use crate::spawn::spawn_checked;
+use crate::{Offline, OperationType};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum AptOperation {
@@ -39,6 +39,10 @@ pub struct Apt;
 #[async_trait]
 impl OperationType for Apt {
     type Operation = AptOperation;
+
+    fn offline(_operation: &Self::Operation) -> Offline {
+        Offline::AsLive
+    }
 
     fn merge(operations: Vec<Self::Operation>) -> Vec<Self::Operation> {
         let mut update = false;

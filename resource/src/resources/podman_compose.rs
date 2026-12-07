@@ -23,7 +23,7 @@ use thiserror::Error;
 use tokio::io;
 
 use crate::resources::podman::{PodmanExistsError, podman_exists};
-use crate::{AtomKey, ChangeKind, ResourceChangeTrait, ResourceType, Scope};
+use crate::{AtomKey, ChangeKind, Offline, ResourceChangeTrait, ResourceType, Scope};
 
 /// Wire-format version baked into [`compose_config_hash`]. Bumping this
 /// invalidates every existing compose marker network on the next apply,
@@ -436,6 +436,10 @@ impl ResourceType for PodmanCompose {
             }
         };
         vec![CausalityTree::leaf(CausalityMeta::default(), resource)]
+    }
+
+    fn offline(_resource: &Self::Resource) -> Offline {
+        Offline::PlanError
     }
 
     /// `sudo` picks root's projects, as it picks root's containers for
@@ -1404,5 +1408,18 @@ mod unknown_tests {
             PodmanCompose::cannot_probe_yet(&error.into())
         })
         .await;
+    }
+
+    #[test]
+    fn a_podman_compose_atom_is_a_plan_error_offline() {
+        let params = PodmanComposeParams::Absent {
+            project: "blog".into(),
+            project_span: rimu::Span::new(rimu::SourceId::empty(), 0, 0),
+            sudo: false,
+        };
+        assert_eq!(
+            crate::key::offline_answers::<PodmanCompose>(params),
+            [Offline::PlanError]
+        );
     }
 }

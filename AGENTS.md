@@ -123,6 +123,17 @@ A preview probes an atom before what it requires is applied, so a probe may need
 - `CommandState::Unchecked` is another thing: the state of a `command` with no `is_installed`, which the probe read.
 - A new resource type gives its `cannot_probe_yet`, with a test for each case in which it says yes, and its row in that page's table.
 
+### A type says what its atom does offline
+A machine is offline where it is not booted: a root the worker was started inside, as root. The worker is told so, by `--offline`, and never detects it. `lusid-apply/README.md`, under "CLI", has the whole of it, and `docs/reference/resources.md`, "Offline", each type's answer.
+
+- `ResourceType::offline` gives the answer for an atom and `OperationType::offline` for an operation, each as a pure function of its argument: `Offline::AsLive`, `Offline::InPart` or `Offline::PlanError` (`operation/src/offline.rs`). A new resource type and a new operation family give theirs. A resource type, and an operation a plan can name as `@operation/<id>`, get a test that holds the answer and a row in the table of `docs/reference/resources.md` or `docs/reference/operations.md`. Only those operations are ever asked: any other family answers as its resource type does, so that the answer is there when a plan can name it.
+- The core raises the plan error as it starts (`Run::start` in `lusid-apply/src/run.rs`), before any probe, and only for an atom the run covers and for the `on_change` of an item that has one. Keep it so: an item a selection leaves out raises nothing, which is how a plan that holds such an item is applied offline in part.
+- The error is the kind `Plan`, with no span. A new kind for it would raise `STREAM_VERSION`.
+- `Command::sudo` in `cmd/src/lib.rs` is the one place a command is wrapped in `sudo`, and it wraps nothing once `lusid_cmd::told_offline` was called. A new command that needs root goes through it, never to `sudo` by a `Command::new`.
+- The worker sets `SYSTEMD_OFFLINE=1` and `SYSTEMD_IN_CHROOT=1` in its own environment in `main`, before the runtime and so before its first thread. A command started with a cleared environment would lose both.
+- No fact tells a plan whether its machine is booted: `System` gains none, so one plan reads to one tree in a root and on a live machine.
+- Note(cc): a `systemd` atom and `@operation/systemd` answer `InPart`, and what the part is, is not built. Offline, the probe of a unit still runs `systemctl show`, which gives no answer under `SYSTEMD_OFFLINE=1`, so it fails, and a fired `@operation/systemd` exits 0 and does nothing. No way in of `lusid` passes `--offline` yet, and the first that does waits on the part being built.
+
 ### `state: "sourced"` vs `state: "linked"`
 
 `@resource/file` and `@resource/directory` both expose two ways to materialise a host-path source on the target:

@@ -9,8 +9,8 @@ use thiserror::Error;
 use tokio::process::{ChildStderr, ChildStdout};
 use tracing::info;
 
-use crate::OperationType;
 use crate::spawn::spawn_checked;
+use crate::{Offline, OperationType};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -102,6 +102,10 @@ pub struct Command;
 impl OperationType for Command {
     type Operation = CommandOperation;
 
+    fn offline(_operation: &Self::Operation) -> Offline {
+        Offline::AsLive
+    }
+
     // Dedup identical `(command, executor)` ops within an epoch. This is the
     // mechanism by which N inline `on_change: @operation/command` ops fanning
     // out from sibling resources collapse to a single execution. Order is
@@ -150,6 +154,18 @@ mod tests {
     use lusid_ctx::Paths;
 
     use super::*;
+
+    #[test]
+    fn a_command_operation_runs_offline_as_on_a_live_machine() {
+        for sudo in [false, true] {
+            let operation = CommandOperation {
+                command: "systemctl daemon-reload".into(),
+                executor: CommandExecutor::Shell,
+                sudo,
+            };
+            assert_eq!(Command::offline(&operation), Offline::AsLive);
+        }
+    }
 
     /// Apply a command operation run as the test's own user, and await its
     /// future to the end.

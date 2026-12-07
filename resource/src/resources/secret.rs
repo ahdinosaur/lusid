@@ -39,7 +39,7 @@ use rimu::Spanned;
 use serde::{Deserialize, Serialize};
 
 use crate::resources::file::{File, FileChange, FileResource, FileState, FileStateError};
-use crate::{AtomKey, ResourceType};
+use crate::{AtomKey, Offline, ResourceType};
 
 /// Default mode applied when the plan omits `mode`. `0o600` = read/write
 /// for the owner only. Overridable by the plan (e.g. a secret that is
@@ -180,6 +180,10 @@ impl ResourceType for Secret {
         nodes
     }
 
+    fn offline(resource: &Self::Resource) -> Offline {
+        File::offline(resource)
+    }
+
     fn key(resource: &Self::Resource, path: &impl Display) -> AtomKey {
         <File as ResourceType>::key(resource, path)
     }
@@ -299,5 +303,23 @@ mod unknown_tests {
             Secret::cannot_probe_yet(&ProbeError::from(error).into())
         })
         .await;
+    }
+
+    /// The atom that holds the secret is the plan error. The atoms beside
+    /// it are a file's own, and answer as a file's do.
+    #[test]
+    fn a_secret_s_file_is_a_plan_error_offline() {
+        let params = SecretParams {
+            name: "api_token".into(),
+            path: FilePath::new("/etc/myapp/token"),
+            mode: None,
+            user: None,
+            group: None,
+            sudo: false,
+        };
+        assert_eq!(
+            crate::key::offline_answers::<Secret>(params),
+            [Offline::PlanError, Offline::AsLive]
+        );
     }
 }

@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::warn;
 
-use crate::{AtomKey, ChangeKind, ResourceChangeTrait, ResourceType};
+use crate::{AtomKey, ChangeKind, Offline, ResourceChangeTrait, ResourceType};
 
 const KEYRINGS_DIR: &str = "/etc/apt/keyrings";
 const SOURCES_LIST_DIR: &str = "/etc/apt/sources.list.d";
@@ -423,6 +423,10 @@ impl ResourceType for AptRepo {
                 key_fingerprints,
             },
         )]
+    }
+
+    fn offline(_resource: &Self::Resource) -> Offline {
+        Offline::AsLive
     }
 
     fn key(resource: &Self::Resource, _path: &impl Display) -> AtomKey {
@@ -1171,5 +1175,24 @@ mod unknown_tests {
                 assert!(!AptRepo::cannot_probe_yet(&error.into()), "{reason}");
             }
         }
+    }
+
+    #[test]
+    fn an_apt_repo_atom_applies_offline_as_on_a_live_machine() {
+        let params = AptRepoParams {
+            name: "docker".into(),
+            uris: vec!["https://download.docker.com/linux/debian".into()],
+            suites: vec!["trixie".into()],
+            components: vec!["stable".into()],
+            key_url: "https://download.docker.com/linux/debian/gpg".into(),
+            key_fingerprints: None,
+            types: None,
+            architectures: None,
+            enabled: None,
+        };
+        assert_eq!(
+            crate::key::offline_answers::<AptRepo>(params),
+            [Offline::AsLive]
+        );
     }
 }

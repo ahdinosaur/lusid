@@ -9,8 +9,8 @@ use thiserror::Error;
 use tokio::process::{ChildStderr, ChildStdout};
 use tracing::info;
 
-use crate::OperationType;
 use crate::spawn::spawn_checked;
+use crate::{Offline, OperationType};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SystemdOperation {
@@ -169,6 +169,14 @@ pub struct Systemd;
 #[async_trait]
 impl OperationType for Systemd {
     type Operation = SystemdOperation;
+
+    // Note(cc): what the part is, is not built: an operation still runs
+    // `systemctl`, which under `SYSTEMD_OFFLINE=1` exits 0 and does
+    // nothing. Trigger: the first way in that tells a worker it is
+    // offline.
+    fn offline(_operation: &Self::Operation) -> Offline {
+        Offline::InPart
+    }
 
     // Dedup identical `(verb, name, user)` ops within an epoch. This is the
     // mechanism by which N inline `on_change: @operation/systemd { action: ... }`

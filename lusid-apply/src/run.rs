@@ -108,15 +108,18 @@ use lusid_apply_stdio::{
 use lusid_causality::{EpochError, compute_epochs};
 use lusid_operation::Operation;
 use lusid_plan::{
-    Atom, PlanFlatTree, PlanFlatTreeNode, PlanMeta, PlanNodeId, PlanPath, PlanTree, Selected,
-    SubItemScope, map_plan_subitems,
+    Atom, ItemPlace, PlanFlatTree, PlanFlatTreeNode, PlanMeta, PlanNodeId, PlanPath, PlanTree,
+    Selected, SubItemScope, map_plan_subitems,
 };
-use lusid_resource::{AtomKey, Resource, ResourceChangeTrait, ResourceState, ResourceStateError};
+use lusid_resource::{
+    AtomKey, Offline, Resource, ResourceChangeTrait, ResourceState, ResourceStateError,
+};
 use lusid_secrets::Redactor;
 use lusid_tree::Tree;
 
 use crate::approval::Approved;
 use crate::message::message_for_stream;
+use crate::offline::{Machine, RefusedOffline, RefusedPart};
 
 /// Whether a run makes the changes it finds, and what approves them.
 #[derive(Debug)]
@@ -279,6 +282,10 @@ pub(crate) enum Ending<F> {
     /// The operations of an epoch's changes could not be ordered.
     Unordered(EpochError<PlanNodeId>),
 
+    /// The machine is not booted, and the run covers what cannot be
+    /// applied to one: `refused`, never empty. Nothing was probed.
+    RefusedOffline { refused: Vec<RefusedOffline> },
+
     /// What the run found in this epoch is not what its change set
     /// approved, so it stopped before the epoch's first operation.
     /// `differences` are the atoms that are not as approved, in the epoch's
@@ -414,10 +421,15 @@ impl Run {
     /// `None` for the whole plan: an atom it leaves out is dropped from
     /// its epoch, which keeps its number. `writes` says whether it is an
     /// apply or a preview. `redactor` is the run's, which the text of an
-    /// operation's failure goes through before it is in an event. Returns
-    /// the run at its start and the effects that open it: what the run
-    /// covers, where that is a part of the plan, then the first epoch's
-    /// probes.
+    /// operation's failure goes through before it is in an event.
+    /// `machine` is whether the machine is booted, as the worker was told.
+    /// Returns the run at its start and the effects that open it: what the
+    /// run covers, where that is a part of the plan, then the first
+    /// epoch's probes.
+    ///
+    /// On a machine that is not booted, a run that covers what cannot be
+    /// applied there ends as it starts, with no other effect: an apply
+    /// and a preview alike, before any probe.
     pub(crate) fn start<F>(
         tree: PlanTree<Atom>,
         mut epochs: Vec<Vec<(usize, Resource)>>,
@@ -425,6 +437,7 @@ impl Run {
         cover: Option<Selected>,
         writes: Writes,
         redactor: Redactor,
+        machine: Machine,
     ) -> (Self, Vec<Effect<F>>) {
         let tree: PlanFlatTree<Atom> = tree.into();
         debug_assert!(
@@ -468,6 +481,14 @@ impl Run {
             redactor,
             stage: Stage::Ended,
         };
+        if machine == Machine::Offline {
+            let refused = run.refused_offline();
+            if !refused.is_empty() {
+                let effects = vec![Effect::End(Ending::RefusedOffline { refused })];
+                run.debug_assert_end_is_said(false, &effects);
+                return (run, effects);
+            }
+        }
         let mut effects = Vec::new();
         if let Some(cover) = &run.cover {
             let covered = run.covered(cover);
@@ -620,6 +641,65 @@ impl Run {
             had_ended || matches!(effects.last(), Some(Effect::End(_))),
             "a run ends with `Effect::End`, and only then",
         );
+    }
+
+    /// What the run covers that cannot be applied to a machine that is
+    /// not booted: each atom whose type says so, under each item that
+    /// declares it, in the epochs' order, and after them each `on_change`
+    /// operation that says so, of the items an atom the run covers can
+    /// fire, in the tree's order. An atom the run leaves out is not
+    /// asked, and neither are the handlers of an item whose atoms are all
+    /// left out.
+    fn refused_offline(&self) -> Vec<RefusedOffline> {
+        let plan_of: HashMap<&PlanPath, &lusid_plan::PlanId> = self
+            .tree
+            .nodes_indexed()
+            .filter_map(|(_, node)| {
+                let (PlanFlatTreeNode::Branch { meta, .. } | PlanFlatTreeNode::Leaf { meta, .. }) =
+                    node;
+                meta.item()
+            })
+            .collect();
+        let mut refused = Vec::new();
+        for (index, resource) in self.epochs.iter().flatten() {
+            if resource.offline() != Offline::PlanError {
+                continue;
+            }
+            let atom = self.atom_at(*index);
+            for path in &atom.paths {
+                let plan_id = *plan_of
+                    .get(path)
+                    .expect("each path of an atom is that of a plan item in the tree");
+                refused.push(RefusedOffline {
+                    item: ItemPlace {
+                        path: path.clone(),
+                        plan_id: plan_id.clone(),
+                    },
+                    part: RefusedPart::Atom(atom.key.clone()),
+                });
+            }
+        }
+        for branch in self.latest_epoch_by_branch.keys() {
+            let meta = match self.tree.get(*branch) {
+                Ok(PlanFlatTreeNode::Branch { meta, .. }) => meta,
+                _ => unreachable!("`latest_epoch_by_branch` holds branches with handlers alone"),
+            };
+            let (path, plan_id) = meta
+                .item()
+                .expect("a branch with handlers is a plan item's");
+            for handler in &meta.handlers {
+                if handler.offline() == Offline::PlanError {
+                    refused.push(RefusedOffline {
+                        item: ItemPlace {
+                            path: path.clone(),
+                            plan_id: plan_id.clone(),
+                        },
+                        part: RefusedPart::OnChange(handler.to_string()),
+                    });
+                }
+            }
+        }
+        refused
     }
 
     /// The atom at `atom`, the arena index of its leaf.
@@ -1412,7 +1492,15 @@ mod tests {
         cover: Option<Selected>,
         writes: Writes,
     ) -> (Run, Vec<Effect<Failure>>) {
-        Run::start(tree, epochs, requires, cover, writes, Redactor::empty())
+        Run::start(
+            tree,
+            epochs,
+            requires,
+            cover,
+            writes,
+            Redactor::empty(),
+            Machine::Live,
+        )
     }
 
     /// An atom that wants the file at `path` to be there. Probed as
@@ -1503,6 +1591,7 @@ mod tests {
             None,
             writes,
             redactor,
+            Machine::Live,
         )
     }
 
@@ -1570,6 +1659,11 @@ mod tests {
                     )
                 }
                 Effect::End(Ending::Unordered(error)) => format!("-> end: unordered: {error}"),
+                Effect::End(Ending::RefusedOffline { refused }) => {
+                    let refused: Vec<String> =
+                        refused.iter().map(RefusedOffline::to_string).collect();
+                    format!("-> end: refused offline: {}", refused.join("; "))
+                }
                 Effect::End(Ending::NotAsApproved {
                     resource_epoch,
                     differences,
@@ -3953,6 +4047,126 @@ mod tests {
 
     fn handler_op() -> Operation {
         shell_op("true")
+    }
+
+    /// A plan of three items in one epoch: `conf`, a file at `/a`; `web`,
+    /// a container, which no machine that is not booted can hold; and
+    /// `site`, a file at `/b` whose `on_change` starts a container. In the
+    /// arena the items are 1, 3 and 5 and their atoms 2, 4 and 6.
+    fn with_a_container() -> (PlanTree<Atom>, Vec<Vec<(usize, Resource)>>) {
+        let container = Resource::Podman(lusid_resource::podman::PodmanResource::Absent {
+            name: "web".into(),
+            sudo: false,
+        });
+        let PlanTree::Branch { meta, .. } = item("web", vec![], &[]) else {
+            unreachable!("an item is a branch");
+        };
+        let web = PlanTree::Branch {
+            meta,
+            children: vec![PlanTree::Leaf {
+                meta: PlanMeta::default(),
+                node: container.clone(),
+            }],
+        };
+        let tree = atoms(plain_branch(vec![
+            item("conf", vec![], &["/a"]),
+            web,
+            item("site", vec![starts_a_container()], &["/b"]),
+        ]));
+        let epochs = vec![vec![(2, file("/a")), (4, container), (6, file("/b"))]];
+        (tree, epochs)
+    }
+
+    fn starts_a_container() -> Operation {
+        Operation::Podman(
+            lusid_operation::operations::podman::PodmanOperation::Start {
+                name: "web".into(),
+                sudo: false,
+            },
+        )
+    }
+
+    /// Start a run of [`with_a_container`] on `machine`, covering the
+    /// items `names` name, or the whole plan with none, and say what it
+    /// opens with.
+    fn opened_with_a_container(machine: Machine, names: &[&str], writes: Writes) -> Vec<String> {
+        let (tree, epochs) = with_a_container();
+        let requires = requires(&[]);
+        let cover = (!names.is_empty()).then(|| {
+            let names: Vec<SelectionName> = names
+                .iter()
+                .map(|name| name.parse().expect("a name"))
+                .collect();
+            select(&tree, &requires, &names).expect("each name names an atom")
+        });
+        let (_, effects) = Run::start::<Failure>(
+            tree,
+            epochs,
+            requires,
+            cover,
+            writes,
+            Redactor::empty(),
+            machine,
+        );
+        told(&effects)
+    }
+
+    #[test]
+    fn an_offline_run_that_covers_what_cannot_be_applied_there_ends_as_it_starts_with_no_probe() {
+        let refused = format!(
+            "-> end: refused offline: web in test.lusid (podman@user:web); \
+             site in test.lusid (its on_change operation {})",
+            starts_a_container()
+        );
+        for writes in [Writes::Asked, Writes::Off] {
+            assert_eq!(
+                opened_with_a_container(Machine::Offline, &[], writes),
+                [refused.as_str()]
+            );
+        }
+    }
+
+    /// An atom a selection leaves out raises nothing, and neither does
+    /// the `on_change` of an item whose atoms are all left out.
+    #[test]
+    fn an_offline_run_whose_selection_leaves_out_what_cannot_be_applied_there_runs() {
+        let opened = opened_with_a_container(Machine::Offline, &["conf"], Writes::Asked);
+        assert_eq!(opened[0], "RunCovers: file:/a");
+        assert!(
+            opened.iter().all(|line| !line.starts_with("-> end")),
+            "{opened:?}"
+        );
+        assert!(
+            opened
+                .iter()
+                .any(|line| line.contains("file:/a") && line.contains("probe")),
+            "the run probes what it covers: {opened:?}"
+        );
+    }
+
+    #[test]
+    fn an_item_whose_on_change_is_a_podman_operation_is_refused_offline_where_the_run_covers_it() {
+        let refused = format!(
+            "-> end: refused offline: site in test.lusid (its on_change operation {})",
+            starts_a_container()
+        );
+        assert_eq!(
+            opened_with_a_container(Machine::Offline, &["site"], Writes::Asked),
+            [refused.as_str()]
+        );
+    }
+
+    #[test]
+    fn a_run_on_a_live_machine_asks_nothing_of_what_cannot_be_applied_offline() {
+        let opened = opened_with_a_container(Machine::Live, &[], Writes::Asked);
+        assert!(
+            opened.iter().all(|line| !line.starts_with("-> end")),
+            "{opened:?}"
+        );
+        assert!(
+            opened.iter().any(|line| line.contains("podman@user:web")),
+            "the container is probed: {opened:?}"
+        );
     }
 
     fn resource_leaf(path: &str) -> PlanTree<Resource> {

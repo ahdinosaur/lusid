@@ -6,6 +6,7 @@ mod certificates;
 mod final_event;
 mod harness;
 mod held;
+mod offline;
 mod output;
 mod plan_names;
 mod podman;

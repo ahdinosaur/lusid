@@ -7,8 +7,8 @@ use thiserror::Error;
 use tokio::process::{ChildStderr, ChildStdout};
 use tracing::info;
 
-use crate::OperationType;
 use crate::spawn::spawn_checked;
+use crate::{Offline, OperationType};
 
 use crate::operations::file::FilePath;
 
@@ -64,6 +64,10 @@ pub struct Git;
 #[async_trait]
 impl OperationType for Git {
     type Operation = GitOperation;
+
+    fn offline(_operation: &Self::Operation) -> Offline {
+        Offline::AsLive
+    }
 
     fn merge(operations: Vec<Self::Operation>) -> Vec<Self::Operation> {
         operations

@@ -10,7 +10,7 @@ use rimu::Spanned;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::{AtomKey, ChangeKind, ResourceChangeTrait, ResourceType, Scope};
+use crate::{AtomKey, ChangeKind, Offline, ResourceChangeTrait, ResourceType, Scope};
 
 /// Plan-level parameters for the `@core/flatpak-remote` resource.
 ///
@@ -234,6 +234,10 @@ impl ResourceType for FlatpakRemote {
             },
         };
         vec![CausalityTree::leaf(CausalityMeta::default(), resource)]
+    }
+
+    fn offline(_resource: &Self::Resource) -> Offline {
+        Offline::PlanError
     }
 
     fn key(resource: &Self::Resource, _path: &impl Display) -> AtomKey {
@@ -643,5 +647,17 @@ mod unknown_tests {
             FlatpakRemote::cannot_probe_yet(&error.into())
         })
         .await;
+    }
+
+    #[test]
+    fn a_flatpak_remote_atom_is_a_plan_error_offline() {
+        let params = FlatpakRemoteParams::Absent {
+            name: "flathub".into(),
+            user: None,
+        };
+        assert_eq!(
+            crate::key::offline_answers::<FlatpakRemote>(params),
+            [Offline::PlanError]
+        );
     }
 }

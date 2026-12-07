@@ -7,8 +7,8 @@ use thiserror::Error;
 use tokio::process::{ChildStderr, ChildStdout};
 use tracing::info;
 
-use crate::OperationType;
 use crate::spawn::spawn_checked;
+use crate::{Offline, OperationType};
 
 // TODO(cc): the AUR helper command is hardcoded to `paru`. `yay` and
 // `pikaur` cover the same install surface, but their review-suppression
@@ -45,6 +45,10 @@ pub struct Aur;
 #[async_trait]
 impl OperationType for Aur {
     type Operation = AurOperation;
+
+    fn offline(_operation: &Self::Operation) -> Offline {
+        Offline::PlanError
+    }
 
     fn merge(operations: Vec<Self::Operation>) -> Vec<Self::Operation> {
         let mut install: BTreeSet<String> = BTreeSet::new();

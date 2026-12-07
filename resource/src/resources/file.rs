@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::probe::{self, ProbeError};
-use crate::{AtomKey, ChangeKind, ResourceChangeTrait, ResourceType};
+use crate::{AtomKey, ChangeKind, Offline, ResourceChangeTrait, ResourceType};
 
 /// Byte payload of a file as it appears in [`FileState`] / [`FileChange`].
 ///
@@ -682,6 +682,17 @@ impl ResourceType for File {
                 CausalityMeta::default(),
                 FileResource::Absent { path, sudo },
             )],
+        }
+    }
+
+    /// A file applies offline as on a live machine, but one that holds a
+    /// secret: a secret is decrypted with the machine's own key, which a
+    /// root has none of, and its plaintext would be in every machine made
+    /// from the root.
+    fn offline(resource: &Self::Resource) -> Offline {
+        match resource {
+            FileResource::Secret { .. } => Offline::PlanError,
+            _ => Offline::AsLive,
         }
     }
 
@@ -1627,5 +1638,31 @@ mod unknown_tests {
             File::cannot_probe_yet(&ProbeError::from(error).into())
         })
         .await;
+    }
+
+    #[test]
+    fn a_file_atom_applies_offline_as_on_a_live_machine() {
+        let path = || FilePath::new("/etc/nftables.conf");
+        let sourced = FileParams::Sourced {
+            source: SourceName::Outside("/plan/nftables.conf".into()),
+            source_span: rimu::Span::new(rimu::SourceId::empty(), 0, 0),
+            path: path(),
+            mode: Some(FileMode::new(0o644)),
+            user: None,
+            group: None,
+            sudo: true,
+        };
+        assert_eq!(
+            crate::key::offline_answers::<File>(sourced),
+            [Offline::AsLive, Offline::AsLive]
+        );
+        let absent = FileParams::Absent {
+            path: path(),
+            sudo: false,
+        };
+        assert_eq!(
+            crate::key::offline_answers::<File>(absent),
+            [Offline::AsLive]
+        );
     }
 }

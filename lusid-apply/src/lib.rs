@@ -83,6 +83,8 @@ use crate::approval::Approved;
 pub use crate::approval::OtherPlan;
 pub use crate::check::{CheckOptions, Reads, Sound, Unread, check, reads};
 use crate::message::message_for_stream;
+use crate::offline::{Machine, format_refused_offline};
+pub use crate::offline::{RefusedOffline, RefusedPart};
 use crate::output::{OUTPUT_BOUND, Written, read_output};
 pub use crate::read::{Read, ReadError, read_records};
 use crate::record::{Held, Record};
@@ -95,6 +97,7 @@ mod answers;
 mod approval;
 mod check;
 mod message;
+mod offline;
 mod output;
 mod read;
 mod record;
@@ -147,6 +150,13 @@ pub struct ApplyOptions {
     /// ([`ApplyError::OtherOs`]). The hostname is held against nothing:
     /// an entry may stand for many machines made from one image.
     pub system: System,
+    /// Whether the worker was told that its machine is not booted: a root
+    /// it was started inside. It is told, by `--offline`, and never
+    /// detects it. A run that covers what cannot be applied to such a
+    /// machine ends before any probe ([`ApplyError::RefusedOffline`]).
+    /// What the process does with it beside that, its children's
+    /// environment and `sudo`, is the binary's to set as it starts.
+    pub offline: bool,
     /// Whether the run applies, previews or only parses.
     pub mode: Mode,
     /// Whether the run goes to its end when stdout stops taking its lines:
@@ -489,6 +499,13 @@ pub enum ApplyError {
     /// once the plan has its epochs, before any probe.
     #[error("{0}; nothing was probed")]
     Selection(#[from] NothingNamed),
+
+    /// The worker was told its machine is not booted, and the run covers
+    /// what cannot be applied to one: `refused`, never empty, each with
+    /// the item that declares it. Raised as the core starts, before any
+    /// probe. An item a selection leaves out raises none.
+    #[error("{}", format_refused_offline(refused))]
+    RefusedOffline { refused: Vec<RefusedOffline> },
 
     /// The run was stopped at `resource_epoch`: a front end said no to
     /// its ask or wrote a line that is no answer there, or the run was
@@ -1026,6 +1043,14 @@ fn error_ending(
         | ApplyError::Record(_) => RunErrorKind::Environment,
 
         ApplyError::Plan(error) => plan_error_kind(error, root, plan_id, read_source),
+        // A plan error that points at no span: the message names each
+        // item, and the kind the plan file of the first.
+        ApplyError::RefusedOffline { refused } => RunErrorKind::Plan {
+            file: refused
+                .first()
+                .map_or_else(|| plan_id.name(), |refused| refused.item.file()),
+            span: None,
+        },
         ApplyError::KeyConflict(conflict) => RunErrorKind::KeyConflict {
             key: conflict.key.clone(),
             places: conflict
@@ -1236,6 +1261,7 @@ async fn run(
         project_secrets_dir,
         guest_mode,
         system,
+        offline,
         mode,
         carry_on: _,
         answers,
@@ -1368,6 +1394,10 @@ async fn run(
         cover,
         writes,
         redactor.clone(),
+        match offline {
+            true => Machine::Offline,
+            false => Machine::Live,
+        },
     );
     // A run that only parses has returned above, and every other run was
     // given both as it began.
@@ -1409,6 +1439,13 @@ async fn run(
             OperationFailure::Output(error) => error,
         }),
         Ending::Unordered(error) => Err(ApplyError::Epoch(error)),
+        Ending::RefusedOffline { refused } => {
+            info!(
+                items = refused.len(),
+                "refused: the machine is not booted, and the run covers what cannot be applied to one"
+            );
+            Err(ApplyError::RefusedOffline { refused })
+        }
         Ending::NotAsApproved {
             resource_epoch,
             differences,

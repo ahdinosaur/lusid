@@ -13,7 +13,7 @@ use rimu::Spanned;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::{AtomKey, ChangeKind, ResourceChangeTrait, ResourceType};
+use crate::{AtomKey, ChangeKind, Offline, ResourceChangeTrait, ResourceType};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum CommandParams {
@@ -301,6 +301,10 @@ impl ResourceType for Command {
         vec![CausalityTree::leaf(CausalityMeta::default(), resource)]
     }
 
+    fn offline(_resource: &Self::Resource) -> Offline {
+        Offline::AsLive
+    }
+
     /// Nothing on the machine names what a command does, so the atom is
     /// keyed by where it is declared.
     fn key(_resource: &Self::Resource, path: &impl Display) -> AtomKey {
@@ -550,5 +554,19 @@ mod unknown_tests {
             .expect_err("the quote is not closed");
 
         assert!(!Command::cannot_probe_yet(&error), "{error}");
+    }
+
+    #[test]
+    fn a_command_atom_applies_offline_as_on_a_live_machine() {
+        let params = CommandParams::Install {
+            is_installed: None,
+            install: "touch /etc/foo".into(),
+            uninstall: None,
+            sudo: true,
+        };
+        assert_eq!(
+            crate::key::offline_answers::<Command>(params),
+            [Offline::AsLive]
+        );
     }
 }

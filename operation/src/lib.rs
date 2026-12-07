@@ -16,10 +16,13 @@ use std::{
 use thiserror::Error;
 use tokio::io::AsyncRead;
 
+pub mod offline;
 pub mod openpgp;
 pub mod operations;
 pub mod spawn;
 pub mod sudo;
+
+pub use crate::offline::Offline;
 
 use crate::operations::{
     apt::{Apt, AptOperation},
@@ -44,6 +47,12 @@ use crate::operations::{
 pub trait OperationType {
     /// The concrete operation value (e.g. `AptOperation::Install { packages }`).
     type Operation;
+
+    /// What `operation` does on a machine that is not booted, read from
+    /// the operation alone. The worker asks it of each `on_change`
+    /// operation its run can fire, before any probe. An operation of a
+    /// resource's change is never asked: its atom has answered.
+    fn offline(operation: &Self::Operation) -> Offline;
 
     /// Coalesce a batch of same-type operations scheduled in one epoch.
     ///
@@ -93,6 +102,27 @@ pub enum Operation {
 }
 
 impl Operation {
+    /// What this operation does on a machine that is not booted:
+    /// [`OperationType::offline`], asked of its family.
+    pub fn offline(&self) -> Offline {
+        match self {
+            Operation::Apt(operation) => Apt::offline(operation),
+            Operation::AptRepo(operation) => AptRepo::offline(operation),
+            Operation::Aur(operation) => Aur::offline(operation),
+            Operation::Pacman(operation) => Pacman::offline(operation),
+            Operation::Podman(operation) => Podman::offline(operation),
+            Operation::PodmanCompose(operation) => PodmanCompose::offline(operation),
+            Operation::Flatpak(operation) => Flatpak::offline(operation),
+            Operation::File(operation) => File::offline(operation),
+            Operation::Directory(operation) => Directory::offline(operation),
+            Operation::Command(operation) => Command::offline(operation),
+            Operation::Git(operation) => Git::offline(operation),
+            Operation::Systemd(operation) => Systemd::offline(operation),
+            Operation::User(operation) => User::offline(operation),
+            Operation::Group(operation) => Group::offline(operation),
+        }
+    }
+
     /// Partition `operations` by family, merge each family via its [`OperationType::merge`]
     /// impl, and re-wrap in family order (apt, pacman, file, command, git).
     ///

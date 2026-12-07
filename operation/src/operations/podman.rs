@@ -9,8 +9,8 @@ use thiserror::Error;
 use tokio::process::{ChildStderr, ChildStdout};
 use tracing::info;
 
-use crate::OperationType;
 use crate::spawn::spawn_checked;
+use crate::{Offline, OperationType};
 
 /// Label key written on every container lusid creates. Its value is the
 /// resource layer's `config_hash` of the declared spec, used by drift
@@ -139,6 +139,10 @@ pub struct Podman;
 impl OperationType for Podman {
     type Operation = PodmanOperation;
 
+    fn offline(_operation: &Self::Operation) -> Offline {
+        Offline::PlanError
+    }
+
     // Note(cc): merge is a no-op. Each op targets a single named container and
     // ordering matters (create before start, remove before recreate) - that
     // ordering is already expressed in the causality tree, so merging would
@@ -236,6 +240,27 @@ mod tests {
             map.insert(k.to_string(), Spanned::new(v, empty_span()));
         }
         Spanned::new(Value::Object(map), empty_span())
+    }
+
+    #[test]
+    fn a_podman_operation_is_a_plan_error_offline_whatever_it_does() {
+        let name = || "web".to_string();
+        for operation in [
+            PodmanOperation::Start {
+                name: name(),
+                sudo: false,
+            },
+            PodmanOperation::Stop {
+                name: name(),
+                sudo: false,
+            },
+            PodmanOperation::Remove {
+                name: name(),
+                sudo: true,
+            },
+        ] {
+            assert_eq!(Podman::offline(&operation), Offline::PlanError);
+        }
     }
 
     #[test]
