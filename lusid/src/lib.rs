@@ -3482,6 +3482,34 @@ mod tests {
         assert_eq!(passed.exit_code(), 1);
     }
 
+    #[test]
+    fn a_session_that_closed_with_no_exit_status_with_no_worker_in_flight_is_that_failure_and_exits_1()
+     {
+        // In flight, such a close leaves the run: the test of the dev and
+        // the remote way, `a_session_that_closes_with_no_word_...`, holds it.
+        let no_status = || AppError::Tui(TuiError::Worker(WorkerFailure::NoStatus));
+        let is_no_status = |ended: &AppError| {
+            matches!(
+                ended,
+                AppError::Tui(TuiError::Worker(WorkerFailure::NoStatus))
+            )
+        };
+        let watched = Watched::of("web");
+
+        // Before its worker was started, the close is the start's own.
+        let ended = left_or(Err(no_status()), &watched).unwrap_err();
+        assert!(is_no_status(&ended), "{ended:?}");
+        assert_eq!(ended.exit_code(), 1);
+
+        // After its worker, on another machine, was seen to end, the close
+        // is the run's own.
+        watched.started(None);
+        watched.seen_to_end();
+        let ended = left_or(Err(no_status()), &watched).unwrap_err();
+        assert!(is_no_status(&ended), "{ended:?}");
+        assert_eq!(ended.exit_code(), 1);
+    }
+
     #[tokio::test]
     async fn local_worker_exit_maps_to_lusid_exit_code() {
         // A shell stands in for the worker. It writes a whole stream, then

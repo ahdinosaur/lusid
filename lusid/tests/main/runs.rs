@@ -14,6 +14,7 @@ use crate::harness::{
     FAILING_PROBE_PLAN, MACHINE, PLAN_NAME, Run, ScratchProject, directory_plan, ending,
     final_line, lines,
 };
+use crate::selection::parts_project;
 
 /// A plan that does not read: its `setup` is no function.
 const PLAN_WITH_A_MISTAKE: &str = "name: \"scratch\"\nversion: \"0.1.0\"\n\nsetup: 3\n";
@@ -34,6 +35,16 @@ fn row<'run>(listing: &'run Run, run: &str) -> &'run str {
         .collect();
     assert_eq!(rows.len(), 1, "one row names {run}: {listing}");
     rows[0]
+}
+
+/// The text of the selection cell of the row of `listing`'s table that
+/// names `run`. The header reads: run, kind, plan, selection, began, ended.
+fn selection_cell<'run>(listing: &'run Run, run: &str) -> &'run str {
+    let row = row(listing, run).trim();
+    let inner = row.trim_start_matches('│').trim_end_matches('│');
+    let cells: Vec<&str> = inner.split('┆').map(str::trim).collect();
+    assert_eq!(cells.len(), 6, "six cells name {run}: {listing}");
+    cells[3]
 }
 
 #[test]
@@ -67,6 +78,31 @@ fn after_an_apply_runs_lists_the_run_with_how_it_ended_and_a_run_that_failed_as_
     assert!(at(&failed) < at(&applied), "{listing}");
     // A listing is no run: it kept no record of its own.
     assert_eq!(project.records().len(), 2, "{listing}");
+}
+
+#[test]
+fn the_selection_column_names_a_run_s_selection_and_reads_a_dash_for_a_run_of_the_whole_plan() {
+    let project = parts_project();
+    let part = project.lusid(&[
+        "apply", MACHINE, "--yes", "--select", "conf", "--select", "apart",
+    ]);
+    assert_eq!(part.code, Some(0), "{part}");
+    let whole = project.lusid(&["apply", MACHINE, "--yes"]);
+    assert_eq!(whole.code, Some(0), "{whole}");
+    let records = project.records();
+    let [(of_a_part, _), (of_the_whole, _)] = &records[..] else {
+        panic!("two runs leave two records");
+    };
+
+    let listing = project.lusid(&["runs", MACHINE]);
+
+    assert_eq!(listing.code, Some(0), "{listing}");
+    assert_eq!(
+        selection_cell(&listing, of_a_part),
+        "conf apart",
+        "{listing}"
+    );
+    assert_eq!(selection_cell(&listing, of_the_whole), "-", "{listing}");
 }
 
 #[test]
