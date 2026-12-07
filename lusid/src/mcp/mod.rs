@@ -73,7 +73,6 @@ use rmcp::{
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use thiserror::Error;
-use tokio::io::AsyncWrite;
 use tokio::sync::{Mutex, MutexGuard, mpsc::UnboundedReceiver};
 use tokio::task::JoinHandle;
 
@@ -94,7 +93,7 @@ use self::rehearse::{DevVms, Rehearsals};
 use crate::config::{Config, ConfigError};
 use crate::leave;
 use crate::reach::{Approval, Mode, WayIn};
-use crate::tui::{kind_word, placed};
+use crate::tui::{PassedTo, kind_word, placed};
 use crate::{AppError, Renderer, cancel_run, cmd_run, is_no_record, runs_listing, way_in_to};
 
 /// Why `lusid mcp` ended, where it was not its client closing stdin.
@@ -650,7 +649,7 @@ impl<V: DevVms> Server<V> {
         renderer: Renderer<'_, Out>,
     ) -> Result<(), AppError>
     where
-        Out: AsyncWrite + Unpin,
+        Out: PassedTo,
     {
         let _no_boot = self.no_boot_beside(dev).await;
         let _one_run = self.one_run.lock().await;

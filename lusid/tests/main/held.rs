@@ -213,6 +213,76 @@ fn a_run_finishes_after_the_reader_of_the_plain_log_goes_away_and_lusid_exits_6(
     assert_finished(&project);
 }
 
+/// A reader may go once `lusid` has passed on every line the run has for
+/// it: no write is left to fail on a closed pipe, and the run writes none
+/// for as long as its command takes. A reader's end that another process
+/// held for a moment, as a child the reader started does until it runs
+/// its program, comes to the same.
+#[test]
+fn a_lusid_json_whose_reader_goes_while_the_run_writes_nothing_leaves_the_run_and_says_which() {
+    let project = ScratchProject::new();
+    let command_gate = project.command_gate();
+    project.write_plan(&waiting_command_plan(&command_gate, &project.target()));
+    let mut lusid = project.start(&["apply", MACHINE, "--yes", "--json"], &[]);
+    // The last line before the command, where the run waits and writes
+    // no line until the test lets the command go.
+    let (stdout, run) = read_to(&mut lusid, BEFORE_THE_CHANGE);
+    let at_its_command = command_gate.held();
+
+    drop(stdout);
+
+    let lusid = wait_for(lusid);
+    assert_eq!(lusid.code, Some(6), "{lusid}");
+    assert!(
+        lusid
+            .stderr
+            .contains(&format!("left the run {run} of {MACHINE} in flight")),
+        "{lusid}"
+    );
+    assert!(!project.target().exists(), "the change is not made yet");
+
+    let record = project.only_record_file();
+    drop(at_its_command);
+    wait_until_over(&record);
+
+    assert_finished(&project);
+}
+
+/// As above, for the plain log, which is written on stderr.
+#[test]
+fn a_plain_log_whose_reader_goes_while_the_run_writes_nothing_has_lusid_exit_6() {
+    let project = ScratchProject::new();
+    let command_gate = project.command_gate();
+    project.write_plan(&waiting_command_plan(&command_gate, &project.target()));
+    let mut lusid = project.start(&["apply", MACHINE, "--yes"], &[]);
+    let stderr = lusid.stderr.take().expect("lusid's stderr is a pipe");
+    // The log's line of the command's start is the last before the wait.
+    let stderr = within_budget("the plain log to say the command started", move || {
+        let mut stderr = BufReader::new(stderr);
+        loop {
+            let mut line = String::new();
+            let read = stderr.read_line(&mut line).expect("read lusid's stderr");
+            assert_ne!(read, 0, "the log ended before the command started");
+            if line.starts_with("[op] ") && line.trim_end().ends_with(" start") {
+                return stderr;
+            }
+        }
+    });
+    let at_its_command = command_gate.held();
+
+    drop(stderr);
+
+    let lusid = wait_for(lusid);
+    assert_eq!(lusid.code, Some(6), "{lusid}");
+    assert!(!project.target().exists(), "the change is not made yet");
+
+    let record = project.only_record_file();
+    drop(at_its_command);
+    wait_until_over(&record);
+
+    assert_finished(&project);
+}
+
 /// The process group, the session and the terminal of the process `pid`,
 /// as the fields `pgrp`, `session` and `tty_nr` of `/proc/<pid>/stat` hold
 /// them: a terminal of 0 is none (Linux man-pages 6.9.1,

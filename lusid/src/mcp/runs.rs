@@ -36,7 +36,7 @@ use lusid_resource::{AtomKey, ChangeKind, ResourceChangeTrait};
 
 use super::bound::{self, Cut};
 use super::{Counts, Shortened, counts, ending_word, shorten, with_place};
-use crate::tui::{count_tree_leaves, kind_word};
+use crate::tui::{Gone, PassedTo, count_tree_leaves, kind_word, never};
 
 /// One run of a machine, as the history tool lists it: what `lusid runs
 /// <machine> --json` holds of the run, flat, with how it ended in words of
@@ -921,6 +921,13 @@ fn stub_where_too_long(entry: &mut Entry) -> Result<usize, serde_json::Error> {
     };
     entry.shortened.clear();
     Ok(serde_json::to_string(entry)?.len())
+}
+
+/// The fold is the tool's own, inside `lusid`: it has no reader that goes.
+impl PassedTo for Events {
+    fn reader_gone(&self) -> Gone {
+        never()
+    }
 }
 
 impl AsyncWrite for Events {

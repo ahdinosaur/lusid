@@ -51,12 +51,14 @@
 #![allow(clippy::collapsible_if)]
 
 mod collect;
+mod gone;
 mod palette;
 mod pass_through;
 mod plain;
 
 pub use collect::{PassedOn, collect, keep};
-pub use pass_through::{pass_record_through, pass_through};
+pub use gone::{Gone, never};
+pub use pass_through::{PassedTo, pass_record_through, pass_through};
 pub(crate) use plain::{
     count_tree_leaves, counts as counts_in_words, kind_of_change, listed_ending,
 };

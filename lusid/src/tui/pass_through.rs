@@ -18,6 +18,40 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader
 use lusid_apply_stdio::{RunEnding, StreamReader};
 
 use super::TuiError;
+use super::gone::{Gone, never, reader_gone};
+
+/// Where a worker's stream is passed on to: a writer, which says when
+/// whoever reads it has gone.
+pub trait PassedTo: AsyncWrite + Unpin {
+    /// Resolves once the reader of what is written here has gone, with the
+    /// failure a write would then meet. A writer inside `lusid`, as a
+    /// buffer, has no reader that goes, and says so with [`never`].
+    fn reader_gone(&self) -> Gone;
+}
+
+impl PassedTo for tokio::io::Stdout {
+    fn reader_gone(&self) -> Gone {
+        reader_gone(io::stdout())
+    }
+}
+
+impl PassedTo for tokio::io::Sink {
+    fn reader_gone(&self) -> Gone {
+        never()
+    }
+}
+
+impl PassedTo for Vec<u8> {
+    fn reader_gone(&self) -> Gone {
+        never()
+    }
+}
+
+impl<To: PassedTo + ?Sized> PassedTo for &mut To {
+    fn reader_gone(&self) -> Gone {
+        (**self).reader_gone()
+    }
+}
 
 /// Pass a worker's streams through: each event of `stdout` to `out` and
 /// each line of `stderr` to `err`, as it arrives. Returns once both streams
@@ -28,7 +62,10 @@ use super::TuiError;
 /// A worker that failed still has both streams passed on to their end, so a
 /// reader gets the final event that says why. A line that is refused, or
 /// that cannot be read or written, ends the run at once, without waiting
-/// for the worker: with nowhere to write its stream, it may never end.
+/// for the worker: with nowhere to write its stream, it may never end. So
+/// does a reader of `out` that goes before the final event is passed on,
+/// whether or not a line is there to write: a run may write none for as
+/// long as a command takes.
 ///
 /// `stdin` mirrors [`super::tui`]'s parameter. It is held open to the end
 /// and never written, so a worker that asks for an answer waits. The CLI
@@ -47,7 +84,7 @@ where
     Stderr: AsyncRead + Unpin,
     Wait: Future<Output = Result<(), WaitError>>,
     WaitError: Into<TuiError>,
-    Out: AsyncWrite + Unpin,
+    Out: PassedTo,
     Err: AsyncWrite + Unpin,
 {
     let streams = async {
@@ -93,7 +130,7 @@ where
     Stderr: AsyncRead + Unpin,
     Wait: Future<Output = Result<(), WaitError>>,
     WaitError: Into<TuiError>,
-    Out: AsyncWrite + Unpin,
+    Out: PassedTo,
     Err: AsyncWrite + Unpin,
 {
     let streams = async {
@@ -160,6 +197,10 @@ where
 /// line holds no event and is not passed on. Returns the reader, which
 /// knows whether the stream ended as it should. `shown` is set to how the
 /// run ended once the final event's line is written and flushed.
+///
+/// A reader of `to` that goes before then ends the pass as a line that
+/// cannot be written does, with no line read. One that goes after it was
+/// told the run's end is no failure.
 async fn pass_events<From, To>(
     from: From,
     mut to: To,
@@ -168,13 +209,22 @@ async fn pass_events<From, To>(
 ) -> Result<StreamReader, TuiError>
 where
     From: AsyncRead + Unpin,
-    To: AsyncWrite + Unpin,
+    To: PassedTo,
 {
     let mut from = BufReader::new(from);
+    let mut gone = to.reader_gone();
     let mut line = Vec::new();
     loop {
         line.clear();
-        let read = from.read_until(b'\n', &mut line).await;
+        // biased: a line that is there is passed on first, so the final
+        // event, once read, is what the reader is told.
+        let read = tokio::select! {
+            biased;
+            read = from.read_until(b'\n', &mut line) => read,
+            error = &mut gone, if reader.ending().is_none() => {
+                return Err(TuiError::PassStdout(error));
+            }
+        };
         if read.map_err(TuiError::PassStdout)? == 0 {
             return Ok(reader);
         }
@@ -363,6 +413,13 @@ mod tests {
     /// A writer that refuses every write, as a pipe whose reader has gone.
     struct Closed;
 
+    /// Its reader is known to have gone by a write alone.
+    impl PassedTo for Closed {
+        fn reader_gone(&self) -> Gone {
+            never()
+        }
+    }
+
     impl AsyncWrite for Closed {
         fn poll_write(
             self: Pin<&mut Self>,
@@ -403,6 +460,98 @@ mod tests {
             matches!(&result, Err(TuiError::PassStdout(error)) if error.kind() == io::ErrorKind::BrokenPipe),
             "{result:?}"
         );
+    }
+
+    /// A writer that takes every line, and whose reader has gone: a pipe
+    /// that another process held open for a while, as one a reader's
+    /// child was handed.
+    #[derive(Default)]
+    struct Unread(Vec<u8>);
+
+    impl AsyncWrite for Unread {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Pin::new(&mut self.0).poll_write(cx, buf)
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl PassedTo for Unread {
+        fn reader_gone(&self) -> Gone {
+            Box::pin(async { io::ErrorKind::BrokenPipe.into() })
+        }
+    }
+
+    /// The run's lines were all written, and it has none to write for as
+    /// long as its command takes: no write is left to fail.
+    #[tokio::test]
+    async fn a_reader_that_goes_while_the_run_writes_nothing_ends_the_pass_without_waiting_on_the_worker()
+     {
+        let never = Box::pin(pending::<Result<(), WorkerFailure>>());
+        // The worker's end stays open, with every line it wrote read.
+        let (mut worker_end, lusid_end) = tokio::io::duplex(1024);
+        let lines = format!("{}\n{}\n", version_line(STREAM_VERSION), numbered(1));
+        worker_end.write_all(lines.as_bytes()).await.unwrap();
+        let mut out = Unread::default();
+
+        let pass = pass_through(
+            tokio::io::sink(),
+            lusid_end,
+            tokio::io::empty(),
+            never,
+            &mut out,
+            tokio::io::sink(),
+        );
+        let result = tokio::time::timeout(BUDGET, pass)
+            .await
+            .expect("the pass ended");
+
+        assert!(
+            matches!(&result, Err(TuiError::PassStdout(error)) if error.kind() == io::ErrorKind::BrokenPipe),
+            "{result:?}"
+        );
+        // A line that was there was passed on before the pass ended.
+        assert_eq!(String::from_utf8_lossy(&out.0), lines);
+    }
+
+    /// A reader that read the final event and went was told the run's
+    /// end, and the run's end is then the worker's.
+    #[tokio::test]
+    async fn a_reader_that_goes_after_the_final_event_is_no_failure() {
+        let (mut worker_end, lusid_end) = tokio::io::duplex(1024);
+        worker_end.write_all(&worker_stdout()).await.unwrap();
+        worker_end.write_all(b"\n").await.unwrap();
+        let mut out = Unread::default();
+
+        let pass = pass_through(
+            tokio::io::sink(),
+            lusid_end,
+            tokio::io::empty(),
+            ended(Ok(())),
+            &mut out,
+            tokio::io::sink(),
+        );
+        // The worker's stream ends only once the pass has waited on it
+        // with the final event passed on.
+        let close = async {
+            tokio::task::yield_now().await;
+            drop(worker_end);
+        };
+        let (result, ()) = tokio::time::timeout(BUDGET, async { tokio::join!(pass, close) })
+            .await
+            .expect("the pass ended");
+
+        result.expect("the worker ended cleanly");
     }
 
     /// The line of `ResourcesStart` that carries the number `seq`.

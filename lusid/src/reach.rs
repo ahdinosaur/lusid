@@ -29,7 +29,7 @@ use lusid_system::Hostname;
 
 use crate::config::ConfigError;
 use crate::leave::Watched;
-use crate::tui::TuiError;
+use crate::tui::{PassedTo, TuiError};
 use crate::worker::{WorkerEnd, WorkerFailure};
 use crate::{AppError, Renderer, render};
 
@@ -570,7 +570,7 @@ pub(crate) async fn run_worker<W, Out>(
 ) -> Result<(), AppError>
 where
     W: Way,
-    Out: AsyncWrite + Unpin,
+    Out: PassedTo,
 {
     let worker = match way.start().await {
         Ok(worker) => worker,
@@ -596,7 +596,7 @@ async fn rendered<Out>(
     renderer: Renderer<'_, Out>,
 ) -> Result<(), AppError>
 where
-    Out: AsyncWrite + Unpin,
+    Out: PassedTo,
 {
     let Worker {
         stdin,

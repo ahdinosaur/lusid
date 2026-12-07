@@ -21,6 +21,7 @@ use lusid_resource::AtomKey;
 use lusid_tree::Tree;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, BufReader};
 
+use super::gone::{Gone, reader_gone};
 use super::{TuiError, kind_word, placed};
 use crate::worker::WorkerFailure;
 
@@ -47,7 +48,17 @@ where
     Wait: Future<Output = Result<(), WaitError>>,
     WaitError: Into<TuiError>,
 {
-    plain_log(stdin, stdout, stderr, wait, StreamOf::LiveRun, &mut None).await
+    let gone = reader_gone(std::io::stderr());
+    plain_log(
+        stdin,
+        stdout,
+        stderr,
+        wait,
+        StreamOf::LiveRun,
+        &mut None,
+        gone,
+    )
+    .await
 }
 
 /// As [`plain`], over the record of a run, which a worker in its reading
@@ -73,7 +84,8 @@ where
     Wait: Future<Output = Result<(), WaitError>>,
     WaitError: Into<TuiError>,
 {
-    plain_log(stdin, stdout, stderr, wait, StreamOf::Record, shown).await
+    let gone = reader_gone(std::io::stderr());
+    plain_log(stdin, stdout, stderr, wait, StreamOf::Record, shown, gone).await
 }
 
 /// Write `line` as the plain log's next line, on stderr. A stderr that
@@ -100,6 +112,11 @@ pub(super) const NOT_ENDED_LINE: &str = "run did not end: its record holds no fi
 /// `shown` is set to how the run ended, as its final event said, once that
 /// event's line is printed, and is left as it was for a stream that holds
 /// none.
+///
+/// `gone` resolves once the log's reader has gone. Where it does before
+/// the final event's line is printed, the log ends as on a line that
+/// stderr does not take, with no line to write: a run may have none for as
+/// long as a command takes.
 async fn plain_log<Stdin, Stdout, Stderr, Wait, WaitError>(
     _stdin: Stdin,
     stdout: Stdout,
@@ -107,6 +124,7 @@ async fn plain_log<Stdin, Stdout, Stderr, Wait, WaitError>(
     wait: Pin<Box<Wait>>,
     stream_of: StreamOf,
     shown: &mut Option<RunEnding>,
+    mut gone: Gone,
 ) -> Result<(), TuiError>
 where
     Stdin: AsyncWrite + Unpin,
@@ -132,9 +150,16 @@ where
             break;
         }
 
+        // unbiased: a reader that has gone ends the log the same way
+        // whichever arm finds it, this one or a line that stderr does not
+        // take, and the other arms each go on to the next turn.
         tokio::select! {
             result = &mut wait, if outcome.is_none() => {
                 outcome = Some(result.map_err(Into::into));
+            }
+
+            error = &mut gone, if reader.ending().is_none() => {
+                return Err(TuiError::PassStderr(error));
             }
 
             line = stdout_lines.next_line(), if !stdout_done => {
@@ -793,6 +818,87 @@ mod tests {
         file::{FileResource, FileState},
         group::GroupChange,
     };
+
+    /// A reader that goes, once the test says so.
+    fn gone_on(said: tokio::sync::oneshot::Receiver<()>) -> Gone {
+        Box::pin(async move {
+            let _ = said.await;
+            std::io::ErrorKind::BrokenPipe.into()
+        })
+    }
+
+    /// How long a log may take. Each ends at once, so only one that hangs
+    /// meets it.
+    const BUDGET: std::time::Duration = std::time::Duration::from_secs(300);
+
+    /// The run has no line to write, and its worker does not end: nothing
+    /// is written that could fail.
+    #[tokio::test]
+    async fn a_reader_that_goes_while_the_run_writes_nothing_ends_the_log_without_waiting_on_the_worker()
+     {
+        let never = Box::pin(std::future::pending::<Result<(), WorkerFailure>>());
+        let (_worker_end, lusid_end) = tokio::io::duplex(64);
+        let (say_gone, said) = tokio::sync::oneshot::channel();
+        say_gone.send(()).unwrap();
+        let mut shown = None;
+
+        let log = plain_log(
+            tokio::io::sink(),
+            lusid_end,
+            tokio::io::empty(),
+            never,
+            StreamOf::LiveRun,
+            &mut shown,
+            gone_on(said),
+        );
+        let result = tokio::time::timeout(BUDGET, log)
+            .await
+            .expect("the log ended");
+
+        assert!(
+            matches!(&result, Err(TuiError::PassStderr(error)) if error.kind() == std::io::ErrorKind::BrokenPipe),
+            "{result:?}"
+        );
+    }
+
+    /// A reader that read the run's last line and went was told the run's
+    /// end, and the run's end is then the worker's.
+    #[tokio::test]
+    async fn a_reader_that_goes_after_the_final_event_s_line_is_no_failure() {
+        use tokio::io::AsyncWriteExt;
+
+        // A pipe that holds one byte: a write returns only once the log
+        // has read every byte before its last.
+        let (mut worker_end, lusid_end) = tokio::io::duplex(1);
+        let (say_gone, said) = tokio::sync::oneshot::channel();
+        let mut shown = None;
+
+        let log = plain_log(
+            tokio::io::sink(),
+            lusid_end,
+            tokio::io::empty(),
+            Box::pin(async { Ok::<(), WorkerFailure>(()) }),
+            StreamOf::LiveRun,
+            &mut shown,
+            gone_on(said),
+        );
+        let worker = async {
+            // The blank line after the stream is the last byte, so the
+            // final event is read by the time the write returns.
+            let stream = format!("{}\n", crate::test_stream::clean_stream());
+            worker_end.write_all(stream.as_bytes()).await.unwrap();
+            say_gone.send(()).unwrap();
+            // The log is polled with the reader gone and its stream open.
+            tokio::task::yield_now().await;
+            drop(worker_end);
+        };
+        let (result, ()) = tokio::time::timeout(BUDGET, async { tokio::join!(log, worker) })
+            .await
+            .expect("the log ended");
+
+        result.expect("the worker ended cleanly");
+        assert_eq!(shown, Some(RunEnding::Succeeded { had_changes: false }));
+    }
 
     /// The key of the atom [`resource_leaf`] makes for `path`.
     fn key(path: &str) -> AtomKey {

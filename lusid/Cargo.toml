@@ -37,7 +37,8 @@ serde.workspace = true
 serde_json.workspace = true
 shell-words = "1.1.1"
 thiserror.workspace = true
-tokio.workspace = true
+# `net` gives `AsyncFd`, which watches a pipe for a reader that has gone.
+tokio = { workspace = true, features = ["net"] }
 toml = "1.1.2"
 tracing.workspace = true
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }

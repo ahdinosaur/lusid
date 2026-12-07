@@ -99,7 +99,7 @@ use crate::reach::{
     staged_secrets, start_here, way_in,
 };
 use crate::tui::{
-    Canceling, PassedOn, Screen, TuiError, collect, is_tty_stdout, keep, listed_ending,
+    Canceling, PassedOn, PassedTo, Screen, TuiError, collect, is_tty_stdout, keep, listed_ending,
     pass_record_through, pass_through, plain, plain_of_record, preview_then_apply, tui,
 };
 use crate::worker::{WorkerEnd, WorkerFailure};
@@ -1492,7 +1492,7 @@ pub(crate) async fn cmd_run<Out>(
     renderer: Renderer<'_, Out>,
 ) -> Result<(), AppError>
 where
-    Out: AsyncWrite + Unpin,
+    Out: PassedTo,
 {
     match way {
         WayIn::Local => {
@@ -1543,7 +1543,7 @@ async fn run_local<Out>(
     renderer: Renderer<'_, Out>,
 ) -> Result<(), AppError>
 where
-    Out: AsyncWrite + Unpin,
+    Out: PassedTo,
 {
     let MachineConfig { plan, params, .. } = config.get_machine(&machine_id)?;
     let job = Job {
@@ -1586,7 +1586,7 @@ async fn read_by<W, Out>(
 ) -> Result<(), AppError>
 where
     W: Way,
-    Out: AsyncWrite + Unpin,
+    Out: PassedTo,
 {
     let followed = follows.map(|run| {
         // The run was named to `lusid`, which names it as it leaves.
@@ -1923,7 +1923,7 @@ where
     Stdout: AsyncRead + Unpin,
     Stderr: AsyncRead + Unpin,
     Wait: Future<Output = Result<(), TuiError>>,
-    Out: AsyncWrite + Unpin,
+    Out: PassedTo,
 {
     match renderer {
         Renderer::Tui(screen) => {
@@ -2168,7 +2168,7 @@ async fn run_remote<Out>(
     renderer: Renderer<'_, Out>,
 ) -> Result<(), AppError>
 where
-    Out: AsyncWrite + Unpin,
+    Out: PassedTo,
 {
     let entry = config.get_machine(&machine_id)?;
     let beside = stage::read_beside(config.root(), &entry, &secrets_dir, &mode).await?;
@@ -2237,7 +2237,7 @@ async fn watched_over_a_session<W, Out>(
 ) -> Result<(), AppError>
 where
     W: Way,
-    Out: AsyncWrite + Unpin,
+    Out: PassedTo,
 {
     if reads {
         return read_by(way, label, renderer, follows, watched).await;
@@ -2875,7 +2875,7 @@ async fn run_dev<Out>(
     renderer: Renderer<'_, Out>,
 ) -> Result<(), AppError>
 where
-    Out: AsyncWrite + Unpin,
+    Out: PassedTo,
 {
     let entry = config.get_machine(&machine_id)?;
     stage::read_beside(config.root(), &entry, &secrets_dir, &mode).await?;
@@ -2907,7 +2907,7 @@ pub(crate) async fn run_in_dev_vm<S, Out>(
 ) -> Result<(), AppError>
 where
     S: Session,
-    Out: AsyncWrite + Unpin,
+    Out: PassedTo,
 {
     let root = config.root();
     let entry = config.get_machine(&machine_id)?;
@@ -3586,7 +3586,7 @@ mod tests {
         renderer: Renderer<'_, Out>,
     ) -> Result<(), AppError>
     where
-        Out: AsyncWrite + Unpin,
+        Out: PassedTo,
     {
         let remote = remote_as("root");
         let mode = match label.split(' ').next() {
