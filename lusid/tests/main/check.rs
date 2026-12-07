@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use lusid_system::{Arch, Hostname};
 
-use crate::harness::{MACHINE, PLAN_NAME, Run, ScratchProject, directory_plan};
+use crate::harness::{MACHINE, PLAN_NAME, Run, ScratchProject, directory_plan, this_os_toml};
 
 /// The id of the machine of [`elsewhere`].
 const ELSEWHERE: &str = "elsewhere";
@@ -383,22 +383,32 @@ fn a_check_needs_nothing_of_this_machine_s_environment() {
     );
 }
 
-/// The one project here whose machine is the test's own: a run reads the
-/// user off the machine its worker runs on, and a declared user is a
-/// check's alone.
-#[test]
-fn a_run_reads_the_user_off_its_machine_and_not_the_one_its_entry_declares() {
+/// A project whose machine is the test's own, so that a run of it starts
+/// a worker here: its entry declares this machine's hostname and OS, and
+/// the lines of `keys` beside them.
+fn here(keys: &str) -> ScratchProject {
     let hostname = Hostname::get().expect("read this machine's hostname");
-    let project = ScratchProject::with_config(&format!(
+    ScratchProject::with_config(&format!(
         r#"[machines.{MACHINE}]
 hostname = "{hostname}"
 arch = "{arch}"
-os = {{ type = "linux", linux = "debian", debian = 13 }}
+os = {os}
 plan = "./{PLAN_NAME}"
-user = {{ name = "lusid-test-user", home = "/home/lusid-test-user", primary_group = "lusid-test-group" }}
+{keys}
 "#,
         arch = Arch::get(),
-    ));
+        os = this_os_toml(),
+    ))
+}
+
+/// A run reads the user its entry declares, as a check does, and not the
+/// user its worker runs as, whose home the harness sets beside the
+/// project.
+#[test]
+fn a_run_reads_the_user_its_entry_declares_and_not_the_one_its_worker_runs_as() {
+    let project = here(
+        r#"user = { name = "lusid-test-user", home = "/home/lusid-test-user", primary_group = "lusid-test-group" }"#,
+    );
     project.write_plan(
         r#"name: "scratch"
 version: "0.1.0"
@@ -415,11 +425,51 @@ setup: (params, system) =>
     let run = project.lusid(&["preview", MACHINE, "--json"]);
 
     assert_eq!(run.code, Some(0), "{run}");
-    // The worker's own home, which the harness sets beside the project.
+    assert!(run.stdout.contains("/home/lusid-test-user/made"), "{run}");
     let home = project.project_dir().with_file_name("home");
-    let made = home.join("made").display().to_string();
-    assert!(run.stdout.contains(&made), "{run}");
-    assert!(!run.stdout.contains("/home/lusid-test-user"), "{run}");
+    assert!(!run.stdout.contains(&home.display().to_string()), "{run}");
+}
+
+/// A check and a run of one entry read one thing: where the entry
+/// declares no user, the run's worker is handed none, reads none off its
+/// machine, and ends with the error the check gives.
+#[test]
+fn a_run_of_an_entry_with_no_user_whose_plan_reads_the_user_ends_with_a_mistake_at_the_read_as_its_check_does()
+ {
+    let project = here("");
+    project.write_plan(READS_THE_USER);
+
+    let checked = project.lusid(&["check", "--json"]);
+    assert_eq!(checked.code, Some(1), "{checked}");
+    let mistake = report(&checked)["machines"][0]["error"].take();
+    assert_eq!(mistake["kind"], "Plan", "{checked}");
+    assert_eq!(
+        mistake["span"]["start"],
+        json!({ "line": 9, "column": 27 }),
+        "{checked}"
+    );
+    let message = mistake["message"]
+        .as_str()
+        .expect("a mistake has a message");
+    assert!(
+        message.contains("reads `system.user`, and no user is declared for the machine"),
+        "{checked}"
+    );
+
+    for args in [
+        &["preview", MACHINE, "--json"][..],
+        &["apply", MACHINE, "--yes", "--json"][..],
+    ] {
+        let run = project.lusid(args);
+
+        assert_eq!(run.code, Some(1), "{args:?}: {run}");
+        let last = run.stdout.lines().last().expect("the stream has a line");
+        let ended: Value = serde_json::from_str(last).expect("a line of the stream is JSON");
+        assert_eq!(
+            ended["event"]["RunEnded"]["Failed"]["error"], mistake,
+            "{args:?}: {run}"
+        );
+    }
 }
 
 #[test]

@@ -18,13 +18,13 @@ Create `lusid.toml`:
 
 ```toml
 [machines.workstation]
-hostname = "dev"       # must match the output of `hostname` on the target
+hostname = "dev"       # this machine's, as `hostname` prints it
 arch = "x86-64"
 os = { type = "linux", linux = "debian", debian = 13 }
 plan = "./dev.lusid"
 ```
 
-Set `hostname` to whatever `hostname` prints on the box you'll apply to. This entry has no `remote`, so it is the machine lusid runs on: you name it by its id (`workstation` here), and lusid refuses it where its `hostname` is not this machine's. One `lusid.toml` can describe many machines.
+Set `hostname` to whatever `hostname` prints on this machine, and `os` to its OS. This entry has no `remote`, so it is the machine lusid runs on: you name it by its id (`workstation` here), and lusid refuses it where its `hostname` is not this machine's. A run ends before it probes anything where the `os` is not the machine's. A plan reads all of the entry's facts as [`system`](./reference/system.md). One `lusid.toml` can describe many machines.
 
 ## 3. Write the plan
 

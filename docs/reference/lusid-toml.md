@@ -45,10 +45,10 @@ vm = { cpu_count = 4, memory_size = 4294967296, graphics = true }
 
 | Key | Type | Required | What |
 | --- | --- | --- | --- |
-| `hostname` | string | yes | The target's `hostname`. The machine of an entry with no `remote` is reached only where this is the hostname of the machine lusid runs on. It never picks the machine: a command names it by its `<id>`. |
-| `arch` | string | yes | `"x86-64"` or `"aarch64"`. |
-| `os` | table | yes | See [`os`](#os) below. |
-| `user` | table | optional | The user a plan reads as `system.user` in a `lusid check`. See [`user`](#user) below. |
+| `hostname` | string | yes | The target's `hostname`, which a plan reads as `system.hostname`. The machine of an entry with no `remote` is reached only where this is the hostname of the machine lusid runs on. It never picks the machine: a command names it by its `<id>`. |
+| `arch` | string | yes | `"x86-64"` or `"aarch64"`. A plan reads it as `system.arch`. |
+| `os` | table | yes | The machine's OS, which a plan reads as `system.os`. A preview or an apply ends before any probe where it is not the OS of the machine its worker runs on. See [`os`](#os) below. |
+| `user` | table | optional | The user a plan reads as `system.user`. See [`user`](#user) below. |
 | `plan` | string (path) | yes | Path to the `.lusid` plan file, relative to `lusid.toml`. The file lies in the project, the directory that holds `lusid.toml`: see [below](#where-a-plan-file-lies). |
 | `params` | table | optional | Params forwarded to the plan's `setup` function. Schema validated against the plan's `params:`. |
 | `remote` | table | optional | SSH connection details. With one, the machine is reached over SSH: see [How a machine is reached](#how-a-machine-is-reached) and [`remote`](#remote). |
@@ -60,11 +60,11 @@ An entry says how `lusid preview <id>`, `lusid apply <id>`, `lusid ssh <id>` and
 
 | The entry | How its machine is reached |
 | --- | --- |
-| Has a `remote` | Over SSH, to `remote.host`, from any machine. The entry's `hostname` is not read, so the machine is reached the same way when the command is run on the machine itself. |
+| Has a `remote` | Over SSH, to `remote.host`, from any machine. The entry's `hostname` is not held against any machine's, so the machine is reached the same way when the command is run on the machine itself. |
 | Has no `remote` | It is the machine lusid runs on, and the worker runs there with no SSH. The entry's `hostname` must be that machine's: an entry of another hostname is refused, and nothing is reached. The refusal says to give the entry a `remote`, to use the machine's dev VM, or to set the entry's `hostname` to this machine's. |
 
 - `--dev` on either command rehearses in the machine's dev VM in place of the machine, for an entry of either kind. `vm` shapes that VM.
-- A machine that is applied on itself and from another machine is two entries with one `hostname` and one `plan`: one with a `remote`, and one with none. The two run as different users: the worker of the entry with a `remote` as root, and the other as whoever runs lusid. A plan that reads [`system.user`](./system.md) gives each entry a tree of its own.
+- A machine that is applied on itself and from another machine is two entries with one `hostname` and one `plan`: one with a `remote`, and one with none. The two run as different users: the worker of the entry with a `remote` as root, and the other as whoever runs lusid. A plan reads the [`system`](./system.md) each entry declares, so two entries that declare the same facts give one tree.
 - The [CLI reference](./cli.md#preview-machine-and-apply-machine) has the commands and their refusals.
 
 ### Where a plan file lies
@@ -102,7 +102,7 @@ Arch is rolling, so no version field.
 user = { name = "me", home = "/home/me", primary_group = "me" }
 ```
 
-The user a plan reads as [`system.user`](./system.md) where the machine is not reached, which is in [`lusid check`](./cli.md#check).
+The user a plan reads as [`system.user`](./system.md), in a [`lusid check`](./cli.md#check), a preview and an apply alike, by every way in.
 
 | Key | Type | What |
 | --- | --- | --- |
@@ -110,10 +110,10 @@ The user a plan reads as [`system.user`](./system.md) where the machine is not r
 | `home` | string (path) | The user's home, as `system.user.home`. |
 | `primary_group` | string | The user's primary group, as `system.user.primary_group`. |
 
-- All three are required, and nothing is filled in: a check reads no machine to find a home or a group from a name. A key that is none of the three is refused.
-- An entry with no `user` gives a plan no `system.user` in a check, and a plan that reads it has a mistake there. A plan that reads no user needs none declared.
+- All three are required, and nothing is filled in: no machine is read to find a home or a group from a name. A key that is none of the three is refused.
+- An entry with no `user` gives a plan no `system.user`, and a plan that reads it has a mistake at the read, in a check and in a run. A plan that reads no user needs none declared.
 - It is no login. [`remote.user`](#remote) is the user SSH connects as, and no plan reads that one.
-- A run does not read it: a worker gives a plan the user it runs as, which is whoever runs lusid for an entry with no `remote`, root for one reached over SSH, and the VM's user under `--dev`. Declare the user the plan is written for.
+- The worker reads it and does not act as it. An operation runs as the user the worker runs as: whoever runs lusid for an entry with no `remote`, root for one reached over SSH, and the VM's login under `--dev`. What an item makes with no owner named is that user's. Declare the user the plan is written for.
 
 ### `remote`
 

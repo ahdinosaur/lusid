@@ -290,9 +290,11 @@ What a plan may write for a `@resource/<id>` is data lusid holds: the catalog (`
 ### A check reads nothing off a machine
 `lusid check` says whether a plan is sound for a machine it does not reach, so nothing a plan reads may come from the machine `lusid` runs on.
 
-- What a plan is given as `system` is what the machine's entry declares: `declared_system` in `lusid/src/check.rs`, the entry's `hostname`, `arch`, `os` and `user`. Never call `System::get` on that road, and never fill a field from the environment.
+- What a plan is given as `system` is what the machine's entry declares: `declared_system` in `lusid/src/check.rs`, the entry's `hostname`, `arch`, `os` and `user`. Never fill a field from the machine or the environment.
 - An entry may declare no `user`, and then the system holds none (`System::user` is an `Option`). The plan is given no `system.user`, and a read of it is the plan error `EvalError::NoUser` at the read (`plan/src/eval.rs`). Nothing stands in: not the entry's `remote.user`, which is the SSH login, and not the user who runs the check.
-- A run still reads its `System` off the machine its worker runs on, user included.
+- A run reads the same `System`, by every way in: `Job::system` holds `declared_system` of the entry, and `Job::command` hands it to the worker as `--system` (`lusid/src/reach.rs`). The worker reads no fact off its machine in its place: a run handed no `--system` is refused by name in `lusid-apply/src/main.rs`, with no stream. So a check and a run of one entry read one thing, and a new way in fills `Job::system` the same way.
+- The worker holds one declared fact against its machine, the OS: a preview or an apply handed another OS than `/etc/os-release` gives ends as `ApplyError::OtherOs` before the plan is read, so before any probe (`run` in `lusid-apply/src/lib.rs`). A run that only parses reads nothing of its machine and holds nothing. The hostname is `lusid`'s own to hold, for an entry with no `remote` (`way_in`). The worker never holds it: an entry may stand for many machines made from one image.
+- The worker reads the declared user and never acts as it. Who an operation runs as is the worker's own user.
 - A check starts no worker. Keep it so: a worker would keep a record, and the tests in `lusid/tests/main/check.rs` hold that none is kept.
 - A plan reads to the same tree in a check and in a run only through `read_plan` (`lusid-apply/src/lib.rs`). A new step of reading a plan goes there, so that both take it.
 
@@ -389,7 +391,7 @@ The core asks for no operation that no approval covers: every road to `begin_pha
 - Run CLI:
   - `cargo run -p lusid -- --help`
 - Run apply binary (manual):
-  - `cargo run -p lusid-apply -- --root <root> --plan <path/to/plan.lusid> --log info --params '{"k":"v"}'`
+  - `cargo run -p lusid-apply -- --root <root> --plan <path/to/plan.lusid> --system '{"hostname":"<name>","arch":"x86-64","os":{"type":"linux","linux":"debian","debian":13}}' --log info --params '{"k":"v"}'`
 - Check a project's plans, with no machine reached:
   - `cargo run -p lusid -- --config <dir> check`
 - Run tests:

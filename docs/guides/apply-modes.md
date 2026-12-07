@@ -61,7 +61,7 @@ lusid --config ./lusid.toml apply my-server
 lusid --config ./lusid.toml ssh my-server     # interactive shell
 ```
 
-An entry with a `remote` is reached over SSH from every machine, the one it declares included: its `hostname` is not read.
+An entry with a `remote` is reached over SSH from every machine, the one it declares included: its `hostname` is not held against any machine's. A plan still reads it, as `system.hostname`.
 
 Once a run over SSH has started it goes to its end when the SSH session closes, as when lusid is killed. A connection that is cut with no word, as when a laptop sleeps, closes the session only once the server gives the connection up, and a run that has much to write waits until then. lusid says which run it left where it can, and [the reference](../reference/cli.md#a-run-goes-on-without-lusid) says how to come back to it or stop it. What lusid stages for the run on the machine, its secrets among it, the run removes itself at its end.
 

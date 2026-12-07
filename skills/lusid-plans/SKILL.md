@@ -22,7 +22,7 @@ What goes wrong with no page to read:
 - **Nothing secret goes into `params`**, a machine's in `lusid.toml` or an item's. A machine's reach the worker's command line, which every user of the machine can read, and an item's are in the run's record. A secret is a file under `secrets/`, placed by `@resource/secret`: [docs/guides/secrets.md](https://github.com/ahdinosaur/lusid/blob/main/docs/guides/secrets.md).
 - **A `linked` file or directory does not outlast a run that is staged.** A run in a dev VM or over SSH reads a copy of the project that it removes at its end. Use `sourced` there.
 - **A run's user turns on how the machine is reached.** The worker runs as root over SSH, as the VM's user in a rehearsal, and as whoever runs lusid on this machine. So a file, a directory, a secret or a command that only root can write takes `sudo: true`, or the rehearsal fails where the apply over SSH would not.
-- **A check reads `system.user` from the entry's `user`**, and a run from the user the worker runs as. A plan that reads it declares the user it is written for, which over SSH is root: [docs/reference/system.md](https://github.com/ahdinosaur/lusid/blob/main/docs/reference/system.md#in-a-check).
+- **A plan reads `system` from its machine's entry**, in a check and in a run alike: the `hostname`, `arch` and `os`, and the `user` where the entry declares one. A plan that reads `system.user` needs the entry to declare the user it is written for. The worker reads that user and does not act as it: [docs/reference/system.md](https://github.com/ahdinosaur/lusid/blob/main/docs/reference/system.md#where-it-comes-from).
 
 ## Take it to a machine
 

@@ -58,7 +58,7 @@ setup: (params, system) =>
       packages: ["curl", "git", "htop"]
 ```
 
-See the [examples](./examples/) for configs that use `params`, dependency ordering, and the `system` object (hostname, OS, current user).
+See the [examples](./examples/) for configs that use `params`, dependency ordering, and the `system` object (the hostname, OS and user the machine's entry declares).
 
 > ⓘ Use [`@resource/secret`](./secrets/README.md) for sensitive material.
 
@@ -78,7 +78,7 @@ lusid --config ./lusid.toml check my-server    # one machine's plan
 [mistake] my-laptop (plan): laptop.lusid:7:5: ...
 ```
 
-What a plan reads as `system` in a check is what the machine's entry declares: its `hostname`, `arch` and `os`. A plan that reads `system.user` needs the entry to declare a `user` too. Pass `--json` for one JSON object. See the [CLI reference](docs/reference/cli.md#check).
+What a plan reads as `system` is what the machine's entry declares, in a check and in a run alike: its `hostname`, `arch` and `os`. A plan that reads `system.user` needs the entry to declare a `user` too. Pass `--json` for one JSON object. See the [CLI reference](docs/reference/cli.md#check).
 
 ### Apply a plan
 

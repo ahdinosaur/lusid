@@ -38,7 +38,7 @@ A preview applies nothing, so a probe must write nothing a plan manages. One pro
 `lusid_apply::check` (`src/check.rs`) is steps 1 to 4 of the pipeline and nothing after: the plan loads, its params and the `host-path` sources of its items and their handlers validate, its items expand to atoms, atoms of one key agree, and the epochs order. [`lusid check`](../docs/reference/cli.md#check) calls it in its own process, for a machine it does not reach.
 
 - **It is no run.** It writes no stream, keeps no [record](#the-record) and probes nothing. The binary has no flag for it: `--parse-only` is the run that stops at the same place, on the machine, and keeps its record.
-- **The system is the caller's.** A run reads its `System` off the machine it runs on. A check is handed one. It reads no fact about this machine, and no part of its environment: only the files the plan names, which are the project's, and a `host-path` source wherever its path leads. A system with no user gives the plan no `system.user`, and a read of it is a plan error at the read.
+- **The system is the caller's.** A check is handed one, as a run is ([`--system`](#cli)). It reads no fact about this machine, and no part of its environment: only the files the plan names, which are the project's, and a `host-path` source wherever its path leads. A system with no user gives the plan no `system.user`, and a read of it is a plan error at the read.
 - **No secret is read.** A file sourced from under the secrets directory is marked as one, as in a run.
 - **What it returns.** For a sound plan, how many atoms it reads to and in how many epochs. For a mistake, the error as a failed run's final event holds it, a plan error with its file's name and its place, and a `host-path` or a resource-prepare error with the name of the file that writes the source and its place there: the same mapping, `error_ending` in `src/lib.rs`.
 - **One road.** A run and a check read a plan through one function, `read_plan` in `src/lib.rs`. A run hands it `emit`, so each event of the plan goes on the stream, and a check drops them.
@@ -342,13 +342,13 @@ A record is not synced to the disk as it is written.
 ## CLI
 
 ```
-lusid-apply --root <path> --plan <path.lusid> [--params '{"k":"v"}'] [--log info]
+lusid-apply --root <path> --plan <path.lusid> --system '<json>' [--params '{"k":"v"}'] [--log info]
              [--carry-on] [--staged <name>] [--yes | --answers] [--select <name>]...
-lusid-apply --root <path> --plan <path.lusid> [--params '{"k":"v"}'] [--log info]
+lusid-apply --root <path> --plan <path.lusid> --system '<json>' [--params '{"k":"v"}'] [--log info]
              [--carry-on] [--staged <name>] --parse-only
-lusid-apply --root <path> --plan <path.lusid> [--params '{"k":"v"}'] [--log info]
+lusid-apply --root <path> --plan <path.lusid> --system '<json>' [--params '{"k":"v"}'] [--log info]
              [--carry-on] [--staged <name>] --preview [--select <name>]...
-lusid-apply --root <path> --plan <path.lusid> [--params '{"k":"v"}'] [--log info]
+lusid-apply --root <path> --plan <path.lusid> --system '<json>' [--params '{"k":"v"}'] [--log info]
              [--carry-on] [--staged <name>] --change-set <file> [--change-set-name <name>]
              [--answers]
 lusid-apply [--log info] --list-runs
@@ -359,6 +359,18 @@ lusid-apply [--log info] --hold-staged <name>
 ```
 
 An apply asks before each epoch that has something to do, and `--yes` answers each ask itself. `--parse-only` stops once the plan is a tree of atoms in epochs, and probes nothing. `--preview` probes every atom and changes nothing, and is refused beside either of the other two. `--change-set` applies exactly the change set a preview gave, and is refused beside each of the other three. It asks nothing, but for a change the preview could not know. `--answers` says that whoever started the worker answers on its stdin, and is refused beside each flag of a run that asks nothing: see [Who answers an ask](#who-answers-an-ask). `--select` has an apply or a preview cover a part of the plan, and is refused beside `--parse-only` and `--change-set`.
+
+`--system` is what the plan reads as `system`: the facts the machine's entry in `lusid.toml` declares, as one JSON object, which `lusid` hands the worker by every way in.
+
+```
+--system '{"hostname":"web-a","arch":"x86-64","os":{"type":"linux","linux":"debian","debian":13},"user":{"name":"deploy","home":"/srv/deploy","primary_group":"www-data"}}'
+```
+
+- **Every run takes it.** A worker started to read a plan with none is refused by name, with exit 2 and no stream: it reads no fact off its machine in its place. A read of the records, `--hold-staged` among them, reads no plan and takes none.
+- **`user` may be left out.** The plan is then given no `system.user`, and a read of it is a plan error at the read. A key that is none of the four is refused.
+- **The OS is held against the machine.** An apply or a preview reads the machine's OS from `/etc/os-release` before it reads the plan, and one handed another ends as failed with the kind `Environment` and exit 2, by a message that names both: nothing is probed. `--parse-only` probes nothing and holds the OS against nothing.
+- **The hostname is held against nothing.** An entry may stand for many machines made from one image. `lusid` holds it against its own machine for an entry with no `remote`, before any worker starts.
+- **The user is read, never acted as.** An operation runs as the user the worker runs as.
 
 `--carry-on` has any run go to its end when stdout stops taking its lines: see [A run outlives its watcher](#a-run-outlives-its-watcher). `--staged` gives the name of the directory that was staged for the run alone, which the run removes at its end: see [What was staged for a run](#what-was-staged-for-a-run). A name that is not one part of a path, or that no directory of the stage beside the worker stands under, is refused, with exit 2 and no stream.
 

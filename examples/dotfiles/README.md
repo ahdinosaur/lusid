@@ -24,13 +24,13 @@ targets - no re-apply needed.
 
 ## Running
 
-First set `hostname` in `lusid.toml` to your machine's own. The entry has no `remote`, so lusid refuses it where its `hostname` is not this machine's.
+First set `hostname`, `os` and `user` in `lusid.toml` to your machine's own and your own. The entry has no `remote`, so lusid refuses it where its `hostname` is not this machine's, and a run ends before it probes anything where its `os` is not.
 
 ```sh
 lusid --config examples/dotfiles/lusid.toml apply localhost
 ```
 
-The plan reads `system.user.home` (the `$HOME` of whoever runs apply), so the symlinks always land under the invoking user's home - no config edits needed.
+The plan reads `system.user.home`, the home of the `user` the entry declares, so the symlinks land under that home. Nothing reads `$HOME`.
 
 To ask whether the plan is sound without applying it:
 
@@ -38,7 +38,7 @@ To ask whether the plan is sound without applying it:
 lusid --config examples/dotfiles/lusid.toml check
 ```
 
-A check reaches no machine, so it reads the plan with the `user` that `lusid.toml` declares, and not with whoever runs it. An apply does not read that `user`.
+A check reads the plan with the `user` that `lusid.toml` declares, and not with whoever runs it, as an apply does.
 
 Back up any existing `~/.zshrc` or `~/.config/helix/` first - `linked` atomically replaces files and stale symlinks at `path`.
 

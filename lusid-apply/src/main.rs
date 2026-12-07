@@ -15,7 +15,10 @@
 //!   and on a `--select` name that names no atom of
 //!   the plan, as on a command line that does not read. A `--plan` that
 //!   lies outside the project at `--root` is such a command line, and
-//!   writes no stream.
+//!   writes no stream. So is a run with no `--system`: the worker reads
+//!   no fact off its machine in its place. A run whose `--system` declares
+//!   another OS than the machine's exits `2` too, by its final event,
+//!   before any probe.
 //! - `3` where the change set of `--change-set` was not applied in full:
 //!   it was refused before any probe, or the run stopped at an epoch that
 //!   is not as it approved: the machine or the plan has changed since the
@@ -92,12 +95,14 @@ use lusid_apply::{
     own_session, plan_in_project, read_records,
 };
 use lusid_apply_stdio::RunName;
+use lusid_system::System;
 
 /// Every argument that says something of a plan or of a run of one, which
 /// a read of the records takes none of.
-const OF_A_RUN: [&str; 15] = [
+const OF_A_RUN: [&str; 16] = [
     "root_path",
     "plan_path",
+    "system",
     "params_json",
     "identity_path",
     "secrets_dir",
@@ -130,6 +135,21 @@ struct Cli {
     /// does not.
     #[arg(long = "plan", required_unless_present_any = ["list_runs", "show_run", "cancel_run", "hold_staged"])]
     plan_path: Option<PathBuf>,
+
+    /// What the plan reads as `system`, as JSON: what the machine's entry
+    /// in `lusid.toml` declares, its `hostname`, `arch` and `os`, and its
+    /// `user` where it declares one, as
+    /// `{"hostname":"web","arch":"x86-64","os":{"type":"linux","linux":"debian","debian":13}}`.
+    /// With no `user` the plan is given no `system.user`, and a read of it
+    /// is a mistake at the read.
+    ///
+    /// Every run takes it, and a read of the records does not. A run with
+    /// none is refused: no fact is read off this machine in its place. A
+    /// run that probes is refused where `os` is not this machine's. The
+    /// hostname is held against nothing, and the user is only read: an
+    /// operation runs as the user this worker runs as.
+    #[arg(long = "system", value_name = "JSON", value_parser = parse_system)]
+    system: Option<System>,
 
     /// Parameters as a JSON string (top-level object).
     ///
@@ -437,6 +457,11 @@ async fn main() {
     }
 }
 
+/// Read the value of `--system`: the JSON of a [`System`].
+fn parse_system(json: &str) -> Result<System, String> {
+    serde_json::from_str(json).map_err(|error| format!("it does not read as a system: {error}"))
+}
+
 /// Make the run's directory `name` and hold it until stdin ends, then let
 /// it go, and return the code the worker exits with: `2` where the
 /// directory could not be made, with nothing on stdout.
@@ -475,6 +500,17 @@ fn hold_staged(name: &str) -> i32 {
 async fn run(cli: Cli) -> i32 {
     let (Some(root_path), Some(plan_path)) = (cli.root_path, cli.plan_path) else {
         error!("--root and --plan are not given, and every run takes both");
+        return 2;
+    };
+
+    // A plan reads what the machine's entry declares. Read off this
+    // machine in its place, one entry would read as another user by
+    // another way in, with no word of it.
+    let Some(system) = cli.system else {
+        error!(
+            "--system is not given, and every run takes it: a plan reads what its machine's \
+             entry declares, and nothing is read off this machine in its place"
+        );
         return 2;
     };
 
@@ -521,6 +557,7 @@ async fn run(cli: Cli) -> i32 {
         secrets_dir: cli.secrets_dir,
         project_secrets_dir: cli.project_secrets_dir,
         guest_mode: cli.guest_mode,
+        system,
         mode: if cli.parse_only {
             Mode::ParseOnly
         } else if cli.preview {

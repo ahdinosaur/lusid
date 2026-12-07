@@ -36,7 +36,7 @@ lusid is a Cargo workspace. The crates split by responsibility:
 | [`vm`](../vm/) | Local QEMU VMs for `--dev`. |
 | [`ssh`](../ssh/) | Async SSH client (russh-based) for runs in a dev VM and over SSH. |
 | [`machine`](../machine/) | Declarative target-machine description. |
-| [`system`](../system/) | Runtime host detection (hostname, arch, OS, user). |
+| [`system`](../system/) | What a plan reads of a machine (hostname, arch, OS, user), as its entry declares it. |
 
 ### Plumbing
 

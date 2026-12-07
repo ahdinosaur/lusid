@@ -60,7 +60,7 @@ lusid --config ./lusid.toml check --json
 - With no machine named, the plan of every machine in `lusid.toml` is checked, in the order of their ids. With one, by its id, that machine's plan alone. An id that `lusid.toml` does not hold is refused by its name.
 - A plan is read on the machine lusid runs on, as far as a parse goes: it loads, its params and its `host-path` sources validate, its items expand to atoms, atoms of one key agree, and the epochs order. Nothing is probed.
 - No machine is reached and no worker is started, whatever the entry holds: no SSH connection, no VM, and nothing staged. So a check keeps no [record](#the-record-of-a-run).
-- What a plan reads as [`system`](./system.md#in-a-check) is what the machine's entry declares: its `hostname`, its `arch`, its `os`, and its [`user`](./lusid-toml.md#user) where it declares one. Nothing is read off the machine lusid runs on. A plan that reads `system.user` for an entry that declares no `user` has a mistake, at the read.
+- What a plan reads as [`system`](./system.md#where-it-comes-from) is what the machine's entry declares, as in a run: its `hostname`, its `arch`, its `os`, and its [`user`](./lusid-toml.md#user) where it declares one. Nothing is read off the machine lusid runs on. A plan that reads `system.user` for an entry that declares no `user` has a mistake, at the read.
 - A `host-path` source is a file on the machine lusid runs on, so one that is not there yet, as a program still to be built, is a mistake.
 - No secret is decrypted, so `--identity` is not read. Nor is any directory of lusid's own: a check runs with no home set.
 - A project that declares no machine is refused, since a check of it would read no plan.
@@ -123,18 +123,17 @@ With `--json`, stdout is one JSON object on one line, and nothing else:
 
 `check` exits `0` where every plan it checked is sound, and `1` where one has a mistake, with the machines named on stderr. It exits `1` with nothing on stdout where it checked nothing: a config that does not load, a machine `lusid.toml` does not hold, a project that declares no machine.
 
-A check reads the project where it is. A run in a dev VM or over SSH reads a copy of it that lusid stages on the machine, and what the copy holds is read off the plan as a check reads it: the plan file's directory, and every nested plan and `host-path` source of the project outside that directory, each at its place in the project. A file the plan reads through a symlink is copied too, at the place the plan's text gives it, the symlink's own name in it: a nested plan or a source below a symlinked directory, and a plan file or a source that is itself a symlink. So such a run finds the files a check found, a relative `host-path` among the machine's `params` included, but for three things that are sound in a check and missing in that run:
+A check reads the project where it is. A run in a dev VM or over SSH reads a copy of it that lusid stages on the machine, and what the copy holds is read off the plan as a check reads it: the plan file's directory, and every nested plan and `host-path` source of the project outside that directory, each at its place in the project. A file the plan reads through a symlink is copied too, at the place the plan's text gives it, the symlink's own name in it: a nested plan or a source below a symlinked directory, and a plan file or a source that is itself a symlink. So such a run finds the files a check found, a relative `host-path` among the machine's `params` included, but for two things that are sound in a check and missing in that run:
 
 - A `host-path` source outside the project. The staged project has no place for it.
 - A symlink inside a directory source that no path of the plan goes through. The copy of a directory leaves out every symlink in it, where a run on this machine copies the symlink itself. Where the plan names a source below such a symlink too, the copy of the directory holds that source alone at the symlink's place.
-- A file the plan reads only on the machine. The copy is worked out for the `system` the machine's entry declares, and the run reads its `system` off the machine. Where the plan picks a nested plan or a source by a fact the two differ on, the run asks for a file that was not staged.
 
 A `host-path` source under the secrets directory is staged as any other source of the project is, and its file is marked as a secret there as it is on this machine: its content is on the stream, and so in the record, as its length and its hash alone. The secrets the run decrypts are staged beside the staged project, so the run is told where that project holds the secrets directory. Where the secrets directory lies outside the project, a source under it is a source outside the project, and is not staged. A secrets directory whose path holds a `..` after a symlink, as `--secrets-dir` or `LUSID_SECRETS_DIR` gives it, starts no such run: lusid ends with an error that names the path, before it stages anything on the machine.
 
 What becomes of a plan a check calls a mistake goes by the mistake:
 
 - **A `..` that follows a symlink starts no run.** The copy holds no symlink, so the run would take the `..` out by the text and read another file than the path names here. lusid ends before it reaches the machine or brings up a dev VM, with the error a check gives, on stderr: the plan file, the place and the symlink's name. It exits `1`, and nothing is on stdout, under `--json` too. That holds for a `module` and for a `host-path`, in the machine's plan file and in a nested plan. The MCP tool [`plan_rehearse`](#plan_rehearse) brings its dev VM up first, and then ends with the same error and takes no step in the VM.
-- **Any other mistake stops no run.** A plan may read on its machine where it does not read here, as one that reads `system.user` for an entry that declares no user. Its plan file's directory alone is staged, and its run reads the plan on the machine and says what it finds there.
+- **Any other mistake stops no run before its worker starts.** Its plan file's directory alone is staged, and its run reads the plan on the machine and says what it finds there. The run reads the `system` a check reads, so a mistake that rests on the plan and the entry alone, as a read of `system.user` for an entry that declares no user, ends the run as it ends the check.
 - **A `..` that follows a symlink, after another mistake.** A read stops at its first mistake, so where that is a mistake of another kind, nothing has read the paths after it. Should the plan then read on the machine, the run reads those paths by their text, in a copy of the plan file's directory with every symlink left out: a `..` that follows a symlink here is taken out with the part before it, and a file reached through a symlink is not there. A plan that a check calls sound has no such path.
 
 ## `preview <machine>` and `apply <machine>`
@@ -161,7 +160,13 @@ How the machine is reached is read from its entry, so the command is the same fo
   machine "my-server" is not this machine: its entry has no `remote`, so lusid takes it to be the machine lusid runs on, but its hostname is my-server and this machine's is laptop. Give its entry a `remote` to reach it from here, use its dev VM in its place, or set its `hostname` to laptop if it is this machine
   ```
 
-- An entry with a `remote` is reached over SSH from every machine, the one it declares included: its `hostname` is not read. So one entry is reached one way, wherever the command is run.
+- An entry with a `remote` is reached over SSH from every machine, the one it declares included: its `hostname` is held against no machine's. So one entry is reached one way, wherever the command is run.
+- The plan reads what the entry declares as its [`system`](./system.md), by every way in, as a [`check`](#check) does. The entry's `os` is held against the machine: where the machine the worker runs on has another OS, the run ends before any probe, as failed with the kind `Environment`, and lusid exits `2`. The final line names both:
+
+  ```
+  run failed (environment): this machine's OS is linux-arch, and its entry declares linux-debian-13: the plan is read for the declared OS, so nothing was probed. Set the entry's `os` to this machine's, or run the plan on the machine it declares
+  ```
+
 - An id that `lusid.toml` does not hold is refused by its name, before a `--change-set` file is read or any machine is reached, and lusid exits `1`.
 
 | Flag | On | What |

@@ -459,6 +459,11 @@ pub enum AppError {
     #[error("failed to convert params toml to json: {0}")]
     ParamsTomlToJson(#[from] serde_json::Error),
 
+    /// The facts a machine's entry declares could not be written as the
+    /// JSON its worker is handed as `--system`.
+    #[error("failed to write the machine's declared facts as json: {0}")]
+    SystemToJson(#[source] serde_json::Error),
+
     #[error(transparent)]
     Tui(#[from] TuiError),
 
@@ -1553,7 +1558,11 @@ async fn run_local<Out>(
 where
     Out: PassedTo,
 {
-    let MachineConfig { plan, params, .. } = config.get_machine(&machine_id)?;
+    let MachineConfig {
+        plan,
+        machine,
+        params,
+    } = config.get_machine(&machine_id)?;
     let job = Job {
         root: config.root(),
         plan,
@@ -1562,6 +1571,7 @@ where
         beside: Vec::new(),
         secrets_place: None,
         log: &config.log,
+        system: check::declared_system(&machine),
         params: params.as_ref(),
         mode,
     };
@@ -2205,6 +2215,7 @@ where
         beside,
         secrets_place,
         log: &config.log,
+        system: check::declared_system(&machine),
         params: params.as_ref(),
         mode,
     };
@@ -2927,7 +2938,11 @@ where
     let entry = config.get_machine(&machine_id)?;
     let secrets_place = stage::secrets_place(root, &secrets_dir, &mode)?;
     let beside = stage::read_beside(root, &entry, &secrets_dir, &mode).await?;
-    let MachineConfig { plan, params, .. } = entry;
+    let MachineConfig {
+        plan,
+        machine,
+        params,
+    } = entry;
     let DevVm {
         session,
         user,
@@ -2942,6 +2957,7 @@ where
         beside,
         secrets_place,
         log: &config.log,
+        system: check::declared_system(&machine),
         params: params.as_ref(),
         mode,
     };
@@ -3549,6 +3565,7 @@ mod tests {
             beside: Vec::new(),
             secrets_place: None,
             log: "info",
+            system: check::declared_system(&web_entry(None).machine),
             params: None,
             mode: Mode::Apply {
                 approval: Approval::Yes {
@@ -3886,6 +3903,10 @@ mod tests {
     /// The directory the dev way stages for a run of the start `t`.
     const DEV_RUN: &str = "/home/debian/stage/runs/t";
 
+    /// The words every way in tells a worker what its plan reads as
+    /// `system` by: what the entry of [`web_entry`] declares.
+    const SYSTEM: &str = r#"--system '{"hostname":"web-a","arch":"x86-64","os":{"type":"linux","linux":"debian","debian":13}}'"#;
+
     /// The step the remote way has the directory of its run made and held
     /// by, as the SSH user and with no `sudo`, which fails where the name
     /// is taken: the worker's file is told the directory's one name.
@@ -3971,7 +3992,7 @@ mod tests {
                 format!("put the directory /project/plans at {REMOTE_RUN}/project/plans"),
                 format!("put {json:?} at {REMOTE_RUN}/change-set.json, mode 600"),
                 format!(
-                    r#"start sudo -n /var/lib/lusid/lusid-apply --root {REMOTE_RUN}/project --plan {REMOTE_RUN}/project/plans/web.lusid --log info --guest-mode --identity /etc/ssh/ssh_host_ed25519_key --secrets-dir {REMOTE_RUN}/secrets --change-set {REMOTE_RUN}/change-set.json --change-set-name preview.jsonl --params '{{"greeting":"it'\''s on"}}' --staged t --carry-on"#
+                    r#"start sudo -n /var/lib/lusid/lusid-apply --root {REMOTE_RUN}/project --plan {REMOTE_RUN}/project/plans/web.lusid --log info {SYSTEM} --guest-mode --identity /etc/ssh/ssh_host_ed25519_key --secrets-dir {REMOTE_RUN}/secrets --change-set {REMOTE_RUN}/change-set.json --change-set-name preview.jsonl --params '{{"greeting":"it'\''s on"}}' --staged t --carry-on"#
                 ),
                 "the worker ended".to_owned(),
                 "close".to_owned(),
@@ -4002,7 +4023,7 @@ mod tests {
                 format!("put the directory /project/plans at {REMOTE_RUN}/project/plans"),
                 format!(
                     "start /var/lib/lusid/lusid-apply --root {REMOTE_RUN}/project \
-                     --plan {REMOTE_RUN}/project/plans/web.lusid --log info --parse-only \
+                     --plan {REMOTE_RUN}/project/plans/web.lusid --log info {SYSTEM} --parse-only \
                      --staged t --carry-on"
                 ),
                 "the worker ended".to_owned(),
@@ -4036,7 +4057,7 @@ mod tests {
                 format!(r#"put "sealed" at {DEV_RUN}/secrets/api_token.age"#),
                 format!(
                     "start /home/debian/lusid-apply --root {DEV_RUN}/project \
-                     --plan {DEV_RUN}/project/plans/web.lusid --log info --guest-mode \
+                     --plan {DEV_RUN}/project/plans/web.lusid --log info {SYSTEM} --guest-mode \
                      --identity {DEV_RUN}/identity --secrets-dir {DEV_RUN}/secrets --yes \
                      --staged t --carry-on"
                 ),
@@ -4540,10 +4561,10 @@ setup: (params, system) =>
         assert_eq!(file, "plans/inner/call.lusid");
     }
 
-    /// A plan may read on its machine where it does not read here: the
-    /// entry declares no user, so a plan that reads `system.user` is a
-    /// mistake in a check, and none for a worker that reads its machine's
-    /// user. So such a mistake stops no run.
+    /// Only a `..` that follows a symlink stops a run before it is staged.
+    /// Any other mistake a check finds is the worker's to say, which reads
+    /// the same plan with the same `system` and ends with it: here a read
+    /// of `system.user` where the entry declares no user.
     #[tokio::test]
     async fn a_plan_a_check_calls_a_mistake_for_another_cause_is_still_staged_and_started() {
         let web = r#"name: "web"
@@ -4673,7 +4694,10 @@ setup: (params, system) =>
             .unwrap();
         assert_eq!(
             local.shell_line(),
-            "lusid-apply --root /project --plan /project/plans/web.lusid --log info --preview"
+            format!(
+                "lusid-apply --root /project --plan /project/plans/web.lusid --log info {SYSTEM} \
+                 --preview"
+            )
         );
 
         // A preview's stream: the change set, on the line before the final
@@ -4690,7 +4714,7 @@ setup: (params, system) =>
                 "preview web --dev",
                 format!(
                     "start /home/debian/lusid-apply --root {DEV_RUN}/project \
-                     --plan {DEV_RUN}/project/plans/web.lusid --log info --preview \
+                     --plan {DEV_RUN}/project/plans/web.lusid --log info {SYSTEM} --preview \
                      --staged t --carry-on"
                 ),
             ),
@@ -4698,7 +4722,7 @@ setup: (params, system) =>
                 "preview web",
                 format!(
                     "start /var/lib/lusid/lusid-apply --root {REMOTE_RUN}/project \
-                     --plan {REMOTE_RUN}/project/plans/web.lusid --log info --preview \
+                     --plan {REMOTE_RUN}/project/plans/web.lusid --log info {SYSTEM} --preview \
                      --staged t --carry-on"
                 ),
             ),
@@ -4785,6 +4809,104 @@ setup: (params, system) =>
         }
     }
 
+    /// One entry's plan reads one `system` wherever its worker runs: each
+    /// way in hands the worker the same word, what the entry declares,
+    /// and the plan read with what each line hands gives what a check of
+    /// the entry gives. The plan sources a file named for every fact, so
+    /// what it reads says what it was handed.
+    #[tokio::test]
+    async fn one_plan_read_through_the_local_the_dev_and_the_remote_way_s_worker_line_for_one_entry_gives_one_tree()
+     {
+        let web = r#"name: "web"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/file"
+    id: "facts"
+    params:
+      state: "sourced"
+      source: "./" + system.hostname + "." + system.arch + "." + system.os.linux + "." + system.user.name + "." + system.user.primary_group
+      path: system.user.home + "/facts"
+"#;
+        let facts = "plans/web-a.x86-64.debian.deploy.www-data";
+        let project = scratch_project(&[("plans/web.lusid", web), (facts, "facts\n")]);
+        let project = project.path();
+        let mut entry = web_entry(None);
+        entry.machine.user = Some(lusid_system::User {
+            name: "deploy".to_owned(),
+            home: PathBuf::from("/srv/deploy"),
+            primary_group: "www-data".to_owned(),
+        });
+        let secrets_dir = project.join("secrets");
+        let job = || Job {
+            root: project,
+            system: check::declared_system(&entry.machine),
+            mode: Mode::Parse,
+            ..job()
+        };
+
+        // The local way hands `Job::command` the project where it is.
+        let local = job()
+            .command(
+                "lusid-apply",
+                &project.to_string_lossy(),
+                Vec::new(),
+                None,
+                None,
+            )
+            .unwrap()
+            .shell_line();
+        let started = |steps: Vec<String>| {
+            let mut started = steps.into_iter().filter(|step| step.starts_with("start "));
+            started.next().expect("the way started its worker")
+        };
+        let session = clean_session(Some(0));
+        let steps = session.steps();
+        parse_in_the_dev_vm(config_of(project, entry.clone()), session)
+            .await
+            .expect("the run in the dev VM went on");
+        let dev = started(steps.taken());
+        let session = clean_session(Some(0));
+        let steps = session.steps();
+        let remote = remote_as("root");
+        run_within_budget(remote_way(session, job(), &remote, Vec::new()), "parse web")
+            .await
+            .expect("the run over SSH went on");
+        let remote = started(steps.taken());
+
+        // What a worker started by `line` reads the plan to, with the
+        // `system` the line hands it.
+        let read_as = async |line: &str| {
+            let words = shell_words::split(line).expect("the line splits into words");
+            let at = words.iter().position(|word| word == "--system");
+            let at = at.unwrap_or_else(|| panic!("--system is in {line:?}"));
+            let system: lusid_system::System =
+                serde_json::from_str(&words[at + 1]).expect("the word is a system");
+            let options = || lusid_apply::CheckOptions {
+                system: system.clone(),
+                ..check::check_options(project, &entry, &secrets_dir).unwrap()
+            };
+            let sound = lusid_apply::check(options())
+                .await
+                .expect("the plan is sound");
+            let reads = lusid_apply::reads(options())
+                .await
+                .expect("the plan is sound");
+            (words[at + 1].clone(), sound, reads)
+        };
+        let by_local = read_as(&local).await;
+        assert_eq!(read_as(&dev).await, by_local, "the dev way: {dev}");
+        assert_eq!(read_as(&remote).await, by_local, "the remote way: {remote}");
+
+        // And it is the entry's declared facts that were read, user
+        // included, which is what a check of the entry reads.
+        let (_, _, reads) = by_local;
+        let sources: Vec<&Path> = reads.sources.iter().map(|source| source.path()).collect();
+        assert_eq!(sources, [project.join(facts)]);
+        let checked = check::check_options(project, &entry, &secrets_dir).unwrap();
+        assert_eq!(lusid_apply::reads(checked).await.as_ref(), Ok(&reads));
+    }
+
     #[test]
     fn a_job_s_mode_is_the_worker_s_flag_and_the_run_s_verb() {
         // The mode, then the worker's arguments after its log level, then
@@ -4821,7 +4943,7 @@ setup: (params, system) =>
             assert_eq!(
                 command.shell_line(),
                 format!(
-                    "lusid-apply --root /project --plan /project/plans/web.lusid --log info{flag}"
+                    "lusid-apply --root /project --plan /project/plans/web.lusid --log info {SYSTEM}{flag}"
                 ),
                 "{:?}",
                 job.mode
@@ -5594,7 +5716,7 @@ setup: (params, system) =>
             assert_eq!(
                 command.shell_line(),
                 format!(
-                    "lusid-apply --root /project --plan /project/plans/web.lusid --log info{flags}"
+                    "lusid-apply --root /project --plan /project/plans/web.lusid --log info {SYSTEM}{flags}"
                 ),
                 "answers: {answers}"
             );
@@ -5626,7 +5748,7 @@ setup: (params, system) =>
             assert_eq!(
                 command.shell_line(),
                 format!(
-                    "lusid-apply --root /project --plan /project/plans/web.lusid --log info{flag} \
+                    "lusid-apply --root /project --plan /project/plans/web.lusid --log info {SYSTEM}{flag} \
                      --select web/nginx --select 'file:/etc/my motd'"
                 ),
                 "{:?}",
@@ -5677,8 +5799,10 @@ setup: (params, system) =>
             .unwrap();
         assert_eq!(
             local.shell_line(),
-            "lusid-apply --root /project --plan /project/plans/web.lusid --log info \
-             --change-set /cache/7.change-set.json --change-set-name preview.jsonl"
+            format!(
+                "lusid-apply --root /project --plan /project/plans/web.lusid --log info {SYSTEM} \
+                 --change-set /cache/7.change-set.json --change-set-name preview.jsonl"
+            )
         );
 
         // The dev way puts the same file in the VM, for its user alone,
@@ -5702,7 +5826,7 @@ setup: (params, system) =>
                 format!("put {json:?} at {DEV_RUN}/change-set.json, mode 600"),
                 format!(
                     "start /home/debian/lusid-apply --root {DEV_RUN}/project \
-                     --plan {DEV_RUN}/project/plans/web.lusid --log info \
+                     --plan {DEV_RUN}/project/plans/web.lusid --log info {SYSTEM} \
                      --change-set {DEV_RUN}/change-set.json --change-set-name preview.jsonl \
                      --staged t --carry-on"
                 ),
@@ -5740,7 +5864,7 @@ setup: (params, system) =>
                 format!("put {json:?} at {REMOTE_RUN}/change-set.json, mode 600"),
                 format!(
                     "start /var/lib/lusid/lusid-apply --root {REMOTE_RUN}/project \
-                     --plan {REMOTE_RUN}/project/plans/web.lusid --log info \
+                     --plan {REMOTE_RUN}/project/plans/web.lusid --log info {SYSTEM} \
                      --change-set {REMOTE_RUN}/change-set.json --change-set-name preview.jsonl \
                      --staged t --carry-on"
                 ),
@@ -5789,7 +5913,7 @@ setup: (params, system) =>
                 format!("put the directory /my project at {DEV_RUN}/project"),
                 format!(
                     "start /home/debian/lusid-apply --root {DEV_RUN}/project \
-                     --plan '{DEV_RUN}/project/web plan.lusid' --log info --yes \
+                     --plan '{DEV_RUN}/project/web plan.lusid' --log info {SYSTEM} --yes \
                      --staged t --carry-on"
                 ),
                 "the worker ended".to_owned(),

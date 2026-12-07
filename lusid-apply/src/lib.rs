@@ -67,7 +67,7 @@ use lusid_resource::{
 };
 use lusid_secrets::{LoadError, Redactor, Secrets};
 use lusid_store::Store;
-use lusid_system::{GetSystemError, System};
+use lusid_system::{GetOsError, Os, System};
 use lusid_tree::{FlatTree, FlatTreeNode, Tree};
 use rimu::{SourceId, Span};
 use rimu_interop::{ToRimuError, to_rimu};
@@ -140,6 +140,13 @@ pub struct ApplyOptions {
     pub secrets_dir: Option<PathBuf>,
     pub project_secrets_dir: Option<PathBuf>,
     pub guest_mode: bool,
+    /// What the plan reads as `system`: what the machine's entry in
+    /// `lusid.toml` declares, which whoever starts the run hands it.
+    /// Nothing of it is read off this machine. A run that probes holds
+    /// its OS against this machine's, and is refused where they differ
+    /// ([`ApplyError::OtherOs`]). The hostname is held against nothing:
+    /// an entry may stand for many machines made from one image.
+    pub system: System,
     /// Whether the run applies, previews or only parses.
     pub mode: Mode,
     /// Whether the run goes to its end when stdout stops taking its lines:
@@ -375,8 +382,21 @@ pub enum ApplyError {
     #[error(transparent)]
     Context(#[from] ContextError),
 
-    #[error("failed to get system: {0}")]
-    GetSystem(#[from] GetSystemError),
+    /// This machine's OS could not be read from `/etc/os-release`, or is
+    /// a distro lusid does not know, so the declared OS is held against
+    /// nothing and the run goes no further.
+    #[error("failed to read this machine's OS, which the declared one is held against: {0}")]
+    GetOs(#[from] GetOsError),
+
+    /// The machine's entry declares another OS than the machine has. The
+    /// plan was read for the declared one, so nothing of it is probed
+    /// here.
+    #[error(
+        "this machine's OS is {machine}, and its entry declares {declared}: the plan is read \
+         for the declared OS, so nothing was probed. Set the entry's `os` to this machine's, \
+         or run the plan on the machine it declares"
+    )]
+    OtherOs { declared: Os, machine: Os },
 
     #[error("failed to parse JSON parameters: {0}")]
     JsonParameters(#[source] serde_json::Error),
@@ -991,7 +1011,8 @@ fn error_ending(
             RunErrorKind::ApplyInFlight { run: run.clone() }
         }
         ApplyError::Context(_)
-        | ApplyError::GetSystem(_)
+        | ApplyError::GetOs(_)
+        | ApplyError::OtherOs { .. }
         | ApplyError::JsonParameters(_)
         | ApplyError::SecretsDir(_)
         | ApplyError::RimuParameters(_)
@@ -1214,11 +1235,26 @@ async fn run(
         secrets_dir,
         project_secrets_dir,
         guest_mode,
+        system,
         mode,
         carry_on: _,
         answers,
         hold: _,
     } = options;
+
+    // Before anything of the plan is read: a plan read for another OS
+    // than this machine's is probed nowhere. A run that only parses
+    // probes nothing: like a check, it reads nothing of this machine, so
+    // it holds the declared OS against none.
+    if !matches!(mode, Mode::ParseOnly) {
+        let machine = Os::get().await?;
+        if machine != system.os {
+            return Err(ApplyError::OtherOs {
+                declared: system.os,
+                machine,
+            });
+        }
+    }
 
     // Who this run hears from: whoever answers its asks, and whoever
     // cancels it. The road is made before anything of the plan is read, so
@@ -1247,8 +1283,6 @@ async fn run(
 
     let mut ctx = Context::with_paths(&root_path, paths);
     let mut store = Store::new(ctx.paths().cache_dir());
-    let system = System::get().await?;
-
     // Resolve secrets_dir to <root>/secrets by default. Only consulted when
     // an identity is supplied - without one, there's no key to decrypt with
     // so the directory's existence is irrelevant.

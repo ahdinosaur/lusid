@@ -6,7 +6,7 @@ use std::{
     os::fd::AsFd,
     path::{Path, PathBuf},
     process::{Output, Stdio},
-    sync::{Arc, Condvar, Mutex, mpsc},
+    sync::{Arc, Condvar, Mutex, OnceLock, mpsc},
     thread,
     time::Duration,
 };
@@ -25,6 +25,7 @@ use tokio::{
 };
 
 use lusid_apply_stdio::STREAM_VERSION;
+use lusid_system::Os;
 
 /// How long the worker may take before the test ends it and fails. A run
 /// here takes under a second, so only a run that hangs meets it.
@@ -168,6 +169,7 @@ impl Scratch {
             .arg(&root)
             .arg("--plan")
             .arg(&plan_path)
+            .args(["--system", &declared()])
             .args(args);
         read_run(wait_on(command, &[]))
     }
@@ -279,8 +281,80 @@ fn worker_command(
         .arg(root)
         .arg("--plan")
         .arg(plan_path)
+        .args(["--system", &declared()])
         .args(args);
     command
+}
+
+/// This machine's OS, as a `--system` writes one: what a run that probes
+/// has to be handed, since it is refused any other.
+pub(crate) fn this_os() -> Value {
+    static THIS_OS: OnceLock<Value> = OnceLock::new();
+    THIS_OS
+        .get_or_init(|| {
+            // On a thread of its own: the read needs a runtime with more
+            // than one thread, and a test may call this inside another.
+            let read = || {
+                runtime::Builder::new_multi_thread()
+                    .worker_threads(1)
+                    .build()
+                    .expect("build a runtime")
+                    .block_on(Os::get())
+                    .expect("read this machine's OS")
+            };
+            let os = thread::scope(|scope| scope.spawn(read).join());
+            serde_json::to_value(os.expect("read this machine's OS")).expect("an OS is JSON")
+        })
+        .clone()
+}
+
+/// What every worker here is handed as `--system` unless its test hands
+/// it another: a hostname and a user that are not the test machine's,
+/// and the test machine's OS.
+pub(crate) fn declared() -> String {
+    json!({
+        "hostname": "lusid-test-declared",
+        "arch": "x86-64",
+        "os": this_os(),
+        "user": {
+            "name": "lusid-test-user",
+            "home": "/home/lusid-test-user",
+            "primary_group": "lusid-test-group",
+        },
+    })
+    .to_string()
+}
+
+/// Run the built worker over `plan` in `dir` as [`run_worker`] does,
+/// handed `system` as its `--system`, and no `--system` with none, with
+/// `args` after it. Its exit code, its stdout and its stderr: a worker a
+/// test hands no facts writes no stream.
+pub(crate) fn run_handed(
+    dir: &Path,
+    plan: &str,
+    system: Option<&Value>,
+    args: &[&str],
+) -> (Option<i32>, String, String) {
+    let root = dir.join("project");
+    fs::create_dir_all(&root).expect("create the scratch project");
+    let plan_path = root.join("plan.lusid");
+    fs::write(&plan_path, plan).expect("write the plan file");
+    let mut command = worker_in(dir, Stdio::piped());
+    command
+        .arg("--root")
+        .arg(&root)
+        .arg("--plan")
+        .arg(&plan_path);
+    if let Some(system) = system {
+        command.arg("--system").arg(system.to_string());
+    }
+    command.args(args);
+    let output = wait_on(command, &[]);
+    (
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
 }
 
 /// The built worker with no argument yet and `stdout` as its stdout, with
@@ -329,6 +403,8 @@ pub(crate) fn run_on_a_terminal(dir: &Path, plan: &str, args: &[&str]) -> (Optio
         &root.to_string_lossy(),
         "--plan",
         &plan_path.to_string_lossy(),
+        "--system",
+        &declared(),
     ]
     .into_iter()
     .chain(args.iter().copied())
@@ -436,6 +512,7 @@ impl Machine {
             .arg(staged.join("project"))
             .arg("--plan")
             .arg(staged.join("project").join("plan.lusid"))
+            .args(["--system", &declared()])
             .arg("--staged")
             .arg(told)
             .args(args);
@@ -928,6 +1005,7 @@ pub(crate) fn start_worker_under(
         .arg(&root)
         .arg("--plan")
         .arg(&plan_path)
+        .args(["--system", &declared()])
         .args(args);
     let mut command = command.into_std();
     command.envs(env.iter().map(|(name, value)| (name, value)));
@@ -1077,33 +1155,6 @@ pub(crate) fn run_refused(dir: &Path, plan: &str, args: &[&str]) -> (Option<i32>
 /// counting the lines from 0. So each test here holds that for its ending.
 pub(crate) fn run_worker(dir: &Path, plan: &str, args: &[&str], answers: &[Say]) -> Run {
     read_run(worker_output(dir, plan, args, answers))
-}
-
-/// Run the built worker as [`run_worker`] does, with no `USER` in its
-/// environment and its stdin closed, to its end. Panics as [`run_worker`]
-/// does.
-pub(crate) fn run_worker_without_user(dir: &Path, plan: &str, args: &[&str]) -> Run {
-    let root = dir.join("project");
-    fs::create_dir_all(&root).expect("create the scratch project");
-    let plan_path = root.join("plan.lusid");
-    fs::write(&plan_path, plan).expect("write the plan file");
-    let mut command = worker_command(dir, &root, &plan_path, args, Stdio::piped());
-    command.env_remove("USER");
-    read_run(wait_on(command, &[]))
-}
-
-/// Run the built worker as [`run_worker`] does, with `home` as its `HOME`
-/// and its stdin closed, to its end. Every XDG directory stays set, so
-/// only the user's home is read from `HOME`. Panics as [`run_worker`]
-/// does.
-pub(crate) fn run_worker_with_home(dir: &Path, plan: &str, args: &[&str], home: &str) -> Run {
-    let root = dir.join("project");
-    fs::create_dir_all(&root).expect("create the scratch project");
-    let plan_path = root.join("plan.lusid");
-    fs::write(&plan_path, plan).expect("write the plan file");
-    let mut command = worker_command(dir, &root, &plan_path, args, Stdio::piped());
-    command.env("HOME", home);
-    read_run(wait_on(command, &[]))
 }
 
 /// Run the built worker as [`run_worker`] does, on a machine whose `podman`

@@ -57,7 +57,7 @@ See the [plan syntax reference](../reference/plan-syntax.md#param-schema) for th
 
 ## The `system` object
 
-`system` is the second argument to `setup`. It's populated by lusid from runtime detection:
+`system` is the second argument to `setup`. It is what the machine's entry in `lusid.toml` declares:
 
 ```text
 system.hostname        # "my-laptop"
@@ -66,13 +66,13 @@ system.os.type         # "linux"
 system.os.linux        # "debian" / "ubuntu" / "arch"
 system.os.debian       # 13 (number) - only when linux = "debian"
 system.os.ubuntu       # "22.04" (string) - only when linux = "ubuntu"
-system.user.name       # current user running apply
-system.user.home       # current user's $HOME
+system.user.name       # the name of the entry's `user`
+system.user.home       # that user's home
 ```
 
 The version field is named after the distro and only exists on that distro (Arch is rolling, so no version field).
 
-That is a run. A [`lusid check`](../reference/cli.md#check) reaches no machine, and gives a plan what the machine's entry in `lusid.toml` declares: see [In a check](../reference/system.md#in-a-check).
+A [`lusid check`](../reference/cli.md#check), a preview and an apply all read it from the entry, and nothing is detected on a machine. `system.user` is there only where the entry declares a `user`: see [Where it comes from](../reference/system.md#where-it-comes-from).
 
 Use `system` to make a plan portable - write a dotfile to `system.user.home + "/.zshrc"` instead of hard-coding a path. Full schema: [the system object](../reference/system.md).
 

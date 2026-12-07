@@ -25,7 +25,7 @@ use lusid_cmd::Command;
 use lusid_machine::Machine;
 use lusid_plan::{PlanId, SelectionName};
 use lusid_ssh::{Ssh, SshVolume};
-use lusid_system::Hostname;
+use lusid_system::{Hostname, System};
 
 use crate::config::ConfigError;
 use crate::leave::Watched;
@@ -237,6 +237,12 @@ pub(crate) struct Job<'a> {
 
     pub log: &'a str,
 
+    /// What the plan reads as `system`: what the machine's entry declares
+    /// (`check::declared_system`), handed to the worker as JSON by every
+    /// way in. So one entry's plan reads one thing wherever its worker
+    /// runs, and what a check of it reads.
+    pub system: System,
+
     /// The machine's `params` in `lusid.toml`, handed to the worker as
     /// JSON.
     pub params: Option<&'a toml::Value>,
@@ -343,12 +349,15 @@ impl Job<'_> {
     /// The worker is told what the change set is called, as
     /// `--change-set-name`.
     ///
+    /// The worker is told what the plan reads as `system`, the entry's
+    /// declared facts, as `--system`: it reads none off its machine.
+    ///
     /// Each name of the run's selection is handed on as `--select <name>`.
     ///
     /// A read of the records takes the log level and what to read, and
-    /// nothing of a plan: no project, no secrets and no change set. One
-    /// that follows a run as a front end that answers its asks is told so
-    /// as `--answers`, as the worker of a run is.
+    /// nothing of a plan: no project, no declared facts, no secrets and no
+    /// change set. One that follows a run as a front end that answers its
+    /// asks is told so as `--answers`, as the worker of a run is.
     pub fn command(
         &self,
         worker: impl Into<OsString>,
@@ -401,6 +410,8 @@ impl Job<'_> {
                 .into_owned(),
             "--log".to_owned(),
             self.log.to_owned(),
+            "--system".to_owned(),
+            serde_json::to_string(&self.system).map_err(AppError::SystemToJson)?,
         ];
         args.extend(secrets);
         if let Some(place) = &self.secrets_place {

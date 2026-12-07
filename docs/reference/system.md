@@ -1,6 +1,6 @@
 # The `system` object
 
-`system` is the second argument every plan's `setup` function receives. In a run it's populated from runtime detection on the machine running apply - so plans can branch on hostname, OS, arch, or the current user. In a [`lusid check`](./cli.md#check), which reaches no machine, it is what the machine's entry in `lusid.toml` declares: see [In a check](#in-a-check).
+`system` is the second argument every plan's `setup` function receives. It is what the machine's entry in `lusid.toml` declares: its `hostname`, its `arch`, its `os`, and its [`user`](./lusid-toml.md#user) where it declares one. A plan can branch on any of them. A [`lusid check`](./cli.md#check), a preview and an apply of one entry read the same `system`, by every way in: on this machine, in the dev VM and over SSH. Nothing of it is detected on a machine.
 
 ```yaml
 setup: (params, system) =>
@@ -24,10 +24,10 @@ system
 │   ├── debian      number         only when linux = "debian"; major version (12, 13, …)
 │   ├── ubuntu      string         only when linux = "ubuntu"; "YY.MM" (e.g. "22.04")
 │   └── (none)                     when linux = "arch" - Arch is rolling
-└── user                           in a check: the entry's `user`, or no `user` at all
-    ├── name        string         current user running apply
-    ├── home        string         current user's $HOME
-    └── primary_group string       primary Unix group
+└── user                           the entry's `user`, or no `user` at all
+    ├── name        string         the user's name
+    ├── home        string         the user's home
+    └── primary_group string       the user's primary Unix group
 ```
 
 The shape is `non_exhaustive` - new fields may be added without breaking existing plans.
@@ -46,40 +46,29 @@ setup: (params, system) =>
       path: system.user.home + "/.zshrc"
 ```
 
-## Where it's detected
+## Where it comes from
 
-| Field | How |
-| --- | --- |
-| `hostname` | `hostname` syscall via the `hostname` crate. |
-| `arch` | Compile-time `cfg(target_arch)`. |
-| `os.type` / `os.linux` / version | `/etc/os-release` on Linux, via the `etc-os-release` crate. Unknown distros error rather than silently defaulting. |
-| `user.name` | `$USER` on Unix, else the name of the real uid's entry in the user database. `$USERNAME` on Windows. |
-| `user.home` | `$HOME` on Unix, `$USERPROFILE` on Windows. Every run reads it, whether its plan does or not: a `$HOME` that is not set, is not unicode, is empty or is no absolute path ends the run, as failed with the kind `Environment`, by a message that names `HOME`. |
-| `user.primary_group` | `getgid()` + NSS group lookup. |
-
-## In a check
-
-`lusid check` reaches no machine, so it detects nothing. A plan is given what the machine's entry in `lusid.toml` declares:
-
-| Field | In a check |
+| Field | From |
 | --- | --- |
 | `hostname` | The entry's `hostname`. |
 | `arch` | The entry's `arch`. |
 | `os` | The entry's `os`. |
 | `user` | The entry's [`user`](./lusid-toml.md#user), with the three fields as written. An entry that declares none gives the plan no `system.user`. |
 
-- Nothing is read off the machine lusid runs on: not its hostname, its architecture or its OS, and not the user who runs the check.
-- The entry's `remote.user` is the SSH login, and stands in for nothing: a worker reached over SSH runs as root.
-- A plan that reads `system.user` for an entry that declares no `user` has a mistake, and the check places it at the read:
+- Nothing is read off a machine in their place: not the hostname, the architecture or the OS of the machine lusid or its worker runs on, and not the user who runs either.
+- The entry's `remote.user` is the SSH login, and stands in for nothing.
+- A plan that reads `system.user` for an entry that declares no `user` has a mistake, placed at the read. A check says it so, and a preview or an apply ends with the same error, as a plan error:
 
   ```
   [mistake] laptop (plan): plans/laptop.lusid:9:13: Failed to evaluate plan setup: The plan reads `system.user`, and no user is declared for the machine: its entry in `lusid.toml` has no `user`
   ```
 
-- A run reads none of this from the entry: it detects its `system` on the machine, as [above](#where-its-detected). So a check and a run read the same plan alike only where the entry says what the machine is, and where its `user` is the user the worker runs as.
+## What is held against the machine
 
-## Caveat
+- **The OS.** A preview or an apply compares the entry's `os` with the OS of the machine its worker runs on, read from `/etc/os-release`. Where they differ the run ends before any probe, as failed with the kind `Environment` and exit code 2, by a message that names both. A distro lusid does not know ends the run the same way. A check reaches no machine, and compares nothing.
+- **The hostname of an entry with no `remote`.** lusid refuses such an entry where its `hostname` is not this machine's, before any worker starts: see [How a machine is reached](./lusid-toml.md#how-a-machine-is-reached). The worker itself holds the hostname against nothing, so one entry can stand for many machines made from one image.
+- **Nothing else.** The architecture picks which worker is sent to a machine reached over SSH. The user is only read.
 
-In a run, `system` reflects the machine running apply, not the target machine. For an apply on this machine these are the same; for `lusid apply <machine> --dev` it's the dev VM's view *during apply*; for an apply over SSH it's the remote target's view.
+## The user is read, not acted as
 
-The fields on `lusid.toml`'s `[machines.<id>]` are the *declared* machine spec - what you want it to be. `system` is what apply observes at runtime. Usually they match, but a plan that mismatches its declared OS will see the actual one in `system`.
+`system.user` says who the plan is written for. It does not change who the worker runs as: whoever runs lusid for an entry with no `remote`, the VM's login under `--dev`, and root over SSH. What an item makes with no owner named is that user's.

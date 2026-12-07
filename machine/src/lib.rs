@@ -19,10 +19,10 @@ pub struct Machine {
     pub hostname: Hostname,
     pub arch: Arch,
     pub os: Os,
-    /// The user a plan reads as `system.user` where the machine is not
-    /// reached, as in `lusid check`: all three of its fields, as the plan
-    /// is to read them. With none, such a plan is given no `system.user`.
-    /// It is no login: [`Remote::user`] is the one SSH connects as.
+    /// The user a plan reads as `system.user`, in a check and in a run:
+    /// all three of its fields, as the plan is to read them. With none, a
+    /// plan is given no `system.user`. It is no login, and no run acts as
+    /// it: [`Remote::user`] is the one SSH connects as.
     pub user: Option<User>,
     pub vm: Option<MachineVmOptions>,
     pub remote: Option<Remote>,

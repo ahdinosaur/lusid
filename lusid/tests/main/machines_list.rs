@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 
 use lusid_system::{Arch, Hostname};
 
-use crate::harness::{ScratchProject, directory_plan};
+use crate::harness::{ScratchProject, directory_plan, this_os};
 
 #[test]
 fn machines_list_json_prints_the_machines_as_one_array_and_nothing_else() {
@@ -37,7 +37,7 @@ remote = { host = "web-a.lan", port = 2222 }
             "plan": project.plan_file(),
             "hostname": Hostname::get().expect("read this machine's hostname"),
             "arch": Arch::get(),
-            "os": { "type": "linux", "linux": "debian", "debian": 13 },
+            "os": this_os(),
             "remote": null,
         },
         {

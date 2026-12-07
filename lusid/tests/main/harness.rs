@@ -15,7 +15,7 @@ use std::{
     fmt, fs,
     path::{Path, PathBuf},
     process::Stdio,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 
@@ -34,7 +34,7 @@ use tokio::{
 };
 
 use lusid_apply_stdio::{AppUpdate, RunEnding, Sequenced};
-use lusid_system::{Arch, Hostname};
+use lusid_system::{Arch, Hostname, Os};
 
 /// How long one run of `lusid` may take before the harness ends it and
 /// fails the test. A run here takes under a second, so only a run that
@@ -106,15 +106,17 @@ impl ScratchProject {
             fs::create_dir(dir.path().join(name)).expect("create a scratch directory");
         }
         let hostname = Hostname::get().expect("read this machine's hostname");
-        // `os` is required by the schema, and no run on this machine reads it.
+        // The worker of a run here holds the declared OS against this
+        // machine's, so the entry declares this machine's.
         let config = format!(
             r#"[machines.{MACHINE}]
 hostname = "{hostname}"
 arch = "{arch}"
-os = {{ type = "linux", linux = "debian", debian = 13 }}
+os = {os}
 plan = "./plan.lusid"
 "#,
             arch = Arch::get(),
+            os = this_os_toml(),
         );
         let project = Self { dir };
         fs::write(project.config_file(), config).expect("write lusid.toml");
@@ -183,11 +185,12 @@ plan = "./plan.lusid"
 [machines.{id}]
 hostname = "{hostname}"
 arch = "{arch}"
-os = {{ type = "linux", linux = "debian", debian = 13 }}
+os = {os}
 plan = "./{PLAN_NAME}"
 {keys}
 "#,
             arch = Arch::get(),
+            os = this_os_toml(),
         );
         fs::write(self.config_file(), config + &entry).expect("write lusid.toml");
     }
@@ -940,6 +943,33 @@ pub fn final_line(run: &Run) -> &str {
         .collect();
     assert_eq!(lines.len(), 1, "one line for the final event: {run}");
     lines[0]
+}
+
+/// This machine's OS, read once, on a thread of its own: the read needs a
+/// runtime with more than one thread, which no test here is known to be
+/// inside.
+pub fn this_os() -> Os {
+    static THIS_OS: OnceLock<Os> = OnceLock::new();
+    THIS_OS
+        .get_or_init(|| {
+            let read = || {
+                runtime::Builder::new_multi_thread()
+                    .worker_threads(1)
+                    .build()
+                    .expect("build a runtime")
+                    .block_on(Os::get())
+                    .expect("read this machine's OS")
+            };
+            std::thread::scope(|scope| scope.spawn(read).join().expect("read this machine's OS"))
+        })
+        .clone()
+}
+
+/// This machine's OS as an entry of `lusid.toml` writes its `os`.
+pub fn this_os_toml() -> String {
+    toml::Value::try_from(this_os())
+        .expect("an OS is TOML")
+        .to_string()
 }
 
 /// The refusal of the machine `machine_id`, an entry with no `remote` whose

@@ -7,6 +7,6 @@ Bridging helpers between Rust types and [Rimu](https://rimu.dev) values.
   error paths.
 - **`to_rimu`**: serializes any `Serialize` type into a `Spanned<Value>` carrying
   a synthetic zero-width span - used when injecting Rust-side data (like
-  detected `System` info) into plan scripts.
+  declared `System` info) into plan scripts.
 
 This crate has no lusid-specific logic; it's a thin bidirectional adapter.

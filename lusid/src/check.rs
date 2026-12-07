@@ -21,11 +21,12 @@ use crate::AppError;
 use crate::config::{Config, MachineConfig};
 use crate::tui::{kind_word, placed};
 
-/// What stands in for a machine that is not reached: the `hostname`, the
-/// `arch` and the `os` its entry declares, and its `user` where it
-/// declares one. An entry that declares none gives a system with no user,
-/// and a plan that reads `system.user` is then a mistake at the read. The
-/// entry's `remote.user` is the SSH login, and stands in for nothing.
+/// What a plan of `machine` reads as `system`, in a check and in a run by
+/// every way in: the `hostname`, the `arch` and the `os` its entry
+/// declares, and its `user` where it declares one. An entry that declares
+/// none gives a system with no user, and a plan that reads `system.user`
+/// is then a mistake at the read. The entry's `remote.user` is the SSH
+/// login, and stands in for nothing.
 pub(crate) fn declared_system(machine: &Machine) -> System {
     System {
         hostname: machine.hostname.clone(),

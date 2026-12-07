@@ -17,8 +17,8 @@ params: {}
 setup: (params, system) =>
   # Symlink a single config file. `<home>/.zshrc` will point at this repo's
   # `./files/zshrc` - edits to the source propagate to the link target
-  # immediately. `<home>` is `system.user.home`, the `$HOME` of whoever ran
-  # `lusid apply localhost`, so this plan works without any params overrides.
+  # immediately. `<home>` is `system.user.home`, the home of the `user` the
+  # machine's entry in `lusid.toml` declares, so this plan takes no params.
   # `<home>` itself is assumed to exist; only nested dirs like
   # `<home>/.config` need explicit `state: "present"` declarations below.
   - module: "@resource/file"
