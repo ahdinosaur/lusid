@@ -11,9 +11,11 @@ use rmcp::{
 use serde_json::{Value, json};
 
 use crate::harness::{
-    FAILING_PROBE_PLAN, MACHINE, McpClient, NO_SUCH_PROGRAM, PLAN_NAME, Run, ScratchProject,
-    directory_plan, not_this_machine,
+    FAILING_PROBE_PLAN, MACHINE, McpClient, NO_SUCH_PROGRAM, PLAN_NAME, Person, Run,
+    ScratchProject, directory_plan, discover, not_this_machine, wait_until_over,
 };
+use crate::mcp_apply::{apply, previewed, read_to_its_end, yes};
+use crate::mcp_runs::runs_list;
 use crate::preview::{change_set, is_a_digest, program_then_command};
 use crate::selection::{key, parts_project};
 
@@ -1532,4 +1534,281 @@ fn the_preview_tool_with_a_selection_returns_the_change_set_of_that_part_with_wh
         [""; 0],
         "a preview makes nothing: {run}"
     );
+}
+
+/// The plaintext of the secret [`secrets_project`] seals, which its plan
+/// names as a `@resource/secret`. It reads the same in JSON as it does
+/// here, so a search for it finds it in a protocol message too.
+const SEALED_SECRET: &str = "Kp3mVx8-sealed-Tn6bQz4";
+
+/// The text of the file [`secrets_project`] keeps in the secrets directory
+/// as it is, which its plan takes as a file's source. No run decrypts it,
+/// so the worker's redactor does not hold it.
+const KEPT_SECRET: &str = "Wd5rHj2-kept-Lc9fGs7";
+
+/// A project with a sealed secret and a file kept in its secrets
+/// directory, whose plan writes each to a file under its target, `token`
+/// and `kept`, and then holds `items`, more items of the plan, in which
+/// `{target}` stands for the target. Returns it with the identity that
+/// reads the secret.
+fn secrets_project(items: &str) -> (ScratchProject, String) {
+    let project = ScratchProject::new();
+    let identity = project.seal_secrets(&[("token", SEALED_SECRET)]);
+    project.write_at("secrets/kept", KEPT_SECRET);
+    let target = project.target().display().to_string();
+    let items = items.replace("{target}", &target);
+    project.write_plan(&format!(
+        r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/directory"
+    id: "dir"
+    params:
+      state: "present"
+      path: "{target}"
+  - module: "@resource/secret"
+    id: "sealed"
+    params:
+      name: "token"
+      path: "{target}/token"
+    requires: ["dir"]
+  - module: "@resource/file"
+    id: "kept"
+    params:
+      state: "sourced"
+      source: "./secrets/kept"
+      path: "{target}/kept"
+    requires: ["dir"]
+{items}"#
+    ));
+    (project, identity.display().to_string())
+}
+
+/// Panics where the server wrote either secret of [`secrets_project`], in
+/// a protocol message or in its log, which holds its workers' logs too.
+fn holds_no_secret(server: &Run) {
+    let at_debug = |target: &str| {
+        let mut lines = server.stderr.lines();
+        lines.any(|line| line.contains("DEBUG") && line.contains(target))
+    };
+    assert!(
+        at_debug("rmcp::service") && at_debug("lusid_apply"),
+        "the log is at debug, the server's own and a worker's, on stderr: {server}"
+    );
+    for secret in [SEALED_SECRET, KEPT_SECRET] {
+        assert!(
+            !server.stdout.contains(secret),
+            "{secret:?} is on the server's stdout: {server}"
+        );
+        assert!(
+            !server.stderr.contains(secret),
+            "{secret:?} is on the server's stderr: {server}"
+        );
+    }
+}
+
+#[test]
+fn neither_the_plan_tree_nor_the_preview_tool_writes_a_secret_s_plaintext_in_a_result_or_in_the_server_s_log_under_log_debug()
+ {
+    let (project, identity) = secrets_project("");
+
+    let ((tree, preview), server) = project.mcp(
+        &["--identity", &identity, "--log", "debug", "mcp"],
+        async |client| {
+            (
+                plan_tree(client, MACHINE).await,
+                plan_preview(client, MACHINE).await,
+            )
+        },
+    );
+
+    assert_eq!(server.code, Some(0), "{server}");
+    holds_no_secret(&server);
+    // Each tool read the plan: the tree holds both files, and the preview
+    // read both secrets, since it gives the length of each.
+    let target = project.target();
+    let keys: Vec<&str> = value(&tree)["nodes"]
+        .as_array()
+        .expect("nodes is an array")
+        .iter()
+        .filter_map(|node| node["atom"]["key"].as_str())
+        .collect();
+    for name in ["token", "kept"] {
+        let key = format!("file:{}/{name}", target.display());
+        assert!(keys.contains(&key.as_str()), "{key} is in {keys:?}");
+    }
+    let entries = value(&preview)["entries"]
+        .as_array()
+        .expect("entries is an array");
+    for (name, secret) in [("token", SEALED_SECRET), ("kept", KEPT_SECRET)] {
+        let key = format!("file:{}/{name}", target.display());
+        let entry = entries
+            .iter()
+            .find(|entry| entry["key"] == key.as_str())
+            .unwrap_or_else(|| panic!("the entry of {key}: {server}"));
+        let change = entry["change"].as_str().expect("a change is text");
+        let placeholder = format!("+ <redacted: {} bytes, sha256:", secret.len());
+        assert!(change.contains(&placeholder), "{change:?}: {server}");
+    }
+}
+
+/// Have the session wait until the run `run` of `project` is over, with
+/// the server's stdout and stderr read meanwhile: at debug a worker logs
+/// more than a pipe holds, and would wait on a log nobody reads.
+async fn over(project: &ScratchProject, run: &str) {
+    let record = project.record_file(run);
+    tokio::task::spawn_blocking(move || wait_until_over(&record))
+        .await
+        .expect("wait until the run is over");
+}
+
+/// The run reads both secrets, writes each to its file, and then fails in
+/// a command that prints both files, so the stream holds the text of the
+/// file kept in the secrets directory, which no redactor knows.
+#[test]
+fn no_tool_that_starts_or_reads_a_run_writes_a_secret_s_plaintext_in_a_result_or_in_the_server_s_log_under_log_debug_over_a_run_that_fails_after_it_printed_the_secrets()
+ {
+    let (project, identity) = secrets_project(
+        r#"  - module: "@resource/command"
+    id: "fails"
+    params:
+      status: "install"
+      is_installed: "false"
+      install: "cat {target}/token {target}/kept; cat {target}/token {target}/kept >&2; exit 1"
+    requires: ["sealed", "kept"]
+"#,
+    );
+    let person = Person::who_answers(yes());
+
+    let ((results, listing), server) = project.mcp_as(
+        person,
+        &[],
+        &[],
+        &["--identity", &identity, "--log", "debug", "mcp"],
+        discover(),
+        async |client| {
+            let digest = previewed(client).await;
+            let applied = apply(client, &digest).await;
+            let run = value(&applied)["run"].as_str().expect("the run's name");
+            over(&project, run).await;
+            let results = read_to_its_end(client, run).await;
+            let listing = runs_list(client, MACHINE).await;
+            (results, value(&listing).clone())
+        },
+    );
+
+    assert_eq!(server.code, Some(0), "{server}");
+    holds_no_secret(&server);
+    // The log holds the apply's worker to its end.
+    assert!(
+        server
+            .stderr
+            .contains("the server stopped watching an apply"),
+        "{server}"
+    );
+    // The run wrote both secrets, printed them and failed.
+    let written = |name: &str| fs::read_to_string(project.target().join(name)).expect("read it");
+    assert_eq!(written("token"), SEALED_SECRET, "{server}");
+    assert_eq!(written("kept"), KEPT_SECRET, "{server}");
+    let printed = (SEALED_SECRET.len() + KEPT_SECRET.len()) as u64;
+    let output: Vec<&Value> = results
+        .iter()
+        .flat_map(|result| result["events"].as_array().expect("events is an array"))
+        .filter(|entry| entry["event"] == "OperationOutput")
+        .collect();
+    assert_eq!(output.len(), 1, "one operation printed: {output:?}");
+    // The stream holds `<redacted>` in the place of the sealed secret, so
+    // the count is of what the stream holds.
+    let on_the_stream = ("<redacted>".len() + KEPT_SECRET.len()) as u64;
+    assert_ne!(
+        printed, on_the_stream,
+        "the two counts differ, so the count below is of the redacted output"
+    );
+    assert_eq!(output[0]["stdout"]["bytes"], on_the_stream, "{output:?}");
+    assert_eq!(output[0]["stderr"]["bytes"], on_the_stream, "{output:?}");
+    let ended = &results.last().expect("a result")["ended"];
+    assert_eq!(ended["how"], "failed", "{ended}: {server}");
+    let message = ended["message"].as_str().expect("a failed run's message");
+    assert!(message.contains("command failed"), "{message:?}");
+    assert_eq!(listing["runs"][0]["ended"]["how"], "failed", "{listing}");
+}
+
+/// A plan can put a staged secret in an error by naming its plaintext: a
+/// failed command's error holds the command's text, and a failed probe's
+/// the program it could not start. A result holds the plan's own text as
+/// the plan writes it, so this reads the errors alone.
+#[test]
+fn an_error_s_message_in_a_tool_s_result_and_in_a_tool_error_holds_redacted_in_the_place_of_a_staged_secret()
+ {
+    let project = ScratchProject::new();
+    let identity = project.seal_secrets(&[("token", SEALED_SECRET)]);
+    let identity = identity.display().to_string();
+    let command_plan = |is_installed: &str, install: &str| {
+        format!(
+            r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/command"
+    id: "fails"
+    params:
+      status: "install"
+      is_installed: "{is_installed}"
+      install: "{install}"
+"#
+        )
+    };
+    project.write_plan(&command_plan(
+        "false",
+        &format!("test {SEALED_SECRET} = other"),
+    ));
+    let person = Person::who_answers(yes());
+
+    let ((results, preview), server) = project.mcp_as(
+        person,
+        &[],
+        &[],
+        &["--identity", &identity, "mcp"],
+        discover(),
+        async |client| {
+            let digest = previewed(client).await;
+            let applied = apply(client, &digest).await;
+            let run = value(&applied)["run"].as_str().expect("the run's name");
+            over(&project, run).await;
+            let results = read_to_its_end(client, run).await;
+            // A probe that cannot start its program, whose name holds the
+            // secret.
+            project.write_plan(&command_plan(
+                &format!("no-such-program-{SEALED_SECRET}"),
+                "true",
+            ));
+            (results, plan_preview(client, MACHINE).await)
+        },
+    );
+
+    assert_eq!(server.code, Some(0), "{server}");
+    // The run's failed operation, its failed atom and its ending.
+    let mut said: Vec<&str> = results
+        .iter()
+        .flat_map(|result| result["events"].as_array().expect("events is an array"))
+        .filter_map(|entry| entry["error"].as_str())
+        .collect();
+    assert_eq!(said.len(), 2, "{said:?}: {server}");
+    let ended = &results.last().expect("a result")["ended"];
+    said.push(ended["message"].as_str().expect("a failed run's message"));
+    for said in &said {
+        assert!(said.contains("test <redacted> = other"), "{said:?}");
+    }
+    // The preview's tool error.
+    assert_eq!(preview.is_error, Some(true), "{preview:?}");
+    said.push(text(&preview));
+    assert!(
+        said[3].contains("no-such-program-<redacted>"),
+        "{:?}",
+        said[3]
+    );
+    for said in said {
+        assert!(!said.contains(SEALED_SECRET), "{said:?}");
+    }
 }
