@@ -181,6 +181,191 @@ fn a_child_of_an_offline_worker_has_both_systemd_variables_set_and_an_item_marke
     assert!(!log.exists(), "sudo was started: {run}");
 }
 
+/// A handler on the file's own item, which restarts nginx, and a unit
+/// wanted enabled and running.
+const RESTARTS_AND_A_UNIT: &str = r#"    on_change:
+      - module: "@operation/systemd"
+        params:
+          action: "restart"
+          name: "nginx.service"
+  - module: "@resource/systemd"
+    id: "unit"
+    params:
+      name: "nginx.service"
+"#;
+
+/// A `systemctl` that writes each command it was asked for as a line of
+/// `log`, and answers for a unit that is there, disabled and stopped:
+/// `is-enabled` as systemd 257 does, with the word and exit 1, and `show`
+/// with the three properties the live probe reads.
+fn systemctl_that_logs(log: &std::path::Path) -> String {
+    format!(
+        "#!/bin/sh
+echo \"$@\" >> {}
+case \"$1\" in
+  is-enabled) echo disabled; exit 1 ;;
+  show) printf 'LoadState=loaded\\nActiveState=inactive\\nUnitFileState=disabled\\n' ;;
+esac
+exit 0
+",
+        log.display()
+    )
+}
+
+/// A `sudo` that grants: it drops its `-n` and runs the command.
+const GRANTS: &str = "#!/bin/sh\nshift\nexec \"$@\"\n";
+
+/// Run the worker over [`RESTARTS_AND_A_UNIT`] with `args`, and give the
+/// run with each command `systemctl` was asked for, in order.
+fn run_with_a_unit(scratch: &Scratch, args: &[&str]) -> (Run, Vec<String>) {
+    let log = scratch.dir.path().join("systemctl.log");
+    let _ = fs::remove_file(&log);
+    let systemctl = systemctl_that_logs(&log);
+    let plan = plan(scratch, RESTARTS_AND_A_UNIT);
+    let programs = [("sudo", GRANTS), ("systemctl", systemctl.as_str())];
+    let run = run_worker_with_programs(scratch.dir.path(), &plan, args, &programs);
+    let asked = fs::read_to_string(&log).unwrap_or_default();
+    (run, asked.lines().map(str::to_owned).collect())
+}
+
+const NOT_BOOTED_UNIT: &str = "systemd:nginx.service";
+
+/// Offline the unit is asked `is-enabled` and enabled, and nothing is
+/// started: not the unit, which the run says it left, and not the
+/// handler's restart, which the run says is nothing to do.
+#[test]
+fn an_offline_worker_reads_a_unit_s_enabling_and_sets_it_and_starts_and_restarts_nothing() {
+    let scratch = Scratch::where_a_program_runs();
+    let (run, asked) = run_with_a_unit(&scratch, &["--offline", "--yes"]);
+
+    assert_eq!(run.code, Some(0), "{run}");
+    assert_eq!(
+        asked,
+        [
+            "is-enabled -- nginx.service",
+            "--no-ask-password enable -- nginx.service",
+        ],
+        "{run}"
+    );
+    let probed = run.events_named("ResourceStatesNodeComplete");
+    let unit = probed
+        .iter()
+        .find(|event| event["atom"] == NOT_BOOTED_UNIT)
+        .expect("the unit was probed");
+    assert_eq!(
+        unit["state"]["Systemd"],
+        serde_json::json!({ "enabled": false, "active": null }),
+        "{run}"
+    );
+    assert_eq!(
+        run.events_named("ResourceLeftOffline"),
+        [&serde_json::json!({ "atom": NOT_BOOTED_UNIT, "left": "Start" })],
+        "{run}"
+    );
+    let restart =
+        serde_json::json!({ "Systemd": { "Restart": { "name": "nginx.service", "user": false } } });
+    assert_eq!(
+        run.events_named("OperationsLeftOffline"),
+        [&serde_json::json!({ "resource_epoch": 0, "operations": [restart] })],
+        "{run}"
+    );
+}
+
+#[test]
+fn an_offline_preview_s_change_set_says_what_is_left_and_an_offline_apply_held_to_it_is_as_approved()
+ {
+    let scratch = Scratch::where_a_program_runs();
+    let (run, asked) = run_with_a_unit(&scratch, &["--offline", "--preview"]);
+
+    assert_eq!(run.code, Some(0), "{run}");
+    assert_eq!(asked, ["is-enabled -- nginx.service"], "{run}");
+    let change_set = change_set(&run);
+    let unit = answer(change_set, NOT_BOOTED_UNIT);
+    assert_eq!(unit["left_offline"], "Start", "{run}");
+    assert_eq!(
+        unit["answer"]["Change"]["change"]["Systemd"],
+        serde_json::json!({ "name": "nginx.service", "enable": true, "active": null, "user": false }),
+        "{run}"
+    );
+    // The operations are as the plan declares them, and the one that is
+    // nothing to do is marked.
+    let handler = &change_set["handlers"][0];
+    assert_eq!(
+        handler["left_offline"][0]["Systemd"]["Restart"]["name"], "nginx.service",
+        "{run}"
+    );
+    assert_eq!(handler["operations"], handler["left_offline"], "{run}");
+
+    // An apply held to that change set is as approved: it enables the
+    // unit, and starts and restarts nothing.
+    let kept = scratch.dir.path().join("change-set.json");
+    fs::write(&kept, change_set.to_string()).expect("write the change set");
+    let kept = kept.display().to_string();
+    let (held, asked) = run_with_a_unit(&scratch, &["--offline", "--change-set", &kept]);
+    assert_eq!(held.code, Some(0), "{held}");
+    assert_eq!(
+        asked,
+        [
+            "is-enabled -- nginx.service",
+            "--no-ask-password enable -- nginx.service",
+        ],
+        "{held}"
+    );
+    assert!(held.events_named("EpochReady").is_empty(), "{held}");
+}
+
+#[test]
+fn a_unit_with_user_true_is_a_plan_error_offline_that_names_the_item() {
+    let scratch = Scratch::where_a_program_runs();
+    let of_a_user = r#"  - module: "@resource/systemd"
+    id: "sync"
+    params:
+      name: "syncthing.service"
+      user: true
+"#;
+    let plan = plan(&scratch, of_a_user);
+    for mode in ["--yes", "--preview"] {
+        let run = run(&scratch, &plan, &["--offline", mode]);
+        assert_refused_before_any_probe(
+            &scratch,
+            &run,
+            "sync in plan.lusid (systemd@user:syncthing.service)",
+        );
+    }
+}
+
+/// With no `--offline` the unit is probed with `show`, enabled and
+/// started, and the handler restarts it: no event says that anything was
+/// left.
+#[test]
+fn a_worker_not_told_it_is_offline_probes_a_unit_with_show_and_starts_and_restarts_it() {
+    let scratch = Scratch::where_a_program_runs();
+    let (run, mut asked) = run_with_a_unit(&scratch, &["--yes"]);
+
+    assert_eq!(run.code, Some(0), "{run}");
+    assert_eq!(
+        asked.first().map(String::as_str),
+        Some("show --property=LoadState,ActiveState,UnitFileState -- nginx.service"),
+        "{run}"
+    );
+    asked.remove(0);
+    asked.sort();
+    assert_eq!(
+        asked,
+        [
+            "--no-ask-password enable -- nginx.service",
+            "--no-ask-password restart -- nginx.service",
+            "--no-ask-password start -- nginx.service",
+        ],
+        "{run}"
+    );
+    assert!(run.events_named("ResourceLeftOffline").is_empty(), "{run}");
+    assert!(
+        run.events_named("OperationsLeftOffline").is_empty(),
+        "{run}"
+    );
+}
+
 /// With no `--offline` the worker refuses nothing of the plans above, sets
 /// neither variable, and wraps a `sudo: true` item in `sudo`.
 #[test]

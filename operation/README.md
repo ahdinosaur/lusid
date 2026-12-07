@@ -6,7 +6,7 @@ Concrete mutations that run on the target machine - `apt install`, `write file`,
 
 Every operation family implements [`OperationType`]:
 
-- **`offline`** - what one operation does on a machine that is not booted, read from the operation alone (`Offline`). A worker that is told it is offline asks it of each `on_change` operation its run can fire, before any probe. An operation of a resource's change is never asked: its atom has answered.
+- **`offline`** - what one operation does on a machine that is not booted, read from the operation alone (`Offline`). A worker that is told it is offline asks it of each `on_change` operation its run can fire, before any probe. An operation of a resource's change is never asked: its atom has answered. `Offline::NothingToDo` is for an operation that acts on what is running, where nothing runs: the run never starts it, and shows it as nothing to do.
 - **`merge`** - coalesce same-family operations within an epoch. Package managers union their install sets; order-sensitive families (file, command, git) keep operations as-is.
 - **`apply`** - start the operation and return `(completion_future, stdout_stream, stderr_stream)`. The caller drives all three concurrently so output streams live to the TUI.
 

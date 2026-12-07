@@ -103,7 +103,7 @@ use std::mem::Discriminant;
 
 use lusid_apply_stdio::{
     AbortedAt, AbortedBy, AppUpdate, AtomAnswer, ChangeLabel, ChangeSet, Covered, Difference,
-    EpochAsk, EpochSummary, FiredHandler, Phase, Unapproved,
+    EpochAsk, EpochSummary, FiredHandler, Phase, Unapproved, written_alike,
 };
 use lusid_causality::{EpochError, compute_epochs};
 use lusid_operation::Operation;
@@ -112,7 +112,7 @@ use lusid_plan::{
     Selected, SubItemScope, map_plan_subitems,
 };
 use lusid_resource::{
-    AtomKey, Offline, Resource, ResourceChangeTrait, ResourceState, ResourceStateError,
+    AtomKey, Left, Offline, Resource, ResourceChangeTrait, ResourceState, ResourceStateError,
 };
 use lusid_secrets::Redactor;
 use lusid_tree::Tree;
@@ -359,6 +359,8 @@ pub(crate) struct Run {
     operation_epochs_sent: usize,
     /// What an error's text goes through before it is in an event.
     redactor: Redactor,
+    /// Whether the machine is booted, as the worker was told.
+    machine: Machine,
     stage: Stage,
 }
 
@@ -479,6 +481,7 @@ impl Run {
             answers: Vec::new(),
             operation_epochs_sent: 0,
             redactor,
+            machine,
             stage: Stage::Ended,
         };
         if machine == Machine::Offline {
@@ -844,13 +847,19 @@ impl Run {
                     matches!(self.writes, Writes::Off),
                     "an apply holds no unknown atom",
                 );
-                let answer = AtomAnswer::unknown(self.atom_at(atom), follows_a_change);
+                // What an apply would leave of the atom is read off the
+                // atom alone, so it is known though the atom's state is not.
+                let answer = AtomAnswer {
+                    left_offline: self.left_offline(&resource),
+                    ..AtomAnswer::unknown(self.atom_at(atom), follows_a_change)
+                };
                 self.answers.push(self.marked(atom, answer));
                 self.unsettled.insert(atom);
                 continue;
             };
             let key = self.key_of(atom);
             let change = resource.change(&state);
+            let left = self.left_offline(&resource);
             effects.push(Effect::Emit(AppUpdate::ResourceStatesNodeComplete {
                 atom: key.clone(),
                 state,
@@ -870,8 +879,10 @@ impl Run {
                     }
                 }
                 Writes::Off => {
-                    let answer =
-                        AtomAnswer::new(self.atom_at(atom), follows_a_change, change.clone());
+                    let answer = AtomAnswer {
+                        left_offline: left,
+                        ..AtomAnswer::new(self.atom_at(atom), follows_a_change, change.clone())
+                    };
                     self.answers.push(self.marked(atom, answer));
                     if change.is_some() || self.requires_unsettled(atom) {
                         self.unsettled.insert(atom);
@@ -892,6 +903,14 @@ impl Run {
                     kind: change.kind(),
                     summary: change.to_string(),
                 });
+            }
+            // Ahead of the atom's change, so that a reader of the change
+            // knows by then that the atom is not as wanted without one.
+            if let Some(left) = left {
+                effects.push(Effect::Emit(AppUpdate::ResourceLeftOffline {
+                    atom: key.clone(),
+                    left,
+                }));
             }
             effects.push(Effect::Emit(AppUpdate::ResourceChangesNode {
                 atom: key.clone(),
@@ -1017,8 +1036,10 @@ impl Run {
         let atoms_changed = change_labels.len();
 
         // An epoch with no change and no handler due changes nothing on the
-        // target, so nobody is asked about it.
-        if atoms_changed > 0 || !handlers.is_empty() {
+        // target, so nobody is asked about it. Neither does one whose
+        // handlers hold only what is nothing to do offline.
+        let runs_a_handler = handlers.iter().any(|fired| fired.runs().next().is_some());
+        if atoms_changed > 0 || runs_a_handler {
             effects.push(Effect::AskApproval {
                 resource_epoch,
                 summary: build_epoch_summary(
@@ -1098,6 +1119,10 @@ impl Run {
                     !atoms.is_empty(),
                     "an operation runs for no atom, so its failure would name none",
                 );
+                debug_assert!(
+                    !self.is_nothing_to_do(&operation),
+                    "{operation} is nothing to do on a machine that is not booted, and is never started there",
+                );
                 let index = (queue.operation_epoch, queue.next);
                 queue.next += 1;
                 effects.push(Effect::RunOperation {
@@ -1141,7 +1166,13 @@ impl Run {
     fn end_phase<F>(&mut self, resource_epoch: usize, phase: Phase, effects: &mut Vec<Effect<F>>) {
         match phase {
             Phase::Change => {
-                let handlers = self.take_due_handlers(resource_epoch);
+                let (handlers, left) = self.take_due_handlers(resource_epoch);
+                if !left.is_empty() {
+                    effects.push(Effect::Emit(AppUpdate::OperationsLeftOffline {
+                        resource_epoch,
+                        operations: left,
+                    }));
+                }
                 self.begin_phase(resource_epoch, Phase::OnChange, handlers, effects);
             }
             Phase::OnChange => self.begin_epoch(resource_epoch + 1, effects),
@@ -1169,6 +1200,12 @@ impl Run {
             Ok(PlanFlatTreeNode::Branch { meta, .. }) => meta,
             _ => unreachable!("an atom's change is recorded under a branch with handlers"),
         };
+        let left_offline = meta
+            .handlers
+            .iter()
+            .filter(|handler| self.is_nothing_to_do(handler))
+            .cloned()
+            .collect();
         FiredHandler {
             item: meta
                 .item_path()
@@ -1182,7 +1219,24 @@ impl Run {
                 .into_iter()
                 .collect(),
             operations: meta.handlers.clone(),
+            left_offline,
         }
+    }
+
+    /// What the atom `resource` wants that this run leaves: on a machine
+    /// that is not booted, what its type says an atom that applies in
+    /// part is left without. On a live machine, nothing.
+    fn left_offline(&self, resource: &Resource) -> Option<Left> {
+        match (self.machine, resource.offline()) {
+            (Machine::Offline, Offline::InPart { left }) => left,
+            _ => None,
+        }
+    }
+
+    /// Whether this run starts no `operation`, since its machine is not
+    /// booted and the operation says it is nothing to do there.
+    fn is_nothing_to_do(&self, operation: &Operation) -> bool {
+        self.machine == Machine::Offline && operation.offline() == Offline::NothingToDo
     }
 
     /// The handlers that the changes of `atoms` fire, in the tree's order:
@@ -1205,8 +1259,16 @@ impl Run {
     /// so that a handler that fails marks those and no sibling that stood.
     /// A branch's changed atoms are taken as its handlers are, and a
     /// branch has one last epoch, so a handler fires once.
-    fn take_due_handlers(&mut self, resource_epoch: usize) -> Vec<Attributed<PlanTree<Operation>>> {
+    ///
+    /// Beside them, the handlers that are nothing to do on a machine that
+    /// is not booted, each once, in the order they fire: the run starts
+    /// none of those, and says so.
+    fn take_due_handlers(
+        &mut self,
+        resource_epoch: usize,
+    ) -> (Vec<Attributed<PlanTree<Operation>>>, Vec<Operation>) {
         let mut due = Vec::new();
+        let mut left: Vec<Operation> = Vec::new();
         for (branch, latest) in &self.latest_epoch_by_branch {
             if *latest != resource_epoch {
                 continue;
@@ -1222,17 +1284,23 @@ impl Run {
                 Ok(PlanFlatTreeNode::Branch { meta, .. }) => &meta.handlers,
                 _ => unreachable!("`latest_epoch_by_branch` holds branches with handlers alone"),
             };
-            due.extend(handlers.iter().cloned().map(|handler| {
-                (
+            for handler in handlers {
+                if self.is_nothing_to_do(handler) {
+                    if !left.iter().any(|held| written_alike(held, handler)) {
+                        left.push(handler.clone());
+                    }
+                    continue;
+                }
+                due.push((
                     trigger_atoms.clone(),
                     PlanTree::Leaf {
                         meta: PlanMeta::default(),
-                        node: handler,
+                        node: handler.clone(),
                     },
-                )
-            }));
+                ));
+            }
         }
-        due
+        (due, left)
     }
 
     /// The change set of a preview whose every epoch is diffed: the answer
@@ -1716,6 +1784,19 @@ mod tests {
                 Some(_) => format!("ResourceChangesNode {atom}: a change"),
                 None => format!("ResourceChangesNode {atom}: no change"),
             },
+            AppUpdate::ResourceLeftOffline { atom, left } => {
+                format!("ResourceLeftOffline {atom}: {left}")
+            }
+            AppUpdate::OperationsLeftOffline {
+                resource_epoch,
+                operations,
+            } => {
+                let operations: Vec<String> = operations.iter().map(ToString::to_string).collect();
+                format!(
+                    "OperationsLeftOffline, of epoch {resource_epoch}: {}",
+                    operations.join(", ")
+                )
+            }
             AppUpdate::OperationsNode { atom, .. } => format!("OperationsNode {atom}"),
             AppUpdate::OperationsApplyEpochAdded {
                 epoch_index,
@@ -4166,6 +4247,287 @@ mod tests {
         assert!(
             opened.iter().any(|line| line.contains("podman@user:web")),
             "the container is probed: {opened:?}"
+        );
+    }
+
+    fn restarts_nginx() -> Operation {
+        Operation::Systemd(
+            lusid_operation::operations::systemd::SystemdOperation::Restart {
+                name: "nginx.service".into(),
+                user: false,
+            },
+        )
+    }
+
+    /// A unit wanted enabled and running, of the system's instance or of
+    /// a user's own.
+    fn unit(name: &str, user: bool) -> Resource {
+        Resource::Systemd(lusid_resource::systemd::SystemdResource {
+            name: name.into(),
+            enabled: true,
+            active: true,
+            user,
+        })
+    }
+
+    /// What a unit's probe finds: `active` is `None` where the machine is
+    /// not booted.
+    fn unit_found(enabled: bool, active: Option<bool>) -> ResourceState {
+        ResourceState::Systemd(lusid_resource::systemd::SystemdState { enabled, active })
+    }
+
+    /// A run on `machine` of a plan of two items in one epoch: `conf`, a
+    /// file at `/a` whose `on_change` restarts nginx and then runs
+    /// `true`; and `unit`, which is `wanted`. In the arena the items are 1
+    /// and 3 and their atoms 2 and 4.
+    fn with_a_unit(
+        machine: Machine,
+        wanted: Resource,
+        writes: Writes,
+    ) -> (Run, Vec<Effect<Failure>>) {
+        let epochs = vec![vec![(2, file("/a")), (4, wanted.clone())]];
+        Run::start(
+            with_a_unit_tree(wanted),
+            epochs,
+            requires(&[]),
+            None,
+            writes,
+            Redactor::empty(),
+            machine,
+        )
+    }
+
+    /// The tree of [`with_a_unit`].
+    fn with_a_unit_tree(wanted: Resource) -> PlanTree<Atom> {
+        let PlanTree::Branch { meta, .. } = item("unit", vec![], &[]) else {
+            unreachable!("an item is a branch");
+        };
+        let unit = PlanTree::Branch {
+            meta,
+            children: vec![PlanTree::Leaf {
+                meta: PlanMeta::default(),
+                node: wanted,
+            }],
+        };
+        atoms(plain_branch(vec![
+            item("conf", vec![restarts_nginx(), handler_op()], &["/a"]),
+            unit,
+        ]))
+    }
+
+    const NOT_STARTED: &str = "ResourceLeftOffline systemd:nginx.service: \
+        not started: nothing can start on a machine that is not booted";
+
+    #[test]
+    fn offline_a_unit_wanted_active_gives_no_operation_and_the_run_and_the_change_set_say_nothing_can_start()
+     {
+        // The unit is enabled already, so nothing of it changes.
+        let nginx = || unit("nginx.service", false);
+        let (mut run, _) = with_a_unit(Machine::Offline, nginx(), Writes::Asked);
+        step(&mut run, probed(2, present()));
+        assert_eq!(
+            step(&mut run, probed(4, unit_found(true, None))),
+            [
+                "ResourceStatesNodeComplete file:/a: Present",
+                "ResourceChangesNode file:/a: no change",
+                "ResourceStatesNodeComplete systemd:nginx.service: \
+                 Systemd(enabled = true, active = not read)",
+                NOT_STARTED,
+                "ResourceChangesNode systemd:nginx.service: no change",
+                "-> end: succeeded, with no change",
+            ]
+        );
+
+        // A unit that is not enabled is enabled, and no more.
+        let (mut run, _) = with_a_unit(Machine::Offline, nginx(), Writes::Asked);
+        step(&mut run, probed(2, present()));
+        let diffed = run.step(probed(4, unit_found(false, None)));
+        assert!(told(&diffed).contains(&NOT_STARTED.to_owned()));
+        assert_eq!(
+            asked(&diffed).change_labels[0].summary,
+            "Systemd::enable(nginx.service)"
+        );
+        let enabling: Vec<Effect<Failure>> = run.step(Input::Approved);
+        let run_for: Vec<String> = enabling
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::RunOperation { operation, .. } => Some(operation.to_string()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(run_for, ["Systemd::Enable(nginx.service)"]);
+        assert_eq!(
+            step(&mut run, Input::OperationDone(Ok(()))),
+            [
+                "OperationApplyComplete 0.0",
+                "-> end: succeeded, with changes"
+            ]
+        );
+
+        // A preview says the same of each, in its events and its change set.
+        for enabled in [true, false] {
+            let (mut run, _) = with_a_unit(Machine::Offline, nginx(), Writes::Off);
+            step(&mut run, probed(2, present()));
+            let ended = run.step(probed(4, unit_found(enabled, None)));
+            assert!(told(&ended).contains(&NOT_STARTED.to_owned()));
+            let change_set = change_set_of(&ended);
+            let answer = change_set
+                .answer(&"systemd:nginx.service".parse().unwrap())
+                .expect("the unit is answered for");
+            assert_eq!(answer.left_offline, Some(Left::Start));
+            assert_eq!(answer.is_change(), !enabled);
+            let file = change_set.answer(&"file:/a".parse().unwrap()).unwrap();
+            assert_eq!(file.left_offline, None);
+        }
+    }
+
+    #[test]
+    fn offline_a_fired_systemd_operation_runs_no_command_and_is_shown_as_nothing_to_do() {
+        let nginx = || unit("nginx.service", false);
+        let (mut run, _) = with_a_unit(Machine::Offline, nginx(), Writes::Asked);
+        step(&mut run, probed(4, unit_found(true, None)));
+        let diffed = run.step(probed(2, absent()));
+        let fired = &asked(&diffed).handlers[0];
+        let runs: Vec<String> = fired.runs().map(ToString::to_string).collect();
+        assert_eq!(runs, ["Command(true)"]);
+        assert_eq!(fired.operations.len(), 2, "as the plan declares them");
+        let left: Vec<String> = fired.left_offline.iter().map(ToString::to_string).collect();
+        assert_eq!(left, ["Systemd::Restart(nginx.service)"]);
+
+        step(&mut run, Input::Approved);
+        let fires = run.step(Input::OperationDone(Ok(())));
+        assert_eq!(
+            told(&fires),
+            [
+                "OperationApplyComplete 0.0",
+                "OperationsLeftOffline, of epoch 0: Systemd::Restart(nginx.service)",
+                "OperationsApplyEpochAdded 1: epoch 0, OnChange, 1 operations",
+                "OperationApplyStart 1.0",
+                "-> run 1.0",
+            ]
+        );
+        assert_eq!(commands(&fires), ["true"]);
+        assert_eq!(
+            step(&mut run, Input::OperationDone(Ok(()))),
+            [
+                "OperationApplyComplete 1.0",
+                "-> end: succeeded, with changes"
+            ]
+        );
+
+        // A preview's change set holds the handler the same way.
+        let (mut run, _) = with_a_unit(Machine::Offline, nginx(), Writes::Off);
+        step(&mut run, probed(4, unit_found(true, None)));
+        let change_set = change_set_of(&run.step(probed(2, absent())));
+        let fired = &change_set.handlers()[0];
+        assert_eq!(fired.operations.len(), 2);
+        assert_eq!(fired.left_offline.len(), 1);
+        assert_eq!(fired.runs().count(), 1);
+
+        // An apply held to that change set goes on with nothing asked,
+        // and starts the one operation the change set says it would.
+        let approved =
+            Approved::of(&change_set, &with_a_unit_tree(nginx()), None).expect("of the plan");
+        let (mut run, _) = with_a_unit(Machine::Offline, nginx(), held_to(approved));
+        step(&mut run, probed(4, unit_found(true, None)));
+        let diffed = run.step(probed(2, absent()));
+        assert!(
+            !told(&diffed)
+                .iter()
+                .any(|line| line.starts_with("-> end") || line.contains("ask")),
+            "{:?}",
+            told(&diffed)
+        );
+        let fires = run.step(Input::OperationDone(Ok(())));
+        assert_eq!(commands(&fires), ["true"]);
+    }
+
+    /// `conf` holds `/a` in epoch 0 and `/b` in epoch 1, and its one
+    /// handler restarts nginx. `/a` changes, so the handler is due in
+    /// epoch 1, where nothing changes: nothing would run, so nobody is
+    /// asked, and the run still says what it left.
+    #[test]
+    fn offline_an_epoch_whose_handlers_are_all_nothing_to_do_asks_nothing_and_says_what_it_left() {
+        let tree = plain_branch(vec![item("conf", vec![restarts_nginx()], &["/a", "/b"])]);
+        let epochs = vec![vec![(2, file("/a"))], vec![(3, file("/b"))]];
+        let (mut run, _) = Run::start::<Failure>(
+            atoms(tree),
+            epochs,
+            requires(&[(3, 2)]),
+            None,
+            Writes::Asked,
+            Redactor::empty(),
+            Machine::Offline,
+        );
+        step(&mut run, probed(2, absent()));
+        step(&mut run, Input::Approved);
+        step(&mut run, Input::OperationDone(Ok(())));
+        assert_eq!(
+            step(&mut run, probed(3, present())),
+            [
+                "ResourceStatesNodeComplete file:/b: Present",
+                "ResourceChangesNode file:/b: no change",
+                "OperationsLeftOffline, of epoch 1: Systemd::Restart(nginx.service)",
+                "-> end: succeeded, with changes",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_unit_of_a_user_s_own_instance_is_a_plan_error_offline_that_names_its_item() {
+        for writes in [Writes::Asked, Writes::Off] {
+            let (_, effects) =
+                with_a_unit(Machine::Offline, unit("syncthing.service", true), writes);
+            assert_eq!(
+                told(&effects),
+                ["-> end: refused offline: unit in test.lusid (systemd@user:syncthing.service)"]
+            );
+        }
+    }
+
+    /// The same plan and the same answers but for what a live probe
+    /// reads: the unit is started, and the handler restarts nginx.
+    #[test]
+    fn on_a_live_machine_a_unit_is_started_and_a_fired_systemd_operation_runs() {
+        let (mut run, _) = with_a_unit(Machine::Live, unit("nginx.service", false), Writes::Asked);
+        step(&mut run, probed(2, absent()));
+        let diffed = run.step(probed(4, unit_found(true, Some(false))));
+        assert!(
+            told(&diffed)
+                .iter()
+                .all(|line| !line.contains("LeftOffline")),
+            "{:?}",
+            told(&diffed)
+        );
+        let summary = asked(&diffed);
+        assert_eq!(
+            summary.change_labels[1].summary,
+            "Systemd::start(nginx.service)"
+        );
+        assert_eq!(summary.handlers[0].operations.len(), 2);
+        assert!(summary.handlers[0].left_offline.is_empty());
+
+        let mut effects = run.step(Input::Approved);
+        let mut run_for = Vec::new();
+        loop {
+            let told = told(&effects);
+            assert!(
+                told.iter().all(|line| !line.contains("LeftOffline")),
+                "{told:?}"
+            );
+            let Some(Effect::RunOperation { operation, .. }) = effects.last() else {
+                break;
+            };
+            run_for.push(operation.to_string());
+            effects = run.step(Input::OperationDone(Ok(())));
+        }
+        assert!(
+            run_for.contains(&"Systemd::Start(nginx.service)".to_owned()),
+            "{run_for:?}"
+        );
+        assert!(
+            run_for.contains(&"Systemd::Restart(nginx.service)".to_owned()),
+            "{run_for:?}"
         );
     }
 

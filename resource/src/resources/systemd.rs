@@ -1,8 +1,9 @@
 use std::fmt::Display;
+use std::process::ExitStatus;
 
 use async_trait::async_trait;
 use lusid_causality::{CausalityMeta, CausalityTree};
-use lusid_cmd::{Command, CommandError};
+use lusid_cmd::{Command, CommandError, CommandOutcome};
 use lusid_ctx::Context;
 use lusid_operation::{
     Operation,
@@ -13,7 +14,7 @@ use rimu::Spanned;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::{AtomKey, ChangeKind, Offline, ResourceChangeTrait, ResourceType, Scope};
+use crate::{AtomKey, ChangeKind, Left, Offline, ResourceChangeTrait, ResourceType, Scope};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SystemdParams {
@@ -110,13 +111,19 @@ impl Display for SystemdResource {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SystemdState {
     pub enabled: bool,
-    pub active: bool,
+    /// Whether the unit runs, and `None` where that was not read: on a
+    /// machine that is not booted nothing runs and nothing can start, so
+    /// the probe reads the unit files alone.
+    pub active: Option<bool>,
 }
 
 impl Display for SystemdState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let Self { enabled, active } = self;
-        write!(f, "Systemd(enabled = {enabled}, active = {active})")
+        match active {
+            Some(active) => write!(f, "Systemd(enabled = {enabled}, active = {active})"),
+            None => write!(f, "Systemd(enabled = {enabled}, active = not read)"),
+        }
     }
 }
 
@@ -133,6 +140,13 @@ pub enum SystemdStateError {
 
     #[error("unknown systemd UnitFileState: {state}")]
     UnknownUnitFileState { state: String },
+
+    #[error("`{command}` gave no answer: {status}: {stderr}")]
+    NoAnswer {
+        command: String,
+        status: ExitStatus,
+        stderr: String,
+    },
 }
 
 /// Desired-state delta for a systemd unit. `enable` / `active` are `Some(desired)` if a
@@ -198,11 +212,21 @@ impl ResourceType for Systemd {
         )]
     }
 
-    // Note(cc): what the part is, is not built: the probe still runs
-    // `systemctl show`, which gives no answer under `SYSTEMD_OFFLINE=1`.
-    // Trigger: the first way in that tells a worker it is offline.
-    fn offline(_resource: &Self::Resource) -> Offline {
-        Offline::InPart
+    /// A unit of the system's instance applies in part: whether it
+    /// starts at boot is read from the unit files and set on them, and
+    /// whether it runs is neither read nor changed, since nothing can
+    /// start. A unit wanted running is left not started, and a unit
+    /// wanted stopped wants nothing of that part: nothing runs there.
+    ///
+    /// A unit of a user's own instance cannot be reached: the worker is
+    /// root there, and acts as no other user.
+    fn offline(resource: &Self::Resource) -> Offline {
+        if resource.user {
+            return Offline::PlanError;
+        }
+        Offline::InPart {
+            left: resource.active.then_some(Left::Start),
+        }
     }
 
     fn key(resource: &Self::Resource, _path: &impl Display) -> AtomKey {
@@ -222,6 +246,21 @@ impl ResourceType for Systemd {
         _ctx: &mut Context,
         resource: &Self::Resource,
     ) -> Result<Self::State, Self::StateError> {
+        // On a machine that is not booted no manager answers: `systemctl
+        // show` prints that it is ignored and exits 0. `is-enabled` reads
+        // the unit files there, so it is the probe, and whether the unit
+        // runs is not read.
+        if lusid_cmd::is_told_offline() {
+            let mut command = Command::new("systemctl");
+            command.args(offline_probe_args(resource));
+            let outcome = command.outcome().await?;
+            let enabled = read_is_enabled(&command.to_string(), outcome)?;
+            return Ok(SystemdState {
+                enabled,
+                active: None,
+            });
+        }
+
         // `systemctl show` is the stable, scriptable interface: it always exits 0 and
         // emits `Key=Value` lines. For a missing unit it still exits 0 with
         // `LoadState=not-found`, so we detect missing units from the output rather than
@@ -270,7 +309,7 @@ impl ResourceType for Systemd {
             // time, systemctl's own stderr surfaces through the apply.
             return Ok(SystemdState {
                 enabled: false,
-                active: false,
+                active: Some(false),
             });
         }
 
@@ -284,14 +323,22 @@ impl ResourceType for Systemd {
         })?;
         let enabled = parse_unit_file_state(unit_file_state)?;
 
-        Ok(SystemdState { enabled, active })
+        Ok(SystemdState {
+            enabled,
+            active: Some(active),
+        })
     }
 
     type Change = SystemdChange;
 
     fn change(resource: &Self::Resource, state: &Self::State) -> Option<Self::Change> {
         let enable = (resource.enabled != state.enabled).then_some(resource.enabled);
-        let active = (resource.active != state.active).then_some(resource.active);
+        // A state that was not read asks for no change: nothing can start
+        // or stop on a machine that is not booted.
+        let active = state
+            .active
+            .is_some_and(|active| active != resource.active)
+            .then_some(resource.active);
         if enable.is_none() && active.is_none() {
             return None;
         }
@@ -358,6 +405,41 @@ fn probe_args(resource: &SystemdResource) -> Vec<&str> {
         &resource.name,
     ]);
     args
+}
+
+/// The arguments `systemctl` is handed for a unit's probe on a machine that
+/// is not booted, where the unit is the system's: `is-enabled` reads the
+/// unit files, with no `--root=`, since the worker is inside the root.
+fn offline_probe_args(resource: &SystemdResource) -> [&str; 3] {
+    debug_assert!(
+        !resource.user,
+        "a user's unit is a plan error offline, so it is never probed there"
+    );
+    ["is-enabled", "--", &resource.name]
+}
+
+/// Whether a unit starts at boot, as `systemctl is-enabled` answered for
+/// it: a pure function of what `command` printed and how it exited.
+///
+/// The answer is the word on the first line of its stdout. The exit code
+/// says no more than the word does: `systemctl` exits 0 for `enabled` and
+/// `static`, 1 for `disabled` and `masked`, and 4 for `not-found`. So a
+/// word is read whatever the code, and only an exit with no word is a
+/// failed probe. `not-found` is a unit with no unit file, which is not
+/// enabled, as on a live machine. Every other word is a `UnitFileState`,
+/// read as the live probe reads it ([`parse_unit_file_state`]), and a word
+/// that function does not know, `bad` among them, is a failed probe.
+fn read_is_enabled(command: &str, outcome: CommandOutcome) -> Result<bool, SystemdStateError> {
+    let stdout = String::from_utf8_lossy(&outcome.stdout);
+    match stdout.lines().next().map(str::trim) {
+        None | Some("") => Err(SystemdStateError::NoAnswer {
+            command: command.to_owned(),
+            status: outcome.status,
+            stderr: String::from_utf8_lossy(&outcome.stderr).trim().to_owned(),
+        }),
+        Some("not-found") => Ok(false),
+        Some(word) => parse_unit_file_state(word),
+    }
 }
 
 /// Map systemd's `ActiveState` string to a boolean "is running" view.
@@ -486,17 +568,179 @@ mod unknown_tests {
             .await;
     }
 
-    #[test]
-    fn a_systemd_atom_applies_in_part_offline() {
-        let unit = SystemdParams {
+    fn unit(active: bool, user: Option<bool>) -> SystemdParams {
+        SystemdParams {
             name: "nginx.service".into(),
             enabled: Some(true),
-            active: Some(true),
-            user: None,
-        };
+            active: Some(active),
+            user,
+        }
+    }
+
+    #[test]
+    fn a_systemd_atom_applies_in_part_offline_and_a_unit_wanted_running_is_left_not_started() {
         assert_eq!(
-            crate::key::offline_answers::<Systemd>(unit),
-            [Offline::InPart]
+            crate::key::offline_answers::<Systemd>(unit(true, None)),
+            [Offline::InPart {
+                left: Some(Left::Start)
+            }]
         );
+        assert_eq!(
+            crate::key::offline_answers::<Systemd>(unit(false, None)),
+            [Offline::InPart { left: None }]
+        );
+    }
+
+    #[test]
+    fn a_unit_of_a_user_s_own_instance_is_a_plan_error_offline() {
+        for active in [true, false] {
+            assert_eq!(
+                crate::key::offline_answers::<Systemd>(unit(active, Some(true))),
+                [Offline::PlanError]
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod offline_probe_tests {
+    use std::os::unix::process::ExitStatusExt;
+
+    use super::*;
+
+    fn nginx(enabled: bool, active: bool) -> SystemdResource {
+        SystemdResource {
+            name: "nginx.service".into(),
+            enabled,
+            active,
+            user: false,
+        }
+    }
+
+    /// What the probe makes of `stdout` where `systemctl` exited with
+    /// `code`.
+    fn read(stdout: &str, code: i32) -> Result<bool, SystemdStateError> {
+        let outcome = CommandOutcome {
+            status: ExitStatus::from_raw(code << 8),
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: b"Failed to connect".to_vec(),
+        };
+        read_is_enabled("systemctl is-enabled -- nginx.service", outcome)
+    }
+
+    /// The code beside each word is the one systemd 257 exits with for it.
+    #[test]
+    fn is_enabled_s_answer_enabled_is_a_unit_that_starts_at_boot() {
+        assert!(read("enabled\n", 0).unwrap());
+    }
+
+    #[test]
+    fn is_enabled_s_answer_disabled_is_a_unit_that_does_not_start_at_boot() {
+        assert!(!read("disabled\n", 1).unwrap());
+    }
+
+    #[test]
+    fn is_enabled_s_answer_not_found_is_a_unit_that_does_not_start_at_boot() {
+        assert!(!read("not-found\n", 4).unwrap());
+    }
+
+    #[test]
+    fn is_enabled_s_answer_static_is_a_unit_that_starts_at_boot() {
+        assert!(read("static\n", 0).unwrap());
+    }
+
+    #[test]
+    fn is_enabled_s_answers_masked_are_a_unit_that_does_not_start_at_boot() {
+        for word in ["masked", "masked-runtime"] {
+            assert!(!read(&format!("{word}\n"), 1).unwrap(), "{word}");
+        }
+    }
+
+    #[test]
+    fn is_enabled_s_other_answers_of_a_unit_file_that_is_in_force_are_a_unit_that_starts_at_boot() {
+        for (word, code) in [
+            ("enabled-runtime", 0),
+            ("alias", 0),
+            ("indirect", 0),
+            ("generated", 0),
+            ("transient", 0),
+            ("linked", 1),
+            ("linked-runtime", 1),
+        ] {
+            assert!(read(&format!("{word}\n"), code).unwrap(), "{word}");
+        }
+    }
+
+    #[test]
+    fn is_enabled_s_answer_bad_and_a_word_it_does_not_know_are_a_failed_probe() {
+        for word in ["bad", "enabled-somehow"] {
+            match read(&format!("{word}\n"), 1) {
+                Err(SystemdStateError::UnknownUnitFileState { state }) => assert_eq!(state, word),
+                other => panic!("expected UnknownUnitFileState for {word}, got {other:?}"),
+            }
+        }
+    }
+
+    /// The word is the answer, so an exit with none is no answer, whatever
+    /// its code: 0 too, as `systemctl show` exits where it is ignored.
+    #[test]
+    fn is_enabled_with_no_word_is_a_failed_probe_that_holds_its_exit_and_its_stderr() {
+        for (stdout, code) in [("", 1), ("", 0), ("\n", 1)] {
+            match read(stdout, code) {
+                Err(SystemdStateError::NoAnswer {
+                    command,
+                    status,
+                    stderr,
+                }) => {
+                    assert_eq!(command, "systemctl is-enabled -- nginx.service");
+                    assert_eq!(status.code(), Some(code));
+                    assert_eq!(stderr, "Failed to connect");
+                }
+                other => panic!("expected NoAnswer for {stdout:?}, got {other:?}"),
+            }
+        }
+    }
+
+    /// `--` stands before the name, as in the live probe, and no `--root=`
+    /// is given: the worker is inside the root.
+    #[test]
+    fn the_offline_probe_asks_is_enabled_of_the_unit_s_name_after_a_double_dash() {
+        assert_eq!(
+            offline_probe_args(&nginx(true, true)),
+            ["is-enabled", "--", "nginx.service"]
+        );
+    }
+
+    #[test]
+    fn a_unit_whose_running_was_not_read_gets_its_enabling_changed_and_no_start_or_stop() {
+        let read = |enabled| SystemdState {
+            enabled,
+            active: None,
+        };
+        for active in [true, false] {
+            assert!(Systemd::change(&nginx(true, active), &read(true)).is_none());
+            let change = Systemd::change(&nginx(true, active), &read(false)).unwrap();
+            assert_eq!((change.enable, change.active), (Some(true), None));
+            let operations: Vec<String> = crate::key::leaves(Systemd::operations(change))
+                .iter()
+                .map(Operation::to_string)
+                .collect();
+            assert_eq!(operations, ["Systemd::Enable(nginx.service)"]);
+        }
+    }
+
+    /// The probe of a worker that was not told it is offline: it asks
+    /// `show`, and reads whether the unit runs.
+    #[test]
+    fn a_unit_whose_running_was_read_is_started_and_stopped_as_wanted() {
+        let read = |active| SystemdState {
+            enabled: true,
+            active: Some(active),
+        };
+        assert!(Systemd::change(&nginx(true, true), &read(true)).is_none());
+        let start = Systemd::change(&nginx(true, true), &read(false)).unwrap();
+        assert_eq!((start.enable, start.active), (None, Some(true)));
+        let stop = Systemd::change(&nginx(true, false), &read(true)).unwrap();
+        assert_eq!((stop.enable, stop.active), (None, Some(false)));
     }
 }

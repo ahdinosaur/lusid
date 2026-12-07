@@ -292,6 +292,66 @@ mod tests {
         }
     }
 
+    /// Version 27 holds nothing of what a run leaves on a machine that is
+    /// not booted: the two events, the `left_offline` of a change set's
+    /// answer and of its handler, and a unit's state with no `active`. A
+    /// reader of it would refuse the events and misread the rest, so the
+    /// two sides are told apart by the version, before any such line is
+    /// read.
+    #[test]
+    fn a_stream_of_the_version_before_what_is_left_offline_is_refused_by_its_version_and_this_one_reads()
+     {
+        const BEFORE: u32 = 27;
+        const { assert!(STREAM_VERSION > BEFORE) };
+
+        // This reader, given the stream of a worker of the version before.
+        let error = StreamReader::new()
+            .read(version_line(BEFORE).as_bytes())
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                StreamError::UnknownVersion { read, known }
+                    if read == BEFORE && known == STREAM_VERSION
+            ),
+            "{error:?}"
+        );
+
+        // A reader of the version before holds this stream's first line
+        // to the same rule, and so takes no line more. What it never
+        // reaches reads here, under this version.
+        let mut reader = StreamReader::new();
+        reader
+            .read(version_line(STREAM_VERSION).as_bytes())
+            .unwrap();
+        let left = reader
+            .read(
+                br#"{"seq":1,"at":"2026-12-06T02:36:43Z","event":{"ResourceLeftOffline":{"atom":"systemd:nginx.service","left":"Start"}}}"#,
+            )
+            .unwrap()
+            .expect("an event");
+        assert!(matches!(
+            left.event,
+            AppUpdate::ResourceLeftOffline {
+                left: lusid_operation::Left::Start,
+                ..
+            }
+        ));
+        let nothing_to_do = reader
+            .read(
+                br#"{"seq":2,"at":"2026-12-06T02:36:43Z","event":{"OperationsLeftOffline":{"resource_epoch":0,"operations":[{"Systemd":{"Restart":{"name":"nginx.service","user":false}}}]}}}"#,
+            )
+            .unwrap()
+            .expect("an event");
+        assert!(matches!(
+            nothing_to_do.event,
+            AppUpdate::OperationsLeftOffline {
+                resource_epoch: 0,
+                ..
+            }
+        ));
+    }
+
     #[test]
     fn a_stream_that_does_not_open_with_a_version_is_refused() {
         let long = format!(r#"{{"ResourceParams":"{}"}}"#, "x".repeat(500));

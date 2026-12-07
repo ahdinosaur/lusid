@@ -39,7 +39,7 @@ The examples below show the `event` alone.
 The first line of every stream is the version:
 
 ```json
-{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":27}}}
+{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":28}}}
 ```
 
 `version` is [`STREAM_VERSION`](src/lib.rs), a whole number. It goes up by
@@ -87,7 +87,7 @@ record's first line, the version, and then the line whose `seq` is the
 point and every line after it:
 
 ```json
-{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":27}}}
+{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":28}}}
 {"seq":7,"at":"2026-12-06T02:36:43.151Z","event":{"ResourceStatesNodeStart":{"atom":"apt:curl"}}}
 {"seq":8,"at":"2026-12-06T02:36:43.160Z","event":{"ResourceStatesNodeComplete":{"atom":"apt:curl","state":"..."}}}
 ```
@@ -302,6 +302,8 @@ Outline:
       `ResourceChangesNode { atom, change: Option<ResourceChange> }`.
       `None` is a no-op leaf and prunes the leaf from later projections.
 
+      A run that was told its machine is not booted sends `ResourceLeftOffline { atom, left }` ahead of that event, for an atom that wants what such a machine cannot be given: `{"ResourceLeftOffline":{"atom":"systemd:nginx.service","left":"Start"}}`. `left` is `Start` for a unit wanted running, which nothing can start there. The atom's change holds nothing of that part, so an atom with this event and no change is not as the plan wants it. A preview sends it too.
+
    c. **Plan ops**: per-changed-atom
       `OperationsNode { atom, operations: PlanTree<Operation> }`.
 
@@ -354,6 +356,8 @@ Outline:
    f. **On-change phase**: same shape with `phase: OnChange`, carrying the
       `on_change` handlers for any plan-item branch whose latest atom landed
       in this epoch and which had at least one atom change.
+
+      On a machine that is not booted, a handler that acts on what is running is nothing to do, as a unit's restart. The run starts none of those, and holds none in an `OperationsApplyEpochAdded`. It says which it left, once for an epoch that has one, as the phase begins: `OperationsLeftOffline { resource_epoch, operations }`, each operation once, in the order the handlers fire.
 
    On the first failing op, an extra `OperationApplyComplete { error: Some(..) }`
    is emitted, followed by one `ResourceApplyFailed { atom, error }` per
@@ -540,7 +544,7 @@ order of the keys. Those are the atoms of the tree where `selection` is
 empty:
 
 ```json
-{"atom":"directory:/srv/data","paths":["data"],"resource_type":"directory","follows_a_change":false,"pulled_in":false,"answer":{"Change":{"kind":"Added","change":{"Directory":{"Create":{"path":"/srv/data"}}}}}}
+{"atom":"directory:/srv/data","paths":["data"],"resource_type":"directory","follows_a_change":false,"pulled_in":false,"answer":{"Change":{"kind":"Added","change":{"Directory":{"Create":{"path":"/srv/data"}}}}},"left_offline":null}
 ```
 
 - `atom` is the atom's key and `paths` its paths, as the tree holds them.
@@ -561,6 +565,7 @@ empty:
   requires it: no name of `selection` names it, and an atom that a name
   names requires it, directly or through other atoms. It is `false` of
   every atom where `selection` is empty.
+- `left_offline` says what the atom wants that an apply would leave, where the preview was told its machine is not booted: `"Start"` for a unit wanted running, and `null` for every other atom and on a machine that is booted. It stands beside `answer`, which says nothing of that part: an atom with `NoChange` and something left is not as the plan wants it.
 
 `handlers` holds one entry for each plan item whose `on_change` would
 fire, in the order of the items' paths. An item none of whose atoms would
@@ -569,7 +574,7 @@ change has no entry.
 An atom that is unknown fires nothing here: whether its item's handlers fire is known once an apply has probed it.
 
 ```json
-{"item":"web/conf","atoms":["file:/etc/nginx/nginx.conf"],"operations":[{"Systemd":{"Reload":{"name":"nginx","user":false}}}]}
+{"item":"web/conf","atoms":["file:/etc/nginx/nginx.conf"],"operations":[{"Systemd":{"Reload":{"name":"nginx","user":false}}}],"left_offline":[]}
 ```
 
 - `item` is the path of the item.
@@ -577,7 +582,8 @@ An atom that is unknown fires nothing here: whether its item's handlers fire is 
   the keys.
 - `operations` holds its `on_change` operations, as the plan declares
   them. An apply may run fewer: equal operations of handlers that fire in
-  one epoch run once.
+  one epoch run once, and it starts none of those in `left_offline`.
+- `left_offline` holds those of `operations` that are nothing to do, where the preview was told its machine is not booted: an apply starts none of them. It is empty on a machine that is booted. `FiredHandler::runs` gives the others. An apply held to the change set holds a handler to both lists.
 
 `digest` names the change set, as `sha256:` and 64 hex digits. It is a
 function of `selection`, `answers` and `handlers` and of nothing else: two
@@ -608,8 +614,9 @@ since the one that was approved.
   alone does.
 - Two answers are the same where their `answer` is written the same on the
   wire (`written_alike`), which is what an apply held to a change set
-  compares. Two entries of `handlers` are the same where the whole entry
-  is.
+  compares, and where their `left_offline` is the same too, which such an
+  apply does not compare: what is left of an atom makes no operation. Two
+  entries of `handlers` are the same where the whole entry is.
 - `follows_a_change`, `pulled_in`, `paths` and `selection` are not
   compared: they say how an answer was come by, and not what an apply
   would do. So two change sets of different digests may differ in nothing.
@@ -622,6 +629,8 @@ NoChange | Changed { ops: None } -> Changed { ops: Some } -> Failed`;
 per-leaf events trigger transitions and invalid (state, event) pairs return
 `AppViewError::InvalidLeafTransition`. `Failed` is terminal and only
 reachable from `Changed { ops: Some }`. See [`LeafState`](src/lib.rs).
+
+A leaf holds what the run leaves of its atom on a machine that is not booted, `left_offline`, once a `ResourceLeftOffline` names the atom, which the view takes between the atom's probe and its change. `AppView::left_offline_of_atom` reads it. A reader shows a `NoChange` leaf that holds one as not as wanted: the plain log gives it a `[left]` line in place of `[ok]`, and the TUI a badge of its own. The view keeps each `OperationsLeftOffline` under `operations_left_offline`.
 
 An atom that several items declare is one leaf of the tree, so the view
 holds it once, where it stands, and the TUI's tree and the plain log each

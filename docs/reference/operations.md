@@ -30,8 +30,10 @@ A worker that is told its machine is not booted (see the [resources reference](.
 | Operation | Offline |
 | --- | --- |
 | `@operation/command` | Runs, as on a live machine. |
-| `@operation/systemd` | Not built yet. Until it is, the operation runs `systemctl`, which under `SYSTEMD_OFFLINE=1` starts, stops, restarts and reloads nothing and exits 0: the operation reads as done and did nothing. |
+| `@operation/systemd` | `start`, `stop`, `restart` and `reload` are nothing to do: each acts on a running unit, and nothing runs. The operation is never started, and the run shows it as nothing to do. `enable` and `disable` run, as on a live machine: they act on the unit files. With `user: true` those two are a plan error that names the item, since the worker is root in the root and acts as no other user. |
 | `@operation/podman`, `@operation/podman-compose` | A plan error that names the item, whatever the action. |
+
+An operation that is nothing to do is never run and read as done: under `SYSTEMD_OFFLINE=1` a `systemctl restart` exits 0 and does nothing. The run says which operations it left, where its handlers fire: in the plain log on a `[left]` line, in a preview at the end of the item's `[would fire]` line, and in the stream as the event `OperationsLeftOffline` and the `left_offline` of a change set's handler. An epoch whose handlers hold nothing else asks for no approval.
 
 ## `@operation/command`
 

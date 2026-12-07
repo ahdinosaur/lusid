@@ -91,7 +91,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD_NO_PAD;
 use jiff::Timestamp;
-use lusid_operation::Operation;
+use lusid_operation::{Left, Operation};
 use lusid_plan::{Atom, PlanMeta, PlanPath, PlanTree, SelectionName};
 pub use lusid_resource::ChangeKind;
 use lusid_resource::{AtomKey, Resource, ResourceChange, ResourceParams, ResourceState};
@@ -123,7 +123,7 @@ pub use unapproved::{Difference, Unapproved};
 /// renamed, removed or given another meaning, or a kind of a failed run's
 /// error added. A [`StreamReader`] refuses an event it does not know, and
 /// so a kind of error it does not know, and skips a field it does not know.
-pub const STREAM_VERSION: u32 = 27;
+pub const STREAM_VERSION: u32 = 28;
 
 /// One line of the stream: an event, its place in the run's stream, and
 /// when it was written.
@@ -295,6 +295,18 @@ pub enum AppUpdate {
         change: Option<ResourceChange>,
     },
 
+    /// What the atom whose key `atom` is wants that the run leaves, since
+    /// its machine is not booted: a unit wanted running, which nothing
+    /// can start there. Sent after the atom's probe and before its
+    /// `ResourceChangesNode`, whose change holds nothing of that part, by
+    /// a run that was told its machine is not booted, an apply and a
+    /// preview alike. An atom with this event and no change is not as the
+    /// plan wants it.
+    ResourceLeftOffline {
+        atom: AtomKey,
+        left: Left,
+    },
+
     /// Per-leaf operations subtree (one or more concrete operations to
     /// execute). Replaces the leaf of the atom whose key `atom` is in the
     /// operations tree.
@@ -317,6 +329,17 @@ pub enum AppUpdate {
         epoch_index: usize,
         resource_epoch: usize,
         phase: Phase,
+        operations: Vec<Operation>,
+    },
+
+    /// The `on_change` operations due in `resource_epoch` that are nothing
+    /// to do, since the machine is not booted: each acts on what is
+    /// running, as a unit's restart does, and nothing runs there. None of
+    /// them is started, and none is in an `OperationsApplyEpochAdded`.
+    /// Sent once for an epoch that has one, as its on-change phase begins,
+    /// each operation once, in the order the handlers fire.
+    OperationsLeftOffline {
+        resource_epoch: usize,
         operations: Vec<Operation>,
     },
 
@@ -1098,6 +1121,11 @@ pub enum ResourcesNode {
         /// The path of each plan item that declares the atom.
         paths: Vec<PlanPath>,
         state: LeafState,
+        /// What the atom wants that the run leaves, since its machine is
+        /// not booted: `Some` once an
+        /// [`AppUpdate::ResourceLeftOffline`] names the atom. A leaf that
+        /// is `NoChange` with something left is not as the plan wants it.
+        left_offline: Option<Left>,
     },
 }
 
@@ -1338,6 +1366,10 @@ pub struct AppView {
     /// What the run said of itself as it began: `Some` once
     /// [`AppUpdate::RunStarted`] is folded.
     pub started: Option<RunStart>,
+    /// The `on_change` operations that were nothing to do, since the
+    /// machine is not booted, each list with its resource epoch: an entry
+    /// for each [`AppUpdate::OperationsLeftOffline`] folded.
+    pub operations_left_offline: Vec<(usize, Vec<Operation>)>,
     /// How the run ended, with the error of a failed run: `Some` once
     /// [`AppUpdate::RunEnded`] is folded. The view cannot see its stream
     /// end, so `None` is a run still going or one that ended with no final
@@ -1482,6 +1514,30 @@ impl AppView {
                     self.had_changes = true;
                 }
             }
+            ResourceLeftOffline { atom, left } => {
+                let index = self.leaf_index("ResourceLeftOffline", &atom)?;
+                let Some(Some(crate::ResourcesNode::Leaf {
+                    state,
+                    left_offline,
+                    ..
+                })) = self
+                    .resources
+                    .as_mut()
+                    .map(|resources| &mut resources.nodes[index])
+                else {
+                    unreachable!("`index_of` gives the arena index of a leaf");
+                };
+                // It comes between the atom's probe and its change, and
+                // leaves the state where it is.
+                if !matches!(state, LeafState::Probed { .. }) {
+                    return Err(AppViewError::InvalidLeafTransition {
+                        event: "ResourceLeftOffline",
+                        atom,
+                        state: state.name(),
+                    });
+                }
+                *left_offline = Some(left);
+            }
             OperationsNode { atom, operations } => {
                 let seq = self.ops_seq_counter;
                 self.transition_leaf("OperationsNode", &atom, |prev| match prev {
@@ -1532,6 +1588,13 @@ impl AppView {
             // none.
             EpochReady { .. } => {}
 
+            OperationsLeftOffline {
+                resource_epoch,
+                operations,
+            } => {
+                self.operations_left_offline
+                    .push((resource_epoch, operations));
+            }
             OperationApplyStart { index: (e, o) } => {
                 let op = self.op_mut(e, o)?;
                 op.is_complete = false;
@@ -1792,6 +1855,16 @@ impl AppView {
         self.resources.as_ref()?.index_of(key)
     }
 
+    /// What the atom `key` names wants that the run leaves, since its
+    /// machine is not booted, and `None` for an atom with nothing left.
+    pub fn left_offline_of_atom(&self, key: &AtomKey) -> Option<Left> {
+        let resources = self.resources.as_ref()?;
+        match resources.nodes.get(resources.index_of(key)?)?.as_ref()? {
+            ResourcesNode::Leaf { left_offline, .. } => *left_offline,
+            ResourcesNode::Branch { .. } => None,
+        }
+    }
+
     /// The state of the atom `key` names, under the same rule.
     pub fn state_of_atom(&self, key: &AtomKey) -> Option<&LeafState> {
         let resources = self.resources.as_ref()?;
@@ -2035,6 +2108,7 @@ fn append_resources_tree_nodes(
                 state: LeafState::Planned {
                     resource: node.resource,
                 },
+                left_offline: None,
             }));
             index
         }
@@ -2220,6 +2294,83 @@ mod tests {
             .unwrap();
         assert!(matches!(leaf_state(&v, 1), LeafState::NoChange { .. }));
         assert!(!v.had_changes);
+    }
+
+    /// What a run leaves of an atom comes between the atom's probe and
+    /// its change: the leaf holds it, and goes on to its change as ever.
+    #[test]
+    fn what_a_run_leaves_of_an_atom_offline_is_folded_after_its_probe_and_refused_before_one() {
+        let left = || AppUpdate::ResourceLeftOffline {
+            atom: key("/a"),
+            left: Left::Start,
+        };
+        let probing = app_view_with_two_leaves()
+            .update(AppUpdate::ResourceStatesNodeStart { atom: key("/a") })
+            .unwrap();
+        let err = probing.clone().update(left()).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                AppViewError::InvalidLeafTransition {
+                    event: "ResourceLeftOffline",
+                    state: "Probing",
+                    ..
+                }
+            ),
+            "got {err:?}"
+        );
+        let probed = probing
+            .update(AppUpdate::ResourceStatesNodeComplete {
+                atom: key("/a"),
+                state: file_state(),
+            })
+            .unwrap();
+        assert_eq!(probed.left_offline_of_atom(&key("/a")), None);
+
+        for change in [None, Some(apt_change())] {
+            let is_change = change.is_some();
+            let v = probed
+                .clone()
+                .update(left())
+                .unwrap()
+                .update(AppUpdate::ResourceChangesNode {
+                    atom: key("/a"),
+                    change,
+                })
+                .unwrap();
+            assert_eq!(v.left_offline_of_atom(&key("/a")), Some(Left::Start));
+            assert_eq!(v.left_offline_of_atom(&key("/b")), None);
+            assert_eq!(
+                matches!(leaf_state(&v, 1), LeafState::Changed { .. }),
+                is_change
+            );
+            assert_eq!(
+                matches!(leaf_state(&v, 1), LeafState::NoChange { .. }),
+                !is_change
+            );
+        }
+
+        let err = app_view_with_two_leaves()
+            .update(AppUpdate::ResourceLeftOffline {
+                atom: key("/nowhere"),
+                left: Left::Start,
+            })
+            .unwrap_err();
+        assert!(matches!(err, AppViewError::NoSuchAtom { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn the_operations_a_run_leaves_offline_are_folded_with_their_epoch() {
+        let v = AppView::default()
+            .update(AppUpdate::OperationsLeftOffline {
+                resource_epoch: 1,
+                operations: vec![command_op("reload")],
+            })
+            .unwrap();
+        assert_eq!(v.operations_left_offline.len(), 1);
+        let (epoch, operations) = &v.operations_left_offline[0];
+        assert_eq!((*epoch, operations.len()), (1, 1));
+        assert!(v.operations_epochs.is_empty(), "none of them is run");
     }
 
     #[test]
@@ -3182,6 +3333,7 @@ mod tests {
                 item: "item".parse().expect("a path"),
                 atoms: vec![key("/b")],
                 operations: vec![command_op("reload")],
+                left_offline: vec![],
             }],
         );
         for of_b in [answers_for_b, fired_by_b] {
@@ -3575,6 +3727,7 @@ mod tests {
                 item: "item".parse().expect("the test's path is one"),
                 atoms: vec![key("/nowhere")],
                 operations: vec![command_op("reload")],
+                left_offline: vec![],
             }],
         );
         for change_set in [answered, fired] {
@@ -3613,6 +3766,13 @@ mod tests {
                     change: None,
                 },
                 r#"{"ResourceChangesNode":{"atom":"file:/a","change":null}}"#,
+            ),
+            (
+                AppUpdate::ResourceLeftOffline {
+                    atom: key("/a"),
+                    left: Left::Start,
+                },
+                r#"{"ResourceLeftOffline":{"atom":"file:/a","left":"Start"}}"#,
             ),
             (
                 AppUpdate::ResourceApplyFailed {

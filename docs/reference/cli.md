@@ -428,7 +428,8 @@ run succeeded: 2 atom(s) would change
 - Each atom that would change has a `[would change]` line, in the order of the keys: the atom by its [key](./resources.md#keys) and by what the plan asks of it, the kind of the change, `added`, `removed` or `modified`, and the change.
 - `follows a change` marks a prediction: the atom is in a later epoch than an atom that would change, so an apply would probe it again after that change, and may find another answer.
 - Each plan item whose handlers would fire has a `[would fire]` line: the item's [path](./plan-syntax.md#paths), its `on_change` operations, and the atoms whose change fires them, each named as on its own line.
-- An atom that would not change has no line. Where nothing would change, the `[change set]` line stands alone and the final line reads `run succeeded: nothing would change`.
+- An atom that would not change has no line, unless an apply would leave something of it, see below. Where nothing would change, the `[change set]` line stands alone and the final line reads `run succeeded: nothing would change`.
+- A preview of a machine that is [not booted](./resources.md#offline) says what an apply would leave. An atom that wants what such a machine cannot be given has a `[would leave]` line, after its `[would change]` line or by itself where it would not change, as `[would leave] systemd:nginx.service ...: not started: nothing can start on a machine that is not booted`. A `[would fire]` line gives the operations an apply would run, and ends with those that are nothing to do there, after `; nothing to do on a machine that is not booted:`. It reads `no operation` where the item has no other.
 - An atom that is unknown has an `[unknown]` line, at its key's place among the `[would change]` lines. The `[change set]` line and the final line then count those atoms too:
 
 ```
@@ -449,6 +450,7 @@ Under [`--json`](#--json) stdout is the worker's stream, and the change set is t
 - `selection` holds the names `--select` gave, each once, the keys before the paths, and is empty for a preview of the whole plan.
 - `answers` holds one entry for every atom the preview covers, in the order of the keys: its key under `atom`, the `paths` of the plan items that declare it, its `resource_type`, `follows_a_change`, `pulled_in`, and its `answer`. An `answer` is `NoChange`, a `Change` with its `kind` and the `change` itself, or `Unknown`, which holds neither. `pulled_in` is `true` for an atom that no name of the selection names, which the preview covers because a selected atom requires it.
 - `handlers` holds one entry for each plan item whose handlers would fire: its `item`, the `atoms` whose change fires it, and its `operations`.
+- An answer's `left_offline` and a handler's `left_offline` say what an apply would leave on a machine that is [not booted](./resources.md#offline): `null` and `[]` on a machine that is. [`lusid-apply-stdio`](../../apply-stdio/README.md#the-change-set) has both.
 - The final event of a preview that succeeded says `had_changes` is `false`, since the run changed nothing. What would change is in the change set alone.
 - A preview that fails sends no change set.
 - [`apply-stdio`](../../apply-stdio/README.md) says what the digest is computed over.
@@ -587,7 +589,7 @@ What the fresh preview's Tree page shows:
 - Each plan item whose handlers would fire for other atoms or with other operations than approved, as `other than approved`, and each whose handlers the approved change set did not hold, as `not approved`.
 - The pane with the digest counts the atoms and the items that differ. It names what only the approved change set holds, which the plan may no longer hold: the atoms it alone answers for, and the items whose handlers would fire in it alone.
 - `d` shows the whole preview, with the same marks, and `d` again shows what differs alone. The Epochs page shows the whole preview always.
-- Two answers are the same where both say no change, both say unknown, or both hold the same change, to the last byte it would write and the last byte it would replace. Whether an answer is a prediction is not compared, so an atom that is no longer one, and would change as approved, is not listed.
+- Two answers are the same where both say no change, both say unknown, or both hold the same change, to the last byte it would write and the last byte it would replace, and both say the same of what an apply would [leave offline](./resources.md#a-unit-offline). Whether an answer is a prediction is not compared, so an atom that is no longer one, and would change as approved, is not listed.
 
 How the flow ends from there:
 
@@ -807,6 +809,7 @@ It sets `readOnlyHint` to `false`, since reaching a machine writes lusid's own f
       "follows_a_change": false,
       "key": "directory:/srv/www",
       "kind": "Added",
+      "left_offline": null,
       "paths": ["www"],
       "pulled_in": false,
       "resource_type": "directory",
@@ -819,6 +822,7 @@ It sets `readOnlyHint` to `false`, since reaching a machine writes lusid's own f
       "follows_a_change": true,
       "key": "file:/srv/www/motd",
       "kind": "Added",
+      "left_offline": null,
       "paths": ["motd"],
       "pulled_in": false,
       "resource_type": "file",
@@ -828,6 +832,7 @@ It sets `readOnlyHint` to `false`, since reaching a machine writes lusid's own f
       "atoms": ["file:/srv/www/motd"],
       "entry": "handler",
       "item": "motd",
+      "left_offline": "",
       "operations": "Command(echo reloaded)",
       "shortened": []
     },
@@ -838,6 +843,7 @@ It sets `readOnlyHint` to `false`, since reaching a machine writes lusid's own f
       "follows_a_change": false,
       "key": "apt:curl",
       "kind": null,
+      "left_offline": null,
       "paths": ["tools"],
       "pulled_in": false,
       "resource_type": "apt",
@@ -856,7 +862,8 @@ It sets `readOnlyHint` to `false`, since reaching a machine writes lusid's own f
 - `follows_a_change` is `true` where the atom is in a later epoch than an atom that would change. Its answer is then a prediction: an apply would probe it again after that change, and may find another answer.
 - `pulled_in` is `true` where no name of `select` names the atom: the preview covers it because a selected atom requires it. It is `false` for every atom of a preview of the whole plan.
 - A handler's `item` is the [path](./plan-syntax.md#paths) of the plan item whose `on_change` it is, its `atoms` are the keys of the atoms whose change fires it, and its `operations` are the item's `on_change` operations as lusid shows them to a person, with a newline between one and the next.
-- `shortened` says whether the entry's text was cut, an atom's `change` or a handler's `operations`: see [A bounded result](#a-bounded-result).
+- `left_offline` says what an apply would leave on a machine that is [not booted](./resources.md#offline). An atom's is what it wants and would not get, as lusid says it to a person, and `null` for an atom with nothing left. Such an atom is listed with those that would change, whatever its `answer`. A handler's holds those of its `operations` that are nothing to do there, written as `operations` is, and is empty on a machine that is booted.
+- `shortened` says whether the entry's text was cut, an atom's `change` or a handler's `operations` or `left_offline`: see [A bounded result](#a-bounded-result).
 - `digest` names the change set, written `sha256:` and 64 hex digits. It is the digest the [`preview`](#preview) command gives for the same plan and the same machine, in its `[change set]` line and in its `ChangeSet` event.
 - `selection` holds the names the change set covers, as the change set holds them, and is empty for the whole plan.
 - `counts` holds how many `atoms` the change set answers for, how many of them `would_change`, how many are `unknown`, and how many plan items' `handlers` would fire.
@@ -1018,7 +1025,9 @@ It sets `readOnlyHint` to `false` and leaves `destructiveHint` unset, as `plan_t
   | `RunCovers` | How many atoms the run's selection names, `atoms_selected`, and how many more were pulled in, `atoms_pulled_in`. |
   | `ResourceStatesNodeStart`, `ResourceStatesNodeComplete` | The `atom` whose probe started or ended, and for the second its `state`, as the plain log shows it. |
   | `ResourceChangesNode` | The `atom`, and the `kind` and the `change` as `plan_preview` shows them. Both are `null` for an atom that is as the plan wants it. |
+  | `ResourceLeftOffline` | The `atom`, and under `left` what it wants that the run leaves, since its machine is [not booted](./resources.md#offline), as the plain log says it. It comes ahead of the atom's `ResourceChangesNode`. |
   | `OperationsNode` | The `atom`, and how many operations its change takes, `operations_total`. |
+  | `OperationsLeftOffline` | The resource `epoch`, and the `on_change` `operations` it starts none of, since the machine is not booted, a line for each. |
   | `OperationsApplyEpochAdded` | The resource `epoch` (counted from `1`, as the plain log's `[epoch]` line gives it), the `phase`, `change` or `on-change`, and the `operations` it runs, a line for each: its name, then the operation as lusid shows it to a person. |
   | `OperationApplyStart`, `OperationApplyComplete` | The `operation`, and for the second its `error`, `null` where it succeeded. |
   | `OperationOutput` | What an operation printed, and what the stream left out of it: see below. |
@@ -1371,7 +1380,7 @@ Stdout is then the stream of the `lusid-apply` worker: one JSON object per line,
 Four lines of one run's sixteen:
 
 ```json
-{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":27}}}
+{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":28}}}
 {"seq":1,"at":"2026-12-06T02:36:43.123Z","event":{"RunStarted":{"run":"20261206-023643-123-apply","kind":"Apply","plan":"plans/web.lusid","selection":[],"change_set":null}}}
 {"seq":3,"at":"2026-12-06T02:36:43.151Z","event":{"ResourcesStart":{}}}
 {"seq":15,"at":"2026-12-06T02:36:44.902Z","event":{"RunEnded":{"Succeeded":{"had_changes":true}}}}

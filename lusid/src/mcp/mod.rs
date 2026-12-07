@@ -489,6 +489,12 @@ enum PreviewEntry {
         /// diff of its text. `None` unless the atom would change.
         change: Option<String>,
 
+        /// What an apply would leave of the atom, where the preview's
+        /// machine is not booted, as lusid says it to a person: a unit
+        /// wanted running, which nothing can start there. `None` for an
+        /// atom with nothing left, and on a machine that is booted.
+        left_offline: Option<String>,
+
         /// The `change`, where it was cut to fit [`bound::MAX_TEXT_BYTES`].
         shortened: Vec<Shortened>,
     },
@@ -504,6 +510,11 @@ enum PreviewEntry {
         /// The item's `on_change` operations, as lusid shows them to a
         /// person, with a newline between one and the next.
         operations: String,
+
+        /// Those of `operations` an apply would start none of, where the
+        /// preview's machine is not booted, written as `operations` is.
+        /// Empty on a machine that is booted.
+        left_offline: String,
 
         /// The `operations`, where they were cut to fit
         /// [`bound::MAX_TEXT_BYTES`].
@@ -1537,11 +1548,17 @@ fn preview_entries(change_set: &ChangeSet) -> Vec<PreviewEntry> {
     let (settled, open): (Vec<&AtomAnswer>, Vec<&AtomAnswer>) = change_set
         .answers()
         .iter()
-        .partition(|answer| matches!(answer.answer, Answer::NoChange {}));
+        .partition(|answer| is_as_wanted(answer));
     let handlers = change_set.handlers().iter().map(handler_entry);
     let open = open.into_iter().map(atom_entry);
     let settled = settled.into_iter().map(atom_entry);
     open.chain(handlers).chain(settled).collect()
+}
+
+/// Whether the atom is as the plan wants it: it would not change, and an
+/// apply would leave nothing of what it wants.
+fn is_as_wanted(answer: &AtomAnswer) -> bool {
+    matches!(answer.answer, Answer::NoChange {}) && answer.left_offline.is_none()
 }
 
 /// What a change set answers for one atom, as the preview tool lists it:
@@ -1567,6 +1584,7 @@ fn atom_entry(answer: &AtomAnswer) -> PreviewEntry {
         answer: word,
         kind,
         change,
+        left_offline: answer.left_offline.map(|left| left.to_string()),
         shortened,
     }
 }
@@ -1580,12 +1598,19 @@ fn handler_entry(handler: &FiredHandler) -> PreviewEntry {
         .iter()
         .map(|operation| operation.render().to_plain_string())
         .collect();
+    let left_offline: Vec<String> = handler
+        .left_offline
+        .iter()
+        .map(|operation| operation.render().to_plain_string())
+        .collect();
     let mut shortened = Vec::new();
     let operations = shorten("operations", &operations.join("\n"), &mut shortened);
+    let left_offline = shorten("left_offline", &left_offline.join("\n"), &mut shortened);
     PreviewEntry::Handler {
         item: handler.item.clone(),
         atoms: handler.atoms.clone(),
         operations,
+        left_offline,
         shortened,
     }
 }
@@ -1955,6 +1980,10 @@ impl<V: DevVms> Server<V> {
             of an earlier epoch. The answer is then a prediction, which that change may alter. \
             `pulled_in` is true where no name of `select` names the atom, \
             which is covered because a selected atom requires it. \
+            `left_offline` is what an atom wants that an apply would leave on a machine \
+            that is not booted, and null for any other atom: an atom that holds one is not \
+            as the plan wants it, whatever its `answer`. A handler's `left_offline` holds \
+            those of its `operations` that are nothing to do on such a machine. \
             An entry whose `entry` is `handler` is a plan item whose `on_change` handlers \
             would fire: its `item`, the item's path, the `atoms` whose change fires it, \
             by their keys, and its `operations` as lusid shows them to a person, \
@@ -2430,6 +2459,9 @@ impl<V: DevVms> Server<V> {
             as `plan_preview` shows them, and null for both where it is as the plan wants it. \
             `OperationsApplyEpochAdded` holds the `operations` an epoch runs, a line for each: \
             its name, then the operation as lusid shows it to a person. \
+            `ResourceLeftOffline` holds under `left` what an atom wants that the run leaves, \
+            and `OperationsLeftOffline` the `on_change` `operations` an epoch starts none of, \
+            each since the machine is not booted. \
             `OperationApplyComplete` holds the `error` of an operation that failed, or null. \
             No result holds what an operation printed: an `OperationOutput` entry stands for \
             each chunk of output from its `seq` through its `through`, and holds how many \
@@ -2836,6 +2868,7 @@ mod tests {
                 item: "web/b".parse().expect("a path"),
                 atoms: vec![AtomKey::new("file", "/srv/b")],
                 operations: vec![reload("nginx"), reload("php-fpm")],
+                left_offline: vec![],
             }],
         );
 
@@ -2852,6 +2885,7 @@ mod tests {
                     answer,
                     kind,
                     change: change.map(str::to_owned),
+                    left_offline: None,
                     shortened: Vec::new(),
                 }
             };
@@ -2871,6 +2905,7 @@ mod tests {
                     item: "web/b".parse().expect("a path"),
                     atoms: vec![AtomKey::new("file", "/srv/b")],
                     operations: "Systemd::Reload(nginx)\nSystemd::Reload(php-fpm)".to_owned(),
+                    left_offline: String::new(),
                     shortened: Vec::new(),
                 },
                 atom("/srv/a", "a", false, AnswerWord::NoChange, None, None),
@@ -2888,6 +2923,53 @@ mod tests {
         );
     }
 
+    /// An atom that would not change, and of which an apply would leave
+    /// something, is not as the plan wants it: it is listed before the
+    /// handlers, with what is left.
+    #[test]
+    fn an_atom_and_a_handler_of_a_machine_that_is_not_booted_say_what_an_apply_would_leave() {
+        let left = AtomAnswer {
+            left_offline: Some(lusid_resource::Left::Start),
+            ..AtomAnswer::new(&absent("/srv/b", "b"), false, None)
+        };
+        let change_set = ChangeSet::new(
+            vec![AtomAnswer::new(&absent("/srv/a", "a"), false, None), left],
+            vec![FiredHandler {
+                item: "b".parse().expect("a path"),
+                atoms: vec![AtomKey::new("file", "/srv/b")],
+                operations: vec![reload("nginx")],
+                left_offline: vec![reload("nginx")],
+            }],
+        );
+        let entries = preview_entries(&change_set);
+        let said: Vec<(String, String)> = entries
+            .iter()
+            .map(|entry| match entry {
+                PreviewEntry::Atom {
+                    key, left_offline, ..
+                } => (key.to_string(), left_offline.clone().unwrap_or_default()),
+                PreviewEntry::Handler {
+                    item,
+                    operations,
+                    left_offline,
+                    ..
+                } => (format!("{item} fires [{operations}]"), left_offline.clone()),
+            })
+            .collect();
+        let pair = |one: &str, other: &str| (one.to_owned(), other.to_owned());
+        assert_eq!(
+            said,
+            [
+                pair(
+                    "file:/srv/b",
+                    "not started: nothing can start on a machine that is not booted"
+                ),
+                pair("b fires [Systemd::Reload(nginx)]", "Systemd::Reload(nginx)"),
+                pair("file:/srv/a", ""),
+            ]
+        );
+    }
+
     #[test]
     fn an_entry_cuts_a_long_text_and_says_which() {
         let path = "/srv/".to_owned() + &"w".repeat(bound::MAX_TEXT_BYTES);
@@ -2897,6 +2979,7 @@ mod tests {
             item: "www".parse().expect("a path"),
             atoms: vec![atom.key.clone()],
             operations: vec![reload(&path), reload("nginx")],
+            left_offline: vec![],
         };
 
         let PreviewEntry::Atom {

@@ -46,7 +46,7 @@ Every atom has a key, an [`AtomKey`](./src/key.rs): its resource type, what name
    - It decides nothing more. The run makes the atom unknown only in a preview, and only where something the atom requires is still to be applied.
 6. Say what its atom does on a machine that is not booted, in `ResourceType::offline`, with a test beside it that holds the answer:
    - It is a pure function of the atom: `Offline::AsLive` where the probe and the operations only read and write files, or run a program that needs nothing running; `Offline::PlanError` where they need a running machine, or would leave in a root what must differ on every machine made from it.
-   - `Offline::InPart` is for a type whose probe and operations themselves do less offline, and show what they left.
+   - `Offline::InPart` is for a type whose probe and operations themselves do less offline. Its `left` is what the atom wants of the part that is not applied, a `Left`, and `None` where the atom wants nothing of it. The run shows it beside the atom, so that an atom with no change and something left never reads as one that is as wanted. The probe asks `lusid_cmd::is_told_offline` and reads what a machine that is not booted can answer, and its state says what it did not read.
    - Give it its place in the table of the [resources reference](../docs/reference/resources.md#offline).
 7. Declare its params in its impl of `DeclaredParams`, beside the parser: `MEANS`, what the type manages, and `SHAPES`, each shape its params take, with a line for every param. This is the type's entry in the catalog:
    - A shape is what one arm of the parser reads: the params it asks for as required, and those it asks for as optional.

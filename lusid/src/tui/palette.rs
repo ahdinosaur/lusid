@@ -13,6 +13,9 @@ pub enum Badge {
     Running,
     /// Resolved with no change.
     Ok,
+    /// Resolved with no change, and not as wanted: the machine is not
+    /// booted, and the run leaves what the atom wants of a running one.
+    LeftOffline,
     /// A preview could not probe it until what it requires is applied.
     Unknown,
     /// Resolved with a pending or applied change.
@@ -28,6 +31,7 @@ impl Badge {
             Badge::Planned => "▸",
             Badge::Running => "↻",
             Badge::Ok => "✓",
+            Badge::LeftOffline => "–",
             Badge::Unknown => "?",
             Badge::Changed => "~",
             Badge::Failed => "✗",
@@ -44,6 +48,7 @@ impl Badge {
             Badge::Ok => Style::default()
                 .fg(Color::Green)
                 .add_modifier(Modifier::DIM),
+            Badge::LeftOffline => Style::default().fg(Color::Cyan),
             Badge::Unknown => Style::default().fg(Color::Magenta),
             Badge::Changed => Style::default().fg(Color::Yellow),
             Badge::Failed => Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
@@ -51,16 +56,17 @@ impl Badge {
     }
 }
 
-/// Merge two child badges into a single parent rollup. Precedence:
-/// `Failed > Running > Changed > Unknown > Ok > Planned > LeftOut`. Applied
-/// repeatedly across a branch's children to derive the branch badge.
+/// Merge two child badges into a single parent rollup, applied repeatedly
+/// across a branch's children to derive the branch badge. Precedence:
+/// `Failed > Running > Changed > Unknown > LeftOffline > Ok > Planned > LeftOut`.
 pub fn rollup(a: Badge, b: Badge) -> Badge {
     use Badge::*;
     let rank = |x: Badge| match x {
-        Failed => 6,
-        Running => 5,
-        Changed => 4,
-        Unknown => 3,
+        Failed => 7,
+        Running => 6,
+        Changed => 5,
+        Unknown => 4,
+        LeftOffline => 3,
         Ok => 2,
         Planned => 1,
         LeftOut => 0,
@@ -76,6 +82,8 @@ mod tests {
     fn rollup_precedence() {
         assert_eq!(rollup(Badge::LeftOut, Badge::Planned), Badge::Planned);
         assert_eq!(rollup(Badge::Planned, Badge::Ok), Badge::Ok);
+        assert_eq!(rollup(Badge::Ok, Badge::LeftOffline), Badge::LeftOffline);
+        assert_eq!(rollup(Badge::LeftOffline, Badge::Unknown), Badge::Unknown);
         assert_eq!(rollup(Badge::Ok, Badge::Unknown), Badge::Unknown);
         assert_eq!(rollup(Badge::Unknown, Badge::Changed), Badge::Changed);
         assert_eq!(rollup(Badge::Ok, Badge::Changed), Badge::Changed);
@@ -91,6 +99,7 @@ mod tests {
             Badge::Planned,
             Badge::Running,
             Badge::Ok,
+            Badge::LeftOffline,
             Badge::Unknown,
             Badge::Changed,
             Badge::Failed,

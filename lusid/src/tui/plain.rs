@@ -12,8 +12,9 @@ use std::io::Write;
 use std::pin::Pin;
 
 use lusid_apply_stdio::{
-    Answer, AppUpdate, AppView, ChangeKind, ChangeSet, Covered, FiredHandler, LeafState, ListedRun,
-    OutputStream, Phase, RunEnding, RunErrorKind, RunKind, StreamError, StreamReader,
+    Answer, AppUpdate, AppView, AtomAnswer, ChangeKind, ChangeSet, Covered, FiredHandler,
+    LeafState, ListedRun, OutputStream, Phase, RunEnding, RunErrorKind, RunKind, StreamError,
+    StreamReader,
 };
 use lusid_plan::SelectionName;
 use lusid_render::Render;
@@ -233,11 +234,12 @@ where
     }
 }
 
-/// Render one [`AppUpdate`] into its digest: one line, except for two
+/// Render one [`AppUpdate`] into its digest: one line, except for three
 /// events. The final event of a run that failed on a probe has two, whose
-/// atom is reported failed first, and a preview's change set has a line
-/// more for each change and each handler. `None` for events the plain log
-/// intentionally suppresses
+/// atom is reported failed first. A preview's change set has a line more
+/// for each change and each handler. The change of an atom of which the
+/// run leaves something has a line more for what is left. `None` for
+/// events the plain log intentionally suppresses
 /// (`ResourcesStart`/`ResourcesComplete` only bracket the single tree event,
 /// `StreamVersion` is the reader's to check, and `RunStarted` says what the
 /// run is, which the `[selection]` line and the final event's line read
@@ -275,16 +277,35 @@ pub(crate) fn digest(update: &AppUpdate, app: &AppView) -> Option<String> {
             atom_name(app, atom),
             state.render().to_plain_string()
         )),
+        // An atom of which the run leaves something is not as wanted,
+        // so its line never says `[ok]`: it says what is left, after the
+        // change where there is one.
         AppUpdate::ResourceChangesNode { atom, change } => {
             let name = atom_name(app, atom);
-            match change {
-                None => Some(format!("[ok] {name}: no change")),
-                Some(change) => Some(format!(
-                    "[change] {name}: {}",
-                    change.render().to_plain_string()
-                )),
+            let left = app.left_offline_of_atom(atom);
+            match (change, left) {
+                (None, None) => Some(format!("[ok] {name}: no change")),
+                (None, Some(left)) => Some(format!("[left] {name}: no change, {left}")),
+                (Some(change), left) => {
+                    let change = format!("[change] {name}: {}", change.render().to_plain_string());
+                    Some(match left {
+                        None => change,
+                        Some(left) => format!("{change}\n[left] {name}: {left}"),
+                    })
+                }
             }
         }
+        // What is left is said on the line of the atom's change, which
+        // comes next.
+        AppUpdate::ResourceLeftOffline { .. } => None,
+        AppUpdate::OperationsLeftOffline {
+            resource_epoch,
+            operations,
+        } => Some(format!(
+            "[left] resource {} phase on-change: {}",
+            resource_epoch + 1,
+            left_offline_words(operations)
+        )),
         AppUpdate::OperationsNode { atom, operations } => {
             let n = count_tree_leaves(operations);
             Some(format!("[ops] {}: {n} operation(s)", atom_name(app, atom)))
@@ -380,6 +401,11 @@ pub(crate) fn digest(update: &AppUpdate, app: &AppView) -> Option<String> {
 /// item's path, its operations as the plan declares them, and the atoms
 /// whose change fires them, each named as every line names one.
 ///
+/// A preview of a machine that is not booted says what an apply would
+/// leave: an atom has a `[would leave]` line after its own, or by itself
+/// where it would not change, and a `[would fire]` line says which of its
+/// operations are nothing to do there.
+///
 /// The change set of a selection counts the atoms it covers. What that
 /// part is, the run's `[selection]` line said before its first probe
 /// ([`covers`]). `pulled in` here marks the line of each atom that no name
@@ -401,6 +427,7 @@ fn change_set_lines(change_set: &ChangeSet, app: &AppView) -> String {
                         atom_name(app, &answer.atom),
                     ));
                 }
+                lines.extend(would_leave_line(answer, app));
                 continue;
             }
             Answer::Change { kind, change } => (kind, change),
@@ -425,6 +452,7 @@ fn change_set_lines(change_set: &ChangeSet, app: &AppView) -> String {
             atom_name(app, &answer.atom),
             change.render().to_plain_string()
         ));
+        lines.extend(would_leave_line(answer, app));
     }
     for handler in change_set.handlers() {
         let atoms: Vec<String> = handler
@@ -433,10 +461,11 @@ fn change_set_lines(change_set: &ChangeSet, app: &AppView) -> String {
             .map(|atom| atom_name(app, atom))
             .collect();
         lines.push(format!(
-            "[would fire] {}: {}, on a change of {}",
+            "[would fire] {}: {}, on a change of {}{}",
             handler.item,
             operations_of(handler),
-            atoms.join(", ")
+            atoms.join(", "),
+            left_offline_of(handler)
         ));
     }
     lines.join("\n")
@@ -521,15 +550,54 @@ pub(crate) fn kind_of_change(kind: ChangeKind) -> &'static str {
     }
 }
 
-/// The operations of a handler that would fire, as the plan declares
-/// them, as a `[would fire]` line and the terminal UI give them.
+/// The operations a handler that would fire would run, as the plan
+/// declares them, as a `[would fire]` line and the terminal UI give them.
+/// A handler whose operations are all nothing to do on a machine that is
+/// not booted would run none.
 pub(super) fn operations_of(handler: &FiredHandler) -> String {
     let operations: Vec<String> = handler
-        .operations
+        .runs()
+        .map(|operation| operation.render().to_plain_string())
+        .collect();
+    if operations.is_empty() {
+        return "no operation".to_owned();
+    }
+    operations.join(", ")
+}
+
+/// What ends the line of a handler that would fire, where some of its
+/// operations are nothing to do on a machine that is not booted, and
+/// nothing for any other handler.
+pub(super) fn left_offline_of(handler: &FiredHandler) -> String {
+    if handler.left_offline.is_empty() {
+        return String::new();
+    }
+    format!("; {}", left_offline_words(&handler.left_offline))
+}
+
+/// What a run says of the `on_change` operations it starts none of, since
+/// its machine is not booted, as the plain log and the terminal UI give
+/// it. Generic because `lusid-operation` is only a dev-dep here, so the
+/// caller passes the inferred type.
+pub(super) fn left_offline_words<T: Render>(operations: &[T]) -> String {
+    let operations: Vec<String> = operations
         .iter()
         .map(|operation| operation.render().to_plain_string())
         .collect();
-    operations.join(", ")
+    format!(
+        "nothing to do on a machine that is not booted: {}",
+        operations.join(", ")
+    )
+}
+
+/// The `[would leave]` line of an atom a preview's change set says an
+/// apply would leave something of, and none for any other atom.
+fn would_leave_line(answer: &AtomAnswer, app: &AppView) -> Option<String> {
+    let left = answer.left_offline?;
+    Some(format!(
+        "[would leave] {}: {left}",
+        atom_name(app, &answer.atom)
+    ))
 }
 
 /// The `[failed]` line for the atom whose probe ended the run, as
@@ -1110,6 +1178,108 @@ mod tests {
         assert!(line.contains("nginx"));
     }
 
+    const NOT_STARTED: &str = "not started: nothing can start on a machine that is not booted";
+
+    /// An atom of which the run leaves something is not as wanted, so its
+    /// line is never `[ok]`.
+    #[test]
+    fn digest_of_an_atom_s_change_says_what_the_run_leaves_of_it_offline_and_never_ok() {
+        let tree = PlanTree::Branch {
+            meta: PlanMeta::default(),
+            children: vec![resource_leaf("/a"), resource_leaf("/b")],
+        };
+        let left = AppUpdate::ResourceLeftOffline {
+            atom: key("/a"),
+            left: lusid_resource::Left::Start,
+        };
+        let probed = folded(vec![
+            AppUpdate::ResourcesStart {},
+            AppUpdate::ResourcesNode { tree },
+            AppUpdate::ResourceStatesNodeStart { atom: key("/a") },
+            AppUpdate::ResourceStatesNodeComplete {
+                atom: key("/a"),
+                state: ResourceState::File(FileState::Absent),
+            },
+        ]);
+        // Its words come with the change's line, which is next.
+        assert!(digest(&left, &probed).is_none());
+        let app = probed.update(left).unwrap();
+
+        let no_change = AppUpdate::ResourceChangesNode {
+            atom: key("/a"),
+            change: None,
+        };
+        assert_eq!(
+            digest(&no_change, &app).unwrap(),
+            format!("[left] file:/a FilePresent(/a): no change, {NOT_STARTED}")
+        );
+        let change = AppUpdate::ResourceChangesNode {
+            atom: key("/a"),
+            change: Some(install_nginx()),
+        };
+        assert_eq!(
+            digest(&change, &app).unwrap().lines().collect::<Vec<_>>(),
+            [
+                "[change] file:/a FilePresent(/a): Apt::Install(nginx)",
+                format!("[left] file:/a FilePresent(/a): {NOT_STARTED}").as_str(),
+            ]
+        );
+    }
+
+    fn restart_nginx() -> Operation {
+        Operation::Systemd(SystemdOperation::Restart {
+            name: "nginx.service".into(),
+            user: false,
+        })
+    }
+
+    #[test]
+    fn digest_of_the_operations_a_run_leaves_offline_says_they_are_nothing_to_do() {
+        let left = AppUpdate::OperationsLeftOffline {
+            resource_epoch: 0,
+            operations: vec![restart_nginx()],
+        };
+        assert_eq!(
+            digest(&left, &AppView::default()).unwrap(),
+            "[left] resource 1 phase on-change: nothing to do on a machine that is not booted: \
+             Systemd::Restart(nginx.service)"
+        );
+    }
+
+    /// A preview of a machine that is not booted: `/a` would not change
+    /// and is left not started, `/b` would change and is left too, and a
+    /// handler would run nothing.
+    #[test]
+    fn digest_change_set_says_what_an_apply_would_leave_offline() {
+        let left = |answer: AtomAnswer| AtomAnswer {
+            left_offline: Some(lusid_resource::Left::Start),
+            ..answer
+        };
+        let change_set = ChangeSet::new(
+            vec![
+                left(answer("/a", false, None)),
+                left(answer("/b", false, Some(install_nginx()))),
+            ],
+            vec![FiredHandler {
+                item: "web/conf".parse().expect("a path"),
+                atoms: vec![key("/b")],
+                operations: vec![restart_nginx()],
+                left_offline: vec![restart_nginx()],
+            }],
+        );
+        let lines = digest(&AppUpdate::ChangeSet(change_set), &three_leaf_view()).unwrap();
+        assert_eq!(
+            lines.lines().skip(1).collect::<Vec<_>>(),
+            [
+                format!("[would leave] file:/a FilePresent(/a): {NOT_STARTED}").as_str(),
+                "[would change] file:/b FilePresent(/b): added: Apt::Install(nginx)",
+                format!("[would leave] file:/b FilePresent(/b): {NOT_STARTED}").as_str(),
+                "[would fire] web/conf: no operation, on a change of file:/b FilePresent(/b); \
+                 nothing to do on a machine that is not booted: Systemd::Restart(nginx.service)",
+            ]
+        );
+    }
+
     /// A view whose one atom, the file `/a`, is folded as far as `Changed`.
     fn changed_leaf_view() -> AppView {
         let tree = PlanTree::Branch {
@@ -1186,6 +1356,7 @@ mod tests {
                 item: "web/conf".parse().expect("a path"),
                 atoms: vec![key("/a"), key("/c")],
                 operations: vec![reload],
+                left_offline: vec![],
             }],
         );
         let digest_of_set = change_set.digest().to_string();

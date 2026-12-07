@@ -222,6 +222,7 @@ fn a_preview_covers_the_handler_an_item_s_change_would_fire_and_runs_none() {
                 "command": format!("touch {}", fired.display()),
                 "executor": "shell",
             } }],
+            "left_offline": [],
         }]),
         "{run}"
     );

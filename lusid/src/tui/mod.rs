@@ -82,7 +82,7 @@ use lusid_apply_stdio::{
 use lusid_cmd::CommandError;
 use lusid_plan::{PlanMeta, PlanNodeId, PlanPath, SelectionName};
 use lusid_render::{DiffOptions, Palette as RenderPalette, Render, RenderedNode, render_change};
-use lusid_resource::AtomKey;
+use lusid_resource::{AtomKey, Left};
 use lusid_ssh::SshError;
 use ratatui::{
     DefaultTerminal, Frame,
@@ -1344,10 +1344,12 @@ impl TuiApp {
             AppUpdate::ResourceStatesNodeStart { atom }
             | AppUpdate::ResourceStatesNodeComplete { atom, .. }
             | AppUpdate::ResourceChangesNode { atom, .. }
+            | AppUpdate::ResourceLeftOffline { atom, .. }
             | AppUpdate::OperationsNode { atom, .. } => {
                 view.epoch_of_atom(view.index_of_atom(atom)?)
             }
-            AppUpdate::OperationsApplyEpochAdded { resource_epoch, .. } => Some(*resource_epoch),
+            AppUpdate::OperationsApplyEpochAdded { resource_epoch, .. }
+            | AppUpdate::OperationsLeftOffline { resource_epoch, .. } => Some(*resource_epoch),
             AppUpdate::OperationApplyStart { index }
             | AppUpdate::OperationApplyStdout { index, .. }
             | AppUpdate::OperationApplyStderr { index, .. }
@@ -2543,9 +2545,10 @@ fn ask_text(
             format!(", on a change of {}", atoms.join(", "))
         };
         vec![bullet_line(&format!(
-            "{} fires: {}{on}",
+            "{} fires: {}{on}{}",
             handler.item,
-            plain::operations_of(handler)
+            plain::operations_of(handler),
+            plain::left_offline_of(handler)
         ))]
     });
     let items = changes.chain(handlers).collect();
@@ -2607,7 +2610,8 @@ impl<'a> Found<'a> {
     /// The finding in words, for the atom's row and its detail. A change
     /// is marked as its `[would change]` line of the plain log marks it:
     /// with its kind, and with `follows a change` where it is a
-    /// prediction.
+    /// prediction. An atom of which an apply would leave something says
+    /// so, whatever its answer.
     fn words(self) -> String {
         let Found::Answered(answer) = self else {
             return "left out".to_string();
@@ -2626,6 +2630,11 @@ impl<'a> Found<'a> {
         };
         if answer.pulled_in {
             words.push_str(", pulled in");
+        }
+        // What an apply would leave of the atom, as its `[would leave]`
+        // line of the plain log says it.
+        if let Some(left) = answer.left_offline {
+            words.push_str(&format!(", left {left}"));
         }
         words
     }
@@ -3272,7 +3281,13 @@ fn walk_for_rows(
                 .as_ref()
                 .and_then(|_| ctx.latest_epoch_by_branch.get(&arena_index).copied());
             let found = fired_of(ctx.change_set, meta)
-                .map(|fired| format!("would fire: {}", plain::operations_of(fired)))
+                .map(|fired| {
+                    format!(
+                        "would fire: {}{}",
+                        plain::operations_of(fired),
+                        plain::left_offline_of(fired)
+                    )
+                })
                 .map(beside_approved);
             out.push(TreeRow {
                 arena_index,
@@ -3293,10 +3308,11 @@ fn walk_for_rows(
         ResourcesNode::Leaf {
             key,
             state: leaf_state,
+            left_offline,
             ..
         } => {
             let found = Found::of(leaf_state, ctx.change_set, key);
-            let badge = badge_for_leaf(leaf_state);
+            let badge = badge_for_leaf(leaf_state, *left_offline);
             if !ctx.state.show_unchanged && badge == Badge::Ok {
                 return;
             }
@@ -3514,9 +3530,14 @@ fn detail_for_node(
             let fired = fired_of(change_set, meta);
             detail_for_branch(resources, arena_index, meta, fired, palette)
         }
-        ResourcesNode::Leaf { key, paths, state } => {
+        ResourcesNode::Leaf {
+            key,
+            paths,
+            state,
+            left_offline,
+        } => {
             let found = Found::of(state, change_set, key);
-            detail_for_leaf(key, paths, state, found, palette, diff_opts)
+            detail_for_leaf(key, paths, state, *left_offline, found, palette, diff_opts)
         }
     }
 }
@@ -3554,7 +3575,9 @@ fn detail_for_branch(
     // alone, and is listed under each.
     if let Some(item) = meta.item_path() {
         for (index, slot) in resources.nodes.iter().enumerate() {
-            if let Some(ResourcesNode::Leaf { key, paths, state }) = slot
+            if let Some(ResourcesNode::Leaf {
+                key, paths, state, ..
+            }) = slot
                 && !under.contains(&index)
                 && paths.iter().any(|path| path.ids().starts_with(item.ids()))
             {
@@ -3605,11 +3628,13 @@ fn detail_for_branch(
 /// the run has taken it. The names are the ones the stream and the plain
 /// log give the atom, and hold from run to run. `found` is what a preview's
 /// change set says of the atom, once it is in, or that the run leaves the
-/// atom out.
+/// atom out. `left_offline` is what the run leaves of the atom, since its
+/// machine is not booted.
 fn detail_for_leaf(
     key: &AtomKey,
     paths: &[PlanPath],
     state: &LeafState,
+    left_offline: Option<Left>,
     found: Option<Found<'_>>,
     palette: &RenderPalette,
     diff_opts: DiffOptions,
@@ -3728,6 +3753,10 @@ fn detail_for_leaf(
                 "Unknown (cannot be probed until what it requires is applied)",
             ));
         }
+    }
+    if let Some(left) = left_offline {
+        lines.push(blank_line());
+        lines.push(status_line(&format!("Left ({left})")));
     }
 
     Text::from(lines)
@@ -4248,9 +4277,14 @@ fn detail_for_epochs_cursor(
                 return Text::from("(no resources)");
             };
             match resources.nodes.get(arena_index).and_then(Option::as_ref) {
-                Some(ResourcesNode::Leaf { key, paths, state }) => {
+                Some(ResourcesNode::Leaf {
+                    key,
+                    paths,
+                    state,
+                    left_offline,
+                }) => {
                     let found = Found::of(state, view.change_set.as_ref(), key);
-                    detail_for_leaf(key, paths, state, found, palette, diff_opts)
+                    detail_for_leaf(key, paths, state, *left_offline, found, palette, diff_opts)
                 }
                 _ => Text::from("(no atom)"),
             }
@@ -4314,6 +4348,14 @@ fn detail_for_epoch_header(view: &AppView, epoch: usize) -> Text<'static> {
         "on-change phase op events",
         &on_change_phase_ops.to_string(),
     ));
+    // What the epoch's handlers held that the run started none of.
+    for (_, operations) in view
+        .operations_left_offline
+        .iter()
+        .filter(|(of_epoch, _)| *of_epoch == epoch)
+    {
+        lines.push(field_line("left", &plain::left_offline_words(operations)));
+    }
 
     Text::from(lines)
 }
@@ -4467,8 +4509,12 @@ fn atom_badge_and_label(
     arena_index: usize,
 ) -> Option<(Badge, String)> {
     match resources?.nodes.get(arena_index)?.as_ref()? {
-        ResourcesNode::Leaf { state, .. } => Some((
-            badge_for_leaf(state),
+        ResourcesNode::Leaf {
+            state,
+            left_offline,
+            ..
+        } => Some((
+            badge_for_leaf(state, *left_offline),
             state.resource().render().to_plain_string(),
         )),
         ResourcesNode::Branch { .. } => None,
@@ -4485,10 +4531,13 @@ fn rollup_for_atoms(
     let mut acc = Badge::Ok;
     let mut saw_any = false;
     for &idx in atoms {
-        if let Some(ResourcesNode::Leaf { state, .. }) =
-            resources.nodes.get(idx).and_then(Option::as_ref)
+        if let Some(ResourcesNode::Leaf {
+            state,
+            left_offline,
+            ..
+        }) = resources.nodes.get(idx).and_then(Option::as_ref)
         {
-            let b = badge_for_leaf(state);
+            let b = badge_for_leaf(state, *left_offline);
             acc = if saw_any { rollup(acc, b) } else { b };
             saw_any = true;
         }
@@ -4864,9 +4913,12 @@ fn is_branch(view: &AppView, arena_index: usize) -> bool {
     )
 }
 
-/// The badge of an atom, from how far the run has taken it.
-fn badge_for_leaf(state: &LeafState) -> Badge {
+/// The badge of an atom, from how far the run has taken it. An atom with
+/// no change of which the run leaves something, `left_offline`, is not as
+/// wanted, and is not badged as one that is.
+fn badge_for_leaf(state: &LeafState, left_offline: Option<Left>) -> Badge {
     match state {
+        LeafState::NoChange { .. } if left_offline.is_some() => Badge::LeftOffline,
         // A probe the run's end cut short gave no state: the atom is where
         // one not yet started is.
         LeafState::Planned { .. } | LeafState::ProbeCut { .. } => Badge::Planned,
@@ -4908,10 +4960,15 @@ fn build_badge_by_branch(
 ) -> HashMap<usize, Badge> {
     let mut out: HashMap<usize, Badge> = HashMap::new();
     for (idx, slot) in resources.nodes.iter().enumerate() {
-        let Some(ResourcesNode::Leaf { state, .. }) = slot else {
+        let Some(ResourcesNode::Leaf {
+            state,
+            left_offline,
+            ..
+        }) = slot
+        else {
             continue;
         };
-        let badge = badge_for_leaf(state);
+        let badge = badge_for_leaf(state, *left_offline);
         for_each_branch_counting(resources, idx, parent_of, item_branch, |branch_idx| {
             out.entry(branch_idx)
                 .and_modify(|b| *b = rollup(*b, badge))
@@ -5216,8 +5273,14 @@ mod tests {
         let view = view_ended_on_a_failed_probe();
         let resources = view.resources.as_ref().unwrap();
         // Arena: 0=root, 1=alpha, 2=/a/1, 3=/a/2, 4=beta, 5=/b/1
-        assert_eq!(badge_for_leaf(leaf_at(&view, 2).unwrap()), Badge::Failed);
-        assert_eq!(badge_for_leaf(leaf_at(&view, 3).unwrap()), Badge::Planned);
+        assert_eq!(
+            badge_for_leaf(leaf_at(&view, 2).unwrap(), None),
+            Badge::Failed
+        );
+        assert_eq!(
+            badge_for_leaf(leaf_at(&view, 3).unwrap(), None),
+            Badge::Planned
+        );
         assert_eq!(rollup_for_branch(resources, 1), Badge::Failed);
         assert_eq!(rollup_for_branch(resources, 4), Badge::Planned);
     }
@@ -5282,6 +5345,55 @@ mod tests {
         // The Ok leaf at arena index 2 is hidden; the others remain.
         assert!(rows.iter().all(|r| r.arena_index != 2));
         assert!(rows.iter().any(|r| r.arena_index == 3));
+    }
+
+    /// The atom has no change, and the run leaves something of it: it is
+    /// not as wanted, so it is not badged or hidden as one that is, and
+    /// its detail says what is left.
+    #[test]
+    fn an_atom_with_no_change_of_which_the_run_leaves_something_offline_is_not_shown_as_ok() {
+        let view = view_with_two_branches()
+            .update(AppUpdate::ResourceStatesNodeStart { atom: key("/a/1") })
+            .unwrap()
+            .update(AppUpdate::ResourceStatesNodeComplete {
+                atom: key("/a/1"),
+                state: ResourceState::File(FileState::Absent),
+            })
+            .unwrap()
+            .update(AppUpdate::ResourceLeftOffline {
+                atom: key("/a/1"),
+                left: Left::Start,
+            })
+            .unwrap()
+            .update(AppUpdate::ResourceChangesNode {
+                atom: key("/a/1"),
+                change: None,
+            })
+            .unwrap();
+        let mut state = TreePageState::new();
+        state.show_unchanged = false;
+        let rows = build_visible_rows(&view, &state);
+        let row = rows
+            .iter()
+            .find(|row| row.arena_index == 2)
+            .expect("the atom's row is shown");
+        assert_eq!(row.badge, Badge::LeftOffline);
+        assert_eq!(
+            rollup_for_branch(view.resources.as_ref().unwrap(), 1),
+            Badge::LeftOffline
+        );
+
+        let detail = text_to_plain(&detail_for_node(
+            &view,
+            2,
+            &RenderPalette::default(),
+            DiffOptions::default(),
+        ));
+        assert!(
+            detail
+                .contains("Left (not started: nothing can start on a machine that is not booted)"),
+            "rendered:\n{detail}"
+        );
     }
 
     /// A filter that doesn't match anything still leaves every row visible
@@ -5778,6 +5890,7 @@ mod tests {
             item: format!("item{n}").parse().expect("a path"),
             atoms: vec![],
             operations: vec![],
+            left_offline: vec![],
         };
         lusid_apply_stdio::EpochSummary {
             ask: lusid_apply_stdio::EpochAsk::Epoch,
@@ -8627,6 +8740,7 @@ mod tests {
                 item: "web".parse().expect("a path"),
                 atoms: vec![key("/a")],
                 operations: vec![command_op("reload")],
+                left_offline: vec![],
             }],
         );
         let digest = change_set.digest().to_string();
@@ -8727,6 +8841,7 @@ mod tests {
                     item: "web".parse().expect("a path"),
                     atoms: vec![key("/c")],
                     operations: vec![command_op("reload")],
+                    left_offline: vec![],
                 }],
                 change_labels: vec![lusid_apply_stdio::ChangeLabel {
                     atom: key("/c"),
@@ -8843,6 +8958,18 @@ mod tests {
                 Some(Found::LeftOut)
             ));
         }
+    }
+
+    #[test]
+    fn a_preview_s_words_for_an_atom_say_what_an_apply_would_leave_of_it_offline() {
+        let left = AtomAnswer {
+            left_offline: Some(Left::Start),
+            ..AtomAnswer::new(&atom_of("/a"), false, None)
+        };
+        assert_eq!(
+            Found::Answered(&left).words(),
+            "would not change, left not started: nothing can start on a machine that is not booted"
+        );
     }
 
     /// The plan of the tests of a selection: the item `alpha` and its two
@@ -9844,6 +9971,7 @@ mod tests {
             item: "web".parse().expect("a path"),
             atoms: vec![key(fires)],
             operations: vec![command_op("reload")],
+            left_offline: vec![],
         };
         ChangeSet::of_selection(web_selection(), vec![a, b, c], vec![handler])
     }

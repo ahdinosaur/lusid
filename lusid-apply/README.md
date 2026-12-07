@@ -212,7 +212,7 @@ JSON `AppUpdate`s on stdout; tracing on stderr - nothing else. See [`apply-stdio
 Every line of stdout is one JSON object: an event, in an envelope that numbers it and says when it was written.
 
 ```json
-{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":27}}}
+{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":28}}}
 {"seq":1,"at":"2026-12-06T02:36:43.123Z","event":{"RunStarted":{"run":"20261206-023643-123-apply","kind":"Apply","plan":"plans/web.lusid","selection":[],"change_set":null}}}
 {"seq":3,"at":"2026-12-06T02:36:43.151Z","event":{"ResourcesStart":{}}}
 ```
@@ -375,6 +375,7 @@ An apply asks before each epoch that has something to do, and `--yes` answers ea
 `--offline` tells the worker that its machine is not booted: it was started inside a root, a directory that holds a root file system, as root. The worker is told, and detects nothing. No way in of `lusid` passes it yet.
 
 - **What cannot be applied there is refused before any probe.** Each resource type says what an atom of it does offline, and each operation what it does, from the atom or the operation alone (`ResourceType::offline`, `OperationType::offline`). The core asks it as it starts (`Run::start`), of each atom the run covers and of each `on_change` operation of an item that has such an atom. Where one answers that it cannot be applied, the run ends there as a plan error, an apply and a preview alike: failed with the kind `Plan`, whose `file` is the plan file of the first such item and whose `span` is none, and exit 1. The message names each item by its path and its plan file, with the atom's key or the operation. The [resources reference](../docs/reference/resources.md#offline) and the [operations reference](../docs/reference/operations.md#offline) have each answer.
+- **What applies in part says what it left.** A `systemd` unit's enabling is read from the unit files and set on them, and nothing is started or stopped. The core says what an atom wants and does not get (`AppUpdate::ResourceLeftOffline`, ahead of the atom's change, and `AtomAnswer::left_offline` in a preview's change set), and starts no `on_change` operation that is nothing to do there, as a unit's restart: it says which it left as an epoch's on-change phase begins (`AppUpdate::OperationsLeftOffline`, and `FiredHandler::left_offline`, which marks those of a fired handler's `operations`). An apply held to an offline preview's change set holds each handler to both, and holds no atom to what the preview said was left of it, which makes no operation. An epoch whose handlers hold nothing else asks nothing.
 - **A selection leaves it to the live machine.** An atom `--select` leaves out is not asked, and neither are the handlers of an item whose atoms are all left out.
 - **Every command has `SYSTEMD_OFFLINE=1` and `SYSTEMD_IN_CHROOT=1`.** The worker sets both in its own environment as it starts, before its first thread, so each command it starts inherits them, whatever starts it.
 - **Nothing runs under `sudo`.** `Command::sudo` in `lusid-cmd` is the one place a command is wrapped, and it wraps nothing once the worker has said it is offline (`lusid_cmd::told_offline`). So an item's `sudo: true` runs its commands as the worker, which is root in the root.

@@ -196,7 +196,9 @@ impl Approved {
         );
         let approved = self.handlers.get(&fired.item);
         approved.is_some_and(|approved| {
-            written_alike(&approved.operations, &fired.operations) && approved.atoms.contains(atom)
+            written_alike(&approved.operations, &fired.operations)
+                && written_alike(&approved.left_offline, &fired.left_offline)
+                && approved.atoms.contains(atom)
         })
     }
 }

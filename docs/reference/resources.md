@@ -159,7 +159,7 @@ Each resource type says what an atom of it does offline, from the atom alone:
 | Resource | Offline |
 | --- | --- |
 | `apt`, `apt-repo`, `command`, `directory`, `file`, `git`, `group`, `user` | Applies as on a live machine. |
-| `systemd` | Applies in part. What the part is, is not built yet. Until it is, a unit is probed with `systemctl show`, which gives no answer under `SYSTEMD_OFFLINE=1`, so the probe fails. |
+| `systemd` | Applies in part: `enabled` is read from the unit files and set on them, and `active` is neither read nor changed, since nothing can start. A unit wanted `active` is shown as left not started. A unit with `user: true` is a plan error. See [A unit offline](#a-unit-offline). |
 | `aur`, `flatpak`, `flatpak-remote`, `pacman`, `podman`, `podman-compose` | A plan error. |
 | `secret` | A plan error, for the file that holds the secret. A secret is decrypted with the machine's own key, which a root has none of, and its plaintext would be in every machine made from the root. The file's mode and owners answer as a `file`'s do. |
 
@@ -647,6 +647,27 @@ Enable / start / stop a systemd unit.
 | `enabled` | boolean | optional | Default `true`. `true` enables on boot; `false` disables. |
 | `active` | boolean | optional | Default `true`. `true` starts now; `false` stops. |
 | `user` | boolean | optional | Default `false`. `true` operates on `systemctl --user`. |
+
+### A unit offline
+
+On a machine that is [offline](#offline), nothing runs and nothing can start. So a unit is applied in part:
+
+- **`enabled` is read from the unit files, and set on them.** The probe is `systemctl is-enabled -- <name>`, with no `--root=`, since the worker is inside the root. `systemctl show`, the probe of a live machine, prints there that it is ignored. Where `enabled` differs, the unit is enabled or disabled with the same `systemctl enable` or `disable` a live machine gets, which act on the unit files.
+- **`active` is neither read nor changed.** The probed state reads `active = not read`, and no start and no stop is made, whatever `active` asks.
+- **A unit wanted `active` is shown as left, never as it is wanted.** The run says of it `not started: nothing can start on a machine that is not booted`: in the plain log on a `[left]` line where an `[ok]` line would stand, in a preview on a `[would leave]` line, and in the stream as the event `ResourceLeftOffline` and the `left_offline` of a change set's answer. A unit wanted `active: false` has nothing left: nothing runs in a root.
+- **A unit with `user: true` is a plan error.** The worker is root in the root, and acts as no other user.
+
+What the probe makes of each answer of `is-enabled`, by the word on the first line of its output:
+
+| `is-enabled` prints | The unit is read as |
+| --- | --- |
+| `enabled`, `enabled-runtime`, `static`, `alias`, `indirect`, `linked`, `linked-runtime`, `generated`, `transient` | Enabled, as the live probe reads the same `UnitFileState`. |
+| `disabled`, `masked`, `masked-runtime` | Not enabled. |
+| `not-found` | Not enabled: the unit has no unit file, as before a package of the same plan brings it. The live probe reads a unit that is not there the same way. |
+| `bad`, or any other word | A failed probe. |
+| Nothing | A failed probe, with how `systemctl` exited and its stderr. |
+
+The word is the answer, and the exit code says no more than the word does: `systemctl` exits 0 for `enabled` and `static`, 1 for `disabled`, and 4 for `not-found`.
 
 ### A unit's whole name
 

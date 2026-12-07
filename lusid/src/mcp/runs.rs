@@ -371,9 +371,24 @@ enum EventEntry {
         change: Option<String>,
     },
 
+    /// What the atom wants that the run leaves, since its machine is not
+    /// booted, as the plain log says it.
+    ResourceLeftOffline {
+        atom: AtomKey,
+        left: String,
+    },
+
     OperationsNode {
         atom: AtomKey,
         operations_total: usize,
+    },
+
+    /// The `on_change` operations an epoch starts none of, since the
+    /// machine is not booted: a line for each, as lusid shows it to a
+    /// person.
+    OperationsLeftOffline {
+        epoch: usize,
+        operations: String,
     },
 
     /// An epoch of operations: a line for each, its name and then the
@@ -590,10 +605,27 @@ fn event_entry(seq: u64, event: AppUpdate, shortened: &mut Vec<Shortened>) -> Ev
             });
             EventEntry::ResourceChangesNode { atom, kind, change }
         }
+        AppUpdate::ResourceLeftOffline { atom, left } => EventEntry::ResourceLeftOffline {
+            atom,
+            left: left.to_string(),
+        },
         AppUpdate::OperationsNode { atom, operations } => EventEntry::OperationsNode {
             atom,
             operations_total: count_tree_leaves(&operations),
         },
+        AppUpdate::OperationsLeftOffline {
+            resource_epoch,
+            operations,
+        } => {
+            let lines: Vec<String> = operations
+                .iter()
+                .map(|operation| operation.render().to_plain_string())
+                .collect();
+            EventEntry::OperationsLeftOffline {
+                epoch: resource_epoch + 1,
+                operations: shorten("operations", &lines.join("\n"), shortened),
+            }
+        }
         AppUpdate::OperationsApplyEpochAdded {
             epoch_index,
             resource_epoch,

@@ -170,12 +170,23 @@ pub struct Systemd;
 impl OperationType for Systemd {
     type Operation = SystemdOperation;
 
-    // Note(cc): what the part is, is not built: an operation still runs
-    // `systemctl`, which under `SYSTEMD_OFFLINE=1` exits 0 and does
-    // nothing. Trigger: the first way in that tells a worker it is
-    // offline.
-    fn offline(_operation: &Self::Operation) -> Offline {
-        Offline::InPart
+    /// Enabling and disabling act on the unit files, so they run as on a
+    /// live machine. The other four act on a running unit, and nothing
+    /// runs where no machine is booted: under `SYSTEMD_OFFLINE=1`
+    /// `systemctl` would exit 0 for each and do nothing, so none is
+    /// started and read as done, for the system's unit or a user's. The
+    /// unit files of a user's own instance cannot be reached: the worker
+    /// is root there, and acts as no other user.
+    fn offline(operation: &Self::Operation) -> Offline {
+        match operation {
+            SystemdOperation::Enable { user: true, .. }
+            | SystemdOperation::Disable { user: true, .. } => Offline::PlanError,
+            SystemdOperation::Enable { .. } | SystemdOperation::Disable { .. } => Offline::AsLive,
+            SystemdOperation::Start { .. }
+            | SystemdOperation::Stop { .. }
+            | SystemdOperation::Restart { .. }
+            | SystemdOperation::Reload { .. } => Offline::NothingToDo,
+        }
     }
 
     // Dedup identical `(verb, name, user)` ops within an epoch. This is the
@@ -332,38 +343,60 @@ mod tests {
         }
     }
 
+    type Make = fn(String, bool) -> SystemdOperation;
+
+    /// Each verb, as an operation on `name`.
+    const VERBS: [(&str, Make); 6] = [
+        ("enable", |name, user| SystemdOperation::Enable {
+            name,
+            user,
+        }),
+        ("disable", |name, user| SystemdOperation::Disable {
+            name,
+            user,
+        }),
+        ("start", |name, user| SystemdOperation::Start { name, user }),
+        ("stop", |name, user| SystemdOperation::Stop { name, user }),
+        ("restart", |name, user| SystemdOperation::Restart {
+            name,
+            user,
+        }),
+        ("reload", |name, user| SystemdOperation::Reload {
+            name,
+            user,
+        }),
+    ];
+
     /// A name that starts with `-`, as the root mount's `-.mount`, is read
     /// by `systemctl` as an option unless `--` stands before it.
     #[test]
     fn each_verb_hands_systemctl_its_unit_s_name_after_a_double_dash() {
-        type Make = fn(String, bool) -> SystemdOperation;
-        let verbs: [(Make, &str); 6] = [
-            (
-                |name, user| SystemdOperation::Enable { name, user },
-                "enable",
-            ),
-            (
-                |name, user| SystemdOperation::Disable { name, user },
-                "disable",
-            ),
-            (|name, user| SystemdOperation::Start { name, user }, "start"),
-            (|name, user| SystemdOperation::Stop { name, user }, "stop"),
-            (
-                |name, user| SystemdOperation::Restart { name, user },
-                "restart",
-            ),
-            (
-                |name, user| SystemdOperation::Reload { name, user },
-                "reload",
-            ),
-        ];
         for user in [false, true] {
-            for (make, verb) in verbs {
+            for (verb, make) in VERBS {
                 let operation = make("-.mount".into(), user);
                 let args = operation.systemctl_args();
                 let scope: &[&str] = if user { &["--user"] } else { &[] };
                 let expected = [scope, &["--no-ask-password", verb, "--", "-.mount"]].concat();
                 assert_eq!(args, expected, "{operation}");
+            }
+        }
+    }
+
+    /// What acts on a running unit is nothing to do, whose unit it is.
+    /// What acts on the unit files runs for the system's unit, and is a
+    /// plan error for a user's, which the worker cannot reach.
+    #[test]
+    fn a_systemd_operation_on_a_running_unit_is_nothing_to_do_offline_and_one_on_the_unit_files_runs_or_is_a_plan_error_for_a_user_s_unit()
+     {
+        for (verb, make) in VERBS {
+            for user in [false, true] {
+                let expected = match (verb, user) {
+                    ("enable" | "disable", false) => Offline::AsLive,
+                    ("enable" | "disable", true) => Offline::PlanError,
+                    _ => Offline::NothingToDo,
+                };
+                let operation = make("nginx.service".into(), user);
+                assert_eq!(Systemd::offline(&operation), expected, "{operation}");
             }
         }
     }

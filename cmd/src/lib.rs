@@ -53,6 +53,13 @@ pub fn told_offline() {
     OFFLINE.store(true, Ordering::Relaxed);
 }
 
+/// Whether this process was [told it is offline](told_offline). A probe
+/// that reads a running machine asks, and reads what a machine that is
+/// not booted can answer instead.
+pub fn is_told_offline() -> bool {
+    OFFLINE.load(Ordering::Relaxed)
+}
+
 #[derive(Error, Debug)]
 pub enum CommandError {
     #[error("failed to spawn command: {command}: {error}")]
@@ -226,7 +233,7 @@ impl Command {
     /// command is returned as it is: the process is root in a root, where
     /// `sudo` has nothing to raise and may not be installed.
     pub fn sudo(self) -> Self {
-        if OFFLINE.load(Ordering::Relaxed) {
+        if is_told_offline() {
             return self;
         }
 

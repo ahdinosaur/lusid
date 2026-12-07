@@ -437,6 +437,7 @@ mod tests {
                 item: "www".parse().expect("a path"),
                 atoms: vec![AtomKey::new("file", "/srv/b")],
                 operations: vec![reload],
+                left_offline: vec![],
             }],
         );
 

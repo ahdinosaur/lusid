@@ -224,7 +224,7 @@ impl From<AtomKey> for String {
 
 /// The leaves of `trees`, in order.
 #[cfg(test)]
-fn leaves<Node>(trees: Vec<lusid_causality::CausalityTree<Node>>) -> Vec<Node> {
+pub(crate) fn leaves<Node>(trees: Vec<lusid_causality::CausalityTree<Node>>) -> Vec<Node> {
     fn collect<Node>(tree: lusid_causality::CausalityTree<Node>, out: &mut Vec<Node>) {
         match tree {
             lusid_causality::CausalityTree::Leaf { node, .. } => out.push(node),

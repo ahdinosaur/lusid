@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-use lusid_operation::Operation;
+use lusid_operation::{Left, Operation};
 use lusid_plan::{Atom, PlanPath, SelectionName};
 use lusid_resource::{AtomKey, ChangeKind, ResourceChange, ResourceChangeTrait};
 
@@ -58,7 +58,7 @@ pub struct ChangeSet {
 /// On the wire:
 ///
 /// ```json
-/// {"atom":"file:/etc/motd","paths":["web/motd"],"resource_type":"file","follows_a_change":false,"pulled_in":false,"answer":{"Change":{"kind":"Added","change":{...}}}}
+/// {"atom":"file:/etc/motd","paths":["web/motd"],"resource_type":"file","follows_a_change":false,"pulled_in":false,"answer":{"Change":{"kind":"Added","change":{...}}},"left_offline":null}
 /// ```
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AtomAnswer {
@@ -92,6 +92,13 @@ pub struct AtomAnswer {
     /// Whether the atom would change, and how, or that the preview could
     /// not know.
     pub answer: Answer,
+
+    /// What the atom wants that an apply would leave, where the preview
+    /// was told its machine is not booted: a unit wanted running, which
+    /// nothing can start there. It stands beside the answer, which says
+    /// nothing of that part: an atom with no change and something left is
+    /// not as the plan wants it. `None` on a machine that is booted.
+    pub left_offline: Option<Left>,
 }
 
 /// Whether an atom would change, or that a preview could not know.
@@ -133,7 +140,7 @@ pub enum Answer {
 /// On the wire:
 ///
 /// ```json
-/// {"item":"web/conf","atoms":["file:/etc/nginx/nginx.conf"],"operations":[{"Systemd":{...}}]}
+/// {"item":"web/conf","atoms":["file:/etc/nginx/nginx.conf"],"operations":[{"Command":{...}},{"Systemd":{...}}],"left_offline":[{"Systemd":{...}}]}
 /// ```
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FiredHandler {
@@ -146,8 +153,27 @@ pub struct FiredHandler {
 
     /// The item's `on_change` operations, as the plan declares them. An
     /// apply may run fewer: equal operations of handlers that fire in one
-    /// epoch run once.
+    /// epoch run once, and it starts none of those in `left_offline`.
     pub operations: Vec<Operation>,
+
+    /// Those of `operations` that are nothing to do, where the run was
+    /// told its machine is not booted: each acts on what is running, as a
+    /// unit's restart does, and nothing runs there. An apply starts none
+    /// of them. Empty on a machine that is booted.
+    pub left_offline: Vec<Operation>,
+}
+
+impl FiredHandler {
+    /// The operations an apply would start: those of `operations` that
+    /// are not in `left_offline`, in the plan's order.
+    pub fn runs(&self) -> impl Iterator<Item = &Operation> {
+        self.operations.iter().filter(|operation| {
+            !self
+                .left_offline
+                .iter()
+                .any(|left| written_alike(left, *operation))
+        })
+    }
 }
 
 /// Why a change set does not read.
@@ -291,6 +317,7 @@ impl AtomAnswer {
     /// is not marked as pulled in.
     pub fn new(atom: &Atom, follows_a_change: bool, change: Option<ResourceChange>) -> Self {
         Self {
+            left_offline: None,
             atom: atom.key.clone(),
             paths: atom.paths.clone(),
             resource_type: atom.key.resource_type().to_string(),
@@ -336,9 +363,11 @@ impl AtomAnswer {
 /// - Two answers are the same where their `answer` is
 ///   [written alike](written_alike): no change, unknown, or the same
 ///   change to the last field, as an apply held to a change set compares
-///   them.
+///   them, and where the same is left offline, which such an apply does
+///   not compare: what is left of an atom makes no operation.
 /// - Two entries of handlers are the same where they are written alike:
-///   the same operations, for the changes of the same atoms.
+///   the same operations, run or left offline, for the changes of the
+///   same atoms.
 /// - What stands beside an answer is not compared: its marks,
 ///   `follows_a_change` and `pulled_in`, and the atom's paths. Nor are the
 ///   names of the two selections. Those say how an answer was come by,
@@ -396,7 +425,9 @@ impl ChangeSetDiff {
             first.answers(),
             second.answers(),
             |answer| &answer.atom,
-            |one, other| written_alike(&one.answer, &other.answer),
+            |one, other| {
+                written_alike(&one.answer, &other.answer) && one.left_offline == other.left_offline
+            },
         );
         let handlers = differing(
             first.handlers(),
@@ -605,6 +636,7 @@ mod tests {
                 executor: CommandExecutor::Shell,
                 sudo: false,
             })],
+            left_offline: vec![],
         }
     }
 
@@ -634,6 +666,7 @@ mod tests {
                 "follows_a_change": false,
                 "pulled_in": false,
                 "answer": { "NoChange": {} },
+                "left_offline": null,
             })
         );
         let changed = &wire["answers"][1];
@@ -648,6 +681,7 @@ mod tests {
                 "item": "web/b",
                 "atoms": ["file:/etc/b"],
                 "operations": [{ "Command": { "command": "reload", "executor": "shell" } }],
+                "left_offline": [],
             }])
         );
 
@@ -664,16 +698,16 @@ mod tests {
             ChangeSet::new(vec![], vec![]).digest(),
             "sha256:8b948c19d85ce0c91884ab8aa76d3d6ada1b4b99118529340522c17b932da70a"
         );
-        // {"selection":[],"answers":[{"atom":"file:/etc/a","paths":["a"],"resource_type":"file","follows_a_change":false,"pulled_in":false,"answer":{"NoChange":{}}}],"handlers":[]}
+        // {"selection":[],"answers":[{"atom":"file:/etc/a","paths":["a"],"resource_type":"file","follows_a_change":false,"pulled_in":false,"answer":{"NoChange":{}},"left_offline":null}],"handlers":[]}
         assert_eq!(
             ChangeSet::new(vec![stands("/etc/a", "a")], vec![]).digest(),
-            "sha256:1c6244f056ed4f64c5acd6daeb3c9a743b68afef911144c7580b948430abb99b"
+            "sha256:d3cfd1eac1df0fdc121665316892f3aa5062e50ee686ebcb8edbab6dce131e6e"
         );
-        // {"selection":["web"],"answers":[{"atom":"file:/etc/a","paths":["a"],"resource_type":"file","follows_a_change":false,"pulled_in":true,"answer":{"NoChange":{}}}],"handlers":[]}
+        // {"selection":["web"],"answers":[{"atom":"file:/etc/a","paths":["a"],"resource_type":"file","follows_a_change":false,"pulled_in":true,"answer":{"NoChange":{}},"left_offline":null}],"handlers":[]}
         assert_eq!(
             ChangeSet::of_selection(names(&["web"]), vec![pulled_in("/etc/a", "a")], vec![])
                 .digest(),
-            "sha256:c25e7983756a211594afc8eb095b38d58ff3a6a0fc318a00c3f2eb7dcbd1e029"
+            "sha256:f52f5bcd16e8da3d480cf842c8141d3ebba1b78ce181512ced30df2af1b9aeca"
         );
     }
 
@@ -761,6 +795,7 @@ mod tests {
                 "follows_a_change": true,
                 "pulled_in": false,
                 "answer": { "Unknown": {} },
+                "left_offline": null,
             }])
         );
         let read: ChangeSet = serde_json::from_value(wire).expect("a change set decodes");
@@ -1007,6 +1042,39 @@ mod tests {
 
         assert_eq!(diff.atoms, vec![]);
         assert_eq!(diff.handlers, vec![handler_diff("b", Differs::Changed)]);
+    }
+
+    /// What an apply would leave is a part of what a preview found: two
+    /// change sets that differ in it alone have two digests and differ.
+    #[test]
+    fn an_answer_and_a_handler_with_something_else_left_offline_differ() {
+        let left = AtomAnswer {
+            left_offline: Some(Left::Start),
+            ..stands("/etc/a", "a")
+        };
+        let handler = |left_offline| FiredHandler {
+            left_offline,
+            ..reload("a", &["file:/etc/a"])
+        };
+        // The handler's one operation, which the second leaves.
+        let declared = reload("a", &["file:/etc/a"]).operations;
+        let live = ChangeSet::new(vec![stands("/etc/a", "a")], vec![handler(vec![])]);
+        let offline = ChangeSet::new(vec![left], vec![handler(declared)]);
+        assert_eq!(live.handlers()[0].runs().count(), 1);
+        assert_eq!(offline.handlers()[0].runs().count(), 0);
+        assert_eq!(offline.handlers()[0].operations.len(), 1);
+        assert_ne!(live.digest(), offline.digest());
+        assert_eq!(
+            ChangeSetDiff::between(&live, &offline),
+            ChangeSetDiff {
+                atoms: vec![atom_diff("/etc/a", Differs::Changed)],
+                handlers: vec![handler_diff("a", Differs::Changed)],
+            }
+        );
+        let read: ChangeSet =
+            serde_json::from_value(serde_json::to_value(&offline).unwrap()).unwrap();
+        assert_eq!(read.answers()[0].left_offline, Some(Left::Start));
+        assert_eq!(read.handlers()[0].left_offline.len(), 1);
     }
 
     /// Two equal change sets differ in nothing. Nor do two that differ in
