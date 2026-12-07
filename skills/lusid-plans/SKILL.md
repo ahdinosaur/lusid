@@ -1,0 +1,74 @@
+---
+name: lusid-plans
+description: Write a lusid plan and take it to a machine. Use when writing or changing a `.lusid` plan or a `lusid.toml`, or when checking, rehearsing, previewing or applying one.
+---
+
+# Lusid plans
+
+A plan says what a machine should hold, and `lusid.toml` pairs each machine with its plan file. [example/](example/) is a small project that passes a check: [lusid.toml](example/lusid.toml), [web.lusid](example/web.lusid) and the file the plan copies.
+
+## Write the plan
+
+- **The syntax**: [docs/reference/plan-syntax.md](https://github.com/ahdinosaur/lusid/blob/main/docs/reference/plan-syntax.md).
+- **The resource types and their params**: the MCP tool `resource_types`, which answers for the lusid you run. With no MCP server: [docs/reference/resources.md](https://github.com/ahdinosaur/lusid/blob/main/docs/reference/resources.md).
+- **A machine's entry**: [docs/reference/lusid-toml.md](https://github.com/ahdinosaur/lusid/blob/main/docs/reference/lusid-toml.md).
+
+What goes wrong with no page to read:
+
+- **Every item declares an `id`**, an operation inside `on_change` alone excepted. An `id` holds lowercase letters, digits and `-`, and starts with a letter or a digit.
+- **A field lusid does not know is a plan error.** `require:` written for `requires:` stops the plan.
+- **`requires` names an `id` or a key.** An entry with a `:` is a key, as `apt:nginx`, and names that atom wherever it is declared. Any other entry is the `id` of an item in the same plan file. `required_by` takes an `id` alone.
+- **A `command` item's `is_installed` runs in every preview**, so it must only read. It is split into words and run with no shell: for a pipe or `&&`, write `sh -c "..."`.
+- **Nothing secret goes into `params`**, a machine's in `lusid.toml` or an item's. A machine's reach the worker's command line, which every user of the machine can read, and an item's are in the run's record. A secret is a file under `secrets/`, placed by `@resource/secret`: [docs/guides/secrets.md](https://github.com/ahdinosaur/lusid/blob/main/docs/guides/secrets.md).
+- **A `linked` file or directory does not outlast a run that is staged.** A run in a dev VM or over SSH reads a copy of the project that it removes at its end. Use `sourced` there.
+- **A run's user turns on how the machine is reached.** The worker runs as root over SSH, as the VM's user in a rehearsal, and as whoever runs lusid on this machine. So a file, a directory, a secret or a command that only root can write takes `sudo: true`, or the rehearsal fails where the apply over SSH would not.
+- **A check reads `system.user` from the entry's `user`**, and a run from the user the worker runs as. A plan that reads it declares the user it is written for, which over SSH is root: [docs/reference/system.md](https://github.com/ahdinosaur/lusid/blob/main/docs/reference/system.md#in-a-check).
+
+## Take it to a machine
+
+Five steps, by the commands or by the MCP tools:
+
+1. **Check** the plan, with no machine reached.
+2. **Rehearse**: apply it in the machine's dev VM, a local VM of the machine's shape.
+3. **Preview** the machine. A preview gives a change set and its digest, and applies nothing.
+4. **The operator approves** that change set.
+5. **Apply** exactly that change set. Where the run stops short, go back to step 3.
+
+Check, rehearse and preview freely. **An apply to a real machine always waits for the operator's yes to the change set it applies.**
+
+### By the `lusid` verbs
+
+```sh
+lusid check web
+lusid apply web --dev --yes
+lusid preview web --json > preview.jsonl
+lusid apply web --change-set preview.jsonl
+```
+
+- `web` is the machine's id in `lusid.toml`. `--config <path>` names a project that is not the working directory.
+- **`--yes` approves every epoch unseen.** Give it only beside `--dev`.
+- **Step 4.** `preview.jsonl` holds the preview's events, a JSON object a line. The line before the last is the `ChangeSet` event: each atom's answer, the handlers that would fire, and the digest. Tell the operator each change, and wait for their yes. Or have them run `lusid apply web` at their own terminal, which previews, shows the whole preview and asks once.
+- **Exit `3`**: the change set was not applied in full, as where the machine or the plan is not as it holds them. **Exit `4`**: a change the preview could not know needs approval. After either, preview again, show the operator what is new, and apply that change set.
+- Every flag and exit code: [docs/reference/cli.md](https://github.com/ahdinosaur/lusid/blob/main/docs/reference/cli.md).
+
+### By the MCP tools
+
+`lusid mcp` serves them, for the project it is started in.
+
+1. **Check.** No tool checks a plan. Run `lusid check web` where you have a shell. Where you have none, the rehearsal is what finds a mistake.
+2. **Rehearse.** Call `plan_rehearse` with `machine`. It returns `run`, the name of the run it started.
+   - **`run` is null**: no run started. Call again, until `run` is a name. A boot that failed is a tool error: tell the operator, and stop.
+   - Read the run with `run_events`, with `dev` set to true, from `0` until `ended` is set.
+   - Rehearse before any other call with `dev` set to true. Such a call waits out a boot with no word, which may be longer than your client lets a call run.
+3. **Preview.** Call `plan_preview` with `machine`. It returns the change set and its `digest`.
+4. **The operator approves.** Tell them each change, and wait for their yes.
+5. **Apply.** Call `change_set_apply` with `machine` and `change_set`, the digest. It returns the run's name, and `run_events` reads the run.
+   - The server asks a person on every call, with a form. The answer is the operator's, never yours.
+   - A run whose `ended` has `how` as `failed` with `kind` as `not-as-approved`, or `how` as `needs-approval`, applied no change the operator did not see. Go back to step 3.
+
+Beside the loop:
+
+- `machines_list` gives the machines' ids.
+- `plan_tree` gives each atom's key and path. `select`, on a rehearsal or a preview, takes those to cover a part of the plan.
+- `runs_list` names the runs a machine keeps.
+- Each tool's arguments and results: [docs/reference/cli.md](https://github.com/ahdinosaur/lusid/blob/main/docs/reference/cli.md#tools).

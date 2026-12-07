@@ -35,6 +35,10 @@ This is the documentation for [lusid](https://github.com/ahdinosaur/lusid) - a d
 - **[Resources](./reference/resources.md)** - every built-in resource type.
 - **[The `system` object](./reference/system.md)** - what plans receive at evaluation.
 
+## For an agent
+
+- **[The `lusid-plans` skill](../skills/lusid-plans/SKILL.md)** - one page that teaches an agent to write a plan and take it to a machine, with an example project. Copy its directory to where your agent loads its skills.
+
 ## Contributing
 
 - **[Architecture](./contributing.md)** - how the codebase fits together.

@@ -266,6 +266,15 @@ What a plan may write for a `@resource/<id>` is data lusid holds: the catalog (`
 - `docs/reference/resources.md` says the same in prose, and the catalog leads. A test holds that each type's section there names every param and every state of the catalog.
 - An `@operation/<id>` has no entry: it implements `ParseParams` itself, and `docs/reference/operations.md` holds its params.
 
+### The skill that teaches an agent to write plans
+`skills/lusid-plans/SKILL.md` is the page a user's agent reads to write a plan and take it to a machine, with an example project in `example/` beside it. It is for lusid's users, who copy the directory to where their agent loads its skills. An agent that works on lusid itself reads `AGENTS.md`, and not that page.
+
+- It points, and copies little. The reference pages hold the syntax, and the catalog tool the resource types. The page holds what an agent gets wrong with no page to read, and the loop of check, rehearse, preview and apply by both doors, the verbs and the MCP tools.
+- It links a page of this repository by its URL on `main`, never by a relative path: a copy of the skill has no repository beside it.
+- A plan's text is a file of `example/`, never a fence of the page. Every fence of the page holds `lusid` command lines.
+- The tests in `lusid/tests/main/skill.rs` hold it to the `lusid` it ships beside: a check calls the example sound, the command line reads each command line the page shows, the server lists each tool it names, and each file it links is there. So a verb, a flag or a tool that is renamed is renamed on the page in the same commit.
+- The page writes a tool's name in backticks. Another word it writes there with a `_`, as a field of a plan item, gets its line in `NO_TOOLS` in that file.
+
 ### A check reads nothing off a machine
 `lusid check` says whether a plan is sound for a machine it does not reach, so nothing a plan reads may come from the machine `lusid` runs on.
 

@@ -24,4 +24,5 @@ mod record;
 mod requires_key;
 mod runs;
 mod selection;
+mod skill;
 mod verbs;

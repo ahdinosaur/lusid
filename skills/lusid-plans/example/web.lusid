@@ -1,0 +1,60 @@
+name: "web"
+version: "0.1.0"
+
+# What the machine's entry in lusid.toml must give as `params`.
+params:
+  greeting:
+    type: "string"
+
+setup: (params, system) =>
+  # Every item declares an `id`.
+  - module: "@resource/apt"
+    id: "nginx"
+    params:
+      package: "nginx"
+
+  # `requires` names an item of this file by its `id`. `sourced` copies the
+  # file onto the machine, so it is still there once a rehearsal has ended.
+  #
+  # `sudo: true`, since only root writes under /etc, and a rehearsal's
+  # worker runs as the VM's user.
+  - module: "@resource/file"
+    id: "site"
+    requires: ["nginx"]
+    params:
+      state: "sourced"
+      source: "./files/site.conf"
+      path: "/etc/nginx/conf.d/site.conf"
+      mode: 0o644
+      sudo: true
+    on_change:
+      - module: "@operation/systemd"
+        params:
+          name: "nginx.service"
+          action: "reload"
+
+  # `requires` names an atom by its key, wherever it is declared. The entry
+  # holds a `:`, which is how lusid tells a key from an `id`.
+  #
+  # `is_installed` is the item's probe, and every preview runs it, so it
+  # only reads. It is split into words and run with no shell.
+  #
+  # The greeting is the operator's own, from lusid.toml. Put no text from
+  # elsewhere into a command this way: `install` runs through a shell, which
+  # reads a `"`, a `$`, a backtick or a `\` in it.
+  - module: "@resource/command"
+    id: "greeting"
+    requires: ["apt:nginx"]
+    params:
+      status: "install"
+      sudo: true
+      is_installed: "grep -qxF \"" + params.greeting + "\" /var/www/html/greeting.txt"
+      install: "printf '%s\\n' \"" + params.greeting + "\" > /var/www/html/greeting.txt"
+
+  - module: "@resource/systemd"
+    id: "nginx-unit"
+    requires: ["nginx"]
+    params:
+      name: "nginx.service"
+      enabled: true
+      active: true
