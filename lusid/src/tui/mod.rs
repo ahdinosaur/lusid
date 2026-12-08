@@ -1263,6 +1263,10 @@ impl TuiApp {
                 self.say_in_op_terminal(*index, &words);
                 self.last_activity_op = Some(*index);
             }
+            AppUpdate::OperationApplyOutputWithheld { index } => {
+                self.say_in_op_terminal(*index, plain::OUTPUT_WITHHELD_WORDS);
+                self.last_activity_op = Some(*index);
+            }
             AppUpdate::OperationApplyComplete { index, .. } => {
                 self.last_activity_op = Some(*index);
             }
@@ -1388,6 +1392,7 @@ impl TuiApp {
             | AppUpdate::OperationApplyStderr { index, .. }
             | AppUpdate::OperationApplyOutputCut { index, .. }
             | AppUpdate::OperationApplyOutputLeftOut { index, .. }
+            | AppUpdate::OperationApplyOutputWithheld { index }
             | AppUpdate::OperationApplyComplete { index, .. } => {
                 Some(view.operation_epoch_meta(index.0)?.resource_epoch)
             }
@@ -7736,6 +7741,34 @@ mod tests {
              [lusid: 42 byte(s) of stdout were left out, in 3 chunk(s), and its end follows]\n\
              last"
         );
+    }
+
+    /// The pane of an operation whose output the stream holds nothing of
+    /// would stay empty with no word of why.
+    #[test]
+    fn the_op_pane_says_that_what_the_operation_prints_is_withheld() {
+        let mut app = TuiApp::new("test".into());
+        app.app_view = epochs_view();
+        app.apply_update(AppUpdate::OperationsApplyEpochAdded {
+            epoch_index: 0,
+            resource_epoch: 0,
+            phase: Phase::Change,
+            operations: vec![command_op("quiet")],
+        })
+        .unwrap();
+        for update in [
+            AppUpdate::OperationApplyStart { index: (0, 0) },
+            AppUpdate::OperationApplyOutputWithheld { index: (0, 0) },
+        ] {
+            app.apply_update(update).unwrap();
+        }
+
+        let parser = app.op_terminals.get(&(0, 0)).expect("parser exists");
+        let said: String = parser.screen().contents().split_whitespace().collect();
+        let words: String = format!("[lusid: {}]", plain::OUTPUT_WITHHELD_WORDS)
+            .split_whitespace()
+            .collect();
+        assert_eq!(said, words);
     }
 
     /// Any nav key (j/k/h/l/Space/n/N/PgUp/PgDn/Home/End/g/G/arrow/`/`)

@@ -462,6 +462,12 @@ enum EventEntry {
         operation: String,
     },
 
+    /// The stream holds nothing of what the operation prints, so no
+    /// `OperationOutput` entry follows for it.
+    OperationApplyOutputWithheld {
+        operation: String,
+    },
+
     /// What one operation printed, from this entry's `seq` through
     /// `through`: how much, and none of it.
     OperationOutput {
@@ -740,6 +746,11 @@ fn event_entry(seq: u64, event: AppUpdate, shortened: &mut Vec<Shortened>) -> Ev
             chunks,
             bytes,
         } => output_entry(seq, index, stream, Said::LeftOut(LeftOut { chunks, bytes })),
+        AppUpdate::OperationApplyOutputWithheld { index } => {
+            EventEntry::OperationApplyOutputWithheld {
+                operation: operation_name(index),
+            }
+        }
         AppUpdate::OperationApplyComplete { index, error } => EventEntry::OperationApplyComplete {
             operation: operation_name(index),
             error: error.map(|error| shorten("error", &error, shortened)),
@@ -1250,7 +1261,7 @@ mod tests {
      {
         let chunks = 40;
         let mut events = vec![
-            AppUpdate::StreamVersion { version: 36 },
+            AppUpdate::StreamVersion { version: 37 },
             AppUpdate::HandlersOwed {
                 items: vec!["web/conf".parse().expect("a path")],
             },
@@ -1526,7 +1537,7 @@ mod tests {
             paths.collect()
         };
         let mut events = vec![
-            AppUpdate::StreamVersion { version: 36 },
+            AppUpdate::StreamVersion { version: 37 },
             AppUpdate::HandlersOwed {
                 items: items(&["web/conf", "db"]),
             },
@@ -1582,7 +1593,7 @@ mod tests {
      {
         let record = |by: Option<ToldBy>, ending: RunEnding| -> Vec<AppUpdate> {
             let mut events = vec![
-                AppUpdate::StreamVersion { version: 36 },
+                AppUpdate::StreamVersion { version: 37 },
                 AppUpdate::OperationApplyStart { index: (0, 0) },
             ];
             events.extend(by.map(|by| AppUpdate::RunToldToStop { by }));
@@ -1669,6 +1680,31 @@ mod tests {
         );
         assert_eq!(the_rest["next"], 10);
         assert_eq!(the_rest["ended"]["how"], "failed");
+    }
+
+    /// An operation whose output the stream holds nothing of has no
+    /// `OperationOutput` entry, so an entry of its own says why.
+    #[test]
+    fn an_entry_says_that_what_an_operation_prints_is_withheld() {
+        let events = vec![
+            AppUpdate::StreamVersion { version: 37 },
+            AppUpdate::OperationApplyStart { index: (0, 0) },
+            AppUpdate::OperationApplyOutputWithheld { index: (0, 0) },
+            AppUpdate::OperationApplyComplete {
+                index: (0, 0),
+                error: None,
+            },
+        ];
+
+        let result = read(&events, 0).expect("a result");
+
+        let entry = &result["events"][2];
+        assert_eq!(entry["event"], "OperationApplyOutputWithheld");
+        assert_eq!(
+            (&entry["seq"], &entry["operation"]),
+            (&json!(2), &json!("0.0"))
+        );
+        assert_eq!(result["events"][3]["event"], "OperationApplyComplete");
     }
 
     /// The stream holds the start and the end of an output past its bound,
@@ -1989,12 +2025,12 @@ mod tests {
                 .collect(),
         };
         let with_differences = [
-            AppUpdate::StreamVersion { version: 36 },
+            AppUpdate::StreamVersion { version: 37 },
             owed.clone(),
             not_as_approved_for(500),
         ];
         let alone = [
-            AppUpdate::StreamVersion { version: 36 },
+            AppUpdate::StreamVersion { version: 37 },
             owed,
             failed(RunErrorKind::Operation { atoms: Vec::new() }, "failed"),
         ];

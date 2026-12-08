@@ -17,8 +17,8 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::{ChildStderr, ChildStdout};
 use tracing::info;
 
-use crate::spawn::{spawn_checked, spawn_checked_reading};
-use crate::{Offline, OperationType};
+use crate::spawn::{CommandFuture, spawn_checked, spawn_checked_reading};
+use crate::{Offline, OperationType, Printed};
 
 /// Label key written on the lusid-owned marker network for a compose project.
 /// Its presence identifies the project as lusid-managed; the companion
@@ -253,6 +253,32 @@ pub struct ComposeSpans {
     pub env_file: Option<Span>,
 }
 
+impl PodmanComposeOperation {
+    /// Where what this operation prints may go: nowhere, for each
+    /// operation that runs `podman-compose`.
+    ///
+    /// `podman-compose` reads the project's env file, and a `.env` beside
+    /// the project that lusid was never told of, and may print what it
+    /// read: an older one prints each `podman` command it runs, with `-e
+    /// KEY=VALUE` for each variable of a service. A compose file can hold
+    /// a password too. None of those is a secret the run decrypted, so the
+    /// run's redactor knows none of them, and lusid does not read what
+    /// `podman-compose` prints to tell. So nothing it prints is on the
+    /// run's stream, with an env file or without one.
+    ///
+    /// The two operations that run `podman` alone print the names and ids
+    /// of containers and networks, and stay on the stream.
+    pub fn printed(&self) -> Printed {
+        match self {
+            PodmanComposeOperation::Up { .. }
+            | PodmanComposeOperation::Pull { .. }
+            | PodmanComposeOperation::UpAndMark { .. } => Printed::Withheld,
+            PodmanComposeOperation::Down { .. }
+            | PodmanComposeOperation::MarkerUninstall { .. } => Printed::Streamed,
+        }
+    }
+}
+
 impl Display for PodmanComposeOperation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let prefix = |sudo: bool| if sudo { "[sudo] " } else { "" };
@@ -295,6 +321,94 @@ pub enum PodmanComposeApplyError {
     /// mode.
     #[error("could not work out the compose project's marker before the up: {0}")]
     ReadSource(#[from] ComposeSourceReadError),
+
+    /// A command that ran `podman-compose` exited unsuccessfully. What it
+    /// printed says why, and none of that is on the run's stream
+    /// ([`PodmanComposeOperation::printed`]). `ran` is the command that
+    /// failed, as the worker ran it, and `by_hand` what a person does on
+    /// the machine to read why: the `podman-compose` command it holds,
+    /// with each source by its place in the project, and for an up that
+    /// installs the marker, the step that failed where that command
+    /// succeeds.
+    #[error(
+        "{ran}: what the command printed is withheld from the run's stream, so to read why it failed, {by_hand}"
+    )]
+    Withheld {
+        /// What to do by hand on the machine, as words for a person.
+        by_hand: String,
+
+        /// The failure of the command the worker ran.
+        #[source]
+        ran: CommandError,
+    },
+}
+
+/// The future of a command that ran `podman-compose`, whose failure
+/// says that what it printed is withheld and what to do `by_hand`
+/// ([`PodmanComposeApplyError::Withheld`]).
+fn withheld(
+    by_hand: String,
+    future: CommandFuture<CommandError>,
+) -> <PodmanCompose as OperationType>::ApplyOutput {
+    Box::pin(async move {
+        future
+            .await
+            .map_err(|ran| PodmanComposeApplyError::Withheld { by_hand, ran })
+    })
+}
+
+/// What a person does on the machine to read why the `podman-compose`
+/// command `command` failed ([`compose_by_hand`]).
+///
+/// `command` names each source of the project from the project's root,
+/// and the worker ran its own in `working_dir`, which may be another
+/// directory. The words say both, and leave the paths as the project
+/// writes them: a person sets them to where the files then are.
+fn by_hand(command: &str, working_dir: &SourceName) -> String {
+    format!(
+        "run `{command}` on the machine, with the project's files: each path of the project is from its root, and the worker ran the command in the directory `{working_dir}`"
+    )
+}
+
+/// As [`by_hand`], for the up of an [`PodmanComposeOperation::UpAndMark`]
+/// of `project`. Its command runs `podman` too, once the up has
+/// succeeded, and what that printed is withheld with the rest. So where
+/// the up succeeds by hand, the install of the marker network is what
+/// failed. The words name that step and not its whole command, which
+/// [`UP_AND_MARK`] holds: run by hand with no marker, it would replace the
+/// project's marker with one that holds no hash.
+fn by_hand_and_mark(command: &str, working_dir: &SourceName, project: &str, sudo: bool) -> String {
+    format!(
+        "{}: where that succeeds, the step after it failed, the `{}podman network create` of the marker network `{}`",
+        by_hand(command, working_dir),
+        if sudo { "sudo " } else { "" },
+        marker_network_name(project)
+    )
+}
+
+/// A `podman-compose` command as a person would run it by hand: each
+/// source by its place in the project, and not where a run staged it,
+/// which is gone when the run ends.
+fn compose_by_hand(
+    project: &str,
+    files: &[SourceName],
+    env_file: Option<&SourceName>,
+    sudo: bool,
+    action: &str,
+) -> String {
+    let mut command = String::new();
+    if sudo {
+        command.push_str("sudo ");
+    }
+    let _ = write!(command, "podman-compose -p {project}");
+    for file in files {
+        let _ = write!(command, " -f {file}");
+    }
+    if let Some(env_file) = env_file {
+        let _ = write!(command, " --env-file {env_file}");
+    }
+    let _ = write!(command, " {action}");
+    command
 }
 
 #[derive(Debug, Clone)]
@@ -344,7 +458,14 @@ impl OperationType for PodmanCompose {
                     "[podman-compose] up"
                 );
                 let cmd = build_up(ctx.root(), project, files, working_dir, env_file.as_ref());
-                spawn_checked(if *sudo { cmd.sudo() } else { cmd }).await
+                let (future, stdout, stderr) =
+                    spawn_checked(if *sudo { cmd.sudo() } else { cmd }).await?;
+                let command = compose_by_hand(project, files, env_file.as_ref(), *sudo, "up -d");
+                Ok((
+                    withheld(by_hand(&command, working_dir), future),
+                    stdout,
+                    stderr,
+                ))
             }
             PodmanComposeOperation::Down { project, sudo } => {
                 // Note(cc): teardown filter is `com.docker.compose.project`
@@ -367,7 +488,14 @@ impl OperationType for PodmanCompose {
             } => {
                 info!(sudo, project = %project, "[podman-compose] pull");
                 let cmd = build_pull(ctx.root(), project, files, working_dir, env_file.as_ref());
-                spawn_checked(if *sudo { cmd.sudo() } else { cmd }).await
+                let (future, stdout, stderr) =
+                    spawn_checked(if *sudo { cmd.sudo() } else { cmd }).await?;
+                let command = compose_by_hand(project, files, env_file.as_ref(), *sudo, "pull");
+                Ok((
+                    withheld(by_hand(&command, working_dir), future),
+                    stdout,
+                    stderr,
+                ))
             }
             PodmanComposeOperation::UpAndMark {
                 project,
@@ -389,11 +517,13 @@ impl OperationType for PodmanCompose {
                     spawn_checked_reading(if *sudo { cmd.sudo() } else { cmd }).await?;
                 // A command that went away before it read the marker ran no
                 // up and exits non-zero, and that exit is the operation's
-                // error, beside what the command printed. So a write that
-                // fails here is not reported a second time.
+                // error. So a write that fails here is not reported a
+                // second time.
                 let _ = stdin.write_all(format!("{marker}\n").as_bytes()).await;
                 drop(stdin);
-                Ok((future, stdout, stderr))
+                let command = compose_by_hand(project, files, env_file.as_ref(), *sudo, "up -d");
+                let what_to_do = by_hand_and_mark(&command, working_dir, project, *sudo);
+                Ok((withheld(what_to_do, future), stdout, stderr))
             }
             PodmanComposeOperation::MarkerUninstall { project, sudo } => {
                 info!(
@@ -690,6 +820,102 @@ mod tests {
         for operation in [pull, down] {
             assert_eq!(PodmanCompose::offline(&operation), Offline::PlanError);
         }
+    }
+
+    #[test]
+    fn what_an_operation_that_runs_podman_compose_prints_is_withheld_and_what_one_that_runs_podman_prints_is_not()
+     {
+        let files = vec![at("/srv/app/compose.yaml")];
+        let working_dir = at("/srv/app");
+        let up = PodmanComposeOperation::Up {
+            project: "app".into(),
+            files: files.clone(),
+            working_dir: working_dir.clone(),
+            env_file: None,
+            sudo: false,
+            spans: ComposeSpans::default(),
+        };
+        let pull = PodmanComposeOperation::Pull {
+            project: "app".into(),
+            files: files.clone(),
+            working_dir: working_dir.clone(),
+            env_file: None,
+            sudo: false,
+            spans: ComposeSpans::default(),
+        };
+        let up_and_mark = PodmanComposeOperation::UpAndMark {
+            project: "app".into(),
+            files,
+            working_dir,
+            env_file: Some(at("/srv/app/.env")),
+            sudo: true,
+        };
+        for operation in [up, pull, up_and_mark] {
+            assert_eq!(operation.printed(), Printed::Withheld, "{operation}");
+        }
+
+        let down = PodmanComposeOperation::Down {
+            project: "app".into(),
+            sudo: false,
+        };
+        let marker_uninstall = PodmanComposeOperation::MarkerUninstall {
+            project: "app".into(),
+            sudo: false,
+        };
+        for operation in [down, marker_uninstall] {
+            assert_eq!(operation.printed(), Printed::Streamed, "{operation}");
+        }
+    }
+
+    /// The staged place of a source is gone when its run ends, and the
+    /// command a resource's up runs reads a marker on its stdin. So the
+    /// command a failure names for a person holds neither.
+    #[test]
+    fn the_command_to_run_by_hand_names_each_source_by_its_place_in_the_project() {
+        let files = [in_project("compose/app.yaml"), at("/etc/app/extra.yaml")];
+        let env_file = in_project("compose/.env");
+
+        assert_eq!(
+            compose_by_hand("app", &files, Some(&env_file), true, "up -d"),
+            "sudo podman-compose -p app -f compose/app.yaml -f /etc/app/extra.yaml \
+             --env-file compose/.env up -d"
+        );
+        assert_eq!(
+            compose_by_hand("app", &files[..1], None, false, "pull"),
+            "podman-compose -p app -f compose/app.yaml pull"
+        );
+    }
+
+    /// A compose file in a directory of the project is named from the
+    /// project's root, and the worker runs in that directory. Words that
+    /// said to run the command there would name a file that is not.
+    #[test]
+    fn what_to_do_by_hand_says_that_each_path_is_from_the_root_and_where_the_worker_ran() {
+        let said = by_hand(
+            "podman-compose -p app -f compose/app.yaml up -d",
+            &in_project("compose"),
+        );
+        assert_eq!(
+            said,
+            "run `podman-compose -p app -f compose/app.yaml up -d` on the machine, with the \
+             project's files: each path of the project is from its root, and the worker ran the \
+             command in the directory `compose`"
+        );
+
+        let marked = by_hand_and_mark(
+            "sudo podman-compose -p app up -d",
+            &in_project(""),
+            "app",
+            true,
+        );
+        assert!(
+            marked.ends_with(
+                "the worker ran the command in the directory `.`: where that succeeds, the step \
+                 after it failed, the `sudo podman network create` of the marker network \
+                 `lusid-compose-marker-app`"
+            ),
+            "{marked}"
+        );
     }
 
     /// A source outside the project, at `path`.

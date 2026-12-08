@@ -384,6 +384,27 @@ mod tests {
         );
     }
 
+    /// A stream of version 36 holds what `podman-compose` printed as it
+    /// brought a project up, which can be a value of the project's env
+    /// file in the clear. A reader of this version takes no line of one.
+    #[test]
+    fn a_stream_that_may_hold_what_podman_compose_printed_is_refused_by_its_version() {
+        const BEFORE: u32 = 36;
+        const { assert!(STREAM_VERSION > BEFORE) };
+
+        let error = StreamReader::new()
+            .read(version_line(BEFORE).as_bytes())
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                StreamError::UnknownVersion { read, known }
+                    if read == BEFORE && known == STREAM_VERSION
+            ),
+            "{error:?}"
+        );
+    }
+
     /// Version 27 holds nothing of what a run leaves on a machine that is
     /// not booted: the two events, the `left_offline` of a change set's
     /// answer and of its handler, and a unit's state with no `active`. A

@@ -81,6 +81,20 @@ pub trait OperationType {
     ) -> Result<(Self::ApplyOutput, Self::ApplyStdout, Self::ApplyStderr), Self::ApplyError>;
 }
 
+/// Where what an operation prints may go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Printed {
+    /// Onto the run's stream, a bounded part of it, less each secret the
+    /// run decrypted.
+    Streamed,
+
+    /// Nowhere. The operation runs a program that may print a credential
+    /// lusid does not manage, which no redactor knows. The worker reads
+    /// what it prints to its end and keeps none of it, and the stream says
+    /// so of the operation.
+    Withheld,
+}
+
 /// Dispatcher over every operation family. Every leaf of the per-epoch causality
 /// tree is an `Operation`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -120,6 +134,28 @@ impl Operation {
             Operation::Systemd(operation) => Systemd::offline(operation),
             Operation::User(operation) => User::offline(operation),
             Operation::Group(operation) => Group::offline(operation),
+        }
+    }
+
+    /// Where what this operation prints may go. Every family's output is
+    /// for the stream but for an operation that runs `podman-compose`
+    /// ([`PodmanComposeOperation::printed`]).
+    pub fn printed(&self) -> Printed {
+        match self {
+            Operation::PodmanCompose(operation) => operation.printed(),
+            Operation::Apt(_)
+            | Operation::AptRepo(_)
+            | Operation::Aur(_)
+            | Operation::Pacman(_)
+            | Operation::Podman(_)
+            | Operation::Flatpak(_)
+            | Operation::File(_)
+            | Operation::Directory(_)
+            | Operation::Command(_)
+            | Operation::Git(_)
+            | Operation::Systemd(_)
+            | Operation::User(_)
+            | Operation::Group(_) => Printed::Streamed,
         }
     }
 

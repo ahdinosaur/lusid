@@ -1137,6 +1137,7 @@ It sets `readOnlyHint` to `false` and leaves `destructiveHint` unset, as `plan_t
   | `RunToldToStop` | What told the run to stop, under `by`: `cancel` or `signal`. It comes as the run is told, while what it has out still runs. |
   | `OperationsApplyEpochAdded` | The resource `epoch` (counted from `1`, as the plain log's `[epoch]` line gives it), the `phase`, `change` or `on-change`, and the `operations` it runs, a line for each: its name, then the operation as lusid shows it to a person. |
   | `OperationApplyStart`, `OperationApplyComplete` | The `operation`, and for the second its `error`, `null` where it succeeded. |
+  | `OperationApplyOutputWithheld` | The `operation` whose output the stream holds nothing of, as each that runs `podman-compose`. No `OperationOutput` follows for it. |
   | `OperationOutput` | What an operation printed, and what the stream left out of it: see below. |
   | `ResourceApplyFailed` | The `atom` an operation failed for, and the `error`. |
   | `UnknownsAppliedOffline` | The `epoch`, counted from `1`, in which a run held to a change set applies changes with no approval, since the machine is not booted and the preview could not know them: how many atoms the epoch holds, `atoms_total`, how many of them those are, `atoms_changed`, their keys under `atoms`, the first sixteen, and how many handlers they fire, `handlers_total`. |
@@ -1519,6 +1520,12 @@ An operation's output is a line for each chunk, `[op 0.1]` for its stdout and `[
 [op 0.1 left out] 538805 byte(s) of stdout were left out, in 90152 chunk(s), and its end follows
 ```
 
+Of an operation that runs `podman-compose` the stream holds no output at all, since it may print a password lusid does not manage. The log says so behind the operation's start, as the TUI does in the operation's pane:
+
+```
+[op 0.2 withheld] what this operation prints is withheld, since it may hold a password lusid does not manage: where its command exits with a failure, the error names what to run on the machine to read why
+```
+
 A run that is told to stop says so in a line, as it is told, and by what, a cancel or a signal to its worker:
 
 ```
@@ -1544,7 +1551,7 @@ The worker keeps the stream of every `apply` and `preview`, and of every parse a
 - A set `XDG_STATE_HOME` moves the first, and the third where the worker there is the VM's login, to `$XDG_STATE_HOME/lusid/runs`. An empty one counts as not set, and one that is no absolute path fails the run, naming the variable.
 - A record is named for its run: `20261206-023643-123-apply.jsonl` is an apply that began at 02:36:43 UTC on 6 December 2026. The names sort as the runs began. A record named ahead of the machine's clock holds every later name ahead of it until the clock passes it: remove every record named ahead to mend it sooner.
 - The newest 100 applies are kept, the newest 100 previews and the newest 100 parses. A run drops the oldest of its own kind beyond that, so no preview drops an apply's record. The record of a run in flight is never dropped.
-- A record holds a bounded part of what each operation printed, on its stdout and on its stderr apart. The first of an output is kept as it comes, up to 1 MiB counted with 128 bytes more for each chunk, which is a line or 8 KiB of one. Of an output that prints more, the record says where it stops, `OperationApplyOutputCut`, and holds the end: the last 256 KiB, counted the same way, behind `OperationApplyOutputLeftOut`, which says how many chunks and bytes are in no record. The bytes are counted as a record would hold them, so what is no UTF-8 counts as the U+FFFD it is written as, three bytes for as little as one. The end is written when the operation's output ends. [`lusid-apply`](../../lusid-apply/README.md#what-the-stream-holds-of-an-output) has the rest.
+- A record holds a bounded part of what each operation printed, on its stdout and on its stderr apart. The first of an output is kept as it comes, up to 1 MiB counted with 128 bytes more for each chunk, which is a line or 8 KiB of one. Of an output that prints more, the record says where it stops, `OperationApplyOutputCut`, and holds the end: the last 256 KiB, counted the same way, behind `OperationApplyOutputLeftOut`, which says how many chunks and bytes are in no record. The bytes are counted as a record would hold them, so what is no UTF-8 counts as the U+FFFD it is written as, three bytes for as little as one. The end is written when the operation's output ends. Of an operation that runs `podman-compose` a record holds nothing it printed, and says so, `OperationApplyOutputWithheld`: it may print a password lusid does not manage. [`lusid-apply`](../../lusid-apply/README.md#what-the-stream-holds-of-an-output) has the rest.
 - Only the user the worker ran as can read a record. It holds each change in full, and what it may hold of a secret is in [the secrets guide](../guides/secrets.md#where-plaintext-lives).
 - A run whose record cannot be kept fails before it reads the plan, and exits `2`. The error names the directory, the record whose name stands in the way of the run's, or the variable of the environment at fault.
 - Where a write to a record fails mid-run, the record ends there and holds no final event, and the run ends as one whose record cannot be kept.
@@ -1587,7 +1594,7 @@ Stdout is then the stream of the `lusid-apply` worker: one JSON object per line,
 Four lines of one run's sixteen:
 
 ```json
-{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":36}}}
+{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":37}}}
 {"seq":1,"at":"2026-12-06T02:36:43.123Z","event":{"RunStarted":{"run":"20261206-023643-123-apply","kind":"Apply","plan":"plans/web.lusid","selection":[],"change_set":null}}}
 {"seq":3,"at":"2026-12-06T02:36:43.151Z","event":{"ResourcesStart":{}}}
 {"seq":15,"at":"2026-12-06T02:36:44.902Z","event":{"RunEnded":{"Succeeded":{"had_changes":true}}}}

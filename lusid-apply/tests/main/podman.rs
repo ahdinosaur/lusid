@@ -7,8 +7,10 @@ use std::fs;
 
 use serde_json::{Value, json};
 
+use lusid_apply_stdio::{AppUpdate, Sequenced};
+
 use crate::{
-    harness::{Run, Scratch, run_worker_with_podman, run_worker_with_programs},
+    harness::{Run, Scratch, run_worker_with_podman, run_worker_with_programs, within_budget},
     preview::{answer, change_set},
 };
 
@@ -350,4 +352,176 @@ fn an_up_of_a_compose_project_that_fails_installs_no_marker() {
 
     assert_eq!(run.code, Some(1), "{run}");
     assert!(!created.exists(), "{run}");
+}
+
+/// A password an env file holds, long enough that no other line of a run
+/// holds it by chance.
+const PASSWORD: &str = "Wq7-compose-Zx3";
+
+/// A `podman-compose` that prints the env file it was handed, as an older
+/// podman-compose prints the `podman` commands it runs, each with `-e
+/// KEY=VALUE` for a variable of a service: the env file's lines on stdout,
+/// and one in a `podman run` on stderr. Then it exits with `status`.
+fn podman_compose_that_prints_its_env_file(status: u8) -> String {
+    format!(
+        r#"#!/bin/sh
+while [ "$#" -gt 1 ]; do
+  if [ "$1" = --env-file ]; then
+    cat "$2"
+    echo "podman run --name=app_db_1 -d -e $(cat "$2") postgres" >&2
+  fi
+  shift
+done
+exit {status}
+"#
+    )
+}
+
+/// An apply of [`PROJECT_WITH_AN_ENV_FILE`], whose env file holds
+/// [`PASSWORD`], on a machine whose `podman-compose` prints its env file
+/// and exits with `status`.
+fn apply_printing_the_env_file(status: u8) -> Run {
+    let scratch = project_with(&format!("DB_PASSWORD={PASSWORD}\n"));
+    let created = scratch.dir.path().join("created");
+    run_worker_with_programs(
+        scratch.dir.path(),
+        PROJECT_WITH_AN_ENV_FILE,
+        &["--yes"],
+        &[
+            ("podman", &podman_that_keeps_its_creates(&created)),
+            (
+                "podman-compose",
+                &podman_compose_that_prints_its_env_file(status),
+            ),
+        ],
+    )
+}
+
+/// Every chunk of an operation's output that the stream of `run` holds,
+/// as text, one after another. A chunk is base64 on the stream, so a look
+/// at the stream's own text finds nothing a chunk holds.
+fn printed_on_the_stream(run: &Run) -> String {
+    let mut printed = Vec::new();
+    for line in run.stdout.lines() {
+        let line: Sequenced = serde_json::from_str(line).expect("a line of the stream");
+        match line.event {
+            AppUpdate::OperationApplyStdout { stdout: chunk, .. }
+            | AppUpdate::OperationApplyStderr { stderr: chunk, .. } => printed.extend(chunk),
+            _ => {}
+        }
+    }
+    String::from_utf8(printed).expect("text")
+}
+
+fn assert_holds_no_password(run: &Run) {
+    let printed = printed_on_the_stream(run);
+    assert!(!printed.contains(PASSWORD), "printed: {printed}\n{run}");
+    assert!(!run.stdout.contains(PASSWORD), "the stream: {run}");
+    assert!(!run.stderr.contains(PASSWORD), "the worker's log: {run}");
+}
+
+/// The stream holds nothing `podman-compose` printed, so no value of the
+/// env file. It says so of the operation, where a reader would look for
+/// the output.
+#[test]
+fn the_stream_of_an_apply_whose_podman_compose_prints_a_value_of_the_env_file_holds_none_of_that_value()
+ {
+    let run = apply_printing_the_env_file(0);
+
+    assert_eq!(run.code, Some(0), "{run}");
+    assert_holds_no_password(&run);
+    assert_eq!(printed_on_the_stream(&run), "", "{run}");
+    let start = run
+        .events
+        .iter()
+        .position(|event| event.get("OperationApplyStart").is_some())
+        .expect("the operation's start");
+    assert_eq!(
+        run.events[start + 1],
+        json!({"OperationApplyOutputWithheld": {"index": [0, 0]}}),
+        "the word stands right behind the operation's start: {run}"
+    );
+    assert_eq!(
+        run.events_named("OperationApplyOutputWithheld").len(),
+        1,
+        "{run}"
+    );
+}
+
+/// An up that fails says where its reason is: `podman-compose` printed
+/// it, and the stream holds nothing of that.
+#[test]
+fn an_up_that_fails_holds_no_value_of_the_env_file_and_says_that_its_output_is_withheld() {
+    let run = apply_printing_the_env_file(7);
+
+    assert_eq!(run.code, Some(1), "{run}");
+    assert_holds_no_password(&run);
+    let message =
+        run.events.last().expect("a final event")["RunEnded"]["Failed"]["error"]["message"]
+            .as_str()
+            .expect("the error's message");
+    assert!(
+        message.contains(
+            "what the command printed is withheld from the run's stream, so to read why it \
+             failed, run `podman-compose -p app -f compose.yaml --env-file app.env up -d` on \
+             the machine, with the project's files: each path of the project is from its root, \
+             and the worker ran the command in the directory `.`: where that succeeds, the \
+             step after it failed, the `podman network create` of the marker network \
+             `lusid-compose-marker-app`"
+        ),
+        "{message}"
+    );
+}
+
+/// A `pull` a plan writes as a handler runs `podman-compose` too, so the
+/// stream holds nothing of what it prints either. The stub prints more
+/// than a pipe holds, which the worker reads to its end all the same: a
+/// run that left the pipe unread would hang, and fail here at the budget.
+#[test]
+fn the_stream_holds_nothing_of_what_a_handler_s_podman_compose_prints_however_much() {
+    let scratch = project_with(&format!("DB_PASSWORD={PASSWORD}\n"));
+    let target = scratch.dir.path().join("made");
+    let plan = format!(
+        r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/directory"
+    id: "directory"
+    params:
+      state: "present"
+      path: "{}"
+    on_change:
+      - module: "@operation/podman-compose"
+        params:
+          action: "pull"
+          project: "app"
+          files: ["./compose.yaml"]
+          env_file: "./app.env"
+"#,
+        target.display()
+    );
+    let podman_compose = format!(
+        "{}head -c 300000 /dev/zero | tr '\\0' x\nhead -c 300000 /dev/zero | tr '\\0' x >&2\n",
+        podman_compose_that_prints_its_env_file(0).replace("exit 0\n", "")
+    );
+
+    let dir = scratch.dir.path().to_owned();
+    let run = within_budget("a run whose podman-compose prints past a pipe", move || {
+        run_worker_with_programs(
+            &dir,
+            &plan,
+            &["--yes"],
+            &[("podman-compose", &podman_compose)],
+        )
+    });
+
+    assert_eq!(run.code, Some(0), "{run}");
+    assert_holds_no_password(&run);
+    assert_eq!(printed_on_the_stream(&run), "", "{run}");
+    assert_eq!(
+        run.events_named("OperationApplyOutputWithheld").len(),
+        1,
+        "{run}"
+    );
 }

@@ -364,6 +364,9 @@ pub(crate) fn digest(update: &AppUpdate, app: &AppView) -> Option<String> {
             "[op {e}.{o} left out] {}",
             output_left_out_words(*stream, *chunks, *bytes)
         )),
+        AppUpdate::OperationApplyOutputWithheld { index: (e, o) } => {
+            Some(format!("[op {e}.{o} withheld] {OUTPUT_WITHHELD_WORDS}"))
+        }
         AppUpdate::OperationApplyComplete {
             index: (e, o),
             error,
@@ -876,6 +879,12 @@ pub(crate) fn output_left_out_words(stream: OutputStream, chunks: u64, bytes: u6
     }
     format!("{bytes} byte(s) of {name} were left out, in {chunks} chunk(s), and its end follows")
 }
+
+/// What lusid says where the stream holds nothing of what an operation
+/// prints ([`AppUpdate::OperationApplyOutputWithheld`]), in the plain log
+/// and in the TUI's pane of the operation.
+pub(crate) const OUTPUT_WITHHELD_WORDS: &str = "what this operation prints is withheld, since it may hold a password lusid does not \
+     manage: where its command exits with a failure, the error names what to run on the machine to read why";
 
 /// Maximum length of an operation-output line in the plain-mode digest.
 /// Long lines (e.g. progress meters that pack many control sequences into
@@ -2177,6 +2186,19 @@ mod tests {
                 bytes: 0,
             }),
             "[op 0.1 left out] nothing of stdout was left out, and its end follows"
+        );
+    }
+
+    /// The log shows no line of an output the stream holds nothing of, so
+    /// it says why none comes, and where the output can be read.
+    #[test]
+    fn digest_says_that_what_an_operation_prints_is_withheld() {
+        let update = AppUpdate::OperationApplyOutputWithheld { index: (0, 1) };
+        assert_eq!(
+            digest(&update, &AppView::default()).unwrap(),
+            "[op 0.1 withheld] what this operation prints is withheld, since it may hold a \
+             password lusid does not manage: where its command exits with a failure, the error \
+             names what to run on the machine to read why"
         );
     }
 

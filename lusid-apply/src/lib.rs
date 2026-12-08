@@ -54,7 +54,7 @@ use lusid_apply_stdio::{
 };
 use lusid_causality::{EpochError, compute_epochs, compute_requirements};
 use lusid_ctx::{Context, ContextError, Paths, PathsError};
-use lusid_operation::{Operation, OperationApplyError};
+use lusid_operation::{Operation, OperationApplyError, Printed};
 use lusid_params::{DotDotAfterSymlink, ParamsContext, resolve_by_text};
 use lusid_plan::{
     self, Atom, EntryNamesNothing, KeyConflict, MergeCycle, MergeError, NothingNamed, PlanError,
@@ -87,7 +87,7 @@ pub use crate::gone::{Gone, reader_gone};
 use crate::message::message_for_stream;
 use crate::offline::{Machine, format_refused_offline};
 pub use crate::offline::{RefusedOffline, RefusedPart};
-use crate::output::{OUTPUT_BOUND, Written, read_output};
+use crate::output::{OUTPUT_BOUND, Written, read_and_drop, read_output};
 pub use crate::read::{Read, ReadError, read_records};
 use crate::record::{Held, Record};
 pub use crate::record::{RECORDS_KEPT, RecordError, make_private_dir};
@@ -2039,9 +2039,16 @@ async fn drive(
                     effects.extend(run.step(Input::Canceled { by }));
                     continue;
                 }
-                emit(started).await?;
+                // The word that the operation's output is withheld stands
+                // right behind its start, with no other line between.
+                let printed = operation.printed();
+                let mut events = vec![started];
+                if printed == Printed::Withheld {
+                    events.push(AppUpdate::OperationApplyOutputWithheld { index });
+                }
+                emit_together(events).await?;
                 debug!(?index, ?atoms, "running an operation");
-                let done = run_operation(index, &operation, ctx, redactor).await;
+                let done = run_operation(index, &operation, printed, ctx, redactor).await;
                 effects.extend(run.step(Input::OperationDone(done)));
             }
 
@@ -2122,9 +2129,15 @@ async fn probe_together<F>(probes: Vec<Probe>, ctx: &Context) -> Result<Vec<Inpu
 /// output (`output.rs`), each event under the operation's `index`. An
 /// operation that cannot be started, such as a program that is not there,
 /// fails the same way as one that starts and then fails.
+///
+/// `printed` is where the operation's output goes, as the driver read it
+/// from [`Operation::printed`]. The stream holds nothing of an output
+/// that is withheld: the driver has said so with the operation's start,
+/// and what the program prints is read and dropped.
 async fn run_operation(
     index: (usize, usize),
     operation: &Operation,
+    printed: Printed,
     ctx: &mut Context,
     redactor: &Redactor,
 ) -> Result<(), OperationFailure> {
@@ -2134,6 +2147,20 @@ async fn run_operation(
         .map_err(OperationFailure::Operation)?;
 
     let output_task = async { output.await.map_err(OperationFailure::Operation) };
+
+    if printed == Printed::Withheld {
+        let stdout_task = async {
+            read_and_drop(stdout)
+                .await
+                .map_err(OperationFailure::Output)
+        };
+        let stderr_task = async {
+            read_and_drop(stderr)
+                .await
+                .map_err(OperationFailure::Output)
+        };
+        return drive_operation(output_task, stdout_task, stderr_task).await;
+    }
 
     let streamed = |stream: OutputStream| {
         async move |written: Vec<Written>| {

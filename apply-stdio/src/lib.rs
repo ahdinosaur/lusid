@@ -131,8 +131,9 @@ pub use unapproved::{Difference, Unapproved};
 /// The version says what a record holds of a secret file's content too:
 /// from 35 on, its length and nothing worked out from its bytes. From 36
 /// on it holds of a compose project's env file its length alone too, and
-/// nothing of the project's marker.
-pub const STREAM_VERSION: u32 = 36;
+/// nothing of the project's marker. From 37 on it holds nothing that
+/// `podman-compose` printed, which can be a value of that env file.
+pub const STREAM_VERSION: u32 = 37;
 
 /// One line of the stream: an event, its place in the run's stream, and
 /// when it was written.
@@ -435,6 +436,17 @@ pub enum AppUpdate {
         /// How many bytes they held, as the stream would have written
         /// them: after redaction.
         bytes: u64,
+    },
+    /// The stream holds nothing of what the operation prints, on its
+    /// stdout or its stderr: no chunk, and no count of what there was. The
+    /// operation runs a program that may print a credential lusid does not
+    /// manage, as `podman-compose` may print a value of a project's env
+    /// file. Written once, as the operation starts, after
+    /// [`OperationApplyStart`](Self::OperationApplyStart) and before the
+    /// operation's program runs, so that a watcher is told why nothing
+    /// comes.
+    OperationApplyOutputWithheld {
+        index: (usize, usize),
     },
     OperationApplyComplete {
         index: (usize, usize),
@@ -1799,7 +1811,8 @@ impl AppView {
             // show where it shows the output, and the view keeps none of
             // either.
             OperationApplyOutputCut { index: (e, o), .. }
-            | OperationApplyOutputLeftOut { index: (e, o), .. } => {
+            | OperationApplyOutputLeftOut { index: (e, o), .. }
+            | OperationApplyOutputWithheld { index: (e, o) } => {
                 self.op_mut(e, o)?;
             }
             OperationApplyComplete {
@@ -4670,12 +4683,13 @@ mod tests {
         assert!(matches!(err, AppViewError::OperationIndexOutOfBounds(5, 5)));
     }
 
-    /// What a reader makes of an output the stream holds a part of. Each
-    /// of the two events reads from its line as the worker writes it, and
-    /// the fold takes each for an operation it knows, and refuses it for
-    /// one it does not, as it does a chunk.
+    /// What a reader makes of an output the stream holds a part of, or
+    /// nothing of. Each of the three events reads from its line as the
+    /// worker writes it, and the fold takes each for an operation it
+    /// knows, and refuses it for one it does not, as it does a chunk.
     #[test]
-    fn a_reader_takes_the_word_of_a_cut_and_of_what_was_left_out_for_an_operation_it_knows() {
+    fn a_reader_takes_the_word_of_a_cut_of_what_was_left_out_and_of_an_output_withheld_for_an_operation_it_knows()
+     {
         let line = |seq: u64, event: &str| {
             format!(r#"{{"seq":{seq},"at":"2026-12-06T02:36:43.500Z","event":{event}}}"#)
         };
@@ -4698,6 +4712,14 @@ mod tests {
         let left_out = read(line(
             2,
             r#"{"OperationApplyOutputLeftOut":{"index":[0,0],"stream":"Stderr","chunks":209,"bytes":1712128}}"#,
+        ));
+        let withheld = read(line(
+            3,
+            r#"{"OperationApplyOutputWithheld":{"index":[0,0]}}"#,
+        ));
+        assert!(matches!(
+            withheld,
+            AppUpdate::OperationApplyOutputWithheld { index: (0, 0) }
         ));
         assert!(matches!(
             cut,
@@ -4727,8 +4749,14 @@ mod tests {
             .update(cut)
             .unwrap()
             .update(left_out)
+            .unwrap()
+            .update(withheld)
             .unwrap();
         let unknown = |event: AppUpdate| view.clone().update(event).unwrap_err();
+        assert!(matches!(
+            unknown(AppUpdate::OperationApplyOutputWithheld { index: (0, 1) }),
+            AppViewError::OperationIndexOutOfBounds(0, 1)
+        ));
         assert!(matches!(
             unknown(AppUpdate::OperationApplyOutputCut {
                 index: (0, 1),

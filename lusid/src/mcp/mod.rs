@@ -2975,6 +2975,8 @@ impl<V: DevVms> Server<V> {
             each chunk of output from its `seq` through its `through`, and holds how many \
             `chunks` and `bytes` the operation wrote on `stdout` and on `stderr`, and none of them. \
             `lusid runs <machine> <run>` shows a person the output. \
+            `OperationApplyOutputWithheld` holds the `operation` whose output the stream \
+            holds nothing of, and no `OperationOutput` follows for it. \
             An event that holds a tree is an entry that counts it: `ResourceParams` its \
             `items_total`, `ResourcesNode` its `atoms_total`, and `plan_tree` returns a plan's tree. \
             A count's key ends in `_total`, or says what it counts of them, as `atoms_changed`. \

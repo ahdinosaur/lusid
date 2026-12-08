@@ -39,7 +39,7 @@ The examples below show the `event` alone.
 The first line of every stream is the version:
 
 ```json
-{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":36}}}
+{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":37}}}
 ```
 
 `version` is [`STREAM_VERSION`](src/lib.rs), a whole number. It goes up by
@@ -55,7 +55,9 @@ removed raises it as well: version 35 holds a secret file's content as its
 length alone, where 34 held the SHA-256 of its bytes too. Version 36 holds of a
 compose project its `content`, the hash of its compose files and the length of
 its env file, where 35 held the project's marker, a hash of the env file's
-bytes too. The stream may still
+bytes too. An event added raises it: version 37 has `OperationApplyOutputWithheld`,
+and holds nothing that `podman-compose` printed, where 36 held it as any
+operation's output. The stream may still
 change between versions of lusid: the number says which stream this is,
 and promises nothing about the next.
 
@@ -105,7 +107,7 @@ record's first line, the version, and then the line whose `seq` is the
 point and every line after it:
 
 ```json
-{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":36}}}
+{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":37}}}
 {"seq":7,"at":"2026-12-06T02:36:43.151Z","event":{"ResourceStatesNodeStart":{"atom":"apt:curl"}}}
 {"seq":8,"at":"2026-12-06T02:36:43.160Z","event":{"ResourceStatesNodeComplete":{"atom":"apt:curl","state":"..."}}}
 ```
@@ -379,6 +381,22 @@ Outline:
         0 where nothing was left out.
       - A reader shows an output as cut from these two alone. The fold
         holds each to an operation it knows, and keeps nothing of them.
+
+      The stream holds nothing of what some operations print: each that
+      runs `podman-compose`, which may print a password lusid does not
+      manage. One event says so, right behind the operation's
+      `OperationApplyStart`, with no other line between:
+
+      ```json
+      {"OperationApplyOutputWithheld":{"index":[0,0]}}
+      ```
+
+      - No chunk of either output follows for that operation, and no
+        `OperationApplyOutputCut` or `OperationApplyOutputLeftOut`.
+      - It holds no count: nothing on the stream is worked out from what
+        the operation printed.
+      - The fold holds it to an operation it knows, and keeps nothing of
+        it.
 
       [`lusid-apply`](../lusid-apply/README.md#what-the-stream-holds-of-an-output)
       has the bound and its numbers.
