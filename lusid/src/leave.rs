@@ -212,7 +212,8 @@ impl Watched {
 
     /// What `lusid` says of this run where the session to its machine
     /// closed before the server said how its worker ended. A lost
-    /// connection closes so, and the run goes on.
+    /// connection closes so, whatever became of the run, which may have
+    /// ended while nothing of it came through.
     pub fn lost(&self) -> LeftRun {
         LeftRun {
             unseen_end: true,
@@ -239,7 +240,7 @@ pub struct LeftRun {
     why: String,
 
     /// Whether the worker may have ended unseen: its session closed with
-    /// no word of it.
+    /// no word of it. Such a `lusid` knows nothing of how the run goes.
     unseen_end: bool,
 
     /// Whether `lusid` followed the run through its record, and started no
@@ -272,6 +273,20 @@ impl fmt::Display for LeftRun {
                  read here. `lusid runs {machine} {run}` follows it."
             );
         }
+        if *unseen_end {
+            return match run {
+                Some(run) => write!(
+                    f,
+                    "left the run {run} of {machine} ({why}): how the run goes is not known \
+                     here. `lusid runs {machine} {run}` says."
+                ),
+                None => write!(
+                    f,
+                    "left a run of {machine} before it said its name ({why}): how the run goes \
+                     is not known here. `lusid runs {machine}` lists it."
+                ),
+            };
+        }
         match run {
             Some(run) => write!(f, "left the run {run} of {machine} in flight ({why})")?,
             None => write!(
@@ -284,10 +299,6 @@ impl fmt::Display for LeftRun {
             None => write!(f, ": it goes on with nobody watching")?,
         }
         match run {
-            Some(run) if *unseen_end => write!(
-                f,
-                ". `lusid runs {machine} {run}` follows it, or says that it did not end."
-            ),
             Some(run) => write!(
                 f,
                 ". `lusid runs {machine} {run}` follows it, and with `--cancel` stops it."
@@ -750,13 +761,14 @@ mod tests {
             )
         );
 
-        // A session that closed with no word of the worker's end.
+        // A session that closed with no word of the worker's end, which
+        // says nothing of how the run goes.
         assert_eq!(
             remote.lost().to_string(),
             format!(
-                "left the run {RUN} of web in flight (the session to its machine closed with no \
-                 word of how its worker ended): it goes on with nobody watching. `lusid runs web \
-                 {RUN}` follows it, or says that it did not end."
+                "left the run {RUN} of web (the session to its machine closed with no word of \
+                 how its worker ended): how the run goes is not known here. `lusid runs web \
+                 {RUN}` says."
             )
         );
     }

@@ -1198,9 +1198,14 @@ impl TuiApp {
 
     /// The worker's stream has ended. Returns the reader's refusal of a
     /// stream that ended with no final event, which the header shows as a
-    /// failed run from here on.
+    /// failed run once the worker is seen to end, and not where its session
+    /// closed with no word of that end.
+    ///
+    /// An ask still on screen goes: the stream that showed it has ended, so
+    /// the screen no longer knows whether the ask still stands.
     fn end_stream(&mut self) -> Result<(), StreamError> {
         self.stream_ended = true;
+        self.pending_epoch = None;
         self.reader.end()
     }
 
@@ -2508,11 +2513,13 @@ fn fit_items(
 
 /// The items whose handlers the run leaves owed, read from the fold alone
 /// ([`AppView::owed`]), once the run is over: it ended, or its stream
-/// ended with no final event, which a session's close did not cut. `None`
-/// while the run goes on, and for one that leaves nothing owed.
+/// ended with no final event and its worker was seen to end. `None` while
+/// the run goes on, for one whose session closed with no word of its
+/// worker's end, and for one that leaves nothing owed.
 fn left_owed(app: &TuiApp) -> Option<&[PlanPath]> {
     let view = &app.app_view;
-    let over = view.ending.is_some() || (app.stream_ended && !app.end_not_reported);
+    let cut_short = app.stream_ended && app.child_exited && !app.end_not_reported;
+    let over = view.ending.is_some() || cut_short;
     (over && !view.owed.is_empty()).then_some(view.owed.as_slice())
 }
 
@@ -2825,8 +2832,11 @@ fn epoch_label(
 /// The final event comes first. A run that failed, was aborted or needs
 /// approval has a worker that exits non-zero, which adds nothing to the
 /// ending it sent.
-/// With no such ending, a process that ended badly is the status. A stream
-/// that ended with no final event is a failed run.
+/// With no such ending, a session that closed with no word of the worker's
+/// end says that how the run goes is not known here, and a process that
+/// ended badly is the status. A stream that ended with no final event is a
+/// failed run once its worker was seen to end, and is said to have ended
+/// until then.
 fn status_summary(app: &TuiApp, outcome: Option<&Result<(), TuiError>>) -> (String, Style) {
     let failed = Style::default().fg(Color::Red).add_modifier(Modifier::BOLD);
     let view = &app.app_view;
@@ -2911,6 +2921,11 @@ fn status_summary(app: &TuiApp, outcome: Option<&Result<(), TuiError>>) -> (Stri
                 Style::default().fg(Color::Yellow),
             )
         }
+    } else if app.stream_ended && !app.child_exited {
+        // How the stream ended says nothing yet: a worker that ends with
+        // no word of its end is a session that closed, and says nothing
+        // of the run.
+        (STREAM_ENDED.to_string(), Style::default().fg(Color::Yellow))
     } else if app.stream_ended && app.came_back {
         (
             plain::NOT_ENDED_LINE.to_string(),
@@ -2943,17 +2958,29 @@ fn status_summary(app: &TuiApp, outcome: Option<&Result<(), TuiError>>) -> (Stri
     }
 }
 
-/// What the screen says of a run whose stream was cut by its session's
-/// close, with no final event: the run is its worker's, and did not fail.
-const SESSION_CLOSED: &str = "session closed: the run goes on";
+/// What the header says of a run whose stream was cut by its session's
+/// close, with no final event. The run is its worker's, and the close says
+/// nothing of it: it may have ended, well or not, while nothing of it came
+/// through.
+const SESSION_CLOSED: &str = "session closed: how the run goes is not known here";
+
+/// What a page whose content has not come says of a run whose stream its
+/// session's close cut, with where to read how the run goes.
+const SESSION_CLOSED_PAGE: &str = "The session to the run's machine closed with no word of how \
+     its worker ended, so how the run goes is not known here. Leave this screen, and lusid \
+     names the command that says.";
+
+/// What the header says once the worker's stream has ended, until the
+/// worker is seen to end or its session to close.
+const STREAM_ENDED: &str = "stream ended: waiting for the worker's end";
 
 /// The title of the pane that names what a run leaves owed, as the plain
 /// log's `[left owed]` line does.
 const LEFT_OWED: &str = "left owed";
 
 /// Whether `outcome` is a worker whose end was not reported: the session to
-/// its machine closed with no exit status, as a lost connection does. A
-/// run that carries on goes on then, so its screen shows no failure.
+/// its machine closed with no exit status, as a lost connection does. That
+/// says nothing of a run that carries on, so its screen shows no failure.
 fn end_not_reported(outcome: &Result<(), TuiError>) -> bool {
     matches!(outcome, Err(TuiError::Worker(WorkerFailure::NoStatus)))
 }
@@ -4906,7 +4933,8 @@ fn draw_waiting(frame: &mut ratatui::Frame, area: Rect, app: &TuiApp, waiting: &
 
 /// How the run failed, as a title and the whole error: a final event's
 /// error with its place before it, or that the stream ended with no final
-/// event. `None` while the run goes on, and for a run that did not fail.
+/// event. `None` while the run goes on, until the worker of a stream that
+/// ended short is seen to end, and for a run that did not fail.
 fn run_failure(app: &TuiApp) -> Option<(String, String)> {
     match &app.app_view.ending {
         Some(RunEnding::Failed { error }) => Some((
@@ -4920,9 +4948,13 @@ fn run_failure(app: &TuiApp) -> Option<(String, String)> {
         ) => None,
         // No failure of the run's, and still the reason the page's
         // content will not come.
-        None if app.stream_ended && app.end_not_reported => {
-            Some(("session closed".to_string(), SESSION_CLOSED.to_string()))
-        }
+        // What a stream that ended short says is known once its worker
+        // is seen to end, or its session to close.
+        None if app.stream_ended && !app.child_exited => None,
+        None if app.stream_ended && app.end_not_reported => Some((
+            "session closed".to_string(),
+            SESSION_CLOSED_PAGE.to_string(),
+        )),
         None if app.stream_ended && app.came_back => {
             Some(("did not end".to_string(), plain::NOT_ENDED_LINE.to_string()))
         }
@@ -8222,9 +8254,11 @@ mod tests {
     }
 
     /// A stream that ends with no final event, as when the worker is
-    /// killed, is a failed run, whatever the view had reached.
+    /// killed, is a failed run once the worker is seen to end, whatever
+    /// the view had reached. Until then the stream's end says nothing of
+    /// the run: a session that closes cuts it too.
     #[test]
-    fn status_shows_a_stream_with_no_final_event_as_failed() {
+    fn status_shows_a_stream_with_no_final_event_as_failed_once_its_worker_was_seen_to_end() {
         let mut app = TuiApp::new("test".into());
         assert_eq!(status_summary(&app, None).0, "waiting for plan");
 
@@ -8234,15 +8268,24 @@ mod tests {
             "{refused:?}"
         );
         let (status, style) = status_summary(&app, None);
+        assert_eq!(status, STREAM_ENDED);
+        assert_eq!(style.fg, Some(Color::Yellow));
+        assert_eq!(run_failure(&app), None);
+
+        app.child_exited = true;
+        let (status, style) = status_summary(&app, Some(&Ok(())));
         assert_eq!(
             status,
             "failed: the worker's stream ended with no final event"
         );
         assert_eq!(style.fg, Some(Color::Red));
+        let (title, _) = run_failure(&app).expect("the page says why nothing comes");
+        assert_eq!(title, "failed");
     }
 
     /// A stream cut by its session's close, with no word of the worker's
-    /// end, is a run that goes on: the screen calls it no failure.
+    /// end, says nothing of the run: the screen calls it no failure, and
+    /// says that how the run goes is not known here.
     #[test]
     fn status_shows_a_stream_cut_by_its_session_s_close_as_a_closed_session_and_not_as_failed() {
         let mut app = TuiApp::new("test".into());
@@ -8257,7 +8300,7 @@ mod tests {
         let (title, text) = run_failure(&app).expect("the page says why nothing comes");
         assert_eq!(
             (title.as_str(), text.as_str()),
-            ("session closed", SESSION_CLOSED)
+            ("session closed", SESSION_CLOSED_PAGE)
         );
 
         // A worker that was seen to end is a failed run.
@@ -8377,13 +8420,15 @@ mod tests {
         }
     }
 
-    /// A stream that ends with no final event and no tree is a failed run,
-    /// and the body says so where it would wait for the tree.
+    /// A stream that ends with no final event and no tree, from a worker
+    /// that was seen to end, is a failed run, and the body says so where it
+    /// would wait for the tree.
     #[test]
     fn a_stream_that_ends_with_no_tree_and_no_final_event_waits_for_no_tree() {
         let mut app = TuiApp::new("apply web".into());
         app.read_line(&version_line(STREAM_VERSION)).unwrap();
         assert!(app.end_stream().is_err(), "the stream has no final event");
+        app.child_exited = true;
 
         let screen = draw_screen(&mut app);
         let body = screen.lines().skip(2).collect::<Vec<_>>().join("\n");
@@ -10390,8 +10435,9 @@ mod tests {
         let mut cut = Screen::new();
         read(&mut cut, "apply web", &lines);
         let _ = cut.app.end_stream();
+        cut.app.child_exited = true;
         cut.app.end_not_reported = true;
-        assert!(!pane(&mut cut), "the run goes on");
+        assert!(!pane(&mut cut), "how the run goes is not known");
 
         // A run that fired the handler leaves nothing owed.
         let mut settled = web_stopped_before_its_handler(None);
@@ -11099,6 +11145,52 @@ mod tests {
         }
     }
 
+    /// The session to a run's machine is cut at the run's ask, and closes
+    /// with no word of the worker's end, as one the client gives up does.
+    /// The run may have written its final event to its record meanwhile,
+    /// with nothing of it come through. At no draw from the stream's end on
+    /// does the screen say that the run goes on or that it failed, and the
+    /// ask goes with the stream.
+    #[tokio::test]
+    async fn a_session_that_closes_with_no_word_of_the_worker_s_end_has_the_screen_say_neither_that_the_run_goes_on_nor_that_it_failed()
+     {
+        let mut events = web_apply_begins();
+        events.extend(probed("/b", Some(write_of("/b"))));
+        events.push(AppUpdate::EpochReady {
+            resource_epoch: 1,
+            token: token_of(1),
+            summary: summary_of(1),
+        });
+        let mut screen = Screen::new();
+        let mut drawn = Vec::new();
+        let (left, stdin) = shown(&mut screen, async |hands| {
+            hands.writes(&stream_of(events)).await;
+            hands.sees("apply this epoch?").await;
+            hands.stream_ends();
+            drawn.push(hands.sees(STREAM_ENDED).await.text);
+            hands.worker_ends(Err(WorkerFailure::NoStatus.into()));
+            drawn.push(hands.sees(SESSION_CLOSED).await.text);
+            // Neither key answers an ask that went.
+            hands.press(KeyCode::Char('y'));
+            hands.press(KeyCode::Char('q'));
+        })
+        .await;
+
+        assert!(
+            matches!(left, Err(TuiError::Worker(WorkerFailure::NoStatus))),
+            "{left:?}"
+        );
+        assert_eq!(stdin, "", "no answer was written");
+        let [ended, closed] = &drawn[..] else {
+            panic!("two draws: {drawn:?}");
+        };
+        assert!(!ended.contains("failed"), "{ended}");
+        assert!(!ended.contains("apply this epoch?"), "{ended}");
+        assert!(closed.contains("not known here"), "{closed}");
+        assert!(!closed.contains("goes on"), "{closed}");
+        assert!(!closed.contains("failed"), "{closed}");
+    }
+
     #[tokio::test]
     async fn a_read_that_was_refused_leaves_the_screen_with_the_worker_s_failure_and_no_key_pressed()
      {
@@ -11154,7 +11246,7 @@ mod tests {
 
     /// A stream that ended with no final event fails the run `lusid`
     /// started, whose worker exited 0, and is no failed read of a run it
-    /// came back to.
+    /// came back to. Neither is said before the worker is seen to end.
     #[tokio::test]
     async fn a_screen_left_after_its_worker_ended_comes_to_what_the_worker_and_the_stream_s_end_say()
      {
@@ -11165,8 +11257,10 @@ mod tests {
             let (left, _) = shown(&mut screen, async |hands| {
                 hands.shows_a_run_in_flight().await;
                 hands.stream_ends();
-                hands.sees(says).await;
+                let ended = hands.sees(STREAM_ENDED).await;
+                assert!(!ended.text.contains(says), "{}", ended.text);
                 hands.worker_ends(Ok(()));
+                hands.sees(says).await;
                 hands.sees("q quit").await;
                 hands.press(KeyCode::Char('q'));
             })

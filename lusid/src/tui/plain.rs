@@ -826,8 +826,9 @@ fn refusal_line(refusal: &StreamError) -> String {
 ///
 /// `None` too where the worker's end was not reported
 /// ([`WorkerFailure::NoStatus`]): the session to the run's machine closed,
-/// which cuts the stream of a run that goes on. That run did not fail, and
-/// whoever started it says that it was left.
+/// which cuts the stream and says nothing of the run. It is no failed run,
+/// and whoever started it says that it was left, and how the run goes is
+/// not known there.
 fn cut_stream_line(
     stream_end: &Result<(), StreamError>,
     outcome: &Result<(), TuiError>,
@@ -2079,8 +2080,9 @@ mod tests {
         );
     }
 
-    /// A stream cut by its session's close is no failed run: the run is
-    /// its worker's, and goes on. One whose worker was seen to end is.
+    /// A stream cut by its session's close is no failed run: the close
+    /// says nothing of the run, its worker's. One whose worker was seen to
+    /// end is.
     #[test]
     fn a_stream_cut_with_no_word_of_its_worker_s_end_is_not_called_a_failed_run() {
         let cut = Err(StreamError::NoFinalEvent);

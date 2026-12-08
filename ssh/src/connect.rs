@@ -17,7 +17,6 @@ where
     pub private_key: PrivateKey,
     pub addrs: Addrs,
     pub username: String,
-    pub config: Arc<Config>,
     pub timeout: Duration,
     /// Which failed attempts are tried again until `timeout` passes.
     pub retry: SshConnectRetry,
@@ -26,6 +25,38 @@ where
     /// [`HostKeyVerification::Disabled`] only for ephemeral local targets
     /// (e.g. dev VMs the caller has just booted).
     pub host_key_verification: HostKeyVerification,
+}
+
+/// How long the client hears nothing from the server before it asks
+/// whether the server is still there.
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+
+/// How many of those asks go unanswered before the client gives the
+/// session up.
+const KEEPALIVE_MAX: usize = 3;
+
+/// The client's settings for every session: russh's own, with a keepalive.
+///
+/// A connection cut with no word, as when a network drops, carries nothing
+/// either way. With russh's own settings the client sends nothing of its
+/// own, so it learns of the cut only once the server's TCP gives up and its
+/// close gets through, which may be never. With the keepalive, a session
+/// the server says nothing on is given up a minute after the server's last
+/// word: an ask at each interval, and the session goes at the interval
+/// after the last ask that went unanswered (russh 0.60, `client::Session`'s
+/// run loop). Each of its channels then closes with no word of how its
+/// command ended.
+///
+/// A minute is well past a round trip over any link a session runs on, and
+/// past the pause of a server too busy to answer at once, so a session
+/// that is there is kept. It is short beside the hours a server's own TCP
+/// may take, so a screen shows a stale run for a minute at most.
+fn client_config() -> Config {
+    Config {
+        keepalive_interval: Some(KEEPALIVE_INTERVAL),
+        keepalive_max: KEEPALIVE_MAX,
+        ..Config::default()
+    }
 }
 
 /// Which failed connection attempts [`Ssh::connect`](crate::Ssh::connect)
@@ -73,12 +104,12 @@ where
         private_key,
         addrs,
         username,
-        config,
         timeout,
         retry,
         host_key_verification,
     } = options;
 
+    let config = Arc::new(client_config());
     let start = Instant::now();
     tracing::info!("Connecting to SSH");
 
@@ -210,11 +241,18 @@ mod tests {
             private_key: SshKeypair::create().unwrap().private_key,
             addrs: ("127.0.0.1", port),
             username: "test".to_owned(),
-            config: Arc::new(Default::default()),
             timeout: Duration::from_millis(300),
             retry,
             host_key_verification: HostKeyVerification::Disabled,
         }
+    }
+
+    #[test]
+    fn a_session_asks_a_quiet_server_every_15_s_and_three_unanswered_asks_give_it_up() {
+        let config = client_config();
+        assert_eq!(config.keepalive_interval, Some(Duration::from_secs(15)));
+        assert_eq!(config.keepalive_max, 3);
+        assert_eq!(config.inactivity_timeout, None);
     }
 
     #[tokio::test]

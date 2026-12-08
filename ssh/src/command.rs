@@ -53,11 +53,18 @@ impl SshChannelHandle {
     /// Close the channel cleanly and wait for it to be closed, returning how
     /// the command ended: its exit status, the signal that ended it, or
     /// `None` where the channel closed before the server said either.
+    ///
+    /// The exit is `None` only once the channel's reader has ended, as the
+    /// channel closed or its session went, given up as quiet among it. A
+    /// close then has no session to go through, so only a channel whose
+    /// exit came is closed here.
     #[tracing::instrument(skip(self))]
     pub async fn wait(&mut self) -> Result<Option<ChannelExit>, SshError> {
         let exit = self.exit().wait().await.cloned();
 
-        if !self.channel.is_closed() {
+        if exit.is_none() {
+            self.channel.wait_close().await;
+        } else if !self.channel.is_closed() {
             self.channel
                 .close()
                 .await

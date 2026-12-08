@@ -2717,7 +2717,6 @@ async fn connect_remote(remote: &Remote) -> Result<Ssh, AppError> {
         private_key,
         addrs: (host.clone(), port),
         username: remote.user().to_owned(),
-        config: Arc::new(Default::default()),
         timeout: Duration::from_secs(10),
         retry: SshConnectRetry::Transient,
         host_key_verification: HostKeyVerification::Tofu {
@@ -3115,7 +3114,6 @@ pub(crate) async fn boot_dev(config: &Config, machine_id: &str) -> Result<DevVm<
         private_key: keypair.private_key.clone(),
         addrs: (Ipv4Addr::LOCALHOST, vm.ssh_port),
         username: vm.user.clone(),
-        config: Arc::new(Default::default()),
         timeout: DEV_VM_SSH_TIMEOUT,
         retry: SshConnectRetry::Booting,
         // Dev VM: ephemeral host key regenerated each boot, no point pinning.
@@ -3485,7 +3483,6 @@ async fn ssh_dev(config: Config, machine_id: String) -> Result<(), AppError> {
         private_key: vm.ssh_keypair().await?.private_key,
         addrs: (Ipv4Addr::LOCALHOST, vm.ssh_port),
         username: vm.user.clone(),
-        config: Arc::new(Default::default()),
         timeout: DEV_VM_SSH_TIMEOUT,
         retry: SshConnectRetry::Booting,
         // Dev VM: ephemeral host key regenerated each boot, no point pinning.
@@ -6649,10 +6646,12 @@ setup: (params, system) =>
     }
 
     /// The session to the run's machine can close with no word of how the
-    /// worker ended, as when the connection is lost. The run is the
-    /// worker's and goes on, so `lusid` has left it, and says so.
+    /// worker ended, as when the connection is lost, or is given up as
+    /// quiet. The run is the worker's, and may have written its final
+    /// event to its record while nothing of it came through, so `lusid`
+    /// has left it, and says neither that it goes on nor that it failed.
     #[tokio::test]
-    async fn a_session_that_closes_with_no_word_of_the_worker_s_end_leaves_the_run_in_flight_and_an_end_that_was_reported_is_the_run_s_own()
+    async fn a_session_that_closes_with_no_word_of_the_worker_s_end_has_lusid_say_neither_that_the_run_goes_on_nor_that_it_failed_and_an_end_that_was_reported_is_the_run_s_own()
      {
         let named = "20261206-023643-123-apply";
         // A stream that says the run's name and stops there.
@@ -6688,10 +6687,9 @@ setup: (params, system) =>
             assert_eq!(
                 left.to_string(),
                 format!(
-                    "left the run {named} of {machine} in flight (the session to its machine \
-                     closed with no word of how its worker ended): it goes on with nobody \
-                     watching. `lusid runs {machine} {named}` follows it, or says that it did \
-                     not end."
+                    "left the run {named} of {machine} (the session to its machine closed with \
+                     no word of how its worker ended): how the run goes is not known here. \
+                     `lusid runs {machine} {named}` says."
                 )
             );
 
