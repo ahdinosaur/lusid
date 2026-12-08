@@ -113,6 +113,11 @@ impl Watched {
         self.moved.notify_waiters();
     }
 
+    /// The run's name, once it was said.
+    pub fn named(&self) -> Option<&RunName> {
+        self.run.get()
+    }
+
     /// The worker was seen to end.
     pub fn seen_to_end(&self) {
         self.worker_ended.store(true, Ordering::Relaxed);

@@ -97,7 +97,7 @@ use crate::leave::{EXIT_LEFT_RUN, LeftRun, NameTap, Watched, Watching};
 use crate::mcp::McpError;
 use crate::reach::{
     Approval, CHANGE_SET_FILE, DevWorker, Job, Mode, ROOT, Session, Way, WayIn, Worker,
-    WorkerCommand, dev_worker, run_worker, staged_secrets, start_here, way_in,
+    WorkerCommand, dev_worker, run_worker, staged_secrets, start_here, start_reader_here, way_in,
 };
 use crate::tui::{
     Canceling, PassedOn, PassedTo, Screen, TuiError, collect, is_tty_stdout, keep, listed_ending,
@@ -968,12 +968,14 @@ impl Renderer<'static, tokio::io::Stdout> {
 
 impl<Out> Renderer<'_, Out> {
     /// Whether this is a front end that answers: it can show a run's ask
-    /// and take the answer, and writes it on the stdin of the worker it
-    /// reads, which is then started with `--answers`. The terminal UI
-    /// alone does, for a run it started and for one it came back to. The
-    /// plain log and `--json`, of a live run or of a record, and the
-    /// reader of an MCP tool's run show no ask a person could answer, so a
-    /// run that none but they read needs approval where it asks.
+    /// and take the answer, and writes it on the stdin of a worker that is
+    /// then started with `--answers`: the run's own worker, for a run it
+    /// started, and the reading worker, for one it came back to. The
+    /// terminal UI alone does, for a run it started and for one it came
+    /// back to. The plain log and `--json`, of a live run or of a record,
+    /// and the reader of an MCP tool's run show no ask a person could
+    /// answer, so a run that none but they read needs approval where it
+    /// asks.
     fn answers(&self) -> bool {
         match self {
             Renderer::Tui(_) => true,
@@ -1801,7 +1803,9 @@ fn left_following(ended: Result<(), AppError>, followed: &Watched) -> Result<(),
 /// left, a stream or a log line that could not be passed on, a stream that
 /// was refused, a session that closed with no word of the worker's end.
 /// An ending after the worker was seen to end is the run's own, and so is
-/// a start that failed.
+/// a start that failed before any worker of the run was started. A start
+/// that failed after it, as one whose reading worker could not be started,
+/// leaves a run in flight.
 fn left_or(ended: Result<(), AppError>, watched: &Watched) -> Result<(), AppError> {
     match ended {
         Err(AppError::Tui(TuiError::Left)) => {
@@ -1928,7 +1932,7 @@ impl LocalWay<'_> {
         // The local way stages no directory for the run: its worker reads
         // the project where it stands.
         let command = self.job.command(
-            worker,
+            &worker,
             &self.job.root.to_string_lossy(),
             secrets,
             change_set,
@@ -1946,8 +1950,12 @@ impl LocalWay<'_> {
         // and ends `lusid` with no line. One that comes after it, before
         // the run has said its name, waits on the run to say it or end.
         self.watching = Some(leave::watch(self.watched.clone()));
-        let worker = start_here(&command.carrying_on()).await?;
-        Ok(watched_from_its_start(worker, &self.watched))
+        let started = start_here(&command.carrying_on()).await?;
+        let job = &self.job;
+        followed_through_its_record(started, &self.watched, async |run| {
+            start_reader_here(&job.following(worker, run)?).await
+        })
+        .await
     }
 }
 
@@ -2004,6 +2012,140 @@ fn watched_from_its_start(worker: Worker, watched: &Arc<Watched>) -> Worker {
     watched.started(worker.process);
     worker.stdout = Box::pin(NameTap::new(worker.stdout, watched.clone()));
     worker
+}
+
+/// `worker`, the worker of a run it owns, as `lusid` reads that run: through
+/// the run's record, as any front end attached to it does. `follow` starts
+/// a worker in its reading mode on the run's machine, which follows the
+/// run it is handed from its start.
+///
+/// A worker that carries on writes its stream on its stdout as far as the
+/// line that names the run, and every line after it to the run's record
+/// alone, so that no line of a run in flight waits on `lusid` to read it.
+/// `lusid` reads those lines here, and then all of the stream from the
+/// reader's stdout. What it is handed back is one worker to render:
+///
+/// - **stdin** is the run's own worker's, where a front end that started
+///   the run answers its asks. It is open from the worker's start, so the
+///   run's first ask finds its starter there.
+/// - **stdout** is the reading worker's: the record's lines from the first.
+/// - **stderr** is the log of both ([`both_logs`]).
+/// - **its end** is the run's own worker's ([`ended_with_its_reader`]).
+///
+/// A stream that names no run is one whose record could not be begun: no
+/// record is there to follow, both of its lines are on the worker's own
+/// stdout, and the worker is handed back as it is. A reading worker that cannot
+/// be started fails the start, with the run in flight.
+async fn followed_through_its_record<Follow>(
+    worker: Worker,
+    watched: &Arc<Watched>,
+    follow: Follow,
+) -> Result<Worker, AppError>
+where
+    Follow: AsyncFnOnce(&RunName) -> Result<Worker, AppError>,
+{
+    let Worker {
+        stdin,
+        stdout,
+        stderr,
+        ended,
+        process,
+    } = watched_from_its_start(worker, watched);
+    let mut stdout = BufReader::new(stdout);
+    let mut opening = Vec::new();
+    for _ in 0..2 {
+        // A read that fails here fails again for whoever renders the
+        // stream, which says so.
+        if stdout.read_until(b'\n', &mut opening).await.is_err() {
+            break;
+        }
+    }
+    let Some(run) = watched.named() else {
+        return Ok(Worker {
+            stdin,
+            stdout: Box::pin(std::io::Cursor::new(opening).chain(stdout)),
+            stderr,
+            ended,
+            process,
+        });
+    };
+    let reader = follow(run).await?;
+    Ok(Worker {
+        stdin,
+        stdout: reader.stdout,
+        stderr: Box::pin(both_logs(stderr, reader.stderr)),
+        ended: ended_with_its_reader(ended, reader.ended),
+        process,
+    })
+}
+
+/// How the worker of a run ended, for a `lusid` that reads the run through
+/// `reader`, the end of the worker that follows its record.
+///
+/// The run's own worker says how the run ended, so its end is the one
+/// returned. The reading worker ends once the run is over, and is waited on
+/// then. A reading worker that fails while the run's worker has not ended is
+/// returned as it failed, at once: `lusid` reads nothing more of the run,
+/// which goes on, and says that it leaves it ([`left_or`]).
+fn ended_with_its_reader(run: Ended, reader: Ended) -> Ended {
+    Box::pin(async move {
+        let (mut run, mut reader) = (run, reader);
+        // biased: a run's worker that has ended says how the run ended,
+        // whatever became of its reading worker.
+        tokio::select! {
+            biased;
+            ended = &mut run => {
+                let _ = reader.await;
+                ended
+            }
+            followed = &mut reader => match followed {
+                Ok(end) if WorkerFailure::from_end(end.clone()).is_ok() => run.await,
+                failed => failed,
+            },
+        }
+    })
+}
+
+/// How a worker ends, as [`Worker::ended`] holds it.
+type Ended = Pin<Box<dyn Future<Output = Result<WorkerEnd, TuiError>> + Send>>;
+
+/// The log of a run's worker and of the worker that follows the run, as
+/// one stream: each line of either, whole, as it comes. It ends once both
+/// have.
+///
+/// Nothing is kept past what a pipe holds: where whoever renders the log
+/// does not read it, the copy waits, and the run's own worker drops what
+/// its stderr does not take.
+fn both_logs(
+    run: Pin<Box<dyn AsyncRead + Send>>,
+    reader: Pin<Box<dyn AsyncRead + Send>>,
+) -> impl AsyncRead + Send {
+    let (to, from) = tokio::io::duplex(64 * 1024);
+    let to = Arc::new(tokio::sync::Mutex::new(to));
+    for log in [run, reader] {
+        let to = to.clone();
+        tokio::spawn(async move {
+            let mut log = BufReader::new(log);
+            let mut line = Vec::new();
+            loop {
+                line.clear();
+                match log.read_until(b'\n', &mut line).await {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        // Whoever rendered the log has gone.
+                        if to.lock().await.write_all(&line).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "a worker's log could not be read: the rest of it is not shown");
+                        break;
+                    }
+                }
+            }
+        });
+    }
+    from
 }
 
 /// Hand a started worker's three streams to `renderer`, to the worker's
@@ -2504,9 +2646,14 @@ impl<S: Session> RemoteWay<'_, S> {
             .carrying_on();
 
         // 8. Start the worker.
-        let command = started_as_root(command, self.remote.user());
-        let worker = self.session.start(&command).await?;
-        Ok(watched_from_its_start(worker, &self.watched))
+        let login = self.remote.user();
+        let worker = self.session.start(&started_as_root(command, login)).await?;
+        let (job, session) = (&self.job, &mut self.session);
+        followed_through_its_record(worker, &self.watched, async |run| {
+            let following = job.following(guest_apply_path, run)?;
+            session.start(&started_as_root(following, login)).await
+        })
+        .await
     }
 }
 
@@ -3294,7 +3441,18 @@ impl<S: Session> DevWay<'_, S> {
 
         let command = self.started(command);
         let worker = self.session.start(&command).await?;
-        Ok(watched_from_its_start(worker, &self.watched))
+        let root = self.runs_as_root();
+        let (job, user, session) = (&self.job, self.user, &mut self.session);
+        followed_through_its_record(worker, &self.watched, async |run| {
+            let following = job.following(guest_apply_path, run)?;
+            let following = if root {
+                started_as_root(following, user)
+            } else {
+                following
+            };
+            session.start(&following).await
+        })
+        .await
     }
 }
 
@@ -6555,6 +6713,77 @@ setup: (params, system) =>
                 "dev {dev}: {failed:?}"
             );
             assert_eq!(failed.exit_code(), 128 + 9, "dev {dev}: {failed:?}");
+        }
+    }
+
+    /// A run that named itself is read through its record. The stand-in's
+    /// every worker writes the one stream, so the test holds what is
+    /// started, and the test of the terminal UI whose stream it renders.
+    #[tokio::test]
+    async fn the_dev_and_the_remote_way_start_a_second_worker_that_follows_the_run_their_first_named()
+     {
+        let named = "20261206-023643-123-apply";
+        let stream = format!(
+            "{}\n\
+             {{\"seq\":1,\"at\":\"2026-12-06T02:36:43Z\",\"event\":{{\"RunStarted\":{{\"run\":\"{named}\",\"kind\":\"Apply\",\"plan\":\"plans/web.lusid\",\"selection\":[],\"change_set\":null}}}}}}\n\
+             {}\n",
+            version_line(STREAM_VERSION),
+            crate::test_stream::succeeded_line(2)
+        );
+        let ways = [
+            ("apply web", "/var/lib/lusid/lusid-apply"),
+            ("apply web --dev", "/home/debian/lusid-apply"),
+        ];
+        for (label, worker) in ways {
+            let session = StandIn::new(&stream, WorkerEnd::Channel(Some(0)));
+            let steps = session.steps();
+            let mut written = Vec::new();
+            let ended = run_over(label, session, Renderer::Json(&mut written)).await;
+
+            assert!(ended.is_ok(), "{label}: {ended:?}");
+            assert_eq!(String::from_utf8(written).unwrap(), stream, "{label}");
+            let steps = steps.taken();
+            let started: Vec<&String> = steps
+                .iter()
+                .filter(|step| step.starts_with("start "))
+                .collect();
+            assert_eq!(started.len(), 2, "{label}: {steps:?}");
+            assert!(started[0].ends_with(" --carry-on"), "{label}: {steps:?}");
+            assert_eq!(
+                *started[1],
+                format!("start {worker} --log info --show-run {named} --follow"),
+                "{label}"
+            );
+        }
+
+        // A stream that names no run has no record to follow.
+        let session = clean_session(Some(0));
+        let steps = session.steps();
+        assert!(run_over("apply web", session, PLAIN).await.is_ok());
+        let steps = steps.taken();
+        let started = steps.iter().filter(|step| step.starts_with("start "));
+        assert_eq!(started.count(), 1, "{steps:?}");
+    }
+
+    #[tokio::test]
+    async fn a_run_s_worker_that_ended_says_how_the_run_ended_and_a_reader_that_fails_while_the_run_goes_on_ends_the_watching()
+     {
+        let ended = |end: WorkerEnd| -> Ended { Box::pin(async move { Ok(end) }) };
+        let in_flight = || -> Ended { Box::pin(std::future::pending()) };
+        let exited = |code| WorkerEnd::Channel(Some(code));
+
+        // The run's own end, whatever became of its reading worker.
+        for readers in [exited(0), exited(2), WorkerEnd::Channel(None)] {
+            let end = ended_with_its_reader(ended(exited(3)), ended(readers)).await;
+            assert_eq!(end.unwrap(), exited(3));
+        }
+
+        // A reading worker that failed, or whose session was lost, with the run
+        // in flight: at once, with no wait on the run.
+        for failed in [exited(2), WorkerEnd::Channel(None)] {
+            let end = ended_with_its_reader(in_flight(), ended(failed.clone()));
+            let end = tokio::time::timeout(STAND_IN_BUDGET, end).await;
+            assert_eq!(end.expect("no wait on the run").unwrap(), failed);
         }
     }
 

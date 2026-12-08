@@ -274,6 +274,17 @@ impl Command {
         privileged_cmd
     }
 
+    /// Start the command as the leader of a process group of its own, so
+    /// that a signal sent to the group of the process that starts it, as a
+    /// terminal's Ctrl-C is, does not reach it.
+    ///
+    /// A system with no process groups starts it as any command.
+    pub fn in_a_group_of_its_own(&mut self) -> &mut Command {
+        #[cfg(unix)]
+        self.cmd.process_group(0);
+        self
+    }
+
     pub fn spawn(&mut self) -> Result<Child, CommandError> {
         self.cmd
             .stdin(Stdio::piped())

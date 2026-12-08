@@ -3,8 +3,9 @@
 //! as built, so every test here runs the real binary.
 //!
 //! What they hold with it: a run that was told to carry on goes to its end
-//! once nobody reads its stdout and has a session of its own with no
-//! terminal, a listing tells a run in flight from one that was killed with
+//! once nobody reads its stdout, writes its stream there only as far as
+//! its name, waits on no write to its stdout or its stderr and has a
+//! session of its own with no terminal, a listing tells a run in flight from one that was killed with
 //! no worker's exit to read, an apply does not begin while an apply is in
 //! flight, a read that follows a run in flight writes each line as the
 //! run writes it, to the run's end, a run that begins removes what was
@@ -207,6 +208,75 @@ fn a_run_told_to_carry_on_finishes_once_nobody_reads_its_stdout_and_its_record_h
         Some(json!({ "RunEnded": { "Succeeded": { "had_changes": true } } })),
         "{record}"
     );
+}
+
+/// Whoever starts such a run reads its name off its stdout, and follows
+/// it through its record: no line after the name is written into a pipe.
+#[test]
+fn a_run_told_to_carry_on_writes_its_stream_on_stdout_as_far_as_the_line_that_names_it_and_all_of_it_to_its_record()
+ {
+    let scratch = Scratch::new();
+    let plan = one_directory_plan(&scratch.target());
+
+    let worker = start_worker(scratch.dir.path(), &plan, &["--yes", "--carry-on"], &[]);
+    let (code, stdout, stderr) = wait_for(worker);
+
+    assert_eq!(code, Some(0), "{stderr}");
+    let (_, record) = records(scratch.dir.path()).remove(0);
+    let named: String = record.split_inclusive('\n').take(2).collect();
+    assert_eq!(stdout, named);
+    assert!(
+        events_of(&stdout)[1].get("RunStarted").is_some(),
+        "{stdout}"
+    );
+    assert_eq!(
+        events_of(&record).pop(),
+        Some(json!({ "RunEnded": { "Succeeded": { "had_changes": true } } })),
+        "{record}"
+    );
+}
+
+/// Whether a write to the descriptor `fd` of the process `pid` never
+/// waits: the `flags` of `/proc/<pid>/fdinfo/<fd>`, which are octal, hold
+/// `O_NONBLOCK` (Linux man-pages 6.9.1, `proc_pid_fdinfo(5)`).
+fn never_waits(pid: u32, fd: u32) -> bool {
+    let info = fs::read_to_string(format!("/proc/{pid}/fdinfo/{fd}")).expect("read the fdinfo");
+    let flags = info
+        .lines()
+        .find_map(|line| line.strip_prefix("flags:"))
+        .expect("the fdinfo holds the flags");
+    let flags = i32::from_str_radix(flags.trim(), 8).expect("the flags are octal");
+    flags & nix::fcntl::OFlag::O_NONBLOCK.bits() != 0
+}
+
+/// A starter that lives and does not read holds no run: a run that
+/// carries on waits on no write to the pipes its starter gave it. A run
+/// that was not told to carry on is its starter's, and its pipes are left
+/// as they were made.
+#[test]
+fn a_held_worker_told_to_carry_on_waits_on_no_write_to_its_stdout_or_its_stderr_and_one_not_told_has_them_as_it_was_started()
+ {
+    let told: [(&[&str], bool); 2] = [(&["--yes", "--carry-on"], true), (&["--yes"], false)];
+    for (args, expected) in told {
+        let scratch = Scratch::new();
+        let gate = Gate::new(scratch.dir.path());
+        let plan = one_directory_plan(&scratch.target());
+
+        let worker = start_worker(
+            scratch.dir.path(),
+            &plan,
+            args,
+            &[gate.hold_at(BEFORE_THE_CHANGE)],
+        );
+        let held = gate.held(&worker);
+        for fd in [1, 2] {
+            assert_eq!(never_waits(worker.id(), fd), expected, "{args:?}, {fd}");
+        }
+
+        drop(held);
+        let (code, _, stderr) = wait_for(worker);
+        assert_eq!(code, Some(0), "{stderr}");
+    }
 }
 
 /// How a run ended is read from its record alone: the final event, and for

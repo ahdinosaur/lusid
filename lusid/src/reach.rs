@@ -529,6 +529,32 @@ impl Job<'_> {
     }
 }
 
+impl Job<'_> {
+    /// The command that starts the worker at `worker` in its reading mode,
+    /// to follow the run `run` of this job from its start, to the run's
+    /// end: how a `lusid` that started a run reads it. It answers no ask:
+    /// the `lusid` that started a run answers on the stdin of the run's
+    /// own worker.
+    pub fn following(
+        &self,
+        worker: impl Into<OsString>,
+        run: &RunName,
+    ) -> Result<WorkerCommand, AppError> {
+        let read = Read::Show {
+            run: run.clone(),
+            from: 0,
+            follow: true,
+            answers: false,
+        };
+        let job = Job {
+            mode: Mode::Runs(read),
+            ..self.clone()
+        };
+        // A read of the records is told nothing of a project.
+        job.command(worker, "", Vec::new(), None, None)
+    }
+}
+
 /// The name a way in gives the file it stages an approved change set as:
 /// in the directory it stages for the one run, and for the local way after
 /// a word for the one start in lusid's cache.
@@ -577,9 +603,10 @@ impl WorkerCommand {
 
     /// The same command, with the worker told that the run is its own:
     /// `--carry-on`. It makes itself a session with no terminal, and
-    /// carries its run on when nobody reads its stdout any more. Every way
-    /// in gives it to the worker of a run, and none to a read of the
-    /// records.
+    /// writes its stream on its stdout only as far as the line that names
+    /// the run, so nobody who reads it holds the run. Every way in but the
+    /// one into a root gives it to the worker of a run, and none to a read
+    /// of the records.
     pub fn carrying_on(mut self) -> Self {
         self.args.push("--carry-on".to_owned());
         self
@@ -725,6 +752,23 @@ where
 pub(crate) async fn start_here(command: &WorkerCommand) -> Result<Worker, AppError> {
     let mut child = Command::new(&command.program);
     child.args(&command.args);
+    started_here(child).await
+}
+
+/// Start `command`, the reading worker that follows a run this process
+/// started, as a child of this process in a process group of its own. A
+/// terminal's Ctrl-C then reaches `lusid` and not that worker, so its end
+/// by the signal is never taken for why `lusid` stopped watching: `lusid`
+/// says the signal's own name as it leaves. Left behind, it ends at the
+/// run's next line, on a pipe nobody reads, or at the run's end.
+pub(crate) async fn start_reader_here(command: &WorkerCommand) -> Result<Worker, AppError> {
+    let mut child = Command::new(&command.program);
+    child.args(&command.args).in_a_group_of_its_own();
+    started_here(child).await
+}
+
+/// Start `child` on this machine, as a worker.
+async fn started_here(mut child: Command) -> Result<Worker, AppError> {
     let output = child.output().await?;
     let status = output.status;
     Ok(Worker {

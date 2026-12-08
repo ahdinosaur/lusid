@@ -56,9 +56,13 @@
 //! A run started with `--carry-on` has a session of its own, with no
 //! terminal, which the worker makes as it starts. A worker that leads a
 //! process group and has a terminal cannot, and exits `2` with no stream,
-//! as on a command line that does not read. The run goes to its end when
-//! stdout stops taking its lines, and exits as it ended. Its log has no
-//! reader then, and what it would have written there is lost.
+//! as on a command line that does not read. Stdout is then the stream as
+//! far as the line that names the run, its second, and the record alone
+//! holds the rest: whoever started the run follows it there, with
+//! `--show-run`. No write to stdout or to the log waits where that is a
+//! pipe or a socket, so a starter that does not read holds no run, and a
+//! line of the log that is not taken is lost. A run whose record could not
+//! be begun names no run, and all of its stream is on stdout.
 //!
 //! A run started with `--staged` was staged a directory of its own, which
 //! it removes at its end, however it ended: a way in that stages for a run
@@ -90,12 +94,12 @@
 use clap::Parser;
 use lusid_plan::SelectionName;
 use std::{io::Write, path::PathBuf};
-use tracing::{debug, error};
+use tracing::{debug, error, warn};
 use tracing_subscriber::{EnvFilter, fmt};
 
 use lusid_apply::{
     ApplyOptions, Approval, Hold, Holder, Mode, Read, ReadError, RunNotSucceeded, Staged, apply,
-    own_session, plan_in_project, read_records,
+    never_wait_on, own_session, plan_in_project, read_records,
 };
 use lusid_apply_stdio::RunName;
 use lusid_ctx::{Paths, PathsError};
@@ -293,11 +297,13 @@ struct Cli {
     /// starts, with no terminal, so no signal a terminal sends reaches the
     /// run, and a command in it that reads the terminal fails. A worker
     /// that leads a process group and has a terminal, as a shell's job
-    /// does, cannot, and is refused. And go to the run's end when stdout
-    /// stops taking its lines: whoever read them has gone. The lines after
-    /// that go to the run's record alone. Without this flag the run stays
-    /// in the session it was started in, and ends at the first line stdout
-    /// does not take.
+    /// does, cannot, and is refused. And write the stream on stdout only
+    /// as far as the line that names the run, its second: every line
+    /// after it goes to the run's record alone, where whoever started the
+    /// run follows it. No write to stdout or to the log waits on a pipe
+    /// or a socket whose reader does not read. Without this flag the run
+    /// stays in the session it was started in, writes every line on
+    /// stdout, and ends at the first line stdout does not take.
     #[arg(long = "carry-on")]
     carry_on: bool,
 
@@ -444,11 +450,21 @@ async fn start(cli: Cli, paths: Result<Paths, PathsError>) {
     // still reach the run is as short as it can be. A worker that cannot
     // leave its terminal ends as a command line that does not read: with
     // no stream.
-    if cli.carry_on
-        && let Err(err) = own_session()
-    {
-        error!("{err}");
-        std::process::exit(2);
+    if cli.carry_on {
+        if let Err(err) = own_session() {
+            error!("{err}");
+            std::process::exit(2);
+        }
+        // Whoever started the run may live and read nothing. The log goes
+        // on where the flag could not be set, and such a run may wait.
+        for (name, set) in [
+            ("stdout", never_wait_on(std::io::stdout())),
+            ("stderr", never_wait_on(std::io::stderr())),
+        ] {
+            if let Err(error) = set {
+                warn!(%error, stream = name, "a write to this stream may wait on whoever reads it: it could not be told not to");
+            }
+        }
     }
 
     // `--follow` and `--from` say how one run's record is read, and
@@ -676,11 +692,12 @@ fn read_exit_code(error: &ReadError) -> i32 {
 /// Install the log, which writes to stderr.
 ///
 /// A line stderr does not take is dropped, with no word of it: a run that
-/// carries on after its watcher has gone has a stderr nobody reads. The
-/// builder's default is the other way: it reports a failed write through
-/// `eprintln!`, which panics where stderr is gone, and would end the run
-/// (tracing-subscriber 0.3.23, `SubscriberBuilder::default` in
-/// `src/fmt/mod.rs` and `on_event` in `src/fmt/fmt_layer.rs`).
+/// carries on has a stderr nobody may read, and waits on no write to it
+/// ([`never_wait_on`]). The builder's default is the other way: it reports
+/// a failed write through `eprintln!`, which panics where stderr is gone,
+/// and would end the run (tracing-subscriber 0.3.23,
+/// `SubscriberBuilder::default` in `src/fmt/mod.rs` and `on_event` in
+/// `src/fmt/fmt_layer.rs`).
 fn install_tracing(level: &str) {
     let filter = EnvFilter::try_new(level).unwrap_or_else(|_| EnvFilter::new("info"));
     fmt()

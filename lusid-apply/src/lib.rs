@@ -37,9 +37,10 @@
 //! machine (`record.rs`). A run whose record cannot be kept fails before
 //! anything of the plan is read.
 //!
-//! A run that was told to carry on ([`ApplyOptions::carry_on`]) goes to its
-//! end when stdout stops taking its lines, and the record holds the rest:
-//! the worker owns its run, and whoever reads stdout only watches it.
+//! A run that was told to carry on ([`ApplyOptions::carry_on`]) writes its
+//! stream on stdout only as far as the line that names it, and the record
+//! holds the rest: the worker owns its run, and whoever started it follows
+//! it through its record, as any front end does.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -90,7 +91,7 @@ pub use crate::read::{Read, ReadError, read_records};
 use crate::record::{Held, Record};
 pub use crate::record::{RECORDS_KEPT, RecordError, make_private_dir};
 use crate::run::{Effect, Ending, Input, Probe, Run, Writes};
-pub use crate::session::{OwnSessionError, own_session};
+pub use crate::session::{OwnSessionError, never_wait_on, own_session};
 pub use crate::staged::{Holder, Staged, StagedError, held_line, staged_for};
 
 mod answers;
@@ -165,9 +166,11 @@ pub struct ApplyOptions {
     pub offline: bool,
     /// Whether the run applies, previews or only parses.
     pub mode: Mode,
-    /// Whether the run goes to its end when stdout stops taking its lines:
-    /// whoever read them, its watcher, has gone. The lines after that go
-    /// to the run's record alone. Without it the run ends at the first
+    /// Whether the run is the worker's own: stdout takes its stream only
+    /// as far as the line that names the run, [`AppUpdate::RunStarted`],
+    /// and the record alone holds every line after it. A stdout that fails
+    /// before that line is a watcher that has gone, and no failure.
+    /// Without it stdout takes every line, and the run ends at the first
     /// line stdout does not take ([`ApplyError::WriteStdout`]).
     pub carry_on: bool,
     /// Whether whoever started the worker is a front end that answers: it
@@ -2162,13 +2165,12 @@ struct Stream {
     /// which says so, to stdout alone.
     record: Option<Record>,
 
-    /// Whether the run goes on once stdout takes no line
-    /// ([`ApplyOptions::carry_on`]).
+    /// Whether the run is the worker's own ([`ApplyOptions::carry_on`]).
     carry_on: bool,
 
-    /// Whether stdout has stopped taking lines, in a run that carries on:
-    /// no later line is written to it.
-    stdout_gone: bool,
+    /// Whether stdout takes no more lines, in a run that carries on: the
+    /// run has named itself there, or stdout failed before that.
+    stdout_over: bool,
 
     /// The hold a test asked for, until the run has been held at it.
     hold: Option<Hold>,
@@ -2188,7 +2190,7 @@ static STREAM: LazyLock<Mutex<Stream>> = LazyLock::new(|| {
         next_seq: 0,
         record: None,
         carry_on: false,
-        stdout_gone: false,
+        stdout_over: false,
         hold: None,
     })
 });
@@ -2212,7 +2214,8 @@ async fn emit_together(updates: Vec<AppUpdate>) -> Result<(), ApplyError> {
 
 /// Write `update` as the next line of `stream`: one JSON line, numbered
 /// and timed, in the run's record and on stdout, then a flush. It is the
-/// one place a line is written, so the record's lines are stdout's.
+/// one place a line is written, so the record's lines are stdout's, for
+/// as far as stdout takes the stream.
 ///
 /// The line is numbered and timed under the lock it is written under, so
 /// the numbers rise in the order of the lines. A line whose write fails has
@@ -2222,11 +2225,18 @@ async fn emit_together(updates: Vec<AppUpdate>) -> Result<(), ApplyError> {
 /// event of a run that failed on one reaches the other. The record's
 /// failure is returned ahead of stdout's. A record whose write failed takes
 /// no later line ([`Record::write_line`]), so the lines after it, the final
-/// event among them, go to stdout alone.
+/// event among them, go to stdout alone. In a run that carries on and has
+/// named itself they go nowhere: stdout takes no line by then, so such a
+/// run's record ends with no final event, and the worker's log and its
+/// exit code say why.
 ///
-/// A run that carries on ([`ApplyOptions::carry_on`]) takes a stdout that
-/// fails as its watcher gone, and no failure: it says so once in its log,
-/// writes no later line there, and goes on with its record alone.
+/// A run that carries on ([`ApplyOptions::carry_on`]) writes no line on
+/// stdout after the one that names it: whoever started it reads the name
+/// there, and follows the run through its record. So no line of a run in
+/// flight waits on a reader. A stdout that fails before that line is the
+/// run's watcher gone, and no failure: the run says so once in its log.
+/// A run whose record could not be begun names no run, and both of its
+/// lines go to stdout.
 ///
 /// The flush is load-bearing: the TUI reads line-by-line with
 /// `AsyncBufRead::lines()`, so buffering would make progress updates
@@ -2252,16 +2262,19 @@ async fn write_next(stream: &mut Stream, update: AppUpdate) -> Result<(), ApplyE
         Some(record) => record.write_line(&line).await,
         None => Ok(()),
     };
-    let written = if stream.stdout_gone {
+    let written = if stream.stdout_over {
         Ok(())
     } else {
-        match write_stdout(&line).await {
-            Err(error) if stream.carry_on => {
-                info!(%error, "stdout takes no more of the stream: the run's watcher has gone, and the run carries on with its record alone");
-                stream.stdout_gone = true;
-                Ok(())
+        let written = write_stdout(&line).await;
+        if stream.carry_on {
+            if let Err(error) = &written {
+                info!(%error, "stdout does not take the stream: the run's watcher has gone, and the run carries on with its record alone");
             }
-            written => written,
+            stream.stdout_over =
+                written.is_err() || matches!(sequenced.event, AppUpdate::RunStarted(_));
+            Ok(())
+        } else {
+            written
         }
     };
     let held = match stream.hold.take_if(|_| held_here) {

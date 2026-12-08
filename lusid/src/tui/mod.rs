@@ -11178,4 +11178,126 @@ mod tests {
             }
         }
     }
+
+    /// A `lusid` that started a run reads it through the worker that
+    /// follows the run's record, and answers on the stdin of the run's own
+    /// worker (`followed_through_its_record`). The run's own worker writes
+    /// the two lines that name the run and no more, so the ask the screen
+    /// shows came from the reading worker.
+    #[tokio::test]
+    async fn a_lusid_on_a_terminal_answers_an_ask_of_the_run_it_started_on_the_stdin_of_the_run_s_own_worker_and_the_run_goes_on()
+     {
+        use crate::reach::Worker;
+        use crate::worker::WorkerEnd;
+
+        let mut events = web_apply_begins();
+        events.extend(probed("/b", Some(write_of("/b"))));
+        events.push(AppUpdate::EpochReady {
+            resource_epoch: 1,
+            token: token_of(1),
+            summary: summary_of(1),
+        });
+        // The lines as far as the ask: the version, then each event.
+        let asked = events.len() + 1;
+        events.push(AppUpdate::RunEnded(RunEnding::Succeeded {
+            had_changes: true,
+        }));
+        let lines = stream_of(events);
+
+        let (answers, answered) = tokio::io::duplex(1024);
+        let (ends, ended) = oneshot::channel::<()>();
+        let named = format!("{}\n{}\n", lines[0], lines[1]);
+        let run = Worker {
+            stdin: Box::pin(answers),
+            stdout: Box::pin(io::Cursor::new(named.into_bytes())),
+            stderr: Box::pin(tokio::io::empty()),
+            ended: Box::pin(async move {
+                let _ = ended.await;
+                Ok(WorkerEnd::Channel(Some(0)))
+            }),
+            process: None,
+        };
+        let (mut record, followed) = tokio::io::duplex(1 << 20);
+        let watched = crate::leave::Watched::of("web");
+        let follow = async |_: &lusid_apply_stdio::RunName| {
+            Ok(Worker {
+                stdin: Box::pin(tokio::io::sink()),
+                stdout: Box::pin(followed),
+                stderr: Box::pin(tokio::io::empty()),
+                ended: Box::pin(async { Ok(WorkerEnd::Channel(Some(0))) }),
+                process: None,
+            })
+        };
+        let worker = crate::followed_through_its_record(run, &watched, follow).await;
+        let Worker {
+            stdin,
+            stdout,
+            stderr,
+            ended,
+            ..
+        } = worker.expect("the reading worker starts");
+        assert!(watched.named().is_some(), "the run said its name");
+        let wait = Box::pin(async move {
+            WorkerFailure::from_end(ended.await?)?;
+            Ok::<_, TuiError>(())
+        });
+
+        let (keys, read) = unbounded_channel();
+        let (seen, mut sees) = watch::channel(Seen::default());
+        let backend = Watched {
+            inner: TestBackend::new(160, 50),
+            seen,
+        };
+        let terminal = Box::new(ratatui::Terminal::new(backend).unwrap());
+        let mut screen = Screen::new();
+        let show = show_on(
+            terminal,
+            move || read,
+            &mut screen,
+            stdin,
+            stdout,
+            stderr,
+            wait,
+        );
+        let script = async {
+            let mut shows = async |text: &str| {
+                let shown = sees.wait_for(|seen| seen.text.contains(text)).await;
+                shown.map(|_| ()).expect("the screen is up");
+            };
+            for line in &lines[..asked] {
+                record
+                    .write_all(format!("{line}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+            shows("apply this epoch?").await;
+            keys.send(key_event(KeyCode::Char('y'))).unwrap();
+            let mut answer = String::new();
+            let mut answered = BufReader::new(answered);
+            answered.read_line(&mut answer).await.unwrap();
+
+            // The run goes on to its end, which the reading worker writes.
+            let last = format!("{}\n", lines[asked]);
+            record.write_all(last.as_bytes()).await.unwrap();
+            drop(record);
+            ends.send(()).unwrap();
+            shows("q quit").await;
+            keys.send(key_event(KeyCode::Char('q'))).unwrap();
+            answer
+        };
+        let both = async { tokio::join!(show, script) };
+        let (left, answer) = tokio::time::timeout(LOOP_BUDGET, both)
+            .await
+            .expect("the screen is left, and the script ends");
+
+        assert!(left.is_ok(), "{left:?}");
+        let yes = AskAnswer {
+            token: token_of(1),
+            action: AckAction::Apply,
+        };
+        assert_eq!(
+            answer,
+            format!("{}\n", serde_json::to_string(&yes).unwrap())
+        );
+    }
 }

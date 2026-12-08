@@ -1,10 +1,10 @@
 //! A run outlives its watcher: once a run on this machine has started, it
 //! goes to its end whatever becomes of the `lusid` that started it.
 //!
-//! Each test here holds a run at a named event, takes its watcher away
-//! there, lets the run go and waits for its end, with no wait on a clock:
-//! the gate says when the run is held, and the lock a worker keeps on its
-//! record says when the run is over.
+//! Most tests here hold a run at a named event, take its watcher away
+//! there, or stop it, let the run go and wait for its end, with no wait on
+//! a clock: the gate says when the run is held, and the lock a worker
+//! keeps on its record says when the run is over.
 //!
 //! A front end attaches to such a run with `lusid runs <machine> <run>`:
 //! the tests of that hold a run the same way, and read what a front end
@@ -24,7 +24,10 @@ use std::{
 };
 
 use nix::{
-    sys::signal::{Signal, killpg},
+    sys::{
+        signal::{Signal, kill, killpg},
+        wait::{WaitPidFlag, WaitStatus, waitpid},
+    },
     unistd::Pid,
 };
 use serde_json::{Value, json};
@@ -120,6 +123,92 @@ fn a_run_held_at_an_event_finishes_after_the_lusid_that_watched_it_is_killed_the
     drop(held);
     wait_until_over(&record);
 
+    assert_finished(&project);
+}
+
+/// A plan whose one command prints more than a pipe holds, which is 65536
+/// bytes at most as Linux makes one, and then makes the directory at
+/// `target`.
+fn printing_command_plan(target: &std::path::Path) -> String {
+    format!(
+        r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/command"
+    id: "prints"
+    params:
+      status: "install"
+      is_installed: "test -d {target}"
+      install: "seq 1 100000 && mkdir {target}"
+"#,
+        target = target.display(),
+    )
+}
+
+/// A `lusid` that a test stopped, killed as this is dropped: a stopped
+/// process a failed test left would stay, with all it started.
+struct Stopped(Child);
+
+impl Drop for Stopped {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// A `lusid` that lives and reads nothing holds no run: the run writes no
+/// line into a pipe that `lusid` reads. The test reads neither of the
+/// stopped `lusid`'s pipes, so nothing that `lusid` started is read
+/// either.
+#[test]
+fn a_run_held_at_an_event_goes_to_its_end_while_the_lusid_that_started_it_is_stopped_and_reads_nothing()
+ {
+    let project = ScratchProject::new();
+    project.write_plan(&printing_command_plan(&project.target()));
+    let gate = project.gate();
+    let lusid = Stopped(project.start(
+        &["apply", MACHINE, "--yes"],
+        &[gate.hold_at(BEFORE_THE_CHANGE)],
+    ));
+    let held = gate.held();
+
+    // The system says once `lusid` is stopped, where the run stands.
+    let stopped = Pid::from_raw(lusid.0.id().try_into().expect("a process id"));
+    kill(stopped, Signal::SIGSTOP).expect("stop lusid");
+    let status = within_budget("lusid to be stopped", move || {
+        waitpid(stopped, Some(WaitPidFlag::WUNTRACED)).expect("wait on lusid")
+    });
+    assert_eq!(status, WaitStatus::Stopped(stopped, Signal::SIGSTOP));
+    let record = project.only_record_file();
+
+    drop(held);
+    wait_until_over(&record);
+
+    // Stopped still: it has neither ended nor been let go on.
+    let flags = WaitPidFlag::WNOHANG | WaitPidFlag::WCONTINUED;
+    assert_eq!(waitpid(stopped, Some(flags)), Ok(WaitStatus::StillAlive));
+    let printed = fs::metadata(&record).expect("read the record's size").len();
+    assert!(
+        printed > 65536,
+        "the record holds {printed} bytes, which a pipe holds"
+    );
+    assert_finished(&project);
+}
+
+/// `lusid` reads the run it started through the run's record, so what
+/// `--json` writes is the record, line for line.
+#[test]
+fn lusid_json_writes_every_line_of_the_run_it_started_equal_to_the_run_s_record() {
+    let project = ScratchProject::new();
+    project.write_plan(&printing_command_plan(&project.target()));
+
+    let lusid = project.lusid(&["apply", MACHINE, "--yes", "--json"]);
+
+    assert_eq!(lusid.code, Some(0), "{}", lusid.stderr);
+    let record = fs::read_to_string(project.only_record_file()).expect("read the record");
+    assert!(record.len() > 65536, "{} bytes", record.len());
+    assert!(lusid.stdout == record, "{}", lusid.stderr);
     assert_finished(&project);
 }
 
@@ -327,11 +416,11 @@ fn stat_of(pid: u32, name: &str) -> Option<Stat> {
     Some(stat.unwrap_or_else(|| panic!("the stat of {name} reads: {line:?}")))
 }
 
-/// The process id of the one child of the process `parent`. The search
+/// The process ids of the children of the process `parent`. The search
 /// reads every process on the machine, so a process whose line does not
 /// read is skipped, like a process that is gone: it is none of the test's.
-fn only_child_of(parent: u32) -> u32 {
-    let children: Vec<u32> = fs::read_dir("/proc")
+fn children_of(parent: u32) -> Vec<u32> {
+    fs::read_dir("/proc")
         .expect("read /proc")
         .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
         .filter(|name| name.bytes().all(|byte| byte.is_ascii_digit()))
@@ -340,9 +429,29 @@ fn only_child_of(parent: u32) -> u32 {
             stat.is_some_and(|stat| stat.parent == parent)
         })
         .map(|pid| pid.parse().expect("a process id"))
-        .collect();
+        .collect()
+}
+
+/// The process id of the one child of the process `parent`.
+fn only_child_of(parent: u32) -> u32 {
+    let children = children_of(parent);
     assert_eq!(children.len(), 1, "one child of {parent}: {children:?}");
     children[0]
+}
+
+/// The process id of the worker of the run that the `lusid` at `parent`
+/// started: its one child that was told to carry on. Its other child
+/// follows the run through its record.
+fn run_s_worker_of(parent: u32) -> u32 {
+    let carries_on = |pid: &u32| {
+        let line = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+        line.split(|byte| *byte == 0)
+            .any(|word| word == b"--carry-on")
+    };
+    let children = children_of(parent);
+    let workers: Vec<&u32> = children.iter().filter(|pid| carries_on(pid)).collect();
+    assert_eq!(workers.len(), 1, "one worker of a run: {children:?}");
+    *workers[0]
 }
 
 #[test]
@@ -378,7 +487,7 @@ fn a_held_run_s_worker_leads_a_session_of_its_own_which_is_not_lusid_s_and_has_n
     let held = gate.held();
     let (_stdout, _run) = read_to(&mut lusid, BEFORE_THE_CHANGE);
 
-    let worker = only_child_of(lusid.id());
+    let worker = run_s_worker_of(lusid.id());
     let of_worker = stat_of(worker, "the worker").expect("the worker runs");
     let of_lusid = stat_of(lusid.id(), "lusid").expect("lusid runs");
     assert_eq!(of_worker.session, worker, "the worker leads its session");
