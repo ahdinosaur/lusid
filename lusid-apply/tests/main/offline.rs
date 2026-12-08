@@ -6,7 +6,7 @@
 use std::fs;
 
 use crate::{
-    harness::{Run, Scratch, run_worker_with_programs},
+    harness::{Run, Scratch, records, run_worker_with_programs},
     preview::{answer, change_set},
 };
 
@@ -179,6 +179,46 @@ fn a_child_of_an_offline_worker_has_both_systemd_variables_set_and_an_item_marke
     let said = fs::read_to_string(scratch.target().join("said")).expect("read what was said");
     assert_eq!(said, "1-1\n", "{run}");
     assert!(!log.exists(), "sudo was started: {run}");
+}
+
+/// A command that writes the two variables the worker reads its own
+/// directories from, as it finds them, into `said`.
+const SAYS_ITS_DIRECTORIES: &str = r#"  - module: "@resource/command"
+    id: "said"
+    params:
+      status: "install"
+      is_installed: "test -e {target}/said"
+      install: "echo state=$XDG_STATE_HOME cache=$XDG_CACHE_HOME > {target}/said"
+"#;
+
+#[test]
+fn a_child_of_an_offline_worker_is_given_neither_directory_variable_and_the_worker_keeps_its_record_where_one_said()
+ {
+    // Told it is offline, the worker reads both and hands on neither.
+    let offline = Scratch::where_a_program_runs();
+    let built = run(
+        &offline,
+        &plan(&offline, SAYS_ITS_DIRECTORIES),
+        &["--offline", "--yes"],
+    );
+    assert_eq!(built.code, Some(0), "{built}");
+    let said = fs::read_to_string(offline.target().join("said")).expect("read what was said");
+    assert_eq!(said, "state= cache=\n", "{built}");
+    // The record is under the state directory the worker was started
+    // with, which the harness points inside the scratch directory.
+    assert_eq!(records(offline.dir.path()).len(), 1, "{built}");
+
+    // On a live machine a command is started with what the worker was.
+    let live = Scratch::where_a_program_runs();
+    let applied = run(&live, &plan(&live, SAYS_ITS_DIRECTORIES), &["--yes"]);
+    assert_eq!(applied.code, Some(0), "{applied}");
+    let said = fs::read_to_string(live.target().join("said")).expect("read what was said");
+    let dir = live.dir.path().display();
+    assert_eq!(
+        said,
+        format!("state={dir}/state cache={dir}/cache\n"),
+        "{applied}"
+    );
 }
 
 /// A handler on the file's own item, which restarts nginx, and a unit

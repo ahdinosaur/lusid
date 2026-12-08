@@ -52,7 +52,7 @@ use lusid_apply_stdio::{
     SourcePosition, SourceSpan, Unapproved,
 };
 use lusid_causality::{EpochError, compute_epochs, compute_requirements};
-use lusid_ctx::{Context, ContextError, Paths};
+use lusid_ctx::{Context, ContextError, Paths, PathsError};
 use lusid_operation::{Operation, OperationApplyError};
 use lusid_params::{DotDotAfterSymlink, ParamsContext, resolve_by_text};
 use lusid_plan::{
@@ -88,7 +88,7 @@ pub use crate::offline::{RefusedOffline, RefusedPart};
 use crate::output::{OUTPUT_BOUND, Written, read_output};
 pub use crate::read::{Read, ReadError, read_records};
 use crate::record::{Held, Record};
-pub use crate::record::{RECORDS_KEPT, RecordError};
+pub use crate::record::{RECORDS_KEPT, RecordError, make_private_dir};
 use crate::run::{Effect, Ending, Input, Probe, Run, Writes};
 pub use crate::session::{OwnSessionError, own_session};
 pub use crate::staged::{Holder, Staged, StagedError, held_line, staged_for};
@@ -136,6 +136,12 @@ mod staged;
 /// the secrets beside the staged project gives it, so that the mark does
 /// not rest on where the secrets were staged.
 pub struct ApplyOptions {
+    /// This user's directories on this machine, as the process read them
+    /// when it started ([`Paths::create`]), or why they could not be
+    /// read, which ends the run as it begins. The binary reads them
+    /// before it changes its own environment, which a worker told it is
+    /// offline does.
+    pub paths: Result<Paths, PathsError>,
     pub root_path: PathBuf,
     pub plan_id: PlanId,
     pub params_json: Option<String>,
@@ -919,7 +925,7 @@ struct Began {
 /// and names the change set by its digest, so its file is read here. One
 /// that does not read fails the run once the tree of atoms is built.
 async fn begin(options: &ApplyOptions) -> Result<Begun, ApplyError> {
-    let paths = Paths::create().map_err(ContextError::from)?;
+    let paths = options.paths.clone().map_err(ContextError::from)?;
     // The run's one open of its records' directory: nothing of it is
     // opened by its path after.
     let records = Held::make(&record::records_dir(&paths))?;
@@ -1253,6 +1259,7 @@ async fn run(
     } = began;
     info!("starting");
     let ApplyOptions {
+        paths: _,
         root_path,
         plan_id,
         params_json,

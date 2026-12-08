@@ -22,6 +22,7 @@ This is the documentation for [lusid](https://github.com/ahdinosaur/lusid) - a d
 ## Guides
 
 - **[Apply modes](./guides/apply-modes.md)** - local, dev VM, remote SSH.
+- **[Building an image](./guides/building-an-image.md)** - a plan applied into an image's root.
 - **[Multi-machine setups](./guides/multi-machine.md)** - one plan, many targets.
 - **[Files and directories](./guides/files-and-directories.md)** - `sourced` vs `linked`.
 - **[Secrets](./guides/secrets.md)** - age-encrypted secrets with `@resource/secret`.

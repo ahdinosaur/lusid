@@ -98,6 +98,7 @@ use lusid_apply::{
     own_session, plan_in_project, read_records,
 };
 use lusid_apply_stdio::RunName;
+use lusid_ctx::{Paths, PathsError};
 use lusid_system::System;
 
 /// Every argument that says something of a plan or of a run of one, which
@@ -167,8 +168,10 @@ struct Cli {
     /// that `--select` leaves out raises none. Every command the worker
     /// starts has `SYSTEMD_OFFLINE=1` and `SYSTEMD_IN_CHROOT=1` in its
     /// environment, and none is wrapped in `sudo`, an item's `sudo: true`
-    /// among them. Refused beside `--parse-only`, which reads nothing of
-    /// a machine.
+    /// among them. None has `XDG_STATE_HOME` or `XDG_CACHE_HOME`: the
+    /// worker reads its own directories from them and then takes both out
+    /// of its environment. Refused beside `--parse-only`, which reads
+    /// nothing of a machine.
     #[arg(long = "offline", conflicts_with = "parse_only")]
     offline: bool,
 
@@ -398,14 +401,28 @@ struct Cli {
 const OFFLINE_ENVIRONMENT: [(&str, &str); 2] =
     [("SYSTEMD_OFFLINE", "1"), ("SYSTEMD_IN_CHROOT", "1")];
 
+/// The variables a way into a root hands the worker its state and its
+/// cache directory by. A worker that is told it is offline takes each out
+/// of its environment once it has read its directories, so no command of
+/// the plan is started with one: a tool that reads it would keep its
+/// state where the worker's is, and not where it does on a live machine.
+const OWN_DIRECTORIES: [&str; 2] = ["XDG_STATE_HOME", "XDG_CACHE_HOME"];
+
 fn main() {
     let cli = Cli::parse();
+    // Read here, and never in the runtime: what a run reads its
+    // directories from is taken out of the environment below.
+    let paths = Paths::create();
     if cli.offline {
-        for (name, value) in OFFLINE_ENVIRONMENT {
-            // SAFETY: the process has one thread: the runtime, which
-            // starts every other, is built below, and nothing above
-            // starts one.
-            unsafe { std::env::set_var(name, value) };
+        // SAFETY: the process has one thread: the runtime, which starts
+        // every other, is built below, and nothing above starts one.
+        unsafe {
+            for name in OWN_DIRECTORIES {
+                std::env::remove_var(name);
+            }
+            for (name, value) in OFFLINE_ENVIRONMENT {
+                std::env::set_var(name, value);
+            }
         }
         lusid_cmd::told_offline();
     }
@@ -413,12 +430,13 @@ fn main() {
         .enable_all()
         .build()
         .expect("the worker's runtime starts")
-        .block_on(start(cli));
+        .block_on(start(cli, paths));
 }
 
 /// Do what `cli` says, in the runtime. The process's environment is as
-/// every command it starts is to find it.
-async fn start(cli: Cli) {
+/// every command it starts is to find it, and `paths` is what `main` read
+/// of this user's directories before it made it so.
+async fn start(cli: Cli, paths: Result<Paths, PathsError>) {
     install_tracing(&cli.log);
     debug!(cli = ?cli, "parsed cli");
 
@@ -494,7 +512,7 @@ async fn start(cli: Cli) {
         }
         None => None,
     };
-    let code = run(cli).await;
+    let code = run(cli, paths).await;
     if let Some(staged) = staged {
         staged.give_back();
     }
@@ -543,7 +561,7 @@ fn hold_staged(name: &str) -> i32 {
 /// Run the plan as `cli` says, to the run's end, and return the code the
 /// worker exits with. A command line the worker cannot use returns `2`,
 /// with no stream.
-async fn run(cli: Cli) -> i32 {
+async fn run(cli: Cli, paths: Result<Paths, PathsError>) -> i32 {
     let (Some(root_path), Some(plan_path)) = (cli.root_path, cli.plan_path) else {
         error!("--root and --plan are not given, and every run takes both");
         return 2;
@@ -596,6 +614,7 @@ async fn run(cli: Cli) -> i32 {
         carry_on: cli.carry_on,
         answers: cli.answers,
         hold,
+        paths,
         root_path,
         plan_id,
         params_json: cli.params_json,

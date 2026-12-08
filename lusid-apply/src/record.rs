@@ -56,6 +56,15 @@ pub(crate) fn records_dir(paths: &Paths) -> PathBuf {
     paths.state_dir().join("runs")
 }
 
+/// Make `dir`, and what is missing above it, for this user alone, and
+/// refuse one that was there and is not a directory of this user's alone,
+/// as a run does of its records' directory: a link and a file among them.
+/// For a directory above a records' directory that whoever starts the
+/// worker makes, as `lusid` does for the builds of an entry.
+pub fn make_private_dir(dir: &Path) -> Result<(), RecordError> {
+    Held::make(dir).map(drop)
+}
+
 /// The name of the file the record of the run `name` is kept in, in the
 /// records' directory. It is built from a [`RunName`] alone, never from a
 /// text that was not read as one, so it names a file of that directory

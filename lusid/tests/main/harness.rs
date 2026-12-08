@@ -295,29 +295,19 @@ plan = "./{PLAN_NAME}"
     /// run's name, and the text of its record. They are kept under the
     /// state directory a run is handed, which is inside the temp dir.
     pub fn records(&self) -> Vec<(String, String)> {
-        let mut records: Vec<(String, String)> = fs::read_dir(self.records_dir())
-            .expect("read the records' directory")
-            .map(|entry| {
-                entry
-                    .expect("read an entry of the records' directory")
-                    .path()
-            })
-            // The lock a run begins under is no record, and neither is
-            // the road an apply in flight is answered on.
-            .filter(|path| path.file_name().is_none_or(|name| name != "begin.lock"))
-            .filter(|path| path.extension().is_none_or(|ends| ends != "answers"))
-            .map(|path| {
-                let name = path.file_name().expect("a record's file has a name");
-                let name = name.to_string_lossy();
-                let name = name
-                    .strip_suffix(".jsonl")
-                    .expect("a record is a .jsonl file");
-                let text = fs::read_to_string(&path).expect("read a record");
-                (name.to_owned(), text)
-            })
-            .collect();
-        records.sort();
-        records
+        records_in(&self.records_dir())
+    }
+
+    /// The directory a `lusid` here keeps the state of the builds of the
+    /// entry `machine` in, under the state directory it is handed.
+    pub fn builds_of(&self, machine: &str) -> PathBuf {
+        self.dir.path().join("state/lusid/builds").join(machine)
+    }
+
+    /// The records of the builds of the entry `machine` into a root, as
+    /// [`records`](Self::records) gives a local worker's.
+    pub fn build_records(&self, machine: &str) -> Vec<(String, String)> {
+        records_in(&self.builds_of(machine).join("lusid/runs"))
     }
 
     /// Write `text` as the record of the run `name`, where a worker here
@@ -675,6 +665,34 @@ plan = "./{PLAN_NAME}"
     }
 }
 
+/// The records kept in the records' directory `dir`, oldest first: each
+/// run's name, and the text of its record.
+fn records_in(dir: &Path) -> Vec<(String, String)> {
+    let mut records: Vec<(String, String)> = fs::read_dir(dir)
+        .expect("read the records' directory")
+        .map(|entry| {
+            entry
+                .expect("read an entry of the records' directory")
+                .path()
+        })
+        // The lock a run begins under is no record, and neither is
+        // the road an apply in flight is answered on.
+        .filter(|path| path.file_name().is_none_or(|name| name != "begin.lock"))
+        .filter(|path| path.extension().is_none_or(|ends| ends != "answers"))
+        .map(|path| {
+            let name = path.file_name().expect("a record's file has a name");
+            let name = name.to_string_lossy();
+            let name = name
+                .strip_suffix(".jsonl")
+                .expect("a record is a .jsonl file");
+            let text = fs::read_to_string(&path).expect("read a record");
+            (name.to_owned(), text)
+        })
+        .collect();
+    records.sort();
+    records
+}
+
 /// What starts a program as root in a user namespace of its own, with
 /// the user's range of other ids mapped in (`unshare(1)`, util-linux): the
 /// privilege a test that enters a root has, on a machine where it is no
@@ -754,9 +772,9 @@ impl ScratchRoot {
 
     /// The programs the root holds: a shell, and what a plan's probes and
     /// its own commands start in the tests.
-    const PROGRAMS: [&str; 17] = [
-        "sh", "cat", "chmod", "chown", "env", "false", "find", "id", "ln", "ls", "mkdir", "mv",
-        "readlink", "sleep", "stat", "touch", "true",
+    const PROGRAMS: [&str; 18] = [
+        "sh", "cat", "chmod", "chown", "env", "false", "find", "id", "install", "ln", "ls",
+        "mkdir", "mv", "readlink", "sleep", "stat", "touch", "true",
     ];
 
     pub fn new() -> Self {

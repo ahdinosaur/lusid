@@ -22,11 +22,6 @@ use crate::harness::{
 /// Nothing is at that path on the test's machine.
 const MADE: &str = "/var/lib/made-by-the-plan";
 
-/// The record of a run, the lock a run begins under, and the directories
-/// made to hold them: what a build leaves in a root of lusid's own until
-/// a build takes its record out too.
-const RECORD: &str = "/var/lib/lusid";
-
 /// A plan that holds the file at `path` present.
 fn file_plan(path: &str) -> String {
     format!(
@@ -100,19 +95,6 @@ fn observe_in(root: &ScratchRoot) -> ScratchProject {
     project
 }
 
-/// The places `changed` holds that are not the run's record or what
-/// holds it: what a run changed in a root beside its record.
-fn beside_the_record(changed: Vec<String>) -> Vec<String> {
-    let held_by = ["added: /var/lib/lusid", "added: /var/lib/lusid/runs"];
-    changed
-        .into_iter()
-        .filter(|line| {
-            !held_by.contains(&line.as_str())
-                && !line.starts_with(&format!("added: {RECORD}/runs/"))
-        })
-        .collect()
-}
-
 #[test]
 fn an_apply_into_a_root_leaves_the_file_its_plan_names_in_the_root_and_none_on_this_machine() {
     let root = ScratchRoot::new();
@@ -178,17 +160,18 @@ fn after_a_run_the_root_holds_no_worker_no_staged_plan_and_no_mount_and_no_proce
     // of the run's own, with the root's other mounts.
     assert_eq!(
         observed(&root, "brought"),
-        "lusid-apply\npolicy-rc.d\nproject\nresolv.conf\n"
+        "cache\nlusid-apply\npolicy-rc.d\nproject\nresolv.conf\nstate\n"
     );
     let mounts = observed(&root, "mounts");
     for mount in ["tmpfs /run ", "proc /proc ", " /sys ", " /dev "] {
         assert!(mounts.contains(mount), "{mount:?} was mounted: {mounts}");
     }
 
-    // After it, the root holds what the plan made and the run's record,
-    // and nothing else: no worker, no plan, and nothing under a mount
+    // After it, the root holds what the plan made and nothing else: no
+    // worker, no plan, no record of the run, and nothing under a mount
     // point.
-    let made: Vec<String> = beside_the_record(root.changed_since(&before))
+    let made: Vec<String> = root
+        .changed_since(&before)
         .into_iter()
         .filter(|line| !line.starts_with(&format!("added: {OBSERVED}")))
         .collect();
@@ -238,7 +221,9 @@ fn the_worker_in_a_root_is_given_a_path_and_root_s_home_and_no_variable_of_the_b
             // never the home `lusid` was run with.
             &format!("HOME={}", ScratchRoot::HOME)[..],
             "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-            // The worker's own, for a machine that is not booted.
+            // The worker's own, for a machine that is not booted. It
+            // hands on neither variable `lusid` gave it its directories
+            // by.
             "SYSTEMD_IN_CHROOT=1",
             "SYSTEMD_OFFLINE=1",
         ],
@@ -279,6 +264,306 @@ fn during_a_run_a_resolver_file_is_where_the_root_reads_one_and_the_root_s_own_i
     observe_in(&none);
     assert_eq!(observed(&none, "resolv.conf"), this_machines);
     assert!(!none.at("etc/resolv.conf").exists(), "none is left");
+}
+
+#[test]
+fn an_apply_into_a_root_changes_nothing_in_the_root_but_what_its_plan_s_items_made() {
+    let root = ScratchRoot::new();
+    let project = ScratchProject::new();
+    project.write_plan(&file_plan(MADE));
+    let before = root.listing();
+
+    let run = apply_into(&project, &root);
+
+    assert_eq!(run.code, Some(0), "{run}");
+    assert_eq!(root.changed_since(&before), [format!("added: {MADE}")]);
+}
+
+#[test]
+fn a_preview_into_a_root_leaves_the_root_as_it_was() {
+    let root = ScratchRoot::new();
+    let project = ScratchProject::new();
+    project.write_plan(&file_plan(MADE));
+    let before = root.listing();
+
+    let run = project.lusid_as_root(&["--no-tui", "preview", MACHINE, "--root", &root.arg()]);
+
+    assert_eq!(run.code, Some(0), "{run}");
+    assert_eq!(root.changed_since(&before), [] as [String; 0]);
+}
+
+#[test]
+fn a_build_s_record_is_kept_on_this_machine_under_its_entry_and_the_root_holds_no_runs_directory_and_no_begin_lock()
+ {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = ScratchRoot::new();
+    let project = ScratchProject::new();
+    project.write_plan(&file_plan(MADE));
+
+    let preview = project.lusid_as_root(&["--no-tui", "preview", MACHINE, "--root", &root.arg()]);
+    assert_eq!(preview.code, Some(0), "{preview}");
+    let apply = apply_into(&project, &root);
+    assert_eq!(apply.code, Some(0), "{apply}");
+
+    // Each build's record is whole, under the entry, in the order the
+    // builds began.
+    let kept = project.build_records(MACHINE);
+    let kinds: Vec<&str> = kept
+        .iter()
+        .map(|(name, _)| {
+            name.rsplit('-')
+                .next()
+                .expect("a run's name ends in its kind")
+        })
+        .collect();
+    assert_eq!(kinds, ["preview", "apply"], "{kept:?}");
+    for (name, record) in &kept {
+        let last = record.lines().last().expect("a record holds lines");
+        assert!(last.contains("RunEnded"), "{name} ends: {last}");
+    }
+    // The lock the builds began under is beside them, and each directory
+    // made to hold them is the user's alone.
+    let builds = project.builds_of(MACHINE);
+    assert!(builds.join("lusid/runs/begin.lock").is_file());
+    for made in [
+        builds
+            .parent()
+            .expect("an entry's builds are in a directory"),
+        &builds,
+        &builds.join("lusid"),
+        &builds.join("lusid/runs"),
+    ] {
+        let mode = fs::metadata(made).expect("read a directory").permissions();
+        assert_eq!(mode.mode() & 0o777, 0o700, "{}", made.display());
+    }
+    // A build is no run of this machine's own.
+    assert!(
+        !project.has_records_dir(),
+        "a build is among this machine's runs"
+    );
+
+    // Nothing of a record is in the root.
+    let lusid_s: Vec<String> = root
+        .listing()
+        .into_keys()
+        .filter(|place| {
+            place.contains("lusid") || place.ends_with("/runs") || place.contains("begin.lock")
+        })
+        .collect();
+    assert_eq!(lusid_s, [] as [String; 0]);
+}
+
+#[test]
+fn a_build_whose_record_cannot_be_kept_is_refused_by_name_with_the_root_as_it_was() {
+    use std::os::unix::fs::DirBuilderExt;
+
+    let root = ScratchRoot::new();
+    let project = ScratchProject::new();
+    project.write_plan(&file_plan(MADE));
+    // A file stands where the directory of the entry's builds would.
+    let builds = project.builds_of(MACHINE);
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(
+            builds
+                .parent()
+                .expect("an entry's builds are in a directory"),
+        )
+        .unwrap();
+    fs::write(&builds, "no directory\n").unwrap();
+    let before = root.listing();
+
+    let named = root.arg();
+    for verb in [&["preview"][..], &["apply", "-y"][..]] {
+        let args = [&["--no-tui"], verb, &[MACHINE, "--root", &named]].concat();
+        let run = project.lusid_as_root(&args);
+
+        assert_eq!(run.code, Some(1), "{run}");
+        assert!(
+            run.stderr.contains("the record of a build"),
+            "the refusal names the record: {run}"
+        );
+        assert!(run.stderr.contains(&builds.display().to_string()), "{run}");
+        assert!(run.stderr.contains("XDG_STATE_HOME"), "{run}");
+        assert_eq!(root.changed_since(&before), [] as [String; 0]);
+    }
+}
+
+/// Answer one HTTP request on a port of this machine with `body`, and
+/// give the URL to ask. A run inside a root has this machine's network.
+fn serve_once(body: &'static str) -> String {
+    use std::io::{Read, Write};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listen on a port");
+    let url = format!("http://{}/key.asc", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("take the request");
+        let mut request = [0u8; 4096];
+        let _ = stream.read(&mut request).expect("read the request");
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        stream
+            .write_all(format!("{head}{body}").as_bytes())
+            .expect("answer the request");
+    });
+    url
+}
+
+#[test]
+fn an_item_that_stages_a_download_leaves_no_cache_of_lusid_s_in_the_root_nor_a_directory_made_to_hold_one()
+ {
+    const KEY: &str = "a key, as its publisher serves it\n";
+
+    let root = ScratchRoot::new();
+    // The worker's HTTP client is built over the root's CA certificates,
+    // and refuses a root with none.
+    let certificates = "/etc/ssl/certs/ca-certificates.crt";
+    fs::create_dir_all(root.at("etc/ssl/certs")).unwrap();
+    fs::copy(certificates, root.at(certificates))
+        .expect("this machine holds its CA certificates where Debian keeps them");
+    // As in Debian's image, where apt's own package made it.
+    fs::create_dir_all(root.at("etc/apt/sources.list.d")).unwrap();
+    let project = ScratchProject::new();
+    let key_url = serve_once(KEY);
+    // An `apt-repo` item downloads its key into the worker's cache, and
+    // installs it from there.
+    project.write_plan(&format!(
+        r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/apt-repo"
+    id: "repo"
+    params:
+      name: "example"
+      uris: ["http://deb.example.invalid/debian"]
+      suites: ["stable"]
+      components: ["main"]
+      key_url: "{key_url}"
+"#
+    ));
+    let before = root.listing();
+
+    let run = apply_into(&project, &root);
+
+    assert_eq!(run.code, Some(0), "{run}");
+    let key = root.at("etc/apt/keyrings/example.asc");
+    assert_eq!(fs::read_to_string(key).expect("read the key"), KEY, "{run}");
+    // The root holds the item's own files and what holds them, and
+    // nothing under root's home, where the worker's cache is on a live
+    // machine.
+    assert_eq!(
+        root.changed_since(&before),
+        [
+            "added: /etc/apt/keyrings",
+            "added: /etc/apt/keyrings/example.asc",
+            "added: /etc/apt/sources.list.d/example.sources",
+        ],
+        "{run}"
+    );
+    assert!(!root.at(ScratchRoot::HOME).exists(), "{run}");
+}
+
+/// The three files that have to differ on every machine made from one
+/// root, each as a path inside the root.
+const OF_ONE_MACHINE: [&str; 3] = [
+    "/etc/machine-id",
+    "/var/lib/systemd/random-seed",
+    "/var/lib/systemd/credential.secret",
+];
+
+/// A plan whose one script makes each of [`OF_ONE_MACHINE`] the root
+/// does not hold, as a package's script does, and leaves a process behind
+/// it, which is there still when the files are taken out.
+fn plan_that_makes_the_three_files() -> String {
+    let script = OF_ONE_MACHINE
+        .map(|file| format!("(test -e {file} || echo made-by-the-run > {file})"))
+        .join(" && ");
+    format!(
+        r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/command"
+    id: "script"
+    params:
+      status: "install"
+      is_installed: "false"
+      install: "mkdir -p /var/lib/systemd && {script} && cat {} > /var/lib/seen && (sleep 100000 > /dev/null 2>&1 &)"
+"#,
+        OF_ONE_MACHINE.join(" ")
+    )
+}
+
+#[test]
+fn each_of_the_three_files_of_one_machine_is_as_lusid_found_it_one_the_run_made_is_gone_and_one_the_root_held_is_unchanged()
+ {
+    let project = ScratchProject::new();
+    project.write_plan(&plan_that_makes_the_three_files());
+
+    // A root that holds none: the script makes each, and each is gone.
+    let none = ScratchRoot::new();
+    let run = apply_into(&project, &none);
+    assert_eq!(run.code, Some(0), "{run}");
+    let seen = fs::read_to_string(none.at("var/lib/seen")).expect("the script saw the files");
+    assert_eq!(seen, "made-by-the-run\n".repeat(3), "{run}");
+    for file in OF_ONE_MACHINE {
+        assert!(!none.at(file).exists(), "{file} is left: {run}");
+    }
+    // The directory the script made is the plan's, and stays.
+    assert!(none.at("var/lib/systemd").is_dir(), "{run}");
+
+    // A root that holds each: all three are as they were, to the byte.
+    let held = ScratchRoot::new();
+    fs::create_dir(held.at("var/lib/systemd")).unwrap();
+    for file in OF_ONE_MACHINE {
+        fs::write(held.at(file), format!("the base root's {file}\n")).unwrap();
+    }
+    let before = held.listing();
+    let run = apply_into(&project, &held);
+    assert_eq!(run.code, Some(0), "{run}");
+    assert_eq!(
+        held.changed_since(&before),
+        ["added: /var/lib/seen"],
+        "{run}"
+    );
+}
+
+#[test]
+fn a_file_of_one_machine_is_not_taken_out_through_a_link_the_run_made_which_leads_onto_this_machine()
+ {
+    let root = ScratchRoot::new();
+    let project = ScratchProject::new();
+    // A directory of the test's machine, with a file where the root's
+    // would be if the link to it were followed there.
+    let on_this_machine = project.target();
+    fs::create_dir(&on_this_machine).unwrap();
+    fs::write(on_this_machine.join("random-seed"), "this machine's\n").unwrap();
+    project.write_plan(&observing_plan().replace(
+        "(sleep 100000 > /dev/null 2>&1 &)",
+        &format!("ln -s {} /var/lib/systemd", on_this_machine.display()),
+    ));
+
+    let run = apply_into(&project, &root);
+
+    assert_eq!(run.code, Some(0), "{run}");
+    assert_eq!(
+        fs::read_to_string(on_this_machine.join("random-seed")).unwrap(),
+        "this machine's\n",
+        "{run}"
+    );
+    // The run says which places it left, at the default log level.
+    assert!(
+        run.stderr.contains(
+            "one may be there still: /var/lib/systemd/random-seed \
+             /var/lib/systemd/credential.secret"
+        ),
+        "{run}"
+    );
 }
 
 /// A plan whose one file is named for the hostname and the user it reads
@@ -416,14 +701,11 @@ fn a_root_of_another_os_than_the_entry_declares_is_refused_by_name_with_the_root
     assert_eq!(run.code, Some(2), "{run}");
     assert!(run.stderr.contains("arch"), "the root's OS is named: {run}");
     assert!(run.stderr.contains("declares"), "{run}");
-    assert_eq!(
-        beside_the_record(root.changed_since(&before)),
-        [] as [String; 0]
-    );
+    assert_eq!(root.changed_since(&before), [] as [String; 0]);
 }
 
 #[test]
-fn an_apply_into_a_root_of_a_plan_that_holds_a_secret_is_a_plan_error_that_names_the_item() {
+fn a_build_that_ends_as_a_plan_error_names_the_item_and_leaves_the_root_as_it_was() {
     let root = ScratchRoot::new();
     let project = ScratchProject::new();
     project.write_plan(&format!(
@@ -452,11 +734,8 @@ setup: (params, system) =>
     let named = format!("cannot be applied to one: token in {PLAN_NAME} (file:/etc/api-token)");
     assert!(run.stderr.contains("run failed (plan)"), "{run}");
     assert!(run.stderr.contains(&named), "{run}");
-    // No part of the plan was applied.
-    assert_eq!(
-        beside_the_record(root.changed_since(&before)),
-        [] as [String; 0]
-    );
+    // No part of the plan was applied, and nothing of lusid's is left.
+    assert_eq!(root.changed_since(&before), [] as [String; 0]);
 }
 
 #[test]
@@ -526,7 +805,8 @@ fn a_lusid_that_a_signal_ends_ends_its_run_in_a_root_and_takes_out_what_it_made_
             ended.read_to_end(&mut Vec::new()).expect("read the FIFO")
         });
         assert!(!root.at("usr/sbin/policy-rc.d").exists(), "{signal}");
-        let left: Vec<String> = beside_the_record(root.changed_since(&before))
+        let left: Vec<String> = root
+            .changed_since(&before)
             .into_iter()
             .filter(|line| !line.starts_with(&format!("added: {OBSERVED}")))
             .collect();

@@ -13,6 +13,14 @@
 //! Entering takes root's privileges, which `lusid` does not raise:
 //! [`Root::checked`] refuses a run that has none, before anything is
 //! staged.
+//!
+//! After a build the root holds what the plan's operations made and
+//! nothing `lusid` brought. The worker's state directory, where it keeps
+//! the run's record, is a directory of this machine's, bound onto the
+//! run's `/run` ([`builds_state_dir`]), and its cache is on that `/run`
+//! too. The holder takes out what it made to bind over, and each of three
+//! files a machine has to have of its own where the run made it
+//! ([`HOLDER`]).
 
 use std::{
     borrow::Cow,
@@ -26,7 +34,9 @@ use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout};
 
+use lusid_apply::RecordError;
 use lusid_cmd::Command;
+use lusid_ctx::{Paths, PathsError};
 use lusid_ssh::SshVolume;
 
 use crate::config::{Config, MachineConfig};
@@ -67,10 +77,36 @@ pub enum RootError {
     #[error(
         "entering the root {} takes root's privileges, and lusid runs as the user id {uid}: \
          nothing was staged. Run lusid as root, as under `sudo`, or as root in a user \
-         namespace, as under `unshare --user --map-root-user --map-auto`",
+         namespace, as under `unshare --user --map-root-user --map-auto`, with \
+         XDG_STATE_HOME set to a directory of yours, where the build's record is kept",
         root.display()
     )]
     NotRoot { root: PathBuf, uid: u32 },
+
+    /// Where `lusid` keeps its state on this machine cannot be read from
+    /// the environment, so a build's record has no place.
+    #[error("the record of a build of {machine} has no place on this machine: {source}")]
+    NoStateDir {
+        machine: String,
+        #[source]
+        source: PathsError,
+    },
+
+    /// The directory of this machine that the record of a build is kept
+    /// in cannot be made, or is not the user's alone. Root's is under
+    /// `/var/lib/lusid`, which a user who is root only in a user
+    /// namespace cannot write.
+    #[error(
+        "the record of a build of {machine} cannot be kept on this machine, so nothing was \
+         staged: {source}. A build's record is kept under lusid's state directory, which is \
+         /var/lib/lusid for root: where lusid is root in a user namespace, set XDG_STATE_HOME \
+         to a directory of yours"
+    )]
+    BuildRecord {
+        machine: String,
+        #[source]
+        source: RecordError,
+    },
 
     /// The root's user database could not be read.
     #[error("the user database of the root, {}, could not be read: {source}", path.display())]
@@ -143,6 +179,49 @@ const PATH_IN_A_ROOT: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:
 /// run: the worker, the plan and the change set are staged here, and it
 /// is gone with the run's spaces.
 const BROUGHT: &str = "/run/lusid";
+
+/// The state home the worker inside a root is handed, as
+/// `XDG_STATE_HOME`: under [`BROUGHT`]. The worker's own directory in it,
+/// `lusid`, is this machine's directory for the entry's builds
+/// ([`builds_state_dir`]), which the holder binds there. So the run's
+/// record is written on this machine's disk, and never in the root.
+const STATE_HOME: &str = "/run/lusid/state";
+
+/// The cache home the worker inside a root is handed, as
+/// `XDG_CACHE_HOME`: under [`BROUGHT`], so what an operation stages there
+/// is in memory, and gone with the run.
+const CACHE_HOME: &str = "/run/lusid/cache";
+
+/// The directory of this machine that the worker of a build of the entry
+/// `machine` keeps its state in, made and checked: `builds/<machine>/lusid`
+/// under the state directory of the user `lusid` runs as, where `lusid`
+/// is the worker's own name in a state home. The run's record is in
+/// `runs` there, which the worker makes.
+///
+/// Each of the three directories is made for this user alone, and one
+/// that was there and is not a directory of this user's alone is refused,
+/// as the worker refuses its records' directory.
+fn builds_state_dir(machine: &str) -> Result<PathBuf, RootError> {
+    let paths = Paths::create().map_err(|source| RootError::NoStateDir {
+        machine: machine.to_owned(),
+        source,
+    })?;
+    builds_state_dir_in(paths.state_dir(), machine)
+}
+
+/// As [`builds_state_dir`], under the state directory `state`.
+fn builds_state_dir_in(state: &Path, machine: &str) -> Result<PathBuf, RootError> {
+    let builds = state.join("builds");
+    let entry = builds.join(machine);
+    let dir = entry.join("lusid");
+    for made in [&builds, &entry, &dir] {
+        lusid_apply::make_private_dir(made).map_err(|source| RootError::BuildRecord {
+            machine: machine.to_owned(),
+            source,
+        })?;
+    }
+    Ok(dir)
+}
 
 /// A root that can be entered: what `lusid` read of it before it staged
 /// anything.
@@ -324,9 +403,10 @@ fn home_of_root(root: &Path) -> Result<String, RootError> {
 const ENTERED: &str = "entered";
 
 /// The holder: `sh` runs it as the first process of the run's process
-/// space, with the root's directory, the resolver's place and the place
-/// of `policy-rc.d` as its arguments, each place a path inside the root
-/// that leads through no symlink ([`place_in`]).
+/// space, with four arguments: the root's directory, the resolver's
+/// place and the place of `policy-rc.d`, each place a path inside the
+/// root that leads through no symlink ([`place_in`]), and this machine's
+/// directory for the entry's builds ([`builds_state_dir`]).
 ///
 /// It mounts a `/run` of the run's own, a `/proc` of the process space,
 /// and this machine's `/sys` and `/dev`. It brings a `policy-rc.d` that
@@ -338,29 +418,79 @@ const ENTERED: &str = "entered";
 /// that held no file is given an empty one to bind over, which is taken
 /// out again as the holder leaves, so the root's disk is as it was.
 ///
+/// It makes the worker's two directories under `/run/lusid`: `cache`, and
+/// `state/lusid`, which it binds its fourth argument onto.
+///
+/// It notes which of three files the root does not hold, by a path with
+/// no link on the way:
+/// `/etc/machine-id`, `/var/lib/systemd/random-seed` and
+/// `/var/lib/systemd/credential.secret`, which have to differ on every
+/// machine made from the root (`machine-id(5)`,
+/// `systemd-random-seed.service(8)`, `systemd-creds(1)`). As it leaves it
+/// takes out each of those that is there then: a script of the run made
+/// it. One the root held stays, whatever the run did to it.
+///
 /// Then it says [`ENTERED`] and holds the spaces until its stdin ends,
 /// which it reads with no other process. It ignores the signals a
 /// terminal and a `kill` send, so the end of its stdin ends it, and it
 /// leaves by `leave`, unless it is killed: `SIGKILL` from outside the
 /// space ends the first process of one (`pid_namespaces(7)`), and a
-/// holder that is killed leaves in the root each empty file it made.
+/// holder that is killed leaves in the root each empty file it made, and
+/// each of the three files the run made.
 ///
 /// `leave` runs after the plan's operations ran as root in the root, so
-/// it follows no path of the root: it holds open, from before the worker
+/// it follows no link of the root: it holds open, from before the worker
 /// starts, the directory of each file it bound over, and reaches it
-/// through a `/proc` of its own that is mounted outside the root. Where
-/// it cannot, it says which place may hold a file of lusid's still, and
-/// ends as failed.
+/// through a `/proc` of its own that is mounted outside the root. A file
+/// the run made is in a directory the run may have made too, which
+/// nothing could hold open: it is taken out only where no directory on
+/// the way to it is a link, and the mounts of the space are as they were
+/// before the worker started (`proc_pid_mountinfo(5)`): a link and a
+/// mount may each lead out of the root. So that no process the run left
+/// can make one between that look and the removal, `leave` ends every other process of the space ahead of it,
+/// which its first process can (`kill(2)`, of the pid -1), and waits
+/// until its own `/proc` shows none that runs. Where the holder cannot take a file
+/// out, it says which place may hold one still, and ends as failed.
 const HOLDER: &str = r#"set -eu
 trap '' HUP INT TERM
 root=$1
 resolver=$2
 policy=$3
+state=$4
 brought=$root/run/lusid
 held_policy=
 held_resolver=
 made_policy=
 made_resolver=
+not_alone=
+own_proc=
+mounts=
+
+# Whether no directory on the way to $1, a path inside the root, is a
+# link: one may lead out of the root.
+through_no_link() {
+  at=$root
+  rest=${1%/*}
+  while [ -n "$rest" ]; do
+    at=$at/${rest%%/*}
+    [ ! -L "$at" ] || return 1
+    case $rest in
+      */*) rest=${rest#*/} ;;
+      *) rest= ;;
+    esac
+  done
+}
+
+# The files a machine has to have of its own, but each the root holds. One
+# behind a link is not looked at, and counts as one the root may not hold.
+not_held=
+for file in etc/machine-id var/lib/systemd/random-seed var/lib/systemd/credential.secret; do
+  if through_no_link "$file"; then
+    [ -e "$root/$file" ] || [ -L "$root/$file" ] || not_held="$not_held $file"
+  else
+    not_held="$not_held $file"
+  fi
+done
 
 # Take lusid's own out of the directory held open as descriptor $1: the
 # bind over the file $2 there, and the file where $3 says it was made. The
@@ -374,12 +504,46 @@ take_out() {
   )
 }
 
+# End every other process of the space, and wait until none runs: one
+# that has ended and is not waited on has no program its `exe` leads to.
+# Only as the space's first process, which reads a /proc of the space:
+# anywhere else, -1 and /proc are this machine's own.
+alone() {
+  [ -n "$own_proc" ] && [ "$$" -eq 1 ] || return 1
+  kill -KILL -1 2>/dev/null || :
+  tries=0
+  while [ "$tries" -lt 100000 ]; do
+    runs=
+    for process in /proc/[0-9]*; do
+      [ "$process" = /proc/1 ] || [ ! -e "$process/exe" ] || {
+        runs=1
+        break
+      }
+    done
+    [ -n "$runs" ] || return 0
+    tries=$((tries + 1))
+  done
+  return 1
+}
+
 leave() {
   left=
-  [ -z "$held_policy" ] || take_out 3 "${policy##*/}" "$made_policy" || left=$policy
-  [ -z "$held_resolver" ] || take_out 4 "${resolver##*/}" "$made_resolver" || left=$resolver
+  [ -z "$held_policy" ] || take_out 3 "${policy##*/}" "$made_policy" || left=" $policy"
+  [ -z "$held_resolver" ] || take_out 4 "${resolver##*/}" "$made_resolver" || left="$left $resolver"
+  # Nothing ran in a root the holder mounted no /proc for. Else the
+  # files taken out by a path alone, with no other process there.
+  if [ -n "$own_proc" ] && [ -n "$not_held" ]; then
+    alone || not_alone=1
+    # A mount the run left may lead out of the root, as a link may: the
+    # space's mounts have to be as they were before the worker started.
+    [ "$(cat /proc/self/mountinfo 2>/dev/null)" = "$mounts" ] || not_alone=1
+    for file in $not_held; do
+      { [ -z "$not_alone" ] && through_no_link "$file" && rm -f "$root/$file" 2>/dev/null; } ||
+        left="$left /$file"
+    done
+  fi
   [ -z "$left" ] || {
-    echo "lusid: $left in the root may hold a file of lusid's still" >&2
+    echo "lusid: a build takes a file out of each of these places in the root, and one may be there still:$left" >&2
     exit 1
   }
 }
@@ -388,11 +552,21 @@ trap leave EXIT
 # The holder's own, outside the root: no process inside the root reaches
 # it by a path of the root.
 mount -t proc proc /proc
+own_proc=1
 mount -t tmpfs -o mode=755,nosuid,nodev tmpfs "$root/run"
 mount -t proc proc "$root/proc"
 mount --rbind /sys "$root/sys"
 mount --rbind /dev "$root/dev"
 mkdir "$brought"
+
+# The worker's own: a cache that is gone with the run, and a state
+# directory that is this machine's, so the run's record is never in the root.
+mkdir -m 700 "$brought/cache" "$brought/state" "$brought/state/lusid"
+mount --bind "$state" "$brought/state/lusid"
+
+# The space's mounts but for the two binds below, which `leave` takes out
+# ahead of its look at them.
+mounts=$(cat /proc/self/mountinfo)
 
 printf '#!/bin/sh\nexit 101\n' >"$brought/policy-rc.d"
 chmod 755 "$brought/policy-rc.d"
@@ -457,9 +631,10 @@ fn on_the_path(name: &str) -> Option<PathBuf> {
 
 impl Entered {
     /// Enter `root`: start the holder, and return once it says the root
-    /// is entered. A holder that ends before that says why on its
-    /// stderr, which the refusal holds.
-    pub async fn enter(root: Root) -> Result<Self, RootError> {
+    /// is entered. `state` is this machine's directory for the state of
+    /// the worker there ([`builds_state_dir`]). A holder that ends before
+    /// that says why on its stderr, which the refusal holds.
+    pub async fn enter(root: Root, state: &Path) -> Result<Self, RootError> {
         let refused = |why: String| RootError::Enter {
             root: root.dir.clone(),
             why,
@@ -476,6 +651,7 @@ impl Entered {
             .arg(&root.dir)
             .arg(&root.resolver)
             .arg(&root.policy)
+            .arg(state)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             // Not killed where this is dropped: the end of its stdin lets
@@ -657,9 +833,15 @@ impl Session for Entered {
     }
 
     /// By no shell: a root need hold none for a worker to start in it.
+    /// The worker is handed its state and its cache directory, each on
+    /// the run's own `/run`. Told it is offline, it hands neither on to a
+    /// command of the plan.
     async fn start(&mut self, command: &WorkerCommand) -> Result<Worker, AppError> {
-        self.start_inside(self.inside_command(command.words()))
-            .await
+        let mut worker = self.inside_command(command.words());
+        worker
+            .env("XDG_STATE_HOME", STATE_HOME)
+            .env("XDG_CACHE_HOME", CACHE_HOME);
+        self.start_inside(worker).await
     }
 
     /// Started as the worker is. The way into a root holds no directory:
@@ -678,12 +860,15 @@ impl Session for Entered {
         // holds would never end.
         let (ended, _) = tokio::join!(self.holder.wait(), self.stderr.read_to_string(&mut said));
         if !ended.as_ref().is_ok_and(|status| status.success()) {
-            tracing::warn!(
+            // An error, so that it shows at the default log level: an
+            // image closed over such a root holds what a build takes out.
+            tracing::error!(
                 ?ended,
                 said = said.trim_end(),
                 root = %self.root.dir.display(),
-                "what holds the root's spaces did not end cleanly: a `policy-rc.d` or a \
-                 resolver file of lusid's may be left in the root"
+                "what holds the root's spaces did not end cleanly: the root may hold a file \
+                 it would have taken out, a `policy-rc.d` or a resolver file of lusid's, or \
+                 a machine's own file that the run made"
             );
         }
     }
@@ -752,9 +937,11 @@ impl<S: Session> Way for RootWay<'_, S> {
 
 /// The run of a machine's plan inside the root `named`: read the root
 /// ([`Root::checked`]), which refuses a run with no privilege to enter
-/// before anything is staged, enter it, and run the worker there by the
-/// [`RootWay`]. The entry's `remote` and its `hostname` are not read: the
-/// root stands for the machine, whichever it is.
+/// before anything is staged, make this machine's directory for the
+/// build's record ([`builds_state_dir`]), enter the root, and run the
+/// worker there by the [`RootWay`]. The entry's `remote` and its
+/// `hostname` are not read: the root stands for the machine, whichever
+/// it is.
 pub(crate) async fn run_root<Out>(
     named: &Path,
     config: Config,
@@ -801,7 +988,11 @@ where
         }
         other => other,
     };
-    let session = Entered::enter(root).await?;
+    // Made once the run is known to have the privilege, and before the
+    // root is entered: a build whose record cannot be kept is refused
+    // with the root untouched.
+    let state = builds_state_dir(&machine_id)?;
+    let session = Entered::enter(root, &state).await?;
     let way = RootWay {
         session,
         job,
@@ -959,6 +1150,46 @@ mod tests {
             matches!(looped, RootError::TooManyLinks { .. }),
             "{looped:?}"
         );
+    }
+
+    #[test]
+    fn the_directory_of_an_entry_s_builds_is_made_for_this_user_alone_and_one_that_is_not_is_refused()
+     {
+        use std::os::unix::fs::PermissionsExt;
+
+        let state = TempDir::new().expect("create a state directory");
+
+        let dir = builds_state_dir_in(state.path(), "web").expect("the directory is made");
+
+        assert_eq!(dir, state.path().join("builds/web/lusid"));
+        for made in ["builds", "builds/web", "builds/web/lusid"] {
+            let mode = std::fs::metadata(state.path().join(made)).unwrap();
+            assert_eq!(mode.permissions().mode() & 0o777, 0o700, "{made}");
+        }
+        // One that is there is taken as it is.
+        assert_eq!(builds_state_dir_in(state.path(), "web").unwrap(), dir);
+
+        // A link where an entry's directory would be leads where another
+        // user may write, and a directory a group may read is no place
+        // for a record.
+        symlink(
+            state.path().join("builds/web"),
+            state.path().join("builds/db"),
+        )
+        .unwrap();
+        let shared = state.path().join("builds/app");
+        std::fs::create_dir(&shared).unwrap();
+        std::fs::set_permissions(&shared, PermissionsExt::from_mode(0o750)).unwrap();
+        for machine in ["db", "app"] {
+            let refused = builds_state_dir_in(state.path(), machine).unwrap_err();
+            assert!(
+                matches!(refused, RootError::BuildRecord { .. }),
+                "{machine}: {refused:?}"
+            );
+            let said = refused.to_string();
+            assert!(said.contains("nothing was staged"), "{said}");
+            assert!(said.contains("XDG_STATE_HOME"), "{said}");
+        }
     }
 
     /// An apply of the machine `web`, whose plan no stand-in reads.

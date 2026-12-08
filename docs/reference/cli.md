@@ -269,13 +269,13 @@ With `--root` the run goes inside the root at `<dir>`, in place of the machine. 
 
 The flag names a way in, as `--dev` does. So the entry's `remote` and its `hostname` are not read, and an entry of any machine is built alike. The entry gives the plan and what the plan reads as its [`system`](./system.md). `--root` is refused beside `--dev`.
 
-- **What it takes.** Root's privileges, which lusid does not raise: run lusid as root, as under `sudo`, or as root in a user namespace, as under `unshare --user --map-root-user --map-auto`. A lusid that is not root refuses before it stages anything, and exits `1`:
+- **What it takes.** Root's privileges, which lusid does not raise: run lusid as root, as under `sudo`, or as root in a user namespace, as under `unshare --user --map-root-user --map-auto` with `XDG_STATE_HOME` set. A lusid that is not root refuses before it stages anything, and exits `1`:
 
   ```
-  entering the root /mnt/image takes root's privileges, and lusid runs as the user id 1000: nothing was staged. Run lusid as root, as under `sudo`, or as root in a user namespace, as under `unshare --user --map-root-user --map-auto`
+  entering the root /mnt/image takes root's privileges, and lusid runs as the user id 1000: nothing was staged. Run lusid as root, as under `sudo`, or as root in a user namespace, as under `unshare --user --map-root-user --map-auto`, with XDG_STATE_HOME set to a directory of yours, where the build's record is kept
   ```
 
-  Root in a user namespace is root over your own files alone: what the plan makes as root is yours on the disk, and a file that is root's on the disk is nobody's inside. So it suits a root you made as yourself, as a test's scratch root is. The mounted root of an image, whose files are root's, takes real root.
+  Root in a user namespace is root over your own files alone: what the plan makes as root is yours on the disk, and a file that is root's on the disk is nobody's inside. So it suits a root you made as yourself, as a test's scratch root is. The mounted root of an image, whose files are root's, takes real root. Such a root cannot write `/var/lib/lusid`, where root keeps [a build's record](#the-record-of-a-build), so it sets `XDG_STATE_HOME` or is refused by a message that names the variable.
 
   This machine needs `unshare`, `nsenter`, `mount` and `umount` of util-linux, `sh`, and `cat`, `chmod`, `cp`, `dirname`, `mkdir` and `rm` of coreutils.
 - **What the root has to hold.** A root that lacks one of these is refused, or its run ends as the worker starts, by a message that names what is missing:
@@ -286,7 +286,7 @@ The flag names a way in, as `--dev` does. So the entry's `remote` and its `hostn
   - Programs this machine can run: the worker lusid brings is the one built for the entry's `arch`, and nothing emulates another.
   - The OS the entry declares, in its `/etc/os-release`. The worker reads the root's file and not this machine's, and a root of another OS is [refused by name](#preview-machine-and-apply-machine) before any probe, with exit `2`.
 - **How the worker runs.** As root, with the root as its root directory, in mount, process and host-name spaces of its own. `/proc` is that process space's, `/sys` and `/dev` are this machine's, and `/run` is a file system in memory that the run alone has. The worker is told it is [offline](./resources.md#offline): nothing is started, and a plan that holds what cannot be applied there, a secret among it, ends as a plan error that names the item.
-- **Its environment** holds nothing of yours. lusid sets `PATH`, to `/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`, and `HOME`, to root's home as the root's own `/etc/passwd` gives it. The worker adds `SYSTEMD_OFFLINE=1` and `SYSTEMD_IN_CHROOT=1`.
+- **Its environment** holds nothing of yours. lusid sets `PATH`, to `/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`, and `HOME`, to root's home as the root's own `/etc/passwd` gives it. The worker adds `SYSTEMD_OFFLINE=1` and `SYSTEMD_IN_CHROOT=1`. lusid also hands the worker its own two directories, by `XDG_STATE_HOME` and `XDG_CACHE_HOME`, and the worker hands neither on to a command of the plan.
 - **The plan reads the entry.** Its `system.hostname` and `system.user` are the entry's, never the hostname of the run's host-name space, which is this machine's, and never root.
 - **A resolver file** is where the root's `/etc/resolv.conf` reads one, with what this machine's `/etc/resolv.conf` holds. Each link is followed inside the root, never onto this machine. A root whose link leads under `/proc`, `/sys` or `/dev` is refused by name, and so is one whose `/usr/sbin/policy-rc.d` does: those are this machine's own during the run.
   - Where it leads into `/run`, as in Debian's image, the file is written on the run's own `/run`, and is gone with it. The link is as it was.
@@ -294,16 +294,19 @@ The flag names a way in, as `--dev` does. So the entry's `remote` and its `hostn
   - Where the root has none, an empty file is made to bind over, and taken out after.
 - **No package starts a service.** For the run, `/usr/sbin/policy-rc.d` answers 101, which forbids every action `invoke-rc.d` asks about. lusid's is bound over the root's own, which is as it was after. Where the root has none, an empty file is made to bind over, and taken out after.
 - **Where lusid stages.** Under `/run/lusid` inside the root, on the run's own `/run`: the worker, the plan directory and what the plan reads of the project outside it, and the change set of an apply held to one. None of it is written to the root's disk. No secret is staged for decrypting: a root holds no host key.
-- **After the run** nothing of these is in the root: no worker, no plan, no `policy-rc.d` and no resolver file of lusid's, no mount, and no process. The run's spaces end with it, and every process started inside them ends there, one that a package's script left behind included.
-- **What a build still leaves.** A root built this way is no image to release yet. A later lusid takes these out too:
-  - The run's record, `/var/lib/lusid/runs/<run>.jsonl`, the `begin.lock` beside it, the directories made to hold them, and beside the record of a run that was ended the road it was answered on, `<run>.answers`.
-  - The worker's cache, `.cache/lusid` under root's home, where an item stages a download there, as an `apt-repo` item does.
-  - `/etc/machine-id`, `/var/lib/systemd/random-seed` and `/var/lib/systemd/credential.secret`, where a script of the run made one.
+- **The worker's own directories** are under `/run/lusid` too, and never on the root's disk.
+  - Its cache, where an item stages a download, as an `apt-repo` item does, is `/run/lusid/cache/lusid`: in memory, and gone with the run.
+  - Its state directory, where it keeps the run's record, is `/run/lusid/state/lusid`, which is a directory of this machine's bound in: [The record of a build](#the-record-of-a-build).
+- **After a build the root holds what the plan's operations made, and nothing lusid brought.** A preview leaves nothing of lusid's in the root. What its probes do is the plan's: a `command` item's `is_installed` runs there. What lusid takes out is this list, and nothing else:
+  - The worker, the plan, the `policy-rc.d` and the resolver file of lusid's, every mount, and every process: the run's spaces end with it, and every process started inside them ends there, one that a package's script left behind included.
+  - `/etc/machine-id`, `/var/lib/systemd/random-seed` and `/var/lib/systemd/credential.secret`, where a script of the run made one: each has to differ on every machine made from the root. One the root held before the run stays, whatever the run did to it, and is yours. Before it takes one out, lusid ends every process the run left. One the run made is taken out only where no directory on the way to it is a link, and the run left no mount behind: either may lead out of the root. Where lusid leaves one, it says which place, as an error in its log, and the run exits as it ended.
 
-  What an operation of the plan left stays, as on a live machine: apt's lists and archives, and lines in the logs.
-- **The run is lusid's.** The worker is not told to carry on. A lusid that is ended takes the run's spaces with it, and so the worker, where it stands: Ctrl-C ends a build, and so does a terminal that closes. What lusid made in the root to bind over is taken out then too, unless what holds the run's spaces is itself killed, as by `SIGKILL` to lusid's process group, or an operation of the plan unmounted what it reaches them through: an empty `/usr/sbin/policy-rc.d` or resolver file may then be left. In the TUI the footer of a run in flight says so: `q quit, which ends the run`.
+  The run's record with its `begin.lock`, and the worker's cache with each directory made to hold it, need no taking out: neither is ever in the root.
+
+  What an operation of the plan left stays, as on a live machine: apt's lists and archives, and lines in the logs. [Building an image](../guides/building-an-image.md) says what you seal before you close an image.
+- **The run is lusid's.** The worker is not told to carry on. A lusid that is ended takes the run's spaces with it, and so the worker, where it stands: Ctrl-C ends a build, and so does a terminal that closes. What lusid made in the root to bind over is taken out then too, and each of the three files the run made, unless what holds the run's spaces is itself killed, as by `SIGKILL` to lusid's process group, or an operation of the plan unmounted what it reaches them through: an empty `/usr/sbin/policy-rc.d` or resolver file may then be left, and one of the three files. The record is on this machine however the build ended. In the TUI the footer of a run in flight says so: `q quit, which ends the run`.
 - **What an ended build exits with.** Never `6`: no run is left. A TUI that is left while the run is in flight exits `1`, and says `the terminal UI was left before the run had ended`. A signal that ends lusid ends it as the system does, which a shell reads as `128 + n`. A build that runs to its end exits as [any run](#exit-codes).
-- **A root is run as root, and is no sandbox.** lusid's own steps follow every link inside the root, so nothing lusid stages, mounts or takes out lands on this machine. What the plan's operations and the root's own programs do, they do as root with this machine's `/dev` and `/sys` in reach, and a link in the root that leads under `/proc`, `/sys` or `/dev` leads a write of theirs onto this machine. Enter a root you would run a program from as root. Nothing follows a run in a root: [`runs`](#runs-machine) takes no `--root`, and no [MCP tool](#mcp) builds into one.
+- **A root is run as root, and is no sandbox.** lusid's own steps follow every link inside the root, so nothing lusid stages, mounts or takes out lands on this machine. What the plan's operations and the root's own programs do, they do as root with this machine's `/dev` and `/sys` in reach, and a link in the root that leads under `/proc`, `/sys` or `/dev` leads a write of theirs onto this machine. Enter a root you would run a program from as root. An operation there reaches this machine's records of the entry's builds too, at `/run/lusid/state`. Nothing follows a run in a root: [`runs`](#runs-machine) takes no `--root`, and no [MCP tool](#mcp) builds into one.
 - **A change set** is of the root its preview probed. Hand `apply --root` the stream of a `preview --root` of the same root.
 - **A build runs to its end.** A build into a root is a rehearsal of an image, and no run in a dev VM: [`plan_rehearse`](#plan_rehearse) and `--dev` rehearse a machine there, and build into no root. Held to a change set, it does not stop at [a change the preview could not know](#a-change-the-preview-could-not-know): where an apply to a live machine would ask, and end as one that needs approval, a build applies the change and the handlers it fires, asks nobody, and goes on. It never exits `4`.
   - The run says that it applies the change with no approval, and why, before the epoch's first operation. The plain log has a line for the epoch, and the stream the event `UnknownsAppliedOffline`, which names each such atom and each handler it fires:
@@ -1430,8 +1433,9 @@ The worker keeps the stream of every `apply` and `preview`, and of every parse a
 | This machine | `~/.local/state/lusid/runs` on this machine, or `/var/lib/lusid/runs` where lusid runs as root |
 | Over SSH | `/var/lib/lusid/runs` on the machine, readable by root alone |
 | The dev VM | `/var/lib/lusid/runs` in the VM where [the worker there is root](#--dev), and else `~/.local/state/lusid/runs` of the VM's login |
+| [Into a root](#--root-dir) | On this machine, never in the root: [The record of a build](#the-record-of-a-build) |
 
-- A set `XDG_STATE_HOME` moves the first, and the last where the worker there is the VM's login, to `$XDG_STATE_HOME/lusid/runs`. An empty one counts as not set, and one that is no absolute path fails the run, naming the variable.
+- A set `XDG_STATE_HOME` moves the first, and the third where the worker there is the VM's login, to `$XDG_STATE_HOME/lusid/runs`. An empty one counts as not set, and one that is no absolute path fails the run, naming the variable.
 - A record is named for its run: `20261206-023643-123-apply.jsonl` is an apply that began at 02:36:43 UTC on 6 December 2026. The names sort as the runs began. A record named ahead of the machine's clock holds every later name ahead of it until the clock passes it: remove every record named ahead to mend it sooner.
 - The newest 100 applies are kept, the newest 100 previews and the newest 100 parses. A run drops the oldest of its own kind beyond that, so no preview drops an apply's record. The record of a run in flight is never dropped.
 - A record holds a bounded part of what each operation printed, on its stdout and on its stderr apart. The first of an output is kept as it comes, up to 1 MiB counted with 128 bytes more for each chunk, which is a line or 8 KiB of one. Of an output that prints more, the record says where it stops, `OperationApplyOutputCut`, and holds the end: the last 256 KiB, counted the same way, behind `OperationApplyOutputLeftOut`, which says how many chunks and bytes are in no record. The bytes are counted as a record would hold them, so what is no UTF-8 counts as the U+FFFD it is written as, three bytes for as little as one. The end is written when the operation's output ends. [`lusid-apply`](../../lusid-apply/README.md#what-the-stream-holds-of-an-output) has the rest.
@@ -1440,6 +1444,23 @@ The worker keeps the stream of every `apply` and `preview`, and of every parse a
 - Where a write to a record fails mid-run, the record ends there and holds no final event, and the run ends as one whose record cannot be kept.
 
 [`runs <machine>`](#runs-machine) lists a machine's records, and shows one or follows its run. [`lusid-apply`](../../lusid-apply/README.md#the-record) has the rest.
+
+#### The record of a build
+
+The record of a run [into a root](#--root-dir) is kept on the machine that ran lusid, and is never written in the root: an image holds no record of its build.
+
+| lusid runs as | The records of the builds of the entry `<machine>` are in |
+| --- | --- |
+| root, with no `XDG_STATE_HOME` | `/var/lib/lusid/builds/<machine>/lusid/runs` |
+| any user, with `XDG_STATE_HOME` set and not empty | `$XDG_STATE_HOME/lusid/builds/<machine>/lusid/runs` |
+
+- Every build of one entry is there, a preview and an apply, into whatever root, in the order the builds began. A record does not say which root it was built into.
+- It is a file you read: no command of lusid lists or shows a build's record, and [`runs`](#runs-machine) reads none.
+- The newest 100 applies and the newest 100 previews of each entry are kept. A build counts against no run of this machine's own.
+- lusid makes `builds`, `<machine>` and the `lusid` in it for its user alone, mode `0700`, before it enters the root. Where one is there and is not a directory of that user's alone, or cannot be made, the build is refused by name with the root untouched, and exits `1`.
+- The worker writes each line as the run goes, through a bind of that directory onto the run's `/run`. So a build that was killed leaves its record there, with no final event.
+- One apply of an entry at a time, on one machine as one user: a second is refused while the first is in flight, with exit `2`, and changes nothing in its root. To build one entry twice at once, give each job its own `XDG_STATE_HOME`.
+- Two projects that hold an entry of one id share its directory.
 
 lusid's own log lines go to stderr in every mode, for every command, at the level `--log` gives. The worker logs at the same level on its own stderr, which the plain log and `--json` pass on. An error that ends lusid is a log line too, so it is on stderr.
 

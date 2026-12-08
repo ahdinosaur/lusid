@@ -151,7 +151,7 @@ lusid is handed the directory. Mounting the image there and unmounting it are yo
 - Nothing is started in a root. A unit is enabled and not started, a package cannot start its service, and a plan that holds a secret, a container or a flatpak is refused by name: leave those to the live machine, with `--select` for the rest.
 - A root is no sandbox: the plan's operations run as root there. Enter a root you trust.
 - A build ends with lusid: Ctrl-C ends it where it stands, and so does `q` in the TUI. No `lusid runs` follows it.
-- A root built this way is not ready to release as an image yet. The build leaves its own record under `/var/lib/lusid` in the root, and [the reference](../reference/cli.md#--root-dir) lists what else.
+- After a build the root holds what the plan made and nothing of lusid's. [Building an image](./building-an-image.md) says what you seal before you close the image, and where the build's record is kept.
 
 ## Which one when
 

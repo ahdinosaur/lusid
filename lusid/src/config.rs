@@ -123,7 +123,8 @@ pub enum MachineIdError {
 /// Hold a machine's id to one name, which a Unix path joins as one
 /// component and no more. A Windows path would also split it at a `\`.
 ///
-/// Note(cc): the id is a `String` from here to `Paths::instance_dir`, held
+/// Note(cc): the id is a `String` from here to `Paths::instance_dir` and
+/// to the directory of an entry's builds (`builds_state_dir`), held
 /// to this rule only because `Config` is the one place an id is read. A
 /// second place that reads one makes a `MachineId` type worth having.
 fn check_machine_id(id: &str) -> Result<(), MachineIdError> {

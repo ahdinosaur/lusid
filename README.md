@@ -97,7 +97,7 @@ lusid --config ./lusid.toml apply my-server --dev
 lusid --config ./lusid.toml ssh   my-server --dev   # shell inside the VM
 ```
 
-**Into a root** - with `--root <dir>`, run the plan inside a root file system that no machine is booted from, such as the mounted root of an image. It needs root's privileges, and nothing is started there. See [the reference](./docs/reference/cli.md#--root-dir) for what a build leaves in the root:
+**Into a root** - with `--root <dir>`, run the plan inside a root file system that no machine is booted from, such as the mounted root of an image. It needs root's privileges, and nothing is started there. After it the root holds what the plan made and nothing of lusid's. See [Building an image](./docs/guides/building-an-image.md):
 
 ```sh
 sudo lusid --config ./lusid.toml apply my-server --root /mnt/image --yes
