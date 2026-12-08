@@ -12,9 +12,9 @@
 //!    qcow2, mint an ed25519 SSH keypair, and produce a cloud-init ISO seeding
 //!    hostname + authorized key + `openssh` package, and the login where the
 //!    caller gives one in the place of the image's own.
-//! 2. **Save** - serialize [`Vm`] to `<instance_dir>/state.json`, written
-//!    last, and whole or not at all where the process is cut. That file
-//!    alone says the setup ended.
+//! 2. **Save** - sync what the setup wrote to the disk, then serialize
+//!    [`Vm`] to `<instance_dir>/state.json`, written last, synced, and whole
+//!    or not at all. That file alone says the setup ended.
 //! 3. **Start** - spawn `qemu-system-*` daemonized, with the overlay and
 //!    cloud-init ISO as virtio drives, UEFI pflash, a QMP socket, and a
 //!    user-mode NIC forwarding the guest's port 22 to a freshly-picked host
@@ -32,11 +32,31 @@
 //!
 //! ## What a start reads of an instance
 //!
-//! - **A VM exists** where its `state.json` does. A directory without one is
-//!   what a setup that was cut left: the next run removes it and makes the VM
-//!   again. This holds for a process that is cut. A machine that goes down
-//!   during a setup, or just after one, is not held: nothing syncs the
-//!   instance's files.
+//! - **A VM exists** where its `state.json` does and holds bytes. A directory
+//!   without one is what a setup that was cut left: the next run removes it
+//!   and makes the VM again.
+//! - **This holds across a machine that goes down**, as across a process
+//!   that is cut. The save syncs every file of the instance, then the state
+//!   under another name, and gives the state its name last. So a machine
+//!   that goes down in a setup, or just after one, comes back with no
+//!   `state.json`, or with a whole one beside an overlay, a seed and a key
+//!   that are whole. The overlay's backing image, in the cache, is synced
+//!   before the overlay is made. No test takes a machine down: this rests on
+//!   what `fsync` promises.
+//! - **An empty `state.json` is read as none**, and the VM made again. The
+//!   save cannot leave one. A save that syncs nothing can, where the machine
+//!   goes down just after it, and so can a disk that did not keep what it
+//!   was told to. A state that holds
+//!   bytes and does not parse is refused and nothing is removed: it may be
+//!   a newer lusid's, with a VM's disk beside it.
+//! - **The image cache is not held.** A machine that goes down between an
+//!   image's download and its sync can leave the image's name with part of
+//!   its bytes, or the sums file's. Each setup then fails on the image's
+//!   check, by name, until the file is removed by hand. No VM is made over
+//!   it. The cache's directory is not held either where the first setup on
+//!   a machine made it: its name in its parent is not synced.
+//! - **What a guest wrote is the guest's.** A VM that was up when its machine
+//!   went down has an overlay as its guest left it, for the guest to mend.
 //! - **A VM is running** where something answers on its QMP socket,
 //!   `<instance_dir>/qmp.sock`, which QEMU listens on for as long as it runs.
 //!   `qemu.pid` does not say so: it outlives its process, and its number may

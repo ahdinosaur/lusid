@@ -2,7 +2,8 @@
 //! make UEFI vars writeable, mint SSH keys, seed cloud-init. Each sub-step
 //! skips work if its output file already exists, which is no proof the file
 //! is whole. So a setup that was cut is never resumed: [`Vm::run`] removes
-//! what it left and runs the setup from nothing.
+//! what it left and runs the setup from nothing. No sub-step syncs what it
+//! writes: the save that ends the setup syncs the instance's directory whole.
 //!
 //! [`Vm::run`]: crate::Vm::run
 
@@ -93,6 +94,19 @@ pub async fn setup_instance(
         user,
         ready_check,
     } = source_image;
+
+    // The overlay is a disk only over its backing image, which sits in the
+    // cache and outside what the save syncs.
+    //
+    // Note(cc): this holds a VM that is made, and not the cache. A machine
+    // that goes down between the download and here can leave the image's
+    // name with part of its bytes, which fails its hash at every setup
+    // until the file is removed by hand. The trigger to close it: a setup
+    // refused on a cached image's hash.
+    fs::sync_path(&source_image_path).await?;
+    if let Some(images_dir) = source_image_path.parent() {
+        fs::sync_path(images_dir).await?;
+    }
 
     let instance_dir = ctx.paths().instance_dir(instance_id);
     fs::setup_directory_access(&instance_dir).await?;

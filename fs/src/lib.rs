@@ -8,6 +8,8 @@
 //! - [`write_file_atomic`] / [`copy_file_atomic`]: write to a sibling temp file, copy
 //!   destination metadata (or source metadata, respectively), then rename. This means
 //!   readers never observe a half-written file.
+//! - [`write_file_durable`] / [`sync_dir_all`]: the writes that hold across a machine
+//!   that goes down, where the atomic ones hold across a process that is cut.
 //! - [`change_owner`] / [`change_owner_by_id`]: uid/gid changes, Unix-only.
 //! - [`copy_dir`]: shells out to `cp --recursive` (see the note on the function for
 //!   portability caveats).
@@ -185,6 +187,13 @@ pub enum FsError {
     CopyFile {
         from: PathBuf,
         to: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
+    #[error("Cannot sync '{path}' to the disk: {source}")]
+    Sync {
+        path: PathBuf,
         #[source]
         source: std::io::Error,
     },
@@ -570,6 +579,95 @@ pub async fn write_file_atomic_with_initial_mode<P: AsRef<Path>>(
     // Rename temporary path to destination path.
     rename_file(&temp_path, dest_path).await?;
 
+    Ok(())
+}
+
+/// Write `data` to `path` so that the name is on the disk only with all of
+/// its bytes: a sibling temp file is written and synced, renamed to `path`,
+/// and the directory synced. Once this returns, a machine that goes down
+/// comes back with the file whole, if the directory itself is still there.
+/// One that goes down before it returns comes back with the file whole or
+/// with what `path` was before, never with the name and part of the bytes.
+///
+/// The directory's own name in its parent is not synced here: a directory
+/// made just before may be gone, and the file with it.
+///
+/// [`write_file_atomic`] syncs nothing, so it promises this of a process
+/// that is cut and not of a machine that goes down. This costs two waits
+/// on the disk, and keeps none of the metadata of a file it replaces.
+pub async fn write_file_durable<P: AsRef<Path>>(path: P, data: &[u8]) -> Result<(), FsError> {
+    let dest_path = path.as_ref();
+    let temp_path = temporary_path_for(dest_path);
+
+    let mut file = create_file(&temp_path).await?;
+    file.write_all(data)
+        .await
+        .map_err(|source| FsError::WriteFile {
+            path: temp_path.clone(),
+            source,
+        })?;
+    // tokio writes behind `write_all`, and `sync_all` does not report a
+    // write that failed: the flush does. Without it a short file is synced
+    // and given the name.
+    file.flush().await.map_err(|source| FsError::WriteFile {
+        path: temp_path.clone(),
+        source,
+    })?;
+    file.sync_all().await.map_err(|source| FsError::Sync {
+        path: temp_path.clone(),
+        source,
+    })?;
+    drop(file);
+
+    rename_file(&temp_path, dest_path).await?;
+    // A file's sync does not put its name on the disk: the directory's does.
+    // A bare file name has the empty path as its parent, which is the
+    // current directory.
+    let parent = match dest_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    sync_path(parent).await
+}
+
+/// Sync a file or a directory to the disk: a file's bytes and metadata, or
+/// the names a directory holds. Returns once the disk says it has them.
+pub async fn sync_path<P: AsRef<Path>>(path: P) -> Result<(), FsError> {
+    let p = path.as_ref();
+    let file = open_file(p).await?;
+    file.sync_all().await.map_err(|source| FsError::Sync {
+        path: p.to_path_buf(),
+        source,
+    })
+}
+
+/// Sync a directory and all under it to the disk: `dir`, each file and
+/// each directory under it. Once this returns, a machine that goes down
+/// comes back with every file that was under `dir` whole, if `dir` itself
+/// is still there: the name of `dir` in its own parent is not synced here.
+///
+/// A symlink is not followed, and it and anything else that is neither a
+/// file nor a directory is left: the directory's sync holds its name, and
+/// it has no bytes of its own to hold.
+pub async fn sync_dir_all<P: AsRef<Path>>(dir: P) -> Result<(), FsError> {
+    let mut dirs = vec![dir.as_ref().to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in read_dir(&dir).await? {
+            let metadata =
+                fs::symlink_metadata(&entry)
+                    .await
+                    .map_err(|source| FsError::Metadata {
+                        path: entry.clone(),
+                        source,
+                    })?;
+            if metadata.is_dir() {
+                dirs.push(entry);
+            } else if metadata.is_file() {
+                sync_path(&entry).await?;
+            }
+        }
+        sync_path(&dir).await?;
+    }
     Ok(())
 }
 
@@ -1015,6 +1113,43 @@ mod tests {
         assert_eq!(
             probe_symlink(&link).await.unwrap(),
             SymlinkTarget::Symlink(target)
+        );
+    }
+
+    #[tokio::test]
+    async fn write_file_durable_writes_the_bytes_over_what_was_there_and_leaves_no_other_file() {
+        let dir = tempdir().unwrap();
+        let dest = dir.path().join("state.json");
+        write_file(&dest, b"old").await.unwrap();
+
+        write_file_durable(&dest, b"new").await.unwrap();
+
+        assert_eq!(read_file_to_string(&dest).await.unwrap(), "new");
+        assert_eq!(read_dir(dir.path()).await.unwrap(), vec![dest]);
+    }
+
+    /// No test takes a machine down, so what the syncs buy is not held
+    /// here: only that every kind of entry is taken or left without an
+    /// error, and that a missing directory is an error.
+    #[tokio::test]
+    async fn sync_dir_all_takes_files_and_nested_directories_and_leaves_a_symlink_and_a_socket() {
+        let dir = tempdir().unwrap();
+        write_file(&dir.path().join("file"), b"x").await.unwrap();
+        create_dir(dir.path().join("nested/deeper")).await.unwrap();
+        write_file(&dir.path().join("nested/deeper/inner"), b"x")
+            .await
+            .unwrap();
+        create_symlink_atomic(dir.path().join("nowhere"), dir.path().join("dangling"))
+            .await
+            .unwrap();
+        let _socket = std::os::unix::net::UnixListener::bind(dir.path().join("socket")).unwrap();
+
+        sync_dir_all(dir.path()).await.unwrap();
+
+        let missing = sync_dir_all(dir.path().join("missing")).await;
+        assert!(
+            matches!(missing, Err(FsError::ReadDir { .. })),
+            "{missing:?}"
         );
     }
 

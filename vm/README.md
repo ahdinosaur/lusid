@@ -13,9 +13,10 @@ reachable over SSH at `127.0.0.1:<ssh_port>`. Behind that single call:
    mint an ed25519 SSH keypair, and produce a cloud-init seed ISO that
    injects the hostname, the public key, and `openssh` at first boot, and
    the login where the caller gives one ("The login").
-3. **Save** - serialize [`Vm`] to `<instance_dir>/state.json` so future calls
-   with the same `instance_id` skip setup. It is written last, and whole or
-   not at all where the process is cut, and it alone says the setup ended.
+3. **Save** - sync what the setup wrote to the disk, then serialize [`Vm`]
+   to `<instance_dir>/state.json` so future calls with the same `instance_id`
+   skip setup. It is written last, synced, and whole or not at all, and it
+   alone says the setup ended.
 4. **Start** ([`instance/start.rs`](src/instance/start.rs)) - assemble and
    daemonize `qemu-system-<arch>` via [`qemu/mod.rs`](src/qemu/mod.rs):
    UEFI pflash, overlay + cloud-init virtio drives, QMP socket, KVM +
@@ -42,11 +43,37 @@ A VM's login is the user a session is opened as. The caller picks it with `VmOpt
 
 ## What a start reads of an instance
 
-- **A VM exists** where its `state.json` does. A directory without one is what
-  a setup that was cut left, a part-written overlay among it. The next
-  [`Vm::run`] removes it and makes the VM again. This holds for a process
-  that is cut. A machine that goes down during a setup, or just after one, is
-  not held: nothing syncs the instance's files.
+- **A VM exists** where its `state.json` does and holds bytes. A directory
+  without one is what a setup that was cut left, a part-written overlay among
+  it. The next [`Vm::run`] removes it and makes the VM again.
+- **This holds across a machine that goes down**, as across a process that is
+  cut. The save syncs every file of the instance (`sync_dir_all` in
+  `lusid-fs`), then writes the state under another name, syncs it, gives it
+  its name and syncs the directory (`write_file_durable`). So the name
+  `state.json` reaches the disk after the bytes of every file beside it: a
+  machine that goes down in a setup, or just after one, comes back with no
+  `state.json`, or with a whole one beside an overlay, a seed and a key that
+  are whole, or without the instance's directory, which is no VM. The
+  overlay's backing image sits in the cache, and `setup_instance` syncs it
+  and its directory before the overlay is made. A setup waits on the disk
+  for these, once for each VM made, and a start of a VM that is there waits
+  for none. No test takes a machine down: this rests on what `fsync`
+  promises, and on a disk that keeps what it said it wrote.
+- **An empty `state.json` is read as none**, and the VM made again. The save
+  cannot leave one. A save that syncs nothing can, where the machine goes
+  down just after it, and so can a disk that did not keep what it was told
+  to. The files beside it are no more known to be whole. A state that holds bytes and does not parse is
+  refused, and nothing is removed: it may be a newer lusid's, with a VM's
+  disk beside it.
+- **The image cache is not held.** A machine that goes down between an
+  image's download and its sync can leave the image's name with part of its
+  bytes, or the sums file's. Each setup then fails on the image's check, by
+  name, until the file is removed from `<cache_dir>/vm/images/` by hand. No
+  VM is made over it. The cache's directory is not held either where the
+  first setup on a machine made it: `setup_instance` syncs the image and
+  `images/`, and not the name of `images/` in its parent.
+- **What a guest wrote is the guest's.** A VM that was up when its machine
+  went down has an overlay as its guest left it, for the guest to mend.
 - **A VM is running** where something answers on its QMP socket, `qmp.sock`,
   which QEMU listens on for as long as it runs. `qemu.pid` does not say so: a
   QEMU that was killed, or a machine that went down, leaves the file, and its

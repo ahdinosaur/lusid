@@ -72,9 +72,14 @@ pub enum VmError {
     #[error("failed to check whether the instance's state exists: {0}")]
     StateExists(#[source] fs::FsError),
 
-    /// The directory a cut setup left could not be removed.
+    /// The directory of an instance that is no made VM could not be removed.
     #[error("failed to remove what a setup that did not end left: {0}")]
     RemoveHalfMade(#[source] fs::FsError),
+
+    /// The files a setup wrote could not be synced to the disk, before the
+    /// state that says they are there is written.
+    #[error("failed to sync the instance's files to the disk: {0}")]
+    SyncInstance(#[source] fs::FsError),
 
     /// The connect to the QMP socket failed in a way that says neither that
     /// QEMU runs nor that it is gone.
@@ -85,13 +90,13 @@ pub enum VmError {
         source: std::io::Error,
     },
 
-    #[error("failed to serialize or deserialize state")]
+    #[error("failed to serialize or deserialize state: {0}")]
     StateSerde(#[source] serde_json::Error),
 
-    #[error("failed to read state")]
+    #[error("failed to read state: {0}")]
     StateRead(#[source] fs::FsError),
 
-    #[error("failed to write state")]
+    #[error("failed to write state: {0}")]
     StateWrite(#[source] fs::FsError),
 
     #[error("failed to remove instance dir")]
@@ -248,7 +253,8 @@ impl Vm {
     /// instead of rebuilt, and qemu is only spawned if none answers on the
     /// instance's QMP socket. Blocks until `127.0.0.1:<ssh_port>` answers.
     ///
-    /// A directory with no `state.json` is what a setup that was cut left:
+    /// A directory with no `state.json`, or an empty one, is what a setup
+    /// that was cut left, by its process ending or its machine going down:
     /// it is removed and the VM made again. One start of an instance runs at
     /// a time, across processes, under a lock on a file of the instance's;
     /// another waits its turn, and then finds the VM the first one made.
@@ -340,42 +346,64 @@ impl Vm {
     /// The VM an instance directory holds. Where it holds none, clears the
     /// directory away and returns `None`.
     ///
-    /// `state.json` alone says a setup ended: [`save`](Self::save) writes it
-    /// last, under another name that is then renamed, so a process that is
-    /// cut leaves it whole or not at all. Whatever else the directory holds
-    /// without it is what a setup that was cut left, a part-written overlay
-    /// among it, and is removed here so that the setup to come starts from
+    /// A `state.json` that holds bytes says a setup ended, and that all the
+    /// setup wrote is on the disk: [`save`](Self::save) says how. A
+    /// directory without one is what a setup that was cut left, by its
+    /// process ending or by the machine going down, a part-written overlay
+    /// among it. It is removed here so that the setup to come starts from
     /// nothing. Call it under the instance's [`StartLock`], or the files
     /// removed may be those of a setup still going.
     ///
-    /// Note(cc): this holds for a process that is cut, and not for a machine
-    /// that goes down. Nothing syncs the instance's files, so such a machine
-    /// can come back with a `state.json` beside an overlay that is not
-    /// whole, or with an empty `state.json`, which fails here by name. The
-    /// trigger to close it: a dev VM that is kept across the machine's
-    /// restarts.
+    /// An empty `state.json` is read as none. [`save`](Self::save) cannot
+    /// leave one. A save that syncs nothing can, where the machine goes
+    /// down just after it, and so can a disk that did not keep what it was
+    /// told to. The files beside it are no more known to be whole than it
+    /// is. A state that holds bytes and does not parse is refused, and
+    /// nothing removed: it may be a newer lusid's, with a VM's disk beside
+    /// it.
     async fn load_or_clear(instance_dir: &Path) -> Result<Option<Self>, VmError> {
         let state_path = VmPaths::new(instance_dir).state();
-        let made = fs::path_exists(&state_path)
+        let saved = fs::path_exists(&state_path)
             .await
             .map_err(VmError::StateExists)?;
-        if !made {
-            fs::remove_path(instance_dir)
+        if saved {
+            let state_str = fs::read_file_to_string(&state_path)
                 .await
-                .map_err(VmError::RemoveHalfMade)?;
-            return Ok(None);
+                .map_err(VmError::StateRead)?;
+            if !state_str.is_empty() {
+                let instance = serde_json::from_str(&state_str).map_err(VmError::StateSerde)?;
+                return Ok(Some(instance));
+            }
+            tracing::warn!(
+                state = %state_path.display(),
+                "the VM's state is empty, as after a machine that went down in its setup: \
+                 removing the instance to make the VM again"
+            );
         }
-        let state_str = fs::read_file_to_string(state_path)
+        fs::remove_path(instance_dir)
             .await
-            .map_err(VmError::StateRead)?;
-        let instance = serde_json::from_str(&state_str).map_err(VmError::StateSerde)?;
-        Ok(Some(instance))
+            .map_err(VmError::RemoveHalfMade)?;
+        Ok(None)
     }
 
+    /// Write `state.json`, the last step of a setup and the one that says
+    /// the VM is made.
+    ///
+    /// Everything the setup wrote into the directory is synced first, then
+    /// the state is synced under another name, given its name, and the
+    /// directory synced. So the name `state.json` reaches the disk after
+    /// the bytes of every file beside it, and after its own: a machine that
+    /// goes down at any point comes back with no `state.json`, or with a
+    /// whole one beside whole files, or without the directory. This rests
+    /// on a sync that holds what it says it does, which no test takes a
+    /// machine down to prove.
     async fn save(&self) -> Result<(), VmError> {
+        fs::sync_dir_all(&self.dir)
+            .await
+            .map_err(VmError::SyncInstance)?;
         let state_path = self.paths().state();
         let state = serde_json::to_string_pretty(self).map_err(VmError::StateSerde)?;
-        fs::write_file_atomic(state_path, state.as_bytes())
+        fs::write_file_durable(state_path, state.as_bytes())
             .await
             .map_err(VmError::StateWrite)?;
         Ok(())
@@ -677,6 +705,48 @@ mod tests {
 
         assert_eq!(loaded.ssh_port, 2222);
         assert!(overlay.exists(), "a made VM lost its overlay");
+    }
+
+    /// What a machine that went down leaves of a state that was not synced
+    /// before it was given its name, or a disk that did not keep what it
+    /// was told to: the name is there and the bytes are not. No save writes
+    /// an empty state, so it is no made VM's.
+    #[tokio::test]
+    async fn an_instance_whose_state_json_is_empty_is_made_again_and_does_not_fail_every_start() {
+        let scratch = tempfile::tempdir().expect("a scratch directory");
+        let dir = scratch.path().join("machine");
+        std::fs::create_dir(&dir).expect("the instance directory");
+        let paths = VmPaths::new(&dir);
+        std::fs::write(paths.overlay_image_path(), b"an overlay, whole or not")
+            .expect("the overlay");
+        std::fs::write(paths.state(), b"").expect("an empty state");
+
+        let loaded = Vm::load_or_clear(&dir).await.expect("read the directory");
+
+        assert!(loaded.is_none(), "an empty state was loaded as a VM");
+        assert!(
+            !dir.exists(),
+            "the instance is still there for the next setup to trip on"
+        );
+    }
+
+    /// A state that holds bytes and does not parse may be one a newer lusid
+    /// wrote, so nothing says the machine went down. Its VM's disk is not
+    /// lusid's to remove.
+    #[tokio::test]
+    async fn an_instance_whose_state_json_holds_what_does_not_parse_is_refused_with_its_files_left()
+    {
+        let scratch = tempfile::tempdir().expect("a scratch directory");
+        let dir = scratch.path().join("machine");
+        std::fs::create_dir(&dir).expect("the instance directory");
+        let paths = VmPaths::new(&dir);
+        std::fs::write(paths.overlay_image_path(), b"an overlay").expect("the overlay");
+        std::fs::write(paths.state(), b"{\"id\": \"machine\"").expect("a state");
+
+        let loaded = Vm::load_or_clear(&dir).await;
+
+        assert!(matches!(loaded, Err(VmError::StateSerde(_))), "{loaded:?}");
+        assert!(paths.overlay_image_path().exists(), "the VM lost its disk");
     }
 
     /// A machine that went down with its VM up leaves both the pid file and
