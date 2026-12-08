@@ -370,6 +370,10 @@ can land target paths under `/etc/`, `/var/`, etc. Requires passwordless sudo.
 The state probes run under `sudo -n` too, so a path under a parent you cannot
 read (e.g. `/root/`) is still observed.
 
+A `sourced` directory whose item names no `user` and no `group` is owned by the user the worker runs as, with all it holds, whoever owns the source: see [The user is read, not acted as](./system.md#the-user-is-read-not-acted-as). Under `sudo: true` it is root's.
+
+With no `mode`, a file of the copy has the permission bits of its source as your machine holds it, less those the worker's umask takes away. On this machine a directory of the copy, `path` among them, has its source directory's bits the same way. In a dev VM, over SSH and inside a root it does not: a directory's mode is not staged, so each directory of the copy has the mode the umask on that machine gives. A `mode` is the mode of `path` itself, and of nothing inside it.
+
 `keep_only` holds a `present` directory to the entries it names. Every other
 entry is removed: a file, a symlink (never what it points at) or a whole
 directory tree, a name starting with `.` included.
@@ -422,6 +426,12 @@ Create / source / link / remove a file. Same state vocabulary as `@resource/dire
 install` (mode pinned to `0644` by the install; any explicit `mode:` then
 applies through a follow-up `chmod`), symlinks via stage-temp-then-atomic-`mv`,
 removes via `sudo rm -f`. Probes run under `sudo -n` too.
+
+What a `sourced` file is where its item leaves a field out:
+
+- **No `user` and no `group`.** The file's owner and group are those of any file the worker makes there, whoever owns the source: the user the worker runs as, and that user's group unless the directory gives its own. That is root over SSH, though the SSH user staged the project. See [The user is read, not acted as](./system.md#the-user-is-read-not-acted-as). Under `sudo: true` it is root's.
+- **No `mode`.** The file has the permission bits of `source` as your machine holds it, by every way in: a source that is `0640` there is `0640` on the machine. The set-user-ID, set-group-ID and sticky bits are never copied. Under `sudo: true` the mode is `0644`, whatever the source's. Name a `mode` where the file's mode matters: a checkout's modes follow the umask it was made under.
+- A write replaces the file, so one that was there before keeps neither its owner nor its mode.
 
 ---
 

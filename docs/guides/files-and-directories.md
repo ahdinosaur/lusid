@@ -18,7 +18,7 @@
 
 - **What happens.** lusid reads `source` from your machine and writes the bytes to `path` on the target, atomically.
 - **Drift.** Edits to `source` only propagate on the next apply.
-- **Mode / owner.** Optional `mode` / `user` / `group` fields.
+- **Mode / owner.** Optional `mode` / `user` / `group` fields. With no `user` and no `group` the file is owned by the user the worker runs as: you on this machine, root over SSH. With no `mode` it has the permission bits of `source` on your machine. Under `sudo: true` it is root's, with mode `0644`. The [resource reference](../reference/resources.md#resourcefile) has the whole of it, and what differs for a directory.
 - **Use when.** The bytes need to live on the target independently of your filesystem - system configs, deployable artifacts, anything you'd apply in a dev VM or over SSH, where the operator's machine isn't reachable from the target.
 
 For directories, `sourced` recursively copies the tree.

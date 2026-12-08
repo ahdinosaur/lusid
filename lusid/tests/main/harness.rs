@@ -276,6 +276,20 @@ plan = "./{PLAN_NAME}"
         self.dir.path().join("target")
     }
 
+    /// Give `name` in the project, and all it holds where it is a
+    /// directory, to another user than the one a run of
+    /// [`lusid_as_root`](Self::lusid_as_root) is: what a project is that
+    /// another user staged for a worker who is root. It is given back when
+    /// what this returns is dropped, so that the temp dir can be removed.
+    /// Panics, by name, where the machine gives the test no root, as
+    /// `lusid_as_root` does.
+    #[must_use = "the path is given back as soon as this is dropped"]
+    pub fn give_to_another_user(&self, name: &str) -> GivenAway {
+        let path = self.root().join(name);
+        change_owner_as_root(ANOTHER_USER, &path).expect("give the path to another user");
+        GivenAway { path }
+    }
+
     /// Write `text` as the file `name` in the temp dir, outside the project
     /// and outside what a plan manages, and return its path: where a test
     /// keeps what a run printed, to hand it to a later run.
@@ -710,13 +724,54 @@ fn as_root() -> &'static [&'static str] {
     &AS_ROOT
 }
 
-/// The id of the user the test runs as.
-fn this_user_id() -> u32 {
+/// A user other than root, as a program started by [`as_root`] names it:
+/// in a user namespace the first of the user's range of other ids, and
+/// where the test is root the machine's own user 1.
+const ANOTHER_USER: &str = "1:1";
+
+/// Give `path`, and all it holds, to `owner`, as root.
+fn change_owner_as_root(owner: &str, path: &Path) -> Result<(), String> {
+    let words = [as_root(), &["chown", "--recursive", owner]].concat();
+    let mut chown = std::process::Command::new(words[0]);
+    chown.args(&words[1..]).arg(path).stdin(Stdio::null());
+    let output = within_budget("chown as root", move || chown.output())
+        .map_err(|error| error.to_string())?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&output.stderr).trim().to_owned())
+    }
+}
+
+/// A path of a scratch project that another user owns
+/// ([`ScratchProject::give_to_another_user`]), given back to the user a
+/// program started as root is when this is dropped.
+pub struct GivenAway {
+    path: PathBuf,
+}
+
+impl Drop for GivenAway {
+    fn drop(&mut self) {
+        let given_back = change_owner_as_root("0:0", &self.path);
+        // A test that failed is already unwinding, and a second panic
+        // would lose its message.
+        if !std::thread::panicking() {
+            given_back.expect("give the path back");
+        }
+    }
+}
+
+/// The ids of the user and the group the test runs as.
+pub fn this_user_and_group() -> (u32, u32) {
     use std::os::unix::fs::MetadataExt;
 
-    fs::metadata("/proc/self")
-        .expect("read this process's own entry in /proc")
-        .uid()
+    let own = fs::metadata("/proc/self").expect("read this process's own entry in /proc");
+    (own.uid(), own.gid())
+}
+
+/// The id of the user the test runs as.
+fn this_user_id() -> u32 {
+    this_user_and_group().0
 }
 
 /// Panics, by name, unless this machine gives the test root in a user

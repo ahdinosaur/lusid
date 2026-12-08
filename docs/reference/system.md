@@ -71,6 +71,6 @@ setup: (params, system) =>
 
 ## The user is read, not acted as
 
-`system.user` says who the plan is written for. It does not change who the worker runs as on a machine: whoever runs lusid for an entry with no `remote`, and root over SSH. What an item makes with no owner named is that user's.
+`system.user` says who the plan is written for. It does not change who the worker runs as on a machine: whoever runs lusid for an entry with no `remote`, and root over SSH. What an item makes with no owner named is that user's. So is a `sourced` file or directory, whoever owns its source: over SSH the project is staged by the SSH user, and what is copied from it is root's.
 
 Under [`--dev`](./cli.md#--dev) the worker is who the entry's own way gives. For an entry with a `remote` it is root. For an entry with none it is the declared user: root where that is root, and any other as the VM's login, which the VM is made with. For an entry with neither it is the user of the cloud image.

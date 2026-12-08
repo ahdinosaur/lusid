@@ -6,8 +6,8 @@
 //!
 //! Highlights:
 //! - [`write_file_atomic`] / [`copy_file_atomic`]: write to a sibling temp file, copy
-//!   destination metadata (or source metadata, respectively), then rename. This means
-//!   readers never observe a half-written file.
+//!   the destination's metadata (or the source's permission bits and times,
+//!   respectively), then rename. This means readers never observe a half-written file.
 //! - [`write_file_durable`] / [`sync_dir_all`]: the writes that hold across a machine
 //!   that goes down, where the atomic ones hold across a process that is cut.
 //! - [`change_owner`] / [`change_owner_by_id`]: uid/gid changes, Unix-only.
@@ -717,17 +717,40 @@ pub async fn copy_metadata<Src: AsRef<Path>, Dest: AsRef<Path>>(
     // Copy ownership
     change_owner_by_id(dest, Some(src_metadata.uid()), Some(src_metadata.gid())).await?;
 
-    // Copy file times
-    let atime = FileTime::from_last_access_time(&src_metadata);
-    let mtime = FileTime::from_last_modification_time(&src_metadata);
+    copy_times(&src_metadata, dest)
+}
+
+/// Give `dest` the access and the modification time `src_metadata` holds.
+fn copy_times(src_metadata: &std::fs::Metadata, dest: &Path) -> Result<(), FsError> {
+    let atime = FileTime::from_last_access_time(src_metadata);
+    let mtime = FileTime::from_last_modification_time(src_metadata);
     let std_file = &std::fs::File::open(dest).map_err(|source| FsError::OpenFile {
         path: dest.to_path_buf(),
         source,
     })?;
     filetime::set_file_handle_times(std_file, Some(atime), Some(mtime))
-        .map_err(|source| FsError::SetFileTimes { source })?;
+        .map_err(|source| FsError::SetFileTimes { source })
+}
 
-    Ok(())
+/// The bits of a mode that say who may read, write and run a file: what a
+/// copy takes of its source's mode.
+const PERMISSION_BITS: u32 = 0o777;
+
+/// Give `dest` the permission bits and the times `src_metadata` holds, and
+/// nothing else of it: the owner and the group stay those `dest` was made
+/// with.
+async fn copy_permissions_and_times(
+    src_metadata: &std::fs::Metadata,
+    dest: &Path,
+) -> Result<(), FsError> {
+    let permissions = std::fs::Permissions::from_mode(src_metadata.mode() & PERMISSION_BITS);
+    fs::set_permissions(dest, permissions)
+        .await
+        .map_err(|source| FsError::SetPermissions {
+            path: dest.to_path_buf(),
+            source,
+        })?;
+    copy_times(src_metadata, dest)
 }
 
 pub async fn read_file_to_string<P: AsRef<Path>>(path: P) -> Result<String, FsError> {
@@ -748,10 +771,16 @@ pub async fn read_file_to_bytes<P: AsRef<Path>>(path: P) -> Result<Vec<u8>, FsEr
     })
 }
 
-/// Atomically copy `from` → `to`, preserving the source's permissions/owner/times.
+/// Atomically copy `from` → `to`, with the source's permission bits and times.
 ///
-/// Unlike [`write_file_atomic`], this copies metadata from the *source* (since the
-/// whole point is replicating it). The sibling-temp-then-rename dance is identical.
+/// The copy is the caller's own: its owner and its group are those of a file
+/// the caller makes, whoever owns the source. A source may be a copy that
+/// another user staged, and a caller who is root could give the file to that
+/// user. The source's set-user-ID, set-group-ID and sticky bits are not
+/// copied, so no source makes a program that runs as the caller.
+///
+/// Unlike [`write_file_atomic`], nothing of a file already at `to` is kept.
+/// The sibling-temp-then-rename dance is identical.
 pub async fn copy_file_atomic<F: AsRef<Path>, T: AsRef<Path>>(
     from: F,
     to: T,
@@ -796,8 +825,16 @@ pub async fn copy_file_atomic<F: AsRef<Path>, T: AsRef<Path>>(
                 source,
             })?;
 
-        // Copy metadata from destination path.
-        copy_metadata(from_path, &temp_path).await?;
+        // Read from the open source, so the mode and the times are those of
+        // the file the bytes came from.
+        let source_metadata = source_file
+            .metadata()
+            .await
+            .map_err(|source| FsError::Metadata {
+                path: from_path.to_path_buf(),
+                source,
+            })?;
+        copy_permissions_and_times(&source_metadata, &temp_path).await?;
     }
 
     rename_file(&temp_path, to_path).await?;
@@ -1192,5 +1229,38 @@ mod tests {
 
         let mode = fs::metadata(&dest).await.unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o640);
+    }
+
+    #[tokio::test]
+    async fn copy_file_atomic_gives_the_copy_its_source_s_permission_bits_over_a_file_of_another_mode()
+     {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("source");
+        let dest = dir.path().join("dest");
+        write_file(&source, b"new").await.unwrap();
+        change_mode(&source, 0o640).await.unwrap();
+        write_file(&dest, b"old").await.unwrap();
+        change_mode(&dest, 0o600).await.unwrap();
+
+        copy_file_atomic(&source, &dest).await.unwrap();
+
+        assert_eq!(read_file_to_string(&dest).await.unwrap(), "new");
+        assert_eq!(get_mode(&dest).await.unwrap() & 0o7777, 0o640);
+    }
+
+    /// With these bits copied, a caller who is root would turn a source
+    /// that any user staged into a program that runs as root.
+    #[tokio::test]
+    async fn copy_file_atomic_never_gives_the_copy_its_source_s_set_id_or_sticky_bits() {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("source");
+        let dest = dir.path().join("dest");
+        write_file(&source, b"x").await.unwrap();
+        change_mode(&source, 0o7755).await.unwrap();
+        assert_eq!(get_mode(&source).await.unwrap() & 0o7777, 0o7755);
+
+        copy_file_atomic(&source, &dest).await.unwrap();
+
+        assert_eq!(get_mode(&dest).await.unwrap() & 0o7777, 0o755);
     }
 }
