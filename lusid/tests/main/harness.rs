@@ -594,9 +594,35 @@ plan = "./{PLAN_NAME}"
     /// As [`start`](Self::start), with `lusid` run as root, as
     /// [`lusid_as_root`](Self::lusid_as_root) runs it.
     pub fn start_as_root(&self, args: &[&str]) -> std::process::Child {
+        self.start_under(as_root(), args)
+    }
+
+    /// As [`start_as_root`](Self::start_as_root), with `lusid` in a mount
+    /// space of its own, where a file system in memory is mounted on
+    /// `place`, an empty directory of the test's machine: a mount of the
+    /// machine `lusid` runs on, which the test takes out of every space by
+    /// removing `place` (`mount_namespaces(7)`).
+    pub fn start_as_root_with_a_mount_on(
+        &self,
+        place: &Path,
+        args: &[&str],
+    ) -> std::process::Child {
+        let place = place.to_str().expect("a scratch path is UTF-8");
+        let mounts = [r#"mount -t tmpfs tmpfs "$0" && exec "$@""#, place];
+        let wrapper = [
+            as_root(),
+            &["unshare", "--mount", "--", "sh", "-c"],
+            &mounts,
+        ]
+        .concat();
+        self.start_under(&wrapper, args)
+    }
+
+    /// Start `lusid` with `args` under `wrapper`, as
+    /// [`start`](Self::start) does.
+    fn start_under(&self, wrapper: &[&str], args: &[&str]) -> std::process::Child {
         use std::os::unix::process::CommandExt;
 
-        let wrapper = as_root();
         let mut command = self.command_under(wrapper, args).into_std();
         command
             .stdin(Stdio::piped())
@@ -849,17 +875,20 @@ impl ScratchRoot {
 
     /// The programs the root holds: a shell, and what a plan's probes and
     /// its own commands start in the tests.
-    const PROGRAMS: [&str; 18] = [
+    const PROGRAMS: [&str; 19] = [
         "sh", "cat", "chmod", "chown", "env", "false", "find", "id", "install", "ln", "ls",
-        "mkdir", "mv", "readlink", "sleep", "stat", "touch", "true",
+        "mkdir", "mount", "mv", "readlink", "sleep", "stat", "touch", "true",
     ];
 
     pub fn new() -> Self {
         // A program is run from the root, so it is made where one runs.
-        let mut dir = TempDir::new().expect("create the scratch root's temp dir");
+        // Its name holds a space, which /proc/self/mountinfo spells as an
+        // escape, so the holder has to escape it too when it compares mounts.
+        let mut dir = TempDir::with_prefix("a root ").expect("create the scratch root's temp dir");
         if !runs_a_program(dir.path()) {
             let fallback = Path::new(env!("CARGO_TARGET_TMPDIR"));
-            dir = TempDir::new_in(fallback).expect("create the scratch root's temp dir");
+            dir = TempDir::with_prefix_in("a root ", fallback)
+                .expect("create the scratch root's temp dir");
             assert!(
                 runs_a_program(dir.path()),
                 "no scratch directory on this machine runs a program written into it"

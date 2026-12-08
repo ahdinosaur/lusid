@@ -566,6 +566,108 @@ fn a_file_of_one_machine_is_not_taken_out_through_a_link_the_run_made_which_lead
     );
 }
 
+#[test]
+fn a_file_of_one_machine_is_not_taken_out_through_a_mount_the_run_made_which_leads_onto_this_machine()
+ {
+    let root = ScratchRoot::new();
+    let project = ScratchProject::new();
+    // A directory of the test's machine, with a file where the root's
+    // would be if the mount over it were followed there.
+    let on_this_machine = project.target();
+    fs::create_dir(&on_this_machine).unwrap();
+    fs::write(on_this_machine.join("random-seed"), "this machine's\n").unwrap();
+    // The operation reaches the directory through the root of the space's
+    // first process, which is outside the root, and binds it over the
+    // root's own.
+    project.write_plan(&observing_plan().replace(
+        "(sleep 100000 > /dev/null 2>&1 &)",
+        &format!(
+            "mkdir -p /var/lib/systemd && mount --bind /proc/1/root{} /var/lib/systemd",
+            on_this_machine.display()
+        ),
+    ));
+
+    let run = apply_into(&project, &root);
+
+    assert_eq!(run.code, Some(0), "{run}");
+    assert_eq!(
+        fs::read_to_string(on_this_machine.join("random-seed")).unwrap(),
+        "this machine's\n",
+        "{run}"
+    );
+    assert!(
+        run.stderr.contains(
+            "one may be there still: /etc/machine-id /var/lib/systemd/random-seed \
+             /var/lib/systemd/credential.secret"
+        ),
+        "{run}"
+    );
+}
+
+#[test]
+fn the_files_of_one_machine_the_run_made_are_left_where_it_left_a_mount_on_the_holder_s_own_proc() {
+    let root = ScratchRoot::new();
+    let project = ScratchProject::new();
+    // The `/proc` of the space's first process is outside the root, and
+    // the script reaches it through that process's root. A mount there
+    // can hide a process the run left from the holder's look for one, so
+    // any mount there is compared. `mount` would otherwise resolve
+    // the place to the root's own `/proc/1`.
+    project.write_plan(&plan_that_makes_the_three_files().replace(
+        "(sleep 100000 > /dev/null 2>&1 &)",
+        "mkdir /tmp/empty && mount --no-canonicalize --bind /tmp/empty /proc/1/root/proc/1",
+    ));
+
+    let run = apply_into(&project, &root);
+
+    assert_eq!(run.code, Some(0), "{run}");
+    assert!(
+        run.stderr.contains(
+            "one may be there still: /etc/machine-id /var/lib/systemd/random-seed \
+             /var/lib/systemd/credential.secret"
+        ),
+        "{run}"
+    );
+    for file in OF_ONE_MACHINE {
+        assert!(root.at(file).exists(), "{file} is gone: {run}");
+    }
+}
+
+#[test]
+fn the_files_of_one_machine_the_run_made_are_taken_out_where_this_machine_took_out_a_mount_of_its_own_meanwhile()
+ {
+    let root = ScratchRoot::new();
+    let (made, go) = (root.fifo("made"), root.fifo("go"));
+    let project = ScratchProject::new();
+    // A mount of this machine's away from the root, as a container's is.
+    let mounted = project.target();
+    fs::create_dir(&mounted).unwrap();
+    // The script makes the three files, says so, and goes on only once
+    // the test has taken the mount out.
+    project.write_plan(&plan_that_makes_the_three_files().replace(
+        "(sleep 100000 > /dev/null 2>&1 &)",
+        "echo made > /made && read gone < /go",
+    ));
+    let args = ["--no-tui", "apply", MACHINE, "--root", &root.arg(), "-y"];
+    let lusid = project.start_as_root_with_a_mount_on(&mounted, &args);
+    within_budget("the script to make the files", move || fs::read(made)).expect("read the FIFO");
+
+    // As a container's directory is removed as it ends: the mount on it
+    // goes from every space, the run's among them.
+    fs::remove_dir(&mounted).expect("remove the mounted directory");
+    within_budget("the script to read the FIFO", move || {
+        fs::write(go, "gone\n")
+    })
+    .expect("write the FIFO");
+    let run = wait_for(lusid);
+
+    assert_eq!(run.code, Some(0), "{run}");
+    assert!(!run.stderr.contains("may be there still"), "{run}");
+    for file in OF_ONE_MACHINE {
+        assert!(!root.at(file).exists(), "{file} is left: {run}");
+    }
+}
+
 /// A plan whose one file is named for the hostname and the user it reads
 /// as `system`.
 const FACTS_PLAN: &str = r#"name: "scratch"

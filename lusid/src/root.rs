@@ -444,9 +444,14 @@ const ENTERED: &str = "entered";
 /// through a `/proc` of its own that is mounted outside the root. A file
 /// the run made is in a directory the run may have made too, which
 /// nothing could hold open: it is taken out only where no directory on
-/// the way to it is a link, and the mounts of the space are as they were
-/// before the worker started (`proc_pid_mountinfo(5)`): a link and a
-/// mount may each lead out of the root. So that no process the run left
+/// the way to it is a link, and the mounts on the way to any of the
+/// three, and on and under the holder's own `/proc`, are as they were
+/// before the worker started (`proc_pid_mountinfo(5)`): a link and a mount
+/// may each lead out of the root, and one on that `/proc` may hide a
+/// process. No other mount is compared, since none changes where
+/// those paths lead, and this machine may take one of its own out of the
+/// space while the run goes on, as a Docker container's overlay mount
+/// can (`mount_namespaces(7)`). So that no process the run left
 /// can make one between that look and the removal, `leave` ends every other process of the space ahead of it,
 /// which its first process can (`kill(2)`, of the pid -1), and waits
 /// until its own `/proc` shows none that runs. Where the holder cannot take a file
@@ -483,14 +488,73 @@ through_no_link() {
 
 # The files a machine has to have of its own, but each the root holds. One
 # behind a link is not looked at, and counts as one the root may not hold.
+of_one_machine='etc/machine-id var/lib/systemd/random-seed var/lib/systemd/credential.secret'
 not_held=
-for file in etc/machine-id var/lib/systemd/random-seed var/lib/systemd/credential.secret; do
+for file in $of_one_machine; do
   if through_no_link "$file"; then
     [ -e "$root/$file" ] || [ -L "$root/$file" ] || not_held="$not_held $file"
   else
     not_held="$not_held $file"
   fi
 done
+
+nl='
+'
+tab=$(printf '\t')
+
+# $1 as /proc/self/mountinfo spells a mount's place: a space, a tab, a
+# newline and a backslash each as its octal escape.
+spelled() {
+  rest=$1
+  out=
+  while [ -n "$rest" ]; do
+    char=${rest%"${rest#?}"}
+    rest=${rest#?}
+    case $char in
+      ' ') char='\040' ;;
+      "$tab") char='\011' ;;
+      "$nl") char='\012' ;;
+      '\') char='\134' ;;
+    esac
+    out=$out$char
+  done
+  printf '%s' "$out"
+}
+
+# Where a mount would change what the path of one of the three files
+# leads to: / and each directory on the way to the file, and the file.
+# Each is as /proc/self/mountinfo spells it, one to a line.
+ways=$nl$(spelled /)$nl
+for file in $of_one_machine; do
+  at=
+  rest=${root#/}/$file
+  while [ -n "$rest" ]; do
+    at=$at/${rest%%/*}
+    ways=$ways$(spelled "$at")$nl
+    case $rest in
+      */*) rest=${rest#*/} ;;
+      *) rest= ;;
+    esac
+  done
+done
+
+# The space's mounts on a place of $ways, and on and under the holder's
+# own /proc, which `alone` reads: a line of mountinfo each,
+# whose fifth field is its place (`proc_pid_mountinfo(5)`).
+on_the_way() {
+  while IFS= read -r line; do
+    point=${line#* * * * }
+    point=${point%% *}
+    case $point in
+      /proc | /proc/*) printf '%s\n' "$line" ;;
+      *)
+        case $ways in
+          *"$nl$point$nl"*) printf '%s\n' "$line" ;;
+        esac
+        ;;
+    esac
+  done </proc/self/mountinfo
+}
 
 # Take lusid's own out of the directory held open as descriptor $1: the
 # bind over the file $2 there, and the file where $3 says it was made. The
@@ -535,8 +599,8 @@ leave() {
   if [ -n "$own_proc" ] && [ -n "$not_held" ]; then
     alone || not_alone=1
     # A mount the run left may lead out of the root, as a link may: the
-    # space's mounts have to be as they were before the worker started.
-    [ "$(cat /proc/self/mountinfo 2>/dev/null)" = "$mounts" ] || not_alone=1
+    # mounts on the way have to be as they were before the worker started.
+    [ "$(on_the_way 2>/dev/null)" = "$mounts" ] || not_alone=1
     for file in $not_held; do
       { [ -z "$not_alone" ] && through_no_link "$file" && rm -f "$root/$file" 2>/dev/null; } ||
         left="$left /$file"
@@ -564,9 +628,8 @@ mkdir "$brought"
 mkdir -m 700 "$brought/cache" "$brought/state" "$brought/state/lusid"
 mount --bind "$state" "$brought/state/lusid"
 
-# The space's mounts but for the two binds below, which `leave` takes out
-# ahead of its look at them.
-mounts=$(cat /proc/self/mountinfo)
+# The space's mounts on the way, before the worker starts.
+mounts=$(on_the_way)
 
 printf '#!/bin/sh\nexit 101\n' >"$brought/policy-rc.d"
 chmod 755 "$brought/policy-rc.d"
