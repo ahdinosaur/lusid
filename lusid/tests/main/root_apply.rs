@@ -15,7 +15,7 @@ use lusid_system::Hostname;
 
 use crate::harness::{
     MACHINE, PLAN_NAME, Run, ScratchProject, ScratchRoot, ending, events,
-    program_then_command_plan, wait_for, within_budget,
+    program_then_command_plan, the_holder_s_stderr, wait_for, within_budget,
 };
 
 /// The file the plan of [`file_plan`] makes, as a path inside the root.
@@ -605,7 +605,8 @@ fn a_file_of_one_machine_is_not_taken_out_through_a_mount_the_run_made_which_lea
 }
 
 #[test]
-fn the_files_of_one_machine_the_run_made_are_left_where_it_left_a_mount_on_the_holder_s_own_proc() {
+fn what_lusid_made_and_the_files_of_one_machine_the_run_made_are_left_where_it_left_a_mount_on_the_holder_s_own_proc()
+ {
     let root = ScratchRoot::new();
     let project = ScratchProject::new();
     // The `/proc` of the space's first process is outside the root, and
@@ -613,6 +614,103 @@ fn the_files_of_one_machine_the_run_made_are_left_where_it_left_a_mount_on_the_h
     // can hide a process the run left from the holder's look for one, so
     // any mount there is compared. `mount` would otherwise resolve
     // the place to the root's own `/proc/1`.
+    project.write_plan(&plan_that_makes_the_three_files().replace(
+        "(sleep 100000 > /dev/null 2>&1 &)",
+        "mkdir /tmp/empty && mount --no-canonicalize --bind /tmp/empty /proc/1/root/proc/1",
+    ));
+
+    let run = apply_into(&project, &root);
+
+    // The holder reaches the `policy-rc.d` it made through that `/proc`
+    // too, so it leaves that file as well.
+    assert_eq!(run.code, Some(0), "{run}");
+    assert!(
+        run.stderr.contains(
+            "one may be there still: /usr/sbin/policy-rc.d /etc/machine-id \
+             /var/lib/systemd/random-seed /var/lib/systemd/credential.secret"
+        ),
+        "{run}"
+    );
+    for file in ["/usr/sbin/policy-rc.d"].into_iter().chain(OF_ONE_MACHINE) {
+        assert!(root.at(file).exists(), "{file} is gone: {run}");
+    }
+}
+
+#[test]
+fn what_lusid_made_is_left_and_no_file_of_this_machine_s_is_taken_out_where_the_run_covered_the_holder_s_own_proc()
+ {
+    let root = ScratchRoot::new();
+    // A root with no resolver file: lusid makes one to bind over, as it
+    // makes a `policy-rc.d`, and holds the directory of each open.
+    fs::remove_file(root.at("etc/resolv.conf")).unwrap();
+    let project = ScratchProject::new();
+    // A directory of the test's machine, with a file of each name lusid
+    // takes out of a directory it holds open.
+    let on_this_machine = project.target();
+    fs::create_dir(&on_this_machine).unwrap();
+    for name in ["policy-rc.d", "resolv.conf"] {
+        fs::write(on_this_machine.join(name), "this machine's\n").unwrap();
+    }
+    // The script makes a `/proc` of its own and binds it over the holder's,
+    // reached through the root of the space's first process. There `self`
+    // leads to a process whose descriptors 3 and 4, where the holder holds
+    // those directories, lead to the directory of the test's machine, and
+    // whose mounts are the holder's as the script found them. No process
+    // shows there, so a look for one finds none.
+    let fake = "/tmp/proc";
+    let script = [
+        format!("mkdir -p {fake}/me/fd"),
+        format!("ln -s me {fake}/self"),
+        format!("ln -s {} {fake}/me/fd/3", on_this_machine.display()),
+        format!("ln -s {} {fake}/me/fd/4", on_this_machine.display()),
+        format!("cat /proc/1/mountinfo > {fake}/me/mountinfo"),
+        format!("mount --no-canonicalize --bind {fake} /proc/1/root/proc"),
+    ]
+    .join(" && ");
+    project.write_plan(
+        &plan_that_makes_the_three_files().replace("(sleep 100000 > /dev/null 2>&1 &)", &script),
+    );
+
+    let run = apply_into(&project, &root);
+
+    assert_eq!(run.code, Some(0), "{run}");
+    for name in ["policy-rc.d", "resolv.conf"] {
+        assert_eq!(
+            fs::read_to_string(on_this_machine.join(name)).unwrap_or_default(),
+            "this machine's\n",
+            "{name}: {run}"
+        );
+    }
+    assert!(
+        run.stderr.contains(
+            "one may be there still: /usr/sbin/policy-rc.d /etc/resolv.conf /etc/machine-id \
+             /var/lib/systemd/random-seed /var/lib/systemd/credential.secret"
+        ),
+        "{run}"
+    );
+    for file in ["/usr/sbin/policy-rc.d", "/etc/resolv.conf"]
+        .into_iter()
+        .chain(OF_ONE_MACHINE)
+    {
+        assert!(root.at(file).exists(), "{file} is gone: {run}");
+    }
+}
+
+#[test]
+fn a_policy_rc_d_and_a_resolver_file_the_root_held_are_as_they_were_and_not_named_where_the_run_left_a_mount_on_the_holder_s_own_proc()
+ {
+    let root = ScratchRoot::new();
+    // A root with a file of its own at each place lusid binds over, so it
+    // makes none there.
+    fs::remove_file(root.at("etc/resolv.conf")).unwrap();
+    let own = [
+        ("/usr/sbin/policy-rc.d", "#!/bin/sh\nexit 0\n"),
+        ("/etc/resolv.conf", "nameserver 192.0.2.1\n"),
+    ];
+    for (file, text) in own {
+        fs::write(root.at(file), text).unwrap();
+    }
+    let project = ScratchProject::new();
     project.write_plan(&plan_that_makes_the_three_files().replace(
         "(sleep 100000 > /dev/null 2>&1 &)",
         "mkdir /tmp/empty && mount --no-canonicalize --bind /tmp/empty /proc/1/root/proc/1",
@@ -628,8 +726,8 @@ fn the_files_of_one_machine_the_run_made_are_left_where_it_left_a_mount_on_the_h
         ),
         "{run}"
     );
-    for file in OF_ONE_MACHINE {
-        assert!(root.at(file).exists(), "{file} is gone: {run}");
+    for (file, text) in own {
+        assert_eq!(fs::read_to_string(root.at(file)).unwrap(), text, "{run}");
     }
 }
 
@@ -871,10 +969,9 @@ fn a_lusid_that_a_signal_ends_ends_its_run_in_a_root_and_takes_out_what_it_made_
         let (started, ended) = (root.fifo("started"), root.fifo("ended"));
         let project = ScratchProject::new();
         // An operation that says it has started, and then leaves a process
-        // that no signal of a terminal ends, with a FIFO open to write: the
-        // FIFO reads to its end once the run's process space is gone. The
-        // process opens the FIFO only once it ignores those signals, so the
-        // open the test waits on below says no signal the test sends can end it.
+        // that no signal of a terminal ends. The process opens a FIFO only
+        // once it ignores those signals, so the open the test waits on
+        // below says no signal the test sends can end it.
         project.write_plan(&observing_plan().replace(
             "(sleep 100000 > /dev/null 2>&1 &)",
             "echo started > /started && (trap '' HUP INT; exec sleep 100000 > /ended)",
@@ -886,9 +983,10 @@ fn a_lusid_that_a_signal_ends_ends_its_run_in_a_root_and_takes_out_what_it_made_
         // The root has no `policy-rc.d` of its own, so lusid made a file
         // to bind its own over.
         assert!(root.at("usr/sbin/policy-rc.d").exists(), "{signal}");
-        let ended = within_budget("the process the operation leaves", move || {
+        within_budget("the process the operation leaves", move || {
             fs::File::open(ended).expect("open the FIFO")
         });
+        let holder_said = the_holder_s_stderr(&lusid);
 
         // As a terminal sends it: to the whole group `lusid` leads.
         let group = format!("-{}", lusid.id());
@@ -900,14 +998,19 @@ fn a_lusid_that_a_signal_ends_ends_its_run_in_a_root_and_takes_out_what_it_made_
         let run = wait_for(lusid);
         assert_ne!(run.code, Some(0), "{signal}: {run}");
 
-        // What holds the run's spaces ends after `lusid`. It takes out
-        // what it made, and its end is the end of every process inside.
-        within_budget("the run's process space to end", move || {
+        // What holds the run's spaces ends after `lusid`, once it has ended
+        // every process inside and taken out what it made.
+        let said = within_budget("the holder to end", move || {
             use std::io::Read;
 
-            let mut ended = ended;
-            ended.read_to_end(&mut Vec::new()).expect("read the FIFO")
+            let mut said = String::new();
+            let mut holder_said = holder_said;
+            holder_said
+                .read_to_string(&mut said)
+                .expect("read the holder's stderr");
+            said
         });
+        assert!(!said.contains("may be there still"), "{signal}: {said}");
         assert!(!root.at("usr/sbin/policy-rc.d").exists(), "{signal}");
         let left: Vec<String> = root
             .changed_since(&before)

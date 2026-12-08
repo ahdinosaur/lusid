@@ -1180,6 +1180,36 @@ pub fn wait_for(lusid: std::process::Child) -> Run {
     }
 }
 
+/// The stderr of the holder of the run in a root that `lusid` started and
+/// that is entered, opened to read: a read to its end returns once the
+/// holder has gone, whatever ended `lusid`, with no wait on a clock. The
+/// holder is the one child of the `unshare` that `lusid` started.
+pub fn the_holder_s_stderr(lusid: &std::process::Child) -> fs::File {
+    let children = |pid: u32| -> Vec<u32> {
+        let tasks = fs::read_dir(format!("/proc/{pid}/task")).expect("list a process's threads");
+        tasks
+            .flatten()
+            .filter_map(|task| fs::read_to_string(task.path().join("children")).ok())
+            .flat_map(|list| {
+                list.split_whitespace()
+                    .flat_map(str::parse)
+                    .collect::<Vec<u32>>()
+            })
+            .collect()
+    };
+    let is_unshare = |pid: &u32| {
+        fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|comm| comm == "unshare\n")
+    };
+    let unshare = children(lusid.id())
+        .into_iter()
+        .find(is_unshare)
+        .expect("lusid started unshare");
+    let [holder] = children(unshare)[..] else {
+        panic!("unshare started one holder");
+    };
+    fs::File::open(format!("/proc/{holder}/fd/2")).expect("open the holder's stderr")
+}
+
 /// Whether a program written into `dir` with mode `0755` can be run.
 ///
 /// One `sh` writes the program and runs it, so no other process holds it

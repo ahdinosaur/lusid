@@ -441,21 +441,25 @@ const ENTERED: &str = "entered";
 /// `leave` runs after the plan's operations ran as root in the root, so
 /// it follows no link of the root: it holds open, from before the worker
 /// starts, the directory of each file it bound over, and reaches it
-/// through a `/proc` of its own that is mounted outside the root. A file
-/// the run made is in a directory the run may have made too, which
-/// nothing could hold open: it is taken out only where no directory on
-/// the way to it is a link, and the mounts on the way to any of the
-/// three, and on and under the holder's own `/proc`, are as they were
-/// before the worker started (`proc_pid_mountinfo(5)`): a link and a mount
-/// may each lead out of the root, and one on that `/proc` may hide a
-/// process. No other mount is compared, since none changes where
-/// those paths lead, and this machine may take one of its own out of the
-/// space while the run goes on, as a Docker container's overlay mount
-/// can (`mount_namespaces(7)`). So that no process the run left
-/// can make one between that look and the removal, `leave` ends every other process of the space ahead of it,
-/// which its first process can (`kill(2)`, of the pid -1), and waits
-/// until its own `/proc` shows none that runs. Where the holder cannot take a file
-/// out, it says which place may hold one still, and ends as failed.
+/// through a `/proc` of its own that is mounted outside the root. The run
+/// reaches that `/proc` too, through the root of the space's first
+/// process, and may mount over it or over a place in it, which would
+/// steer the holder's descriptors and hide a process. So the holder first
+/// ends every other process of the space, which its first process can
+/// (`kill(2)`, of the pid -1), and waits until its own `/proc` shows none
+/// that runs. Then it trusts that `/proc` only where it is the one the
+/// holder mounted, by device and inode, before and after that wait, and
+/// the mounts on and under it are as they were before the worker started
+/// (`proc_pid_mountinfo(5)`). A file the run made is in a directory the
+/// run may have made too, which nothing could hold open: it is taken out
+/// only where, further, no directory on the way to it is a link and the
+/// mounts on the way to any of the three are as they were, since a link
+/// and a mount may each lead out of the root. No other mount is compared,
+/// since none changes where those paths lead, and this machine may take
+/// one of its own out of the space while the run goes on, as a Docker
+/// container's overlay mount can (`mount_namespaces(7)`). Where the holder
+/// cannot take a file out, it says which place may hold one still, and
+/// ends as failed.
 const HOLDER: &str = r#"set -eu
 trap '' HUP INT TERM
 root=$1
@@ -463,13 +467,12 @@ resolver=$2
 policy=$3
 state=$4
 brought=$root/run/lusid
-held_policy=
-held_resolver=
 made_policy=
 made_resolver=
-not_alone=
+untrusted=
 own_proc=
-mounts=
+proc_mounts=
+way_mounts=
 
 # Whether no directory on the way to $1, a path inside the root, is a
 # link: one may lead out of the root.
@@ -538,33 +541,46 @@ for file in $of_one_machine; do
   done
 done
 
-# The space's mounts on a place of $ways, and on and under the holder's
-# own /proc, which `alone` reads: a line of mountinfo each,
-# whose fifth field is its place (`proc_pid_mountinfo(5)`).
-on_the_way() {
+# The space's mounts on and under the holder's own /proc, which `alone` and
+# `take_out` read, where $1 is `proc`, or on a place of $ways, where it is
+# `ways`: a line of mountinfo each, whose fifth field is its place
+# (`proc_pid_mountinfo(5)`).
+mounts_on() {
   while IFS= read -r line; do
     point=${line#* * * * }
     point=${point%% *}
-    case $point in
-      /proc | /proc/*) printf '%s\n' "$line" ;;
-      *)
+    case $1 in
+      proc)
+        case $point in
+          /proc | /proc/*) printf '%s\n' "$line" ;;
+        esac
+        ;;
+      ways)
         case $ways in
           *"$nl$point$nl"*) printf '%s\n' "$line" ;;
         esac
         ;;
+      *) return 1 ;;
     esac
   done </proc/self/mountinfo
 }
 
-# Take lusid's own out of the directory held open as descriptor $1: the
-# bind over the file $2 there, and the file where $3 says it was made. The
-# directory is reached by the descriptor, through the holder's own /proc,
-# and never by a path of the root, which a run may have changed.
+# Whether /proc is still the one the holder mounted, by its device and
+# inode: a file system the run put over it could say anything of the space.
+proc_is_own() {
+  [ "$(stat -c %d:%i /proc 2>/dev/null)" = "$own_proc" ]
+}
+
+# Take the empty file $2 lusid made out of the directory held open as
+# descriptor $1, and the bind over it. The directory is reached by the
+# descriptor, through the holder's own /proc, and never by a path of the
+# root, which a run may have changed. Only once that /proc is trusted
+# (`leave`).
 take_out() {
   (
     cd "/proc/self/fd/$1"
     umount -l "./$2" 2>/dev/null || :
-    [ -z "$3" ] || rm -f "./$2"
+    rm -f "./$2"
   )
 }
 
@@ -592,17 +608,27 @@ alone() {
 
 leave() {
   left=
-  [ -z "$held_policy" ] || take_out 3 "${policy##*/}" "$made_policy" || left=" $policy"
-  [ -z "$held_resolver" ] || take_out 4 "${resolver##*/}" "$made_resolver" || left="$left $resolver"
-  # Nothing ran in a root the holder mounted no /proc for. Else the
-  # files taken out by a path alone, with no other process there.
+  # The holder trusts its own /proc only where no other process of the
+  # space runs, and that /proc and the mounts on and under it are as they
+  # were before the worker started: the run may have put a file system of
+  # its own over it, or a mount over a place in it.
+  if [ -n "$own_proc" ] && [ -n "$made_policy$made_resolver$not_held" ]; then
+    { proc_is_own && alone && proc_is_own && [ "$(mounts_on proc 2>/dev/null)" = "$proc_mounts" ]; } || untrusted=1
+  fi
+  # A bind over a file the root held goes with the space, and leaves the
+  # file as it was.
+  [ -z "$made_policy" ] || { [ -z "$untrusted" ] && take_out 3 "${policy##*/}"; } ||
+    left=" $policy"
+  [ -z "$made_resolver" ] || { [ -z "$untrusted" ] && take_out 4 "${resolver##*/}"; } ||
+    left="$left $resolver"
+  # Nothing ran in a root the holder mounted no /proc for. Else the files
+  # taken out by a path alone: a mount the run left on the way may lead out
+  # of the root, as a link may, so those have to be as they were too.
   if [ -n "$own_proc" ] && [ -n "$not_held" ]; then
-    alone || not_alone=1
-    # A mount the run left may lead out of the root, as a link may: the
-    # mounts on the way have to be as they were before the worker started.
-    [ "$(on_the_way 2>/dev/null)" = "$mounts" ] || not_alone=1
+    moved=
+    [ "$(mounts_on ways 2>/dev/null)" = "$way_mounts" ] || moved=1
     for file in $not_held; do
-      { [ -z "$not_alone" ] && through_no_link "$file" && rm -f "$root/$file" 2>/dev/null; } ||
+      { [ -z "$untrusted$moved" ] && through_no_link "$file" && rm -f "$root/$file" 2>/dev/null; } ||
         left="$left /$file"
     done
   fi
@@ -613,10 +639,11 @@ leave() {
 }
 trap leave EXIT
 
-# The holder's own, outside the root: no process inside the root reaches
-# it by a path of the root.
+# The holder's own, outside the root. A process inside the root reaches
+# it only through the root of the space's first process, and `leave` trusts
+# it only where none has changed it.
 mount -t proc proc /proc
-own_proc=1
+own_proc=$(stat -c %d:%i /proc)
 mount -t tmpfs -o mode=755,nosuid,nodev tmpfs "$root/run"
 mount -t proc proc "$root/proc"
 mount --rbind /sys "$root/sys"
@@ -628,13 +655,13 @@ mkdir "$brought"
 mkdir -m 700 "$brought/cache" "$brought/state" "$brought/state/lusid"
 mount --bind "$state" "$brought/state/lusid"
 
-# The space's mounts on the way, before the worker starts.
-mounts=$(on_the_way)
+# The space's mounts the holder compares, before the worker starts.
+proc_mounts=$(mounts_on proc)
+way_mounts=$(mounts_on ways)
 
 printf '#!/bin/sh\nexit 101\n' >"$brought/policy-rc.d"
 chmod 755 "$brought/policy-rc.d"
 exec 3<"$root${policy%/*}"
-held_policy=1
 if [ ! -e "$root$policy" ]; then
   made_policy=1
   : >"$root$policy"
@@ -649,7 +676,6 @@ case $resolver in
     ;;
   *)
     exec 4<"$root${resolver%/*}"
-    held_resolver=1
     if [ ! -e "$root$resolver" ]; then
       made_resolver=1
       : >"$root$resolver"
