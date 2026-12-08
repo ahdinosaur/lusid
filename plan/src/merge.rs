@@ -367,7 +367,7 @@ mod tests {
     fn command() -> PlanTree<Resource> {
         let resource = Resource::Command(CommandResource {
             status: CommandStatus::Install,
-            is_installed: None,
+            is_installed: "true".into(),
             install: Some("true".into()),
             uninstall: None,
             sudo: false,

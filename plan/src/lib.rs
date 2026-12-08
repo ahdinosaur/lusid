@@ -808,12 +808,14 @@ setup: (params, system) =>
     params:
       status: "install"
       install: "true"
+      is_installed: "true"
 
   - module: "@resource/command"
     id: "reload"
     params:
       status: "install"
       install: "true"
+      is_installed: "true"
 
   - module: "@resource/directory"
     id: "directory"

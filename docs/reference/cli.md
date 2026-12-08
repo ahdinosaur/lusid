@@ -512,7 +512,7 @@ run succeeded: 2 atom(s) would change
 
 ```
 [change set] sha256:2f9a8b69...: 3 of 4 atom(s) would change, 1 unknown, 0 handler(s) would fire
-[unknown] command:check Command::Install(is_installed = Some("/scratch/target/tool"), install = Some("touch /scratch/target/installed"), uninstall = None): cannot be probed until what it requires is applied
+[unknown] command:check Command::Install(is_installed = "/scratch/target/tool", install = Some("touch /scratch/target/installed"), uninstall = None): cannot be probed until what it requires is applied
 run succeeded: 3 atom(s) would change, 1 unknown
 ```
 

@@ -21,6 +21,7 @@ setup: (params, system) =>
     params:
       status: "install"
       install: "true"
+      is_installed: "true"
 "#;
 
 /// Write the project's plan, and hand it `extra` in `lusid.toml`, the param

@@ -138,7 +138,7 @@ What each type's probe does where what it rests on is not there:
 | `apt` | Runs `dpkg-query`. A package that is not installed is an answer. | `dpkg-query` is not on the machine. |
 | `apt-repo` | Reads the sources file and the key file. A file that is not there is an answer. | Never. |
 | `aur`, `pacman` | Runs `pacman`. A package that is not installed is an answer. | `pacman` is not on the machine. |
-| `command` | Runs `is_installed`. A non-zero exit is an answer: not installed. With no `is_installed` it runs nothing. Under `sudo: true` it runs under `sudo`, and a `sudo` that ran nothing fails the probe. | The program `is_installed` names is not on the machine, or `sudo` under `sudo: true`. |
+| `command` | Runs `is_installed`. A non-zero exit is an answer: not installed. Under `sudo: true` it runs under `sudo`, and a `sudo` that ran nothing fails the probe. | The program `is_installed` names is not on the machine, or `sudo` under `sudo: true`. |
 | `directory`, `file`, `secret` | Reads the file system. A path that is not there is an answer, for the thing and for its mode and its owners. Under `sudo: true` each read runs under `sudo`. | Under `sudo: true`, `sudo` is not on the machine. Otherwise never. |
 | `flatpak` | Runs `flatpak`. An application that is not installed is an answer. | `flatpak` is not on the machine. |
 | `flatpak-remote` | Runs `flatpak`. An installation that is not set up is an answer: the remote is absent. | `flatpak` is not on the machine. |
@@ -300,11 +300,11 @@ Run a shell command idempotently - gated by an `is_installed` probe.
 | --- | --- | --- | --- |
 | `status` | `"install"` or `"uninstall"` | yes | Discriminator. |
 | `install` | string | when `status = "install"` | Shell command to run when not installed. |
-| `is_installed` | string | optional | Command, run with no shell; non-zero exit means "not installed, run `install`". |
+| `is_installed` | string | yes | Command, run with no shell; exit 0 means installed, and any other exit not installed. Never blank. |
 | `uninstall` | string | when `status = "uninstall"` | Shell command to run when installed. |
 | `sudo` | boolean | optional | Default `false`. `true` runs `is_installed`, `install` and `uninstall` under `sudo -n`, each through `sh`. For `is_installed` see [Probes a preview cannot make yet](#probes-a-preview-cannot-make-yet): a name the shell has built in, such as `test`, is then the shell's. |
 
-Without `is_installed`, the `install` command runs on every apply - use it only for genuinely idempotent operations.
+An item with no `is_installed`, or a blank one, is refused as a plan error at the item, before anything is probed: lusid knows whether the thing is installed only by that command, and runs neither `install` nor `uninstall` on a guess. For an `install` that runs on every apply, say so with `is_installed: "false"`, and for an `uninstall` that does, with `is_installed: "true"`. Such an item changes on every apply, so a preview of its plan never answers that nothing would change.
 
 `is_installed` is the item's probe, so lusid runs it whenever it probes the item: in an apply, and in a preview, which changes nothing else. Write one that only reads.
 

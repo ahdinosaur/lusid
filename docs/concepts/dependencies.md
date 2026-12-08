@@ -221,7 +221,7 @@ Where they agree, the thing is one atom, in one epoch. It keeps the order of eve
 
 - module: "@resource/command"
   id: "seed"
-  params: { status: "install", install: "seed /srv/data" }
+  params: { status: "install", install: "seed /srv/data", is_installed: "test -f /srv/data/seeded" }
   requires: ["data"]           # waits on /srv/data
 ```
 

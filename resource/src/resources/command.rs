@@ -8,8 +8,10 @@ use lusid_operation::{
     Operation,
     operations::command::{CommandExecutor, CommandOperation},
 };
-use lusid_params::{DeclaredParams, Kind, Param, ParseError, Shape, StructFields};
-use rimu::Spanned;
+use lusid_params::{
+    DeclaredParams, Kind, Param, ParseError, QuotedValue, Shape, StructFields, parse_string,
+};
+use rimu::{Spanned, Value};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -18,7 +20,9 @@ use crate::{AtomKey, ChangeKind, Offline, ResourceChangeTrait, ResourceType};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum CommandParams {
     Install {
-        is_installed: Option<String>,
+        /// The probe, and so never blank: the parser refuses a plan that
+        /// gives none.
+        is_installed: String,
         install: String,
         uninstall: Option<String>,
         /// When set, both the `is_installed` probe and the `install` /
@@ -39,7 +43,7 @@ pub enum CommandParams {
         sudo: bool,
     },
     Uninstall {
-        is_installed: Option<String>,
+        is_installed: String,
         install: Option<String>,
         uninstall: String,
         /// See [`CommandParams::Install::sudo`].
@@ -54,7 +58,7 @@ impl DeclaredParams for CommandParams {
         const IS_INSTALLED: Param = Param::new(
             "is_installed",
             Kind::String,
-            "A command that exits 0 where the thing is installed, run with no shell. It is the probe, so a preview runs it too: write one that only reads. Left out, neither `install` nor `uninstall` ever runs.",
+            "A command that exits 0 where the thing is installed, run with no shell. It is the probe, so a preview runs it too: write one that only reads. Left out or blank, the plan is refused: for an `install` that runs on every apply write `false`, and for such an `uninstall` write `true`.",
         );
         const INSTALL: Param = Param::new(
             "install",
@@ -76,15 +80,15 @@ impl DeclaredParams for CommandParams {
                 "status",
                 "install",
                 "The thing is installed: `install` runs where `is_installed` fails.",
-                &[INSTALL],
-                &[IS_INSTALLED, UNINSTALL, SUDO],
+                &[INSTALL, IS_INSTALLED],
+                &[UNINSTALL, SUDO],
             ),
             Shape::when(
                 "status",
                 "uninstall",
                 "The thing is not installed: `uninstall` runs where `is_installed` passes.",
-                &[UNINSTALL],
-                &[IS_INSTALLED, INSTALL, SUDO],
+                &[UNINSTALL, IS_INSTALLED],
+                &[INSTALL, SUDO],
             ),
         ]
     };
@@ -93,13 +97,13 @@ impl DeclaredParams for CommandParams {
         let status = fields.take_discriminator("status", &["install", "uninstall"])?;
         Ok(match status {
             "install" => CommandParams::Install {
-                is_installed: fields.optional_string("is_installed")?,
+                is_installed: fields.required("is_installed", parse_is_installed)?,
                 install: fields.required_string("install")?,
                 uninstall: fields.optional_string("uninstall")?,
                 sudo: fields.optional_bool("sudo")?.unwrap_or(false),
             },
             "uninstall" => CommandParams::Uninstall {
-                is_installed: fields.optional_string("is_installed")?,
+                is_installed: fields.required("is_installed", parse_is_installed)?,
                 install: fields.optional_string("install")?,
                 uninstall: fields.required_string("uninstall")?,
                 sudo: fields.optional_bool("sudo")?.unwrap_or(false),
@@ -107,6 +111,27 @@ impl DeclaredParams for CommandParams {
             _ => unreachable!(),
         })
     }
+}
+
+/// The item's probe. A plan that gives none is refused, since an item with
+/// no probe is never known to be as wanted: lusid would have to run its
+/// command on no apply or on every one, and neither is said in the plan. A
+/// blank one is a mistake in the plan's own words, as a param that came to
+/// nothing, and is refused the same.
+fn parse_is_installed(value: Spanned<Value>) -> Result<String, Spanned<ParseError>> {
+    let span = value.span();
+    let is_installed = parse_string(value)?;
+    if is_installed.trim().is_empty() {
+        return Err(Spanned::new(
+            ParseError::InvalidValue {
+                reason: "`is_installed` is blank, and a command item is probed by it: give the \
+                         command that exits 0 where the thing is installed",
+                got: QuotedValue::new(Value::String(is_installed)),
+            },
+            span,
+        ));
+    }
+    Ok(is_installed)
 }
 
 impl Display for CommandParams {
@@ -158,7 +183,7 @@ pub enum CommandStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommandResource {
     pub status: CommandStatus,
-    pub is_installed: Option<String>,
+    pub is_installed: String,
     pub install: Option<String>,
     pub uninstall: Option<String>,
     /// See [`CommandParams::Install::sudo`]. Propagated into the probe
@@ -198,10 +223,6 @@ impl Display for CommandResource {
 pub enum CommandState {
     Installed,
     NotInstalled,
-    /// The item has no `is_installed`, so nothing was run to find out. It
-    /// is a state the probe read, and not the unknown of a change set,
-    /// which is an atom whose probe could not be made.
-    Unchecked,
 }
 
 impl Display for CommandState {
@@ -209,7 +230,6 @@ impl Display for CommandState {
         match self {
             CommandState::NotInstalled => write!(f, "Command::NotInstalled"),
             CommandState::Installed => write!(f, "Command::Installed"),
-            CommandState::Unchecked => write!(f, "Command::Unchecked"),
         }
     }
 }
@@ -326,16 +346,8 @@ impl ResourceType for Command {
         _ctx: &mut Context,
         resource: &Self::Resource,
     ) -> Result<Self::State, Self::StateError> {
-        let Some(ref is_installed) = resource.is_installed else {
-            return Ok(CommandState::Unchecked);
-        };
-
-        if is_installed.trim().is_empty() {
-            return Ok(CommandState::Unchecked);
-        };
-
-        let mut cmd =
-            RunCommand::from_str(is_installed).map_err(CommandStateError::ParseCommand)?;
+        let mut cmd = RunCommand::from_str(&resource.is_installed)
+            .map_err(CommandStateError::ParseCommand)?;
         // Under `sudo` a non-zero exit is an answer only where `is_installed`
         // ran: a `sudo` that ran nothing exits non-zero too.
         let installed = if resource.sudo {
@@ -367,7 +379,6 @@ impl ResourceType for Command {
                 .uninstall
                 .clone()
                 .map(|command| CommandChange::Uninstall { command, sudo }),
-            (_, CommandState::Unchecked) => None,
         }
     }
 
@@ -396,7 +407,7 @@ mod tests {
     fn change_propagates_sudo_into_command_change() {
         let resource = CommandResource {
             status: CommandStatus::Install,
-            is_installed: Some("test -f /etc/foo".into()),
+            is_installed: "test -f /etc/foo".into(),
             install: Some("touch /etc/foo".into()),
             uninstall: None,
             sudo: true,
@@ -430,13 +441,11 @@ mod tests {
         }
     }
 
-    /// `serde(default)` on `sudo` lets older apply-stdio payloads (pre-sudo
-    /// wire) round-trip through the new types as `sudo: false`. Pins the
-    /// back-compat contract for `CommandResource` and `CommandChange`; the
-    /// contract is the same on every other variant by construction.
+    /// `serde(default)` on `sudo` reads a payload that holds no `sudo` as
+    /// `sudo: false`, for `CommandResource` and `CommandChange`.
     #[test]
     fn command_resource_back_compat_deserializes_missing_sudo_to_false() {
-        let json = r#"{"status":"Install","is_installed":null,"install":"touch /tmp/foo","uninstall":null}"#;
+        let json = r#"{"status":"Install","is_installed":"test -f /tmp/foo","install":"touch /tmp/foo","uninstall":null}"#;
         let resource: CommandResource = serde_json::from_str(json).expect("parse old payload");
         assert!(!resource.sudo);
     }
@@ -463,13 +472,13 @@ mod key_tests {
     #[test]
     fn a_command_atom_s_key_is_its_item_s_path() {
         let install = CommandParams::Install {
-            is_installed: Some("test -f /etc/foo".into()),
+            is_installed: "test -f /etc/foo".into(),
             install: "touch /etc/foo".into(),
             uninstall: None,
             sudo: true,
         };
         let uninstall = CommandParams::Uninstall {
-            is_installed: None,
+            is_installed: "test -f /etc/bar".into(),
             install: None,
             uninstall: "rm /etc/bar".into(),
             sudo: false,
@@ -484,7 +493,7 @@ mod key_tests {
     fn two_command_atoms_of_one_path_agree_on_the_same_commands_run_the_same_way() {
         let install = |install: &str, sudo| {
             ResourceParams::Command(CommandParams::Install {
-                is_installed: Some("test -f /etc/foo".into()),
+                is_installed: "test -f /etc/foo".into(),
                 install: install.into(),
                 uninstall: None,
                 sudo,
@@ -522,7 +531,7 @@ mod unknown_tests {
         let dir = tempfile::tempdir().expect("a temp dir");
         let resource = CommandResource {
             status: CommandStatus::Install,
-            is_installed: Some(dir.path().join("tool").display().to_string()),
+            is_installed: dir.path().join("tool").display().to_string(),
             install: Some("true".into()),
             uninstall: None,
             sudo: false,
@@ -542,7 +551,7 @@ mod unknown_tests {
     async fn the_probe_of_a_command_whose_is_installed_does_not_parse_has_failed() {
         let resource = CommandResource {
             status: CommandStatus::Install,
-            is_installed: Some("sh -c 'unclosed".into()),
+            is_installed: "sh -c 'unclosed".into(),
             install: Some("true".into()),
             uninstall: None,
             sudo: false,
@@ -559,7 +568,7 @@ mod unknown_tests {
     #[test]
     fn a_command_atom_applies_offline_as_on_a_live_machine() {
         let params = CommandParams::Install {
-            is_installed: None,
+            is_installed: "test -f /etc/foo".into(),
             install: "touch /etc/foo".into(),
             uninstall: None,
             sudo: true,
@@ -567,6 +576,97 @@ mod unknown_tests {
         assert_eq!(
             crate::key::offline_answers::<Command>(params),
             [Offline::AsLive]
+        );
+    }
+}
+
+#[cfg(test)]
+mod params_tests {
+    use indexmap::IndexMap;
+
+    use lusid_params::{ParamsContext, ParseParams};
+
+    use super::*;
+
+    fn params(pairs: &[(&str, &str)]) -> Result<CommandParams, Spanned<ParseError>> {
+        let spanned = |value| Spanned::new(value, rimu::Span::new(rimu::SourceId::empty(), 0, 0));
+        let fields: IndexMap<String, Spanned<Value>> = pairs
+            .iter()
+            .map(|(key, value)| (key.to_string(), spanned(Value::String(value.to_string()))))
+            .collect();
+        CommandParams::parse_params(
+            spanned(Value::Object(fields)),
+            &ParamsContext::new("/project"),
+        )
+    }
+
+    #[test]
+    fn a_command_item_with_no_is_installed_is_refused_for_install_and_for_uninstall() {
+        for status in ["install", "uninstall"] {
+            let error = params(&[("status", status), (status, "touch /etc/foo")])
+                .expect_err("no is_installed");
+            assert!(
+                matches!(error.inner(), ParseError::MissingField { key } if key == "is_installed"),
+                "{status}: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_command_item_whose_is_installed_is_blank_is_refused_for_install_and_for_uninstall() {
+        for status in ["install", "uninstall"] {
+            for blank in ["", "  ", "\t\n"] {
+                let error = params(&[
+                    ("status", status),
+                    (status, "touch /etc/foo"),
+                    ("is_installed", blank),
+                ])
+                .expect_err("a blank is_installed");
+                assert!(
+                    matches!(error.inner(), ParseError::Field { key, error }
+                        if key == "is_installed"
+                            && matches!(error.inner(), ParseError::InvalidValue { .. })),
+                    "{status} {blank:?}: {error:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_command_item_with_an_is_installed_is_taken_for_install_and_for_uninstall() {
+        for status in ["install", "uninstall"] {
+            params(&[
+                ("status", status),
+                (status, "touch /etc/foo"),
+                ("is_installed", "test -f /etc/foo"),
+            ])
+            .expect("an is_installed");
+        }
+    }
+
+    /// Every state the probe can answer says whether the thing is there,
+    /// so each status changes in exactly one of them.
+    #[test]
+    fn a_command_atom_changes_only_where_its_is_installed_answers_against_its_status() {
+        let resource = |status| CommandResource {
+            status,
+            is_installed: "test -f /etc/foo".into(),
+            install: Some("touch /etc/foo".into()),
+            uninstall: Some("rm /etc/foo".into()),
+            sudo: false,
+        };
+        let change =
+            |status, state| Command::change(&resource(status), &state).map(|c| c.to_string());
+        let (install, uninstall) = (CommandStatus::Install, CommandStatus::Uninstall);
+        assert_eq!(change(install.clone(), CommandState::Installed), None);
+        assert_eq!(
+            change(install, CommandState::NotInstalled).as_deref(),
+            Some("Command::Install(touch /etc/foo)")
+        );
+        assert_eq!(change(uninstall.clone(), CommandState::NotInstalled), None);
+        assert_eq!(
+            change(uninstall, CommandState::Installed).as_deref(),
+            Some("Command::Uninstall(rm /etc/foo)")
         );
     }
 }

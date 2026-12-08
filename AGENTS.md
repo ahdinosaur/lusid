@@ -120,7 +120,6 @@ A preview probes an atom before what it requires is applied, so a probe may need
 - `resource/README.md`, "Adding a new resource", says what a type reads its answer from: the error's variants, never a message's text, and a probe that can answer keeps its answer.
 - The type says what the probe met, and the core decides (`Run::is_unknown` in `lusid-apply/src/run.rs`): the atom is unknown only in a preview, and only where something it requires is still to be applied, directly or through other atoms. With nothing still to be applied the probe has failed, and in an apply it always has.
 - An unknown atom has no event of its own: its probe starts, and the change set answers `Unknown` for it, which moves its leaf of the fold to `LeafState::Unknown`.
-- `CommandState::Unchecked` is another thing: the state of a `command` with no `is_installed`, which the probe read.
 - A new resource type gives its `cannot_probe_yet`, with a test for each case in which it says yes, and its row in that page's table.
 
 ### A type says what its atom does offline
