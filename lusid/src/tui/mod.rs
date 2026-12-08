@@ -2910,7 +2910,7 @@ fn status_summary(app: &TuiApp, outcome: Option<&Result<(), TuiError>>) -> (Stri
 
 /// What the screen says of a run whose stream was cut by its session's
 /// close, with no final event: the run is its worker's, and did not fail.
-const SESSION_CLOSED: &str = "session closed: the run goes on unless a signal ended its worker";
+const SESSION_CLOSED: &str = "session closed: the run goes on";
 
 /// Whether `outcome` is a worker whose end was not reported: the session to
 /// its machine closed with no exit status, as a lost connection does. A

@@ -206,14 +206,12 @@ impl Watched {
     }
 
     /// What `lusid` says of this run where the session to its machine
-    /// closed with no exit status of its worker. A lost connection closes
-    /// so, and the run goes on. So does a session whose worker a signal
-    /// ended, which the server reports in a message `lusid-ssh` does not
-    /// read: so the line claims neither.
+    /// closed before the server said how its worker ended. A lost
+    /// connection closes so, and the run goes on.
     pub fn lost(&self) -> LeftRun {
         LeftRun {
             unseen_end: true,
-            ..self.left("the session to its machine closed with no exit status of its worker")
+            ..self.left("the session to its machine closed with no word of how its worker ended")
         }
     }
 }
@@ -278,10 +276,6 @@ impl fmt::Display for LeftRun {
         }
         match process {
             Some(process) => write!(f, ": it goes on with nobody watching, as process {process}")?,
-            None if *unseen_end => write!(
-                f,
-                ": it goes on with nobody watching, unless a signal ended its worker"
-            )?,
             None => write!(f, ": it goes on with nobody watching")?,
         }
         match run {
@@ -751,14 +745,13 @@ mod tests {
             )
         );
 
-        // A session that closed with no word of the worker's end: the line
-        // claims neither that the run goes on nor that it has ended.
+        // A session that closed with no word of the worker's end.
         assert_eq!(
             remote.lost().to_string(),
             format!(
                 "left the run {RUN} of web in flight (the session to its machine closed with no \
-                 exit status of its worker): it goes on with nobody watching, unless a signal \
-                 ended its worker. `lusid runs web {RUN}` follows it, or says that it did not end."
+                 word of how its worker ended): it goes on with nobody watching. `lusid runs web \
+                 {RUN}` follows it, or says that it did not end."
             )
         );
     }

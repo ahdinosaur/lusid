@@ -27,7 +27,7 @@ mod terminal;
 pub use crate::command::{SshCommandError, SshCommandHandle};
 pub use crate::connect::{SshConnectError, SshConnectOptions, SshConnectRetry};
 pub use crate::keypair::{SshKeypair, SshKeypairError, load_private_key};
-pub use crate::session::HostKeyVerification;
+pub use crate::session::{ChannelExit, HostKeyVerification};
 pub use crate::sync::{SshSyncError, SshVolume};
 pub use crate::terminal::SshTerminalError;
 

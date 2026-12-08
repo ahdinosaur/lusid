@@ -4,7 +4,7 @@ use tokio::io::AsyncWrite;
 use tracing::info;
 
 use crate::SshError;
-use crate::session::{AsyncChannel, AsyncSession, HostKeyHandler};
+use crate::session::{AsyncChannel, AsyncSession, ChannelExit, HostKeyHandler};
 use crate::stream::ReadStream;
 
 /// Command execution specific errors.
@@ -34,9 +34,10 @@ impl SshChannelHandle {
         self.channel.stdin()
     }
 
-    /// Promise that resolves to the remote exit code when received.
-    pub fn exit_code(&self) -> &Promise<u32> {
-        self.channel.recv_exit_status()
+    /// Promise that resolves to how the remote command ended, when the
+    /// server says so.
+    pub fn exit(&self) -> &Promise<ChannelExit> {
+        self.channel.recv_exit()
     }
 
     /// Promise that resolves when EOF is received for stdout/stderr.
@@ -49,11 +50,12 @@ impl SshChannelHandle {
         self.channel.recv_success_failure()
     }
 
-    /// Close the channel cleanly and wait for it to be closed, returning exit
-    /// code if received.
+    /// Close the channel cleanly and wait for it to be closed, returning how
+    /// the command ended: its exit status, the signal that ended it, or
+    /// `None` where the channel closed before the server said either.
     #[tracing::instrument(skip(self))]
-    pub async fn wait(&mut self) -> Result<Option<u32>, SshError> {
-        let exit_code = self.exit_code().wait().await.copied();
+    pub async fn wait(&mut self) -> Result<Option<ChannelExit>, SshError> {
+        let exit = self.exit().wait().await.cloned();
 
         if !self.channel.is_closed() {
             self.channel
@@ -64,9 +66,9 @@ impl SshChannelHandle {
             self.channel.wait_close().await;
         }
 
-        info!(exit_code = exit_code, "Remote command completed");
+        info!(?exit, "Remote command completed");
 
-        Ok(exit_code)
+        Ok(exit)
     }
 }
 
@@ -74,8 +76,8 @@ impl SshChannelHandle {
 ///
 /// - stdout/stderr are AsyncBufRead (and AsyncRead) via ReadStream.
 /// - stdin is available via stdin().
-/// - exit code and other events exposed as Promises.
-/// - call wait() to await completion and get the exit code.
+/// - the command's exit and other events exposed as Promises.
+/// - call wait() to await completion and get how the command ended.
 pub struct SshCommandHandle {
     pub stdout: ReadStream,
     pub stderr: ReadStream,

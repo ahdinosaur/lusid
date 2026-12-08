@@ -27,7 +27,7 @@ use lusid_apply_stdio::{ChangeSet, RunName};
 use lusid_cmd::Command;
 use lusid_machine::Machine;
 use lusid_plan::{PlanId, SelectionName};
-use lusid_ssh::{Ssh, SshVolume};
+use lusid_ssh::{ChannelExit, Ssh, SshVolume};
 use lusid_system::{Hostname, System, User};
 
 use crate::config::ConfigError;
@@ -786,7 +786,7 @@ impl Session for Ssh {
         let stderr_fut = handle.stderr.read_to_string(&mut stderr);
         tokio::try_join!(stdout_fut, stderr_fut).map_err(AppError::ReadSshOutput)?;
         let exit = handle.channel.wait().await?;
-        Ok((exit, stdout, stderr))
+        Ok((exit.as_ref().and_then(ChannelExit::status), stdout, stderr))
     }
 
     async fn put(&mut self, volume: SshVolume) -> Result<(), AppError> {
@@ -805,7 +805,7 @@ impl Session for Ssh {
             stdin,
             stdout: Box::pin(handle.stdout),
             stderr: Box::pin(handle.stderr),
-            ended: Box::pin(async move { Ok(WorkerEnd::Channel(channel.wait().await?)) }),
+            ended: Box::pin(async move { Ok(WorkerEnd::from(channel.wait().await?)) }),
             process: None,
         })
     }
@@ -980,7 +980,7 @@ pub(crate) mod stand_in {
         async fn start(&mut self, command: &WorkerCommand) -> Result<Worker, AppError> {
             self.steps.push(format!("start {}", command.shell_line()));
             let steps = self.steps.clone();
-            let end = self.end;
+            let end = self.end.clone();
             let stream = Cursor::new(self.stream.clone().into_bytes());
             // A sender that is dropped ends each wait on it.
             let mut let_go = self.in_flight_until.clone();

@@ -1780,11 +1780,14 @@ fn left_following(ended: Result<(), AppError>, followed: &Watched) -> Result<(),
             gone.to_string()
         }
         Err(AppError::Tui(TuiError::Worker(WorkerFailure::NoStatus))) => {
-            "the session to its machine closed with no exit status of the worker that read it"
+            "the session to its machine closed with no word of how the worker that read it ended"
                 .to_owned()
         }
         Err(AppError::Tui(TuiError::Worker(WorkerFailure::Signaled { signal }))) => {
             format!("the worker that read it was ended by signal {signal}")
+        }
+        Err(AppError::Tui(TuiError::Worker(WorkerFailure::SignaledUnknown { name }))) => {
+            format!("the worker that read it was ended by a signal its server names {name:?}")
         }
         _ => return ended,
     };
@@ -1965,9 +1968,10 @@ async fn remove_change_set(path: &Path) {
 
 /// `worker`, with its end told to `watched` once it is seen.
 ///
-/// A channel that closed with no exit status says nothing of the worker:
-/// the session was lost, and a run that carries on goes on. So that end is
-/// not the worker's, and `lusid` then leaves a run in flight.
+/// A channel that closed with neither an exit status nor a signal says
+/// nothing of the worker: the session was lost, and a run that carries on
+/// goes on. So that end is not the worker's, and `lusid` then leaves a run
+/// in flight.
 fn seen_to_end(worker: Worker, watched: Arc<Watched>) -> Worker {
     Worker {
         ended: Box::pin(async move {
@@ -2144,6 +2148,7 @@ impl RunStage {
         let _ = stdin.shutdown().await;
         let exit = match ended.await {
             Ok(WorkerEnd::Channel(exit)) => exit,
+            Ok(WorkerEnd::ChannelSignal(_)) => None,
             Ok(WorkerEnd::Status(status)) => {
                 status.code().and_then(|code| u32::try_from(code).ok())
             }
@@ -3853,7 +3858,7 @@ mod tests {
             ),
         ];
         for label in ["apply web --dev", "apply web"] {
-            for (exit, expected) in cases {
+            for (exit, expected) in cases.clone() {
                 let result = run_over(label, clean_session(exit), PLAIN).await;
                 let failed = result.err().map(|error| {
                     let exit_code = error.exit_code();
@@ -3866,6 +3871,61 @@ mod tests {
                 });
                 assert_eq!(failed, expected, "{label}, a worker that ends by {exit:?}");
             }
+        }
+    }
+
+    /// What a run by each of the two ways comes to, where its worker
+    /// writes a whole stream and its SSH server then reports that the
+    /// signal named `name` ended it: the worker's failure, and the code
+    /// `lusid` exits with for it.
+    async fn ended_by_the_signal_named(name: &str) -> [(WorkerFailure, i32); 2] {
+        let mut ends = Vec::new();
+        for label in ["apply web --dev", "apply web"] {
+            let end = WorkerEnd::ChannelSignal(name.to_owned());
+            let session = StandIn::new(&clean_stream(), end);
+            let error = run_over(label, session, PLAIN).await.unwrap_err();
+            let exit_code = error.exit_code();
+            match error {
+                AppError::Tui(TuiError::Worker(failure)) => ends.push((failure, exit_code)),
+                other => {
+                    panic!("{label}, a worker ended by the signal {name:?} failed with {other}")
+                }
+            }
+        }
+        ends.try_into().expect("one end for each way")
+    }
+
+    #[tokio::test]
+    async fn a_dev_or_a_remote_worker_a_signal_ended_is_that_failure_and_exits_128_plus_its_number()
+    {
+        for (name, signal) in [("KILL", 9), ("TERM", 15), ("USR2", 12)] {
+            let expected = (WorkerFailure::Signaled { signal }, 128 + signal);
+            assert_eq!(
+                ended_by_the_signal_named(name).await,
+                [expected.clone(), expected],
+                "SIG{name}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dev_or_a_remote_worker_ended_by_a_signal_whose_name_is_not_known_fails_and_exits_1()
+    {
+        // A name that is no signal's, a name with its `SIG`, which no
+        // server sends, and a name of a server's own (RFC 4254, section
+        // 6.10): each is a failure, and none reaches the shell as a 0.
+        for name in ["XCPU", "SIGKILL", "kill", "", "SIG@openssh.com"] {
+            let expected = (
+                WorkerFailure::SignaledUnknown {
+                    name: name.to_owned(),
+                },
+                1,
+            );
+            assert_eq!(
+                ended_by_the_signal_named(name).await,
+                [expected.clone(), expected],
+                "{name:?}"
+            );
         }
     }
 
@@ -5676,7 +5736,7 @@ setup: (params, system) =>
 
     /// What stops a follower's watching, with the record still there to
     /// read, each as the follow's error.
-    fn stops_the_watching() -> [AppError; 5] {
+    fn stops_the_watching() -> [AppError; 6] {
         let broken = || std::io::Error::from(std::io::ErrorKind::BrokenPipe);
         [
             AppError::Tui(TuiError::Left),
@@ -5684,6 +5744,9 @@ setup: (params, system) =>
             AppError::Tui(TuiError::PassStderr(broken())),
             AppError::Tui(TuiError::Worker(WorkerFailure::NoStatus)),
             AppError::Tui(TuiError::Worker(WorkerFailure::Signaled { signal: 2 })),
+            AppError::Tui(TuiError::Worker(WorkerFailure::SignaledUnknown {
+                name: "SIG@openssh.com".to_owned(),
+            })),
         ]
     }
 
@@ -5824,7 +5887,7 @@ setup: (params, system) =>
                 left.to_string(),
                 format!(
                     "stopped following the run {run} of {machine} (the session to its machine \
-                     closed with no exit status of the worker that read it): how the run ended \
+                     closed with no word of how the worker that read it ended): how the run ended \
                      was not read here. `lusid runs {machine} {run}` follows it.",
                     run = run_name()
                 )
@@ -6443,8 +6506,8 @@ setup: (params, system) =>
         );
         let remote = remote_as("root");
         for dev in [false, true] {
-            let ended_by = async |stream: &str, exit: Option<u32>| {
-                let session = StandIn::new(stream, WorkerEnd::Channel(exit));
+            let ended_as = async |stream: &str, end: WorkerEnd| {
+                let session = StandIn::new(stream, end);
                 if dev {
                     let way = dev_way(session, job(), None);
                     let watched = way.watched.clone();
@@ -6458,6 +6521,10 @@ setup: (params, system) =>
                 }
             };
 
+            let ended_by = async |stream: &str, exit: Option<u32>| {
+                ended_as(stream, WorkerEnd::Channel(exit)).await
+            };
+
             let left = ended_by(&cut, None).await.unwrap_err();
             assert_eq!(left.exit_code(), 6, "dev {dev}: {left:?}");
             let machine = if dev { "web --dev" } else { "web" };
@@ -6465,9 +6532,9 @@ setup: (params, system) =>
                 left.to_string(),
                 format!(
                     "left the run {named} of {machine} in flight (the session to its machine \
-                     closed with no exit status of its worker): it goes on with nobody \
-                     watching, unless a signal ended its worker. `lusid runs {machine} {named}` \
-                     follows it, or says that it did not end."
+                     closed with no word of how its worker ended): it goes on with nobody \
+                     watching. `lusid runs {machine} {named}` follows it, or says that it did \
+                     not end."
                 )
             );
 
@@ -6476,6 +6543,19 @@ setup: (params, system) =>
             let failed = ended_by(&cut, Some(2)).await.unwrap_err();
             assert_eq!(failed.exit_code(), 2, "dev {dev}: {failed:?}");
             assert!(ended_by(&clean_stream(), Some(0)).await.is_ok());
+
+            // So is a signal the server reported: the worker has ended, and
+            // no run goes on.
+            let killed = WorkerEnd::ChannelSignal("KILL".to_owned());
+            let failed = ended_as(&cut, killed).await.unwrap_err();
+            assert!(
+                matches!(
+                    failed,
+                    AppError::Tui(TuiError::Worker(WorkerFailure::Signaled { signal: 9 }))
+                ),
+                "dev {dev}: {failed:?}"
+            );
+            assert_eq!(failed.exit_code(), 128 + 9, "dev {dev}: {failed:?}");
         }
     }
 

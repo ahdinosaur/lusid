@@ -16,7 +16,7 @@ use async_promise::Promise;
 use bytes::Bytes;
 use russh::client::{Config, Handle, Handler, Msg, connect};
 use russh::keys::{PrivateKey, PrivateKeyWithHashAlg, ssh_key};
-use russh::{ChannelMsg, ChannelWriteHalf, Error as SshError};
+use russh::{ChannelMsg, ChannelWriteHalf, Error as SshError, Sig};
 use tokio::io::AsyncWrite;
 use tokio::net::ToSocketAddrs;
 use tokio::sync::mpsc;
@@ -194,7 +194,7 @@ impl<H: Handler> DerefMut for AsyncSession<H> {
 }
 
 /// An asynchronous SSH channel with ReadStream stdout/stderr, AsyncWrite stdin,
-/// and event promises for exec success/failure, EOF, and exit status.
+/// and event promises for exec success/failure, EOF, and the command's exit.
 ///
 /// Implements Deref to the underlying ChannelWriteHalf.
 pub struct AsyncChannel {
@@ -202,8 +202,61 @@ pub struct AsyncChannel {
     subscribe_send: mpsc::UnboundedSender<(Option<u32>, mpsc::UnboundedSender<Bytes>)>,
     success_failure: Promise<bool>,
     eof: Promise<()>,
-    exit_status: Promise<u32>,
+    exit: Promise<ChannelExit>,
     reader: JoinHandle<()>,
+}
+
+/// How the command of a channel ended, as its server reports it. A channel
+/// that closes with neither report has none: its connection was lost.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChannelExit {
+    /// The command exited with this status.
+    Status(u32),
+
+    /// A signal ended the command. The server names it with no `SIG`
+    /// before it, as `KILL`, and gives no number (RFC 4254, section 6.10).
+    Signal(String),
+}
+
+impl ChannelExit {
+    /// The exit status, for a command that exited.
+    pub fn status(&self) -> Option<u32> {
+        match self {
+            Self::Status(status) => Some(*status),
+            Self::Signal(_) => None,
+        }
+    }
+}
+
+/// What `msg` says of how the channel's command ended, where it says so:
+/// an `exit-status` or an `exit-signal` message.
+fn channel_exit(msg: &ChannelMsg) -> Option<ChannelExit> {
+    match msg {
+        ChannelMsg::ExitStatus { exit_status } => Some(ChannelExit::Status(*exit_status)),
+        ChannelMsg::ExitSignal { signal_name, .. } => {
+            Some(ChannelExit::Signal(signal_name_of(signal_name).to_owned()))
+        }
+        _ => None,
+    }
+}
+
+/// The name the server sent for `signal`.
+fn signal_name_of(signal: &Sig) -> &str {
+    match signal {
+        Sig::ABRT => "ABRT",
+        Sig::ALRM => "ALRM",
+        Sig::FPE => "FPE",
+        Sig::HUP => "HUP",
+        Sig::ILL => "ILL",
+        Sig::INT => "INT",
+        Sig::KILL => "KILL",
+        Sig::PIPE => "PIPE",
+        Sig::QUIT => "QUIT",
+        Sig::SEGV => "SEGV",
+        Sig::TERM => "TERM",
+        Sig::USR1 => "USR1",
+        Sig::Custom(name) => name,
+    }
 }
 
 impl From<russh::Channel<Msg>> for AsyncChannel {
@@ -211,7 +264,7 @@ impl From<russh::Channel<Msg>> for AsyncChannel {
         let (mut read_half, write_half) = inner.split();
         let (mut resolve_success_failure, success_failure) = async_promise::channel();
         let (mut resolve_eof, eof) = async_promise::channel();
-        let (mut resolve_exit_status, exit_status) = async_promise::channel();
+        let (mut resolve_exit, exit) = async_promise::channel();
         let (subscribe_send, mut subscribe_recv) = mpsc::unbounded_channel();
 
         let reader = async move {
@@ -279,17 +332,15 @@ impl From<russh::Channel<Msg>> for AsyncChannel {
                                     }
                                     drop(std::mem::take(&mut subscribers));
                                 }
-                                ChannelMsg::ExitStatus { exit_status } => {
-                                    tracing::debug!(exit_status, "Resolving exit status.");
-                                    if resolve_exit_status.resolve(exit_status).is_err() {
-                                        tracing::warn!(
-                                            "Exit status already resolved, ignoring."
-                                        );
+                                other => match channel_exit(&other) {
+                                    Some(exit) => {
+                                        tracing::debug!(?exit, "Resolving exit.");
+                                        if resolve_exit.resolve(exit).is_err() {
+                                            tracing::warn!("Exit already resolved, ignoring.");
+                                        }
                                     }
-                                }
-                                _ => {
-                                    tracing::trace!("Ignoring message.");
-                                }
+                                    None => tracing::trace!("Ignoring message."),
+                                },
                             }
                         });
                     },
@@ -306,7 +357,7 @@ impl From<russh::Channel<Msg>> for AsyncChannel {
             subscribe_send,
             success_failure,
             eof,
-            exit_status,
+            exit,
             reader,
         }
     }
@@ -353,9 +404,10 @@ impl AsyncChannel {
         &self.eof
     }
 
-    /// Resolves when the command exit status has been received.
-    pub fn recv_exit_status(&self) -> &Promise<u32> {
-        &self.exit_status
+    /// Resolves when the server has said how the command ended: with an
+    /// exit status, or by a signal.
+    pub fn recv_exit(&self) -> &Promise<ChannelExit> {
+        &self.exit
     }
 
     /// Await until the channel has been closed.
@@ -410,6 +462,34 @@ mod tests {
             port: 22,
             known_hosts_path,
         })
+    }
+
+    #[test]
+    fn an_exit_signal_message_is_the_channel_s_exit_by_that_signal() {
+        // A name russh knows, and one it passes on as it came.
+        for (signal_name, name) in [
+            (Sig::KILL, "KILL"),
+            (Sig::Custom("USR2".to_owned()), "USR2"),
+        ] {
+            let msg = ChannelMsg::ExitSignal {
+                signal_name,
+                core_dumped: false,
+                error_message: String::new(),
+                lang_tag: String::new(),
+            };
+            assert_eq!(
+                channel_exit(&msg),
+                Some(ChannelExit::Signal(name.to_owned()))
+            );
+        }
+    }
+
+    #[test]
+    fn an_exit_status_message_is_the_channel_s_exit_and_no_other_message_is_one() {
+        let exited = ChannelMsg::ExitStatus { exit_status: 3 };
+        assert_eq!(channel_exit(&exited), Some(ChannelExit::Status(3)));
+        assert_eq!(channel_exit(&ChannelMsg::Eof), None);
+        assert_eq!(channel_exit(&ChannelMsg::Close), None);
     }
 
     #[tokio::test]

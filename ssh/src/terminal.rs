@@ -7,7 +7,7 @@ use termion::raw::IntoRawMode;
 use thiserror::Error;
 use tokio::io::copy;
 
-use crate::session::{AsyncSession, HostKeyHandler};
+use crate::session::{AsyncSession, ChannelExit, HostKeyHandler};
 
 #[derive(Error, Debug)]
 pub enum SshTerminalError {
@@ -103,15 +103,15 @@ pub(super) async fn ssh_terminal(
         let mut stdout_done = false;
         let mut stderr_done = false;
 
-        let exit_code_future = channel.recv_exit_status().wait();
-        tokio::pin!(exit_code_future);
+        let exit_future = channel.recv_exit().wait();
+        tokio::pin!(exit_future);
 
         loop {
             tokio::select! {
                 // Remote program finished
-                exit_code = &mut exit_code_future => {
+                exit = &mut exit_future => {
                     signals_handle.close();
-                    break exit_code.copied()
+                    break exit.and_then(ChannelExit::status)
                 }
 
                 // Window resize
