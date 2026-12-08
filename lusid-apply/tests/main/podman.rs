@@ -896,12 +896,13 @@ fn the_stream_holds_nothing_of_what_a_handler_s_podman_compose_prints_however_mu
     );
 
     let dir = scratch.dir.path().to_owned();
+    let podman = podman_with_no_failed_pull(&dir.join("podman"));
     let run = within_budget("a run whose podman-compose prints past a pipe", move || {
         run_worker_with_programs(
             &dir,
             &plan,
             &["--yes"],
-            &[("podman-compose", &podman_compose)],
+            &[("podman", &podman), ("podman-compose", &podman_compose)],
         )
     });
 
@@ -940,6 +941,35 @@ setup: (params, system) =>
     )
 }
 
+/// A `podman` of version `version` that holds nothing but its events:
+/// `podman events` prints `failed`, as the pulls that failed, and exits
+/// with `status`. It writes each command it is asked for, whole, as a
+/// line of the file `commands` in `state`. A handler's pull asks podman
+/// for its version before the pull and for those events after it.
+fn podman_whose_failed_pulls_are(
+    state: &std::path::Path,
+    version: &str,
+    failed: &str,
+    status: u8,
+) -> String {
+    fs::create_dir_all(state).expect("create the stub's directory");
+    format!(
+        r#"#!/bin/sh
+echo "podman $*" >> '{commands}'
+if [ "$1" = --version ]; then echo 'podman version {version}'; exit 0; fi
+if [ "$1" = events ]; then printf '%s' '{failed}'; exit {status}; fi
+echo "Error: not a command of this stub: $*" >&2
+exit 125
+"#,
+        commands = state.join("commands").display()
+    )
+}
+
+/// A `podman` 5.4.2 that lists no pull that failed.
+fn podman_with_no_failed_pull(state: &std::path::Path) -> String {
+    podman_whose_failed_pulls_are(state, "5.4.2", "", 0)
+}
+
 /// An apply whose handler is `podman-compose <action>` over a project
 /// whose env file holds [`PASSWORD`], on a machine whose `podman-compose`
 /// prints its env file and exits with 7.
@@ -950,10 +980,16 @@ fn apply_a_handler_that_fails(action: &str) -> Run {
         scratch.dir.path(),
         &plan,
         &["--yes"],
-        &[(
-            "podman-compose",
-            &podman_compose_that_prints_its_env_file(7),
-        )],
+        &[
+            (
+                "podman",
+                &podman_with_no_failed_pull(&scratch.dir.path().join("podman")),
+            ),
+            (
+                "podman-compose",
+                &podman_compose_that_prints_its_env_file(7),
+            ),
+        ],
     )
 }
 
@@ -1002,6 +1038,142 @@ fn a_handler_s_pull_that_fails_says_that_its_output_is_withheld_and_names_the_co
              failed, run `podman-compose -p app -f compose.yaml --env-file app.env pull` on \
              the machine, with the project's files: each path of the project is from its root, \
              and the worker ran the command in the directory `.`"
+        ),
+        "{message}"
+    );
+}
+
+/// An apply whose handler is a pull over the project of
+/// [`project_with`], on a machine whose `podman-compose` writes its
+/// command as a line of the file `pulls` in `state` and exits 0, and
+/// whose `podman` is the stub script `podman`.
+fn apply_a_pull(scratch: &Scratch, state: &std::path::Path, podman: &str) -> Run {
+    let plan = handler_plan(&scratch.dir.path().join("made"), "pull");
+    let podman_compose = format!(
+        "#!/bin/sh\necho \"podman-compose $*\" >> '{}'\nexit 0\n",
+        state.join("pulls").display()
+    );
+    run_worker_with_programs(
+        scratch.dir.path(),
+        &plan,
+        &["--yes"],
+        &[("podman", podman), ("podman-compose", &podman_compose)],
+    )
+}
+
+/// The lines the stub of `name` wrote in `state`, or nothing where it
+/// was never started.
+fn written(state: &std::path::Path, name: &str) -> String {
+    fs::read_to_string(state.join(name)).unwrap_or_default()
+}
+
+/// `podman-compose` 1.3.0 exits 0 from a pull whose image could not be
+/// fetched, and podman 5.4.2 keeps an event of the pull that failed. So
+/// a handler's pull asks podman for such events since the pull started,
+/// and one listed fails the pull. What podman printed of it is on no
+/// stream: the image's name may hold a value of the env file.
+#[test]
+fn a_handler_s_pull_whose_podman_compose_exits_0_and_left_an_image_not_fetched_fails() {
+    let scratch = project_with(ENV_FILE);
+    let state = scratch.dir.path().join("podman");
+    let failed = "2026-12-08 21:03:25 +0000 UTC image pull-error  registry/Wq7-app:1 denied\n";
+
+    let run = apply_a_pull(
+        &scratch,
+        &state,
+        &podman_whose_failed_pulls_are(&state, "5.4.2", failed, 0),
+    );
+
+    assert_eq!(run.code, Some(1), "{run}");
+    let message = failure_message(&run);
+    assert!(
+        message.contains(
+            "the pull of the compose project `app` exited 0, and podman holds an event of a \
+             pull that failed while it ran: `podman events --stream=false --since "
+        ),
+        "{message}"
+    );
+    assert!(
+        message.contains(" --filter event=pull-error` lists"),
+        "{message}"
+    );
+    assert!(!run.to_string().contains("Wq7"), "{run}");
+    assert_eq!(printed_on_the_stream(&run), "", "{run}");
+    assert_eq!(written(&state, "pulls").lines().count(), 1, "{run}");
+}
+
+/// A pull after which podman lists no pull that failed succeeds, and
+/// podman was asked for the events of the pull's own time and no other:
+/// the command the worker ran holds the `--since` that the error of a
+/// failed one would name.
+#[test]
+fn a_handler_s_pull_after_which_podman_lists_no_pull_that_failed_succeeds() {
+    let scratch = project_with(ENV_FILE);
+    let state = scratch.dir.path().join("podman");
+
+    let run = apply_a_pull(&scratch, &state, &podman_with_no_failed_pull(&state));
+
+    assert_eq!(run.code, Some(0), "{run}");
+    let commands = written(&state, "commands");
+    let asked: Vec<&str> = commands.lines().collect();
+    assert_eq!(asked.len(), 2, "{commands}");
+    assert_eq!(asked[0], "podman --version", "{commands}");
+    let since = asked[1]
+        .strip_prefix("podman events --stream=false --since ")
+        .and_then(|rest| rest.strip_suffix(" --filter event=pull-error"))
+        .unwrap_or_else(|| panic!("the look for a failed pull: {commands}"));
+    since
+        .parse::<jiff::Timestamp>()
+        .unwrap_or_else(|error| panic!("{since} is no timestamp: {error}"));
+}
+
+/// A podman older than 5.0.0 keeps no event of a pull that failed, so
+/// the look would pass every pull. The pull is refused by name there,
+/// before `podman-compose` is started.
+#[test]
+fn a_handler_s_pull_on_podman_4_9_4_fails_by_name_and_runs_no_pull() {
+    let scratch = project_with(ENV_FILE);
+    let state = scratch.dir.path().join("podman");
+
+    let run = apply_a_pull(
+        &scratch,
+        &state,
+        &podman_whose_failed_pulls_are(&state, "4.9.4", "", 0),
+    );
+
+    assert_eq!(run.code, Some(1), "{run}");
+    let message = failure_message(&run);
+    assert!(
+        message.contains(
+            "the pull of the compose project `app` was not run: `podman --version` did not \
+             say that podman is 5.0.0 or later"
+        ),
+        "{message}"
+    );
+    assert_eq!(written(&state, "pulls"), "", "{run}");
+    assert_eq!(written(&state, "commands"), "podman --version\n", "{run}");
+}
+
+/// A podman that keeps no events fails `podman events`, and nothing then
+/// says whether each image was fetched. That is the pull's failure, by a
+/// name of its own.
+#[test]
+fn a_handler_s_pull_after_which_podman_cannot_list_its_events_fails_by_that_name() {
+    let scratch = project_with(ENV_FILE);
+    let state = scratch.dir.path().join("podman");
+
+    let run = apply_a_pull(
+        &scratch,
+        &state,
+        &podman_whose_failed_pulls_are(&state, "5.4.2", "", 125),
+    );
+
+    assert_eq!(run.code, Some(1), "{run}");
+    let message = failure_message(&run);
+    assert!(
+        message.contains(
+            "the pull of the compose project `app` exited 0, and the look for a pull that \
+             failed while it ran then failed: run `podman events --stream=false --since "
         ),
         "{message}"
     );

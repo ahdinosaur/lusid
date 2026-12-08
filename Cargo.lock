@@ -2801,6 +2801,7 @@ dependencies = [
  "base64 0.22.1",
  "displaydoc",
  "indexmap",
+ "jiff",
  "lusid-cmd",
  "lusid-ctx",
  "lusid-fs",

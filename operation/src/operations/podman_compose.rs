@@ -1,4 +1,5 @@
 use async_trait::async_trait;
+use jiff::Timestamp;
 use lusid_cmd::{Command, CommandError};
 use lusid_ctx::Context;
 use lusid_params::{ParamsContext, ParseError, ParseParams, QuotedValue, SourceName, StructFields};
@@ -383,7 +384,9 @@ pub enum PodmanComposeOperation {
         sudo: bool,
     },
 
-    /// Refresh images via `podman-compose -p <project> -f f1 ... pull`.
+    /// Refresh images via `podman-compose -p <project> -f f1 ... pull`,
+    /// and then ask podman whether a pull failed meanwhile
+    /// ([`PULL_AND_LOOK`]).
     /// Author-facing only: emitted by `@operation/podman-compose action: "pull"`,
     /// never lowered from a resource's change. Pair with a follow-up `up`
     /// to roll services onto the new images.
@@ -559,6 +562,36 @@ pub enum PodmanComposeApplyError {
     )]
     CouldNotLook { project: String, ps: String },
 
+    /// The pull was not run: `podman --version`, which `version` names
+    /// for a person, did not say that the machine's podman is
+    /// [`RECORDS_FAILED_PULLS`] or later. An older podman keeps no event
+    /// of a pull that failed, so nothing would say whether each image
+    /// was fetched.
+    #[error(
+        "the pull of the compose project `{project}` was not run: `{version}` did not say that podman is 5.0.0 or later, and an older podman keeps no event of a pull that failed, which is what lusid asks for after a pull, since `podman-compose` exits 0 where an image could not be fetched"
+    )]
+    NoRecordOfPulls { project: String, version: String },
+
+    /// The pull exited 0, and podman holds an event of a pull that
+    /// failed since it started, which `podman-compose` 1.3.0 leaves
+    /// where a registry could not be reached or refused an image. So an
+    /// image of the project was not fetched, or another pull by the same
+    /// podman failed meanwhile. `events` is the command that lists each
+    /// such pull with its image and podman's reason.
+    #[error(
+        "the pull of the compose project `{project}` exited 0, and podman holds an event of a pull that failed while it ran: `{events}` lists each pull that failed since the pull started, this project's or another's by the same podman, with its image and podman's reason, and what the pull printed is withheld from the run's stream"
+    )]
+    NotFetched { project: String, events: String },
+
+    /// The pull exited 0, and podman then failed to list its events, as
+    /// one that keeps none does (`events_logger = "none"`), so nothing
+    /// says whether each image was fetched. `events` is as in
+    /// [`PodmanComposeApplyError::NotFetched`], and running it says why.
+    #[error(
+        "the pull of the compose project `{project}` exited 0, and the look for a pull that failed while it ran then failed: run `{events}` on the machine to read why, since what it printed is withheld from the run's stream with the pull's"
+    )]
+    CouldNotAskOfPulls { project: String, events: String },
+
     /// A command that ran `podman-compose` exited unsuccessfully. What it
     /// printed says why, and none of that is on the run's stream
     /// ([`PodmanComposeOperation::printed`]). `ran` is the command that
@@ -580,23 +613,11 @@ pub enum PodmanComposeApplyError {
     },
 }
 
-/// The future of a command that ran `podman-compose`, whose failure
-/// says that what it printed is withheld and what to do `by_hand`
-/// ([`PodmanComposeApplyError::Withheld`]).
-fn withheld(
-    by_hand: String,
-    future: CommandFuture<CommandError>,
-) -> <PodmanCompose as OperationType>::ApplyOutput {
-    Box::pin(async move {
-        future
-            .await
-            .map_err(|ran| PodmanComposeApplyError::Withheld { by_hand, ran })
-    })
-}
-
-/// As [`withheld`], for the up of `project`, whose command is
-/// [`UP_AND_LOOK`]: an exit of [`NO_CONTAINER`] is the script's own word
-/// that the up exited 0 and left a service with no container that started
+/// The future of the up of `project`, whose command is [`UP_AND_LOOK`]
+/// and ran `podman-compose`: a failure says that what the command printed
+/// is withheld ([`PodmanComposeApplyError::Withheld`]), but that an exit
+/// of [`NO_CONTAINER`] is the script's own word that the up exited 0 and
+/// left a service with no container that started
 /// ([`PodmanComposeApplyError::NoContainer`]), and one of
 /// [`COULD_NOT_LOOK`] that podman could not list the containers
 /// ([`PodmanComposeApplyError::CouldNotLook`]). `up` is the up's
@@ -636,6 +657,40 @@ fn withheld_up(
                     by_hand: by_hand_words,
                     ran,
                 },
+            }
+        })
+    })
+}
+
+/// As [`withheld_up`], for the pull of `project`, whose command is
+/// [`PULL_AND_LOOK`] over the pulls that failed since `since`: an exit
+/// of [`NO_RECORD`], [`NOT_FETCHED`] or [`COULD_NOT_LOOK`] is the
+/// script's own word, and each has an error of its own. `by_hand` is
+/// what the error of any other failure says to do.
+fn withheld_pull(
+    project: &str,
+    sudo: bool,
+    since: Timestamp,
+    by_hand: String,
+    future: CommandFuture<CommandError>,
+) -> <PodmanCompose as OperationType>::ApplyOutput {
+    let sudo = if sudo { "sudo " } else { "" };
+    let events = format!("{sudo}podman {}", failed_pulls_args(since).join(" "));
+    let version = format!("{sudo}podman --version");
+    let project = project.to_owned();
+    Box::pin(async move {
+        future.await.map_err(|ran| {
+            let status = match &ran {
+                CommandError::Status { status, .. } => status.code(),
+                _ => None,
+            };
+            match status {
+                Some(NO_RECORD) => PodmanComposeApplyError::NoRecordOfPulls { project, version },
+                Some(NOT_FETCHED) => PodmanComposeApplyError::NotFetched { project, events },
+                Some(COULD_NOT_LOOK) => {
+                    PodmanComposeApplyError::CouldNotAskOfPulls { project, events }
+                }
+                _ => PodmanComposeApplyError::Withheld { by_hand, ran },
             }
         })
     })
@@ -779,12 +834,23 @@ impl OperationType for PodmanCompose {
                 ..
             } => {
                 info!(sudo, project = %project, "[podman-compose] pull");
-                let cmd = build_pull(ctx.root(), project, files, working_dir, env_file.as_ref());
+                // The worker runs on the machine whose podman it asks, so
+                // its clock is the one podman's events are timed by.
+                let since = Timestamp::now();
+                let cmd = build_pull(
+                    ctx.root(),
+                    project,
+                    files,
+                    working_dir,
+                    env_file.as_ref(),
+                    since,
+                );
                 let (future, stdout, stderr) =
                     spawn_checked(if *sudo { cmd.sudo() } else { cmd }).await?;
                 let command = compose_by_hand(project, files, env_file.as_ref(), *sudo, "pull");
+                let what_to_do = by_hand(&command, working_dir);
                 Ok((
-                    withheld(by_hand(&command, working_dir), future),
+                    withheld_pull(project, *sudo, since, what_to_do, future),
                     stdout,
                     stderr,
                 ))
@@ -905,17 +971,102 @@ fn build_down(project: &str) -> Command {
     Command::new_sh(&script)
 }
 
-/// Build the `podman-compose ... pull` command, with each source where
-/// this machine holds it, as [`build_up`] has it.
+/// The first major version of podman that keeps an event of a pull that
+/// failed, `pull-error`: `libpod/events/config.go` of podman holds it at
+/// the tag `v5.0.0` and not at `v4.9.0`. An older podman takes the filter
+/// and lists nothing, as podman 5.4.2 was seen to for an event it does
+/// not know, so a pull on one is refused and never taken as checked.
+const RECORDS_FAILED_PULLS: u32 = 5;
+
+/// The status a pull's script exits with where `podman --version` did not
+/// say that podman is [`RECORDS_FAILED_PULLS`] or later, before the pull
+/// runs.
+const NO_RECORD: i32 = 115;
+
+/// The status a pull's script exits with where the pull exited 0 and
+/// podman lists a pull that failed since it started. It is the number of
+/// [`NO_CONTAINER`], which is of another script. Where the pull
+/// exited 0 and `podman events` then failed, the script exits with
+/// [`COULD_NOT_LOOK`], as an up's does for its `podman ps`.
+const NOT_FETCHED: i32 = 113;
+
+/// The words of the `podman` command that lists each pull that failed
+/// since `since`, and ends: an image event of the status `pull-error`,
+/// which podman writes once for a pull that failed, with the image's
+/// name (`Runtime.Pull` in `libimage/pull.go` of
+/// `containers/common` 0.62.3, which podman 5.4.2 builds on).
+/// `podman-events(1)` of podman 5.4.2 gives `--since` an RFC 3339
+/// timestamp, which is how a [`Timestamp`] prints.
+///
+/// Seen on podman 5.4.2 with `podman-compose` 1.3.0: a pull whose
+/// registry refused one image, and one whose registry could not be
+/// reached for an image the machine held, each exited 0 and left one such
+/// event, and a pull that fetched each image left none.
+fn failed_pulls_args(since: Timestamp) -> [String; 6] {
+    [
+        "events".into(),
+        "--stream=false".into(),
+        "--since".into(),
+        since.to_string(),
+        "--filter".into(),
+        "event=pull-error".into(),
+    ]
+}
+
+/// What [`build_pull`] runs, as `sh -c <this> podman-compose <args>`. It
+/// reads the major version from the line `podman --version` prints,
+/// `podman version 5.4.2`, and ends with [`NO_RECORD`] where that is not
+/// a number of [`RECORDS_FAILED_PULLS`] or more. Then it runs the `pull`
+/// it was handed, with no input, and asks podman for the pulls that
+/// failed since the pull started: [`failed_pulls_args`] in the place of
+/// `{events}`. One listed ends it with [`NOT_FETCHED`], and a `podman`
+/// that cannot list them with [`COULD_NOT_LOOK`]. A failed `pull` ends it
+/// with that `pull`'s status, but for the three statuses of its own.
+const PULL_AND_LOOK: &str = r#"version=$(podman --version </dev/null) || exit {no_record}
+major=${version#podman version }
+major=${major%%.*}
+case $major in
+''|*[!0-9]*) exit {no_record} ;;
+esac
+[ "$major" -ge {records} ] || exit {no_record}
+"$0" "$@" </dev/null
+status=$?
+case $status in
+0) ;;
+{not_fetched}|{could_not_look}|{no_record}) exit 1 ;;
+*) exit $status ;;
+esac
+failed=$(podman {events} </dev/null) || exit {could_not_look}
+[ -z "$failed" ] || exit {not_fetched}
+"#;
+
+/// [`PULL_AND_LOOK`] with the look for a pull that failed since `since`,
+/// and each status, in their places. A timestamp prints as digits, `-`,
+/// `:`, `.`, `T` and `Z`, so it is a word of the script as it is.
+fn pull_script(since: Timestamp) -> String {
+    PULL_AND_LOOK
+        .replace("{events}", &failed_pulls_args(since).join(" "))
+        .replace("{records}", &RECORDS_FAILED_PULLS.to_string())
+        .replace("{no_record}", &NO_RECORD.to_string())
+        .replace("{not_fetched}", &NOT_FETCHED.to_string())
+        .replace("{could_not_look}", &COULD_NOT_LOOK.to_string())
+}
+
+/// Build the command of a pull: [`PULL_AND_LOOK`] over `podman-compose
+/// ... pull`, which asks podman afterwards for the pulls that failed
+/// since `since`. Each source is handed to the command where this machine
+/// holds it, as [`build_up`] has it.
 fn build_pull(
     root: &Path,
     project: &str,
     files: &[SourceName],
     working_dir: &SourceName,
     env_file: Option<&SourceName>,
+    since: Timestamp,
 ) -> Command {
-    let mut cmd = Command::new("podman-compose");
+    let mut cmd = Command::new_sh(&pull_script(since));
     cmd.current_dir(working_dir.location(root));
+    cmd.arg("podman-compose");
     cmd.args(compose_args(root, project, files, env_file, &["pull"]));
     cmd
 }
@@ -955,7 +1106,9 @@ const NO_CONTAINER: i32 = 113;
 
 /// The status an up's script exits with where the up exited 0 and `podman
 /// ps` then failed, whatever its own status. Kept from the up's own
-/// status as [`NO_CONTAINER`] is.
+/// status as [`NO_CONTAINER`] is. A pull's script exits with it too,
+/// where the pull exited 0 and `podman events` then failed
+/// ([`PULL_AND_LOOK`]).
 const COULD_NOT_LOOK: i32 = 114;
 
 /// What [`build_up`] runs, as `sh -c <this> podman-compose <args>`: the
@@ -1365,7 +1518,7 @@ mod tests {
         let root = Path::new("/stage/runs/a/project");
 
         let up = build_up(root, "app", &files, &working_dir, Some(&env_file), &[]);
-        let pull = build_pull(root, "app", &files, &working_dir, None);
+        let pull = build_pull(root, "app", &files, &working_dir, None, since());
 
         let up = up.to_string();
         assert!(
@@ -1375,10 +1528,18 @@ mod tests {
             ),
             "got: {up}"
         );
-        assert_eq!(
-            pull.to_string(),
-            "podman-compose -p app -f /stage/runs/a/project/compose/app.yaml pull"
+        let pull = pull.to_string();
+        assert!(
+            pull.ends_with(
+                "' podman-compose -p app -f /stage/runs/a/project/compose/app.yaml pull"
+            ),
+            "got: {pull}"
         );
+    }
+
+    /// The moment a pull of these tests started.
+    fn since() -> Timestamp {
+        "2026-12-08T21:03:22.5Z".parse().expect("a timestamp")
     }
 
     #[test]
@@ -1468,9 +1629,124 @@ mod tests {
             &[at("/c/compose.yaml")],
             &at("/c"),
             None,
+            since(),
         );
         let s = cmd.to_string();
-        assert_eq!(s, "podman-compose -p app -f /c/compose.yaml pull");
+        assert!(s.starts_with("sh -c "), "got: {s}");
+        assert!(
+            s.ends_with("' podman-compose -p app -f /c/compose.yaml pull"),
+            "got: {s}"
+        );
+    }
+
+    /// What a pull's script exits with where `podman --version` prints
+    /// `version`, the pull exits with `pull`, and `podman events` prints
+    /// `failed` and exits with `events`. `podman` and the pull are
+    /// functions of the shell.
+    fn pull_and_look(version: &str, pull: u8, failed: &str, events: u8) -> Option<i32> {
+        let script = format!(
+            "podman() {{\n\
+             if [ \"$1\" = --version ]; then printf '{version}'; return 0; fi\n\
+             printf '{failed}'; return {events}\n\
+             }}\n\
+             pull() {{ return {pull}; }}\n\
+             {}",
+            pull_script(since()).replace("\"$0\" \"$@\"", "pull")
+        );
+        std::process::Command::new("sh")
+            .arg("-c")
+            .arg(script)
+            .status()
+            .expect("run the script")
+            .code()
+    }
+
+    /// What `podman --version` prints on podman 5.4.2.
+    const PODMAN_5: &str = "podman version 5.4.2\\n";
+
+    /// One line of `podman events`, as podman 5.4.2 printed it for a pull
+    /// that a registry refused.
+    const A_FAILED_PULL: &str =
+        "2026-12-08 21:03:25 +0000 UTC image pull-error  docker.io/library/none:none denied\\n";
+
+    /// `podman-compose` 1.3.0 exits 0 from a pull whose image could not
+    /// be fetched, and podman keeps an event of the pull that failed.
+    #[test]
+    fn a_pull_s_script_exits_with_its_own_status_where_the_pull_exits_0_and_podman_lists_a_pull_that_failed()
+     {
+        assert_eq!(pull_and_look(PODMAN_5, 0, "", 0), Some(0));
+        assert_eq!(
+            pull_and_look(PODMAN_5, 0, A_FAILED_PULL, 0),
+            Some(NOT_FETCHED)
+        );
+    }
+
+    /// The statuses that say what the look found are the script's alone:
+    /// a pull that exits with one is a failed pull like any other.
+    #[test]
+    fn a_pull_s_script_exits_with_the_status_of_a_failed_pull_and_never_with_its_own_for_one() {
+        assert_eq!(pull_and_look(PODMAN_5, 7, A_FAILED_PULL, 0), Some(7));
+        for own in [NOT_FETCHED, COULD_NOT_LOOK, NO_RECORD] {
+            assert_eq!(pull_and_look(PODMAN_5, own as u8, "", 0), Some(1));
+        }
+    }
+
+    /// A podman that keeps no events exits 125 from `podman events`, and
+    /// that is neither a failed pull nor an image that was not fetched.
+    #[test]
+    fn a_pull_s_script_exits_with_a_status_of_its_own_where_podman_cannot_list_its_events() {
+        assert_eq!(pull_and_look(PODMAN_5, 0, "", 125), Some(COULD_NOT_LOOK));
+        assert_eq!(
+            pull_and_look(PODMAN_5, 0, A_FAILED_PULL, 1),
+            Some(COULD_NOT_LOOK)
+        );
+    }
+
+    /// A podman older than 5.0.0 keeps no event of a pull that failed,
+    /// so the look would find nothing whatever happened. The pull is not
+    /// run there: one that exits 9 is never asked.
+    #[test]
+    fn a_pull_s_script_runs_no_pull_where_podman_does_not_say_it_is_5_0_0_or_later() {
+        for version in [
+            "podman version 4.9.4\\n",
+            "podman version 4.9.4-rhel\\n",
+            "podman version five\\n",
+            "podman 5.4.2\\n",
+            "",
+        ] {
+            assert_eq!(
+                pull_and_look(version, 9, "", 0),
+                Some(NO_RECORD),
+                "{version}"
+            );
+        }
+        for version in ["podman version 5.0.0\\n", "podman version 12.1.0-dev\\n"] {
+            assert_eq!(pull_and_look(version, 9, "", 0), Some(9), "{version}");
+        }
+        // A `podman --version` that fails, as for a podman that is not
+        // there. `podman` is a function here too, so the machine's own is
+        // never asked.
+        let script = format!(
+            "podman() {{ return 127; }}\npull() {{ return 9; }}\n{}",
+            pull_script(since()).replace("\"$0\" \"$@\"", "pull")
+        );
+        let status = std::process::Command::new("sh")
+            .args(["-c", &script])
+            .status()
+            .expect("run the script");
+        assert_eq!(status.code(), Some(NO_RECORD));
+    }
+
+    #[test]
+    fn a_pull_s_script_asks_podman_for_the_pulls_that_failed_since_the_pull_started() {
+        let script = pull_script(since());
+        assert!(
+            script.contains(
+                "failed=$(podman events --stream=false --since 2026-12-08T21:03:22.5Z \
+                 --filter event=pull-error </dev/null) || exit 114\n"
+            ),
+            "{script}"
+        );
     }
 
     /// The script holds no place for a marker: `podman secret create`
