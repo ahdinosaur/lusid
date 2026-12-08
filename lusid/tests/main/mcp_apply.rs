@@ -47,7 +47,7 @@ pub(crate) async fn apply(client: &McpClient, digest: &str) -> CallToolResult {
 
 /// One call of the apply tool, as it is, with no second call made for it:
 /// what a client sends that drives the rounds itself.
-async fn apply_once(
+pub(crate) async fn apply_once(
     client: &McpClient,
     digest: &str,
     answered: Option<(InputResponses, &str)>,

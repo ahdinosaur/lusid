@@ -39,6 +39,9 @@ shell-words = "1.1.1"
 thiserror.workspace = true
 # `net` gives `AsyncFd`, which watches a pipe for a reader that has gone.
 tokio = { workspace = true, features = ["net"] }
+# For the token `rmcp` cancels where a client cancels a call, which is
+# `tokio_util::sync::CancellationToken`.
+tokio-util = { version = "0.7.18", default-features = false }
 toml = "1.1.2"
 tracing.workspace = true
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }

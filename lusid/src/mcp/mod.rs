@@ -74,8 +74,9 @@ use rmcp::{
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use thiserror::Error;
-use tokio::sync::{Mutex, mpsc::UnboundedReceiver};
+use tokio::sync::{Mutex, MutexGuard, mpsc::UnboundedReceiver};
 use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 
 use lusid_apply::Read;
 use lusid_apply_stdio::{
@@ -699,6 +700,36 @@ impl<V: DevVms> Server<V> {
             .await
     }
 
+    /// The turn to start its run of a call of a tool that starts an apply:
+    /// the hold of [`Server::one_run`], once no other call's worker has it. `None`
+    /// where `canceled`, the call's token, is canceled first: the call's
+    /// client canceled it, and it starts no run. The token is read before
+    /// the lock, so a call that was canceled as its turn came starts none.
+    ///
+    /// `rmcp` cancels the token of a request its client canceled and goes
+    /// on with the tool's future, whose answer it then drops (`rmcp`
+    /// 3.12.1, `src/service.rs`, the serve loop's arms for a peer's
+    /// notification that cancels a request and, under `Event::ToSink`, for
+    /// a response on its way out). So a run such a call started would
+    /// have a name nobody hears.
+    async fn turn(&self, canceled: &CancellationToken) -> Option<MutexGuard<'_, ()>> {
+        let turn = async {
+            if let Ok(turn) = self.one_run.try_lock() {
+                return turn;
+            }
+            tracing::info!("a call waits its turn to start a run");
+            self.one_run.lock().await
+        };
+        tokio::select! {
+            biased;
+            () = canceled.cancelled() => {
+                tracing::info!("a call was canceled as it waited its turn, and starts no run");
+                None
+            }
+            turn = turn => Some(turn),
+        }
+    }
+
     /// Start an apply held to `change_set` on the machine `machine_id`
     /// names, by `way`, and return what the run said it is, once it has
     /// said so. The one road by which the server applies by a way in, and
@@ -722,12 +753,20 @@ impl<V: DevVms> Server<V> {
     /// word of what it was started none either: its machine was not
     /// reached, or its record could not be begun, as beside an apply in
     /// flight.
+    ///
+    /// A call whose client canceled it before its turn to start came
+    /// starts no run ([`Server::turn`]): it stops waiting, on its VM and on its
+    /// turn, and a VM it was handed is kept for the next call. Its wait
+    /// for its turn has no bound of time otherwise: a clock does not spend
+    /// a person's yes. A cancel that comes once the start is under way
+    /// changes nothing.
     async fn start_apply(
         &self,
         way: WayIn,
         config: Config,
         machine_id: String,
         change_set: ChangeSet,
+        canceled: &CancellationToken,
     ) -> Result<RunStart, NoRun> {
         let approval = Approval::ChangeSet {
             change_set,
@@ -735,9 +774,20 @@ impl<V: DevVms> Server<V> {
             name: PREVIEWED_CHANGE_SET.to_owned(),
         };
         let mode = Mode::Apply { approval };
-        let into = self.way_into(way, &config, &machine_id, &mode).await;
+        let into = tokio::select! {
+            // A cancel is read first, so that a VM that came up as the
+            // call was canceled is left to the next call.
+            biased;
+            () = canceled.cancelled() => return Err(NoRun::Canceled),
+            into = self.way_into(way, &config, &machine_id, &mode) => into,
+        };
         let into = into.map_err(|error| NoRun::NoWay(Box::new(error)))?;
-        let _one_start = self.one_run.lock().await;
+        let Some(_one_start) = self.turn(canceled).await else {
+            if let In::Vm(vm) = into {
+                self.dev_vms.keep(&machine_id, *vm);
+            }
+            return Err(NoRun::Canceled);
+        };
         let secrets_dir = self.secrets_dir.clone();
         let identity_path = self.identity_path.clone();
         let (pass, passed) = tokio::sync::mpsc::unbounded_channel();
@@ -751,6 +801,23 @@ impl<V: DevVms> Server<V> {
             ended
         });
         Ok(said_its_name(passed, watching).await?)
+    }
+}
+
+impl<V: DevVms> Server<V> {
+    /// What a call of the rehearsal tool is answered with, where
+    /// `canceled` is the call's token: the tool's method but for the
+    /// request's context, which only the protocol's library makes, so a
+    /// test calls this with a token of its own.
+    async fn rehearsed(&self, call: RehearseArgs, canceled: &CancellationToken) -> CallToolResult {
+        let RehearseArgs { machine, select } = call;
+        match self.rehearse(&machine, select, canceled).await {
+            Ok(rehearsed) => CallToolResult::structured(rehearsed),
+            Err(error) => {
+                let error = format!("{error}. No run was started.");
+                tool_error("plan_rehearse", error)
+            }
+        }
     }
 }
 
@@ -926,6 +993,12 @@ enum NoRun {
     /// A person said yes, and the run ended before it said what it is.
     #[error("the apply was approved and did not start: {0}")]
     NotStarted(#[from] NotStarted),
+
+    /// A person said yes, and the client canceled the call that brought
+    /// it as it waited, on its VM or on its turn. `rmcp` sends no answer
+    /// to such a call, so the message is the log's.
+    #[error("the apply was approved, and {}", rehearse::CANCELED)]
+    Canceled,
 }
 
 impl NoRun {
@@ -1041,12 +1114,15 @@ impl<V: DevVms> Server<V> {
     /// answer is read, so that a state is good for one answer, a no and a
     /// call that fails among them. Only a yes to the ask this server made
     /// for this machine, where it is still reached as the ask said, and
-    /// this change set goes on to [`Server::start_apply`].
+    /// this change set goes on to [`Server::start_apply`], with
+    /// `canceled`, the call's token: a call its client canceled before its
+    /// turn to start came starts no run, and its yes is spent.
     async fn answered(
         &self,
         call: &ApplyArgs,
         state: &str,
         responses: Option<&rmcp::model::InputResponses>,
+        canceled: &CancellationToken,
     ) -> Result<CallToolResult, NoRun> {
         let ApplyArgs {
             machine,
@@ -1059,7 +1135,7 @@ impl<V: DevVms> Server<V> {
         let (config, way, reached) = self.where_it_would_run(machine, *dev).await?;
         let change_set = closed?.still_reached(&reached)?;
         apply::said_yes(responses, apply::APPLY).map_err(apply::Refused::NotApproved)?;
-        let started = self.start_apply(way, config, machine.clone(), change_set);
+        let started = self.start_apply(way, config, machine.clone(), change_set, canceled);
         let start = started.await?;
         Ok(CallToolResult::structured(json!({
             "run": start.run,
@@ -2505,6 +2581,11 @@ impl<V: DevVms> Server<V> {
             After either, preview again and apply that change set. \
             One apply runs on a machine at a time: a second is a tool error \
             that names the run in flight. \
+            A call that brings a yes waits its turn behind another call's worker, with no bound of time. \
+            A call its client canceled as it waits, on its dev VM or on its turn, starts no run, \
+            and its yes is spent. A cancel is read until the call's turn comes: \
+            one that comes while the run is being started, or once it has said its name, changes nothing. \
+            `run_cancel` stops a run on the machine, and `dev_run_cancel` one in its dev VM. \
             The tool runs no command of its caller's: what runs is what the plan declares. \
             How the machine is reached is read from its entry, as `lusid apply <machine>` reads it: \
             over SSH where the entry has a `remote`, and else on this machine, \
@@ -2547,7 +2628,7 @@ impl<V: DevVms> Server<V> {
                 asked.await.map(Into::into)
             }
             Some(state) => self
-                .answered(&call, &state, responses.as_ref())
+                .answered(&call, &state, responses.as_ref(), &context.ct)
                 .await
                 .map(Into::into),
         };
@@ -2582,6 +2663,13 @@ impl<V: DevVms> Server<V> {
             as `booting`, or as `waiting` where its boot has not begun \
             since another VM of the session is booting: no run was started. \
             That is a result, and no tool error. Call again until `vm` is `up`. \
+            The same wait bounds the call's turn to start behind another call's worker: \
+            where the VM is ready and the turn does not come within it, \
+            the tool returns `run` as null and `vm` as `up`, and no run was started. Call again. \
+            A call its client canceled as it waits, on its VM or on its turn, starts no run, \
+            and the boot goes on. A cancel is read until the call's turn comes: \
+            one that comes while the run is being started, or once it has said its name, changes nothing. \
+            `dev_run_cancel` stops a run. \
             The run copies into the VM the worker, and into a directory of the run's own \
             the plan directory, what the plan reads of the project outside that directory, \
             and the plan's secrets where it has any. \
@@ -2608,15 +2696,10 @@ impl<V: DevVms> Server<V> {
     )]
     async fn plan_rehearse(
         &self,
-        Parameters(RehearseArgs { machine, select }): Parameters<RehearseArgs>,
+        Parameters(call): Parameters<RehearseArgs>,
+        context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
-        Ok(match self.rehearse(&machine, select).await {
-            Ok(rehearsed) => CallToolResult::structured(rehearsed),
-            Err(error) => {
-                let error = format!("{error}. No run was started.");
-                tool_error("plan_rehearse", error)
-            }
-        })
+        Ok(self.rehearsed(call, &context.ct).await)
     }
 
     #[tool(

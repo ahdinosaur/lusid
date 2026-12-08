@@ -14,6 +14,12 @@
 //! started, and a later call waits on the same boot. One VM boots at a
 //! time, and no call boots one inside its own start.
 //!
+//! A call of a tool that starts an apply, which its client canceled,
+//! starts no run: it stops waiting, on its VM and on its turn to start
+//! ([`Server::turn`](super::Server::turn)), and the boot goes on. A
+//! rehearsal's one wait bounds both, so that a client that only gave up
+//! on the call finds no run started long after.
+//!
 //! The rehearsal tool reaches a dev VM and nothing else. It is handed no
 //! way in: its run is handed a VM that is up.
 //!
@@ -32,8 +38,10 @@ use std::time::Duration;
 use serde::Serialize;
 use serde_json::json;
 use thiserror::Error;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, MutexGuard};
 use tokio::task::{JoinError, JoinHandle};
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 use lusid_apply_stdio::RunStart;
 use lusid_plan::SelectionName;
@@ -291,17 +299,37 @@ impl<V: DevVms> Boots<V> {
         })
     }
 
-    /// The dev VM of the machine `machine_id` names, up. Where it is not
-    /// up within the wait the call is refused with how the VM stands
-    /// ([`NoDevVm::NotUp`]): the boot goes on, and a later call waits on
-    /// the same one. A call that finds no boot going starts one.
-    ///
-    /// A boot that has ended is handed to the one call that finds it, up
-    /// or failed, and the next call boots anew.
+    /// When the wait of a call that begins to wait now is over.
+    pub(super) fn wait_ends(&self) -> Instant {
+        Instant::now() + self.wait
+    }
+
+    /// The dev VM of the machine `machine_id` names, up, for a call that
+    /// begins its wait now ([`Boots::up_by`]).
     pub(super) async fn up(
         &self,
         config: &Config,
         machine_id: &str,
+    ) -> Result<DevVm<V::Session>, NoDevVm> {
+        let until = self.wait_ends();
+        self.up_by(config, machine_id, until).await
+    }
+
+    /// The dev VM of the machine `machine_id` names, up. Where it is not
+    /// up by `until`, when the call's wait is over, the call is refused
+    /// with how the VM stands ([`NoDevVm::NotUp`]): the boot goes on, and a
+    /// later call waits on the same one. A call that finds no boot going
+    /// starts one.
+    ///
+    /// A boot that has ended is handed to the one call that finds it, up
+    /// or failed, and the next call boots anew. A call that is dropped as
+    /// it waits here leaves the boot where it stands, as one whose wait is
+    /// over does.
+    pub(super) async fn up_by(
+        &self,
+        config: &Config,
+        machine_id: &str,
+        until: Instant,
     ) -> Result<DevVm<V::Session>, NoDevVm> {
         let one = self.of_machine(machine_id);
         let ended = async {
@@ -313,7 +341,7 @@ impl<V: DevVms> Boots<V> {
             ended
         };
         let machine = machine_id.to_owned();
-        match tokio::time::timeout(self.wait, ended).await {
+        match tokio::time::timeout_at(until, ended).await {
             Err(_not_up) => {
                 let vm = match one.begun.load(Ordering::Relaxed) {
                     true => NotUp::Booting,
@@ -338,9 +366,11 @@ impl<V: DevVms> Boots<V> {
     /// Keep `vm`, the dev VM of the machine `machine_id` names, which a
     /// call was handed and started nothing in, for the next call for that
     /// machine: as a boot that has ended. For a call that only had to know
-    /// the VM is up, as one that asks a person about an apply in it. Where
-    /// another call for the machine has come since, the VM is that call's
-    /// to boot, and this one's session is let go: nothing here waits.
+    /// the VM is up, as one that asks a person about an apply in it, and
+    /// for one that was canceled, or whose turn to start did not come,
+    /// once it had its VM. Where another call for the machine has come
+    /// since, the VM is that call's to boot, and this one's session is let
+    /// go: nothing here waits.
     pub(super) fn keep(&self, machine_id: &str, vm: DevVm<V::Session>) {
         let one = self.of_machine(machine_id);
         let Ok(mut going) = one.boot.try_lock() else {
@@ -410,7 +440,17 @@ pub(super) enum NoRehearsal {
     /// The VM is up, and the run ended before it said what it is.
     #[error("the rehearsal did not start: {0}")]
     NotStarted(#[from] NotStarted),
+
+    /// The client canceled the call as it waited, on its VM or on its
+    /// turn to start. `rmcp` sends no answer to such a call, so the
+    /// message is the log's.
+    #[error("{CANCELED}")]
+    Canceled,
 }
+
+/// What a call of a tool that starts an apply says where its client
+/// canceled it as it waited, on its VM or on its turn.
+pub(super) const CANCELED: &str = "the client canceled the call as it waited to start its run";
 
 impl NoRehearsal {
     /// A refusal of what the run would stage, found before the boot
@@ -433,10 +473,18 @@ impl<V: DevVms> Server<V> {
     /// plan read for what a run in the VM refuses, before any VM is booted
     /// for it, as [`run_dev`](crate::run_dev) does. The run reads the plan
     /// again once the VM is up, as it then stands.
+    ///
+    /// `canceled` is the call's token, which its client's cancel cancels.
+    /// A call canceled before its turn to start came starts no run: it stops
+    /// waiting, on its VM and on its turn. One wait bounds both, so a call
+    /// whose turn does not come in it starts no run either, and returns
+    /// that its VM is up. A VM such a call was handed is kept for the next
+    /// call.
     pub(super) async fn rehearse(
         &self,
         machine: &str,
         select: Vec<String>,
+        canceled: &CancellationToken,
     ) -> Result<serde_json::Value, NoRehearsal> {
         let selection = selection_named(select)?;
         let config = self.project().await?;
@@ -448,7 +496,15 @@ impl<V: DevVms> Server<V> {
         let refused =
             stage::refused_before_the_reach(config.root(), &entry, &self.secrets_dir, &read_as);
         refused.await.map_err(NoRehearsal::before_the_boot)?;
-        let vm = match self.dev_vms.up(&config, machine).await {
+        let until = self.dev_vms.wait_ends();
+        let up = tokio::select! {
+            // A cancel is read first, so that a VM that came up as the
+            // call was canceled is left to the next call.
+            biased;
+            () = canceled.cancelled() => return Err(NoRehearsal::Canceled),
+            up = self.dev_vms.up_by(&config, machine, until) => up,
+        };
+        let vm = match up {
             Ok(vm) => vm,
             Err(NoDevVm::NotUp { vm, .. }) => {
                 return Ok(json!({
@@ -463,7 +519,27 @@ impl<V: DevVms> Server<V> {
             }
             Err(error) => return Err(NoRehearsal::NoVm(error)),
         };
-        let started = self.start_rehearsal(vm, config, machine.to_owned(), selection.clone());
+        let turn = match tokio::time::timeout_at(until, self.turn(canceled)).await {
+            Ok(Some(turn)) => turn,
+            Ok(None) => {
+                self.dev_vms.keep(machine, vm);
+                return Err(NoRehearsal::Canceled);
+            }
+            Err(_not_in_time) => {
+                self.dev_vms.keep(machine, vm);
+                tracing::info!(
+                    machine,
+                    "a rehearsal's turn to start did not come within its wait, and nothing started"
+                );
+                return Ok(json!({
+                    "run": null,
+                    "machine": machine,
+                    "select": selection,
+                    "vm": "up",
+                }));
+            }
+        };
+        let started = self.start_rehearsal(turn, vm, config, machine.to_owned(), selection.clone());
         let start = started.await?;
         Ok(json!({
             "run": start.run,
@@ -482,17 +558,18 @@ impl<V: DevVms> Server<V> {
     ///
     /// The run is its worker's own, as that of
     /// [`Server::start_apply`](super::Server::start_apply) is: a task of
-    /// the session reads its stream to its end, and
-    /// [`Server::one_run`](super::Server::one_run) is held until the run
-    /// has said its name.
+    /// the session reads its stream to its end, and `turn`, the call's
+    /// hold of [`Server::one_run`](super::Server::one_run), is kept until
+    /// the run has said its name. Nothing here reads the call's token: a
+    /// cancel that comes once the start is under way changes nothing.
     async fn start_rehearsal(
         &self,
+        _turn: MutexGuard<'_, ()>,
         vm: DevVm<V::Session>,
         config: Config,
         machine_id: String,
         selection: Vec<SelectionName>,
     ) -> Result<RunStart, NotStarted> {
-        let _one_start = self.one_run.lock().await;
         let approval = Approval::Yes { selection };
         let mode = Mode::Apply { approval };
         let (pass, passed) = tokio::sync::mpsc::unbounded_channel();
@@ -601,7 +678,7 @@ mod tests {
         boots: Arc<AtomicUsize>,
         up: watch::Sender<bool>,
         under_way: watch::Receiver<bool>,
-        _in_flight: watch::Sender<()>,
+        in_flight: watch::Sender<()>,
         sessions: Sessions,
     }
 
@@ -697,20 +774,71 @@ setup: (params, system) =>
             boots,
             up,
             under_way: is_under_way,
-            _in_flight: in_flight,
+            in_flight,
             sessions,
         }
     }
 
     /// Call the rehearsal tool of `server` for the machine `web` and the
-    /// part of its plan that `select` names.
+    /// part of its plan that `select` names, as a call no client cancels.
     async fn rehearse(server: &Server<StandInVms>, select: &[&str]) -> CallToolResult {
         let call = RehearseArgs {
             machine: "web".to_owned(),
             select: select.iter().map(|name| (*name).to_owned()).collect(),
         };
-        answer(server.plan_rehearse(Parameters(call))).await
+        rehearse_as(server, call, &CancellationToken::new()).await
     }
+
+    /// Call the rehearsal tool of `server` with `call`, as a call whose
+    /// token is `canceled`: the test plays the client that cancels it.
+    async fn rehearse_as(
+        server: &Server<StandInVms>,
+        call: RehearseArgs,
+        canceled: &CancellationToken,
+    ) -> CallToolResult {
+        answer(async { Ok(server.rehearsed(call, canceled).await) }).await
+    }
+
+    /// A call of the rehearsal tool for the whole plan of `web`.
+    fn whole_plan() -> RehearseArgs {
+        RehearseArgs {
+            machine: "web".to_owned(),
+            select: Vec::new(),
+        }
+    }
+
+    /// Whether the session's boot of the dev VM of `web` stands as `stands`
+    /// says of it, where no call holds it.
+    fn boot_of_web(
+        server: &Server<StandInVms>,
+        stands: impl FnOnce(Option<&Boot<StandInVms>>) -> bool,
+    ) -> bool {
+        let one = server.dev_vms.of_machine("web");
+        one.boot.try_lock().is_ok_and(|boot| stands(boot.as_ref()))
+    }
+
+    /// Wait until `holds`, with the runtime's other tasks run meanwhile
+    /// and no wait on a clock, within the budget.
+    async fn until(holds: impl Fn() -> bool) {
+        let waited = async {
+            while !holds() {
+                tokio::task::yield_now().await;
+            }
+        };
+        let waited = tokio::time::timeout(STAND_IN_BUDGET, waited).await;
+        waited.expect("what the test waits on came");
+    }
+
+    /// Wait until the boot of the dev VM of `web` has ended, with no call
+    /// handed it yet.
+    async fn boot_ended(server: &Server<StandInVms>) {
+        let ended = |boot: Option<&Boot<StandInVms>>| boot.is_some_and(JoinHandle::is_finished);
+        until(|| boot_of_web(server, ended)).await;
+    }
+
+    /// What a call that was canceled as it waited says.
+    const CANCELED_AND_NO_RUN: &str =
+        "the client canceled the call as it waited to start its run. No run was started.";
 
     /// What a call of a tool is answered with, within the budget.
     async fn answer(
@@ -969,7 +1097,7 @@ setup: (params, system) =>
             machine: "db".to_owned(),
             select: Vec::new(),
         };
-        let rehearsal = answer(rehearsed.server.plan_rehearse(Parameters(call))).await;
+        let rehearsal = rehearse_as(&rehearsed.server, call, &CancellationToken::new()).await;
         let first_again = runs_list(&rehearsed.server, "web").await;
 
         let vm = |result: &CallToolResult| {
@@ -1153,13 +1281,242 @@ setup: (params, system) =>
         let state = asked.request_state.expect("the ask's state");
         let yes = json!({ "action": "accept", "content": { "apply": true } });
         let yes = InputResponses::from([(apply::ASK.to_owned(), yes)]);
-        let answered = server.answered(&call, &state, Some(&yes));
+        let no_cancel = CancellationToken::new();
+        let answered = server.answered(&call, &state, Some(&yes), &no_cancel);
         let result = answered.await.expect("the apply started");
         let result = result.structured_content.expect("a result");
         assert_eq!(result["run"], RUN);
         assert_eq!(boots(), 7, "the VM the ask waited on is the run's");
         let line = started(&steps).expect("a worker was started");
         assert!(line.contains(" --change-set "), "{line}");
+    }
+
+    #[tokio::test]
+    async fn a_rehearsal_its_client_canceled_while_its_vm_boots_starts_no_run_once_the_vm_is_up_and_the_boot_goes_on()
+     {
+        let mut rehearsed = server(false, STAND_IN_BUDGET).await;
+        let server = &rehearsed.server;
+        let canceled = CancellationToken::new();
+        let waiting = rehearse_as(server, whole_plan(), &canceled);
+        tokio::pin!(waiting);
+
+        // The call waits on its VM's boot, which is under way.
+        let under_way = rehearsed.under_way.wait_for(|under_way| *under_way);
+        tokio::select! {
+            biased;
+            result = &mut waiting => panic!("the call returned with no VM up: {result:?}"),
+            under_way = under_way => drop(under_way.expect("the boot lives")),
+        }
+
+        // Its client cancels it, and it stops waiting.
+        canceled.cancel();
+        let result = waiting.await;
+
+        assert_eq!(result.is_error, Some(true), "{result:?}");
+        assert_eq!(tool_text(&result), CANCELED_AND_NO_RUN);
+
+        // The boot goes on: the VM comes up, and nothing starts in it.
+        rehearsed.up.send_replace(true);
+        boot_ended(server).await;
+        let taken = rehearsed.steps.taken();
+        assert_eq!(taken, [""; 0], "nothing was staged or started");
+
+        // The next call finds that boot's VM, and starts its run there.
+        let result = rehearse(server, &[]).await;
+        assert_eq!(
+            result.structured_content,
+            Some(json!({ "run": RUN, "machine": "web", "select": [], "vm": "up" }))
+        );
+        assert_eq!(
+            rehearsed.boots.load(Ordering::Relaxed),
+            1,
+            "the VM was booted once"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rehearsal_its_client_canceled_while_it_waits_its_turn_to_start_starts_no_run_and_the_next_call_starts_its_run_in_that_vm()
+     {
+        let rehearsed = server(true, STAND_IN_BUDGET).await;
+        let server = &rehearsed.server;
+
+        // Another call's worker has the turn, and the call waits behind
+        // it, with its VM in hand.
+        let turn = server.one_run.try_lock().expect("no call has the turn");
+        let canceled = CancellationToken::new();
+        let waiting = rehearse_as(server, whole_plan(), &canceled);
+        tokio::pin!(waiting);
+        let booted = || rehearsed.boots.load(Ordering::Relaxed) == 1;
+        let vm_taken = until(|| booted() && boot_of_web(server, |boot| boot.is_none()));
+        tokio::select! {
+            biased;
+            result = &mut waiting => panic!("the call returned without its turn: {result:?}"),
+            () = vm_taken => {}
+        }
+
+        // Its client cancels it, and it stops waiting for its turn.
+        canceled.cancel();
+        let result = waiting.await;
+        drop(turn);
+
+        assert_eq!(result.is_error, Some(true), "{result:?}");
+        assert_eq!(tool_text(&result), CANCELED_AND_NO_RUN);
+        let taken = rehearsed.steps.taken();
+        assert_eq!(taken, [""; 0], "nothing was staged or started");
+
+        // The VM the call was handed is the next call's to find.
+        let result = rehearse(server, &[]).await;
+        assert_eq!(
+            result.structured_content,
+            Some(json!({ "run": RUN, "machine": "web", "select": [], "vm": "up" }))
+        );
+        assert_eq!(
+            rehearsed.boots.load(Ordering::Relaxed),
+            1,
+            "the VM was booted once"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_apply_its_client_canceled_while_it_waits_its_turn_to_start_starts_no_run() {
+        let rehearsed = server(true, STAND_IN_BUDGET).await;
+        let server = &rehearsed.server;
+        let call = apply_call(server);
+        let (revision, capabilities) = asked_client();
+        let asked = server.ask(&call, Some(&revision), Some(&capabilities));
+        let asked = asked.await.expect("a person is asked");
+        let state = asked.request_state.expect("the ask's state");
+        let yes = json!({ "action": "accept", "content": { "apply": true } });
+        let yes = InputResponses::from([(apply::ASK.to_owned(), yes)]);
+
+        // Another call's worker has the turn, and the call that brings the
+        // yes waits behind it, with its VM in hand.
+        let turn = server.one_run.try_lock().expect("no call has the turn");
+        let canceled = CancellationToken::new();
+        let answered = server.answered(&call, &state, Some(&yes), &canceled);
+        tokio::pin!(answered);
+        let vm_taken = until(|| boot_of_web(server, |boot| boot.is_none()));
+        tokio::select! {
+            biased;
+            result = &mut answered => panic!("the call returned without its turn: {result:?}"),
+            () = vm_taken => {}
+        }
+
+        // Its client cancels it, and it stops waiting for its turn.
+        canceled.cancel();
+        let refused = tokio::time::timeout(STAND_IN_BUDGET, answered).await;
+        let refused = refused
+            .expect("the call returned")
+            .expect_err("no run started");
+        drop(turn);
+
+        assert!(matches!(refused, NoRun::Canceled), "{refused:?}");
+        let answered = refused.answer().expect("a tool error");
+        let CallToolResponse::Complete(result) = answered else {
+            panic!("the call was answered with an ask: {answered:?}");
+        };
+        assert_eq!(
+            tool_text(&result),
+            format!("the apply was approved, and {CANCELED_AND_NO_RUN}")
+        );
+        let taken = rehearsed.steps.taken();
+        assert_eq!(taken, [""; 0], "nothing was staged or started");
+        // The VM the call was handed is the next call's to find.
+        boot_ended(server).await;
+        assert_eq!(rehearsed.boots.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn a_rehearsal_whose_turn_to_start_does_not_come_within_the_wait_starts_no_run_and_returns_run_as_null_with_vm_as_up_and_the_next_call_starts_its_run_in_that_vm()
+     {
+        // A call that waits no time at all: no test waits on a clock.
+        let mut rehearsed = server(true, Duration::ZERO).await;
+        let not_started =
+            |vm: &str| json!({ "run": null, "machine": "web", "select": [], "vm": vm });
+
+        // Another call's worker has the turn, so no call here starts a
+        // run. A call made before the boot has ended says `booting`, and
+        // one made after has its VM, and its wait is over before its turn
+        // comes.
+        let turn = rehearsed.server.one_run.try_lock();
+        let turn = turn.expect("no call has the turn");
+        let up = async {
+            loop {
+                let result = rehearse(&rehearsed.server, &[]).await;
+                assert_ne!(result.is_error, Some(true), "{result:?}");
+                if result.structured_content != Some(not_started("booting")) {
+                    return result;
+                }
+            }
+        };
+        let result = tokio::time::timeout(STAND_IN_BUDGET, up).await;
+        let result = result.expect("the boot ended");
+        drop(turn);
+
+        assert_eq!(result.structured_content, Some(not_started("up")));
+        let taken = rehearsed.steps.taken();
+        assert_eq!(taken, [""; 0], "nothing was staged or started");
+
+        // The next call, whose turn comes, starts its run in that VM.
+        rehearsed.server.dev_vms.wait = STAND_IN_BUDGET;
+        let result = rehearse(&rehearsed.server, &[]).await;
+        assert_eq!(
+            result.structured_content,
+            Some(json!({ "run": RUN, "machine": "web", "select": [], "vm": "up" }))
+        );
+        assert_eq!(
+            rehearsed.boots.load(Ordering::Relaxed),
+            1,
+            "the VM was booted once"
+        );
+        assert!(
+            started(&rehearsed.steps).is_some(),
+            "{:?}",
+            rehearsed.steps.taken()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cancel_that_comes_once_the_run_has_said_its_name_leaves_the_run_in_flight() {
+        // A rehearsal.
+        let rehearsed = server(true, STAND_IN_BUDGET).await;
+        let canceled = CancellationToken::new();
+        let result = rehearse_as(&rehearsed.server, whole_plan(), &canceled).await;
+        assert_eq!(result.structured_content.expect("a result")["run"], RUN);
+        canceled.cancel();
+        still_in_flight(&rehearsed).await;
+
+        // An apply a person said yes to.
+        let rehearsed = server(true, STAND_IN_BUDGET).await;
+        let server = &rehearsed.server;
+        let call = apply_call(server);
+        let (revision, capabilities) = asked_client();
+        let asked = server.ask(&call, Some(&revision), Some(&capabilities));
+        let state = asked.await.expect("a person is asked").request_state;
+        let state = state.expect("the ask's state");
+        let yes = json!({ "action": "accept", "content": { "apply": true } });
+        let yes = InputResponses::from([(apply::ASK.to_owned(), yes)]);
+        let canceled = CancellationToken::new();
+        let answered = server.answered(&call, &state, Some(&yes), &canceled);
+        let result = answered.await.expect("the apply started");
+        assert_eq!(result.structured_content.expect("a result")["run"], RUN);
+        canceled.cancel();
+        still_in_flight(&rehearsed).await;
+    }
+
+    /// Hold that the run of the fixture's session is watched still: its
+    /// worker was started and has not ended, and once the test lets it go,
+    /// the task that watches the run sees it end. A run a cancel had cut
+    /// would have nobody to see that.
+    async fn still_in_flight(rehearsed: &Rehearsed) {
+        let ended = || {
+            let taken = rehearsed.steps.taken();
+            taken.contains(&"the worker ended".to_owned())
+        };
+        assert!(started(&rehearsed.steps).is_some(), "a worker was started");
+        assert!(!ended(), "the run was ended: {:?}", rehearsed.steps.taken());
+        rehearsed.in_flight.send_replace(());
+        until(ended).await;
     }
 
     /// Write `plan` as the machine `web`'s plan file in the project of

@@ -31,16 +31,17 @@ use nix::{
     },
     unistd::Pid,
 };
+use rmcp::model::{CallToolResponse, InputResponses};
 use serde_json::{Value, json};
 
 use lusid_apply_stdio::{AppUpdate, RunEnding, Sequenced};
 
 use crate::harness::{
-    Gate, MACHINE, Person, Run, ScratchProject, directory_plan, final_line, wait_for,
+    Gate, MACHINE, Person, Run, ScratchProject, directory_plan, discover, final_line, wait_for,
     wait_until_over, within_budget,
 };
 use crate::mcp::{plan_preview, text, value};
-use crate::mcp_apply::{apply, previewed, yes};
+use crate::mcp_apply::{apply, apply_once, previewed, yes};
 use crate::mcp_cancel::{run_cancel, yes_to_both};
 use crate::mcp_runs::{run_events, runs_list};
 use crate::preview::program_then_command;
@@ -792,6 +793,80 @@ fn the_apply_tool_returns_its_run_s_name_while_the_run_is_held_and_the_run_finis
         .filter(|path| path.to_string_lossy().ends_with("change-set.json"))
         .collect();
     assert_eq!(staged, Vec::<std::path::PathBuf>::new(), "{server}");
+}
+
+/// The line the server logs where a call finds another call's worker with
+/// the turn to start.
+const WAITS_ITS_TURN: &str = "a call waits its turn to start a run";
+
+/// The line the server logs where a call was canceled as it waited.
+const CANCELED_BEFORE_ITS_START: &str =
+    "a call was canceled as it waited its turn, and starts no run";
+
+/// The server reads the cancel its client sends: the call that brought a
+/// yes waits its turn behind a preview that is held, its client cancels
+/// it there, and its turn then comes. No apply starts.
+#[test]
+fn an_apply_whose_client_cancels_the_call_that_brought_the_yes_as_it_waits_its_turn_starts_no_run()
+{
+    let project = one_directory_project();
+    let gate = project.gate();
+    let person = Person::who_answers(yes());
+
+    let (listing, server) = project.mcp_logged(
+        person,
+        &[],
+        &[gate.hold_at("ResourcesComplete")],
+        &["--log", "info", "mcp"],
+        discover(),
+        async |client, log| {
+            // The preview whose change set the apply names, let go at its
+            // hold.
+            let let_go = async { drop(gate.held_meanwhile().await) };
+            let (preview, ()) = tokio::join!(plan_preview(client, MACHINE), let_go);
+            let digest = value(&preview)["digest"].as_str().expect("a digest");
+            let CallToolResponse::InputRequired(ask) = apply_once(client, digest, None).await
+            else {
+                panic!("a first call is asked");
+            };
+            let state = ask.request_state.expect("the ask has its state");
+
+            // A second preview is held, and has the turn meanwhile.
+            let canceled = async {
+                let held = gate.held_meanwhile().await;
+                let said_yes = InputResponses::from([("approve".to_owned(), yes())]);
+                let answered = Box::pin(apply_once(client, digest, Some((said_yes, &state))));
+                tokio::select! {
+                    biased;
+                    answered = answered => panic!("the call returned without its turn: {answered:?}"),
+                    () = log.holds(WAITS_ITS_TURN) => {}
+                }
+                // The call's future is dropped there, which sends the
+                // protocol's cancel for it.
+                log.holds(CANCELED_BEFORE_ITS_START).await;
+                drop(held);
+            };
+            let (_second_preview, ()) = tokio::join!(plan_preview(client, MACHINE), canceled);
+            runs_list(client, MACHINE).await
+        },
+    );
+
+    assert_eq!(server.code, Some(0), "{server}");
+    assert!(server.stderr.contains(WAITS_ITS_TURN), "{server}");
+    assert!(
+        server.stderr.contains(CANCELED_BEFORE_ITS_START),
+        "{server}"
+    );
+    // The two previews, and no apply: in the listing and on disk.
+    let listed = value(&listing)["runs"].as_array().expect("the runs");
+    let kinds: Vec<_> = listed.iter().map(|run| &run["kind"]).collect();
+    assert_eq!(kinds, ["preview", "preview"], "{listing:?}: {server}");
+    let records = project.records();
+    assert!(
+        records.iter().all(|(name, _)| !name.ends_with("-apply")),
+        "{records:?}"
+    );
+    assert!(!project.target().exists(), "nothing was applied");
 }
 
 /// Every file under the directory at `dir`, at any depth.

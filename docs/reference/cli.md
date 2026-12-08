@@ -1309,6 +1309,12 @@ A client that is handed the form and never answers gets no run either.
 - Nobody watches the run. It stops before any change the change set does not hold, as `failed` with the kind `not-as-approved`, and `ended` lists each difference. An atom the preview called `Unknown` that turns out to change ends it as `needs-approval`. After either, preview again and apply that change set.
 - One apply runs on a machine at a time. A second is a tool error that names the run in flight.
 
+**A call its client canceled as it waits starts no run.** The call that brings the yes may wait: on its dev VM, and on its turn to start behind another call's worker.
+
+- Canceled there, it stops waiting and starts nothing, and its yes is spent. A boot it waited on goes on. The protocol sends such a call no answer.
+- A cancel is read until the call's turn comes, and no later. One that comes while the run is being started, or once the run has said its name, changes nothing: the run is its worker's own, and `runs_list` names it. [`run_cancel`](#run_cancel-and-dev_run_cancel) stops a run on the machine, and `dev_run_cancel` one in its dev VM.
+- The wait for its turn has no bound of time: a clock does not spend a person's yes. So a client that only gives up on the call, and sends no cancel, leaves it to go on in the server. The run starts when its turn comes, and `runs_list` names it.
+
 What reaching the machine stages is what `apply <machine>` stages, by each way in. On this machine the change set goes into lusid's cache directory, as a file only this user reads. It is removed once the run is over, or as the server ends where the run goes on.
 
 ### `plan_rehearse`
@@ -1337,16 +1343,24 @@ What reaching the machine stages is what `apply <machine>` stages, by each way i
 
 **Where the VM is not up.** The call waits on its VM as [A call that reaches a dev VM](#a-call-that-reaches-a-dev-vm) says, for up to 180 seconds:
 
-- Where the VM is ready by then, the call starts the run and returns its name.
+- Where the VM is ready by then, the call takes its turn to start, starts the run and returns its name.
 - Where it is not, the call starts no run, and returns how the VM stands, as `booting` or as `waiting`:
 
   ```json
   { "machine": "web", "run": null, "select": [], "vm": "booting" }
   ```
 
-- A later call waits on the same boot, for up to 180 seconds more, and starts the run once the VM is ready. So call again until `vm` is `up`.
+- A later call waits on the same boot, for up to 180 seconds more, and starts the run once the VM is ready and its turn has come. So call again until `run` holds a name.
 - No run starts between two calls. A rehearsal applies the plan as it stands at the call that returns its name.
-- A call the client canceled, or gave up on, goes on in the server. Where it was waiting on its VM, or on its turn to start behind another call's run, the run still starts once that wait ends, and its name goes to nobody. `runs_list` with `dev` set names it.
+- The 180 seconds bound all that a call waits on before its run starts: its VM, and then its turn to start behind another call's worker. A call whose VM is up and whose turn does not come by then starts no run, and returns `run` as `null` with `vm` as `up`. The VM is the next call's to find, so call again.
+
+  ```json
+  { "machine": "web", "run": null, "select": [], "vm": "up" }
+  ```
+
+- A call its client canceled as it waits, on its VM or on its turn, starts no run. It stops waiting, and the boot goes on for the next call. The protocol sends such a call no answer.
+- A cancel is read until the call's turn comes, and no later. One that comes while the run is being started, or once the run has said its name, changes nothing: the run is its worker's own, and `runs_list` with `dev` set names it. [`dev_run_cancel`](#run_cancel-and-dev_run_cancel) stops a run.
+- A client that only gives up on a call, and sends no cancel, leaves it to go on in the server. Its run starts within the same 180 seconds or not at all, and `runs_list` with `dev` set names a run that started.
 
 Each of these is a tool error, and no run starts. Every tool error the tool makes itself ends with the sentence "No run was started":
 
