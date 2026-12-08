@@ -76,14 +76,20 @@ mod tests {
 
     use super::*;
 
-    /// How long a watch may take to see a reader go. It sees it at once,
-    /// so only one that hangs meets this.
+    /// How long a watch may take to see a reader go. It sees it as the
+    /// last copy of the reader closes, so only one that hangs meets this.
     const BUDGET: Duration = Duration::from_secs(300);
 
     /// Whether `gone` is still waiting, once the runtime has read what
     /// the kernel has to say of its pipe: the first poll starts the watch,
     /// the runtime reads the kernel's events as the test yields, and the
     /// second poll finds what it read.
+    ///
+    /// Only a watch that should wait is asked this. A test does not hold
+    /// every copy of a pipe it makes: a child that another test of this
+    /// binary starts holds a copy of each descriptor until it execs, so a
+    /// reader the test closed may still be open. A watch that should
+    /// resolve is awaited.
     async fn waits(gone: &mut Gone) -> bool {
         for _ in 0..2 {
             let resolved = tokio::select! {
@@ -123,10 +129,6 @@ mod tests {
         drop(reader);
         assert!(waits(&mut gone).await, "one holder is there");
         drop(second);
-        assert!(
-            !waits(&mut reader_gone(&writer)).await,
-            "no holder is there"
-        );
 
         let error = tokio::time::timeout(BUDGET, gone)
             .await
