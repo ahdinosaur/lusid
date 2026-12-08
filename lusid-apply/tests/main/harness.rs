@@ -522,6 +522,18 @@ impl Machine {
     /// `start` and told that the directory `told` names was staged for it,
     /// then `args`.
     fn worker_told(&self, start: &str, told: &str, args: &[&str]) -> Command {
+        let mut command = self.worker_over(start);
+        command
+            .args(["--stage-of", &self.user])
+            .arg("--staged")
+            .arg(told)
+            .args(args);
+        command
+    }
+
+    /// The worker of this machine over the project staged for the run
+    /// `start`, told nothing yet of what was staged.
+    fn worker_over(&self, start: &str) -> Command {
         let staged = self.runs().join(start);
         let mut command = Command::new(self.dir.join("lusid-apply"));
         in_scratch(&mut command, &self.dir, Stdio::piped());
@@ -530,11 +542,7 @@ impl Machine {
             .arg(staged.join("project"))
             .arg("--plan")
             .arg(staged.join("project").join("plan.lusid"))
-            .args(["--system", &declared()])
-            .args(["--stage-of", &self.user])
-            .arg("--staged")
-            .arg(told)
-            .args(args);
+            .args(["--system", &declared()]);
         command
     }
 
@@ -565,6 +573,25 @@ impl Machine {
     /// refuses: its exit code and what it wrote to stdout and to stderr.
     pub(crate) fn run_told(&self, start: &str, told: &str) -> (Option<i32>, String, String) {
         let output = wait_on(self.worker_told(start, told, &["--yes"]), &[]);
+        (
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    }
+
+    /// Run this machine's worker over the plan file of the run `start`,
+    /// with `--yes` and told the user's stage `user` and no directory in
+    /// it, a command line it refuses: its exit code and what it wrote to
+    /// stdout and to stderr.
+    pub(crate) fn run_of_stage_alone(
+        &self,
+        start: &str,
+        user: &str,
+    ) -> (Option<i32>, String, String) {
+        let mut command = self.worker_over(start);
+        command.args(["--yes", "--stage-of", user]);
+        let output = wait_on(command, &[]);
         (
             output.status.code(),
             String::from_utf8_lossy(&output.stdout).into_owned(),

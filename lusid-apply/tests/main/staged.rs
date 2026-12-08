@@ -262,6 +262,34 @@ fn a_worker_and_what_holds_a_directory_told_a_name_and_no_user_s_stage_are_refus
     assert_eq!(holds(&staged), ["project", "secrets"]);
 }
 
+/// A user's stage is told only beside a directory in it: alone, it is a
+/// word the worker would drop with nothing said, so the command line does
+/// not read, whatever the user's name is.
+#[test]
+fn a_worker_told_a_user_s_stage_and_no_directory_in_it_is_refused_with_exit_2_and_nothing_made_or_removed()
+ {
+    let scratch = Scratch::where_a_program_runs();
+    let machine = Machine::in_dir(scratch.dir.path());
+    // A plan that would make something, were it run, and a run's directory
+    // that nobody holds, which a run that took its own would remove.
+    let staged = machine.stage("run", &one_directory_plan(&scratch.target()));
+
+    for user in ["deploy", "../x"] {
+        let (code, stdout, stderr) = machine.run_of_stage_alone("run", user);
+
+        assert_eq!(code, Some(2), "{user:?}: {stderr}");
+        assert_eq!(stdout, "", "{user:?}");
+        assert!(stderr.contains("--staged"), "{user:?}: {stderr}");
+        assert!(stderr.contains("--hold-staged"), "{user:?}: {stderr}");
+    }
+
+    assert!(scratch.target_holds().is_empty(), "no plan ran");
+    assert!(!records_dir(scratch.dir.path()).exists(), "no run began");
+    assert_eq!(holds(&scratch.dir.path().join("stage")), ["deploy"]);
+    assert_eq!(holds(&machine.runs()), ["run"]);
+    assert_eq!(holds(&staged), ["project", "secrets"]);
+}
+
 #[test]
 fn a_read_of_the_records_is_told_of_nothing_staged() {
     let scratch = Scratch::where_a_program_runs();

@@ -70,7 +70,8 @@
 //! worker's own file, in the part of it that is one user's alone:
 //! `--staged` takes the directory's one name, and `--stage-of` that user's.
 //! A name that is not one part of a path, or that no directory stands
-//! under, exits `2` with no stream, and removes nothing.
+//! under, exits `2` with no stream, and removes nothing. So does a
+//! `--stage-of` with neither `--staged` nor `--hold-staged` beside it.
 //!
 //! `--hold-staged` runs no plan: it makes such a directory and holds it for
 //! the start that will stage into it, until its stdin ends. Stdout is one
@@ -92,7 +93,7 @@
 //! It exits `0` once the cancel is written to the run, and does not wait
 //! for the run's end.
 
-use clap::Parser;
+use clap::{ArgGroup, Parser};
 use lusid_plan::SelectionName;
 use std::{io::Write, path::PathBuf};
 use tracing::{debug, error, warn};
@@ -132,6 +133,7 @@ const OF_A_RUN: [&str; 17] = [
 
 #[derive(Parser, Debug)]
 #[command(name = "lusid-apply", about = "Apply a Lusid plan.", version)]
+#[command(group = ArgGroup::new("a_staged_directory").args(["staged", "hold_staged"]).multiple(true))]
 struct Cli {
     /// Absolute or relative path to the project's directory on this
     /// machine: the one that holds `lusid.toml`, or where its plan files
@@ -331,7 +333,8 @@ struct Cli {
     /// this machine to start it. `stage/<USER>` beside this worker's own
     /// file is that user's alone, so two users of one machine each stage
     /// where the other writes nothing. USER is one name, as NAME is.
-    #[arg(long = "stage-of", value_name = "USER", conflicts_with_all = ["list_runs", "show_run", "cancel_run"])]
+    /// Refused with neither of the two beside it.
+    #[arg(long = "stage-of", value_name = "USER", requires = "a_staged_directory", conflicts_with_all = ["list_runs", "show_run", "cancel_run"])]
     stage_of: Option<String>,
 
     /// Make the directory `stage/<USER>/runs/<NAME>` beside this worker's
@@ -531,11 +534,12 @@ async fn start(cli: Cli, paths: Result<Paths, PathsError>) {
         return;
     }
     // What holds a run's directory for its start is no run either.
-    // `--stage-of` is there with either flag that names a directory: the
-    // command line is refused without it.
-    debug_assert!(
-        cli.stage_of.is_some() || (cli.staged.is_none() && cli.hold_staged.is_none()),
-        "a directory was named and no user's stage"
+    // `--stage-of` is there with either flag that names a directory, and
+    // only with one: the command line is refused otherwise.
+    debug_assert_eq!(
+        cli.stage_of.is_some(),
+        cli.staged.is_some() || cli.hold_staged.is_some(),
+        "a directory was named and no user's stage, or a user's stage and no directory"
     );
     let stage_of = cli.stage_of.as_deref().unwrap_or_default();
     if let Some(name) = cli.hold_staged.as_deref() {
