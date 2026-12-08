@@ -18,6 +18,10 @@ impl Paths {
         Self { base }
     }
 
+    pub fn cache_dir(&self) -> &Path {
+        self.base.cache_dir()
+    }
+
     pub fn images_dir(&self) -> PathBuf {
         self.base.cache_dir().join("vm/images")
     }

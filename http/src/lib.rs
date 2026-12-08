@@ -2,7 +2,8 @@
 //!
 //! Wraps `reqwest` with sensible defaults (gzip/brotli, read timeout) and exposes
 //! a streaming `download_file` that writes through a `.tmp` sidecar and renames on
-//! success - so partial downloads never appear as completed files.
+//! success - so a download that is cut never appears as a completed file. A
+//! machine that goes down can still leave one: nothing is synced.
 //!
 //! The client is built at its first use, since building it reads the machine's
 //! CA certificates and fails where there are none: a run that fetches nothing
@@ -90,8 +91,10 @@ impl HttpClient {
     ///
     /// If `file_path` already exists, this is a no-op - the URL is trusted to be
     /// content-stable. The download is staged to a `.tmp` sidecar and atomically
-    /// renamed on success, so interrupted runs don't leave a half-written file
-    /// masquerading as complete. A response with a client or server error status
+    /// renamed on success, so a run that is cut doesn't leave a half-written
+    /// file masquerading as complete. Nothing is synced, so a machine that
+    /// goes down can leave the name with part of the bytes: a caller that
+    /// must know checks the bytes. A response with a client or server error status
     /// (a 404, a 500) is an error, and its body is never written.
     ///
     /// Note(cc): no retry, resume, or content verification (checksum, etag) yet.

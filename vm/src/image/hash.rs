@@ -28,6 +28,17 @@ pub enum VmImageHashError {
     },
 }
 
+impl VmImageHashError {
+    /// Whether the sums file is at fault, whatever the image holds: it has
+    /// no sum for the image, or a line that is no sum.
+    pub fn is_of_the_sums_file(&self) -> bool {
+        matches!(
+            self,
+            VmImageHashError::HashNotFound { .. } | VmImageHashError::MalformedLine { .. }
+        )
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum VmImageHash<'a> {
     Sha512Sums { path: &'a Path },

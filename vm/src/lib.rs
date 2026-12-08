@@ -49,12 +49,24 @@
 //!   was told to. A state that holds
 //!   bytes and does not parse is refused and nothing is removed: it may be
 //!   a newer lusid's, with a VM's disk beside it.
-//! - **The image cache is not held.** A machine that goes down between an
-//!   image's download and its sync can leave the image's name with part of
-//!   its bytes, or the sums file's. Each setup then fails on the image's
-//!   check, by name, until the file is removed by hand. No VM is made over
-//!   it. The cache's directory is not held either where the first setup on
-//!   a machine made it: its name in its parent is not synced.
+//! - **A cached image that fails its check is fetched again**, in the same
+//!   setup: a machine that goes down in an image's download can leave the
+//!   image's name, or the sums file's, with part of its bytes. The setup
+//!   removes and fetches what it did not itself fetch: the sums file alone
+//!   where that holds no sum for the image, and otherwise whichever of the
+//!   two was cached. So a setup downloads each file once at most, and one
+//!   that still fails is refused. While upstream's own image and sums file
+//!   disagree, every setup downloads the image once and is refused. The
+//!   image fetched may be a newer build, and a VM made over the one removed
+//!   then has an overlay over another image. That takes a cache that went
+//!   bad after the VM was made, a VM of a lusid that did not sync the sums
+//!   file, or two setups at once: nothing locks the cache. The crate's
+//!   README has the whole of it.
+//! - **The cache of a VM that is made is held.** Once the check passes, the
+//!   image, the sums file, `images/` and each directory above it up to the
+//!   one that holds the cache directory's name are synced, before the
+//!   overlay is made. A directory above that which the same setup made is
+//!   not.
 //! - **What a guest wrote is the guest's.** A VM that was up when its machine
 //!   went down has an overlay as its guest left it, for the guest to mend.
 //! - **A VM is running** where something answers on its QMP socket,

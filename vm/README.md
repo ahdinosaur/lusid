@@ -7,7 +7,8 @@ reachable over SSH at `127.0.0.1:<ssh_port>`. Behind that single call:
 
 1. **Image** ([`image/`](src/image)) - look the machine's `(arch, os)` up in
    the compiled-in [`images.toml`](images.toml); download + SHA-validate the
-   qcow2 and sums file into `cache_dir/vm/images/`.
+   qcow2 and sums file into `cache_dir/vm/images/`, fetch a cached file
+   again where the check fails, and sync the cache.
 2. **Setup** ([`instance/setup/`](src/instance/setup)) - create `overlay.qcow2`
    backed by the cached image, copy OVMF UEFI vars into a per-VM qcow2,
    mint an ed25519 SSH keypair, and produce a cloud-init seed ISO that
@@ -54,8 +55,8 @@ A VM's login is the user a session is opened as. The caller picks it with `VmOpt
   machine that goes down in a setup, or just after one, comes back with no
   `state.json`, or with a whole one beside an overlay, a seed and a key that
   are whole, or without the instance's directory, which is no VM. The
-  overlay's backing image sits in the cache, and `setup_instance` syncs it
-  and its directory before the overlay is made. A setup waits on the disk
+  overlay's backing image sits in the cache, which is synced before the
+  overlay is made, as below. A setup waits on the disk
   for these, once for each VM made, and a start of a VM that is there waits
   for none. No test takes a machine down: this rests on what `fsync`
   promises, and on a disk that keeps what it said it wrote.
@@ -65,13 +66,27 @@ A VM's login is the user a session is opened as. The caller picks it with `VmOpt
   to. The files beside it are no more known to be whole. A state that holds bytes and does not parse is
   refused, and nothing is removed: it may be a newer lusid's, with a VM's
   disk beside it.
-- **The image cache is not held.** A machine that goes down between an
-  image's download and its sync can leave the image's name with part of its
-  bytes, or the sums file's. Each setup then fails on the image's check, by
-  name, until the file is removed from `<cache_dir>/vm/images/` by hand. No
-  VM is made over it. The cache's directory is not held either where the
-  first setup on a machine made it: `setup_instance` syncs the image and
-  `images/`, and not the name of `images/` in its parent.
+- **A cached image that fails its check is fetched again**, in the same
+  setup. A machine that goes down in an image's download can leave the
+  image's name, or the sums file's, with part of its bytes. Every setup
+  checks the image against the sums file, and where the check fails it
+  removes and fetches what it did not itself fetch: the sums file alone
+  where that holds no sum for the image, and otherwise whichever of the two
+  was cached. A file the setup fetched is upstream's as it stands, so a
+  setup downloads each file once at most, and one that still fails is
+  refused by the check's name. While upstream's own image and sums file
+  disagree, every setup downloads the image once and is refused: nothing
+  bounds that across setups but that each is someone's start of a dev VM.
+  Upstream's URLs are its latest build, so the image fetched may be a newer
+  one, and a VM made over the image that was removed then has an overlay
+  over another image. That takes a cached image or sums file that went bad
+  after the VM was made: by a hand, by a disk, by a machine that went down
+  on a VM made by a lusid that did not sync the sums file, or by a second
+  setup running at once, since nothing locks the cache.
+- **The cache of a VM that is made is held.** Once the check passes, the
+  fetch syncs the image, the sums file, `images/` and each directory above
+  it up to the one that holds `<cache_dir>`'s name, before the overlay is
+  made. A directory above that which the same setup made is not synced.
 - **What a guest wrote is the guest's.** A VM that was up when its machine
   went down has an overlay as its guest left it, for the guest to mend.
 - **A VM is running** where something answers on its QMP socket, `qmp.sock`,
