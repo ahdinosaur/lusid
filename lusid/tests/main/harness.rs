@@ -475,6 +475,22 @@ plan = "./{PLAN_NAME}"
         lifecycle: ClientLifecycleMode,
         drive: impl AsyncFnOnce(&McpClient) -> T,
     ) -> (T, Run) {
+        let drive = async move |client: &McpClient, _: &ServerLog| drive(client).await;
+        self.mcp_logged(person, unset, env, args, lifecycle, drive)
+    }
+
+    /// As [`mcp_as`](Self::mcp_as), with the server's log handed to
+    /// `drive` as it is read: for a session that must not end before the
+    /// server has logged a line.
+    pub fn mcp_logged<T>(
+        &self,
+        person: Person,
+        unset: &[&str],
+        env: &[(&str, String)],
+        args: &[&str],
+        lifecycle: ClientLifecycleMode,
+        drive: impl AsyncFnOnce(&McpClient, &ServerLog) -> T,
+    ) -> (T, Run) {
         let mut command = self.command(args);
         for name in unset {
             command.env_remove(name);
@@ -504,16 +520,22 @@ plan = "./{PLAN_NAME}"
                     let _ = to_client.write_all(&chunk[..read]).await;
                 }
             });
+            let (log, read) = tokio::sync::watch::channel(Vec::new());
             let stderr = tokio::spawn(async move {
-                let mut all = Vec::new();
-                stderr.read_to_end(&mut all).await.expect("read stderr");
-                all
+                let mut chunk = [0; 8 * 1024];
+                loop {
+                    let read = stderr.read(&mut chunk).await.expect("read stderr");
+                    if read == 0 {
+                        return log.borrow().clone();
+                    }
+                    log.send_modify(|all| all.extend_from_slice(&chunk[..read]));
+                }
             });
 
             let serving = person.serve_with_lifecycle((from_server, stdin), lifecycle);
             let driven = match serving.await {
                 Ok(client) => {
-                    let value = drive(&client).await;
+                    let value = drive(&client, &ServerLog(read)).await;
                     client.cancel().await.expect("close the client");
                     Ok(value)
                 }
@@ -1230,6 +1252,31 @@ fn block_on<F: Future>(future: F) -> F::Output {
         .expect("build a runtime to wait on the run")
         .block_on(future)
 }
+
+/// The log of a server that [`ScratchProject::mcp_logged`] started, its
+/// stderr, as far as the harness has read it.
+pub struct ServerLog(tokio::sync::watch::Receiver<Vec<u8>>);
+
+impl ServerLog {
+    /// Wait until the log holds `text`, until it has ended without it, or
+    /// for [`LINE_BUDGET`], whichever comes first. It never fails: the test
+    /// asserts on [`Run::stderr`] after the session, so a line that never
+    /// came fails by name, with the server's whole output.
+    pub async fn holds(&self, text: &str) {
+        debug_assert!(!text.is_empty(), "a line to wait on has some text");
+        let mut log = self.0.clone();
+        let text = text.as_bytes();
+        let held = log.wait_for(|log| log.windows(text.len()).any(|bytes| bytes == text));
+        let _ = timeout(LINE_BUDGET, held).await;
+    }
+}
+
+/// How long [`ServerLog::holds`] waits on a line. A line that a server
+/// writes once it has seen a run end comes within a poll of the record, a
+/// tenth of a second, so only a line that never comes meets this, on a
+/// loaded machine too. It is well inside [`RUN_BUDGET`], so the session
+/// still ends and shows what the server wrote.
+const LINE_BUDGET: Duration = Duration::from_secs(30);
 
 /// How a run of `lusid` ended and what it printed. Its `Display` is the
 /// whole of it, for an assertion's message.

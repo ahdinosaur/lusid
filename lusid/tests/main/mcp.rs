@@ -1802,6 +1802,10 @@ async fn over(project: &ScratchProject, run: &str) {
         .expect("wait until the run is over");
 }
 
+/// The line the server logs once it has read an apply's stream and its
+/// worker's log to their end.
+const WATCHED_TO_ITS_END: &str = "the server stopped watching an apply";
+
 /// The run reads both secrets, writes each to its file, and then fails in
 /// a command that prints both files, so the stream holds the text of the
 /// file kept in the secrets directory, which no redactor knows.
@@ -1820,17 +1824,22 @@ fn no_tool_that_starts_or_reads_a_run_writes_a_secret_s_plaintext_in_a_result_or
     );
     let person = Person::who_answers(yes());
 
-    let ((results, listing), server) = project.mcp_as(
+    let ((results, listing), server) = project.mcp_logged(
         person,
         &[],
         &[],
         &["--identity", &identity, "--log", "debug", "mcp"],
         discover(),
-        async |client| {
+        async |client, log| {
             let digest = previewed(client).await;
             let applied = apply(client, &digest).await;
             let run = value(&applied)["run"].as_str().expect("the run's name");
             over(&project, run).await;
+            // The server's task that watches the apply follows its record,
+            // and may see the run end a poll after the lock says so. A
+            // server whose stdin closes before then exits with the line
+            // unwritten, and may cut the worker's log.
+            log.holds(WATCHED_TO_ITS_END).await;
             let results = read_to_its_end(client, run).await;
             let listing = runs_list(client, MACHINE).await;
             (results, value(&listing).clone())
@@ -1840,12 +1849,7 @@ fn no_tool_that_starts_or_reads_a_run_writes_a_secret_s_plaintext_in_a_result_or
     assert_eq!(server.code, Some(0), "{server}");
     holds_no_secret(&server);
     // The log holds the apply's worker to its end.
-    assert!(
-        server
-            .stderr
-            .contains("the server stopped watching an apply"),
-        "{server}"
-    );
+    assert!(server.stderr.contains(WATCHED_TO_ITS_END), "{server}");
     // The run wrote both secrets, printed them and failed.
     let written = |name: &str| fs::read_to_string(project.target().join(name)).expect("read it");
     assert_eq!(written("token"), SEALED_SECRET, "{server}");
