@@ -54,7 +54,7 @@ use lusid_apply_stdio::{
 };
 use lusid_causality::{EpochError, compute_epochs, compute_requirements};
 use lusid_ctx::{Context, ContextError, Paths, PathsError};
-use lusid_operation::{Operation, OperationApplyError, Printed};
+use lusid_operation::{Operation, OperationApplyError};
 use lusid_params::{DotDotAfterSymlink, ParamsContext, resolve_by_text};
 use lusid_plan::{
     self, Atom, EntryNamesNothing, KeyConflict, MergeCycle, MergeError, NothingNamed, PlanError,
@@ -63,8 +63,7 @@ use lusid_plan::{
 };
 pub use lusid_resource::HostSource;
 use lusid_resource::{
-    AtomKey, HostPathValidationError, Resource, ResourceParams, ResourcePrepareError,
-    ResourceStateError, operation_host_sources, validate_operation_host_paths,
+    AtomKey, HostPathValidationError, Resource, ResourceParams, ResourceStateError,
 };
 use lusid_secrets::{LoadError, Redactor, Secrets};
 use lusid_store::Store;
@@ -87,7 +86,7 @@ pub use crate::gone::{Gone, reader_gone};
 use crate::message::message_for_stream;
 use crate::offline::{Machine, format_refused_offline};
 pub use crate::offline::{RefusedOffline, RefusedPart};
-use crate::output::{OUTPUT_BOUND, Written, read_and_drop, read_output};
+use crate::output::{OUTPUT_BOUND, Written, read_output};
 pub use crate::read::{Read, ReadError, read_records};
 use crate::record::{Held, Record};
 pub use crate::record::{RECORDS_KEPT, RecordError, make_private_dir};
@@ -502,9 +501,6 @@ pub enum ApplyError {
 
     #[error("host-path validation failed: {0}")]
     HostPathValidation(#[from] HostPathValidationError),
-
-    #[error("resource preparation failed: {0}")]
-    ResourcePrepare(#[from] ResourcePrepareError),
 
     /// A name of the run's selection names no atom of the plan. Raised
     /// once the plan has its epochs, before any probe.
@@ -1089,10 +1085,6 @@ fn error_ending(
             let (file, span) = source_place(error.span(), root, &read_source);
             RunErrorKind::HostPath { file, span }
         }
-        ApplyError::ResourcePrepare(error) => {
-            let (file, span) = source_place(error.span(), root, &read_source);
-            RunErrorKind::ResourcePrepare { file, span }
-        }
         ApplyError::Selection(nothing_named) => RunErrorKind::Selection {
             names: nothing_named.names.clone(),
         },
@@ -1145,10 +1137,9 @@ fn plan_error_kind(
 
 /// Where the plan writes a source an error names, as a plan error's kind
 /// holds where the error is: the plan file, by its name, and the place in
-/// it, from the error's `span`. A source written in no file, as an entry of
-/// a list the run's parameters give, is placed nowhere, and so is an error
-/// that reached no source. A host-path error and a resource-prepare error
-/// are placed so.
+/// it, from the error's `span`. A source written in no file is placed
+/// nowhere, and so is an error that reached no source. A host-path error
+/// is placed so.
 fn source_place(
     span: Option<Span>,
     root: &Path,
@@ -1163,8 +1154,7 @@ fn source_place(
 /// Where `span` is: the plan file it is in, by its name, and the span as
 /// lines and columns where the file reads again. `None` for a span in a
 /// file with no name in the project. A span in no file is the caller's to
-/// drop first, as `PlanError::span`, `HostPathValidationError::span` and
-/// `ResourcePrepareError::span` do.
+/// drop first, as `PlanError::span` and `HostPathValidationError::span` do.
 ///
 /// A span names its file by where the file is, in the project at `root`,
 /// and `read_source` reads it there.
@@ -1546,9 +1536,8 @@ struct PlanRead {
     requires: HashMap<usize, BTreeSet<usize>>,
     atom_epochs: Vec<Vec<(usize, Atom)>>,
 
-    /// Each `host-path` source the plan's items and their handlers read,
-    /// in the order of the items, an item's own before its handlers', once
-    /// for each that names it.
+    /// Each `host-path` source the plan's items read, in the order of the
+    /// items, once for each that names it.
     sources: Vec<HostSource>,
 }
 
@@ -1611,54 +1600,24 @@ async fn read_plan(
     let resource_params_flat = FlatTree::from(resource_params);
 
     // Validate `host-path` sources up front so a typo doesn't surface as a
-    // confusing apply-time symlink/copy failure: each item's, and each of
-    // the operations its `on_change` declares, which stand on the item's
-    // leaf. The probes are independent `lstat`/`stat` calls, so we fan
-    // them out - on a network filesystem a serial walk would multiply
-    // round-trips by the leaf count.
-    let items: Vec<(&ResourceParams, &[Operation])> = resource_params_flat
+    // confusing apply-time symlink/copy failure. The probes are independent
+    // `lstat`/`stat` calls, so we fan them out - on a network filesystem a
+    // serial walk would multiply round-trips by the leaf count.
+    let items: Vec<&ResourceParams> = resource_params_flat
         .nodes_indexed()
         .filter_map(|(_, node)| match node {
-            FlatTreeNode::Leaf { meta, node } => Some((node, meta.handlers.as_slice())),
+            FlatTreeNode::Leaf { node, .. } => Some(node),
             FlatTreeNode::Branch { .. } => None,
         })
         .collect();
-    let validations = items.iter().map(|(params, handlers)| async move {
-        params.validate_host_paths(root_path).await?;
-        for operation in handlers.iter() {
-            validate_operation_host_paths(operation, root_path).await?;
-        }
-        Ok::<(), HostPathValidationError>(())
-    });
+    let validations = items
+        .iter()
+        .map(|params| params.validate_host_paths(root_path));
     futures_util::future::try_join_all(validations).await?;
     let sources = items
         .iter()
-        .flat_map(|(params, handlers)| {
-            let of_handlers = handlers
-                .iter()
-                .flat_map(|operation| operation_host_sources(operation, root_path));
-            params
-                .host_sources(root_path)
-                .into_iter()
-                .chain(of_handlers)
-        })
+        .flat_map(|params| params.host_sources(root_path))
         .collect();
-
-    // Post-validation preparation. Today only `@resource/podman-compose`
-    // does work here (reading the compose files for what a change holds of
-    // them). Other variants pass through. We thread this in owned-self form
-    // via `map_result_async` so that content lands on the ResourceParams
-    // before `resources()` expansion sees them.
-    let resource_params_flat = resource_params_flat
-        .map_result_async(
-            |params| async move {
-                let prepared = params.prepare(root_path).await;
-                prepared.map_err(ApplyError::ResourcePrepare)
-            },
-            |_idx| async { Ok::<(), ApplyError>(()) },
-            |_idx, _node| async { Ok::<(), ApplyError>(()) },
-        )
-        .await?;
 
     // Expand each ResourceParams into a tree of Resource atoms. Hand the
     // resolved secrets dir down so file sources rooted under it are tagged
@@ -2039,16 +1998,9 @@ async fn drive(
                     effects.extend(run.step(Input::Canceled { by }));
                     continue;
                 }
-                // The word that the operation's output is withheld stands
-                // right behind its start, with no other line between.
-                let printed = operation.printed();
-                let mut events = vec![started];
-                if printed == Printed::Withheld {
-                    events.push(AppUpdate::OperationApplyOutputWithheld { index });
-                }
-                emit_together(events).await?;
+                emit(started).await?;
                 debug!(?index, ?atoms, "running an operation");
-                let done = run_operation(index, &operation, printed, ctx, redactor).await;
+                let done = run_operation(index, &operation, ctx, redactor).await;
                 effects.extend(run.step(Input::OperationDone(done)));
             }
 
@@ -2129,15 +2081,9 @@ async fn probe_together<F>(probes: Vec<Probe>, ctx: &Context) -> Result<Vec<Inpu
 /// output (`output.rs`), each event under the operation's `index`. An
 /// operation that cannot be started, such as a program that is not there,
 /// fails the same way as one that starts and then fails.
-///
-/// `printed` is where the operation's output goes, as the driver read it
-/// from [`Operation::printed`]. The stream holds nothing of an output
-/// that is withheld: the driver has said so with the operation's start,
-/// and what the program prints is read and dropped.
 async fn run_operation(
     index: (usize, usize),
     operation: &Operation,
-    printed: Printed,
     ctx: &mut Context,
     redactor: &Redactor,
 ) -> Result<(), OperationFailure> {
@@ -2147,20 +2093,6 @@ async fn run_operation(
         .map_err(OperationFailure::Operation)?;
 
     let output_task = async { output.await.map_err(OperationFailure::Operation) };
-
-    if printed == Printed::Withheld {
-        let stdout_task = async {
-            read_and_drop(stdout)
-                .await
-                .map_err(OperationFailure::Output)
-        };
-        let stderr_task = async {
-            read_and_drop(stderr)
-                .await
-                .map_err(OperationFailure::Output)
-        };
-        return drive_operation(output_task, stdout_task, stderr_task).await;
-    }
 
     let streamed = |stream: OutputStream| {
         async move |written: Vec<Written>| {
@@ -2493,7 +2425,6 @@ mod tests {
         use lusid_operation::operations::file::FileApplyError;
         use lusid_plan::ItemPlace;
         use lusid_resource::file::FileStateError;
-        use lusid_resource::podman_compose::PodmanComposePrepareError;
 
         let span = || Span::new(SourceId::empty(), 0, 0);
         let io_error = || std::io::Error::other("pipe closed");
@@ -2580,24 +2511,8 @@ mod tests {
                     span: span(),
                 }
                 .into(),
-                // A source written in no file, as an entry of a list the
-                // params give.
+                // A source written in no file.
                 RunErrorKind::HostPath {
-                    file: None,
-                    span: None,
-                },
-            ),
-            (
-                ResourcePrepareError::PodmanCompose(PodmanComposePrepareError::ComposeFileRead {
-                    path: SourceName::InProject("missing.yml".into()),
-                    span: span(),
-                    index: 0,
-                    source: io_error(),
-                })
-                .into(),
-                // A source written in no file, as an entry of a list the
-                // params give.
-                RunErrorKind::ResourcePrepare {
                     file: None,
                     span: None,
                 },

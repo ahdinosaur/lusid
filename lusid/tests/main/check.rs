@@ -366,6 +366,70 @@ fn under_json_a_sound_plan_holds_what_stood_in_for_its_machine_and_what_it_read_
     );
 }
 
+/// A plan of one item of the module `module`, which the plan names on
+/// line 5 from column 13.
+fn plan_of_one_item_of(module: &str) -> String {
+    format!(
+        r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "{module}"
+    id: "app"
+    params:
+      state: "absent"
+      project: "app"
+"#
+    )
+}
+
+/// lusid has no compose resource. A plan that names one is a mistake at
+/// the module's name, the mistake a plan that names a module lusid never
+/// had is.
+#[test]
+fn check_finds_a_plan_that_names_the_compose_resource_a_mistake_as_it_finds_any_module_lusid_does_not_know()
+ {
+    let check = |module: &str| {
+        let project = elsewhere("");
+        project.write_plan(&plan_of_one_item_of(module));
+        let run = project.lusid(&["check", "--json"]);
+        assert_eq!(run.code, Some(1), "{run}");
+        assert_no_worker_was_started(&project, &run);
+        report(&run)
+    };
+
+    let mistake = |id: &str, end: usize| {
+        json!({
+            "sound": false,
+            "machines": [{
+                "id": ELSEWHERE,
+                "plan": PLAN_NAME,
+                "system": declared_system(),
+                "sound": false,
+                "error": {
+                    "kind": "Plan",
+                    "file": PLAN_NAME,
+                    "span": {
+                        "start": { "line": 5, "column": 13 },
+                        "end": { "line": 5, "column": end },
+                    },
+                    "message": format!(
+                        "Failed to convert plan item to resource: unknown @resource/ module: \"{id}\""
+                    ),
+                },
+            }],
+        })
+    };
+    assert_eq!(
+        check("@resource/podman-compose"),
+        mistake("podman-compose", 39)
+    );
+    assert_eq!(
+        check("@resource/lusid-test-never-was"),
+        mistake("lusid-test-never-was", 45)
+    );
+}
+
 #[test]
 fn check_of_a_sound_plan_never_says_no_changes() {
     let project = elsewhere("");

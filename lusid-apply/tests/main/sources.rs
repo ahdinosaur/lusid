@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::harness::{Machine, Run, Scratch};
 use crate::preview::change_set;
@@ -74,22 +74,6 @@ setup: (params, system) =>
     )
 }
 
-/// A plan of one `sourced` file under `target`, whose change fires a
-/// handler that reads a compose file of the project. A preview shows the
-/// handler and runs nothing of it.
-fn compose_handler_plan(target: &Path) -> String {
-    format!(
-        r#"{}    on_change:
-      - module: "@operation/podman-compose"
-        params:
-          action: "pull"
-          project: "site"
-          files: ["./files/compose.yaml"]
-"#,
-        sourced_file_plan(target)
-    )
-}
-
 impl Machine {
     /// Stage a run under the name `start` as [`stage`](Self::stage) does,
     /// with the sources the plans here read at their places in the
@@ -99,7 +83,6 @@ impl Machine {
         let files = staged.join("project").join("files");
         fs::create_dir_all(files.join("site")).expect("stage the source directory");
         fs::write(files.join("motd"), "hello\n").expect("stage the source file");
-        fs::write(files.join("compose.yaml"), "services: {}\n").expect("stage the compose file");
         fs::write(files.join("site").join("index.html"), "<p>hi</p>\n")
             .expect("stage a file of the source directory");
         staged
@@ -223,28 +206,4 @@ fn no_event_of_an_apply_s_stream_holds_the_directory_its_project_stood_in() {
     assert!(run.stdout.contains("files/motd"), "{run}");
     let stage = scratch.dir.path().join("stage");
     assert!(!run.stdout.contains(&*stage.to_string_lossy()), "{run}");
-}
-
-#[test]
-fn a_handler_s_operation_names_what_it_reads_by_its_place_in_the_project_in_two_previews_from_two_directories()
- {
-    let scratch = Scratch::where_a_program_runs();
-    let machine = Machine::in_dir(scratch.dir.path());
-    let plan = compose_handler_plan(&scratch.target());
-
-    let first = machine.preview_from("first", &plan);
-    let second = machine.preview_from("second", &plan);
-
-    let handlers = &change_set(&first)["handlers"];
-    assert_eq!(
-        handlers[0]["operations"],
-        json!([{ "PodmanCompose": { "Pull": {
-            "project": "site",
-            "files": [{ "InProject": "files/compose.yaml" }],
-            "working_dir": { "InProject": "files" },
-        } } }]),
-        "{first}"
-    );
-    assert_eq!(handlers, &change_set(&second)["handlers"]);
-    assert_eq!(change_set(&first)["digest"], change_set(&second)["digest"]);
 }

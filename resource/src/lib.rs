@@ -13,7 +13,6 @@ use lusid_causality::CausalityTree;
 use lusid_ctx::Context;
 use lusid_fs::FsError;
 use lusid_operation::Operation;
-use lusid_operation::operations::podman_compose::PodmanComposeOperation;
 pub use lusid_operation::{Left, Offline};
 use lusid_params::{DeclaredParams, SourceName, in_a_file};
 use rimu::Span;
@@ -48,10 +47,6 @@ use crate::resources::git::{Git, GitChange, GitParams, GitResource, GitState};
 use crate::resources::group::{Group, GroupChange, GroupParams, GroupResource, GroupState};
 use crate::resources::pacman::{Pacman, PacmanChange, PacmanParams, PacmanResource, PacmanState};
 use crate::resources::podman::{Podman, PodmanChange, PodmanParams, PodmanResource, PodmanState};
-use crate::resources::podman_compose::{
-    PodmanCompose, PodmanComposeChange, PodmanComposeParams, PodmanComposeResource,
-    PodmanComposeState,
-};
 use crate::resources::secret::{Secret, SecretParams};
 use crate::resources::systemd::{
     Systemd, SystemdChange, SystemdParams, SystemdResource, SystemdState,
@@ -183,7 +178,6 @@ pub enum ResourceParams {
     FlatpakRemote(FlatpakRemoteParams),
     Pacman(PacmanParams),
     Podman(PodmanParams),
-    PodmanCompose(PodmanComposeParams),
     Command(CommandParams),
     Git(GitParams),
     Secret(SecretParams),
@@ -205,7 +199,6 @@ impl Display for ResourceParams {
             FlatpakRemote(params) => params.fmt(f),
             Pacman(params) => params.fmt(f),
             Podman(params) => params.fmt(f),
-            PodmanCompose(params) => params.fmt(f),
             Command(params) => params.fmt(f),
             Git(params) => params.fmt(f),
             Secret(params) => params.fmt(f),
@@ -236,7 +229,6 @@ pub enum Resource {
     FlatpakRemote(FlatpakRemoteResource),
     Pacman(PacmanResource),
     Podman(PodmanResource),
-    PodmanCompose(PodmanComposeResource),
     Command(CommandResource),
     Git(GitResource),
     Systemd(SystemdResource),
@@ -257,7 +249,6 @@ impl Display for Resource {
             FlatpakRemote(flatpak_remote) => flatpak_remote.fmt(f),
             Pacman(pacman) => pacman.fmt(f),
             Podman(podman) => podman.fmt(f),
-            PodmanCompose(podman_compose) => podman_compose.fmt(f),
             Command(command) => command.fmt(f),
             Git(git) => git.fmt(f),
             Systemd(systemd) => systemd.fmt(f),
@@ -282,7 +273,6 @@ pub enum ResourceState {
     FlatpakRemote(FlatpakRemoteState),
     Pacman(PacmanState),
     Podman(PodmanState),
-    PodmanCompose(PodmanComposeState),
     Command(CommandState),
     Git(GitState),
     Systemd(SystemdState),
@@ -303,7 +293,6 @@ impl Display for ResourceState {
             FlatpakRemote(flatpak_remote) => flatpak_remote.fmt(f),
             Pacman(pacman) => pacman.fmt(f),
             Podman(podman) => podman.fmt(f),
-            PodmanCompose(podman_compose) => podman_compose.fmt(f),
             Command(command) => command.fmt(f),
             Git(git) => git.fmt(f),
             Systemd(systemd) => systemd.fmt(f),
@@ -344,9 +333,6 @@ pub enum ResourceStateError {
     #[error("podman state error: {0}")]
     Podman(#[from] <Podman as ResourceType>::StateError),
 
-    #[error("podman-compose state error: {0}")]
-    PodmanCompose(#[from] <PodmanCompose as ResourceType>::StateError),
-
     #[error("command state error: {0}")]
     Command(#[from] <Command as ResourceType>::StateError),
 
@@ -378,7 +364,6 @@ impl ResourceStateError {
             ResourceStateError::FlatpakRemote(error) => FlatpakRemote::cannot_probe_yet(error),
             ResourceStateError::Pacman(error) => Pacman::cannot_probe_yet(error),
             ResourceStateError::Podman(error) => Podman::cannot_probe_yet(error),
-            ResourceStateError::PodmanCompose(error) => PodmanCompose::cannot_probe_yet(error),
             ResourceStateError::Command(error) => Command::cannot_probe_yet(error),
             ResourceStateError::Git(error) => Git::cannot_probe_yet(error),
             ResourceStateError::Systemd(error) => Systemd::cannot_probe_yet(error),
@@ -399,7 +384,6 @@ pub enum ResourceChange {
     FlatpakRemote(FlatpakRemoteChange),
     Pacman(PacmanChange),
     Podman(PodmanChange),
-    PodmanCompose(PodmanComposeChange),
     Command(CommandChange),
     Git(GitChange),
     Systemd(SystemdChange),
@@ -420,7 +404,6 @@ impl Display for ResourceChange {
             FlatpakRemote(flatpak_remote) => flatpak_remote.fmt(f),
             Pacman(pacman) => pacman.fmt(f),
             Podman(podman) => podman.fmt(f),
-            PodmanCompose(podman_compose) => podman_compose.fmt(f),
             Command(command) => command.fmt(f),
             Git(git) => git.fmt(f),
             Systemd(systemd) => systemd.fmt(f),
@@ -443,7 +426,6 @@ impl ResourceChangeTrait for ResourceChange {
             FlatpakRemote(c) => c.kind(),
             Pacman(c) => c.kind(),
             Podman(c) => c.kind(),
-            PodmanCompose(c) => c.kind(),
             Command(c) => c.kind(),
             Git(c) => c.kind(),
             Systemd(c) => c.kind(),
@@ -488,9 +470,6 @@ impl ResourceParams {
             }
             ResourceParams::Pacman(params) => typed::<Pacman>(params, Resource::Pacman),
             ResourceParams::Podman(params) => typed::<Podman>(params, Resource::Podman),
-            ResourceParams::PodmanCompose(params) => {
-                typed::<PodmanCompose>(params, Resource::PodmanCompose)
-            }
             ResourceParams::Command(params) => typed::<Command>(params, Resource::Command),
             ResourceParams::Git(params) => typed::<Git>(params, Resource::Git),
             // `@resource/secret` lowers to `FileResource::Secret`, which is
@@ -634,15 +613,6 @@ impl Resource {
                 )
                 .await
             }
-            Resource::PodmanCompose(resource) => {
-                typed::<PodmanCompose>(
-                    ctx,
-                    resource,
-                    ResourceState::PodmanCompose,
-                    ResourceStateError::PodmanCompose,
-                )
-                .await
-            }
             Resource::Command(resource) => {
                 typed::<Command>(
                     ctx,
@@ -720,9 +690,6 @@ impl Resource {
             (Resource::Podman(resource), ResourceState::Podman(state)) => {
                 typed::<Podman>(resource, state, ResourceChange::Podman)
             }
-            (Resource::PodmanCompose(resource), ResourceState::PodmanCompose(state)) => {
-                typed::<PodmanCompose>(resource, state, ResourceChange::PodmanCompose)
-            }
             (Resource::Command(resource), ResourceState::Command(state)) => {
                 typed::<Command>(resource, state, ResourceChange::Command)
             }
@@ -755,7 +722,6 @@ impl Resource {
             Resource::FlatpakRemote(resource) => FlatpakRemote::offline(resource),
             Resource::Pacman(resource) => Pacman::offline(resource),
             Resource::Podman(resource) => Podman::offline(resource),
-            Resource::PodmanCompose(resource) => PodmanCompose::offline(resource),
             Resource::Command(resource) => Command::offline(resource),
             Resource::Git(resource) => Git::offline(resource),
             Resource::Systemd(resource) => Systemd::offline(resource),
@@ -778,7 +744,6 @@ impl Resource {
             Resource::FlatpakRemote(resource) => FlatpakRemote::key(resource, path),
             Resource::Pacman(resource) => Pacman::key(resource, path),
             Resource::Podman(resource) => Podman::key(resource, path),
-            Resource::PodmanCompose(resource) => PodmanCompose::key(resource, path),
             Resource::Command(resource) => Command::key(resource, path),
             Resource::Git(resource) => Git::key(resource, path),
             Resource::Systemd(resource) => Systemd::key(resource, path),
@@ -788,9 +753,10 @@ impl Resource {
     }
 }
 
-/// Errors from [`ResourceParams::validate_host_paths`] - pre-apply checks that a
-/// `host-path` source actually exists on the operator's machine and has the
-/// expected type.
+/// A `host-path` source that is not there, or is not what its field takes:
+/// the errors of [`ResourceParams::validate_host_paths`]. Each names the
+/// source as the stream does, by its [`SourceName`], and never by where
+/// this machine looked for it.
 ///
 /// We catch typos and stale paths here rather than letting them surface as
 /// confusing apply-time symlink/copy failures.
@@ -799,38 +765,6 @@ impl Resource {
 /// [`Span`] so diagnostics can point back at the offending `.lusid` line -
 /// see AGENTS.md "spans are load-bearing". The [`Self::Fs`] variant is a
 /// low-level filesystem failure with no plan attribution, so it has no span.
-/// Errors surfaced by [`ResourceParams::prepare`] - post-validation file I/O
-/// (e.g. reading compose files for hash computation). Validation already
-/// confirmed each path exists and has the expected type, so failures here
-/// are the rare "file deleted between validate and prepare" race, a
-/// permission problem, or a transient I/O issue. Span-attributable variants
-/// carry the source span for diagnostics.
-#[derive(Debug, Error)]
-pub enum ResourcePrepareError {
-    #[error("@resource/podman-compose: {0}")]
-    PodmanCompose(#[from] crate::resources::podman_compose::PodmanComposePrepareError),
-}
-
-impl ResourcePrepareError {
-    /// Where the plan wrote the source that could not be read: an entry of
-    /// a compose resource's `files`, or its `env_file`. `None` for a source
-    /// written in no file, as an entry of a list the run's parameters give.
-    pub fn span(&self) -> Option<Span> {
-        use crate::resources::podman_compose::PodmanComposePrepareError::{
-            ComposeEnvFileRead, ComposeFileRead,
-        };
-        let span = match self {
-            Self::PodmanCompose(ComposeFileRead { span, .. } | ComposeEnvFileRead { span, .. }) => {
-                span
-            }
-        };
-        in_a_file(span.clone())
-    }
-}
-
-/// A `host-path` source that is not there, or is not what its field takes.
-/// Each names the source as the stream does, by its [`SourceName`], and
-/// never by where this machine looked for it.
 #[derive(Debug, Error)]
 pub enum HostPathValidationError {
     #[error("source host-path {path} for @resource/file resource was not found")]
@@ -845,75 +779,20 @@ pub enum HostPathValidationError {
     #[error("source host-path {path} for @resource/directory resource is not a directory")]
     DirectorySourceNotDirectory { path: SourceName, span: Span },
 
-    // A compose source's error names the module that reads it, a
-    // resource's or a handler's operation's, as `COMPOSE_RESOURCE` and
-    // `COMPOSE_OPERATION` spell them.
-    #[error("compose file {path} (entry {index} of `files:`) for {module} was not found")]
-    ComposeFileMissing {
-        module: &'static str,
-        path: SourceName,
-        span: Span,
-        index: usize,
-    },
-
-    #[error("compose file {path} (entry {index} of `files:`) for {module} is not a regular file")]
-    ComposeFileNotFile {
-        module: &'static str,
-        path: SourceName,
-        span: Span,
-        index: usize,
-    },
-
-    #[error("compose env_file {path} for {module} was not found")]
-    ComposeEnvFileMissing {
-        module: &'static str,
-        path: SourceName,
-        span: Span,
-    },
-
-    #[error("compose env_file {path} for {module} is not a regular file")]
-    ComposeEnvFileNotFile {
-        module: &'static str,
-        path: SourceName,
-        span: Span,
-    },
-
-    #[error("compose working_dir {path} for {module} was not found")]
-    ComposeWorkingDirMissing {
-        module: &'static str,
-        path: SourceName,
-        span: Span,
-    },
-
-    #[error("compose working_dir {path} for {module} is not a directory")]
-    ComposeWorkingDirNotDirectory {
-        module: &'static str,
-        path: SourceName,
-        span: Span,
-    },
-
     #[error(transparent)]
     Fs(#[from] FsError),
 }
 
 impl HostPathValidationError {
     /// Where the plan wrote the source: the span of its value, an item's
-    /// field or an entry of a compose operation's `files`. `None` for a
-    /// failure to read the disk, which names no source, and for a source
-    /// written in no file, as an entry of a list the run's parameters
-    /// give.
+    /// field. `None` for a failure to read the disk, which names no
+    /// source, and for a source written in no file.
     pub fn span(&self) -> Option<Span> {
         let span = match self {
             Self::FileSourceMissing { span, .. }
             | Self::FileSourceNotFile { span, .. }
             | Self::DirectorySourceMissing { span, .. }
-            | Self::DirectorySourceNotDirectory { span, .. }
-            | Self::ComposeFileMissing { span, .. }
-            | Self::ComposeFileNotFile { span, .. }
-            | Self::ComposeEnvFileMissing { span, .. }
-            | Self::ComposeEnvFileNotFile { span, .. }
-            | Self::ComposeWorkingDirMissing { span, .. }
-            | Self::ComposeWorkingDirNotDirectory { span, .. } => span,
+            | Self::DirectorySourceNotDirectory { span, .. } => span,
             Self::Fs(_) => return None,
         };
         in_a_file(span.clone())
@@ -959,10 +838,6 @@ impl ResourceParams {
             | ResourceParams::Directory(DirectoryParams::Linked { source, .. }) => {
                 vec![directory(source)]
             }
-            ResourceParams::PodmanCompose(params) => params
-                .sources()
-                .map(|sources| sources.host_sources(root))
-                .unwrap_or_default(),
             _ => Vec::new(),
         }
     }
@@ -1010,30 +885,7 @@ impl ResourceParams {
                 source_span,
                 ..
             }) => check_source_is_directory(root, source, source_span).await,
-            ResourceParams::PodmanCompose(params) => match params.sources() {
-                Some(sources) => sources.check(root).await,
-                None => Ok(()),
-            },
             _ => Ok(()),
-        }
-    }
-
-    /// Post-validation preparation: read host-side files referenced by params
-    /// (today only compose YAML) and bake the resulting hash into the params
-    /// for downstream change-time comparison.
-    ///
-    /// Called by the apply pipeline between [`Self::validate_host_paths`] and
-    /// [`Self::resources`]. For non-compose variants this is a pass-through.
-    /// The files are read where the project at `root` holds them.
-    /// Validation runs first so a `ReadFailed` here is the rare
-    /// "file deleted between validate and prepare" race or a permission
-    /// error - both worth their own span-attributable diagnostic.
-    pub async fn prepare(self, root: &Path) -> Result<Self, ResourcePrepareError> {
-        match self {
-            ResourceParams::PodmanCompose(p) => {
-                Ok(ResourceParams::PodmanCompose(p.prepare(root).await?))
-            }
-            other => Ok(other),
         }
     }
 }
@@ -1091,190 +943,6 @@ async fn check_source_is_file(
     Ok(())
 }
 
-/// How [`HostPathValidationError`] names `@resource/podman-compose`.
-pub const COMPOSE_RESOURCE: &str = "@resource/podman-compose";
-
-/// How [`HostPathValidationError`] names `@operation/podman-compose`.
-pub const COMPOSE_OPERATION: &str = "@operation/podman-compose";
-
-/// The sources a compose project reads, each with where the plan wrote
-/// it, for the resource and the operation alike. `files_spans` is parallel
-/// to `files`, and `env_file_span` is there where `env_file` is.
-struct ComposeSources<'a> {
-    module: &'static str,
-    files: &'a [SourceName],
-    files_spans: &'a [Span],
-    working_dir: &'a SourceName,
-    working_dir_span: &'a Span,
-    env_file: Option<&'a SourceName>,
-    env_file_span: Option<&'a Span>,
-}
-
-impl ComposeSources<'_> {
-    /// Each source, in the order [`check`](Self::check) checks them.
-    fn host_sources(&self, root: &Path) -> Vec<HostSource> {
-        self.files
-            .iter()
-            .map(|file| HostSource::File(file.location(root)))
-            .chain([HostSource::Directory(self.working_dir.location(root))])
-            .chain(
-                self.env_file
-                    .map(|env_file| HostSource::File(env_file.location(root))),
-            )
-            .collect()
-    }
-
-    async fn check(&self, root: &Path) -> Result<(), HostPathValidationError> {
-        let module = self.module;
-        // Each entry of `files` is named by its index, and points at its
-        // own place in the list. A parser gives a span for each source it
-        // names, so a source with none is a parser's fault.
-        for (index, file) in self.files.iter().enumerate() {
-            let span = self.files_spans[index].clone();
-            let Some(metadata) = resolved_metadata(&file.location(root)).await? else {
-                return Err(HostPathValidationError::ComposeFileMissing {
-                    module,
-                    path: file.clone(),
-                    span,
-                    index,
-                });
-            };
-            if !metadata.is_file() {
-                return Err(HostPathValidationError::ComposeFileNotFile {
-                    module,
-                    path: file.clone(),
-                    span,
-                    index,
-                });
-            }
-        }
-
-        let (path, span) = (self.working_dir, self.working_dir_span);
-        let Some(metadata) = resolved_metadata(&path.location(root)).await? else {
-            return Err(HostPathValidationError::ComposeWorkingDirMissing {
-                module,
-                path: path.clone(),
-                span: span.clone(),
-            });
-        };
-        if !metadata.is_dir() {
-            return Err(HostPathValidationError::ComposeWorkingDirNotDirectory {
-                module,
-                path: path.clone(),
-                span: span.clone(),
-            });
-        }
-
-        if let Some(path) = self.env_file {
-            let span = self
-                .env_file_span
-                .expect("a parsed env_file holds the span it was written at")
-                .clone();
-            let Some(metadata) = resolved_metadata(&path.location(root)).await? else {
-                return Err(HostPathValidationError::ComposeEnvFileMissing {
-                    module,
-                    path: path.clone(),
-                    span,
-                });
-            };
-            if !metadata.is_file() {
-                return Err(HostPathValidationError::ComposeEnvFileNotFile {
-                    module,
-                    path: path.clone(),
-                    span,
-                });
-            }
-        }
-        Ok(())
-    }
-}
-
-impl PodmanComposeParams {
-    /// The sources a `present` project reads. `None` for an `absent` one,
-    /// which reads none.
-    fn sources(&self) -> Option<ComposeSources<'_>> {
-        match self {
-            PodmanComposeParams::Present {
-                files,
-                files_spans,
-                working_dir,
-                working_dir_span,
-                env_file,
-                env_file_span,
-                ..
-            } => Some(ComposeSources {
-                module: COMPOSE_RESOURCE,
-                files,
-                files_spans,
-                working_dir,
-                working_dir_span,
-                env_file: env_file.as_ref(),
-                env_file_span: env_file_span.as_ref(),
-            }),
-            PodmanComposeParams::Absent { .. } => None,
-        }
-    }
-}
-
-/// The sources of an operation a plan declares in an `on_change`, where it
-/// reads any. `None` for an operation that reads none.
-fn operation_sources(operation: &Operation) -> Option<ComposeSources<'_>> {
-    match operation {
-        Operation::PodmanCompose(
-            PodmanComposeOperation::Up {
-                files,
-                working_dir,
-                env_file,
-                spans,
-                ..
-            }
-            | PodmanComposeOperation::Pull {
-                files,
-                working_dir,
-                env_file,
-                spans,
-                ..
-            },
-        ) => Some(ComposeSources {
-            module: COMPOSE_OPERATION,
-            files,
-            files_spans: &spans.files,
-            working_dir,
-            working_dir_span: &spans.working_dir,
-            env_file: env_file.as_ref(),
-            env_file_span: spans.env_file.as_ref(),
-        }),
-        _ => None,
-    }
-}
-
-/// Each `host-path` source a handler's operation reads, as
-/// [`ResourceParams::host_sources`] lists an item's: in the order
-/// [`validate_operation_host_paths`] checks them, and where the machine
-/// that holds the project at `root` holds each.
-///
-/// An operation that reads a new source lists it here, beside its check
-/// there.
-pub fn operation_host_sources(operation: &Operation, root: &Path) -> Vec<HostSource> {
-    operation_sources(operation)
-        .map(|sources| sources.host_sources(root))
-        .unwrap_or_default()
-}
-
-/// Validate that each `host-path` source a handler's operation reads is
-/// there, and is what its field takes, as
-/// [`ResourceParams::validate_host_paths`] does for an item. The error
-/// points at the place the plan wrote the source.
-pub async fn validate_operation_host_paths(
-    operation: &Operation,
-    root: &Path,
-) -> Result<(), HostPathValidationError> {
-    match operation_sources(operation) {
-        Some(sources) => sources.check(root).await,
-        None => Ok(()),
-    }
-}
-
 async fn check_source_is_directory(
     root: &Path,
     source: &SourceName,
@@ -1309,7 +977,6 @@ impl ResourceChange {
             ResourceChange::FlatpakRemote(change) => FlatpakRemote::operations(change),
             ResourceChange::Pacman(change) => Pacman::operations(change),
             ResourceChange::Podman(change) => Podman::operations(change),
-            ResourceChange::PodmanCompose(change) => PodmanCompose::operations(change),
             ResourceChange::Command(change) => Command::operations(change),
             ResourceChange::Git(change) => Git::operations(change),
             ResourceChange::Systemd(change) => Systemd::operations(change),
@@ -1626,136 +1293,6 @@ mod tests {
         ));
     }
 
-    // -- compose --------------------------------------------------------
-
-    fn compose_params(
-        files: Vec<SourceName>,
-        files_spans: Vec<Span>,
-        working_dir: SourceName,
-        env_file: Option<SourceName>,
-        env_file_span: Option<Span>,
-    ) -> ResourceParams {
-        use crate::resources::podman_compose::PodmanComposeParams;
-        ResourceParams::PodmanCompose(PodmanComposeParams::Present {
-            project: "app".into(),
-            project_span: empty_span(),
-            files,
-            files_spans,
-            working_dir,
-            working_dir_span: empty_span(),
-            env_file,
-            env_file_span,
-            content: None,
-            sudo: false,
-        })
-    }
-
-    #[tokio::test]
-    async fn compose_validates_existing_files() {
-        let dir = tempdir().unwrap();
-        let file = dir.path().join("compose.yaml");
-        tokio::fs::write(&file, b"services: {}\n").await.unwrap();
-        compose_params(
-            vec![source_at(&file)],
-            vec![empty_span()],
-            source_at(dir.path()),
-            None,
-            None,
-        )
-        .validate_host_paths(root())
-        .await
-        .expect("should validate");
-    }
-
-    #[tokio::test]
-    async fn compose_reports_missing_file_with_index() {
-        let dir = tempdir().unwrap();
-        let real = dir.path().join("real.yaml");
-        tokio::fs::write(&real, b"x").await.unwrap();
-        let missing = dir.path().join("missing.yaml");
-        let err = compose_params(
-            vec![source_at(&real), source_at(&missing)],
-            vec![empty_span(), empty_span()],
-            source_at(dir.path()),
-            None,
-            None,
-        )
-        .validate_host_paths(root())
-        .await
-        .unwrap_err();
-        match err {
-            HostPathValidationError::ComposeFileMissing { index, .. } => {
-                assert_eq!(index, 1, "should report the second (missing) entry");
-            }
-            other => panic!("expected ComposeFileMissing, got {other:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn compose_reports_directory_as_not_file() {
-        let dir = tempdir().unwrap();
-        let subdir = dir.path().join("subdir");
-        tokio::fs::create_dir(&subdir).await.unwrap();
-        let err = compose_params(
-            vec![source_at(&subdir)],
-            vec![empty_span()],
-            source_at(dir.path()),
-            None,
-            None,
-        )
-        .validate_host_paths(root())
-        .await
-        .unwrap_err();
-        assert!(matches!(
-            err,
-            HostPathValidationError::ComposeFileNotFile { .. }
-        ));
-    }
-
-    #[tokio::test]
-    async fn compose_reports_missing_env_file() {
-        let dir = tempdir().unwrap();
-        let file = dir.path().join("compose.yaml");
-        tokio::fs::write(&file, b"x").await.unwrap();
-        let missing_env = dir.path().join("missing.env");
-        let err = compose_params(
-            vec![source_at(&file)],
-            vec![empty_span()],
-            source_at(dir.path()),
-            Some(source_at(&missing_env)),
-            Some(empty_span()),
-        )
-        .validate_host_paths(root())
-        .await
-        .unwrap_err();
-        assert!(matches!(
-            err,
-            HostPathValidationError::ComposeEnvFileMissing { .. }
-        ));
-    }
-
-    #[tokio::test]
-    async fn compose_reports_working_dir_not_directory() {
-        let dir = tempdir().unwrap();
-        let file = dir.path().join("compose.yaml");
-        tokio::fs::write(&file, b"x").await.unwrap();
-        // working_dir points at a regular file, not a directory.
-        let err = compose_params(
-            vec![source_at(&file)],
-            vec![empty_span()],
-            source_at(&file),
-            None,
-            None,
-        )
-        .validate_host_paths(root())
-        .await
-        .unwrap_err();
-        assert!(matches!(
-            err,
-            HostPathValidationError::ComposeWorkingDirNotDirectory { .. }
-        ));
-    }
-
     // -- host sources ---------------------------------------------------
 
     /// Each source `validate_host_paths` checks is one `host_sources`
@@ -1781,25 +1318,6 @@ mod tests {
         assert_eq!(
             directory_linked(path("/project/site")).host_sources(root()),
             [directory("/project/site")]
-        );
-        let compose = compose_params(
-            vec![
-                path("/project/app/compose.yaml"),
-                path("/project/extra.yaml"),
-            ],
-            vec![empty_span(), empty_span()],
-            path("/project/app"),
-            Some(path("/project/app.env")),
-            Some(empty_span()),
-        );
-        assert_eq!(
-            compose.host_sources(root()),
-            [
-                file("/project/app/compose.yaml"),
-                file("/project/extra.yaml"),
-                directory("/project/app"),
-                file("/project/app.env"),
-            ]
         );
     }
 

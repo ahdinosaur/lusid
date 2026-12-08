@@ -414,7 +414,7 @@ async fn plan_item_to_resource(
 /// Each entry must use a `@operation/<id>` module string; any other prefix
 /// (nested plan path, `@resource/...`) surfaces as
 /// `OnChangeItemModuleNotAnOperation`. `ctx` holds the project's directory,
-/// which a `host-path` of an operation is named within.
+/// which each operation's parser is handed.
 fn parse_on_change(
     items: Vec<Spanned<crate::model::InlineOperation>>,
     ctx: &ParamsContext,
@@ -873,13 +873,6 @@ setup: (params, system) =>
       state: "absent"
       name: "redis"
 
-  - module: "@resource/podman-compose"
-    id: "podman-compose"
-    params:
-      state: "absent"
-      project: "blog"
-      sudo: true
-
   - module: "@resource/secret"
     id: "secret"
     params:
@@ -958,7 +951,6 @@ setup: (params, system) =>
             "group:deploy",
             "pacman:git",
             "podman@user:redis",
-            "podman-compose:blog",
             "file:/etc/myapp/token",
             "file.mode:/etc/myapp/token",
             "systemd:nginx.service",

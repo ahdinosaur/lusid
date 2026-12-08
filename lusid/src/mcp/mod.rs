@@ -1761,8 +1761,8 @@ fn worker_end(worker: Option<&AppError>) -> String {
 }
 
 /// A failed run's message with where the error is before it: a plan
-/// error's place in its file, a host-path or a resource-prepare error's
-/// place where a plan file writes its source, and the key of the atom
+/// error's place in its file, a host-path error's place where a plan
+/// file writes its source, and the key of the atom
 /// whose probe failed, as the plan tree tool gives that atom's.
 fn with_place(error: &RunError) -> String {
     match &error.kind {
@@ -2975,8 +2975,6 @@ impl<V: DevVms> Server<V> {
             each chunk of output from its `seq` through its `through`, and holds how many \
             `chunks` and `bytes` the operation wrote on `stdout` and on `stderr`, and none of them. \
             `lusid runs <machine> <run>` shows a person the output. \
-            `OperationApplyOutputWithheld` holds the `operation` whose output the stream \
-            holds nothing of, and no `OperationOutput` follows for it. \
             An event that holds a tree is an entry that counts it: `ResourceParams` its \
             `items_total`, `ResourcesNode` its `atoms_total`, and `plan_tree` returns a plan's tree. \
             A count's key ends in `_total`, or says what it counts of them, as `atoms_changed`. \

@@ -261,7 +261,7 @@ pub enum PodmanStateError {
     InspectEmpty,
 }
 
-/// `podman <kind> exists` ended in a way that says neither "there" nor "not
+/// `podman container exists` ended in a way that says neither "there" nor "not
 /// there": podman failed, or a signal ended it.
 #[derive(Error, Debug)]
 #[error("could not ask whether it is there: {command} ({ended})\n{stderr}")]
@@ -283,18 +283,18 @@ impl PodmanExistsError {
     }
 }
 
-/// Whether podman holds the `kind` (`container` or `network`) named `name`,
-/// among root's under `sudo`, asked with `podman <kind> exists`.
+/// Whether podman holds the container named `name`, among root's under
+/// `sudo`, asked with `podman container exists`.
 ///
 /// Under `sudo` the question is asked so that a `sudo` that ran nothing and
 /// a `podman` that is not there are each an error, and never the 1 that
 /// says "not there": [`Command::ask_under_sudo`].
-pub(crate) async fn podman_exists<E>(kind: &str, name: &str, sudo: bool) -> Result<bool, E>
+async fn container_exists<E>(name: &str, sudo: bool) -> Result<bool, E>
 where
     E: From<CommandError> + From<PodmanExistsError>,
 {
     let mut cmd = Command::new("podman");
-    cmd.args([kind, "exists", name]);
+    cmd.args(["container", "exists", name]);
     let command = cmd.to_string();
     if sudo {
         let asked = cmd.ask_under_sudo().await?;
@@ -540,7 +540,7 @@ impl ResourceType for Podman {
         // probe must run under sudo when the resource declares it - otherwise
         // we'd inspect the worm-user runtime while the container actually
         // lives in root's, see "Absent" every time, and recreate forever.
-        if !podman_exists::<PodmanStateError>("container", name, sudo).await? {
+        if !container_exists::<PodmanStateError>(name, sudo).await? {
             return Ok(PodmanState::Absent);
         }
 

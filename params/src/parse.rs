@@ -452,20 +452,6 @@ impl StructFields {
         self.optional(key, parse_string)
     }
 
-    /// Same as [`required_string`](Self::required_string) but also returns
-    /// the [`Span`] of the source value, for downstream validation failures
-    /// (e.g. "project name does not match the compose regex") that need to
-    /// point at the offending `.lusid` line.
-    pub fn required_string_spanned(
-        &mut self,
-        key: &str,
-    ) -> Result<Spanned<String>, Spanned<ParseError>> {
-        self.required(key, |value| {
-            let span = value.span();
-            parse_string(value).map(|s| Spanned::new(s, span))
-        })
-    }
-
     /// Convenience: read a required boolean field.
     pub fn required_bool(&mut self, key: &str) -> Result<bool, Spanned<ParseError>> {
         self.required(key, parse_bool)
@@ -498,15 +484,6 @@ impl StructFields {
         self.required(key, |value| parse_source_name(value, &root))
     }
 
-    /// Optional analogue of [`required_host_path_spanned`](Self::required_host_path_spanned).
-    pub fn optional_host_path_spanned(
-        &mut self,
-        key: &str,
-    ) -> Result<Option<Spanned<SourceName>>, Spanned<ParseError>> {
-        let root = self.root.clone();
-        self.optional(key, |value| parse_source_name(value, &root))
-    }
-
     /// Convenience: read a required target-path field, returning the absolute
     /// path string verbatim.
     pub fn required_target_path(&mut self, key: &str) -> Result<String, Spanned<ParseError>> {
@@ -532,20 +509,6 @@ impl StructFields {
         key: &str,
     ) -> Result<Option<Vec<String>>, Spanned<ParseError>> {
         self.optional(key, |value| parse_list(value, parse_string))
-    }
-
-    /// Read a required list of host-path fields, returning each source's
-    /// name with its own span, so per-element diagnostics (e.g. "this file
-    /// is missing on disk") can point at the offending list entry rather
-    /// than the list as a whole.
-    pub fn required_host_path_spanned_list(
-        &mut self,
-        key: &str,
-    ) -> Result<Vec<Spanned<SourceName>>, Spanned<ParseError>> {
-        let root = self.root.clone();
-        self.required(key, |value| {
-            parse_list(value, |item| parse_source_name(item, &root))
-        })
     }
 
     /// Assert no unknown fields remain. Call once after consuming every

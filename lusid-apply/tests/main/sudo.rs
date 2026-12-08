@@ -37,9 +37,7 @@ exec \"$sh\" \"$@\"
 
 /// A `podman` on a machine that holds nothing: `exists` answers 1, and
 /// every other command fails as podman does for a thing that is not there.
-/// It is podman 5.4.2, which a compose project's probe asks first.
 const NOTHING_THERE: &str = "#!/bin/sh
-if [ \"$1\" = --version ]; then echo 'podman version 5.4.2'; exit 0; fi
 case \"$2\" in
   exists) exit 1 ;;
 esac
@@ -91,18 +89,8 @@ const CONTAINER_ABSENT: &str = r#"  - module: "@resource/podman"
       sudo: true
 "#;
 
-/// Root's compose project, wanted gone.
-const PROJECT_ABSENT: &str = r#"  - module: "@resource/podman-compose"
-    id: "app"
-    params:
-      state: "absent"
-      project: "app"
-      sudo: true
-"#;
-
 const COMMAND: &str = "command:tool";
 const CONTAINER: &str = "podman:redis";
-const PROJECT: &str = "podman-compose:app";
 
 /// Preview a plan of the one `item`, on a machine that holds `programs`.
 fn preview(item: &str, programs: &[(&str, &str)]) -> Run {
@@ -171,12 +159,6 @@ fn a_podman_probe_under_sudo_that_sudo_refuses_fails_and_gives_no_state() {
 }
 
 #[test]
-fn a_podman_compose_probe_under_sudo_that_sudo_refuses_fails_and_gives_no_state() {
-    let programs = [("sudo", REFUSES), ("podman", NOTHING_THERE)];
-    assert_sudo_refused(PROJECT_ABSENT, PROJECT, &programs);
-}
-
-#[test]
 fn a_command_whose_program_is_not_there_under_sudo_cannot_be_probed_yet_and_gives_no_state() {
     let item = command_uninstall("lusid-test-no-such-program");
     assert_cannot_be_probed_yet(&item, COMMAND, &[("sudo", GRANTS)]);
@@ -187,13 +169,6 @@ fn a_podman_container_whose_podman_is_not_there_under_sudo_cannot_be_probed_yet_
 {
     let programs = [("sudo", GRANTS_WHERE_ROOT_HAS_ONLY_SH)];
     assert_cannot_be_probed_yet(CONTAINER_ABSENT, CONTAINER, &programs);
-}
-
-#[test]
-fn a_podman_compose_project_whose_podman_is_not_there_under_sudo_cannot_be_probed_yet_and_gives_no_state()
- {
-    let programs = [("sudo", GRANTS_WHERE_ROOT_HAS_ONLY_SH)];
-    assert_cannot_be_probed_yet(PROJECT_ABSENT, PROJECT, &programs);
 }
 
 /// `false` exits 1, which is `sudo`'s own code too: it ran, so its 1 is
@@ -219,15 +194,5 @@ fn a_podman_container_that_podman_said_under_sudo_is_not_there_is_an_answer() {
 
     assert_eq!(run.code, Some(0), "{run}");
     let answer = answer(change_set(&run), CONTAINER);
-    assert_eq!(answer["answer"], json!({"NoChange": {}}), "{run}");
-}
-
-#[test]
-fn a_podman_compose_project_that_podman_said_under_sudo_is_not_there_is_an_answer() {
-    let programs = [("sudo", GRANTS), ("podman", NOTHING_THERE)];
-    let run = preview(PROJECT_ABSENT, &programs);
-
-    assert_eq!(run.code, Some(0), "{run}");
-    let answer = answer(change_set(&run), PROJECT);
     assert_eq!(answer["answer"], json!({"NoChange": {}}), "{run}");
 }

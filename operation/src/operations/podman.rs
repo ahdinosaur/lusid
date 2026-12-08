@@ -98,8 +98,7 @@ impl ParseParams for PodmanOperation {
     /// writes a `lusid.config-hash` label that the resource layer owns, and
     /// hand-crafting that hash from author input would let plan authors
     /// fight the drift detector. Use `@resource/podman state: "present"` for
-    /// declarative container creation. Compose actions live in
-    /// `@operation/podman-compose`.
+    /// declarative container creation.
     fn parse_params(
         value: Spanned<Value>,
         ctx: &ParamsContext,

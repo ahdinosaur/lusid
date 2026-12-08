@@ -362,13 +362,13 @@ mod tests {
         );
     }
 
-    /// A stream of version 35 holds a compose project's marker, the
-    /// SHA-256 of its compose files and its env file, which checks a guess
-    /// at a short secret in the env file for whoever holds the compose
-    /// files. A reader of this version takes no line of one.
+    /// A stream of version 37 may hold `OperationApplyOutputWithheld`, an
+    /// event this version does not have, since no operation withholds what
+    /// it prints. A reader of this version takes no line of one, and its
+    /// refusal names both versions.
     #[test]
-    fn a_stream_that_holds_the_marker_of_a_compose_project_is_refused_by_its_version() {
-        const BEFORE: u32 = 35;
+    fn a_stream_of_the_version_that_had_an_operation_s_output_withheld_is_refused_by_its_version() {
+        const BEFORE: u32 = 37;
         const { assert!(STREAM_VERSION > BEFORE) };
 
         let error = StreamReader::new()
@@ -382,26 +382,11 @@ mod tests {
             ),
             "{error:?}"
         );
-    }
-
-    /// A stream of version 36 holds what `podman-compose` printed as it
-    /// brought a project up, which can be a value of the project's env
-    /// file in the clear. A reader of this version takes no line of one.
-    #[test]
-    fn a_stream_that_may_hold_what_podman_compose_printed_is_refused_by_its_version() {
-        const BEFORE: u32 = 36;
-        const { assert!(STREAM_VERSION > BEFORE) };
-
-        let error = StreamReader::new()
-            .read(version_line(BEFORE).as_bytes())
-            .unwrap_err();
-        assert!(
-            matches!(
-                error,
-                StreamError::UnknownVersion { read, known }
-                    if read == BEFORE && known == STREAM_VERSION
-            ),
-            "{error:?}"
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "the worker's stream is version 37, and this lusid reads version {STREAM_VERSION}"
+            )
         );
     }
 

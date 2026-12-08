@@ -39,7 +39,7 @@ The examples below show the `event` alone.
 The first line of every stream is the version:
 
 ```json
-{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":37}}}
+{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":38}}}
 ```
 
 `version` is [`STREAM_VERSION`](src/lib.rs), a whole number. It goes up by
@@ -52,12 +52,11 @@ change or of a handler's operation does not: a change set's digest is checked
 over what the reader holds of it, so a reader that skips the field refuses
 the change set. Version 33 is such a field, the mode of a file's write, and version 34 another, the user and the group of a file's write. A field
 removed raises it as well: version 35 holds a secret file's content as its
-length alone, where 34 held the SHA-256 of its bytes too. Version 36 holds of a
-compose project its `content`, the hash of its compose files and the length of
-its env file, where 35 held the project's marker, a hash of the env file's
-bytes too. An event added raises it: version 37 has `OperationApplyOutputWithheld`,
-and holds nothing that `podman-compose` printed, where 36 held it as any
-operation's output. The stream may still
+length alone, where 34 held the SHA-256 of its bytes too. An event or a kind
+of error removed raises it, so that a record that holds one is refused by
+its version and not misread: version 38 has no `OperationApplyOutputWithheld`,
+which said that the stream held nothing of what an operation printed, and no
+`ResourcePrepare`. The stream may still
 change between versions of lusid: the number says which stream this is,
 and promises nothing about the next.
 
@@ -107,7 +106,7 @@ record's first line, the version, and then the line whose `seq` is the
 point and every line after it:
 
 ```json
-{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":37}}}
+{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":38}}}
 {"seq":7,"at":"2026-12-06T02:36:43.151Z","event":{"ResourceStatesNodeStart":{"atom":"apt:curl"}}}
 {"seq":8,"at":"2026-12-06T02:36:43.160Z","event":{"ResourceStatesNodeComplete":{"atom":"apt:curl","state":"..."}}}
 ```
@@ -182,9 +181,7 @@ machine holds it:
   the worker reads it at. No way in stages such a source.
 - The name stands wherever an event holds a source: the `source` of a
   `file` or a `directory` item, in its params (1), its atom (2), its
-  change (4b), its operations (4c) and the change set, and the `files`,
-  the `working_dir` and the `env_file` of a `podman-compose` item and of
-  an `@operation/podman-compose`.
+  change (4b), its operations (4c) and the change set.
 - The text of an error is another thing. The message of a failed probe or
   operation may hold the path the worker read.
 
@@ -382,22 +379,6 @@ Outline:
       - A reader shows an output as cut from these two alone. The fold
         holds each to an operation it knows, and keeps nothing of them.
 
-      The stream holds nothing of what some operations print: each that
-      runs `podman-compose`, which may print a password lusid does not
-      manage. One event says so, right behind the operation's
-      `OperationApplyStart`, with no other line between:
-
-      ```json
-      {"OperationApplyOutputWithheld":{"index":[0,0]}}
-      ```
-
-      - No chunk of either output follows for that operation, and no
-        `OperationApplyOutputCut` or `OperationApplyOutputLeftOut`.
-      - It holds no count: nothing on the stream is worked out from what
-        the operation printed.
-      - The fold holds it to an operation it knows, and keeps nothing of
-        it.
-
       [`lusid-apply`](../lusid-apply/README.md#what-the-stream-holds-of-an-output)
       has the bound and its numbers.
 
@@ -468,7 +449,6 @@ Outline:
    | `Dependencies` | `requires` and `required_by` make no order: a cycle, a duplicate id, or an entry of `requires` or `required_by` that names an id no item beside it has, or a key no atom has. The message names such an entry as the plan writes it and the item that holds it, by its path and its plan file, and for a key whose type no atom has, the types the plan holds. A cycle may come of items that agree on a key being one atom, and the message then names each such key and its items. |
    | `Secrets` | The secrets could not be loaded or decrypted. |
    | `HostPath` | A host-path source is missing or of the wrong type. `file` and `span` beside `kind` say where the plan writes the source, see below. |
-   | `ResourcePrepare` | A resource could not be prepared for expansion: a compose file or an `env_file` that passed its check could not be read. `file` and `span` beside `kind` say where the plan writes the source, as for `HostPath`. |
    | `Probe` | An atom's state could not be probed. `atom` beside `kind` holds the key of that atom, as in `{"kind":"Probe","atom":"command:web/migrate","message":"..."}`. It was sent `ResourceStatesNodeStart`, and no event after. |
    | `Operation` | An operation failed. `atoms` beside `kind` holds the keys of the atoms it ran for, in the tree's order, the ones sent `ResourceApplyFailed`. |
    | `ChangeSet` | The change set the run was to apply cannot be applied: its file cannot be read, it does not read as a change set whose digest is its content's, or it is of another plan. Nothing was probed. The message says which. |
@@ -505,22 +485,13 @@ Outline:
    ```
 
    - `file` and `span` are a plan error's: the plan file, by its name, and
-     the stretch of it that writes the source, an item's field or an entry
-     of a compose operation's `files`. `span` is `null` where the file
+     the stretch of it that writes the source, an item's field. `span` is
+     `null` where the file
      cannot be read again.
-   - Both are `null` for a source written in no file: one the plan reads
-     inside a value the run's parameters give, as an entry of a list. A
-     value the plan reads by an expression, as `params.motd`, is written
-     at that expression, and placed there. Both are `null` too for an
-     error that reached no source, as a failure to read the disk.
-
-   A resource-prepare error is placed the same way, at the entry of a
-   compose resource's `files` or its `env_file` that names the source it
-   could not read:
-
-   ```json
-   {"kind":"ResourcePrepare","file":"plan.lusid","span":{"start":{"line":10,"column":15},"end":{"line":10,"column":35}},"message":"..."}
-   ```
+   - Both are `null` for a source written in no file. A value the plan
+     reads by an expression, as `params.motd`, is written at that
+     expression, and placed there. Both are `null` too for an error that
+     reached no source, as a failure to read the disk.
 
    A key conflict names the key and every item that declares it:
 
@@ -612,7 +583,7 @@ empty:
   `@resource/`.
 - `answer` is one of three:
   - `{"NoChange":{}}` for an atom that is as the plan wants it.
-  - `{"Change":{"kind":...,"change":...}}` for one that would change. `kind` is `Added`, `Removed` or `Modified`. `change` is the change itself, as `ResourceChangesNode` (4b) holds it for the atom. A secret's content is redacted in it, to its length alone: `{"Redacted":{"len":7}}`, with nothing worked out from its bytes, so two secrets of one length are written alike. The change of a compose project holds its `content`: `{"files_hash":"...","env_file_len":9}`, the SHA-256 of what its compose files hold and the length of its env file, so two env files of one length are written alike too.
+  - `{"Change":{"kind":...,"change":...}}` for one that would change. `kind` is `Added`, `Removed` or `Modified`. `change` is the change itself, as `ResourceChangesNode` (4b) holds it for the atom. A secret's content is redacted in it, to its length alone: `{"Redacted":{"len":7}}`, with nothing worked out from its bytes, so two secrets of one length are written alike.
   - `{"Unknown":{}}` for one the preview could not probe, with no kind and no change. The atom's probe needs something that is not on the machine yet, such as a program it starts, and something the atom requires is still to be applied: an atom it requires would change or is unknown itself, or requires one that is. An apply probes the atom once that is applied. The [resources reference](../docs/reference/resources.md#probes-a-preview-cannot-make-yet) says when each type's atom can be unknown.
 - `follows_a_change` says whether an apply would probe this atom
   after it has made a change: the atom is in a later resource epoch than an

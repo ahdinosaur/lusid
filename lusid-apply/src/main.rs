@@ -171,9 +171,8 @@ struct Cli {
     ///
     /// A run that covers an item that cannot be applied to such a machine
     /// ends as a plan error that names the item, before any probe: a
-    /// podman, podman-compose, flatpak, flatpak-remote, pacman or aur
-    /// item, a secret, and an item whose `on_change` holds an
-    /// `@operation/podman` or an `@operation/podman-compose`. An item
+    /// podman, flatpak, flatpak-remote, pacman or aur item, a secret, and
+    /// an item whose `on_change` holds an `@operation/podman`. An item
     /// that `--select` leaves out raises none. Every command the worker
     /// starts has `SYSTEMD_OFFLINE=1` and `SYSTEMD_IN_CHROOT=1` in its
     /// environment, and none is wrapped in `sudo`, an item's `sudo: true`

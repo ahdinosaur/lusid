@@ -34,7 +34,7 @@ command:web/migrate
 ```
 
 - The head starts with the resource type, as a plan names it after `@resource/`.
-- `@user` follows the type for a thing that is the user's own, the user the run is as: a unit of that user's systemd instance, an app or a remote of that user's flatpak installation, a rootless container or compose project. With no `@user`, the thing is the machine's own.
+- `@user` follows the type for a thing that is the user's own, the user the run is as: a unit of that user's systemd instance, an app or a remote of that user's flatpak installation, a rootless container. With no `@user`, the thing is the machine's own.
 - `.` and an aspect follow for an atom that holds one aspect of a thing, as a file's `mode`. With no aspect, the atom is the thing itself: that it is there, and what it holds.
 - The name is everything after the first `:`, as the plan gives it.
 
@@ -54,7 +54,6 @@ The type and the aspect hold only the letters `a` to `z` and `-`, so the head en
 | `group` | `group:<name>`. |
 | `pacman` | `pacman:<package>`, one for each package. |
 | `podman` | `podman@user:<name>`, or `podman:<name>` with `sudo: true`, which picks root's containers. |
-| `podman-compose` | `podman-compose@user:<project>`, or `podman-compose:<project>` with `sudo: true`. |
 | `secret` | A file's keys: `file:<path>` and `file.mode:<path>`, then `file.user:<path>` and `file.group:<path>` where the item sets them. |
 | `systemd` | `systemd:<name>`, or `systemd@user:<name>` with `user: true`. The name is the unit's whole name, as `nginx.service`, so one unit has one key. |
 | `user` | `user:<name>`. |
@@ -62,7 +61,7 @@ The type and the aspect hold only the letters `a` to `z` and `-`, so the head en
 What a key leaves out:
 
 - What the item asks of the thing: its `state`, its content, a package's being installed. Two items that ask different things of one file have one key.
-- `sudo` on a file, a directory, a secret or a command, which is how the thing is reached. On a podman container or compose project `sudo` picks root's, another container of the same name, so it is in the key.
+- `sudo` on a file, a directory, a secret or a command, which is how the thing is reached. On a podman container `sudo` picks root's, another container of the same name, so it is in the key.
 
 Two items whose atoms have one key manage one thing, and [must agree on it](#two-items-one-key).
 
@@ -104,7 +103,6 @@ What the atoms of each type compare:
 | `git` | `repo`, `version`, `update` and `force`. |
 | `group` | `state`, then `gid`, `system` and `append_users` where present. |
 | `podman` | `state`, then every field of a present container. |
-| `podman-compose` | `state`, then `files`, `working_dir` and `env_file` where present, and what those files hold as the plan is read. |
 | `secret` | As a `file`, with the secret's `name` where a file has its `source`. A secret and a `file` item at one path never agree on `file:<path>`. |
 | `systemd` | `enabled` and `active`. |
 | `user` | `state`, then every field of a present account, or `remove_home` where absent. |
@@ -117,7 +115,7 @@ A [preview](./cli.md#preview) probes every atom before anything is applied. A pr
 
 Such an atom is **unknown** in the preview's change set, where both of these hold:
 
-- Its resource type says so, from what the probe met: a program the probe starts is not on the machine, or for `podman-compose`, is too old. The table below has each type.
+- Its resource type says so, from what the probe met: a program the probe starts is not on the machine. The table below has each type.
 - Something the atom [requires](../concepts/dependencies.md) is still to be applied: an atom it requires would change or is unknown itself, or requires one that is, however far back.
 
 So give the item its order: an item whose probe runs a program that another item installs `requires` that item.
@@ -144,7 +142,7 @@ What each type's probe does where what it rests on is not there:
 | `flatpak-remote` | Runs `flatpak`. An installation that is not set up is an answer: the remote is absent. | `flatpak` is not on the machine. |
 | `git` | Where the checkout's directory is not there, answers absent and runs nothing. Otherwise runs `git`. | The directory is there, and `git` is not on the machine. |
 | `group` | Asks the C library for the group, and starts no program. A group that is not there is an answer. A lookup that failed is not, and fails the probe. The C library reports a failure only of the last service `nsswitch.conf` lists for the database: where an earlier one fails and the last says no such group, the answer is still absent. | Never. |
-| `podman`, `podman-compose` | For a project, first runs `podman --version`, and fails the probe where podman is older than 4.7.0, as [the marker's commands](#resourcepodman-compose) say. Runs `podman container exists`, or `podman secret exists` for a project's marker, and inspects what is there. For a project with no marker secret it runs `podman network exists` too, for the marker network an earlier lusid made. For a project that is there and wanted up, it then reads the project's compose files and its env file, and a file it cannot read fails the probe, by name. An exit of 1 is an answer: absent. Any other failure of `podman` fails the probe. Under `sudo: true` it runs under `sudo`, and a `sudo` that ran nothing fails the probe. | `podman` is not on the machine, or `sudo` under `sudo: true`. For a project, also where podman is older than 4.7.0, since an earlier item may install a newer one. |
+| `podman` | Runs `podman container exists`, and inspects what is there. An exit of 1 is an answer: absent. Any other failure of `podman` fails the probe. Under `sudo: true` it runs under `sudo`, and a `sudo` that ran nothing fails the probe. | `podman` is not on the machine, or `sudo` under `sudo: true`. |
 | `systemd` | Runs `systemctl`. A unit that is not there is an answer: disabled and inactive. | `systemctl` is not on the machine. |
 | `user` | Asks the C library for the account and its primary group, and runs `id` for an account that is there. An account that is not there is an answer. A lookup that failed is not, as for `group`. | `id` is not on the machine. |
 
@@ -160,7 +158,7 @@ Each resource type says what an atom of it does offline, from the atom alone:
 | --- | --- |
 | `apt`, `apt-repo`, `command`, `directory`, `file`, `git`, `group`, `user` | Applies as on a live machine. |
 | `systemd` | Applies in part: `enabled` is read from the unit files and set on them, and `active` is neither read nor changed, since nothing can start. A unit wanted `active` is shown as left not started. A unit with `user: true` is a plan error. See [A unit offline](#a-unit-offline). |
-| `aur`, `flatpak`, `flatpak-remote`, `pacman`, `podman`, `podman-compose` | A plan error. |
+| `aur`, `flatpak`, `flatpak-remote`, `pacman`, `podman` | A plan error. |
 | `secret` | A plan error, for the file that holds the secret. A secret is decrypted with the machine's own key, which a root has none of, and its plaintext would be in every machine made from the root. The file's mode and owners answer as a `file`'s do. |
 
 - The plan error ends the run before any probe, an apply and a preview alike. Its message names each such item by its path and its plan file, with the key of the atom.
@@ -569,81 +567,6 @@ Manage a podman container.
 | --- | --- |
 | `"present"` | `name` (required), `image` (required), `command` (list, optional), `env` (list, optional), `ports` (list, optional), `volumes` (list, optional), `restart_policy` (string, optional), `network` (string, optional), `running` (bool, optional), `sudo` (bool, optional). |
 | `"absent"` | `name` (required), `sudo` (bool, optional). |
-
-For compose projects, use the separate [`@resource/podman-compose`](#resourcepodman-compose) resource.
-
----
-
-## `@resource/podman-compose`
-
-Manage a podman-compose project.
-
-```yaml
-- module: "@resource/podman-compose"
-  id: "my-app"
-  params:
-    state: "present"
-    project: "my_app"
-    files:
-      - "./compose.yaml"
-      - "./compose.override.yaml"
-    working_dir: "./services"
-    env_file: "./.env"
-    sudo: false
-```
-
-Lusid invokes `podman-compose -p <project> -f <files...> up -d` to bring the project up, and tears it down with raw `podman` calls filtered on the `com.docker.compose.project=<project>` label so the compose files are not needed at teardown time.
-
-| State | Fields |
-| --- | --- |
-| `"present"` | `project` (required), `files` (list of host-path, required, ≥1), `working_dir` (host-path, optional; defaults to the parent directory of the first file), `env_file` (host-path, optional), `sudo` (bool, optional). |
-| `"absent"` | `project` (required), `sudo` (bool, optional). |
-
-**Project name** must match `^[a-z0-9][a-z0-9_-]{0,62}$`. Uppercase letters, leading hyphens, and other special characters are rejected at parse-time with a span pointing at the offending value.
-
-**Drift detection**: lusid keeps a marker beside the project, a podman secret named `lusid-compose-marker-<project>`. Its data is a SHA-256 computed from the project name, the byte contents of every compose file (in declared order), the byte contents of the env file (if any), the `sudo` flag, and a `v1` wire-version prefix. Editing any of those inputs changes the hash and triggers a `down`-then-`up` cycle on the next apply. The hash is bytes-exact: whitespace-only edits to a compose file also count as drift. The name `lusid-compose-marker-<project>` is reserved, for a secret and for a network: declare neither under it. No container is given the secret.
-
-**An up that made every container**: `podman-compose up -d` exiting 0 does not say the project is up. `podman-compose` 1.3.0 exits 0 where podman could not make a service's container, as for an image that is not there or a port podman refuses. It exits 0 too where podman made the container and could not start it, as for a host port another program holds or a command the image lacks. So once the up has exited 0, lusid asks podman which services have a container that started, running or not, with `podman ps -a --filter label=com.docker.compose.project=<project>` and the label `com.docker.compose.service` that `podman-compose` gives each container. Nothing `podman-compose` printed is read.
-
-- **Which services are looked for**: each one a compose file names under `services`, in any of the `files`. One that any of the files gives `profiles`, `extends`, `scale` or `deploy.replicas` is not looked for, since an up may rightly make it no container: `podman-compose` 1.3.0 was seen to make none for a profile that is not on and for `deploy.replicas: 0`, and to exit 0. A service that only another file brings in, through a top-level `include`, is not looked for either. So a service of those kinds with no container is not found.
-- **A service with no container fails the up**, with an error that says so and names the `podman ps` command that lists what the project has. No marker is installed, so the next apply runs the up again. A `podman ps` that itself fails there fails the up too, with an error that names it.
-- **What the look reads of a container's state**: whether podman lists the container as `created` or `initialized`, and nothing more. Such a container did not start: podman holds it as made, or as made ready, and not as one that runs or has ended. Most never ran. By podman's source at `v5.4.2` (`cleanupRuntime` and `prepareToStart` in `libpod/container_internal.go`), one that ran and whose later start failed can be `created` again, and it is down either way. A service whose every container is in one of those states fails the up as a service with no container does, with the same error. `podman-compose` 1.3.0 on podman 5.4.2 was seen to leave such a container `created` and exit 0, and a second `up -d` was seen to start it once the port was free. A container in any other state is taken as up: one that is running, and one that started and ended, whatever it exited with. A one-shot service ends too, and the look runs right after the up, so how long a program ran says nothing. A container that ran before the machine started again was seen as `exited`, so a restart of the machine alone makes no service fail the look.
-- **The probe looks too**, where the marker is the plan's. A project that lacks a container of a service, or holds none of it but one that did not start, is found as a change, and the apply runs `podman-compose up -d` again. lusid brings nothing down first, and removes no container. `podman-compose` 1.3.0 was seen to start a container of the project that was running again as it does so, the same container. That holds for a container removed by hand, and for one that ran to its end and was pruned: the up then runs that service again.
-- **A compose file lusid cannot read this way** fails the probe, whatever marker the project holds, so nothing is brought down for it, and fails a handler's up before it runs: one that is not YAML as lusid reads it, or whose `services` is no mapping of services, or that names a service with a character other than letters, digits, `.`, `_` and `-`. The error names the file and the line, and holds nothing of the file. A service named twice in one file is read with the later one winning, as `podman-compose` 1.3.0 was seen to read it. A file that writes `services` twice, or one of those four keys twice in a service, is refused.
-- A project whose files name no service to look for is asked nothing.
-
-**A marker an earlier lusid made** is a network of that name, with the hash as a label. lusid makes no such network, and does not read the label. A project whose only marker is such a network is found as a change: it is brought down and up again, once, which removes the network and leaves the marker as a secret. A project that is wanted gone is brought down, and the network goes with it.
-
-**The marker's commands**: each is one the machine's podman takes, with no flag but those its `--help` lists on podman 5.4.2, the one version they were run on. They need podman 4.7.0 or later: by podman's `RELEASE_NOTES.md` at the tag `v5.4.2`, `podman secret exists` is new in 4.5.0, and `podman secret create --replace`, `podman secret inspect --showsecret` and `podman secret rm --ignore` are each new in 4.7.0. Debian 12 ships podman 4.3.1, so a compose project cannot be managed there, and lusid keeps no marker another way.
-
-- The probe runs `podman secret exists`, then `podman secret inspect --showsecret --format '{{.SecretData}}'` for a marker that is there, and `podman ps -a` as above where that marker is the plan's.
-- The install runs once `podman-compose up -d` has succeeded and each service that is looked for has a container that started: `podman network exists` and a `podman network rm --force` of a marker network that is there, then `podman secret create --replace lusid-compose-marker-<project> -`, which reads the hash on its stdin. So the hash is a word of no command, and a marker the install meets, as one another run made since the probe, ends with the new hash.
-- The removal, before a `down`, is `podman secret rm --ignore`, then the two network commands: podman's manual gives `podman network rm` no flag that passes over a network that is not there, so lusid asks first. A marker that is not there is no failure.
-- Under `sudo: true` each runs as root, through `sudo -n`.
-
-**The version the probe asks for**:
-
-- Before it asks for the marker, the probe of a project, wanted up or gone, runs `podman --version`, as root under `sudo: true`, and reads the version from the line it prints, `podman version 5.4.2`. A podman older than 4.7.0 fails the probe, with an error that names the version found and 4.7.0, so a preview refuses too and the apply changes nothing of the project. What a build adds after the three numbers, as `4.9.4-rhel` or `5.4.2-dev`, is not read, so a pre-release of 4.7.0 is taken as 4.7.0. A line lusid cannot read, or a `podman --version` that fails, fails the probe with what podman printed.
-- Where an earlier item that the project requires is still to be applied, a preview finds the project unknown in place of failing, as for a podman that is not there yet: that item may install a newer podman. The apply probes the project once that item is applied, and fails there if podman is still older.
-- A handler's `@operation/podman-compose` asks nothing of this version: it runs no marker command. Its `pull` asks for a version of its own, 5.0.0, as [the operation](./operations.md#operationpodman-compose) says under "A pull that fetched every image".
-
-**What a run writes of the files**: the marker stays on the machine. It has no key, so whoever holds it and the compose files can hash each guess at a short secret in the env file and compare.
-
-- A run works the hash out from the files, compares it with the marker on the machine, and writes only whether the two are the same. Its stream, its record, a change set and a result of an MCP tool hold nothing of the marker.
-- A change holds a hash of the compose files, without the env file, and the env file's length. So an apply held to a change set stops where a compose file has changed since the preview, or the env file's length has. It does not stop where the env file changed to other bytes of the same length: it brings the project up from the env file as it is then.
-- An env file that changed is still found, whatever its length: the next run reads it from the marker.
-- What `podman-compose` itself prints during an apply is on no stream and in no record: some versions print the values they read from the env file. The run says of the operation that its output is withheld, and an up or a pull whose `podman-compose` fails names the `podman-compose` command to run by hand on the machine to read why ([the secrets guide](../guides/secrets.md#where-plaintext-lives)).
-- On the machine, the marker is read by whoever can read that podman's secrets, which is whoever can read the project's containers: the user for the user's own podman, and root under `sudo: true`. podman keeps a secret of its default `file` driver in a file of mode `0600` under its storage root, which is of mode `0700`: `/var/lib/containers/storage` for root, as read on Debian 13 with podman 5.4.2. A machine whose `containers.conf` names another secret driver, or whose `storage.conf` names another storage root, keeps the marker where that says. The marker reaches podman on a stdin, so no command in the machine's list of processes holds it.
-- That is of the marker alone. `podman-compose` hands podman each variable of a service as a word, `-e KEY=VALUE`, so a value of the env file that a service is given is in the machine's list of processes while its `podman` command runs, for every user to read.
-- A marker network that an earlier lusid made is another matter: under `sudo: true` its label is in a file under `/etc/containers/networks` that every user of the machine can read. It stays until a run brings its project up or down, so apply once after an upgrade.
-
-**Volume preservation**: `state: "absent"` removes containers and networks bearing the project label, but **named volumes are preserved** (matches `podman-compose down` default; avoids data loss on a typo). Wipe them manually with `podman volume rm <name>` if intended.
-
-**Sudo / rootless vs rootful**: `sudo: true` selects the rootful podman runtime - entirely separate from the rootless one. Switching the flag on an already-up project busts the hash (the flag is part of the hash inputs) so the next apply re-creates the project under the new runtime.
-
-**Recovery from a half-up failure**: if `compose up` fails partway through, or exits 0 and leaves a service with no container or with one that did not start, the marker is not installed (lusid creates it only after an up that started every container it looks for). The next apply sees no marker and re-runs up; `podman-compose up -d` is mostly idempotent on a healthy project. If you need to force a clean rebuild, briefly flip to `state: "absent"`, re-apply, then flip back.
-
-**`podman-compose` is a runtime dependency**: the operator's machine must have it installed. Applies that target this resource fail at exec time if it is missing.
 
 ---
 

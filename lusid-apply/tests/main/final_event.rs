@@ -152,3 +152,61 @@ setup: (params, system) =>
         "no answer is sent of an epoch a probe failed in: {run}"
     );
 }
+
+/// Two files of one epoch are two operations of one family, which the
+/// merge runs each, and the write of the second fails after that of the
+/// first succeeded: its directory takes no new file. The failure names the
+/// second file alone, so a reader does not take the file that was written
+/// as failed.
+#[test]
+fn an_atom_whose_operation_succeeded_is_not_named_as_failed_by_another_atom_s_failed_operation_of_its_epoch()
+ {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new().expect("create the temp dir");
+    let written = dir.path().join("written");
+    let locked = dir.path().join("locked");
+    std::fs::create_dir(&locked).expect("make the locked directory");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555))
+        .expect("take away the write bits");
+    assert!(
+        std::fs::write(locked.join("probe"), "").is_err(),
+        "a directory of mode 555 takes a file here: this test needs a user other than root"
+    );
+    let refused = locked.join("refused");
+    let plan = format!(
+        r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/file"
+    id: "written"
+    params:
+      state: "present"
+      path: "{}"
+  - module: "@resource/file"
+    id: "refused"
+    params:
+      state: "present"
+      path: "{}"
+"#,
+        written.display(),
+        refused.display()
+    );
+
+    let run = run_worker(dir.path(), &plan, &["--yes"], &[]);
+
+    assert!(written.exists(), "the first write ran and succeeded: {run}");
+    assert!(!refused.exists(), "{run}");
+    assert_eq!(run.code, Some(1), "{run}");
+    let refused_key = json!(format!("file:{}", refused.display()));
+    let failed: Vec<&Value> = run
+        .events_named("ResourceApplyFailed")
+        .iter()
+        .map(|failed| &failed["atom"])
+        .collect();
+    assert_eq!(failed, [&refused_key], "{run}");
+    let error = &run.events.last().expect("a final event")["RunEnded"]["Failed"]["error"];
+    assert_eq!(error["kind"], "Operation", "{run}");
+    assert_eq!(error["atoms"], json!([refused_key]), "{run}");
+}

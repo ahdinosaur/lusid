@@ -175,21 +175,6 @@ where
     Ok(())
 }
 
-/// Read one of an operation's pipes to its end and keep none of it, for
-/// an operation whose output the stream does not hold
-/// ([`Printed::Withheld`](lusid_operation::Printed::Withheld)). The pipe
-/// is read all the same, so the command never waits on a pipe nobody
-/// reads.
-pub(crate) async fn read_and_drop<R>(mut reader: R) -> Result<(), ApplyError>
-where
-    R: AsyncRead + Unpin,
-{
-    tokio::io::copy(&mut reader, &mut tokio::io::sink())
-        .await
-        .map(|_| ())
-        .map_err(ApplyError::ReadOperationStdio)
-}
-
 /// Whether `byte` ends a line of an output: a `\r` or a `\n`.
 fn is_line_end(byte: &u8) -> bool {
     matches!(byte, b'\r' | b'\n')

@@ -8,10 +8,7 @@
 
 use lusid_operation::{
     Operation,
-    operations::{
-        command::CommandOperation, podman::PodmanOperation, podman_compose::PodmanComposeOperation,
-        systemd::SystemdOperation,
-    },
+    operations::{command::CommandOperation, podman::PodmanOperation, systemd::SystemdOperation},
 };
 use lusid_params::{ParamsContext, ParseParams};
 use rimu::{Span, Spanned, Value};
@@ -29,8 +26,7 @@ use crate::PlanItemToResourceError;
 /// any of them to author-facing means adding the id here, a parser arm in
 /// `operation_module`, and a doc page. Workaround today is
 /// `@operation/command "sudo apt update"` and friends.
-pub const AVAILABLE_OPERATION_MODULES: &[&str] =
-    &["command", "systemd", "podman", "podman-compose"];
+pub const AVAILABLE_OPERATION_MODULES: &[&str] = &["command", "systemd", "podman"];
 
 /// Returns the operation id (e.g. `"systemd"`) if `module` uses the
 /// `@operation/<id>` prefix, otherwise `None`.
@@ -51,9 +47,6 @@ pub fn operation_module(
         "command" => parse::<CommandOperation>(params, &span, ctx).map(Operation::Command),
         "systemd" => parse::<SystemdOperation>(params, &span, ctx).map(Operation::Systemd),
         "podman" => parse::<PodmanOperation>(params, &span, ctx).map(Operation::Podman),
-        "podman-compose" => {
-            parse::<PodmanComposeOperation>(params, &span, ctx).map(Operation::PodmanCompose)
-        }
         other => Err(PlanItemToResourceError::UnsupportedOperationModuleId {
             id: other.to_string(),
             available: AVAILABLE_OPERATION_MODULES.join(", "),

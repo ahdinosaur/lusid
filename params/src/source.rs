@@ -72,19 +72,6 @@ impl SourceName {
             SourceName::Outside(path) => PathBuf::from(&**path),
         }
     }
-
-    /// The name of the directory that holds this source. The project's own
-    /// directory and `/` hold themselves here.
-    pub fn directory(&self) -> Self {
-        let parent = |path: &str| {
-            let path = Path::new(path);
-            Box::from(path.parent().unwrap_or(path).to_string_lossy())
-        };
-        match self {
-            SourceName::InProject(name) => SourceName::InProject(parent(name)),
-            SourceName::Outside(path) => SourceName::Outside(parent(path)),
-        }
-    }
 }
 
 /// The name as it is shown: `files/motd` in the project, with `.` for the
@@ -153,23 +140,6 @@ mod tests {
         assert_eq!(
             outside.location(Path::new("/anywhere")),
             PathBuf::from("/etc/motd")
-        );
-    }
-
-    #[test]
-    fn the_directory_that_holds_a_source_is_named_as_the_source_is() {
-        let directory = |root: &str, location: &str| named(root, location).directory();
-        assert_eq!(
-            directory("/project", "/project/compose/app.yaml"),
-            SourceName::InProject("compose".into())
-        );
-        assert_eq!(
-            directory("/project", "/project/app.yaml"),
-            SourceName::InProject("".into())
-        );
-        assert_eq!(
-            directory("/project", "/etc/compose/app.yaml"),
-            SourceName::Outside("/etc/compose".into())
         );
     }
 

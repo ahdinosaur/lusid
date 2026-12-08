@@ -16,7 +16,7 @@ use crate::ResourceType;
 use crate::resources::{
     apt::Apt, apt_repo::AptRepo, aur::Aur, command::Command, directory::Directory, file::File,
     flatpak::Flatpak, flatpak_remote::FlatpakRemote, git::Git, group::Group, pacman::Pacman,
-    podman::Podman, podman_compose::PodmanCompose, secret::Secret, systemd::Systemd, user::User,
+    podman::Podman, secret::Secret, systemd::Systemd, user::User,
 };
 
 /// One resource type of the catalog.
@@ -53,7 +53,6 @@ fn each_type(each: &mut impl EachType) {
     each.of::<Group>();
     each.of::<Pacman>();
     each.of::<Podman>();
-    each.of::<PodmanCompose>();
     each.of::<Secret>();
     each.of::<Systemd>();
     each.of::<User>();

@@ -4983,32 +4983,6 @@ setup: (params, system) =>
         a_staged_run_reads_what_a_check_calls_sound(project.path(), web_entry(None)).await;
     }
 
-    #[tokio::test]
-    async fn a_handler_s_compose_file_outside_the_plan_file_s_directory_is_read_by_a_staged_run() {
-        let web = r#"name: "web"
-version: "0.1.0"
-
-setup: (params, system) =>
-  - module: "@resource/directory"
-    id: "site"
-    params:
-      state: "present"
-      path: "/srv/site"
-    on_change:
-      - module: "@operation/podman-compose"
-        params:
-          action: "up"
-          project: "site"
-          files: ["../compose/site.yaml"]
-"#;
-        let project = scratch_project(&[
-            ("plans/web.lusid", web),
-            ("compose/site.yaml", "services: {}\n"),
-        ]);
-
-        a_staged_run_reads_what_a_check_calls_sound(project.path(), web_entry(None)).await;
-    }
-
     /// A relative `host-path` among a machine's `params` is read against
     /// the project's directory, by a check and by a staged run alike: the
     /// file is staged at its place in the project.

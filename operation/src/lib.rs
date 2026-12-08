@@ -36,7 +36,6 @@ use crate::operations::{
     group::{Group, GroupOperation},
     pacman::{Pacman, PacmanOperation},
     podman::{Podman, PodmanOperation},
-    podman_compose::{PodmanCompose, PodmanComposeOperation},
     systemd::{Systemd, SystemdOperation},
     user::{User, UserOperation},
 };
@@ -81,20 +80,6 @@ pub trait OperationType {
     ) -> Result<(Self::ApplyOutput, Self::ApplyStdout, Self::ApplyStderr), Self::ApplyError>;
 }
 
-/// Where what an operation prints may go.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Printed {
-    /// Onto the run's stream, a bounded part of it, less each secret the
-    /// run decrypted.
-    Streamed,
-
-    /// Nowhere. The operation runs a program that may print a credential
-    /// lusid does not manage, which no redactor knows. The worker reads
-    /// what it prints to its end and keeps none of it, and the stream says
-    /// so of the operation.
-    Withheld,
-}
-
 /// Dispatcher over every operation family. Every leaf of the per-epoch causality
 /// tree is an `Operation`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -104,7 +89,6 @@ pub enum Operation {
     Aur(AurOperation),
     Pacman(PacmanOperation),
     Podman(PodmanOperation),
-    PodmanCompose(PodmanComposeOperation),
     Flatpak(FlatpakOperation),
     File(FileOperation),
     Directory(DirectoryOperation),
@@ -125,7 +109,6 @@ impl Operation {
             Operation::Aur(operation) => Aur::offline(operation),
             Operation::Pacman(operation) => Pacman::offline(operation),
             Operation::Podman(operation) => Podman::offline(operation),
-            Operation::PodmanCompose(operation) => PodmanCompose::offline(operation),
             Operation::Flatpak(operation) => Flatpak::offline(operation),
             Operation::File(operation) => File::offline(operation),
             Operation::Directory(operation) => Directory::offline(operation),
@@ -134,28 +117,6 @@ impl Operation {
             Operation::Systemd(operation) => Systemd::offline(operation),
             Operation::User(operation) => User::offline(operation),
             Operation::Group(operation) => Group::offline(operation),
-        }
-    }
-
-    /// Where what this operation prints may go. Every family's output is
-    /// for the stream but for an operation that runs `podman-compose`
-    /// ([`PodmanComposeOperation::printed`]).
-    pub fn printed(&self) -> Printed {
-        match self {
-            Operation::PodmanCompose(operation) => operation.printed(),
-            Operation::Apt(_)
-            | Operation::AptRepo(_)
-            | Operation::Aur(_)
-            | Operation::Pacman(_)
-            | Operation::Podman(_)
-            | Operation::Flatpak(_)
-            | Operation::File(_)
-            | Operation::Directory(_)
-            | Operation::Command(_)
-            | Operation::Git(_)
-            | Operation::Systemd(_)
-            | Operation::User(_)
-            | Operation::Group(_) => Printed::Streamed,
         }
     }
 
@@ -171,7 +132,6 @@ impl Operation {
             aur,
             pacman,
             podman,
-            podman_compose,
             flatpak,
             file,
             directory,
@@ -188,11 +148,6 @@ impl Operation {
             .chain(Aur::merge(aur).into_iter().map(Operation::Aur))
             .chain(Pacman::merge(pacman).into_iter().map(Operation::Pacman))
             .chain(Podman::merge(podman).into_iter().map(Operation::Podman))
-            .chain(
-                PodmanCompose::merge(podman_compose)
-                    .into_iter()
-                    .map(Operation::PodmanCompose),
-            )
             .chain(Flatpak::merge(flatpak).into_iter().map(Operation::Flatpak))
             .chain(File::merge(file).into_iter().map(Operation::File))
             .chain(
@@ -226,9 +181,6 @@ pub enum OperationApplyError {
 
     #[error("podman operation failed: {0}")]
     Podman(<Podman as OperationType>::ApplyError),
-
-    #[error("podman-compose operation failed: {0}")]
-    PodmanCompose(<PodmanCompose as OperationType>::ApplyError),
 
     #[error("flatpak operation failed: {0}")]
     Flatpak(<Flatpak as OperationType>::ApplyError),
@@ -264,7 +216,6 @@ pub enum OperationApplyOutput {
     Aur(#[pin] <Aur as OperationType>::ApplyOutput),
     Pacman(#[pin] <Pacman as OperationType>::ApplyOutput),
     Podman(#[pin] <Podman as OperationType>::ApplyOutput),
-    PodmanCompose(#[pin] <PodmanCompose as OperationType>::ApplyOutput),
     Flatpak(#[pin] <Flatpak as OperationType>::ApplyOutput),
     File(#[pin] <File as OperationType>::ApplyOutput),
     Directory(#[pin] <Directory as OperationType>::ApplyOutput),
@@ -286,7 +237,6 @@ impl Future for OperationApplyOutput {
             Aur(fut) => fut.poll(cx).map_err(OperationApplyError::Aur),
             Pacman(fut) => fut.poll(cx).map_err(OperationApplyError::Pacman),
             Podman(fut) => fut.poll(cx).map_err(OperationApplyError::Podman),
-            PodmanCompose(fut) => fut.poll(cx).map_err(OperationApplyError::PodmanCompose),
             Flatpak(fut) => fut.poll(cx).map_err(OperationApplyError::Flatpak),
             File(fut) => fut.poll(cx).map_err(OperationApplyError::File),
             Directory(fut) => fut.poll(cx).map_err(OperationApplyError::Directory),
@@ -308,7 +258,6 @@ pub enum OperationApplyStdout {
     Aur(#[pin] <Aur as OperationType>::ApplyStdout),
     Pacman(#[pin] <Pacman as OperationType>::ApplyStdout),
     Podman(#[pin] <Podman as OperationType>::ApplyStdout),
-    PodmanCompose(#[pin] <PodmanCompose as OperationType>::ApplyStdout),
     Flatpak(#[pin] <Flatpak as OperationType>::ApplyStdout),
     File(#[pin] <File as OperationType>::ApplyStdout),
     Directory(#[pin] <Directory as OperationType>::ApplyStdout),
@@ -332,7 +281,6 @@ impl AsyncRead for OperationApplyStdout {
             Aur(stream) => stream.poll_read(cx, buf),
             Pacman(stream) => stream.poll_read(cx, buf),
             Podman(stream) => stream.poll_read(cx, buf),
-            PodmanCompose(stream) => stream.poll_read(cx, buf),
             Flatpak(stream) => stream.poll_read(cx, buf),
             File(stream) => stream.poll_read(cx, buf),
             Directory(stream) => stream.poll_read(cx, buf),
@@ -354,7 +302,6 @@ pub enum OperationApplyStderr {
     Aur(#[pin] <Aur as OperationType>::ApplyStderr),
     Pacman(#[pin] <Pacman as OperationType>::ApplyStderr),
     Podman(#[pin] <Podman as OperationType>::ApplyStderr),
-    PodmanCompose(#[pin] <PodmanCompose as OperationType>::ApplyStderr),
     Flatpak(#[pin] <Flatpak as OperationType>::ApplyStderr),
     File(#[pin] <File as OperationType>::ApplyStderr),
     Directory(#[pin] <Directory as OperationType>::ApplyStderr),
@@ -378,7 +325,6 @@ impl AsyncRead for OperationApplyStderr {
             Aur(stream) => stream.poll_read(cx, buf),
             Pacman(stream) => stream.poll_read(cx, buf),
             Podman(stream) => stream.poll_read(cx, buf),
-            PodmanCompose(stream) => stream.poll_read(cx, buf),
             Flatpak(stream) => stream.poll_read(cx, buf),
             File(stream) => stream.poll_read(cx, buf),
             Directory(stream) => stream.poll_read(cx, buf),
@@ -455,16 +401,6 @@ impl Operation {
                     OperationApplyOutput::Podman(output),
                     OperationApplyStdout::Podman(stdout),
                     OperationApplyStderr::Podman(stderr),
-                ))
-            }
-            Operation::PodmanCompose(op) => {
-                let (output, stdout, stderr) = PodmanCompose::apply(ctx, op)
-                    .await
-                    .map_err(OperationApplyError::PodmanCompose)?;
-                Ok((
-                    OperationApplyOutput::PodmanCompose(output),
-                    OperationApplyStdout::PodmanCompose(stdout),
-                    OperationApplyStderr::PodmanCompose(stderr),
                 ))
             }
             Operation::Flatpak(op) => {
@@ -560,7 +496,6 @@ impl Display for Operation {
             Aur(op) => Display::fmt(op, f),
             Pacman(op) => Display::fmt(op, f),
             Podman(op) => Display::fmt(op, f),
-            PodmanCompose(op) => Display::fmt(op, f),
             Flatpak(op) => Display::fmt(op, f),
             File(op) => Display::fmt(op, f),
             Directory(op) => Display::fmt(op, f),
@@ -581,7 +516,6 @@ pub struct OperationsByType {
     aur: Vec<AurOperation>,
     pacman: Vec<PacmanOperation>,
     podman: Vec<PodmanOperation>,
-    podman_compose: Vec<PodmanComposeOperation>,
     flatpak: Vec<FlatpakOperation>,
     file: Vec<FileOperation>,
     directory: Vec<DirectoryOperation>,
@@ -599,7 +533,6 @@ fn partition_by_type(operations: impl IntoIterator<Item = Operation>) -> Operati
     let mut aur: Vec<AurOperation> = Vec::new();
     let mut pacman: Vec<PacmanOperation> = Vec::new();
     let mut podman: Vec<PodmanOperation> = Vec::new();
-    let mut podman_compose: Vec<PodmanComposeOperation> = Vec::new();
     let mut flatpak: Vec<FlatpakOperation> = Vec::new();
     let mut file: Vec<FileOperation> = Vec::new();
     let mut directory: Vec<DirectoryOperation> = Vec::new();
@@ -615,7 +548,6 @@ fn partition_by_type(operations: impl IntoIterator<Item = Operation>) -> Operati
             Operation::Aur(op) => aur.push(op),
             Operation::Pacman(op) => pacman.push(op),
             Operation::Podman(op) => podman.push(op),
-            Operation::PodmanCompose(op) => podman_compose.push(op),
             Operation::Flatpak(op) => flatpak.push(op),
             Operation::File(op) => file.push(op),
             Operation::Directory(op) => directory.push(op),
@@ -632,7 +564,6 @@ fn partition_by_type(operations: impl IntoIterator<Item = Operation>) -> Operati
         aur,
         pacman,
         podman,
-        podman_compose,
         flatpak,
         file,
         directory,

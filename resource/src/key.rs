@@ -346,10 +346,10 @@ mod tests {
 
     #[test]
     fn a_read_key_gives_its_type_its_scope_its_aspect_and_its_name() {
-        let key: AtomKey = "podman-compose@user.mode:blog:2"
+        let key: AtomKey = "flatpak-remote@user.mode:blog:2"
             .parse()
             .expect("the test's key is one");
-        assert_eq!(key.resource_type(), "podman-compose");
+        assert_eq!(key.resource_type(), "flatpak-remote");
         assert_eq!(key.scope(), Scope::User);
         assert_eq!(key.aspect(), Some("mode"));
         assert_eq!(key.name(), "blog:2");

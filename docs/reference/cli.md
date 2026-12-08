@@ -73,7 +73,7 @@ Stdout holds one line for each machine, written as that machine's plan is checke
 ```
 
 - A sound plan's line holds the machine, its plan file by [its name](./lusid-toml.md#where-a-plan-file-lies), and how many atoms it reads to, in how many epochs.
-- A mistake's line holds the machine, the kind of the mistake in a word, as [the plain log](#output) has it after `run failed`, and the error. A plan error says where it is, as `<file>:<line>:<column>`, or its file alone where the error points nowhere in it. A `host-path` error says where the plan writes its source in the same way, and so does a `resource-prepare` error, a compose file or `env_file` that is there and could not be read. Neither has a place where the plan reads the source inside a value the machine's `params` give, as an entry of a list.
+- A mistake's line holds the machine, the kind of the mistake in a word, as [the plain log](#output) has it after `run failed`, and the error. A plan error says where it is, as `<file>:<line>:<column>`, or its file alone where the error points nowhere in it. A `host-path` error says where the plan writes its source in the same way. It has no place where its source is written in no file.
 - It never says `no changes`: a check looks at no machine.
 
 With `--json`, stdout is one JSON object on one line, and nothing else:
@@ -119,7 +119,7 @@ With `--json`, stdout is one JSON object on one line, and nothing else:
 - `machines` holds each machine checked, in the order of their ids. `id` is its `[machines.<id>]`, and `plan` its plan file's name.
 - `system` is what the plan was given as `system`. It has no `user` for an entry that declares none.
 - A sound plan has `atoms` and `epochs`, the counts of its line.
-- A mistake has `error`, in the shape the final event of [a run's stream](#--json) gives a failed run's error: its `kind`, the fields of that kind, and its `message`. A plan error's `file` is the plan file's name and its `span` the place, each line and column counted from 1, with `span` `null` where the error points nowhere in the file. A `host-path` error and a `resource-prepare` error have the same two, both `null` where the error has no place.
+- A mistake has `error`, in the shape the final event of [a run's stream](#--json) gives a failed run's error: its `kind`, the fields of that kind, and its `message`. A plan error's `file` is the plan file's name and its `span` the place, each line and column counted from 1, with `span` `null` where the error points nowhere in the file. A `host-path` error has the same two, both `null` where the error has no place.
 
 `check` exits `0` where every plan it checked is sound, and `1` where one has a mistake, with the machines named on stderr. It exits `1` with nothing on stdout where it checked nothing: a config that does not load, a machine `lusid.toml` does not hold, a project that declares no machine.
 
@@ -878,7 +878,7 @@ The machine is reached as its entry says, as for [`preview <machine>`](#preview-
 | The dev VM, with `dev` | The call first waits on the VM, as [A call that reaches a dev VM](#a-call-that-reaches-a-dev-vm) says: the server boots it where it is not running, and makes it first where there is none. The VM is left running. Copies into it the worker, and into a directory of the run's own the plan directory, what the plan reads of the project outside that directory, and the plan's secrets where it has any, with the VM's own key, which reads them. The run removes its directory at its end, and the worker stays. |
 | Over SSH, for an entry with a `remote` | Connects to the machine over SSH and stages lusid's own files under `/var/lib/lusid` there, which is root's, with `sudo -n` for a user other than root: the plan directory, what the plan reads of the project outside that directory, and the plan's secrets where it has any, in a directory of the run's own in `/var/lib/lusid/stage/<user>`, the SSH user's alone, and the worker, root's, at `/var/lib/lusid/lusid-apply`. The run removes its directory at its end, and the worker stays. A host key seen for the first time is added to `~/.ssh/known_hosts` here. |
 
-A run that did not succeed is a tool error. The tool reads how the run ended from the stream's final event and from how the worker exited, and returns the tree only where both say the run succeeded. A plan error's text holds the plan file, the line and the column where the error has a place in the file, then the message, then how the worker exited. So does a `host-path` or a `resource-prepare` error's, where the plan writes the source:
+A run that did not succeed is a tool error. The tool reads how the run ended from the stream's final event and from how the worker exited, and returns the tree only where both say the run succeeded. A plan error's text holds the plan file, the line and the column where the error has a place in the file, then the message, then how the worker exited. So does a `host-path` error's, where the plan writes the source:
 
 ```
 the run failed (plan): plans/web.lusid:7:14: <message> (lusid-apply exited with code 1)
@@ -1137,7 +1137,6 @@ It sets `readOnlyHint` to `false` and leaves `destructiveHint` unset, as `plan_t
   | `RunToldToStop` | What told the run to stop, under `by`: `cancel` or `signal`. It comes as the run is told, while what it has out still runs. |
   | `OperationsApplyEpochAdded` | The resource `epoch` (counted from `1`, as the plain log's `[epoch]` line gives it), the `phase`, `change` or `on-change`, and the `operations` it runs, a line for each: its name, then the operation as lusid shows it to a person. |
   | `OperationApplyStart`, `OperationApplyComplete` | The `operation`, and for the second its `error`, `null` where it succeeded. |
-  | `OperationApplyOutputWithheld` | The `operation` whose output the stream holds nothing of, as each that runs `podman-compose`. No `OperationOutput` follows for it. |
   | `OperationOutput` | What an operation printed, and what the stream left out of it: see below. |
   | `ResourceApplyFailed` | The `atom` an operation failed for, and the `error`. |
   | `UnknownsAppliedOffline` | The `epoch`, counted from `1`, in which a run held to a change set applies changes with no approval, since the machine is not booted and the preview could not know them: how many atoms the epoch holds, `atoms_total`, how many of them those are, `atoms_changed`, their keys under `atoms`, the first sixteen, and how many handlers they fire, `handlers_total`. |
@@ -1520,12 +1519,6 @@ An operation's output is a line for each chunk, `[op 0.1]` for its stdout and `[
 [op 0.1 left out] 538805 byte(s) of stdout were left out, in 90152 chunk(s), and its end follows
 ```
 
-Of an operation that runs `podman-compose` the stream holds no output at all, since it may print a password lusid does not manage. The log says so behind the operation's start, as the TUI does in the operation's pane:
-
-```
-[op 0.2 withheld] what this operation prints is withheld, since it may hold a password lusid does not manage: where its command exits with a failure, the error names what to run on the machine to read why
-```
-
 A run that is told to stop says so in a line, as it is told, and by what, a cancel or a signal to its worker:
 
 ```
@@ -1551,7 +1544,7 @@ The worker keeps the stream of every `apply` and `preview`, and of every parse a
 - A set `XDG_STATE_HOME` moves the first, and the third where the worker there is the VM's login, to `$XDG_STATE_HOME/lusid/runs`. An empty one counts as not set, and one that is no absolute path fails the run, naming the variable.
 - A record is named for its run: `20261206-023643-123-apply.jsonl` is an apply that began at 02:36:43 UTC on 6 December 2026. The names sort as the runs began. A record named ahead of the machine's clock holds every later name ahead of it until the clock passes it: remove every record named ahead to mend it sooner.
 - The newest 100 applies are kept, the newest 100 previews and the newest 100 parses. A run drops the oldest of its own kind beyond that, so no preview drops an apply's record. The record of a run in flight is never dropped.
-- A record holds a bounded part of what each operation printed, on its stdout and on its stderr apart. The first of an output is kept as it comes, up to 1 MiB counted with 128 bytes more for each chunk, which is a line or 8 KiB of one. Of an output that prints more, the record says where it stops, `OperationApplyOutputCut`, and holds the end: the last 256 KiB, counted the same way, behind `OperationApplyOutputLeftOut`, which says how many chunks and bytes are in no record. The bytes are counted as a record would hold them, so what is no UTF-8 counts as the U+FFFD it is written as, three bytes for as little as one. The end is written when the operation's output ends. Of an operation that runs `podman-compose` a record holds nothing it printed, and says so, `OperationApplyOutputWithheld`: it may print a password lusid does not manage. [`lusid-apply`](../../lusid-apply/README.md#what-the-stream-holds-of-an-output) has the rest.
+- A record holds a bounded part of what each operation printed, on its stdout and on its stderr apart. The first of an output is kept as it comes, up to 1 MiB counted with 128 bytes more for each chunk, which is a line or 8 KiB of one. Of an output that prints more, the record says where it stops, `OperationApplyOutputCut`, and holds the end: the last 256 KiB, counted the same way, behind `OperationApplyOutputLeftOut`, which says how many chunks and bytes are in no record. The bytes are counted as a record would hold them, so what is no UTF-8 counts as the U+FFFD it is written as, three bytes for as little as one. The end is written when the operation's output ends. [`lusid-apply`](../../lusid-apply/README.md#what-the-stream-holds-of-an-output) has the rest.
 - Only the user the worker ran as can read a record. It holds each change in full, and what it may hold of a secret is in [the secrets guide](../guides/secrets.md#where-plaintext-lives).
 - A run whose record cannot be kept fails before it reads the plan, and exits `2`. The error names the directory, the record whose name stands in the way of the run's, or the variable of the environment at fault.
 - Where a write to a record fails mid-run, the record ends there and holds no final event, and the run ends as one whose record cannot be kept.
@@ -1594,7 +1587,7 @@ Stdout is then the stream of the `lusid-apply` worker: one JSON object per line,
 Four lines of one run's sixteen:
 
 ```json
-{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":37}}}
+{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":38}}}
 {"seq":1,"at":"2026-12-06T02:36:43.123Z","event":{"RunStarted":{"run":"20261206-023643-123-apply","kind":"Apply","plan":"plans/web.lusid","selection":[],"change_set":null}}}
 {"seq":3,"at":"2026-12-06T02:36:43.151Z","event":{"ResourcesStart":{}}}
 {"seq":15,"at":"2026-12-06T02:36:44.902Z","event":{"RunEnded":{"Succeeded":{"had_changes":true}}}}
@@ -1624,7 +1617,7 @@ For a program that reads it:
 | Code | When |
 | --- | --- |
 | `0` | The apply or the preview succeeded. An apply that changed nothing counts, and so does a preview that found changes: its change set says what it found, and its exit code does not. An apply [on a terminal](#on-a-terminal) whose preview found nothing to change counts too. |
-| `1` | The plan, or what it targets, is wrong: a plan that does not load or validate, two items that want different things for one key, a dependency cycle, a missing secret, a bad host path, a resource that cannot be prepared, a probe or an operation that failed. |
+| `1` | The plan, or what it targets, is wrong: a plan that does not load or validate, two items that want different things for one key, a dependency cycle, a missing secret, a bad host path, a probe or an operation that failed. |
 | `2` | The environment is wrong: lusid's own directories or its HTTP client cannot be set up, [the run's record](#the-record-of-a-run) cannot be kept, the system cannot be inspected, the params are not valid, an operation's output cannot be read, or the worker's own output cannot be written. Or the run was asked for what the plan does not hold: a name of `--select` selects no atom. Or an apply is [in flight](#a-run-goes-on-without-lusid) on the machine: the final event's kind is then `ApplyInFlight`, which names that run. |
 | `3` | The change set of an apply's `--change-set` was not applied in full. The worker refused it before any probe, or the run stopped before the first operation of an epoch that is not as the change set holds it, as when the machine or the plan has changed since the preview. Epochs applied before it stay applied. lusid exits `3` itself, before any worker starts, over a file it read and can take no change set from. A fresh preview gives a change set that fits: see [Approving an apply](#approving-an-apply). |
 | `4` | The run needs approval: it asked, and nobody was there to answer. An apply of a change set asks about a change the preview could not know, and an apply under `--step` before each epoch. Nothing failed. Epochs applied before it stay applied, and no operation of that epoch has run. For a change the preview could not know, a fresh preview gives a change set that holds the change: see [A change the preview could not know](#a-change-the-preview-could-not-know). For an epoch of `--step`, apply again and answer. |
