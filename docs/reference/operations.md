@@ -102,7 +102,7 @@ Discriminator: `action`. Single source of truth is `operation/src/operations/pod
 
 Nothing an `up` or a `pull` prints is on the run's stream or in its record, since `podman-compose` may print a value of the env file: the run says of the operation that its output is withheld, and one that fails names the `podman-compose` command to run by hand on the machine to read why ([the secrets guide](../guides/secrets.md#where-plaintext-lives)). A `down` runs `podman` alone, and its output is on the stream.
 
-The author-facing `up` does **not** install the lusid marker network: hash-based drift detection is owned by `@resource/podman-compose state: "present"`. Operators reaching for the operation form are choosing imperative control; mixing the two interfaces for the same project will cause every apply to detect drift and recreate.
+The author-facing `up` does **not** install the lusid marker: hash-based drift detection is owned by `@resource/podman-compose state: "present"`. Operators reaching for the operation form are choosing imperative control; mixing the two interfaces for the same project will cause every apply to detect drift and recreate.
 
 `project` is validated against `^[a-z0-9][a-z0-9_-]{0,62}$`.
 

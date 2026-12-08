@@ -141,15 +141,13 @@ const MARKER: &str = "cdb4faa6777ad3ca3ae64cdd0c9b7d087802826d80646427a49d4128d6
 const OTHER_MARKER: &str = "c40d9136584f9296140cafa80981abc5e3e85f2a438a392a62abb2c398d6f28d";
 
 /// A `podman` on a machine whose project `app` is up, and was brought up
-/// from [`ENV_FILE`]: the marker network is there and holds [`MARKER`].
+/// from [`ENV_FILE`]: the marker secret is there and holds [`MARKER`].
 fn project_is_up() -> String {
     format!(
         r#"#!/bin/sh
 case "$1 $2" in
-  "network exists") exit 0 ;;
-  "network inspect")
-    echo '[{{"name":"lusid-compose-marker-app","labels":{{"lusid.compose_project":"app","lusid.compose_config_hash":"{MARKER}"}}}}]'
-    exit 0 ;;
+  "secret exists") exit 0 ;;
+  "secret inspect") echo '{MARKER}'; exit 0 ;;
 esac
 echo "Error: not a command of this stub: $*" >&2
 exit 125
@@ -253,14 +251,15 @@ fn a_compose_project_whose_env_file_changed_is_found_as_a_change_and_one_whose_e
     assert!(change["PodmanCompose"]["Recreate"].is_object(), "{changed}");
 }
 
-/// A marker network that holds no hash, as one a person made by hand, is
-/// not the plan's: the project is brought down and up again.
+/// A marker that is a network is one an earlier lusid made, whose label
+/// every user of the machine may read. Its label is not read: the project
+/// is brought down and up again, which leaves its marker as a secret.
 #[test]
-fn a_compose_project_whose_marker_network_holds_no_hash_is_found_as_a_change() {
+fn a_compose_project_whose_marker_is_the_network_of_an_earlier_lusid_is_found_as_a_change() {
     let podman = r#"#!/bin/sh
 case "$1 $2" in
+  "secret exists") exit 1 ;;
   "network exists") exit 0 ;;
-  "network inspect") echo '[{"name":"lusid-compose-marker-app","labels":{}}]'; exit 0 ;;
 esac
 exit 125
 "#;
@@ -271,14 +270,14 @@ exit 125
     assert!(change["PodmanCompose"]["Recreate"].is_object(), "{run}");
 }
 
-/// A `podman` that brings nothing up and writes each `network create` it
-/// is asked for, whole, to the file `created`. `exists` answers 1.
+/// A `podman` that brings nothing up and writes what each `secret create`
+/// reads on its stdin to the file `created`. `exists` answers 1.
 fn podman_that_keeps_its_creates(created: &std::path::Path) -> String {
     format!(
         r#"#!/bin/sh
 case "$1 $2" in
-  "network exists") exit 1 ;;
-  "network create") echo "$*" >> '{}'; exit 0 ;;
+  "secret exists"|"network exists") exit 1 ;;
+  "secret create") cat >> '{}'; exit 0 ;;
 esac
 echo "Error: not a command of this stub: $*" >&2
 exit 125
@@ -306,15 +305,13 @@ fn an_apply_of_a_compose_project_installs_the_marker_of_its_files_and_sends_noth
 
     assert_eq!(run.code, Some(0), "{run}");
     let created = fs::read_to_string(&created).expect("podman was asked to create the marker");
-    assert!(
-        created.contains(&format!("lusid.compose_config_hash={MARKER} ")),
-        "{created}"
-    );
+    assert_eq!(created, MARKER, "{run}");
     assert_holds_no_marker(&run);
 }
 
 /// An up whose marker install fails names its command in the run's
-/// error. The command holds no marker: the marker reaches it on its stdin.
+/// error. The command holds no marker: the marker reaches `podman` on its
+/// stdin.
 #[test]
 fn an_up_whose_marker_install_fails_sends_nothing_of_the_marker() {
     let scratch = project_with(ENV_FILE);
@@ -355,46 +352,85 @@ fn an_up_of_a_compose_project_that_fails_installs_no_marker() {
     assert!(!created.exists(), "{run}");
 }
 
-/// A `podman` that keeps networks as podman 5.4.2 does, each a file of
-/// its labels in the directory `networks`, and takes of `network create`,
-/// `network rm` and `network exists` no flag but those their `--help`
+/// A `podman` that keeps secrets and networks in the directory `{state}`,
+/// each a file: a secret's data under `secrets`, a network's labels under
+/// `networks`. It writes each command it is asked for, whole, as a line of
+/// the file `commands` there.
+///
+/// It takes of `secret exists`, `secret create`, `secret inspect`, `secret
+/// rm`, `network exists` and `network rm` no flag but those their `--help`
 /// lists on Debian 13's podman 5.4.2. Any other flag is refused in
-/// podman's words, as is a create of a network that is there, and an `rm`
-/// of one that is not unless it is forced, which is how 5.4.2 was seen to
-/// answer. It brings no container up: `ps` and `network ls` list nothing.
-fn podman_that_keeps_networks(networks: &std::path::Path) -> String {
-    format!(
-        r#"#!/bin/sh
-networks='{}'
-mkdir -p "$networks"
-refuse() {{ echo "Error: unknown flag: $1" >&2; exit 125; }}
+/// podman's words, as are a create of a secret that is there with no
+/// `--replace`, a create of one with no data, an `rm` of a secret that is
+/// not there with no `--ignore`, and an `rm` of a network that is not
+/// there unless it is forced, which is how 5.4.2 was seen to answer. A
+/// secret's data is read on stdin, and printed by an inspect only under
+/// `--showsecret`. It brings no container up: `ps` and `network ls` list
+/// nothing.
+const PODMAN_THAT_KEEPS_MARKERS: &str = r#"#!/bin/sh
+state='{state}'
+mkdir -p "$state/networks" "$state/secrets"
+echo "podman $*" >> "$state/commands"
+refuse() { echo "Error: unknown flag: $1" >&2; exit 125; }
 command="$1 $2"
 [ $# -ge 2 ] && shift 2
 case "$command" in
-  "network exists")
+  "secret exists"|"network exists")
     [ "$1" = -- ] && shift
     case "$1" in -*) refuse "$1" ;; esac
-    [ -e "$networks/$1" ]; exit ;;
-  "network inspect")
-    [ -e "$networks/$1" ] || {{ echo "Error: network $1: network not found" >&2; exit 125; }}
-    printf '[{{"name":"%s","labels":{{%s}}}}]\n' "$1" "$(sed 's/\([^=]*\)=\(.*\)/"\1":"\2"/' "$networks/$1" | paste -sd, -)"
-    exit 0 ;;
-  "network create")
-    labels=
+    [ -e "$state/${command%% *}s/$1" ]; exit ;;
+  "secret create")
+    replace=
     while [ $# -gt 0 ]; do
       case "$1" in
         --) shift; break ;;
-        --disable-dns|--ignore|--internal|--ipv6) shift ;;
-        --dns|-d|--driver|--gateway|--interface-name|--ip-range|--ipam-driver|-o|--opt|--route|--subnet) shift 2 ;;
-        --label) labels="$labels$2
-"; shift 2 ;;
+        --replace) replace=1; shift ;;
+        --env) shift ;;
+        -d|--driver|--driver-opts|-l|--label) shift 2 ;;
         -*) refuse "$1" ;;
         *) break ;;
       esac
     done
-    [ -e "$networks/$1" ] && {{ echo "Error: network name $1 already used: network already exists" >&2; exit 125; }}
-    printf '%s' "$labels" > "$networks/$1"
-    echo "$1"; exit 0 ;;
+    [ "$2" = - ] || { echo "Error: this stub reads a secret on its stdin alone" >&2; exit 125; }
+    [ -e "$state/secrets/$1" ] && [ -z "$replace" ] && { echo "Error: $1: secret name in use" >&2; exit 125; }
+    cat > "$state/read"
+    [ -s "$state/read" ] || { echo "Error: secret data must be larger than 0 and less than 512000 bytes" >&2; exit 125; }
+    mv "$state/read" "$state/secrets/$1"
+    echo 176c302e970d5c0d99b8fbdc6; exit 0 ;;
+  "secret inspect")
+    show=
+    format=
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --) shift; break ;;
+        --showsecret) show=1; shift ;;
+        --pretty) shift ;;
+        -f|--format) format="$2"; shift 2 ;;
+        -*) refuse "$1" ;;
+        *) break ;;
+      esac
+    done
+    [ "$format" = '{{.SecretData}}' ] || { echo "Error: not a format of this stub: $format" >&2; exit 125; }
+    [ -e "$state/secrets/$1" ] || { echo "Error: inspecting secret: no secret with name or id \"$1\": no such secret" >&2; exit 125; }
+    [ -n "$show" ] && cat "$state/secrets/$1"
+    echo; exit 0 ;;
+  "secret rm")
+    ignore=
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --) shift; break ;;
+        -i|--ignore) ignore=1; shift ;;
+        -a|--all) shift ;;
+        -*) refuse "$1" ;;
+        *) break ;;
+      esac
+    done
+    [ -e "$state/secrets/$1" ] || {
+      [ -n "$ignore" ] && exit 0
+      echo "Error: no secret with name or id \"$1\": no such secret" >&2; exit 125
+    }
+    rm "$state/secrets/$1"
+    echo 176c302e970d5c0d99b8fbdc6; exit 0 ;;
   "network rm")
     force=
     while [ $# -gt 0 ]; do
@@ -406,36 +442,129 @@ case "$command" in
         *) break ;;
       esac
     done
-    [ -e "$networks/$1" ] || {{
+    [ -e "$state/networks/$1" ] || {
       [ -n "$force" ] && exit 0
       echo "Error: unable to find network with name or ID $1: network not found" >&2; exit 1
-    }}
-    rm "$networks/$1"
+    }
+    rm "$state/networks/$1"
     echo "$1"; exit 0 ;;
   "ps -a"|"network ls") exit 0 ;;
 esac
 echo "Error: not a command of this stub: $command $*" >&2
 exit 125
-"#,
-        networks.display()
+"#;
+
+/// [`PODMAN_THAT_KEEPS_MARKERS`], keeping what it holds in `state`.
+fn podman_that_keeps_markers(state: &std::path::Path) -> String {
+    PODMAN_THAT_KEEPS_MARKERS.replace("{state}", &state.display().to_string())
+}
+
+/// The name of the marker of the project `app`, the secret's and that of
+/// the network an earlier lusid made.
+const MARKER_NAME: &str = "lusid-compose-marker-app";
+
+/// The data of the marker secret of the project `app`, as the stub of
+/// [`podman_that_keeps_markers`] keeps it.
+fn marker_secret(state: &std::path::Path) -> String {
+    fs::read_to_string(state.join("secrets").join(MARKER_NAME)).expect("the marker secret is there")
+}
+
+/// Has the stub of [`podman_that_keeps_markers`] hold the marker `marker`
+/// of the project `app`, under `kind`: `secrets` or `networks`.
+fn keep_marker(state: &std::path::Path, kind: &str, marker: &str) {
+    fs::create_dir_all(state.join(kind)).expect("create the stub's directory");
+    fs::write(state.join(kind).join(MARKER_NAME), marker).expect("write the marker");
+}
+
+/// A `podman-compose` that brings nothing up, and writes the command it
+/// was asked for as a line of the file `commands` in `state`.
+fn podman_compose_that_keeps_its_commands(state: &std::path::Path) -> String {
+    format!(
+        "#!/bin/sh\necho \"podman-compose $*\" >> '{}'\n",
+        state.join("commands").display()
     )
 }
 
-/// The labels of the marker network of the project `app`, as the stub of
-/// [`podman_that_keeps_networks`] keeps them: a line each.
-fn marker_network(networks: &std::path::Path) -> String {
-    fs::read_to_string(networks.join("lusid-compose-marker-app"))
-        .expect("the marker network is there")
+/// The marker is in the list of processes for as long as a command that
+/// holds it as a word runs, where every user of the machine reads it. So
+/// it reaches `podman` on a stdin, and no command holds it: not the ones
+/// the worker starts, which `sudo` is asked for here, and not the `podman`
+/// and `podman-compose` commands those start. Under `sudo: true` it
+/// reaches root's `podman` through `sudo` and the script. The second apply
+/// is over another env file, so it runs the marker's removal too.
+#[test]
+fn no_command_the_worker_starts_for_a_compose_project_holds_the_marker_as_a_word() {
+    let scratch = project_with(ENV_FILE);
+    let state = scratch.dir.path().join("podman");
+    let asked = scratch.dir.path().join("sudo.log");
+    let podman = podman_that_keeps_markers(&state);
+    let programs = [
+        ("sudo", sudo_that_grants(&asked)),
+        ("podman", podman),
+        (
+            "podman-compose",
+            podman_compose_that_keeps_its_commands(&state),
+        ),
+    ];
+    let programs: Vec<(&str, &str)> = programs
+        .iter()
+        .map(|(name, script)| (*name, script.as_str()))
+        .collect();
+    let apply = || {
+        run_worker_with_programs(
+            scratch.dir.path(),
+            PROJECT_UNDER_SUDO,
+            &["--yes"],
+            &programs,
+        )
+    };
+
+    let first = apply();
+    assert_eq!(first.code, Some(0), "{first}");
+    let marker = marker_secret(&state);
+    assert_eq!(marker, MARKER_UNDER_SUDO, "{first}");
+
+    fs::write(scratch.dir.path().join("project/app.env"), OTHER_ENV_FILE)
+        .expect("write the other env file");
+    let second = apply();
+    assert_eq!(second.code, Some(0), "{second}");
+    let other_marker = marker_secret(&state);
+    assert_ne!(other_marker, marker, "{second}");
+
+    let asked = fs::read_to_string(&asked).expect("sudo was asked");
+    let started = fs::read_to_string(state.join("commands")).expect("podman was started");
+    for marker in [&marker, &other_marker] {
+        for digits in [marker.as_str(), &marker[..16]] {
+            for run in [&first, &second] {
+                assert!(!run.stdout.contains(digits), "the stream: {run}");
+                assert!(!run.stderr.contains(digits), "the worker's log: {run}");
+            }
+            assert!(!asked.contains(digits), "what sudo was asked: {asked}");
+            assert!(!started.contains(digits), "what was started: {started}");
+        }
+    }
+    for needle in ["sh -c \"$0\" \"$@\" </dev/null", "podman secret inspect"] {
+        assert!(asked.contains(needle), "{needle}: {asked}");
+    }
+    for needle in [
+        "podman secret create --replace -- lusid-compose-marker-app -",
+        "podman secret inspect --showsecret",
+        "podman secret rm --ignore -- lusid-compose-marker-app",
+        "podman-compose -p app",
+    ] {
+        assert!(started.contains(needle), "{needle}: {started}");
+    }
 }
 
-/// podman 5.4.2 takes no `--replace` on `network create`, and a create
-/// it refuses leaves the project with no marker, so every run brings the
-/// project up again. The later preview reads the marker the apply left.
+/// Each command of the marker is one podman 5.4.2 takes, which the stub
+/// holds it to, and a create it refuses leaves the project with no marker,
+/// so every run brings the project up again. The later preview reads the
+/// marker the apply left.
 #[test]
-fn the_marker_install_passes_podman_network_create_no_flag_that_podman_5_4_2_does_not_list() {
+fn the_marker_install_passes_podman_no_flag_that_podman_5_4_2_does_not_list() {
     let scratch = project_with(ENV_FILE);
-    let networks = scratch.dir.path().join("networks");
-    let podman = podman_that_keeps_networks(&networks);
+    let state = scratch.dir.path().join("podman");
+    let podman = podman_that_keeps_markers(&state);
     let programs = [
         ("podman", podman.as_str()),
         ("podman-compose", "#!/bin/sh\nexit 0\n"),
@@ -449,11 +578,7 @@ fn the_marker_install_passes_podman_network_create_no_flag_that_podman_5_4_2_doe
     );
 
     assert_eq!(run.code, Some(0), "{run}");
-    assert_eq!(
-        marker_network(&networks),
-        format!("lusid.compose_project=app\nlusid.compose_config_hash={MARKER}\n"),
-        "{run}"
-    );
+    assert_eq!(marker_secret(&state), MARKER, "{run}");
     let again = run_worker_with_programs(
         scratch.dir.path(),
         PROJECT_WITH_AN_ENV_FILE,
@@ -467,17 +592,17 @@ fn the_marker_install_passes_podman_network_create_no_flag_that_podman_5_4_2_doe
     );
 }
 
-/// A marker network that came to be after the probe, as one another run
-/// made, is in the install's way: `network create` refuses a name that is
+/// A marker secret that came to be after the probe, as one another run
+/// made, is in the install's way: `secret create` refuses a name that is
 /// taken. The install leaves the marker of the files it brought up.
 #[test]
-fn a_marker_install_that_meets_a_marker_network_leaves_the_new_marker() {
+fn a_marker_install_that_meets_a_marker_leaves_the_new_marker() {
     let scratch = project_with(ENV_FILE);
-    let networks = scratch.dir.path().join("networks");
-    fs::create_dir(&networks).expect("create the networks' directory");
+    let state = scratch.dir.path().join("podman");
+    fs::create_dir_all(state.join("secrets")).expect("create the secrets' directory");
     let podman_compose = format!(
-        "#!/bin/sh\nprintf 'lusid.compose_config_hash=stale\\n' > '{}'\n",
-        networks.join("lusid-compose-marker-app").display()
+        "#!/bin/sh\nprintf stale > '{}'\n",
+        state.join("secrets").join(MARKER_NAME).display()
     );
 
     let run = run_worker_with_programs(
@@ -485,49 +610,111 @@ fn a_marker_install_that_meets_a_marker_network_leaves_the_new_marker() {
         PROJECT_WITH_AN_ENV_FILE,
         &["--yes"],
         &[
-            ("podman", &podman_that_keeps_networks(&networks)),
+            ("podman", &podman_that_keeps_markers(&state)),
             ("podman-compose", &podman_compose),
         ],
     );
 
     assert_eq!(run.code, Some(0), "{run}");
-    assert_eq!(
-        marker_network(&networks),
-        format!("lusid.compose_project=app\nlusid.compose_config_hash={MARKER}\n"),
-        "{run}"
-    );
+    assert_eq!(marker_secret(&state), MARKER, "{run}");
 }
 
-/// podman 5.4.2 takes no `--ignore` on `network rm`. A project whose env
-/// file changed is brought down and up again: the old marker is removed
-/// first, and the new one installed last.
+/// A project whose env file changed is brought down and up again: the old
+/// marker is removed first, and the new one installed last.
 #[test]
-fn a_recreate_passes_podman_network_rm_no_flag_that_podman_5_4_2_does_not_list() {
+fn a_recreate_leaves_the_marker_of_the_changed_env_file() {
     let scratch = project_with(OTHER_ENV_FILE);
-    let networks = scratch.dir.path().join("networks");
-    fs::create_dir(&networks).expect("create the networks' directory");
-    fs::write(
-        networks.join("lusid-compose-marker-app"),
-        format!("lusid.compose_project=app\nlusid.compose_config_hash={MARKER}\n"),
-    )
-    .expect("write the marker network of the first env file");
+    let state = scratch.dir.path().join("podman");
+    keep_marker(&state, "secrets", MARKER);
 
     let run = run_worker_with_programs(
         scratch.dir.path(),
         PROJECT_WITH_AN_ENV_FILE,
         &["--yes"],
         &[
-            ("podman", &podman_that_keeps_networks(&networks)),
+            ("podman", &podman_that_keeps_markers(&state)),
             ("podman-compose", "#!/bin/sh\nexit 0\n"),
         ],
     );
 
     assert_eq!(run.code, Some(0), "{run}");
-    assert_eq!(
-        marker_network(&networks),
-        format!("lusid.compose_project=app\nlusid.compose_config_hash={OTHER_MARKER}\n"),
-        "{run}"
+    assert_eq!(run.events_named("OperationApplyStart").len(), 3, "{run}");
+    assert_eq!(marker_secret(&state), OTHER_MARKER, "{run}");
+}
+
+/// The marker network of an earlier lusid holds the marker where every
+/// user of the machine may read it. An apply over one, whose files did not
+/// change, leaves the marker as a secret and no marker network.
+#[test]
+fn an_apply_over_the_marker_network_of_an_earlier_lusid_leaves_a_marker_secret_and_no_network() {
+    let scratch = project_with(ENV_FILE);
+    let state = scratch.dir.path().join("podman");
+    keep_marker(
+        &state,
+        "networks",
+        &format!("lusid.compose_project=app\nlusid.compose_config_hash={MARKER}\n"),
     );
+
+    let run = run_worker_with_programs(
+        scratch.dir.path(),
+        PROJECT_WITH_AN_ENV_FILE,
+        &["--yes"],
+        &[
+            ("podman", &podman_that_keeps_markers(&state)),
+            ("podman-compose", "#!/bin/sh\nexit 0\n"),
+        ],
+    );
+
+    assert_eq!(run.code, Some(0), "{run}");
+    assert_eq!(marker_secret(&state), MARKER, "{run}");
+    assert!(!state.join("networks").join(MARKER_NAME).exists(), "{run}");
+}
+
+/// A marker network that came to be after the probe is removed by the
+/// install too, so no run leaves one beside the secret.
+#[test]
+fn a_marker_install_that_meets_a_marker_network_removes_it() {
+    let scratch = project_with(ENV_FILE);
+    let state = scratch.dir.path().join("podman");
+    fs::create_dir_all(state.join("networks")).expect("create the networks' directory");
+    let podman_compose = format!(
+        "#!/bin/sh\nprintf 'lusid.compose_config_hash=stale\\n' > '{}'\n",
+        state.join("networks").join(MARKER_NAME).display()
+    );
+
+    let run = run_worker_with_programs(
+        scratch.dir.path(),
+        PROJECT_WITH_AN_ENV_FILE,
+        &["--yes"],
+        &[
+            ("podman", &podman_that_keeps_markers(&state)),
+            ("podman-compose", &podman_compose),
+        ],
+    );
+
+    assert_eq!(run.code, Some(0), "{run}");
+    assert_eq!(marker_secret(&state), MARKER, "{run}");
+    assert!(!state.join("networks").join(MARKER_NAME).exists(), "{run}");
+}
+
+/// A project that is wanted gone and whose marker is still the network of
+/// an earlier lusid is brought down, and the network goes with it.
+#[test]
+fn a_project_wanted_gone_whose_marker_is_the_network_of_an_earlier_lusid_is_brought_down() {
+    let scratch = Scratch::where_a_program_runs();
+    let state = scratch.dir.path().join("podman");
+    keep_marker(&state, "networks", "lusid.compose_project=app\n");
+
+    let run = run_worker_with_podman(
+        scratch.dir.path(),
+        PROJECT_ABSENT,
+        &["--yes"],
+        &podman_that_keeps_markers(&state),
+    );
+
+    assert_eq!(run.code, Some(0), "{run}");
+    assert_eq!(run.events_named("OperationApplyStart").len(), 2, "{run}");
+    assert!(!state.join("networks").join(MARKER_NAME).exists(), "{run}");
 }
 
 /// [`PROJECT_WITH_AN_ENV_FILE`] under root's podman.
@@ -562,39 +749,6 @@ exec "$@"
 "#,
         log.display()
     )
-}
-
-/// The marker is a word of no command the worker starts, so under
-/// `sudo: true` it reaches the script through `sudo`, on its stdin.
-#[test]
-fn an_up_and_mark_under_sudo_hands_the_script_the_marker_on_its_stdin() {
-    let scratch = project_with(ENV_FILE);
-    let networks = scratch.dir.path().join("networks");
-    let asked = scratch.dir.path().join("sudo.log");
-
-    let run = run_worker_with_programs(
-        scratch.dir.path(),
-        PROJECT_UNDER_SUDO,
-        &["--yes"],
-        &[
-            ("sudo", &sudo_that_grants(&asked)),
-            ("podman", &podman_that_keeps_networks(&networks)),
-            ("podman-compose", "#!/bin/sh\nexit 0\n"),
-        ],
-    );
-
-    assert_eq!(run.code, Some(0), "{run}");
-    let asked = fs::read_to_string(&asked).expect("sudo was asked");
-    assert!(asked.contains("sh -c IFS= read -r marker"), "{asked}");
-    assert_eq!(
-        marker_network(&networks),
-        format!("lusid.compose_project=app\nlusid.compose_config_hash={MARKER_UNDER_SUDO}\n"),
-        "{run}"
-    );
-    for digits in [MARKER_UNDER_SUDO, &MARKER_UNDER_SUDO[..16]] {
-        assert!(!run.stdout.contains(digits), "the stream: {run}");
-        assert!(!run.stderr.contains(digits), "the worker's log: {run}");
-    }
 }
 
 /// A password an env file holds, long enough that no other line of a run
@@ -706,9 +860,9 @@ fn an_up_that_fails_holds_no_value_of_the_env_file_and_says_that_its_output_is_w
              failed, run `podman-compose -p app -f compose.yaml --env-file app.env up -d` on \
              the machine, with the project's files: each path of the project is from its root, \
              and the worker ran the command in the directory `.`: where that succeeds, the \
-             step after it failed, the install of the marker network \
-             `lusid-compose-marker-app`, which is a `podman network rm` of one that is there \
-             and then a `podman network create`"
+             step after it failed, the install of the marker secret \
+             `lusid-compose-marker-app`, which is a `podman network rm` of a marker network \
+             that is there and then a `podman secret create`"
         ),
         "{message}"
     );

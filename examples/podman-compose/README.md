@@ -30,8 +30,9 @@ From this directory, with `hostname` in `lusid.toml` set to your machine's own
 
 ```sh
 # Apply: lusid hashes the compose files, decides an `Up` is needed,
-# brings the project up via podman-compose, and then installs a small
-# marker network (lusid-compose-marker-lusid_demo) carrying the hash.
+# brings the project up via podman-compose, and then installs a
+# marker, the podman secret lusid-compose-marker-lusid_demo, whose
+# data is the hash.
 lusid apply demo --config ./lusid.toml
 
 # Verify:
@@ -46,9 +47,9 @@ To watch drift detection in action:
 # or just append a blank line. Save.
 
 lusid apply demo --config ./lusid.toml
-# The hash now differs from what is in the marker network. Lusid
-# emits a Recreate change: down, then up, with the new hash
-# installed on the marker.
+# The hash now differs from what is in the marker. Lusid emits a
+# Recreate change: down, then up, with the new hash installed as
+# the marker.
 ```
 
 To tear down:

@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::fmt::Display;
 use std::path::Path;
 
@@ -9,8 +8,8 @@ use lusid_ctx::Context;
 use lusid_operation::{
     Operation,
     operations::podman_compose::{
-        COMPOSE_CONFIG_HASH_LABEL, ComposeSourceReadError, PodmanComposeOperation,
-        compose_config_hash, compose_marker, marker_network_name,
+        ComposeSourceReadError, PodmanComposeOperation, compose_config_hash, compose_marker,
+        marker_network_name, marker_secret_name,
     },
 };
 use lusid_params::{
@@ -65,7 +64,7 @@ fn compose_files_hash(project: &str, sudo: bool, files: &[Vec<u8>]) -> String {
 ///
 /// Tagged by `state: "present" | "absent"`. Manages a podman-compose project
 /// (one project per resource item). Drift is detected via a SHA-256 hash of
-/// the declared spec, stored as a label on a lusid-owned marker network
+/// the declared spec, stored as the data of a lusid-owned podman secret
 /// created alongside the project - see the resource-level docs in
 /// `docs/reference/resources.md` for the full lifecycle.
 ///
@@ -314,22 +313,23 @@ impl Display for PodmanComposeResource {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum PodmanComposeState {
-    /// Marker network not found for the project. Containers labelled with
+    /// No marker found for the project. Containers labeled with
     /// the project may still exist (e.g. operator brought it up manually):
     /// the `change` function treats this as drift and emits `Up`, which is
     /// mostly idempotent under `podman-compose up -d` on a healthy project.
     Absent,
-    /// Marker network exists, carrying the hash label from the most recent
-    /// successful apply.
+    /// A marker is there: the marker secret, whose data is from the most
+    /// recent successful apply, or the marker network of an earlier lusid.
     Present {
-        /// Whether the [`COMPOSE_CONFIG_HASH_LABEL`] on the marker network is
-        /// the [marker](compose_marker) of the files the plan names, as the
-        /// project holds them now. False where the label is missing, so old
-        /// or foreign markers get recreated, and for an item that wants the
-        /// project gone, which names no files.
+        /// Whether the data of the marker secret is the
+        /// [marker](compose_marker) of the files the plan names, as the
+        /// project holds them now. False where the marker is a network,
+        /// whose label is not read, so that the project is brought down
+        /// and up again and its marker kept as a secret. False too for an item
+        /// that wants the project gone, which names no files.
         ///
-        /// The label itself is never held here: a state is on the stream,
-        /// and the label checks a guess at the env file.
+        /// The marker itself is never held here: a state is on the stream,
+        /// and the marker checks a guess at the env file.
         as_planned: bool,
     },
 }
@@ -351,30 +351,26 @@ pub enum PodmanComposeStateError {
     #[error(transparent)]
     Exists(#[from] PodmanExistsError),
 
-    /// The output is left out of the message: it holds the marker's label.
-    #[error("failed to parse podman network inspect output: {source}")]
-    ParseNetworkInspect {
-        #[source]
-        source: serde_json::Error,
-    },
-
     /// A compose file or the env file could not be read as the probe
     /// worked out the plan's marker, so the probe cannot say whether the
     /// project is as planned. Look at whether the file is still there, and
     /// at its mode.
     #[error("could not work out the compose project's marker in the probe: {0}")]
     ReadSource(#[from] ComposeSourceReadError),
-
-    #[error("podman network inspect returned empty array for marker network")]
-    NetworkInspectEmpty,
 }
 
-/// Subset of `podman network inspect` JSON we care about: just the labels
-/// map, where lusid stamps its config-hash on the marker network.
-#[derive(Debug, Clone, Default, Deserialize)]
-struct InspectNetwork {
-    #[serde(rename = "labels", default)]
-    labels: BTreeMap<String, String>,
+/// What the probe found of a compose project's marker on the machine.
+enum MarkerFound {
+    /// Neither a marker secret nor a marker network.
+    None,
+
+    /// The marker secret, with its data. It goes no further than
+    /// [`PodmanCompose::state`], which compares it and drops it.
+    Secret(Vec<u8>),
+
+    /// No marker secret, and the marker network of an earlier lusid. Its
+    /// label is not read.
+    Network,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -508,7 +504,7 @@ impl ResourceType for PodmanCompose {
 
     /// The marker of a project that is wanted up is worked out here, from
     /// the files as the project holds them when the probe runs, and
-    /// compared with the label on the machine. So the state says whether
+    /// compared with the marker on the machine. So the state says whether
     /// they are the same, and holds neither.
     async fn state(
         ctx: &mut Context,
@@ -518,18 +514,20 @@ impl ResourceType for PodmanCompose {
             PodmanComposeResource::Present { project, sudo, .. }
             | PodmanComposeResource::Absent { project, sudo } => (project, *sudo),
         };
-        let Some(label) = probe_marker(project, sudo).await? else {
-            return Ok(PodmanComposeState::Absent);
-        };
-        let as_planned = match resource {
-            PodmanComposeResource::Present {
-                files, env_file, ..
-            } => {
+        let as_planned = match (probe_marker(project, sudo).await?, resource) {
+            (MarkerFound::None, _) => return Ok(PodmanComposeState::Absent),
+            (
+                MarkerFound::Secret(on_the_machine),
+                PodmanComposeResource::Present {
+                    files, env_file, ..
+                },
+            ) => {
                 let marker =
                     compose_marker(ctx.root(), project, sudo, files, env_file.as_ref()).await?;
-                label.as_deref() == Some(marker.as_str())
+                on_the_machine == marker.as_bytes()
             }
-            PodmanComposeResource::Absent { .. } => false,
+            (MarkerFound::Secret(_), PodmanComposeResource::Absent { .. })
+            | (MarkerFound::Network, _) => false,
         };
         Ok(PodmanComposeState::Present { as_planned })
     }
@@ -575,10 +573,10 @@ impl ResourceType for PodmanCompose {
                 },
                 PodmanComposeState::Present { as_planned },
             ) => {
-                // A marker that is not the plan's (or a missing label on a
-                // foreign marker) is the sole drift signal. Comparing
-                // markers avoids podman-compose version-dependent labeling
-                // quirks: the label was written by lusid with the same
+                // A marker that is not the plan's (or one kept as a
+                // network) is the sole drift signal. Comparing markers
+                // avoids podman-compose version-dependent labeling quirks:
+                // the marker was written by lusid with the same
                 // `compose_marker` function the probe ran.
                 if *as_planned {
                     None
@@ -619,36 +617,43 @@ impl ResourceType for PodmanCompose {
     }
 }
 
-/// Probe a compose project's lusid marker network: `None` where there is
-/// none, and else the value of its hash label, which is `None` where the
-/// network has no such label. Asks `podman network exists` first, which
-/// alone tells a network that is not there from a podman that failed. A
-/// marker that is there is then inspected for its hash, and an inspect
-/// that fails is the probe's error.
+/// Probe a compose project's lusid marker. Asks `podman secret exists`
+/// first, which alone tells a secret that is not there from a podman that
+/// failed. A marker secret that is there is then inspected for its data,
+/// and an inspect that fails is the probe's error. Where there is no
+/// secret, `podman network exists` says whether an earlier lusid left the
+/// project's [marker network](marker_network_name).
 ///
-/// The label goes no further than [`PodmanCompose::state`], which compares
-/// it and drops it.
-async fn probe_marker(
-    project: &str,
-    sudo: bool,
-) -> Result<Option<Option<String>>, PodmanComposeStateError> {
-    let marker = marker_network_name(project);
-    if !podman_exists::<PodmanComposeStateError>("network", &marker, sudo).await? {
-        return Ok(None);
+/// `podman secret inspect` prints the data only under `--showsecret`, and
+/// then with a line end after it, which is no part of the marker.
+async fn probe_marker(project: &str, sudo: bool) -> Result<MarkerFound, PodmanComposeStateError> {
+    let secret = marker_secret_name(project);
+    if !podman_exists::<PodmanComposeStateError>("secret", &secret, sudo).await? {
+        let network = marker_network_name(project);
+        return Ok(
+            if podman_exists::<PodmanComposeStateError>("network", &network, sudo).await? {
+                MarkerFound::Network
+            } else {
+                MarkerFound::None
+            },
+        );
     }
 
     let mut cmd = Command::new("podman");
-    cmd.args(["network", "inspect", &marker]);
+    cmd.args([
+        "secret",
+        "inspect",
+        "--showsecret",
+        "--format",
+        "{{.SecretData}}",
+        &secret,
+    ]);
     let mut cmd = if sudo { cmd.sudo() } else { cmd };
-    let stdout = cmd.run().await?;
-
-    let networks: Vec<InspectNetwork> = serde_json::from_slice(&stdout)
-        .map_err(|source| PodmanComposeStateError::ParseNetworkInspect { source })?;
-    let network = networks
-        .into_iter()
-        .next()
-        .ok_or(PodmanComposeStateError::NetworkInspectEmpty)?;
-    Ok(Some(network.labels.get(COMPOSE_CONFIG_HASH_LABEL).cloned()))
+    let mut data = cmd.run().await?;
+    if data.last() == Some(&b'\n') {
+        data.pop();
+    }
+    Ok(MarkerFound::Secret(data))
 }
 
 /// Build the operation list for an `Up`: one operation, which brings the
