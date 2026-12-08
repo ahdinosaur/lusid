@@ -12,6 +12,9 @@
 //! list's bound, so that no item keeps the cursor from moving on: an event
 //! to [`MAX_ITEM_BYTES`], since how its run ended stands beside the list,
 //! and a row of a machine's runs by cutting each of its texts.
+//!
+//! A tool error is one text and no list. It is cut to [`MAX_ERROR_BYTES`]
+//! through [`shorten_error`], which keeps its first and its last.
 
 use serde::Serialize;
 use serde_json::Value;
@@ -52,6 +55,26 @@ pub const MAX_TEXT_BYTES: usize = 4 * 1024;
 /// The events tool's description states the number, and so does
 /// `docs/reference/cli.md`, "A bounded result".
 pub const MAX_ITEM_BYTES: usize = MAX_LIST_BYTES / 3;
+
+/// The most bytes of JSON a tool error's text takes, the words that say it
+/// was cut among them. What a change's text takes, [`MAX_TEXT_BYTES`]: an
+/// error is read by an agent that acts on it next, and the 24 KiB of a
+/// list is for a result it asked for.
+///
+/// Every tool's description states the number, and so does
+/// `docs/reference/cli.md`, "A bounded result".
+pub const MAX_ERROR_BYTES: usize = MAX_TEXT_BYTES;
+
+/// The most bytes of JSON an error that was cut keeps of its end. An error
+/// ends with what its reader acts on: how the worker exited, the last of a
+/// command's stderr, or a tool's own closing sentence, as "No run was
+/// started.".
+const ERROR_LAST_BYTES: usize = 1024;
+
+/// The room kept for the words between the two parts of an error that was
+/// cut. They are under a hundred bytes of JSON with both numbers at their
+/// longest, which a test here holds.
+const ERROR_NOTE_BYTES: usize = 128;
 
 /// What a result says of a list that was cut to fit the bound.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -108,6 +131,42 @@ pub fn shorten(text: &str, max_bytes: usize) -> (String, Option<usize>) {
         }
     }
     (text.to_owned(), None)
+}
+
+/// `text` to its last character, as much as makes a JSON string of at most
+/// `max_bytes` between its quotes. The cut falls between two characters.
+fn last_of(text: &str, max_bytes: usize) -> &str {
+    let mut bytes = 0;
+    for (at, character) in text.char_indices().rev() {
+        bytes += json_bytes(character);
+        if bytes > max_bytes {
+            return &text[at + character.len_utf8()..];
+        }
+    }
+    text
+}
+
+/// An error's `text` as a tool returns it: whole where it makes a JSON
+/// string of at most [`MAX_ERROR_BYTES`] between its quotes, and else its
+/// first and its last, with a line between them that says how many of how
+/// many bytes of the text were left out there. What is returned is within
+/// the bound too.
+///
+/// The cut is in the middle, since both ends of an error are read: it
+/// opens with what failed, and [`ERROR_LAST_BYTES`] says what it ends with.
+pub fn shorten_error(text: &str) -> String {
+    let (_, Some(whole)) = shorten(text, MAX_ERROR_BYTES) else {
+        return text.to_owned();
+    };
+    let first_bytes = MAX_ERROR_BYTES - ERROR_NOTE_BYTES - ERROR_LAST_BYTES;
+    let (first, _) = shorten(text, first_bytes);
+    // The two parts share no character: together they are under the bound,
+    // and the whole text is over it.
+    let last = last_of(text, ERROR_LAST_BYTES);
+    let left_out = whole - first.len() - last.len();
+    format!(
+        "{first}\n[cut: {left_out} of the {whole} bytes of this error were left out here]\n{last}"
+    )
 }
 
 /// How many bytes `character` takes inside a JSON string, as `serde_json`
@@ -225,5 +284,74 @@ mod tests {
             assert_eq!(whole.is_none(), cut == text);
         }
         assert_eq!(shorten(text, 4).0, "a\n", "a quote more would be over it");
+    }
+
+    #[test]
+    fn an_error_within_the_bound_is_whole_and_says_nothing_of_a_cut() {
+        for text in [
+            String::new(),
+            "short".to_owned(),
+            "x".repeat(MAX_ERROR_BYTES),
+        ] {
+            assert_eq!(shorten_error(&text), text);
+        }
+        // A newline is two bytes of JSON, so half as many fill the bound.
+        let lines = "\n".repeat(MAX_ERROR_BYTES / 2);
+        assert_eq!(shorten_error(&lines), lines);
+    }
+
+    #[test]
+    fn an_error_one_byte_over_the_bound_holds_its_first_and_its_last_and_says_what_was_left_out() {
+        let text = format!("the first. {} the last.", "x".repeat(MAX_ERROR_BYTES - 20));
+        assert_eq!(string_bytes(&text), MAX_ERROR_BYTES + 1);
+
+        let cut = shorten_error(&text);
+
+        assert!(string_bytes(&cut) <= MAX_ERROR_BYTES, "{cut:?}");
+        let (first, rest) = cut.split_once("\n[cut: ").expect("the note");
+        let (note, last) = rest.split_once("]\n").expect("the note's end");
+        assert!(first.starts_with("the first. "), "{first:?}");
+        assert!(text.starts_with(first), "{first:?}");
+        assert_eq!(last.len(), ERROR_LAST_BYTES);
+        assert!(text.ends_with(last), "{last:?}");
+        let left_out = text.len() - first.len() - last.len();
+        assert_eq!(
+            note,
+            format!(
+                "{left_out} of the {} bytes of this error were left out here",
+                text.len()
+            )
+        );
+    }
+
+    #[test]
+    fn an_error_that_was_cut_is_within_the_bound_whatever_its_characters() {
+        // A newline and a quote are two bytes of JSON each, a control
+        // character with no short escape six, and `é` two bytes of text.
+        for unit in ["\n", "\"", "\u{1}", "é", "a\u{1}é\n"] {
+            let text = unit.repeat(MAX_ERROR_BYTES);
+
+            let cut = shorten_error(&text);
+
+            assert!(
+                string_bytes(&cut) <= MAX_ERROR_BYTES,
+                "{} bytes of {unit:?}",
+                string_bytes(&cut)
+            );
+            let (first, rest) = cut.split_once("\n[cut: ").expect("the note");
+            let (_, last) = rest.split_once("]\n").expect("the note's end");
+            assert!(text.starts_with(first) && text.ends_with(last), "{unit:?}");
+            assert!(!first.is_empty() && !last.is_empty(), "{unit:?}");
+        }
+    }
+
+    #[test]
+    fn the_words_of_a_cut_fit_the_room_kept_for_them_with_both_numbers_at_their_longest() {
+        let note = format!(
+            "\n[cut: {} of the {} bytes of this error were left out here]\n",
+            usize::MAX,
+            usize::MAX
+        );
+        assert!(string_bytes(&note) <= ERROR_NOTE_BYTES, "{note:?}");
     }
 }

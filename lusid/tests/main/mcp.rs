@@ -31,6 +31,10 @@ pub(crate) const MAX_LIST_BYTES: usize = 24 * 1024;
 /// (`MAX_TEXT_BYTES` in `lusid/src/mcp/bound.rs`).
 const MAX_TEXT_BYTES: usize = 4 * 1024;
 
+/// The most bytes of JSON a tool error's text takes (`MAX_ERROR_BYTES` in
+/// `lusid/src/mcp/bound.rs`).
+const MAX_ERROR_BYTES: usize = 4 * 1024;
+
 /// Call the machines tool. Panics on a protocol error, and returns a tool
 /// error as the result it is.
 async fn machines_list(client: &McpClient) -> CallToolResult {
@@ -249,12 +253,21 @@ fn a_client_lists_the_tools_and_each_that_returns_a_list_says_what_the_list_is_b
         ],
         "{run}"
     );
+    let error_bound = format!(
+        "A tool error's text is at most {} KiB: ",
+        MAX_ERROR_BYTES / 1024
+    );
     for tool in &tools {
         let description = tool.description.as_deref().unwrap_or_default();
         // A description is one text, put together from parts.
         assert!(
             !description.contains("  ") && !description.contains('\n'),
             "{} has a description with single spaces between its words: {description:?}",
+            tool.name
+        );
+        assert!(
+            description.contains(&error_bound),
+            "{} says what its error is bounded to: {description:?}",
             tool.name
         );
     }
@@ -644,6 +657,117 @@ fn a_plan_tree_over_the_bound_is_cut_and_says_so() {
         bytes(nodes) + 1 + bytes(like_the_next) - 2 > MAX_LIST_BYTES,
         "one node more would be over it"
     );
+}
+
+/// The length of `text` as JSON, between its quotes: what a tool error's
+/// bound counts.
+fn json_bytes(text: &str) -> usize {
+    serde_json::to_string(text).expect("encode").len() - 2
+}
+
+/// The parts of a tool error that was cut: its first, how many bytes were
+/// left out of how many, and its last. Panics where `text` says nothing of
+/// a cut.
+fn cut_error(text: &str) -> (&str, usize, usize, &str) {
+    let said = "the error says it was cut";
+    let (first, rest) = text.split_once("\n[cut: ").expect(said);
+    let (note, last) = rest.split_once("]\n").expect(said);
+    let (left_out, rest) = note.split_once(" of the ").expect(said);
+    let whole = rest
+        .strip_suffix(" bytes of this error were left out here")
+        .expect(said);
+    let number = |digits: &str| digits.parse().expect("a number of bytes");
+    (first, number(left_out), number(whole), last)
+}
+
+#[test]
+fn a_tool_error_over_its_bound_is_cut_to_it_and_says_how_much_was_left_out() {
+    let project = ScratchProject::new();
+    // The mistake: no directory has this state, and the plan error quotes
+    // it, so the error is over the bound on a whole list by itself.
+    let state = "x".repeat(40_000);
+    project.write_plan(&directory_plan(&project.target()).replace("present", &state));
+
+    let ((tree, preview), run) = project.mcp(&["mcp"], async |client| {
+        (
+            plan_tree(client, "scratch").await,
+            plan_preview(client, "scratch").await,
+        )
+    });
+
+    assert_eq!(run.code, Some(0), "{run}");
+    for (tool, result) in [("plan_tree", &tree), ("plan_preview", &preview)] {
+        assert_eq!(result.is_error, Some(true), "{tool}: {result:?}");
+        assert_eq!(result.structured_content, None, "{tool}: {result:?}");
+        let message = text(result);
+        assert!(
+            json_bytes(message) <= MAX_ERROR_BYTES,
+            "{tool}: {} bytes",
+            json_bytes(message)
+        );
+        let (first, left_out, whole, last) = cut_error(message);
+        assert!(whole > state.len(), "{tool}: the whole was {whole} bytes");
+        assert_eq!(
+            first.len() + left_out + last.len(),
+            whole,
+            "{tool}: what is returned and what was left out are the whole"
+        );
+        assert!(
+            first.starts_with("the run failed (plan): "),
+            "{tool}: the error opens as it did: {first:?}"
+        );
+        assert!(
+            last.ends_with(
+                "; expected one of: [\"sourced\", \"linked\", \"present\", \"absent\"] \
+                 (lusid-apply exited with code 1)"
+            ),
+            "{tool}: the error ends as it did: {last:?}"
+        );
+    }
+    // The log holds the whole of each: no bound holds stderr.
+    assert!(
+        run.stderr.matches(&state).count() >= 2,
+        "the server's log holds each error whole"
+    );
+}
+
+/// An argument that does not read is answered by `rmcp`, in a tool error
+/// that repeats the caller's value. It is cut as the server's own are.
+#[test]
+fn a_tool_error_for_an_argument_that_does_not_read_is_cut_to_the_bound_too() {
+    let project = ScratchProject::new();
+    project.write_plan(&directory_plan(&project.target()));
+    let dev = "x".repeat(40_000);
+
+    let (result, run) = project.mcp(&["mcp"], async |client| {
+        call_with(
+            client,
+            "plan_tree",
+            json!({ "machine": "scratch", "dev": dev }),
+        )
+        .await
+    });
+
+    assert_eq!(run.code, Some(0), "{run}");
+    assert_eq!(result.is_error, Some(true), "{result:?}");
+    let message = text(&result);
+    assert!(
+        json_bytes(message) <= MAX_ERROR_BYTES,
+        "{} bytes",
+        json_bytes(message)
+    );
+    let (first, left_out, whole, last) = cut_error(message);
+    assert!(whole > dev.len(), "the whole was {whole} bytes");
+    assert_eq!(first.len() + left_out + last.len(), whole);
+    assert!(
+        first.starts_with("failed to deserialize parameters: invalid type: string \"xxx"),
+        "the error opens with the library's words: {first:?}"
+    );
+    assert!(
+        last.ends_with("expected a boolean"),
+        "the error ends with what was expected: {last:?}"
+    );
+    assert!(!project.target().exists(), "no run started: {run}");
 }
 
 #[test]
@@ -1382,10 +1506,9 @@ fn a_long_change_is_shortened_and_says_so() {
     let text = entry["change"].as_str().expect("the change is text");
     let whole = new_file_text(&project, &contents);
     assert!(whole.starts_with(text), "the first of the text: {text:?}");
-    let as_json = |text: &str| serde_json::to_string(text).expect("encode").len() - 2;
-    assert!(as_json(text) <= MAX_TEXT_BYTES, "within the bound");
+    assert!(json_bytes(text) <= MAX_TEXT_BYTES, "within the bound");
     // A newline is two bytes of JSON, so one character more may be two.
-    assert!(as_json(text) + 2 > MAX_TEXT_BYTES, "cut at the bound");
+    assert!(json_bytes(text) + 2 > MAX_TEXT_BYTES, "cut at the bound");
     assert_eq!(
         entry["shortened"],
         json!([{ "field": "change", "bytes": whole.len() }]),

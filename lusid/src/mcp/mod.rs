@@ -12,7 +12,8 @@
 //! `--reading` the server has the reading tools alone ([`Server::tools`]). A
 //! reading tool bounds its list through [`bound::fit`]. Every tool answers
 //! a failure of its own with [`tool_error`], and one that reads the project
-//! reads it through [`Server::project`].
+//! reads it through [`Server::project`]. Every answer goes to its caller
+//! through [`bounded`], which cuts a tool error's text.
 //!
 //! A reading tool that needs a machine's plan read runs the worker through
 //! [`Server::run`], which returns the run's events, and reads how the run
@@ -57,13 +58,14 @@ use rmcp::{
     ErrorData, RoleServer, ServerHandler, ServiceExt,
     handler::server::{
         router::tool::ToolRouter,
-        tool::{InputResponses, RequestState},
+        tool::{InputResponses, RequestState, ToolCallContext},
         wrapper::Parameters,
     },
     model::{
-        CallToolResponse, CallToolResult, ClientCapabilities, ContentBlock, ElicitRequest,
-        ElicitRequestParams, ElicitationCapability, ElicitationSchema, FormElicitationCapability,
-        InputRequest, InputRequests, InputRequiredResult, MetaObject, ProtocolVersion, Tool,
+        CallToolRequestParams, CallToolResponse, CallToolResult, ClientCapabilities, ContentBlock,
+        ElicitRequest, ElicitRequestParams, ElicitationCapability, ElicitationSchema,
+        FormElicitationCapability, InputRequest, InputRequests, InputRequiredResult, MetaObject,
+        ProtocolVersion, Tool,
     },
     schemars::JsonSchema,
     service::{QuitReason, RequestContext, ServerInitializeError},
@@ -1869,9 +1871,47 @@ fn resource_types_listed(max_bytes: usize) -> Result<serde_json::Value, serde_js
 /// A tool's failure, as a result its caller reads. A protocol error would
 /// reach most callers without its message (`rmcp` 3.12.1, `src/model.rs`,
 /// the doc of `CallToolResult::error`).
+///
+/// The log on stderr holds the whole text, which no bound holds. The
+/// caller's is cut on its way out, by [`bounded`].
 fn tool_error(tool: &str, error: impl std::fmt::Display) -> CallToolResult {
     tracing::warn!(tool, %error, "a tool failed");
     CallToolResult::error(vec![ContentBlock::text(error.to_string())])
+}
+
+/// A call's answer with each text of a tool error cut to
+/// [`bound::MAX_ERROR_BYTES`], through [`bound::shorten_error`]. Any other
+/// answer is as it was.
+///
+/// Every answer of every tool passes here, so a tool error the server did
+/// not make is cut too: `rmcp` answers arguments that do not read with one
+/// of its own, which never reaches [`tool_error`] and repeats the caller's
+/// value whole (`rmcp` 3.12.1, `src/handler/server/router/tool.rs`,
+/// `into_tool_argument_error`).
+fn bounded(response: CallToolResponse) -> CallToolResponse {
+    let CallToolResponse::Complete(mut result) = response else {
+        return response;
+    };
+    if result.is_error == Some(true) {
+        debug_assert!(
+            result.content.len() <= 1,
+            "a tool error is one text, which is what the bound is on"
+        );
+        for block in &mut result.content {
+            if let ContentBlock::Text(text) = block {
+                text.text = bound::shorten_error(&text.text);
+            }
+        }
+    }
+    CallToolResponse::Complete(result)
+}
+
+/// What every tool's description says of a tool error's bound.
+macro_rules! a_tool_error {
+    () => {
+        "A tool error's text is at most 4 KiB: a longer one holds its first and its last, \
+        and between them a line that says how many of its bytes were left out."
+    };
 }
 
 /// What reaching a machine does for a tool that starts a run there, by each
@@ -1981,13 +2021,14 @@ macro_rules! canceling {
 impl<V: DevVms> Server<V> {
     #[tool(
         name = "machines_list",
-        description = "List the machines of this lusid project, as `lusid.toml` declares them now. \
+        description = concat!("List the machines of this lusid project, as `lusid.toml` declares them now. \
             Returns `machines`, the array `lusid machines list --json` prints: for each machine \
             its `id`, `plan` file, `hostname`, `arch`, `os`, and `remote`, which is how lusid reaches it \
             over SSH, or null for a machine reached on this one. Reads `lusid.toml` and nothing else. \
             Changes nothing a plan manages. \
             A list over 24 KiB is cut at a whole machine: `cut` is then `returned` and `total`, \
-            how many of how many machines the list holds, and is null for a whole list.",
+            how many of how many machines the list holds, and is null for a whole list. ",
+            a_tool_error!()),
         annotations(read_only_hint = true),
         meta = reading()
     )]
@@ -2044,7 +2085,8 @@ impl<V: DevVms> Server<V> {
             where the error has a place in the file, and the message. \
             In the dev VM and over SSH the file is the copy on the machine. \
             A list over 24 KiB is cut at a whole node: `cut` is then `returned` and `total`, \
-            how many of how many nodes the list holds, and is null for a whole list."),
+            how many of how many nodes the list holds, and is null for a whole list. ",
+            a_tool_error!()),
         annotations(read_only_hint = false),
         meta = reading()
     )]
@@ -2142,7 +2184,8 @@ impl<V: DevVms> Server<V> {
             is cut to its first 4 KiB, \
             and the entry's `shortened` then holds its `field` and its whole length in `bytes`. \
             A list over 24 KiB is cut at a whole entry: `cut` is then `returned` and `total`, \
-            how many of how many entries the list holds, and is null for a whole list."),
+            how many of how many entries the list holds, and is null for a whole list. ",
+            a_tool_error!()),
         annotations(read_only_hint = false),
         meta = reading()
     )]
@@ -2243,7 +2286,8 @@ impl<V: DevVms> Server<V> {
             "The change set goes where the worker reads it: on this machine into lusid's cache \
             directory, as a file only this user reads, which is removed once the run is over \
             or as the server ends, \
-            and in the dev VM and over SSH into the run's own directory."
+            and in the dev VM and over SSH into the run's own directory. ",
+            a_tool_error!()
         ),
         annotations(
             read_only_hint = false,
@@ -2279,7 +2323,7 @@ impl<V: DevVms> Server<V> {
 
     #[tool(
         name = "plan_rehearse",
-        description = "Rehearse a machine's plan: apply it in the machine's dev VM, \
+        description = concat!("Rehearse a machine's plan: apply it in the machine's dev VM, \
             the VM lusid keeps for the machine on this machine, with nobody asked. \
             Changes what a plan manages: this is a writing tool. \
             The apply changes the machine's dev VM and nothing else: \
@@ -2323,7 +2367,8 @@ impl<V: DevVms> Server<V> {
             before any VM is booted. \
             Every tool error the tool makes itself ends with `No run was started.` \
             Arguments that do not read are refused before the tool runs, in words of the protocol's library. \
-            The tool runs no command of its caller's: what runs is what the plan declares.",
+            The tool runs no command of its caller's: what runs is what the plan declares. ",
+            a_tool_error!()),
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -2379,7 +2424,8 @@ impl<V: DevVms> Server<V> {
             lusid's stage in it are. \
             A host key seen for the first time is added to ~/.ssh/known_hosts here. \
             The runs are those of the user the worker runs as, and of no other user: \
-            root's over SSH, and on this machine those of the user lusid runs as."
+            root's over SSH, and on this machine those of the user lusid runs as. ",
+            a_tool_error!()
         ),
         annotations(
             read_only_hint = false,
@@ -2430,7 +2476,8 @@ impl<V: DevVms> Server<V> {
             A VM that does not exist yet is made first, from a cloud image lusid downloads, \
             and the VM is left running: such a VM holds no run, so the call is then a tool error. \
             A call waits while another call of the session boots a VM. \
-            The runs are those of the VM's own user."
+            The runs are those of the VM's own user. ",
+            a_tool_error!()
         ),
         annotations(
             read_only_hint = false,
@@ -2494,7 +2541,8 @@ impl<V: DevVms> Server<V> {
             every `next` given before it, so it shifts nothing and is in none of the later lists: \
             ask again with no `before` to read it. \
             A `before` need not name a run the machine still keeps, \
-            and one that is no run's name is a tool error, before any machine is reached."
+            and one that is no run's name is a tool error, before any machine is reached. ",
+            a_tool_error!()
         ),
         annotations(read_only_hint = false),
         meta = reading()
@@ -2623,7 +2671,8 @@ impl<V: DevVms> Server<V> {
             The `events` and `ended` are at most 24 KiB together. \
             A list over that is cut at a whole entry: `cut` is then `returned` and `total`, \
             how many of how many entries the list holds of those the record held from the cursor on, \
-            and is null for a whole list. Ask again from `next` for the rest."
+            and is null for a whole list. Ask again from `next` for the rest. ",
+            a_tool_error!()
         ),
         annotations(read_only_hint = false),
         meta = reading()
@@ -2671,7 +2720,7 @@ impl<V: DevVms> Server<V> {
 
     #[tool(
         name = "resource_types",
-        description = "List the resource types a lusid plan can declare, each with the params it takes. \
+        description = concat!("List the resource types a lusid plan can declare, each with the params it takes. \
             Takes no argument, reaches no machine and reads no project: \
             the list is lusid's own, the same for every project. \
             Returns `resource_types`, in the order of their ids: for each its `resource_type`, \
@@ -2695,7 +2744,8 @@ impl<V: DevVms> Server<V> {
             The list holds no operation type, which an `on_change` names. \
             Changes nothing a plan manages. \
             A list over 24 KiB is cut at a whole type: `cut` is then `returned` and `total`, \
-            how many of how many types the list holds, and is null for a whole list.",
+            how many of how many types the list holds, and is null for a whole list. ",
+            a_tool_error!()),
         annotations(read_only_hint = true),
         meta = reading()
     )]
@@ -2734,7 +2784,19 @@ fn kind_of(tool: &Tool) -> Option<&str> {
 }
 
 #[tool_handler(name = "lusid", router = self.tools())]
-impl<V: DevVms> ServerHandler for Server<V> {}
+impl<V: DevVms> ServerHandler for Server<V> {
+    /// Call a tool as the handler `rmcp` would write does (`rmcp-macros`
+    /// 3.12.1, `src/tool_handler.rs`, `tool_handler`), and bound the
+    /// answer: the one road every tool's answer takes to its caller.
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let call = ToolCallContext::new(self, request, context);
+        self.tools().call(call).await.map(bounded)
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -2937,6 +2999,31 @@ mod tests {
             let text = serde_json::to_value(&result.content).expect("the content encodes");
             assert_eq!(text[0]["text"], "no revision", "{why:?}");
         }
+    }
+
+    #[test]
+    fn only_a_tool_error_s_text_is_cut_on_its_way_to_the_caller() {
+        let long = "x".repeat(bound::MAX_ERROR_BYTES + 1);
+        let text_of = |response: CallToolResponse| match response {
+            CallToolResponse::Complete(result) => match result.content.as_slice() {
+                [ContentBlock::Text(text)] => text.text.clone(),
+                blocks => panic!("one text: {blocks:?}"),
+            },
+            other => panic!("a complete result: {other:?}"),
+        };
+
+        let error = CallToolResult::error(vec![ContentBlock::text(long.clone())]);
+        assert_eq!(
+            text_of(bounded(error.into())),
+            bound::shorten_error(&long),
+            "an error over the bound is cut"
+        );
+        assert_ne!(bound::shorten_error(&long), long);
+
+        // A result that is no error holds its list twice, and the list's
+        // own bound is the wider one.
+        let result = CallToolResult::success(vec![ContentBlock::text(long.clone())]);
+        assert_eq!(text_of(bounded(result.into())), long);
     }
 
     #[test]

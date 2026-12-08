@@ -771,7 +771,7 @@ An MCP client starts this command as a stdio server, for the project `--config` 
 - Stdout carries the protocol's messages, one JSON object per line, and nothing else. lusid's log goes to stderr, at the level `--log` gives.
 - The server takes a client that opens with `server/discover`, as the 2026-07-28 revision of the protocol has it, and one that opens with `initialize`, as the revisions before it do.
 - It runs until the client closes stdin, and then exits `0`, whatever the client asked before: a client may send `server/discover` and go. A stdin that can no longer be read counts as closed. Where an apply the session started is in flight then, the run goes on, and the server names it on stderr as it goes: the session's end is no failure, so the code is `0` and not the `6` of a command that leaves a run.
-- `lusid.toml` is read when the server starts, as for every command, and again at each call of a tool that reads the project, so a tool answers for the file as it stands. A tool that fails returns a tool error, a result with `isError` set and the message as its text: a `lusid.toml` that no longer loads is one. The one exception is a call of [`change_set_apply`](#change_set_apply) or of [`run_cancel`](#run_cancel-and-dev_run_cancel) from a client on revision 2026-07-28 or later that declares no form, which gets the protocol's own error, as the protocol demands. A call of a tool the server does not list, a writing tool under `--reading` among them, is no tool that fails: it gets the protocol's error for an unknown tool.
+- `lusid.toml` is read when the server starts, as for every command, and again at each call of a tool that reads the project, so a tool answers for the file as it stands. A tool that fails returns a tool error, a result with `isError` set and the message as its text, cut where it is long as [A bounded result](#a-bounded-result) says: a `lusid.toml` that no longer loads is one. The one exception is a call of [`change_set_apply`](#change_set_apply) or of [`run_cancel`](#run_cancel-and-dev_run_cancel) from a client on revision 2026-07-28 or later that declares no form, which gets the protocol's own error, as the protocol demands. A call of a tool the server does not list, a writing tool under `--reading` among them, is no tool that fails: it gets the protocol's error for an unknown tool.
 - The server starts one worker at a time. A call that needs a run, or a read of a machine's records, waits while another call's goes on. An apply is not waited out: [`change_set_apply`](#change_set_apply) and [`plan_rehearse`](#plan_rehearse) each return once their run has said its name, and later calls go on beside the run.
 - One dev VM boots at a time. A call that reaches a dev VM waits while one boots. A call that reaches none does not wait on a VM that `plan_rehearse` boots. It does wait where another tool's call boots a VM, since that boot is part of that call's start.
 
@@ -1402,6 +1402,20 @@ A row of `runs_list` whose `selection` is over 4 KiB holds no name of it: a name
 - The `events` and the `ended` beside them are at most 24 KiB together. A list that was cut says so in `cut`, where `total` counts the entries the record held from the cursor on, and `next` is where to ask for the rest.
 - No entry keeps the cursor from moving on. An entry over 8 KiB, 8,192 bytes, by itself is returned as a `TooLong` entry, which holds the event's name and the length its entry would have.
 - The `differences` and the `owed` of `ended` are at most 8 KiB together, the differences first. Each is cut at a whole item, and `differences_cut` or `owed_cut` then holds `returned` and `total`, as `cut` does, and is `null` for all of them. [`runs <machine> <run> --json`](#runs-machine) holds every one.
+
+A tool error is one text, and it is at most 4 KiB, 4,096 bytes, counted as the JSON string it makes. A longer one holds its first and its last part, the last being at most 1 KiB, with a line of its own between them that says what was left out there:
+
+```text
+the run failed (plan): plan.lusid:8:14: Failed to convert plan item to resource: Failed to parse parameters for resource: Discriminator field "state" had unexpected value "xxxx
+[cut: 36311 of the 40267 bytes of this error were left out here]
+xxxx"; expected one of: ["sourced", "linked", "present", "absent"] (lusid-apply exited with code 1)
+```
+
+- Both numbers count bytes of the text. The line's own bytes count within the 4 KiB.
+- An error that ends with a sentence of its tool's own, as "No run was started.", ends with it still.
+- A tool error the protocol's library makes for arguments that do not read is cut the same way.
+- The server's log on stderr holds every tool error of the server's own whole, at the level `warn`.
+- A protocol error is not cut: each one the server answers with holds a message of a fixed length.
 
 ## Output
 
