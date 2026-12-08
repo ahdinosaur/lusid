@@ -715,9 +715,10 @@ pub enum RunErrorKind {
     Probe { atom: AtomKey },
 
     /// An operation failed. `atoms` are the keys of the atoms it was run
-    /// for, in the tree's order: one for a change operation, and the atoms
-    /// that triggered it for a merged operation or an `on_change` handler.
-    /// Each got a [`AppUpdate::ResourceApplyFailed`] first.
+    /// for, in the tree's order: the atom of a change operation, the atoms
+    /// that triggered an `on_change` handler, and every atom whose
+    /// operation the merge folded into one of the operation's family. Each
+    /// got a [`AppUpdate::ResourceApplyFailed`] first.
     Operation { atoms: Vec<AtomKey> },
 
     /// The change set the run was to apply cannot be applied: its file

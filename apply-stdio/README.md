@@ -411,8 +411,9 @@ Outline:
 
    On the first failing op, an extra `OperationApplyComplete { error: Some(..) }`
    is emitted, followed by one `ResourceApplyFailed { atom, error }` per
-   atom attributed to that op (single atom for change-phase ops; the
-   triggering atoms of the branch for on-change handlers), and the apply
+   atom attributed to that op (the atom of a change-phase op; the
+   triggering atoms of the branch for on-change handlers; and every atom
+   whose op the merge folded into one of the op's family), and the apply
    halts. Each `error` is the failure's message, with the run's secrets
    redacted as in an op's output. Atoms not attributed to the failed op
    keep whatever state their prior events established.

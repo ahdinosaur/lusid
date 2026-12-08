@@ -1697,3 +1697,65 @@ fn a_podman_whose_version_cannot_be_read_fails_the_probe_with_what_it_printed() 
         assert!(message.contains(said), "{message}");
     }
 }
+
+/// Two compose projects wanted up, `okapp` and `cmdapp`, of one epoch.
+const TWO_PROJECTS: &str = r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/podman-compose"
+    id: "okapp"
+    params:
+      state: "present"
+      project: "okapp"
+      files: ["./compose.yaml"]
+  - module: "@resource/podman-compose"
+    id: "cmdapp"
+    params:
+      state: "present"
+      project: "cmdapp"
+      files: ["./compose.yaml"]
+"#;
+
+/// The ups of two projects are two operations of one family in one
+/// operation epoch, and the up of `cmdapp` fails after that of `okapp`
+/// succeeded. The failure names `cmdapp` alone: `okapp`'s marker is there,
+/// so a reader who took `okapp` as failed would read the machine wrongly.
+#[test]
+fn an_atom_whose_operation_succeeded_is_not_named_as_failed_by_another_atom_s_failed_operation_of_its_epoch()
+ {
+    let scratch = project_with(ENV_FILE);
+    let state = scratch.dir.path().join("podman");
+
+    let run = run_worker_with_programs(
+        scratch.dir.path(),
+        TWO_PROJECTS,
+        &["--yes"],
+        &[
+            ("podman", &podman_that_keeps_markers(&state)),
+            (
+                "podman-compose",
+                "#!/bin/sh\ncase \"$*\" in *'-p cmdapp '*) exit 7 ;; esac\nexit 0\n",
+            ),
+        ],
+    );
+
+    assert_eq!(run.code, Some(1), "{run}");
+    assert!(
+        state.join("secrets/lusid-compose-marker-okapp").exists(),
+        "the up of okapp ran and succeeded: {run}"
+    );
+    let failed: Vec<&Value> = run
+        .events_named("ResourceApplyFailed")
+        .iter()
+        .map(|failed| &failed["atom"])
+        .collect();
+    assert_eq!(failed, [&json!("podman-compose@user:cmdapp")], "{run}");
+    let error = &run.events.last().expect("a final event")["RunEnded"]["Failed"]["error"];
+    assert_eq!(error["kind"], "Operation", "{run}");
+    assert_eq!(
+        error["atoms"],
+        json!(["podman-compose@user:cmdapp"]),
+        "{run}"
+    );
+}

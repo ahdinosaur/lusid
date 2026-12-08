@@ -350,6 +350,12 @@ impl RunsFor {
             items: BTreeSet::new(),
         }
     }
+
+    /// Runs for what `other` runs for too.
+    fn extend(&mut self, other: &RunsFor) {
+        self.atoms.extend(&other.atoms);
+        self.items.extend(&other.items);
+    }
 }
 
 /// An operation, or a subtree of them, with what it runs for.
@@ -1560,58 +1566,48 @@ fn tag_subtree(
 /// `Operation::merge` partitions inputs by family and produces outputs of
 /// the same family, and says nothing of which inputs an output stands for.
 ///
-/// The atoms are kept by family: we record the per-family union pre-merge
-/// and look it back up per merged op. Distinct ops within a family (e.g.
-/// `apt install` vs `apt remove`) all inherit that family-wide union -
-/// over-attribution that is acceptable since apply halts on the first
-/// failure anyway.
-///
-/// The items are kept closer, since an item is settled by the operations
-/// that run for it and no other: a merged op runs for each item that had
-/// an op written alike it, so one op that two items share counts for
-/// both. An item's op that no merged op is written alike went into
+/// A merged op runs for what each op written alike it ran for, so one op
+/// that two atoms or two items share runs for both, and an op the merge
+/// left as it was runs for its own atoms and items alone. The failure of
+/// one op then names the atoms it ran for, and no atom whose own op of the
+/// family ended well. An op that no merged op is written alike went into
 /// another op of its family, and nothing says which, so every op of that
-/// family runs for the item.
+/// family runs for the atoms and items the folded op ran for.
 fn merge_with_attributions(ops: Vec<Attributed<Operation>>) -> Vec<Attributed<Operation>> {
-    let mut atoms_per_family: HashMap<Discriminant<Operation>, BTreeSet<usize>> = HashMap::new();
-    // Each handler's op as it was before the merge, with its items.
-    let mut handlers: Vec<(BTreeSet<usize>, Operation)> = Vec::new();
-    let plain_ops: Vec<Operation> = ops
-        .into_iter()
-        .map(|(RunsFor { atoms, items }, op)| {
-            atoms_per_family
-                .entry(std::mem::discriminant(&op))
-                .or_default()
-                .extend(atoms);
-            if !items.is_empty() {
-                handlers.push((items, op.clone()));
-            }
-            op
-        })
+    // Alike as `written_alike` has it, with each op written once: a run of
+    // many files merges as many ops, each of which is looked for among the
+    // others.
+    let written = |op: &Operation| serde_json::to_value(op).ok();
+    let alike = |one: &Option<serde_json::Value>, other: &Option<serde_json::Value>| {
+        one.is_some() && one == other
+    };
+    let (runs_for, ops): (Vec<RunsFor>, Vec<Operation>) = ops.into_iter().unzip();
+    let before: Vec<(Discriminant<Operation>, Option<serde_json::Value>)> = ops
+        .iter()
+        .map(|op| (std::mem::discriminant(op), written(op)))
         .collect();
 
-    let merged = Operation::merge(plain_ops);
-    let mut merged_away: HashMap<Discriminant<Operation>, BTreeSet<usize>> = HashMap::new();
-    for (items, op) in &handlers {
-        if !merged.iter().any(|merged| written_alike(merged, op)) {
-            merged_away
-                .entry(std::mem::discriminant(op))
-                .or_default()
-                .extend(items);
+    let merged = Operation::merge(ops);
+    let merged_written: Vec<Option<serde_json::Value>> = merged.iter().map(written).collect();
+
+    let mut merged_away: HashMap<Discriminant<Operation>, RunsFor> = HashMap::new();
+    for ((family, op), runs_for) in before.iter().zip(&runs_for) {
+        if !merged_written.iter().any(|merged| alike(merged, op)) {
+            merged_away.entry(*family).or_default().extend(runs_for);
         }
     }
     merged
         .into_iter()
-        .map(|op| {
+        .zip(merged_written)
+        .map(|(op, op_written)| {
             let family = std::mem::discriminant(&op);
-            let atoms = atoms_per_family.get(&family).cloned().unwrap_or_default();
-            let mut items: BTreeSet<usize> = handlers
-                .iter()
-                .filter(|(_, handler)| written_alike(handler, &op))
-                .flat_map(|(items, _)| items.iter().copied())
-                .collect();
-            items.extend(merged_away.get(&family).into_iter().flatten());
-            (RunsFor { atoms, items }, op)
+            let mut runs_for_op = merged_away.get(&family).cloned().unwrap_or_default();
+            for ((_, written), own) in before.iter().zip(&runs_for) {
+                if alike(written, &op_written) {
+                    runs_for_op.extend(own);
+                }
+            }
+            (runs_for_op, op)
         })
         .collect()
 }
@@ -1740,6 +1736,7 @@ mod tests {
     use std::path::PathBuf;
 
     use lusid_apply_stdio::ChangeKind;
+    use lusid_operation::operations::apt::AptOperation;
     use lusid_operation::operations::command::{CommandExecutor, CommandOperation};
     use lusid_operation::operations::file::FilePath;
     use lusid_params::SourceName;
@@ -2384,9 +2381,9 @@ mod tests {
     }
 
     /// Both atoms of epoch 0 change, by two file operations in one
-    /// operation epoch. An operation is charged to every atom of its
-    /// family in the operation epoch, so each of the two runs for both
-    /// atoms.
+    /// operation epoch. Each runs for its own atom, so the failure of the
+    /// first names `file:/a` alone, and not `file:/b`, whose operation
+    /// never started.
     #[test]
     fn a_failed_operation_ends_the_run_as_failed_and_names_its_atoms() {
         let (mut run, _) = two_epochs();
@@ -2408,8 +2405,7 @@ mod tests {
             [
                 "OperationApplyComplete 0.0: disk full",
                 "ResourceApplyFailed file:/a: disk full",
-                "ResourceApplyFailed file:/b: disk full",
-                "-> end: an operation failed for file:/a, file:/b: disk full",
+                "-> end: an operation failed for file:/a: disk full",
             ],
         );
     }
@@ -2432,8 +2428,7 @@ mod tests {
             [
                 "OperationApplyComplete 0.0: login ci:<redacted> refused",
                 "ResourceApplyFailed file:/a: login ci:<redacted> refused",
-                "ResourceApplyFailed file:/b: login ci:<redacted> refused",
-                "-> end: an operation failed for file:/a, file:/b: login ci:hunter2hunter2 refused",
+                "-> end: an operation failed for file:/a: login ci:hunter2hunter2 refused",
             ],
         );
     }
@@ -5456,35 +5451,51 @@ mod tests {
         assert_eq!(runs_for.items, BTreeSet::from([0, 6]));
     }
 
-    #[test]
-    fn merge_with_attributions_keeps_distinct_ops_separate_but_unions_family() {
-        // Two distinct Command ops won't dedup, but both inherit the family
-        // union - this is the conservative over-attribution noted in the
-        // function's doc-comment.
-        let merged = merge_with_attributions(vec![
-            (RunsFor::change_of(1), shell_op("echo a")),
-            (RunsFor::change_of(2), shell_op("echo b")),
-        ]);
-        assert_eq!(merged.len(), 2);
-        for (runs_for, _) in &merged {
-            assert_eq!(runs_for.atoms, BTreeSet::from([1, 2]));
-            assert!(runs_for.items.is_empty());
-        }
-    }
-
     /// Two items whose handlers are two commands: each op keeps its own
-    /// item, though both name the atoms of the family.
+    /// item and the atom that fired it.
     #[test]
     fn merge_with_attributions_keeps_each_item_on_the_op_written_alike_its_own() {
         let merged = merge_with_attributions(vec![
             (handler_of(0, 1), shell_op("reload a")),
             (handler_of(6, 7), shell_op("reload b")),
         ]);
-        let items: Vec<&BTreeSet<usize>> = merged.iter().map(|(runs, _)| &runs.items).collect();
-        assert_eq!(items, [&BTreeSet::from([0]), &BTreeSet::from([6])]);
-        for (runs_for, _) in &merged {
-            assert_eq!(runs_for.atoms, BTreeSet::from([1, 7]));
-        }
+        let runs_for: Vec<&RunsFor> = merged.iter().map(|(runs, _)| runs).collect();
+        assert_eq!(runs_for, [&handler_of(0, 1), &handler_of(6, 7)]);
+    }
+
+    /// The merge folds two atoms' installs into one op written alike
+    /// neither, and nothing says which op of the family took them: every
+    /// op of the family runs for both, the update that one op is written
+    /// alike as well as the install.
+    #[test]
+    fn merge_with_attributions_gives_the_atoms_of_an_op_folded_into_another_to_each_op_of_its_family()
+     {
+        let install = |package: &str| {
+            Operation::Apt(AptOperation::Install {
+                packages: vec![package.to_string()],
+            })
+        };
+        let merged = merge_with_attributions(vec![
+            (RunsFor::change_of(1), install("a")),
+            (RunsFor::change_of(2), install("b")),
+            (RunsFor::change_of(3), Operation::Apt(AptOperation::Update)),
+            (RunsFor::change_of(4), shell_op("echo d")),
+        ]);
+        let runs_for: Vec<(String, BTreeSet<usize>)> = merged
+            .into_iter()
+            .map(|(runs, op)| (op.to_string(), runs.atoms))
+            .collect();
+        assert_eq!(
+            runs_for,
+            [
+                ("Apt::Update".to_string(), BTreeSet::from([1, 2, 3])),
+                (
+                    "Apt::Install(packages = [a, b])".to_string(),
+                    BTreeSet::from([1, 2])
+                ),
+                ("Command(echo d)".to_string(), BTreeSet::from([4])),
+            ]
+        );
     }
 
     #[test]

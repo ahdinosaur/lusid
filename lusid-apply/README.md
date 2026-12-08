@@ -176,6 +176,13 @@ A probe that fails ends the run as failed with the kind `Probe`, which names its
   - `SIGTERM` to the command itself is refused.
   - `SIGKILL` ends `sudo` and leaves its command running.
 
+## A failed operation
+
+An operation that fails ends the run as failed with the kind `Operation`, which names the atoms it ran for. Each of them gets a `ResourceApplyFailed` first. No other atom is named, whether its operations ended well or never started.
+
+- **What an operation runs for.** The change of its one atom, or a handler and the atoms that fired it. Where two atoms' operations are written alike, an operation written alike them runs for both, whether the merge runs one of them, as `command` and `systemd` do, or each, as `file` and `podman-compose` do.
+- **Where nothing says which.** A family whose merge folds several atoms' operations into one, as `apt` folds installs into one `apt-get install`, says nothing of which of its operations took each atom. So every operation of that family in that operation epoch runs for the folded atoms (`merge_with_attributions` in `src/run.rs`). There, a failed `apt-get update` names the atoms of the folded installs too, though their install never started.
+
 ## A plan file's name
 
 The worker names a plan file by its location within `--root`, as `plans/web.lusid`, with no `.` and no `..` in it. The name is what a plan error's `file`, a host-path or a resource-prepare error's `file`, a key conflict's places and the `plan_id` in each id of the tree hold. It is the same on every machine and by every way in, since `lusid` hands every worker the project's directory on the worker's own machine: the directory that holds `lusid.toml` on a local run, and on a dev or a remote run the directory it staged the plan's files into, each at its own place in the project. The worker follows no symlink to find the name, and makes neither path canonical.
