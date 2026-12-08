@@ -204,9 +204,10 @@ pub enum PodmanComposeOperation {
     /// Bring a compose project up as [`PodmanComposeOperation::Up`] does,
     /// then install its lusid marker network, labeled with the project's
     /// [marker](compose_marker). One command does both, and installs no
-    /// marker where the up fails, so a half-up failure leaves none. Uses
-    /// `--replace` so retries are idempotent. Lowered from a resource's
-    /// change alone: no plan writes it.
+    /// marker where the up fails, so a half-up failure leaves none. A
+    /// marker network that is there by then is removed first, so the
+    /// project ends with the marker of the files it was brought up from.
+    /// Lowered from a resource's change alone: no plan writes it.
     ///
     /// The marker is worked out as the operation starts, from the files it
     /// names, just before `podman-compose` reads them. So the operation
@@ -225,8 +226,8 @@ pub enum PodmanComposeOperation {
 
     /// Remove the lusid marker network for a compose project. Causality-wired
     /// to run *before* [`PodmanComposeOperation::Down`] so a half-failed down
-    /// does not leave a marker pointing at a stale project. Uses `--ignore`
-    /// so a missing marker is not an error.
+    /// does not leave a marker pointing at a stale project. A missing
+    /// marker is not an error.
     MarkerUninstall {
         project: String,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -374,15 +375,15 @@ fn by_hand(command: &str, working_dir: &SourceName) -> String {
 /// of `project`. Its command runs `podman` too, once the up has
 /// succeeded, and what that printed is withheld with the rest. So where
 /// the up succeeds by hand, the install of the marker network is what
-/// failed. The words name that step and not its whole command, which
-/// [`UP_AND_MARK`] holds: run by hand with no marker, it would replace the
-/// project's marker with one that holds no hash.
+/// failed. The words name that step's two commands and not the whole of
+/// either, which [`UP_AND_MARK`] holds: run by hand with no marker, they
+/// would replace the project's marker with one that holds no hash.
 fn by_hand_and_mark(command: &str, working_dir: &SourceName, project: &str, sudo: bool) -> String {
     format!(
-        "{}: where that succeeds, the step after it failed, the `{}podman network create` of the marker network `{}`",
+        "{}: where that succeeds, the step after it failed, the install of the marker network `{network}`, which is a `{sudo}podman network rm` of one that is there and then a `{sudo}podman network create`",
         by_hand(command, working_dir),
-        if sudo { "sudo " } else { "" },
-        marker_network_name(project)
+        sudo = if sudo { "sudo " } else { "" },
+        network = marker_network_name(project)
     )
 }
 
@@ -611,18 +612,45 @@ fn build_pull(
     cmd
 }
 
+/// The lines of a script that remove the marker network, whose name
+/// stands in the place of `{network}`, where it is there. One that is not
+/// there is left at that, and a `podman` that cannot say whether it is
+/// ends the script with that failure's status.
+///
+/// podman's manual gives `podman network rm` no flag that passes over a
+/// network that is not there, so `podman network exists` is asked first:
+/// by `podman-network-exists(1)` it exits 0 for one that is there and 1
+/// for one that is not. podman 5.4.2 was seen to exit 0 for a forced `rm`
+/// of a network that is not there, which no page of it says, so nothing
+/// here leans on that. Each flag here is one that `--help` lists on
+/// podman 5.4.2, and so is each of [`UP_AND_MARK`].
+const REMOVE_MARKER: &str = r#"podman network exists -- {network}
+status=$?
+case $status in
+0) podman network rm --force -- {network} || exit ;;
+1) ;;
+*) exit $status ;;
+esac
+"#;
+
 /// What [`build_up_and_mark`] runs, as `sh -c <this> podman-compose
-/// <args>` with the project's name, the two labels' keys and the marker network's name each in the place of its `{...}`. It
-/// reads the marker as one line of its stdin, runs the `up` it was handed
-/// with no input, and installs the marker network where the `up`
+/// <args>` with the project's name, the two labels' keys, the marker
+/// network's name and [`REMOVE_MARKER`] each in the place of its `{...}`.
+/// It reads the marker as one line of its stdin, runs the `up` it was
+/// handed with no input, and installs the marker network where the `up`
 /// succeeded. A failed `up` ends it with that `up`'s status.
+///
+/// The install removes a marker network that is there and then makes it:
+/// `podman network create` refuses a name that is taken, and has no flag
+/// that puts new labels on the network of that name.
 const UP_AND_MARK: &str = r#"IFS= read -r marker || exit 1
 "$0" "$@" </dev/null || exit
-exec podman network create --replace --label {project_label}={project} --label "{hash_label}=$marker" -- {network}"#;
+{remove}exec podman network create --label {project_label}={project} --label "{hash_label}=$marker" -- {network}"#;
 
 /// Build the command of an up that installs the marker: the `up` of
-/// [`build_up`], then `podman network create --replace --label ...
-/// lusid-compose-marker-<project>`, as [`UP_AND_MARK`] has it.
+/// [`build_up`], then the removal of a marker network that is there and
+/// `podman network create --label ... lusid-compose-marker-<project>`, as
+/// [`UP_AND_MARK`] has it.
 ///
 /// The marker is not a word of this command, since a command that fails is
 /// named whole in the run's error, which is on the stream: the command
@@ -638,6 +666,7 @@ fn build_up_and_mark(
 ) -> Command {
     debug_assert!(is_valid_project_name(project), "project not pre-validated");
     let script = UP_AND_MARK
+        .replace("{remove}", REMOVE_MARKER)
         .replace("{project_label}", COMPOSE_PROJECT_LABEL)
         .replace("{hash_label}", COMPOSE_CONFIG_HASH_LABEL)
         .replace("{network}", &marker_network_name(project))
@@ -649,21 +678,20 @@ fn build_up_and_mark(
     cmd
 }
 
-/// Build the marker-uninstall command: `podman network rm --force --ignore
-/// lusid-compose-marker-<project>`. `--ignore` makes a missing marker a
-/// no-op, which is what we want during a normal teardown.
+/// Build the marker-uninstall command: [`REMOVE_MARKER`] for
+/// `lusid-compose-marker-<project>`, as one `sh -c` script. A marker that
+/// is not there is no failure, which is what a teardown wants. `project`
+/// is pre-validated as [`build_down`] says, so it is interpolated as it is.
 fn build_marker_uninstall(project: &str) -> Command {
-    let mut cmd = Command::new("podman");
-    cmd.arg("network").arg("rm").arg("--force").arg("--ignore");
-    cmd.arg("--").arg(marker_network_name(project));
-    cmd
+    debug_assert!(is_valid_project_name(project), "project not pre-validated");
+    Command::new_sh(&REMOVE_MARKER.replace("{network}", &marker_network_name(project)))
 }
 
 /// Mirror of the project-name regex enforced at parse-time. Kept here as a
-/// debug-only assertion guard for [`build_down`] (where the value is
-/// interpolated into a shell script) so a future bypass at the parser layer
-/// trips loudly in tests instead of silently shipping a shell-injection
-/// hole.
+/// debug-only assertion guard for each command that interpolates the value
+/// into a shell script, as [`build_down`] does, so a future bypass at the
+/// parser layer trips loudly in tests instead of silently shipping a
+/// shell-injection hole.
 fn is_valid_project_name(project: &str) -> bool {
     let bytes = project.as_bytes();
     if bytes.is_empty() || bytes.len() > 63 {
@@ -911,8 +939,9 @@ mod tests {
         assert!(
             marked.ends_with(
                 "the worker ran the command in the directory `.`: where that succeeds, the step \
-                 after it failed, the `sudo podman network create` of the marker network \
-                 `lusid-compose-marker-app`"
+                 after it failed, the install of the marker network `lusid-compose-marker-app`, \
+                 which is a `sudo podman network rm` of one that is there and then a `sudo podman \
+                 network create`"
             ),
             "{marked}"
         );
@@ -1045,7 +1074,14 @@ mod tests {
         );
         let s = cmd.to_string();
         assert!(s.starts_with("sh -c 'IFS= read -r marker"), "got: {s}");
-        assert!(s.contains("--replace"), "got: {s}");
+        assert!(
+            s.contains(
+                "podman network exists -- lusid-compose-marker-app\nstatus=$?\ncase $status in\n\
+                 0) podman network rm --force -- lusid-compose-marker-app || exit ;;\n1) ;;\n\
+                 *) exit $status ;;\nesac\nexec podman network create --label "
+            ),
+            "got: {s}"
+        );
         assert!(s.contains("lusid.compose_project=app"), "got: {s}");
         assert!(
             s.contains("\"lusid.compose_config_hash=$marker\""),
@@ -1140,13 +1176,49 @@ mod tests {
         );
     }
 
+    /// What the marker uninstall of the project `app` prints and exits
+    /// with, where `podman network exists` exits with `exists` and
+    /// `podman network rm` with `rm`. `podman` is a function of the shell
+    /// here, which prints each command it is asked for.
+    fn marker_uninstall_with(exists: u8, rm: u8) -> (String, Option<i32>) {
+        let script = REMOVE_MARKER.replace("{network}", &marker_network_name("app"));
+        let podman = format!(
+            "podman() {{ echo \"$*\"; case \"$2\" in exists) return {exists} ;; rm) return {rm} ;; esac; }}\n"
+        );
+        let output = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(podman + &script)
+            .output()
+            .expect("run the script");
+        (
+            String::from_utf8(output.stdout).expect("the script's output"),
+            output.status.code(),
+        )
+    }
+
+    const ASKED: &str = "network exists -- lusid-compose-marker-app\n";
+    const REMOVED: &str = "network rm --force -- lusid-compose-marker-app\n";
+
+    /// `podman network rm` takes no flag that passes over a network that
+    /// is not there, so the script asks whether it is first.
     #[test]
-    fn marker_uninstall_uses_ignore() {
-        let cmd = build_marker_uninstall("app");
-        let s = cmd.to_string();
-        assert!(s.contains("--force"), "got: {s}");
-        assert!(s.contains("--ignore"), "got: {s}");
-        assert!(s.ends_with(" -- lusid-compose-marker-app"), "got: {s}");
+    fn marker_uninstall_removes_the_marker_network_only_where_it_is_there() {
+        assert_eq!(
+            marker_uninstall_with(0, 0),
+            (format!("{ASKED}{REMOVED}"), Some(0))
+        );
+        assert_eq!(marker_uninstall_with(1, 0), (ASKED.to_owned(), Some(0)));
+    }
+
+    /// An exit of 125 is a podman that could not look, and a remove that
+    /// fails leaves the marker there: each is the operation's failure.
+    #[test]
+    fn marker_uninstall_fails_where_podman_cannot_say_or_cannot_remove() {
+        assert_eq!(marker_uninstall_with(125, 0), (ASKED.to_owned(), Some(125)));
+        assert_eq!(
+            marker_uninstall_with(0, 2),
+            (format!("{ASKED}{REMOVED}"), Some(2))
+        );
     }
 
     #[test]

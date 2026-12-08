@@ -603,6 +603,12 @@ Lusid invokes `podman-compose -p <project> -f <files...> up -d` to bring the pro
 
 **Drift detection**: lusid creates a small marker network named `lusid-compose-marker-<project>` alongside the project, carrying a `lusid.compose_config_hash=<sha256>` label computed from the project name, the byte contents of every compose file (in declared order), the byte contents of the env file (if any), the `sudo` flag, and a `v1` wire-version prefix. Editing any of those inputs changes the hash and triggers a `down`-then-`up` cycle on the next apply. The hash is bytes-exact: whitespace-only edits to a compose file also count as drift. The marker network name `lusid-compose-marker-<project>` is reserved; do not declare a compose network under that name.
 
+**The marker's commands**: each is one the machine's podman takes, with no flag but those its `--help` lists on podman 5.4.2.
+
+- The install runs once `podman-compose up -d` has succeeded: `podman network exists`, a `podman network rm --force` of a marker network that is there, then `podman network create --label ... --label ...`. So a marker network the install meets, as one another run made since the probe, ends with the new label. `podman network create` refuses a name that is taken, and has no flag that puts new labels on the network of that name.
+- The removal, before a `down`, is the first two of those: podman's manual gives `podman network rm` no flag that passes over a network that is not there, so lusid asks first, and a marker that is not there is no failure.
+- Under `sudo: true` each runs as root, through `sudo -n`.
+
 **What a run writes of the files**: the label stays on the machine. It has no key, so whoever holds it and the compose files can hash each guess at a short secret in the env file and compare.
 
 - A run works the hash out from the files, compares it with the label on the machine, and writes only whether the two are the same. Its stream, its record, a change set and a result of an MCP tool hold nothing of the label.

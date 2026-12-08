@@ -139,6 +139,10 @@ const OTHER_ENV_FILE: &str = "PIN=9310\n";
 /// file.
 const MARKER: &str = "cdb4faa6777ad3ca3ae64cdd0c9b7d087802826d80646427a49d4128d672bdf7";
 
+/// The marker of the project with [`OTHER_ENV_FILE`], worked out as
+/// [`MARKER`] is.
+const OTHER_MARKER: &str = "c40d9136584f9296140cafa80981abc5e3e85f2a438a392a62abb2c398d6f28d";
+
 /// A `podman` on a machine whose project `app` is up, and was brought up
 /// from [`ENV_FILE`]: the marker network is there and holds [`MARKER`].
 fn project_is_up() -> String {
@@ -354,6 +358,248 @@ fn an_up_of_a_compose_project_that_fails_installs_no_marker() {
     assert!(!created.exists(), "{run}");
 }
 
+/// A `podman` that keeps networks as podman 5.4.2 does, each a file of
+/// its labels in the directory `networks`, and takes of `network create`,
+/// `network rm` and `network exists` no flag but those their `--help`
+/// lists on Debian 13's podman 5.4.2. Any other flag is refused in
+/// podman's words, as is a create of a network that is there, and an `rm`
+/// of one that is not unless it is forced, which is how 5.4.2 was seen to
+/// answer. It brings no container up: `ps` and `network ls` list nothing.
+fn podman_that_keeps_networks(networks: &std::path::Path) -> String {
+    format!(
+        r#"#!/bin/sh
+networks='{}'
+mkdir -p "$networks"
+refuse() {{ echo "Error: unknown flag: $1" >&2; exit 125; }}
+command="$1 $2"
+[ $# -ge 2 ] && shift 2
+case "$command" in
+  "network exists")
+    [ "$1" = -- ] && shift
+    case "$1" in -*) refuse "$1" ;; esac
+    [ -e "$networks/$1" ]; exit ;;
+  "network inspect")
+    [ -e "$networks/$1" ] || {{ echo "Error: network $1: network not found" >&2; exit 125; }}
+    printf '[{{"name":"%s","labels":{{%s}}}}]\n' "$1" "$(sed 's/\([^=]*\)=\(.*\)/"\1":"\2"/' "$networks/$1" | paste -sd, -)"
+    exit 0 ;;
+  "network create")
+    labels=
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --) shift; break ;;
+        --disable-dns|--ignore|--internal|--ipv6) shift ;;
+        --dns|-d|--driver|--gateway|--interface-name|--ip-range|--ipam-driver|-o|--opt|--route|--subnet) shift 2 ;;
+        --label) labels="$labels$2
+"; shift 2 ;;
+        -*) refuse "$1" ;;
+        *) break ;;
+      esac
+    done
+    [ -e "$networks/$1" ] && {{ echo "Error: network name $1 already used: network already exists" >&2; exit 125; }}
+    printf '%s' "$labels" > "$networks/$1"
+    echo "$1"; exit 0 ;;
+  "network rm")
+    force=
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --) shift; break ;;
+        -f|--force) force=1; shift ;;
+        -t|--time) shift 2 ;;
+        -*) refuse "$1" ;;
+        *) break ;;
+      esac
+    done
+    [ -e "$networks/$1" ] || {{
+      [ -n "$force" ] && exit 0
+      echo "Error: unable to find network with name or ID $1: network not found" >&2; exit 1
+    }}
+    rm "$networks/$1"
+    echo "$1"; exit 0 ;;
+  "ps -a"|"network ls") exit 0 ;;
+esac
+echo "Error: not a command of this stub: $command $*" >&2
+exit 125
+"#,
+        networks.display()
+    )
+}
+
+/// The labels of the marker network of the project `app`, as the stub of
+/// [`podman_that_keeps_networks`] keeps them: a line each.
+fn marker_network(networks: &std::path::Path) -> String {
+    fs::read_to_string(networks.join("lusid-compose-marker-app"))
+        .expect("the marker network is there")
+}
+
+/// podman 5.4.2 takes no `--replace` on `network create`, and a create
+/// it refuses leaves the project with no marker, so every run brings the
+/// project up again. The later preview reads the marker the apply left.
+#[test]
+fn the_marker_install_passes_podman_network_create_no_flag_that_podman_5_4_2_does_not_list() {
+    let scratch = project_with(ENV_FILE);
+    let networks = scratch.dir.path().join("networks");
+    let podman = podman_that_keeps_networks(&networks);
+    let programs = [
+        ("podman", podman.as_str()),
+        ("podman-compose", "#!/bin/sh\nexit 0\n"),
+    ];
+
+    let run = run_worker_with_programs(
+        scratch.dir.path(),
+        PROJECT_WITH_AN_ENV_FILE,
+        &["--yes"],
+        &programs,
+    );
+
+    assert_eq!(run.code, Some(0), "{run}");
+    assert_eq!(
+        marker_network(&networks),
+        format!("lusid.compose_project=app\nlusid.compose_config_hash={MARKER}\n"),
+        "{run}"
+    );
+    let again = run_worker_with_programs(
+        scratch.dir.path(),
+        PROJECT_WITH_AN_ENV_FILE,
+        &["--preview"],
+        &programs,
+    );
+    assert_eq!(
+        answer(change_set(&again), "podman-compose@user:app")["answer"],
+        json!({"NoChange": {}}),
+        "{again}"
+    );
+}
+
+/// A marker network that came to be after the probe, as one another run
+/// made, is in the install's way: `network create` refuses a name that is
+/// taken. The install leaves the marker of the files it brought up.
+#[test]
+fn a_marker_install_that_meets_a_marker_network_leaves_the_new_marker() {
+    let scratch = project_with(ENV_FILE);
+    let networks = scratch.dir.path().join("networks");
+    fs::create_dir(&networks).expect("create the networks' directory");
+    let podman_compose = format!(
+        "#!/bin/sh\nprintf 'lusid.compose_config_hash=stale\\n' > '{}'\n",
+        networks.join("lusid-compose-marker-app").display()
+    );
+
+    let run = run_worker_with_programs(
+        scratch.dir.path(),
+        PROJECT_WITH_AN_ENV_FILE,
+        &["--yes"],
+        &[
+            ("podman", &podman_that_keeps_networks(&networks)),
+            ("podman-compose", &podman_compose),
+        ],
+    );
+
+    assert_eq!(run.code, Some(0), "{run}");
+    assert_eq!(
+        marker_network(&networks),
+        format!("lusid.compose_project=app\nlusid.compose_config_hash={MARKER}\n"),
+        "{run}"
+    );
+}
+
+/// podman 5.4.2 takes no `--ignore` on `network rm`. A project whose env
+/// file changed is brought down and up again: the old marker is removed
+/// first, and the new one installed last.
+#[test]
+fn a_recreate_passes_podman_network_rm_no_flag_that_podman_5_4_2_does_not_list() {
+    let scratch = project_with(OTHER_ENV_FILE);
+    let networks = scratch.dir.path().join("networks");
+    fs::create_dir(&networks).expect("create the networks' directory");
+    fs::write(
+        networks.join("lusid-compose-marker-app"),
+        format!("lusid.compose_project=app\nlusid.compose_config_hash={MARKER}\n"),
+    )
+    .expect("write the marker network of the first env file");
+
+    let run = run_worker_with_programs(
+        scratch.dir.path(),
+        PROJECT_WITH_AN_ENV_FILE,
+        &["--yes"],
+        &[
+            ("podman", &podman_that_keeps_networks(&networks)),
+            ("podman-compose", "#!/bin/sh\nexit 0\n"),
+        ],
+    );
+
+    assert_eq!(run.code, Some(0), "{run}");
+    assert_eq!(
+        marker_network(&networks),
+        format!("lusid.compose_project=app\nlusid.compose_config_hash={OTHER_MARKER}\n"),
+        "{run}"
+    );
+}
+
+/// [`PROJECT_WITH_AN_ENV_FILE`] under root's podman.
+const PROJECT_UNDER_SUDO: &str = r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/podman-compose"
+    id: "app"
+    params:
+      state: "present"
+      project: "app"
+      files: ["./compose.yaml"]
+      env_file: "./app.env"
+      sudo: true
+"#;
+
+/// The marker of [`PROJECT_UNDER_SUDO`] with [`ENV_FILE`], worked out
+/// apart from lusid as [`MARKER`] is, with a byte of 1 for `sudo`.
+const MARKER_UNDER_SUDO: &str = "e9af3adec4a09b47a33be68b99d3f34ca6de1f4afb448c2c747c3c63f3c060c6";
+
+/// A `sudo` that grants as `sudo -n` does where no password is asked: it
+/// takes `-n` and nothing else, writes the command it was asked for as a
+/// line of the file `log`, and runs it with its own stdin.
+fn sudo_that_grants(log: &std::path::Path) -> String {
+    format!(
+        r#"#!/bin/sh
+[ "$1" = -n ] || {{ echo "sudo: not -n: $*" >&2; exit 1; }}
+shift
+echo "$*" >> '{}'
+exec "$@"
+"#,
+        log.display()
+    )
+}
+
+/// The marker is a word of no command the worker starts, so under
+/// `sudo: true` it reaches the script through `sudo`, on its stdin.
+#[test]
+fn an_up_and_mark_under_sudo_hands_the_script_the_marker_on_its_stdin() {
+    let scratch = project_with(ENV_FILE);
+    let networks = scratch.dir.path().join("networks");
+    let asked = scratch.dir.path().join("sudo.log");
+
+    let run = run_worker_with_programs(
+        scratch.dir.path(),
+        PROJECT_UNDER_SUDO,
+        &["--yes"],
+        &[
+            ("sudo", &sudo_that_grants(&asked)),
+            ("podman", &podman_that_keeps_networks(&networks)),
+            ("podman-compose", "#!/bin/sh\nexit 0\n"),
+        ],
+    );
+
+    assert_eq!(run.code, Some(0), "{run}");
+    let asked = fs::read_to_string(&asked).expect("sudo was asked");
+    assert!(asked.contains("sh -c IFS= read -r marker"), "{asked}");
+    assert_eq!(
+        marker_network(&networks),
+        format!("lusid.compose_project=app\nlusid.compose_config_hash={MARKER_UNDER_SUDO}\n"),
+        "{run}"
+    );
+    for digits in [MARKER_UNDER_SUDO, &MARKER_UNDER_SUDO[..16]] {
+        assert!(!run.stdout.contains(digits), "the stream: {run}");
+        assert!(!run.stderr.contains(digits), "the worker's log: {run}");
+    }
+}
+
 /// A password an env file holds, long enough that no other line of a run
 /// holds it by chance.
 const PASSWORD: &str = "Wq7-compose-Zx3";
@@ -466,8 +712,9 @@ fn an_up_that_fails_holds_no_value_of_the_env_file_and_says_that_its_output_is_w
              failed, run `podman-compose -p app -f compose.yaml --env-file app.env up -d` on \
              the machine, with the project's files: each path of the project is from its root, \
              and the worker ran the command in the directory `.`: where that succeeds, the \
-             step after it failed, the `podman network create` of the marker network \
-             `lusid-compose-marker-app`"
+             step after it failed, the install of the marker network \
+             `lusid-compose-marker-app`, which is a `podman network rm` of one that is there \
+             and then a `podman network create`"
         ),
         "{message}"
     );
