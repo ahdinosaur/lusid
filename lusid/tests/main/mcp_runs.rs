@@ -520,9 +520,9 @@ fn no_result_of_the_events_tool_holds_a_staged_secret_that_an_operation_printed_
         }
     }
     // A result says that the operation printed, and how much, as the
-    // stream holds it: two chunks, of 10 and 28 bytes. The first line
-    // end falls inside the secret of two lines, whose start is held back
-    // from the first chunk and opens the second.
+    // stream holds it: one chunk of 38 bytes. The first line end falls
+    // inside the secret of two lines, so the start of that line waits
+    // with the secret's start, and the line is one chunk.
     let entries = entries(&results);
     let output: Vec<&&Value> = entries
         .iter()
@@ -531,7 +531,7 @@ fn no_result_of_the_events_tool_holds_a_staged_secret_that_an_operation_printed_
     assert_eq!(output.len(), 1, "one operation printed: {output:?}");
     assert_eq!(
         output[0]["stdout"],
-        json!({ "chunks": 2, "bytes": 38, "cut": false, "left_out": null })
+        json!({ "chunks": 1, "bytes": 38, "cut": false, "left_out": null })
     );
     assert_eq!(
         output[0]["stderr"],

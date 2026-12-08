@@ -7,8 +7,8 @@
 //! - At most [`OutputBound::chunk`] bytes are read into a chunk. A line
 //!   with no end within that is cut there, so the worker holds a bounded
 //!   part of it. A chunk can be longer: it opens with what the cut before
-//!   it held back, and what is no UTF-8 is written as U+FFFD, three
-//!   bytes for as little as one.
+//!   it held back and with a line that waited for its end, and what is no
+//!   UTF-8 is written as U+FFFD, three bytes for as little as one.
 //! - The first chunks are written as they come, while what they count is
 //!   within [`OutputBound::head`].
 //! - Past that the stream says [`Written::Cut`], once, and takes no chunk
@@ -92,13 +92,19 @@ pub(crate) enum Written {
 ///
 /// Each chunk is redacted as text: a byte that is no UTF-8 is written as
 /// U+FFFD. No cut hides a secret: at each one, a line end as a cut by
-/// length, the chunk holds back what may be the start of a secret, see
-/// [`cut`]. A chunk that ends at a line end ends with no start of a
-/// secret that has no line end in it. So a line is held back only while
-/// it may be the start of a secret of two lines or more: until the next
-/// line end, the next cut by length or the output's end. It is
-/// then written as a chunk of its own, so no chunk holds a line end but
-/// as its last byte.
+/// length, the reader holds back what may be the start of a secret, see
+/// [`cut`]. A secret with no line end in it holds nothing back at a line
+/// end. So only the last bytes of a line that may be the start of a
+/// secret of two lines or more are held back.
+///
+/// A line is one chunk all the same. The start of such a line waits with
+/// its end, redacted, and both are written together: at the first line
+/// end or cut by length that lets any of what was held back through, or
+/// at the output's end. So a chunk holds a line end only as its last byte, and a
+/// chunk with none is written only at a cut by length or at the output's
+/// end. A line that waits is cut by length too, once it is as long as
+/// [`OutputBound::chunk`]: where every line end is within a secret, the
+/// output redacted is one line with no end.
 ///
 /// The pipe is read to its end whatever the bound, so the command never
 /// waits on a pipe nobody reads.
@@ -118,25 +124,48 @@ where
     // How many bytes `buf` opens with that are within a secret already,
     // of what the cut before held back.
     let mut within = 0;
+    // The start of a line that waits for its end, redacted: what a cut at
+    // a line end let through of a line whose last bytes it held back. It
+    // is never read by the redactor again.
+    let mut line: Vec<u8> = Vec::new();
     loop {
         let end = read_chunk(&mut reader, &mut buf, bound.chunk)
             .await
             .map_err(ApplyError::ReadOperationStdio)?;
-        let chunk = match end {
-            ChunkEnd::Output if buf.is_empty() => break,
-            ChunkEnd::Output => {
-                let chunk = redactor.redact_the_rest(&String::from_utf8_lossy(&buf), within);
-                buf.clear();
-                chunk.into_bytes()
-            }
-            ChunkEnd::Line | ChunkEnd::Length => cut(&mut buf, &mut within, redactor),
+        let through = if end == ChunkEnd::Output {
+            redactor
+                .redact_the_rest(&String::from_utf8_lossy(&buf), within)
+                .into_bytes()
+        } else {
+            cut(&mut buf, &mut within, redactor)
         };
-        // What was held back at a line end is written with what came
-        // after it, so it is cut at its line ends again.
-        for chunk in chunk.split_inclusive(|&byte| byte == b'\r' || byte == b'\n') {
+        line.extend_from_slice(&through);
+        // The lines that are whole are written at every cut. The line
+        // after them waits for its end. It is written without one at the
+        // output's end, at a cut by length that let some of it through,
+        // and once it is as long as a chunk may be read.
+        let whole = line.iter().rposition(is_line_end).map_or(0, |at| at + 1);
+        let waits_on = match end {
+            ChunkEnd::Output => false,
+            ChunkEnd::Length if !through.is_empty() => false,
+            ChunkEnd::Line | ChunkEnd::Length => line.len() - whole < bound.chunk,
+        };
+        let ready = if waits_on { whole } else { line.len() };
+        let waits = line.split_off(ready);
+        for chunk in line.split_inclusive(is_line_end) {
             if let Some(written) = kept.take(chunk.to_vec()) {
                 write(vec![written]).await?;
             }
+        }
+        line = waits;
+        debug_assert!(
+            line.len() < bound.chunk && !line.iter().any(is_line_end),
+            "{} bytes of a line wait, under a bound of {}",
+            line.len(),
+            bound.chunk
+        );
+        if end == ChunkEnd::Output {
+            break;
         }
     }
     let end = kept.end();
@@ -144,6 +173,11 @@ where
         write(end).await?;
     }
     Ok(())
+}
+
+/// Whether `byte` ends a line of an output: a `\r` or a `\n`.
+fn is_line_end(byte: &u8) -> bool {
+    matches!(byte, b'\r' | b'\n')
 }
 
 /// Where a read of one chunk ended.
@@ -174,7 +208,7 @@ where
             return Ok(ChunkEnd::Output);
         }
         let available = &available[..available.len().min(room)];
-        match available.iter().position(|&b| b == b'\r' || b == b'\n') {
+        match available.iter().position(is_line_end) {
             None => {
                 let n = available.len();
                 buf.extend_from_slice(available);
@@ -592,6 +626,234 @@ mod tests {
                 chunk("first-half\n")
             ]
         );
+    }
+
+    /// A JSON credential starts with `{` and a line end, so every line
+    /// that ends in `{` may be its start. The line waits whole for the
+    /// bytes that say which it was, and is one chunk either way.
+    #[tokio::test]
+    async fn a_line_whose_end_may_start_a_secret_of_two_lines_is_one_chunk() {
+        let redactor = redactor_of(&["{\n\"k\": 1\n}"]);
+
+        let none = written(b"fn main() {\n    body\n}\n", &redactor, OUTPUT_BOUND).await;
+        assert_eq!(
+            none,
+            vec![chunk("fn main() {\n"), chunk("    body\n"), chunk("}\n")]
+        );
+
+        let came = written(b"key = {\n\"k\": 1\n}\nend\n", &redactor, OUTPUT_BOUND).await;
+        assert_eq!(came, vec![chunk("key = <redacted>\n"), chunk("end\n")]);
+    }
+
+    /// Each part with how many chunks the stream holds before it is
+    /// read. The line that ends in `{` is written with the line after it,
+    /// and no part of it before.
+    #[tokio::test]
+    async fn a_line_that_waits_for_its_end_is_written_with_the_next_line() {
+        let redactor = redactor_of(&["{\n\"k\": 1\n}"]);
+        let parts: &[(&[u8], usize)] = &[
+            (b"start\n", 0),
+            (b"fn main() {\n", 1),
+            (b"    body\n", 1),
+            (b"}", 3),
+        ];
+        let seen = std::cell::Cell::new(0);
+        let mut all = Vec::new();
+        let reader = InParts {
+            parts: parts.iter(),
+            seen: &seen,
+        };
+        read_output(reader, &redactor, OUTPUT_BOUND, async |written| {
+            seen.set(seen.get() + written.len());
+            all.extend(written);
+            Ok(())
+        })
+        .await
+        .expect("read the output");
+        assert_eq!(
+            all,
+            vec![
+                chunk("start\n"),
+                chunk("fn main() {\n"),
+                chunk("    body\n"),
+                chunk("}"),
+            ]
+        );
+    }
+
+    /// Each line ends inside the secret `a\na`, so the output redacted
+    /// whole is one line with no end: `x <redacted> x <redacted> ...`.
+    /// The line that waits is cut by length as any other, so what the
+    /// worker holds of it stays under a chunk's bound.
+    #[tokio::test]
+    async fn a_line_that_waits_for_an_end_that_never_comes_is_cut_by_length() {
+        let redactor = redactor_of(&["a\na"]);
+        let input = format!("x a\n{}", "a x a\n".repeat(50));
+        let bound = OutputBound {
+            chunk: 16,
+            ..OUTPUT_BOUND
+        };
+        let all = written(input.as_bytes(), &redactor, bound).await;
+
+        let chunks = chunks_of(all);
+        let (last, cut_by_length) = chunks.split_last().expect("a chunk");
+        assert!(cut_by_length.len() > 1, "{cut_by_length:?}");
+        for chunk in cut_by_length {
+            // The bound, and under it what one cut adds: a held-back part
+            // and a line, redacted.
+            assert!((16..32).contains(&chunk.len()), "{} bytes", chunk.len());
+        }
+        assert!(last.len() < 32, "{} bytes", last.len());
+        let text = String::from_utf8(chunks.concat()).expect("text");
+        assert_eq!(text, format!("x {}a\n", "<redacted> x ".repeat(50)));
+    }
+
+    /// A secret longer than a chunk may be read: the cut by length falls
+    /// inside it and lets nothing through, so the line that waits goes on
+    /// waiting, where the secret did follow and where it did not.
+    #[tokio::test]
+    async fn a_line_that_waits_is_not_written_by_a_cut_by_length_that_lets_nothing_through() {
+        let secret = format!("{{\n{}", "S".repeat(40));
+        let redactor = redactor_of(&[&secret]);
+        let bound = OutputBound {
+            chunk: 16,
+            ..OUTPUT_BOUND
+        };
+
+        let came = written(format!("key = {secret}\n").as_bytes(), &redactor, bound).await;
+        assert_eq!(came, vec![chunk("key = <redacted>\n")]);
+
+        let none = format!("key = {{\n{}T\n", "S".repeat(30));
+        let none = written(none.as_bytes(), &redactor, bound).await;
+        assert_eq!(
+            none,
+            vec![
+                chunk("key = {\n"),
+                chunk("SSSSSSSSSSSSSSSSSSSSSSSSSSSSSST\n")
+            ]
+        );
+    }
+
+    /// The chunks of an output within the bound.
+    fn chunks_of(all: Vec<Written>) -> Vec<Vec<u8>> {
+        all.into_iter()
+            .map(|written| match written {
+                Written::Chunk(chunk) => chunk,
+                other => panic!("{other:?} in an output within the bound"),
+            })
+            .collect()
+    }
+
+    /// Numbers that look random and are the same in every run, so a red
+    /// run is red again.
+    struct Xorshift(u64);
+
+    impl Xorshift {
+        /// A number under `n`.
+        fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % n as u64) as usize
+        }
+
+        /// Up to `most` bytes of an alphabet in which secrets are found
+        /// often, and overlap, hold one another and lie across line ends.
+        fn text(&mut self, most: usize) -> String {
+            let len = self.below(most + 1);
+            (0..len)
+                .map(|_| ['x', 'y', '\n', '\r'][self.below(4)])
+                .collect()
+        }
+    }
+
+    /// An output a part to a read, whatever was written of the parts
+    /// before.
+    struct Parts<'a>(std::vec::IntoIter<&'a [u8]>);
+
+    impl AsyncRead for Parts<'_> {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            if let Some(part) = self.0.next() {
+                buf.put_slice(part);
+            }
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// `text` with each run of placeholders as one. Two secrets side by
+    /// side are one placeholder in a text redacted whole, and two where a
+    /// cut fell between them.
+    fn placeholders_as_one(mut text: String) -> String {
+        while text.contains("<redacted><redacted>") {
+            text = text.replace("<redacted><redacted>", "<redacted>");
+        }
+        text
+    }
+
+    /// 20,000 outputs of up to 48 bytes, each with one to four secrets of
+    /// up to 6 bytes, handed to the reader in parts of 1 to 7 bytes. Half
+    /// are read under a chunk's bound of 1 to 7 bytes, so cuts by length
+    /// fall everywhere, and half under one no line reaches. There every
+    /// chunk but the last ends at a line end. The reader reads on across
+    /// the parts, so they are to change nothing.
+    #[tokio::test]
+    async fn random_outputs_read_in_parts_are_redacted_whole_and_cut_at_their_line_ends() {
+        let mut random = Xorshift(0x9E37_79B9_7F4A_7C15);
+        for case in 0..20_000 {
+            let secrets: Vec<String> = (0..1 + random.below(4)).map(|_| random.text(6)).collect();
+            let secrets: Vec<&str> = secrets.iter().map(String::as_str).collect();
+            let redactor = redactor_of(&secrets);
+            let output = random.text(48);
+            let no_cut_by_length = case % 2 == 0;
+            let bound = OutputBound {
+                chunk: if no_cut_by_length {
+                    1024
+                } else {
+                    1 + random.below(7)
+                },
+                ..OUTPUT_BOUND
+            };
+
+            let mut rest = output.as_bytes();
+            let mut parts: Vec<&[u8]> = Vec::new();
+            while !rest.is_empty() {
+                let (part, after) = rest.split_at((1 + random.below(7)).min(rest.len()));
+                parts.push(part);
+                rest = after;
+            }
+            let mut all = Vec::new();
+            read_output(
+                Parts(parts.into_iter()),
+                &redactor,
+                bound,
+                async |written| {
+                    all.extend(written);
+                    Ok(())
+                },
+            )
+            .await
+            .expect("read the output");
+            let chunks = chunks_of(all);
+            let told = || format!("case {case}: {output:?} with {secrets:?} gave {chunks:?}");
+
+            for (n, chunk) in chunks.iter().enumerate() {
+                let (last, before) = chunk.split_last().expect("no empty chunk");
+                assert!(!before.iter().any(is_line_end), "{}", told());
+                if no_cut_by_length && n + 1 < chunks.len() {
+                    assert!(is_line_end(last), "{}", told());
+                }
+            }
+            assert_eq!(
+                placeholders_as_one(String::from_utf8(chunks.concat()).expect("text")),
+                placeholders_as_one(redactor.redact(&output)),
+                "{}",
+                told()
+            );
+        }
     }
 
     #[tokio::test]

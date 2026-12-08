@@ -352,7 +352,9 @@ pub enum AppUpdate {
     },
     /// One chunk of stdout bytes from the operation. A chunk ends at a
     /// `\r` or a `\n`, whichever comes first, or where a line has neither
-    /// within the most bytes the worker reads into one chunk. The
+    /// within the most bytes the worker reads into one chunk. So a chunk
+    /// holds a line end only as its last byte, and a line is one chunk
+    /// unless it is cut by length. The
     /// terminator is retained so the consumer can render bare-`\r`
     /// progress redraws in place. Carries raw bytes so ANSI escape
     /// sequences survive the wire and the consumer can render them via a
