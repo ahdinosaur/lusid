@@ -73,10 +73,7 @@ fn a_podman_probe_that_could_not_look_fails_and_gives_no_state() {
     let run = preview(CONTAINER_ABSENT, COULD_NOT_LOOK);
 
     assert_probe_failed(&run, "podman@user:redis");
-    let message =
-        run.events.last().expect("a final event")["RunEnded"]["Failed"]["error"]["message"]
-            .as_str()
-            .expect("the error's message");
+    let message = failure_message(&run);
     assert!(
         message.contains("the storage cannot be read"),
         "the error holds what podman said: {run}"
@@ -702,10 +699,7 @@ fn an_up_that_fails_holds_no_value_of_the_env_file_and_says_that_its_output_is_w
 
     assert_eq!(run.code, Some(1), "{run}");
     assert_holds_no_password(&run);
-    let message =
-        run.events.last().expect("a final event")["RunEnded"]["Failed"]["error"]["message"]
-            .as_str()
-            .expect("the error's message");
+    let message = failure_message(&run);
     assert!(
         message.contains(
             "what the command printed is withheld from the run's stream, so to read why it \
@@ -727,27 +721,7 @@ fn an_up_that_fails_holds_no_value_of_the_env_file_and_says_that_its_output_is_w
 #[test]
 fn the_stream_holds_nothing_of_what_a_handler_s_podman_compose_prints_however_much() {
     let scratch = project_with(&format!("DB_PASSWORD={PASSWORD}\n"));
-    let target = scratch.dir.path().join("made");
-    let plan = format!(
-        r#"name: "scratch"
-version: "0.1.0"
-
-setup: (params, system) =>
-  - module: "@resource/directory"
-    id: "directory"
-    params:
-      state: "present"
-      path: "{}"
-    on_change:
-      - module: "@operation/podman-compose"
-        params:
-          action: "pull"
-          project: "app"
-          files: ["./compose.yaml"]
-          env_file: "./app.env"
-"#,
-        target.display()
-    );
+    let plan = handler_plan(&scratch.dir.path().join("made"), "pull");
     let podman_compose = format!(
         "{}head -c 300000 /dev/zero | tr '\\0' x\nhead -c 300000 /dev/zero | tr '\\0' x >&2\n",
         podman_compose_that_prints_its_env_file(0).replace("exit 0\n", "")
@@ -762,6 +736,146 @@ setup: (params, system) =>
             &[("podman-compose", &podman_compose)],
         )
     });
+
+    assert_eq!(run.code, Some(0), "{run}");
+    assert_holds_no_password(&run);
+    assert_eq!(printed_on_the_stream(&run), "", "{run}");
+    assert_eq!(
+        run.events_named("OperationApplyOutputWithheld").len(),
+        1,
+        "{run}"
+    );
+}
+
+/// A plan that makes a directory and, as it changes, runs the handler
+/// `podman-compose <action>` over the project of [`project_with`].
+fn handler_plan(target: &std::path::Path, action: &str) -> String {
+    format!(
+        r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/directory"
+    id: "directory"
+    params:
+      state: "present"
+      path: "{}"
+    on_change:
+      - module: "@operation/podman-compose"
+        params:
+          action: "{action}"
+          project: "app"
+          files: ["./compose.yaml"]
+          env_file: "./app.env"
+"#,
+        target.display()
+    )
+}
+
+/// An apply whose handler is `podman-compose <action>` over a project
+/// whose env file holds [`PASSWORD`], on a machine whose `podman-compose`
+/// prints its env file and exits with 7.
+fn apply_a_handler_that_fails(action: &str) -> Run {
+    let scratch = project_with(&format!("DB_PASSWORD={PASSWORD}\n"));
+    let plan = handler_plan(&scratch.dir.path().join("made"), action);
+    run_worker_with_programs(
+        scratch.dir.path(),
+        &plan,
+        &["--yes"],
+        &[(
+            "podman-compose",
+            &podman_compose_that_prints_its_env_file(7),
+        )],
+    )
+}
+
+/// The message of the error `run` ended with.
+fn failure_message(run: &Run) -> &str {
+    run.events.last().expect("a final event")["RunEnded"]["Failed"]["error"]["message"]
+        .as_str()
+        .expect("the error's message")
+}
+
+/// A handler's up that fails says what an up of a resource says, with no
+/// marker step: it ran `podman-compose` alone.
+#[test]
+fn a_handler_s_up_that_fails_says_that_its_output_is_withheld_and_names_the_command_to_run_by_hand()
+{
+    let run = apply_a_handler_that_fails("up");
+
+    assert_eq!(run.code, Some(1), "{run}");
+    assert_holds_no_password(&run);
+    assert_eq!(printed_on_the_stream(&run), "", "{run}");
+    let message = failure_message(&run);
+    assert!(
+        message.ends_with(
+            "what the command printed is withheld from the run's stream, so to read why it \
+             failed, run `podman-compose -p app -f compose.yaml --env-file app.env up -d` on \
+             the machine, with the project's files: each path of the project is from its root, \
+             and the worker ran the command in the directory `.`"
+        ),
+        "{message}"
+    );
+}
+
+/// A handler's pull that fails says the same, with the pull to run.
+#[test]
+fn a_handler_s_pull_that_fails_says_that_its_output_is_withheld_and_names_the_command_to_run_by_hand()
+ {
+    let run = apply_a_handler_that_fails("pull");
+
+    assert_eq!(run.code, Some(1), "{run}");
+    assert_holds_no_password(&run);
+    assert_eq!(printed_on_the_stream(&run), "", "{run}");
+    let message = failure_message(&run);
+    assert!(
+        message.ends_with(
+            "what the command printed is withheld from the run's stream, so to read why it \
+             failed, run `podman-compose -p app -f compose.yaml --env-file app.env pull` on \
+             the machine, with the project's files: each path of the project is from its root, \
+             and the worker ran the command in the directory `.`"
+        ),
+        "{message}"
+    );
+}
+
+/// A compose project with no env file, wanted up.
+const PROJECT_WITH_NO_ENV_FILE: &str = r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/podman-compose"
+    id: "app"
+    params:
+      state: "present"
+      project: "app"
+      files: ["./compose.yaml"]
+"#;
+
+/// A project with no env file is withheld all the same: `podman-compose`
+/// reads a `.env` in the directory it runs in, which lusid was never told
+/// of. The stub prints that file, on its stdout and its stderr.
+#[test]
+fn the_stream_of_a_project_with_no_env_file_holds_nothing_its_podman_compose_printed() {
+    let scratch = Scratch::where_a_program_runs();
+    let project = scratch.dir.path().join("project");
+    fs::create_dir_all(&project).expect("create the scratch project");
+    fs::write(project.join("compose.yaml"), COMPOSE_FILE).expect("write the compose file");
+    fs::write(project.join(".env"), format!("DB_PASSWORD={PASSWORD}\n")).expect("write the .env");
+    let created = scratch.dir.path().join("created");
+
+    let run = run_worker_with_programs(
+        scratch.dir.path(),
+        PROJECT_WITH_NO_ENV_FILE,
+        &["--yes"],
+        &[
+            ("podman", &podman_that_keeps_its_creates(&created)),
+            (
+                "podman-compose",
+                "#!/bin/sh\ncat .env\ncat .env >&2\nexit 0\n",
+            ),
+        ],
+    );
 
     assert_eq!(run.code, Some(0), "{run}");
     assert_holds_no_password(&run);
