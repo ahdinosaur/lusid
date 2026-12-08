@@ -23,6 +23,7 @@ use lusid_apply_stdio::{
 use lusid_ctx::{Paths, PathsError};
 
 use crate::answers;
+use crate::gone::{Gone, reader_gone};
 use crate::record::{Held, RecordError, records_dir};
 
 /// What the worker reads of the records, in place of running a plan.
@@ -141,6 +142,12 @@ pub enum ReadError {
     /// has gone.
     #[error("failed to write to stdout: {0}")]
     WriteStdout(#[source] io::Error),
+
+    /// A follow that waited for its run's next line ended with nothing
+    /// written, since the watch on its stdout said that its reader had
+    /// gone ([`reader_gone`]). The cause is what a write would have met.
+    #[error("nobody reads this follow's stdout any more, so it ends: {0}")]
+    ReaderGone(#[source] io::Error),
 }
 
 /// Read the records of this machine's runs as `read` says, and write what
@@ -189,7 +196,13 @@ pub async fn read_records(read: Read) -> Result<(), ReadError> {
                     attached = Some(now);
                 }
             };
-            show(&dir, &run, from, follow, attach, &mut stdout).await?
+            // Only a follow waits, so only a follow watches.
+            let gone = if follow {
+                reader_gone(std::io::stdout())
+            } else {
+                Gone::never()
+            };
+            show(&dir, &run, from, follow, attach, gone, &mut stdout).await?
         }
         Read::Cancel { run } => cancel(&dir, &run).await?,
     }
@@ -389,18 +402,21 @@ async fn final_event_at(file: &mut File, whole: u64) -> io::Result<Option<u64>> 
 /// so it is attached before it writes the line of an ask. It is handed the
 /// directory the record is read through, to attach through it.
 ///
-/// Note(cc): a follow whose reader has gone learns of it at its next
-/// write, so it stays until the run writes a line or is over. Trigger: a
-/// run that stands still for long with followers that have gone.
+/// `gone` resolves once whoever reads `out` has gone, and ends a follow
+/// that waits for the run's next line, with [`ReadError::ReaderGone`]: a
+/// run can stand still for as long as a command takes, and a follow with
+/// nothing to write would else stay that long with nobody to read it. It
+/// is looked at only where a follow waits.
 async fn show(
     dir: &Path,
     run: &RunName,
     from: u64,
     follow: bool,
     attach: impl FnMut(&Held),
+    gone: Gone,
     out: &mut (impl AsyncWrite + Unpin),
 ) -> Result<(), ReadError> {
-    show_in(&held_for(dir, run)?, run, from, follow, attach, out).await
+    show_in(&held_for(dir, run)?, run, from, follow, attach, gone, out).await
 }
 
 /// As [`show`], of the directory that is held: the record is opened, and
@@ -411,6 +427,7 @@ async fn show_in(
     from: u64,
     follow: bool,
     mut attach: impl FnMut(&Held),
+    mut gone: Gone,
     out: &mut (impl AsyncWrite + Unpin),
 ) -> Result<(), ReadError> {
     let unread = |source| ReadError::Read {
@@ -467,7 +484,13 @@ async fn show_in(
         if !going || ended_at.is_some() {
             return Ok(());
         }
-        tokio::time::sleep(FOLLOW_POLL).await;
+        // biased: a reader that has gone ends the follow, whatever the
+        // record holds by now, since nobody is there to be handed it.
+        tokio::select! {
+            biased;
+            error = &mut gone => return Err(ReadError::ReaderGone(error)),
+            () = tokio::time::sleep(FOLLOW_POLL) => {}
+        }
         going = dir.in_flight(run).map_err(unread)?;
     }
 }
@@ -709,7 +732,7 @@ mod tests {
 
     async fn shown(dir: &Path, run: &str) -> String {
         let mut out = Vec::new();
-        show(dir, &name(run), 0, false, |_| {}, &mut out)
+        show(dir, &name(run), 0, false, |_| {}, Gone::never(), &mut out)
             .await
             .unwrap();
         String::from_utf8(out).unwrap()
@@ -883,7 +906,7 @@ mod tests {
             let mut out = Vec::new();
             let refusals = [
                 list(dir).await.map(drop).unwrap_err(),
-                show(dir, &name(RUN), 0, false, |_| {}, &mut out)
+                show(dir, &name(RUN), 0, false, |_| {}, Gone::never(), &mut out)
                     .await
                     .unwrap_err(),
             ];
@@ -942,15 +965,31 @@ mod tests {
 
         for follow in [false, true] {
             let mut out = Vec::new();
-            show_in(&held, &name(RUN), 0, follow, |_| {}, &mut out)
-                .await
-                .unwrap();
+            show_in(
+                &held,
+                &name(RUN),
+                0,
+                follow,
+                |_| {},
+                Gone::never(),
+                &mut out,
+            )
+            .await
+            .unwrap();
             assert_eq!(String::from_utf8(out).unwrap(), ours, "follow: {follow}");
 
             let mut out = Vec::new();
-            let refusal = show_in(&held, &name(THEIRS), 0, follow, |_| {}, &mut out)
-                .await
-                .unwrap_err();
+            let refusal = show_in(
+                &held,
+                &name(THEIRS),
+                0,
+                follow,
+                |_| {},
+                Gone::never(),
+                &mut out,
+            )
+            .await
+            .unwrap_err();
             assert!(
                 matches!(&refusal, ReadError::NoRecord { run, .. } if *run == name(THEIRS)),
                 "{refusal:?}"
@@ -995,9 +1034,17 @@ mod tests {
         let other = name("20261206-023643-999-preview");
         let mut out = Vec::new();
 
-        let refusal = show(dir.path(), &other, 0, false, |_| {}, &mut out)
-            .await
-            .unwrap_err();
+        let refusal = show(
+            dir.path(),
+            &other,
+            0,
+            false,
+            |_| {},
+            Gone::never(),
+            &mut out,
+        )
+        .await
+        .unwrap_err();
 
         assert!(
             matches!(&refusal, ReadError::NoRecord { run, dir: named } if *run == other && named == dir.path()),
@@ -1044,9 +1091,17 @@ mod tests {
         for from in [0, 1] {
             for follow in [false, true] {
                 let mut out = Vec::new();
-                show(dir.path(), &name(RUN), from, follow, |_| {}, &mut out)
-                    .await
-                    .unwrap();
+                show(
+                    dir.path(),
+                    &name(RUN),
+                    from,
+                    follow,
+                    |_| {},
+                    Gone::never(),
+                    &mut out,
+                )
+                .await
+                .unwrap();
                 assert_eq!(String::from_utf8(out).unwrap(), lines.concat(), "{from}");
             }
         }
@@ -1054,9 +1109,17 @@ mod tests {
         for from in [2, 4, 5] {
             for follow in [false, true] {
                 let mut out = Vec::new();
-                show(dir.path(), &name(RUN), from, follow, |_| {}, &mut out)
-                    .await
-                    .unwrap();
+                show(
+                    dir.path(),
+                    &name(RUN),
+                    from,
+                    follow,
+                    |_| {},
+                    Gone::never(),
+                    &mut out,
+                )
+                .await
+                .unwrap();
                 let expected = format!("{}{}", lines[0], lines[from as usize..].concat());
                 assert_eq!(String::from_utf8(out).unwrap(), expected, "{from}");
             }
@@ -1064,9 +1127,17 @@ mod tests {
         // Past the last line the record holds no line to show, and the
         // reader is still given the version.
         let mut out = Vec::new();
-        show(dir.path(), &name(RUN), 6, false, |_| {}, &mut out)
-            .await
-            .unwrap();
+        show(
+            dir.path(),
+            &name(RUN),
+            6,
+            false,
+            |_| {},
+            Gone::never(),
+            &mut out,
+        )
+        .await
+        .unwrap();
         assert_eq!(String::from_utf8(out).unwrap(), lines[0]);
     }
 
@@ -1087,9 +1158,17 @@ mod tests {
 
         for from in [2, 3] {
             let mut out = Vec::new();
-            show(dir.path(), &name(RUN), from, false, |_| {}, &mut out)
-                .await
-                .unwrap();
+            show(
+                dir.path(),
+                &name(RUN),
+                from,
+                false,
+                |_| {},
+                Gone::never(),
+                &mut out,
+            )
+            .await
+            .unwrap();
             let expected = format!("{}{}", lines[0], lines[from as usize..].concat());
             assert_eq!(String::from_utf8(out).unwrap(), expected, "{from}");
         }
@@ -1101,9 +1180,17 @@ mod tests {
         let dir = kept(RUN, &lines.concat());
         let mut out = Vec::new();
 
-        let refusal = show(dir.path(), &name(RUN), 6, true, |_| {}, &mut out)
-            .await
-            .unwrap_err();
+        let refusal = show(
+            dir.path(),
+            &name(RUN),
+            6,
+            true,
+            |_| {},
+            Gone::never(),
+            &mut out,
+        )
+        .await
+        .unwrap_err();
 
         assert!(
             matches!(
@@ -1128,17 +1215,33 @@ mod tests {
         let dir = kept(RUN, &format!("{whole}{}", lines[4].trim_end()));
 
         let mut out = Vec::new();
-        show(dir.path(), &name(RUN), 0, true, |_| {}, &mut out)
-            .await
-            .unwrap();
+        show(
+            dir.path(),
+            &name(RUN),
+            0,
+            true,
+            |_| {},
+            Gone::never(),
+            &mut out,
+        )
+        .await
+        .unwrap();
         assert_eq!(String::from_utf8(out).unwrap(), whole);
 
         // From a point past its last whole line it has nothing to write
         // but the version, and is no refusal: the run did not end.
         let mut out = Vec::new();
-        show(dir.path(), &name(RUN), 4, true, |_| {}, &mut out)
-            .await
-            .unwrap();
+        show(
+            dir.path(),
+            &name(RUN),
+            4,
+            true,
+            |_| {},
+            Gone::never(),
+            &mut out,
+        )
+        .await
+        .unwrap();
         assert_eq!(String::from_utf8(out).unwrap(), lines[0]);
     }
 
@@ -1191,8 +1294,9 @@ mod tests {
         let (mut out, followed) = tokio::io::duplex(64 * 1024);
         let mut followed = BufReader::new(followed).lines();
 
-        let follow =
-            tokio::spawn(async move { show(&dir, &name(RUN), 2, true, |_| {}, &mut out).await });
+        let follow = tokio::spawn(async move {
+            show(&dir, &name(RUN), 2, true, |_| {}, Gone::never(), &mut out).await
+        });
 
         // What the record holds from the point: the version ahead of it.
         assert_eq!(next_line(&mut followed).await.as_ref(), Some(&lines[0]));
@@ -1223,8 +1327,9 @@ mod tests {
         let (mut out, followed) = tokio::io::duplex(64 * 1024);
         let mut followed = BufReader::new(followed).lines();
 
-        let follow =
-            tokio::spawn(async move { show(&dir, &name(RUN), 7, true, |_| {}, &mut out).await });
+        let follow = tokio::spawn(async move {
+            show(&dir, &name(RUN), 7, true, |_| {}, Gone::never(), &mut out).await
+        });
         // The run has not reached the point: the reader is given the
         // version, and the follow waits.
         assert_eq!(next_line(&mut followed).await.as_ref(), Some(&lines[0]));
@@ -1260,8 +1365,9 @@ mod tests {
         let (mut out, followed) = tokio::io::duplex(64 * 1024);
         let mut followed = BufReader::new(followed).lines();
 
-        let follow =
-            tokio::spawn(async move { show(&dir, &name(RUN), 0, true, |_| {}, &mut out).await });
+        let follow = tokio::spawn(async move {
+            show(&dir, &name(RUN), 0, true, |_| {}, Gone::never(), &mut out).await
+        });
         assert_eq!(next_line(&mut followed).await.as_ref(), Some(&lines[0]));
         assert_eq!(next_line(&mut followed).await.as_ref(), Some(&lines[1]));
 
@@ -1278,5 +1384,44 @@ mod tests {
             .unwrap();
         // The torn line is not written.
         assert_eq!(next_line(&mut followed).await, None);
+    }
+
+    /// The reader of a follow goes while the run stands still: the follow
+    /// has no line to write, so no write tells it, and the watch does.
+    #[tokio::test]
+    async fn a_follow_of_a_run_that_stands_still_ends_once_its_reader_has_gone_and_says_that_it_went()
+     {
+        let lines = six_lines();
+        let run = InFlight::holding(&lines[..2].concat());
+        let dir = run.dir.path().to_owned();
+        let (mut out, followed) = tokio::io::duplex(64 * 1024);
+        let mut followed = BufReader::new(followed).lines();
+        let (go, went) = tokio::sync::oneshot::channel::<()>();
+        let gone = Gone::once(async move {
+            let _ = went.await;
+            io::ErrorKind::BrokenPipe.into()
+        });
+
+        let follow =
+            tokio::spawn(
+                async move { show(&dir, &name(RUN), 0, true, |_| {}, gone, &mut out).await },
+            );
+        assert_eq!(next_line(&mut followed).await.as_ref(), Some(&lines[0]));
+        assert_eq!(next_line(&mut followed).await.as_ref(), Some(&lines[1]));
+
+        // The run writes nothing more, and holds its record still.
+        go.send(()).unwrap();
+
+        let ended = tokio::time::timeout(BUDGET, follow)
+            .await
+            .expect("the follow ended")
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            matches!(&ended, ReadError::ReaderGone(error) if error.kind() == io::ErrorKind::BrokenPipe),
+            "{ended:?}"
+        );
+        // The run held its record throughout.
+        drop(run);
     }
 }

@@ -25,6 +25,7 @@ use std::{
 
 use nix::{
     sys::{
+        prctl::set_child_subreaper,
         signal::{Signal, kill, killpg},
         wait::{WaitPidFlag, WaitStatus, waitpid},
     },
@@ -124,6 +125,51 @@ fn a_run_held_at_an_event_finishes_after_the_lusid_that_watched_it_is_killed_the
     wait_until_over(&record);
 
     assert_finished(&project);
+}
+
+/// A `lusid` that is killed outright ends nothing as it goes. The worker
+/// that read the run for it ends all the same: nobody reads its stdout,
+/// which it watches, though the run stands still and gives it no line to
+/// write.
+///
+/// That worker is no child of the test, which could not wait on it. So
+/// the test has the system hand it every process orphaned below it
+/// (Linux man-pages 6.9.1, `PR_SET_CHILD_SUBREAPER(2const)`), and waits on
+/// the reading worker as on a child, with no wait on a clock. The mark is
+/// the process's, which is this test's alone under nextest.
+#[test]
+fn the_reading_worker_of_a_lusid_that_started_a_held_run_and_is_killed_outright_ends_while_the_run_is_held()
+ {
+    set_child_subreaper(true).expect("be handed the orphans below the test");
+    let mut held = held_at(one_directory_project(), BEFORE_THE_CHANGE);
+    let project = &held.project;
+    let record = project.only_record_file();
+    let at_the_hold = fs::read_to_string(&record).expect("read the record");
+    let reader = reading_worker_of(held.lusid.id());
+
+    held.lusid.kill().expect("kill lusid");
+    held.lusid.wait().expect("wait on lusid");
+
+    let reader = Pid::from_raw(reader.try_into().expect("a process id"));
+    let ended = within_budget("the reading worker to end", move || waitpid(reader, None));
+    // As at a write to a stdout nobody reads.
+    assert_eq!(ended, Ok(WaitStatus::Exited(reader, 2)));
+    // The run stood still meanwhile: its worker holds the record, and
+    // wrote no line.
+    let lock = fs::File::open(&record).expect("open the record");
+    assert!(
+        matches!(lock.try_lock_shared(), Err(fs::TryLockError::WouldBlock)),
+        "the run is in flight"
+    );
+    assert_eq!(
+        fs::read_to_string(&record).expect("read the record"),
+        at_the_hold
+    );
+    assert!(!project.target().exists(), "the change is not made yet");
+
+    drop(held.held);
+    wait_until_over(&record);
+    assert_finished(project);
 }
 
 /// A plan whose one command prints more than a pipe holds, which is 65536
@@ -439,19 +485,31 @@ fn only_child_of(parent: u32) -> u32 {
     children[0]
 }
 
+/// The process id of the one child of the process `parent` whose command
+/// line holds the word `flag`.
+fn child_told(parent: u32, flag: &str) -> u32 {
+    let told = |pid: &u32| {
+        let line = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+        line.split(|byte| *byte == 0)
+            .any(|word| word == flag.as_bytes())
+    };
+    let children = children_of(parent);
+    let workers: Vec<&u32> = children.iter().filter(|pid| told(pid)).collect();
+    assert_eq!(workers.len(), 1, "one child told {flag}: {children:?}");
+    *workers[0]
+}
+
 /// The process id of the worker of the run that the `lusid` at `parent`
 /// started: its one child that was told to carry on. Its other child
 /// follows the run through its record.
 fn run_s_worker_of(parent: u32) -> u32 {
-    let carries_on = |pid: &u32| {
-        let line = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
-        line.split(|byte| *byte == 0)
-            .any(|word| word == b"--carry-on")
-    };
-    let children = children_of(parent);
-    let workers: Vec<&u32> = children.iter().filter(|pid| carries_on(pid)).collect();
-    assert_eq!(workers.len(), 1, "one worker of a run: {children:?}");
-    *workers[0]
+    child_told(parent, "--carry-on")
+}
+
+/// The process id of the reading worker of the `lusid` at `parent`, which
+/// started a run: its one child that was told to follow.
+fn reading_worker_of(parent: u32) -> u32 {
+    child_told(parent, "--follow")
 }
 
 #[test]

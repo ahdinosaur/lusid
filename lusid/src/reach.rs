@@ -759,8 +759,9 @@ pub(crate) async fn start_here(command: &WorkerCommand) -> Result<Worker, AppErr
 /// started, as a child of this process in a process group of its own. A
 /// terminal's Ctrl-C then reaches `lusid` and not that worker, so its end
 /// by the signal is never taken for why `lusid` stopped watching: `lusid`
-/// says the signal's own name as it leaves. Left behind, it ends at the
-/// run's next line, on a pipe nobody reads, or at the run's end.
+/// says the signal's own name as it leaves. Left behind, it ends by its
+/// own watch on its stdout, once this process has gone and nobody reads
+/// it.
 pub(crate) async fn start_reader_here(command: &WorkerCommand) -> Result<Worker, AppError> {
     let mut child = Command::new(&command.program);
     child.args(&command.args).in_a_group_of_its_own();

@@ -15,17 +15,17 @@ use std::pin::Pin;
 
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 
+use lusid_apply::{Gone, reader_gone};
 use lusid_apply_stdio::{RunEnding, StreamReader};
 
 use super::TuiError;
-use super::gone::{Gone, never, reader_gone};
 
 /// Where a worker's stream is passed on to: a writer, which says when
 /// whoever reads it has gone.
 pub trait PassedTo: AsyncWrite + Unpin {
     /// Resolves once the reader of what is written here has gone, with the
     /// failure a write would then meet. A writer inside `lusid`, as a
-    /// buffer, has no reader that goes, and says so with [`never`].
+    /// buffer, has no reader that goes, and says so with [`Gone::never`].
     fn reader_gone(&self) -> Gone;
 }
 
@@ -37,13 +37,13 @@ impl PassedTo for tokio::io::Stdout {
 
 impl PassedTo for tokio::io::Sink {
     fn reader_gone(&self) -> Gone {
-        never()
+        Gone::never()
     }
 }
 
 impl PassedTo for Vec<u8> {
     fn reader_gone(&self) -> Gone {
-        never()
+        Gone::never()
     }
 }
 
@@ -416,7 +416,7 @@ mod tests {
     /// Its reader is known to have gone by a write alone.
     impl PassedTo for Closed {
         fn reader_gone(&self) -> Gone {
-            never()
+            Gone::never()
         }
     }
 
@@ -488,7 +488,7 @@ mod tests {
 
     impl PassedTo for Unread {
         fn reader_gone(&self) -> Gone {
-            Box::pin(async { io::ErrorKind::BrokenPipe.into() })
+            Gone::once(async { io::ErrorKind::BrokenPipe.into() })
         }
     }
 

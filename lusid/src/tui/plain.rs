@@ -11,6 +11,7 @@ use std::future::Future;
 use std::io::Write;
 use std::pin::Pin;
 
+use lusid_apply::{Gone, reader_gone};
 use lusid_apply_stdio::{
     Answer, AppUpdate, AppView, AtomAnswer, ChangeKind, ChangeSet, Covered, EpochSummary,
     FiredHandler, LeafState, ListedRun, OutputStream, Phase, RunEnding, RunErrorKind, RunKind,
@@ -22,7 +23,6 @@ use lusid_resource::AtomKey;
 use lusid_tree::Tree;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, BufReader};
 
-use super::gone::{Gone, reader_gone};
 use super::{TuiError, kind_word, placed};
 use crate::worker::WorkerFailure;
 
@@ -967,7 +967,7 @@ mod tests {
 
     /// A reader that goes, once the test says so.
     fn gone_on(said: tokio::sync::oneshot::Receiver<()>) -> Gone {
-        Box::pin(async move {
+        Gone::once(async move {
             let _ = said.await;
             std::io::ErrorKind::BrokenPipe.into()
         })

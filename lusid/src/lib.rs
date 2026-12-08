@@ -1703,9 +1703,10 @@ where
 /// is a follower that leaves, as each ending [`left_following`] names is.
 /// Until its worker is started `lusid` follows nothing, and a signal ends
 /// it as the system does. By the local way the worker that read the run is
-/// ended as `lusid` leaves, and waited on, so that none is left behind it:
-/// it holds nothing of the run, and would else stay until the run writes a
-/// line or is over. A worker over SSH is not reached, and stays so.
+/// ended as `lusid` leaves, and waited on, so that none is there once
+/// `lusid` has exited: it holds nothing of the run, and would else end a
+/// moment after, by its own watch on its stdout. A worker over SSH is not
+/// reached, and ends so, once the server has closed its session.
 ///
 /// What this returns for a follow that showed how its run ended is not
 /// what the command exits with: its caller reads the ending first.

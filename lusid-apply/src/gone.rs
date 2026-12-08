@@ -1,14 +1,19 @@
 //! A reader that has gone, known with nothing written to it.
 //!
-//! A write to a pipe nobody reads fails, and that is how `lusid` learns
-//! that the program reading its `--json` or its plain log went away. A run
-//! can go a long time with nothing to write, at a command that takes an
-//! hour, and a reader that goes then would be missed until the next line.
-//! So the pipe itself is watched: its write end is in error once its last
-//! reader has closed (Linux man-pages 6.9.1, `epoll_ctl(2)`, `EPOLLERR`).
+//! A write to a pipe nobody reads fails, and that is how a process learns
+//! that whoever read what it writes went away: `lusid`, of the program
+//! that reads its `--json` or its plain log, and a worker that follows a
+//! run, of the front end that reads its stdout. A run can go a long time
+//! with nothing to write, at a command that takes an hour, and a reader
+//! that goes then would be missed until the next line. So the pipe itself
+//! is watched: its write end is in error once its last reader has closed
+//! (Linux man-pages 6.9.1, `epoll_ctl(2)`, `EPOLLERR`).
 //!
 //! Only a pipe is watched. A file and a terminal have no reader that goes,
 //! and a socket says it another way, which a write to it still finds.
+//!
+//! It is here, in the worker's library, since `lusid` and the worker both
+//! watch, and `lusid` is built on this library.
 
 use std::fs::File;
 use std::future::{Future, pending};
@@ -16,17 +21,37 @@ use std::io;
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::FileTypeExt;
 use std::pin::Pin;
+use std::task::{Context, Poll};
 
 use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
 
 /// Resolves once a reader has gone, with the failure a write to it would
 /// then meet.
-pub type Gone = Pin<Box<dyn Future<Output = io::Error> + Send>>;
+#[must_use = "a watch does nothing unless it is awaited"]
+pub struct Gone(Pin<Box<dyn Future<Output = io::Error> + Send>>);
 
-/// A reader that never goes: of a writer inside `lusid`, as a buffer.
-pub fn never() -> Gone {
-    Box::pin(pending())
+impl Gone {
+    /// A reader that has gone once `gone` resolves, with what it resolves
+    /// to: for whoever knows of its reader another way than
+    /// [`reader_gone`] does.
+    pub fn once(gone: impl Future<Output = io::Error> + Send + 'static) -> Self {
+        Self(Box::pin(gone))
+    }
+
+    /// A reader that never goes: of a writer inside the process, as a
+    /// buffer.
+    pub fn never() -> Self {
+        Self::once(pending())
+    }
+}
+
+impl Future for Gone {
+    type Output = io::Error;
+
+    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Error> {
+        self.0.as_mut().poll(context)
+    }
 }
 
 /// Resolves once the last reader of the pipe `writer` writes to has closed
@@ -41,7 +66,7 @@ pub fn never() -> Gone {
 /// have lost its reader by a failed write alone.
 pub fn reader_gone(writer: impl AsFd) -> Gone {
     let pipe = pipe_of(writer);
-    Box::pin(async move {
+    Gone::once(async move {
         let watched = pipe.and_then(|pipe| {
             pipe.map(|pipe| AsyncFd::with_interest(pipe, Interest::ERROR))
                 .transpose()
@@ -59,7 +84,7 @@ pub fn reader_gone(writer: impl AsFd) -> Gone {
 }
 
 fn not_watched(error: &io::Error) {
-    tracing::warn!(%error, "what lusid writes to could not be watched for a reader that goes: a reader is known to have gone only once a write fails");
+    tracing::warn!(%error, "a stream this process writes to could not be watched for a reader that goes: its reader is known to have gone only once a write fails");
 }
 
 /// A duplicate of `writer` where it is a pipe, and `None` where it is

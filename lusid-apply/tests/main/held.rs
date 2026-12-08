@@ -605,6 +605,43 @@ fn a_follow_of_a_run_that_is_killed_where_it_is_held_returns_with_the_lines_the_
     assert_eq!(last, json!({ BEFORE_THE_CHANGE: { "index": [0, 0] } }));
 }
 
+/// A front end that goes while the run stands still: the follow has no
+/// line to write, so no write tells it, and it ends by the watch on its
+/// stdout, as it would at a write nobody takes.
+#[test]
+fn a_follow_of_a_held_run_ends_once_the_reader_of_its_stdout_has_gone_while_the_run_is_held_and_writes_no_line()
+ {
+    let scratch = Scratch::new();
+    let gate = Gate::new(scratch.dir.path());
+    let plan = one_directory_plan(&scratch.target());
+    let mut worker = start_worker(
+        scratch.dir.path(),
+        &plan,
+        &["--yes"],
+        &[gate.hold_at(BEFORE_THE_CHANGE)],
+    );
+    let held = gate.held(&worker);
+    let (name, at_the_hold) = records(scratch.dir.path()).remove(0);
+    let mut follow = start_read(scratch.dir.path(), &["--show-run", &name, "--follow"]);
+    let followed = BufReader::new(follow.stdout());
+    // The follow has written every line the record holds, so it has none
+    // to write until the run goes on.
+    let (_, seen) = next_lines(followed, at_the_hold.lines().count());
+    assert_eq!(seen.concat(), at_the_hold);
+
+    follow.leave();
+
+    let (code, _, _) = wait_for(follow);
+    assert_eq!(code, Some(2), "as at a write to a stdout nobody reads");
+    // The run stood still meanwhile: it is held, and wrote no line.
+    assert_eq!(worker.try_wait().expect("ask after the run"), None);
+    assert_eq!(records(scratch.dir.path()).remove(0).1, at_the_hold);
+
+    drop(held);
+    let (code, stdout, stderr) = wait_for(worker);
+    assert_eq!(code, Some(0), "{stdout}\n{stderr}");
+}
+
 /// A run that is killed outright gives nothing back, so the next run to
 /// begin on the machine removes what was staged for it. That run takes
 /// nothing from a run in flight, and nothing from a start that is still
