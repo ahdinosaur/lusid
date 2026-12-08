@@ -4,12 +4,20 @@ use lusid_ctx::Context;
 use lusid_params::{ParamsContext, ParseError, ParseParams, QuotedValue, SourceName, StructFields};
 use rimu::{Span, Spanned, Value};
 use serde::{Deserialize, Serialize};
-use std::{fmt::Display, path::Path, pin::Pin};
+use sha2::{Digest, Sha256};
+use std::{
+    ffi::OsString,
+    fmt::{Display, Write},
+    io,
+    path::Path,
+    pin::Pin,
+};
 use thiserror::Error;
+use tokio::io::AsyncWriteExt;
 use tokio::process::{ChildStderr, ChildStdout};
 use tracing::info;
 
-use crate::spawn::spawn_checked;
+use crate::spawn::{spawn_checked, spawn_checked_reading};
 use crate::{Offline, OperationType};
 
 /// Label key written on the lusid-owned marker network for a compose project.
@@ -20,10 +28,121 @@ use crate::{Offline, OperationType};
 /// not get accidentally co-swept.
 pub const COMPOSE_PROJECT_LABEL: &str = "lusid.compose_project";
 
-/// Label key carrying the SHA-256 hex of the compose project's declared spec.
-/// Written on the marker network at [`PodmanComposeOperation::MarkerInstall`]
-/// time; read back at state-probe time to detect drift.
+/// Label key carrying the project's marker, [`compose_config_hash`] over
+/// its compose files and its env file. Written on the marker network by
+/// [`PodmanComposeOperation::UpAndMark`]; read back at state-probe time to
+/// detect drift.
+///
+/// The label's value never leaves the machine: with the compose files, it
+/// checks a guess at the env file. So no resource, state, change or
+/// operation holds it, and no command lusid names in an error does.
 pub const COMPOSE_CONFIG_HASH_LABEL: &str = "lusid.compose_config_hash";
+
+/// Wire-format version baked into [`compose_config_hash`]. Bumping this
+/// invalidates every existing compose marker network on the next apply,
+/// forcing a recreate cycle. Treat as a versioned hash input.
+const COMPOSE_CONFIG_HASH_WIRE_VERSION: &str = "v1";
+
+/// Compute the SHA-256 of a compose project's declared spec, from the
+/// bytes of its compose files and of its env file.
+///
+/// Inputs are taken in declaration order with `\0` separators so reordering
+/// the `files` list (which has meaningful compose-merge semantics) busts
+/// the hash and triggers a recreate. The wire-version prefix
+/// ([`COMPOSE_CONFIG_HASH_WIRE_VERSION`]) lets a future input-schema change
+/// be observably distinct: bump it, and every existing marker is invalidated
+/// on the next apply.
+///
+/// Including the `sudo` flag in the hash means a runtime switch
+/// (rootless ↔ rootful) produces a distinct hash even though the two
+/// runtimes maintain entirely separate marker networks - matches the
+/// single-container resource's per-spec philosophy.
+///
+/// The hash has no key, so whoever holds it and the compose files checks a
+/// guess at the env file. Over an env file it is the marker on the machine,
+/// and goes nowhere else. With `env_file` as `None` it is the marker of a
+/// project that has no env file.
+pub fn compose_config_hash(
+    project: &str,
+    sudo: bool,
+    files: &[Vec<u8>],
+    env_file: Option<&[u8]>,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(COMPOSE_CONFIG_HASH_WIRE_VERSION.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(project.as_bytes());
+    hasher.update(b"\0");
+    hasher.update([if sudo { 0x01 } else { 0x00 }]);
+    hasher.update(b"\0");
+    let file_count = u32::try_from(files.len()).unwrap_or(u32::MAX);
+    hasher.update(file_count.to_le_bytes());
+    for bytes in files {
+        hasher.update(bytes);
+        hasher.update(b"\0");
+    }
+    match env_file {
+        Some(bytes) => {
+            hasher.update([0x01]);
+            hasher.update(bytes);
+        }
+        None => hasher.update([0x00]),
+    }
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+/// A source of a compose project that could not be read as its marker was
+/// worked out.
+#[derive(Error, Debug)]
+#[error("failed to read {path}, a file of the compose project: {source}")]
+pub struct ComposeSourceReadError {
+    /// The compose file or the env file that could not be read.
+    pub path: SourceName,
+
+    /// Why the read failed.
+    #[source]
+    pub source: io::Error,
+}
+
+/// The marker of the compose project as the project at `root` holds its
+/// files now: [`compose_config_hash`] over each compose file and the env
+/// file. The probe compares it with the label on the machine, and a marker
+/// install writes it there.
+pub async fn compose_marker(
+    root: &Path,
+    project: &str,
+    sudo: bool,
+    files: &[SourceName],
+    env_file: Option<&SourceName>,
+) -> Result<String, ComposeSourceReadError> {
+    let read = async |source: &SourceName| {
+        tokio::fs::read(source.location(root))
+            .await
+            .map_err(|error| ComposeSourceReadError {
+                path: source.clone(),
+                source: error,
+            })
+    };
+    let mut files_bytes = Vec::with_capacity(files.len());
+    for file in files {
+        files_bytes.push(read(file).await?);
+    }
+    let env_file_bytes = match env_file {
+        Some(env_file) => Some(read(env_file).await?),
+        None => None,
+    };
+    Ok(compose_config_hash(
+        project,
+        sudo,
+        &files_bytes,
+        env_file_bytes.as_deref(),
+    ))
+}
 
 /// Name of the lusid-owned marker network for a compose project. The
 /// `lusid-compose-marker-` prefix is reserved: operators are documented not
@@ -37,9 +156,9 @@ pub fn marker_network_name(project: &str) -> String {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum PodmanComposeOperation {
     /// Bring a compose project up via `podman-compose -p <project> -f f1 ... up -d`.
-    /// Does *not* install the marker network - that's a separate, causality-
-    /// chained [`PodmanComposeOperation::MarkerInstall`] so a half-up
-    /// failure does not leave a marker pointing at a stale project.
+    /// Does *not* install the marker network: this is the `up` a plan
+    /// writes, as `@operation/podman-compose action: "up"`. A resource's
+    /// change lowers to [`PodmanComposeOperation::UpAndMark`].
     Up {
         project: String,
         files: Vec<SourceName>,
@@ -82,13 +201,24 @@ pub enum PodmanComposeOperation {
         spans: ComposeSpans,
     },
 
-    /// Install the lusid marker network for a compose project, labelled with
-    /// the project's declared `config_hash`. Uses `--replace` so retries are
-    /// idempotent. Causality-wired to run after [`PodmanComposeOperation::Up`]
-    /// so a half-up failure leaves no marker.
-    MarkerInstall {
+    /// Bring a compose project up as [`PodmanComposeOperation::Up`] does,
+    /// then install its lusid marker network, labeled with the project's
+    /// [marker](compose_marker). One command does both, and installs no
+    /// marker where the up fails, so a half-up failure leaves none. Uses
+    /// `--replace` so retries are idempotent. Lowered from a resource's
+    /// change alone: no plan writes it.
+    ///
+    /// The marker is worked out as the operation starts, from the files it
+    /// names, just before `podman-compose` reads them. So the operation
+    /// holds no marker, and the stream holds none. Where a file changes as
+    /// the operation runs, the marker is of the older bytes at worst, and
+    /// the next run finds a change.
+    UpAndMark {
         project: String,
-        config_hash: String,
+        files: Vec<SourceName>,
+        working_dir: SourceName,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        env_file: Option<SourceName>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         sudo: bool,
     },
@@ -140,9 +270,9 @@ impl Display for PodmanComposeOperation {
                 "{}PodmanCompose::Pull(project = {project})",
                 prefix(*sudo)
             ),
-            PodmanComposeOperation::MarkerInstall { project, sudo, .. } => write!(
+            PodmanComposeOperation::UpAndMark { project, sudo, .. } => write!(
                 f,
-                "{}PodmanCompose::MarkerInstall(project = {project})",
+                "{}PodmanCompose::UpAndMark(project = {project})",
                 prefix(*sudo)
             ),
             PodmanComposeOperation::MarkerUninstall { project, sudo } => write!(
@@ -158,6 +288,13 @@ impl Display for PodmanComposeOperation {
 pub enum PodmanComposeApplyError {
     #[error(transparent)]
     Command(#[from] CommandError),
+
+    /// A compose file or the env file could not be read as the up started,
+    /// so no marker was worked out and nothing ran. The file was there as
+    /// the plan was read: look at whether it was removed since, and at its
+    /// mode.
+    #[error("could not work out the compose project's marker before the up: {0}")]
+    ReadSource(#[from] ComposeSourceReadError),
 }
 
 #[derive(Debug, Clone)]
@@ -173,7 +310,7 @@ impl OperationType for PodmanCompose {
 
     // Note(cc): merge is a no-op. Each op targets a single named project and
     // intra-project ordering matters (down before up, marker uninstall before
-    // down, marker install after up) - the causality tree already expresses
+    // down) - the causality tree already expresses
     // that. Duplicate projects never reach here: a project's key names
     // one atom, since two items that declare one project either differ,
     // which is a key conflict, or are one atom (`merge_atoms` in
@@ -232,19 +369,31 @@ impl OperationType for PodmanCompose {
                 let cmd = build_pull(ctx.root(), project, files, working_dir, env_file.as_ref());
                 spawn_checked(if *sudo { cmd.sudo() } else { cmd }).await
             }
-            PodmanComposeOperation::MarkerInstall {
+            PodmanComposeOperation::UpAndMark {
                 project,
-                config_hash,
+                files,
+                working_dir,
+                env_file,
                 sudo,
             } => {
                 info!(
                     sudo,
                     project = %project,
-                    hash = %config_hash,
-                    "[podman-compose] marker install"
+                    files = ?files.iter().map(|file| file.to_string()).collect::<Vec<_>>(),
+                    "[podman-compose] up and mark"
                 );
-                let cmd = build_marker_install(project, config_hash);
-                spawn_checked(if *sudo { cmd.sudo() } else { cmd }).await
+                let root = ctx.root();
+                let marker = compose_marker(root, project, *sudo, files, env_file.as_ref()).await?;
+                let cmd = build_up_and_mark(root, project, files, working_dir, env_file.as_ref());
+                let (future, stdout, stderr, mut stdin) =
+                    spawn_checked_reading(if *sudo { cmd.sudo() } else { cmd }).await?;
+                // A command that went away before it read the marker ran no
+                // up and exits non-zero, and that exit is the operation's
+                // error, beside what the command printed. So a write that
+                // fails here is not reported a second time.
+                let _ = stdin.write_all(format!("{marker}\n").as_bytes()).await;
+                drop(stdin);
+                Ok((future, stdout, stderr))
             }
             PodmanComposeOperation::MarkerUninstall { project, sudo } => {
                 info!(
@@ -271,15 +420,31 @@ fn build_up(
 ) -> Command {
     let mut cmd = Command::new("podman-compose");
     cmd.current_dir(working_dir.location(root));
-    cmd.arg("-p").arg(project);
+    cmd.args(compose_args(root, project, files, env_file, &["up", "-d"]));
+    cmd
+}
+
+/// The words of a `podman-compose` command after its program: the project,
+/// each compose file and the env file where this machine holds them, then
+/// `action`.
+fn compose_args(
+    root: &Path,
+    project: &str,
+    files: &[SourceName],
+    env_file: Option<&SourceName>,
+    action: &[&str],
+) -> Vec<OsString> {
+    let mut args: Vec<OsString> = vec!["-p".into(), project.into()];
     for file in files {
-        cmd.arg("-f").arg(file.location(root));
+        args.push("-f".into());
+        args.push(file.location(root).into());
     }
     if let Some(env_file) = env_file {
-        cmd.arg("--env-file").arg(env_file.location(root));
+        args.push("--env-file".into());
+        args.push(env_file.location(root).into());
     }
-    cmd.arg("up").arg("-d");
-    cmd
+    args.extend(action.iter().map(OsString::from));
+    args
 }
 
 /// Build the compose-down command: a single `sh -c` script that enumerates
@@ -312,27 +477,45 @@ fn build_pull(
 ) -> Command {
     let mut cmd = Command::new("podman-compose");
     cmd.current_dir(working_dir.location(root));
-    cmd.arg("-p").arg(project);
-    for file in files {
-        cmd.arg("-f").arg(file.location(root));
-    }
-    if let Some(env_file) = env_file {
-        cmd.arg("--env-file").arg(env_file.location(root));
-    }
-    cmd.arg("pull");
+    cmd.args(compose_args(root, project, files, env_file, &["pull"]));
     cmd
 }
 
-/// Build the marker-install command: `podman network create --replace
-/// --label ... lusid-compose-marker-<project>`.
-fn build_marker_install(project: &str, config_hash: &str) -> Command {
-    let mut cmd = Command::new("podman");
-    cmd.arg("network").arg("create").arg("--replace");
-    cmd.arg("--label")
-        .arg(format!("{COMPOSE_PROJECT_LABEL}={project}"));
-    cmd.arg("--label")
-        .arg(format!("{COMPOSE_CONFIG_HASH_LABEL}={config_hash}"));
-    cmd.arg("--").arg(marker_network_name(project));
+/// What [`build_up_and_mark`] runs, as `sh -c <this> podman-compose
+/// <args>` with the project's name, the two labels' keys and the marker network's name each in the place of its `{...}`. It
+/// reads the marker as one line of its stdin, runs the `up` it was handed
+/// with no input, and installs the marker network where the `up`
+/// succeeded. A failed `up` ends it with that `up`'s status.
+const UP_AND_MARK: &str = r#"IFS= read -r marker || exit 1
+"$0" "$@" </dev/null || exit
+exec podman network create --replace --label {project_label}={project} --label "{hash_label}=$marker" -- {network}"#;
+
+/// Build the command of an up that installs the marker: the `up` of
+/// [`build_up`], then `podman network create --replace --label ...
+/// lusid-compose-marker-<project>`, as [`UP_AND_MARK`] has it.
+///
+/// The marker is not a word of this command, since a command that fails is
+/// named whole in the run's error, which is on the stream: the command
+/// reads it on its stdin. `project` is pre-validated as [`build_down`]
+/// says, so it is interpolated as it is. Each path is a word of the
+/// command and no part of the script.
+fn build_up_and_mark(
+    root: &Path,
+    project: &str,
+    files: &[SourceName],
+    working_dir: &SourceName,
+    env_file: Option<&SourceName>,
+) -> Command {
+    debug_assert!(is_valid_project_name(project), "project not pre-validated");
+    let script = UP_AND_MARK
+        .replace("{project_label}", COMPOSE_PROJECT_LABEL)
+        .replace("{hash_label}", COMPOSE_CONFIG_HASH_LABEL)
+        .replace("{network}", &marker_network_name(project))
+        .replace("{project}", project);
+    let mut cmd = Command::new_sh(&script);
+    cmd.current_dir(working_dir.location(root));
+    cmd.arg("podman-compose");
+    cmd.args(compose_args(root, project, files, env_file, &["up", "-d"]));
     cmd
 }
 
@@ -626,13 +809,109 @@ mod tests {
     }
 
     #[test]
-    fn marker_install_carries_both_labels() {
-        let cmd = build_marker_install("app", "abc123");
+    fn up_and_mark_runs_the_up_and_then_carries_both_labels_and_reads_the_marker_from_its_stdin() {
+        let cmd = build_up_and_mark(
+            Path::new("/stage/project"),
+            "app",
+            &[in_project("compose.yaml")],
+            &in_project(""),
+            Some(&in_project("app.env")),
+        );
         let s = cmd.to_string();
+        assert!(s.starts_with("sh -c 'IFS= read -r marker"), "got: {s}");
         assert!(s.contains("--replace"), "got: {s}");
         assert!(s.contains("lusid.compose_project=app"), "got: {s}");
-        assert!(s.contains("lusid.compose_config_hash=abc123"), "got: {s}");
-        assert!(s.ends_with(" -- lusid-compose-marker-app"), "got: {s}");
+        assert!(
+            s.contains("\"lusid.compose_config_hash=$marker\""),
+            "got: {s}"
+        );
+        assert!(s.contains(" -- lusid-compose-marker-app'"), "got: {s}");
+        assert!(
+            s.ends_with(
+                " podman-compose -p app -f /stage/project/compose.yaml \
+                 --env-file /stage/project/app.env up -d"
+            ),
+            "got: {s}"
+        );
+    }
+
+    fn file(body: &[u8]) -> Vec<u8> {
+        body.to_vec()
+    }
+
+    #[test]
+    fn hash_changes_when_project_name_changes() {
+        let files = vec![file(b"services:\n  web:\n    image: nginx\n")];
+        let a = compose_config_hash("app", false, &files, None);
+        let b = compose_config_hash("renamed", false, &files, None);
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn hash_changes_when_file_bytes_change() {
+        let a = compose_config_hash(
+            "app",
+            false,
+            &[file(b"services: { a: { image: nginx } }")],
+            None,
+        );
+        let b = compose_config_hash(
+            "app",
+            false,
+            &[file(b"services: { a: { image: redis } }")],
+            None,
+        );
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn hash_changes_when_file_order_changes() {
+        let a_bytes = b"services:\n  a: { image: nginx }\n";
+        let b_bytes = b"services:\n  a: { image: redis }\n";
+        let a = compose_config_hash("app", false, &[file(a_bytes), file(b_bytes)], None);
+        let b = compose_config_hash("app", false, &[file(b_bytes), file(a_bytes)], None);
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn hash_changes_when_env_file_added() {
+        let files = vec![file(b"x")];
+        let without = compose_config_hash("app", false, &files, None);
+        let with = compose_config_hash("app", false, &files, Some(b"X=1\n"));
+        assert_ne!(without, with);
+    }
+
+    /// The second env file has the first one's length.
+    #[test]
+    fn hash_changes_when_env_file_contents_change() {
+        let files = vec![file(b"x")];
+        let a = compose_config_hash("app", false, &files, Some(b"X=1\n"));
+        let b = compose_config_hash("app", false, &files, Some(b"X=2\n"));
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn hash_changes_when_sudo_flag_flips() {
+        let files = vec![file(b"x")];
+        let rootless = compose_config_hash("app", false, &files, None);
+        let rootful = compose_config_hash("app", true, &files, None);
+        assert_ne!(rootless, rootful);
+    }
+
+    /// A marker on a machine was written by an earlier lusid, and a hash
+    /// that came out another way would recreate every project. The digest
+    /// is worked out apart from lusid, as the doc of the function has it.
+    #[test]
+    fn the_hash_of_a_project_is_the_one_a_marker_on_a_machine_holds() {
+        assert_eq!(
+            compose_config_hash(
+                "app",
+                false,
+                &[file(b"services: {}\n")],
+                Some(b"PIN=4827\n")
+            ),
+            "cdb4faa6777ad3ca3ae64cdd0c9b7d087802826d80646427a49d4128d672bdf7"
+        );
     }
 
     #[test]

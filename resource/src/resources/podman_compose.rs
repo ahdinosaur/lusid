@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 use std::fmt::Display;
-use std::fmt::Write;
 use std::path::Path;
 
 use async_trait::async_trait;
@@ -10,7 +9,8 @@ use lusid_ctx::Context;
 use lusid_operation::{
     Operation,
     operations::podman_compose::{
-        COMPOSE_CONFIG_HASH_LABEL, ComposeSpans, PodmanComposeOperation, marker_network_name,
+        COMPOSE_CONFIG_HASH_LABEL, ComposeSourceReadError, PodmanComposeOperation,
+        compose_config_hash, compose_marker, marker_network_name,
     },
 };
 use lusid_params::{
@@ -25,10 +25,41 @@ use tokio::io;
 use crate::resources::podman::{PodmanExistsError, podman_exists};
 use crate::{AtomKey, ChangeKind, Offline, ResourceChangeTrait, ResourceType, Scope};
 
-/// Wire-format version baked into [`compose_config_hash`]. Bumping this
-/// invalidates every existing compose marker network on the next apply,
-/// forcing a recreate cycle. Treat as a versioned hash input.
-const COMPOSE_CONFIG_HASH_WIRE_VERSION: &str = "v1";
+/// What a plan, a change and the stream hold of the content of a compose
+/// project's files, which an apply held to a change set is held to.
+///
+/// The compose files are held by a digest, so files that changed since a
+/// preview are another change. The env file is where a project's passwords
+/// go, so it is held by its length and by nothing worked out from its
+/// bytes: no hash, plain, salted, keyed or cut short. A reader who holds
+/// this and the compose files has nothing to check a guess at the env file
+/// against. Whether the env file changed is read by the probe, from the
+/// marker on the machine, and never from two of these.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComposeContent {
+    /// A tagged SHA-256 over the compose files, which is never a marker.
+    pub files_hash: String,
+
+    /// How many bytes the env file holds, where the project has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_file_len: Option<u64>,
+}
+
+/// What a [`ComposeContent`] holds of a project's compose files: the
+/// SHA-256 of a tag of its own and of [`compose_config_hash`] over the
+/// files with no env file. The tag keeps it from ever being a marker, the
+/// marker of a project with no env file included, so that no marker is on
+/// the stream.
+fn compose_files_hash(project: &str, sudo: bool, files: &[Vec<u8>]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"lusid.compose_files\0");
+    hasher.update(compose_config_hash(project, sudo, files, None).as_bytes());
+    hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
 
 /// Plan-level parameters for the `@resource/podman-compose` resource.
 ///
@@ -38,10 +69,14 @@ const COMPOSE_CONFIG_HASH_WIRE_VERSION: &str = "v1";
 /// created alongside the project - see the resource-level docs in
 /// `docs/reference/resources.md` for the full lifecycle.
 ///
-/// The `config_hash` field is populated by [`PodmanComposeParams::prepare`]
+/// The `content` field is populated by [`PodmanComposeParams::prepare`]
 /// (run after `validate_host_paths` in the apply pipeline). At parse-time
 /// it is `None`; resources expansion expects `Some(_)`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one value for each compose item of a plan, and most are `Present`"
+)]
 pub enum PodmanComposeParams {
     Present {
         project: String,
@@ -67,7 +102,7 @@ pub enum PodmanComposeParams {
         env_file_span: Option<Span>,
         /// Populated by [`PodmanComposeParams::prepare`]; `None` until then.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        config_hash: Option<String>,
+        content: Option<ComposeContent>,
         /// When set, every shell-out (probe + apply ops) runs under
         /// `sudo -n`. Selects rootful podman: project lives in root's
         /// podman runtime, entirely separate from rootless.
@@ -177,7 +212,7 @@ impl DeclaredParams for PodmanComposeParams {
                     working_dir_span,
                     env_file,
                     env_file_span,
-                    config_hash: None,
+                    content: None,
                     sudo,
                 }
             }
@@ -248,7 +283,7 @@ pub enum PodmanComposeResource {
         working_dir: SourceName,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         env_file: Option<SourceName>,
-        config_hash: String,
+        content: ComposeContent,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         sudo: bool,
     },
@@ -287,10 +322,15 @@ pub enum PodmanComposeState {
     /// Marker network exists, carrying the hash label from the most recent
     /// successful apply.
     Present {
-        /// Value of the [`COMPOSE_CONFIG_HASH_LABEL`] on the marker network.
-        /// `None` if the label is missing - treated as drift so old or
-        /// foreign markers get recreated.
-        config_hash: Option<String>,
+        /// Whether the [`COMPOSE_CONFIG_HASH_LABEL`] on the marker network is
+        /// the [marker](compose_marker) of the files the plan names, as the
+        /// project holds them now. False where the label is missing, so old
+        /// or foreign markers get recreated, and for an item that wants the
+        /// project gone, which names no files.
+        ///
+        /// The label itself is never held here: a state is on the stream,
+        /// and the label checks a guess at the env file.
+        as_planned: bool,
     },
 }
 
@@ -311,12 +351,19 @@ pub enum PodmanComposeStateError {
     #[error(transparent)]
     Exists(#[from] PodmanExistsError),
 
-    #[error("failed to parse podman network inspect output: {source}\noutput: {output}")]
+    /// The output is left out of the message: it holds the marker's label.
+    #[error("failed to parse podman network inspect output: {source}")]
     ParseNetworkInspect {
         #[source]
         source: serde_json::Error,
-        output: String,
     },
+
+    /// A compose file or the env file could not be read as the probe
+    /// worked out the plan's marker, so the probe cannot say whether the
+    /// project is as planned. Look at whether the file is still there, and
+    /// at its mode.
+    #[error("could not work out the compose project's marker in the probe: {0}")]
+    ReadSource(#[from] ComposeSourceReadError),
 
     #[error("podman network inspect returned empty array for marker network")]
     NetworkInspectEmpty,
@@ -339,7 +386,7 @@ pub enum PodmanComposeChange {
         working_dir: SourceName,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         env_file: Option<SourceName>,
-        config_hash: String,
+        content: ComposeContent,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         sudo: bool,
     },
@@ -353,7 +400,7 @@ pub enum PodmanComposeChange {
         working_dir: SourceName,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         env_file: Option<SourceName>,
-        config_hash: String,
+        content: ComposeContent,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         sudo: bool,
     },
@@ -414,7 +461,7 @@ impl ResourceType for PodmanCompose {
                 files,
                 working_dir,
                 env_file,
-                config_hash,
+                content,
                 sudo,
                 ..
             } => PodmanComposeResource::Present {
@@ -426,7 +473,7 @@ impl ResourceType for PodmanCompose {
                 // `resources()`. The apply pipeline (lusid-apply) wires this
                 // between `validate_host_paths` and resources expansion;
                 // missing here means a caller is bypassing the pipeline.
-                config_hash: config_hash.expect(
+                content: content.expect(
                     "PodmanComposeParams::prepare must run before PodmanCompose::resources",
                 ),
                 sudo,
@@ -459,15 +506,32 @@ impl ResourceType for PodmanCompose {
         matches!(error, PodmanComposeStateError::Command(error) if error.program_not_found())
     }
 
+    /// The marker of a project that is wanted up is worked out here, from
+    /// the files as the project holds them when the probe runs, and
+    /// compared with the label on the machine. So the state says whether
+    /// they are the same, and holds neither.
     async fn state(
-        _ctx: &mut Context,
+        ctx: &mut Context,
         resource: &Self::Resource,
     ) -> Result<Self::State, Self::StateError> {
         let (project, sudo) = match resource {
             PodmanComposeResource::Present { project, sudo, .. }
             | PodmanComposeResource::Absent { project, sudo } => (project, *sudo),
         };
-        probe_state(project, sudo).await
+        let Some(label) = probe_marker(project, sudo).await? else {
+            return Ok(PodmanComposeState::Absent);
+        };
+        let as_planned = match resource {
+            PodmanComposeResource::Present {
+                files, env_file, ..
+            } => {
+                let marker =
+                    compose_marker(ctx.root(), project, sudo, files, env_file.as_ref()).await?;
+                label.as_deref() == Some(marker.as_str())
+            }
+            PodmanComposeResource::Absent { .. } => false,
+        };
+        Ok(PodmanComposeState::Present { as_planned })
     }
 
     type Change = PodmanComposeChange;
@@ -488,7 +552,7 @@ impl ResourceType for PodmanCompose {
                     files,
                     working_dir,
                     env_file,
-                    config_hash,
+                    content,
                     sudo,
                 },
                 PodmanComposeState::Absent,
@@ -497,7 +561,7 @@ impl ResourceType for PodmanCompose {
                 files: files.clone(),
                 working_dir: working_dir.clone(),
                 env_file: env_file.clone(),
-                config_hash: config_hash.clone(),
+                content: content.clone(),
                 sudo: *sudo,
             }),
             (
@@ -506,20 +570,17 @@ impl ResourceType for PodmanCompose {
                     files,
                     working_dir,
                     env_file,
-                    config_hash,
+                    content,
                     sudo,
                 },
-                PodmanComposeState::Present {
-                    config_hash: current_config_hash,
-                },
+                PodmanComposeState::Present { as_planned },
             ) => {
-                // Hash mismatch (or missing label on a foreign marker) is the
-                // sole drift signal. Match-by-hex avoids podman-compose
-                // version-dependent labelling quirks - the marker label was
-                // written by lusid with the same `compose_config_hash`
-                // function that ran here.
-                let hash_matches = current_config_hash.as_deref() == Some(config_hash.as_str());
-                if hash_matches {
+                // A marker that is not the plan's (or a missing label on a
+                // foreign marker) is the sole drift signal. Comparing
+                // markers avoids podman-compose version-dependent labeling
+                // quirks: the label was written by lusid with the same
+                // `compose_marker` function the probe ran.
+                if *as_planned {
                     None
                 } else {
                     Some(PodmanComposeChange::Recreate {
@@ -527,7 +588,7 @@ impl ResourceType for PodmanCompose {
                         files: files.clone(),
                         working_dir: working_dir.clone(),
                         env_file: env_file.clone(),
-                        config_hash: config_hash.clone(),
+                        content: content.clone(),
                         sudo: *sudo,
                     })
                 }
@@ -542,41 +603,38 @@ impl ResourceType for PodmanCompose {
                 files,
                 working_dir,
                 env_file,
-                config_hash,
+                content: _,
                 sudo,
-            } => up_ops(
-                project,
-                files,
-                working_dir,
-                env_file,
-                config_hash,
-                sudo,
-                None,
-            ),
+            } => up_ops(project, files, working_dir, env_file, sudo, None),
             PodmanComposeChange::Recreate {
                 project,
                 files,
                 working_dir,
                 env_file,
-                config_hash,
+                content: _,
                 sudo,
-            } => recreate_ops(project, files, working_dir, env_file, config_hash, sudo),
+            } => recreate_ops(project, files, working_dir, env_file, sudo),
             PodmanComposeChange::Down { project, sudo } => down_ops(project, sudo),
         }
     }
 }
 
-/// Probe a compose project's state by its lusid marker network. Asks
-/// `podman network exists` first, which alone tells a network that is not
-/// there from a podman that failed. A marker that is there is then
-/// inspected for its hash, and an inspect that fails is the probe's error.
-async fn probe_state(
+/// Probe a compose project's lusid marker network: `None` where there is
+/// none, and else the value of its hash label, which is `None` where the
+/// network has no such label. Asks `podman network exists` first, which
+/// alone tells a network that is not there from a podman that failed. A
+/// marker that is there is then inspected for its hash, and an inspect
+/// that fails is the probe's error.
+///
+/// The label goes no further than [`PodmanCompose::state`], which compares
+/// it and drops it.
+async fn probe_marker(
     project: &str,
     sudo: bool,
-) -> Result<PodmanComposeState, PodmanComposeStateError> {
+) -> Result<Option<Option<String>>, PodmanComposeStateError> {
     let marker = marker_network_name(project);
     if !podman_exists::<PodmanComposeStateError>("network", &marker, sudo).await? {
-        return Ok(PodmanComposeState::Absent);
+        return Ok(None);
     }
 
     let mut cmd = Command::new("podman");
@@ -584,63 +642,43 @@ async fn probe_state(
     let mut cmd = if sudo { cmd.sudo() } else { cmd };
     let stdout = cmd.run().await?;
 
-    let networks: Vec<InspectNetwork> = serde_json::from_slice(&stdout).map_err(|source| {
-        PodmanComposeStateError::ParseNetworkInspect {
-            source,
-            output: String::from_utf8_lossy(&stdout).into_owned(),
-        }
-    })?;
+    let networks: Vec<InspectNetwork> = serde_json::from_slice(&stdout)
+        .map_err(|source| PodmanComposeStateError::ParseNetworkInspect { source })?;
     let network = networks
         .into_iter()
         .next()
         .ok_or(PodmanComposeStateError::NetworkInspectEmpty)?;
-    let config_hash = network.labels.get(COMPOSE_CONFIG_HASH_LABEL).cloned();
-    Ok(PodmanComposeState::Present { config_hash })
+    Ok(Some(network.labels.get(COMPOSE_CONFIG_HASH_LABEL).cloned()))
 }
 
-/// Build the operation list for an `Up`: the up, then the marker install,
-/// which requires it. Where `after_down_id` is `Some`, the up requires that
-/// id too, which an operation the caller adds beside these must carry. Used by
-/// both `Up` and `Recreate` changes so the causality wiring lives in one
-/// place.
+/// Build the operation list for an `Up`: one operation, which brings the
+/// project up and then installs the marker. Where `after_down_id` is
+/// `Some`, it requires that id, which an operation the caller adds beside
+/// it must carry. Used by both `Up` and `Recreate` changes so the causality
+/// wiring lives in one place.
 fn up_ops(
     project: String,
     files: Vec<SourceName>,
     working_dir: SourceName,
     env_file: Option<SourceName>,
-    config_hash: String,
     sudo: bool,
     after_down_id: Option<&'static str>,
 ) -> Vec<CausalityTree<Operation>> {
-    let mut ops: Vec<CausalityTree<Operation>> = Vec::new();
-
-    let up_meta = CausalityMeta {
+    let meta = CausalityMeta {
         id: Some("compose_up".into()),
         requires: after_down_id.map(|id| vec![id.into()]).unwrap_or_default(),
         ..CausalityMeta::default()
     };
-    ops.push(CausalityTree::leaf(
-        up_meta,
-        Operation::PodmanCompose(PodmanComposeOperation::Up {
-            project: project.clone(),
+    vec![CausalityTree::leaf(
+        meta,
+        Operation::PodmanCompose(PodmanComposeOperation::UpAndMark {
+            project,
             files,
             working_dir,
             env_file,
             sudo,
-            spans: ComposeSpans::default(),
         }),
-    ));
-
-    ops.push(CausalityTree::leaf(
-        CausalityMeta::requires(vec!["compose_up".into()]),
-        Operation::PodmanCompose(PodmanComposeOperation::MarkerInstall {
-            project,
-            config_hash,
-            sudo,
-        }),
-    ));
-
-    ops
+    )]
 }
 
 /// The id of a down's teardown, which a recreate's up requires.
@@ -677,14 +715,13 @@ fn down_ops(project: String, sudo: bool) -> Vec<CausalityTree<Operation>> {
 
 /// Build the operation list for a `Recreate`: the operations of a `Down`,
 /// then those of an `Up`, whose up requires the down's [`COMPOSE_DOWN_ID`].
-/// So the scheduler runs them in turn: marker uninstall, down, up, marker
-/// install.
+/// So the scheduler runs them in turn: marker uninstall, down, then the up
+/// that installs the marker.
 fn recreate_ops(
     project: String,
     files: Vec<SourceName>,
     working_dir: SourceName,
     env_file: Option<SourceName>,
-    config_hash: String,
     sudo: bool,
 ) -> Vec<CausalityTree<Operation>> {
     let mut ops = down_ops(project.clone(), sudo);
@@ -693,61 +730,11 @@ fn recreate_ops(
         files,
         working_dir,
         env_file,
-        config_hash,
         sudo,
         Some(COMPOSE_DOWN_ID),
     );
     ops.extend(up);
     ops
-}
-
-/// Compute the SHA-256 of the compose project's declared spec. Stored as
-/// the [`COMPOSE_CONFIG_HASH_LABEL`] on the marker network at apply time
-/// and compared against on every state observation to detect drift.
-///
-/// Inputs are taken in declaration order with `\0` separators so reordering
-/// the `files` list (which has meaningful compose-merge semantics) busts
-/// the hash and triggers a recreate. The wire-version prefix
-/// ([`COMPOSE_CONFIG_HASH_WIRE_VERSION`]) lets a future input-schema change
-/// be observably distinct: bump it, and every existing marker is invalidated
-/// on the next apply.
-///
-/// Including the `sudo` flag in the hash means a runtime switch
-/// (rootless ↔ rootful) produces a distinct hash even though the two
-/// runtimes maintain entirely separate marker networks - matches the
-/// single-container resource's per-spec philosophy.
-fn compose_config_hash(
-    project: &str,
-    sudo: bool,
-    files: &[(SourceName, Vec<u8>)],
-    env_file: Option<(&SourceName, &[u8])>,
-) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(COMPOSE_CONFIG_HASH_WIRE_VERSION.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(project.as_bytes());
-    hasher.update(b"\0");
-    hasher.update([if sudo { 0x01 } else { 0x00 }]);
-    hasher.update(b"\0");
-    let file_count = u32::try_from(files.len()).unwrap_or(u32::MAX);
-    hasher.update(file_count.to_le_bytes());
-    for (_path, bytes) in files {
-        hasher.update(bytes);
-        hasher.update(b"\0");
-    }
-    match env_file {
-        Some((_path, bytes)) => {
-            hasher.update([0x01]);
-            hasher.update(bytes);
-        }
-        None => hasher.update([0x00]),
-    }
-    let digest = hasher.finalize();
-    let mut out = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
 }
 
 /// Span-aware errors surfaced by [`PodmanComposeParams::prepare`].
@@ -772,11 +759,12 @@ pub enum PodmanComposePrepareError {
 }
 
 impl PodmanComposeParams {
-    /// Read the compose files referenced by the params and bake the
-    /// resulting hash into the params. Called by the apply pipeline between
+    /// Read the compose files referenced by the params and bake what a
+    /// change holds of them, a [`ComposeContent`], into the params. Called
+    /// by the apply pipeline between
     /// [`crate::ResourceParams::validate_host_paths`] and the `resources()`
     /// expansion. For `Absent` variants this is a pass-through. Each file is
-    /// read where the project at `root` holds it, and the hash is of what
+    /// read where the project at `root` holds it, and the content is of what
     /// the files hold, so it is the same whatever `root` is.
     pub async fn prepare(self, root: &Path) -> Result<Self, PodmanComposePrepareError> {
         match self {
@@ -789,11 +777,10 @@ impl PodmanComposeParams {
                 working_dir_span,
                 env_file,
                 env_file_span,
-                config_hash: _,
+                content: _,
                 sudo,
             } => {
-                let mut files_with_bytes: Vec<(SourceName, Vec<u8>)> =
-                    Vec::with_capacity(files.len());
+                let mut files_bytes: Vec<Vec<u8>> = Vec::with_capacity(files.len());
                 for (index, file) in files.iter().enumerate() {
                     let bytes = tokio::fs::read(file.location(root))
                         .await
@@ -803,27 +790,30 @@ impl PodmanComposeParams {
                             index,
                             source,
                         })?;
-                    files_with_bytes.push((file.clone(), bytes));
+                    files_bytes.push(bytes);
                 }
-                let env_file_bytes = match (env_file.as_ref(), env_file_span.as_ref()) {
+                // Only the env file's length is read: nothing held from
+                // here on is worked out from its bytes.
+                let env_file_len = match (env_file.as_ref(), env_file_span.as_ref()) {
                     (Some(ef), Some(span)) => {
-                        let bytes = tokio::fs::read(ef.location(root)).await.map_err(|source| {
-                            PodmanComposePrepareError::ComposeEnvFileRead {
-                                path: ef.clone(),
-                                span: span.clone(),
-                                source,
-                            }
-                        })?;
-                        Some(bytes)
+                        let metadata =
+                            tokio::fs::metadata(ef.location(root))
+                                .await
+                                .map_err(|source| {
+                                    PodmanComposePrepareError::ComposeEnvFileRead {
+                                        path: ef.clone(),
+                                        span: span.clone(),
+                                        source,
+                                    }
+                                })?;
+                        Some(metadata.len())
                     }
                     _ => None,
                 };
-                let hash = compose_config_hash(
-                    &project,
-                    sudo,
-                    &files_with_bytes,
-                    env_file.as_ref().zip(env_file_bytes.as_deref()),
-                );
+                let content = ComposeContent {
+                    files_hash: compose_files_hash(&project, sudo, &files_bytes),
+                    env_file_len,
+                };
                 Ok(PodmanComposeParams::Present {
                     project,
                     project_span,
@@ -833,7 +823,7 @@ impl PodmanComposeParams {
                     working_dir_span,
                     env_file,
                     env_file_span,
-                    config_hash: Some(hash),
+                    content: Some(content),
                     sudo,
                 })
             }
@@ -849,24 +839,81 @@ mod tests {
 
     use super::*;
 
-    fn resource(project: &str, hash: &str) -> PodmanComposeResource {
+    fn content(files_hash: &str) -> ComposeContent {
+        ComposeContent {
+            files_hash: files_hash.into(),
+            env_file_len: None,
+        }
+    }
+
+    fn resource(project: &str) -> PodmanComposeResource {
         PodmanComposeResource::Present {
             project: project.into(),
             files: vec![SourceName::Outside("/etc/compose/app.yaml".into())],
             working_dir: SourceName::Outside("/etc/compose".into()),
             env_file: None,
-            config_hash: hash.into(),
+            content: content("abc123"),
             sudo: false,
         }
     }
 
     #[test]
-    fn change_none_when_hash_matches() {
-        let r = resource("app", "abc123");
-        let s = PodmanComposeState::Present {
-            config_hash: Some("abc123".into()),
-        };
+    fn change_none_when_the_marker_is_the_plan_s() {
+        let r = resource("app");
+        let s = PodmanComposeState::Present { as_planned: true };
         assert!(PodmanCompose::change(&r, &s).is_none());
+    }
+
+    /// A reader of the stream who holds the compose files hashes them, and
+    /// has every field here but the length. So two env files of one length
+    /// are held alike.
+    #[tokio::test]
+    async fn prepare_holds_of_an_env_file_its_length_and_nothing_worked_out_from_its_bytes() {
+        let dir = tempfile::tempdir().expect("a scratch project");
+        let compose = b"services: {}\n";
+        std::fs::write(dir.path().join("compose.yaml"), compose).expect("write the compose file");
+        let span = || Span::new(rimu::SourceId::empty(), 0, 0);
+        let prepared = async |env: &str| {
+            std::fs::write(dir.path().join("app.env"), env).expect("write the env file");
+            let params = PodmanComposeParams::Present {
+                project: "app".into(),
+                project_span: span(),
+                files: vec![SourceName::InProject("compose.yaml".into())],
+                files_spans: vec![span()],
+                working_dir: SourceName::InProject("".into()),
+                working_dir_span: span(),
+                env_file: Some(SourceName::InProject("app.env".into())),
+                env_file_span: Some(span()),
+                content: None,
+                sudo: false,
+            };
+            match params.prepare(dir.path()).await.expect("prepare") {
+                PodmanComposeParams::Present { content, .. } => content.expect("a content"),
+                other => panic!("expected Present, got {other:?}"),
+            }
+        };
+
+        let held = prepared("PIN=4827\n").await;
+
+        assert_eq!(
+            held,
+            ComposeContent {
+                files_hash: compose_files_hash("app", false, &[compose.to_vec()]),
+                env_file_len: Some(9),
+            }
+        );
+        assert_eq!(prepared("PIN=9310\n").await, held);
+    }
+
+    /// A project with no env file has a marker of its compose files alone.
+    /// What a change holds of those files is still no marker.
+    #[test]
+    fn the_hash_of_the_compose_files_is_never_a_marker() {
+        let files = [b"services: {}\n".to_vec()];
+        assert_ne!(
+            compose_files_hash("app", false, &files),
+            compose_config_hash("app", false, &files, None)
+        );
     }
 
     #[test]
@@ -874,26 +921,16 @@ mod tests {
         // Adoption: marker missing on a project the operator may have
         // brought up manually. The eventual `up -d` is mostly idempotent
         // and installs the marker on the way through.
-        let r = resource("app", "abc123");
+        let r = resource("app");
         let s = PodmanComposeState::Absent;
         let change = PodmanCompose::change(&r, &s).expect("change");
         assert!(matches!(change, PodmanComposeChange::Up { .. }));
     }
 
     #[test]
-    fn change_recreate_when_hash_differs() {
-        let r = resource("app", "newhash");
-        let s = PodmanComposeState::Present {
-            config_hash: Some("oldhash".into()),
-        };
-        let change = PodmanCompose::change(&r, &s).expect("change");
-        assert!(matches!(change, PodmanComposeChange::Recreate { .. }));
-    }
-
-    #[test]
-    fn change_recreate_when_label_missing() {
-        let r = resource("app", "abc123");
-        let s = PodmanComposeState::Present { config_hash: None };
+    fn change_recreate_when_the_marker_is_not_the_plan_s() {
+        let r = resource("app");
+        let s = PodmanComposeState::Present { as_planned: false };
         let change = PodmanCompose::change(&r, &s).expect("change");
         assert!(matches!(change, PodmanComposeChange::Recreate { .. }));
     }
@@ -904,9 +941,7 @@ mod tests {
             project: "app".into(),
             sudo: false,
         };
-        let s = PodmanComposeState::Present {
-            config_hash: Some("abc123".into()),
-        };
+        let s = PodmanComposeState::Present { as_planned: false };
         let change = PodmanCompose::change(&r, &s).expect("change");
         assert!(matches!(change, PodmanComposeChange::Down { .. }));
     }
@@ -924,7 +959,7 @@ mod tests {
             ],
             working_dir: SourceName::Outside("/c".into()),
             env_file: Some(SourceName::Outside("/c/.env".into())),
-            config_hash: "h".into(),
+            content: content("h"),
             sudo: true,
         };
         let change = PodmanCompose::change(&r, &PodmanComposeState::Absent).expect("change");
@@ -955,105 +990,6 @@ mod tests {
         };
         let s = PodmanComposeState::Absent;
         assert!(PodmanCompose::change(&r, &s).is_none());
-    }
-
-    fn file_bytes(path: &str, body: &[u8]) -> (SourceName, Vec<u8>) {
-        (SourceName::Outside(path.into()), body.to_vec())
-    }
-
-    #[test]
-    fn hash_changes_when_project_name_changes() {
-        let files = vec![file_bytes(
-            "/c/a.yaml",
-            b"services:\n  web:\n    image: nginx\n",
-        )];
-        let a = compose_config_hash("app", false, &files, None);
-        let b = compose_config_hash("renamed", false, &files, None);
-        assert_ne!(a, b);
-    }
-
-    #[test]
-    fn hash_changes_when_file_bytes_change() {
-        let a = compose_config_hash(
-            "app",
-            false,
-            &[file_bytes(
-                "/c/a.yaml",
-                b"services: { a: { image: nginx } }",
-            )],
-            None,
-        );
-        let b = compose_config_hash(
-            "app",
-            false,
-            &[file_bytes(
-                "/c/a.yaml",
-                b"services: { a: { image: redis } }",
-            )],
-            None,
-        );
-        assert_ne!(a, b);
-    }
-
-    #[test]
-    fn hash_changes_when_file_order_changes() {
-        let a_bytes = b"services:\n  a: { image: nginx }\n";
-        let b_bytes = b"services:\n  a: { image: redis }\n";
-        let a = compose_config_hash(
-            "app",
-            false,
-            &[
-                file_bytes("/c/a.yaml", a_bytes),
-                file_bytes("/c/b.yaml", b_bytes),
-            ],
-            None,
-        );
-        let b = compose_config_hash(
-            "app",
-            false,
-            &[
-                file_bytes("/c/b.yaml", b_bytes),
-                file_bytes("/c/a.yaml", a_bytes),
-            ],
-            None,
-        );
-        assert_ne!(a, b);
-    }
-
-    #[test]
-    fn hash_changes_when_env_file_added() {
-        let files = vec![file_bytes("/c/a.yaml", b"x")];
-        let env_path = SourceName::Outside("/c/.env".into());
-        let env_bytes: &[u8] = b"X=1\n";
-        let without = compose_config_hash("app", false, &files, None);
-        let with = compose_config_hash("app", false, &files, Some((&env_path, env_bytes)));
-        assert_ne!(without, with);
-    }
-
-    #[test]
-    fn hash_changes_when_env_file_contents_change() {
-        let files = vec![file_bytes("/c/a.yaml", b"x")];
-        let env_path = SourceName::Outside("/c/.env".into());
-        let a = compose_config_hash("app", false, &files, Some((&env_path, b"X=1\n")));
-        let b = compose_config_hash("app", false, &files, Some((&env_path, b"X=2\n")));
-        assert_ne!(a, b);
-    }
-
-    #[test]
-    fn hash_changes_when_sudo_flag_flips() {
-        let files = vec![file_bytes("/c/a.yaml", b"x")];
-        let rootless = compose_config_hash("app", false, &files, None);
-        let rootful = compose_config_hash("app", true, &files, None);
-        assert_ne!(rootless, rootful);
-    }
-
-    #[test]
-    fn hash_stable_across_repeat_compute() {
-        let files = vec![file_bytes("/c/a.yaml", b"a"), file_bytes("/c/b.yaml", b"b")];
-        assert_eq!(
-            compose_config_hash("app", false, &files, None),
-            compose_config_hash("app", false, &files, None)
-        );
     }
 
     // -- parser ------------------------------------------------------------
@@ -1248,30 +1184,39 @@ mod tests {
     // -- operations lowering ----------------------------------------------
 
     #[test]
-    fn up_change_lowers_to_up_plus_marker_install() {
+    fn up_change_lowers_to_the_up_that_installs_the_marker() {
         let change = PodmanComposeChange::Up {
             project: "app".into(),
             files: vec![SourceName::Outside("/c/a.yaml".into())],
             working_dir: SourceName::Outside("/c".into()),
             env_file: None,
-            config_hash: "h".into(),
+            content: content("h"),
             sudo: false,
         };
         let ops = PodmanCompose::operations(change);
-        assert_eq!(ops.len(), 2);
+        assert!(
+            matches!(
+                ops.as_slice(),
+                [CausalityTree::Leaf {
+                    node: Operation::PodmanCompose(PodmanComposeOperation::UpAndMark { .. }),
+                    ..
+                }]
+            ),
+            "{ops:?}"
+        );
     }
 
     /// The scheduler, not the list's order, decides what runs when: so the
     /// operations are scheduled here by `compute_epochs`, as an apply orders
     /// one atom's operations.
     #[test]
-    fn a_recreate_s_operations_schedule_into_four_epochs_marker_uninstall_down_up_marker_install() {
+    fn a_recreate_s_operations_schedule_into_three_epochs_marker_uninstall_down_up_and_mark() {
         let change = PodmanComposeChange::Recreate {
             project: "app".into(),
             files: vec![SourceName::Outside("/c/a.yaml".into())],
             working_dir: SourceName::Outside("/c".into()),
             env_file: None,
-            config_hash: "h".into(),
+            content: content("h"),
             sudo: false,
         };
         let tree = CausalityTree::branch(
@@ -1292,10 +1237,9 @@ mod tests {
                             ..
                         }) => "marker uninstall",
                         Operation::PodmanCompose(PodmanComposeOperation::Down { .. }) => "down",
-                        Operation::PodmanCompose(PodmanComposeOperation::Up { .. }) => "up",
-                        Operation::PodmanCompose(PodmanComposeOperation::MarkerInstall {
-                            ..
-                        }) => "marker install",
+                        Operation::PodmanCompose(PodmanComposeOperation::UpAndMark { .. }) => {
+                            "up and mark"
+                        }
                         other => panic!("not an operation of a compose project: {other:?}"),
                     })
                     .collect()
@@ -1303,12 +1247,7 @@ mod tests {
             .collect();
         assert_eq!(
             names,
-            [
-                vec!["marker uninstall"],
-                vec!["down"],
-                vec!["up"],
-                vec!["marker install"],
-            ]
+            [vec!["marker uninstall"], vec!["down"], vec!["up and mark"],]
         );
     }
 
@@ -1344,7 +1283,10 @@ mod key_tests {
             working_dir_span: span(),
             env_file: None,
             env_file_span: None,
-            config_hash: Some("0".repeat(64)),
+            content: Some(ComposeContent {
+                files_hash: "0".repeat(64),
+                env_file_len: None,
+            }),
             sudo,
         };
         let absent = |sudo| PodmanComposeParams::Absent {
@@ -1362,7 +1304,7 @@ mod key_tests {
 
     #[test]
     fn two_podman_compose_atoms_of_one_key_agree_on_one_state_and_one_set_of_files() {
-        let present = |file: &str, config_hash: &str| {
+        let present = |file: &str, files_hash: &str| {
             ResourceParams::PodmanCompose(PodmanComposeParams::Present {
                 project: "blog".into(),
                 project_span: span(),
@@ -1372,7 +1314,10 @@ mod key_tests {
                 working_dir_span: span(),
                 env_file: None,
                 env_file_span: None,
-                config_hash: Some(config_hash.repeat(64)),
+                content: Some(ComposeContent {
+                    files_hash: files_hash.repeat(64),
+                    env_file_len: None,
+                }),
                 sudo: false,
             })
         };

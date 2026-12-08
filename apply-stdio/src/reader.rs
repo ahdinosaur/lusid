@@ -362,6 +362,28 @@ mod tests {
         );
     }
 
+    /// A stream of version 35 holds a compose project's marker, the
+    /// SHA-256 of its compose files and its env file, which checks a guess
+    /// at a short secret in the env file for whoever holds the compose
+    /// files. A reader of this version takes no line of one.
+    #[test]
+    fn a_stream_that_holds_the_marker_of_a_compose_project_is_refused_by_its_version() {
+        const BEFORE: u32 = 35;
+        const { assert!(STREAM_VERSION > BEFORE) };
+
+        let error = StreamReader::new()
+            .read(version_line(BEFORE).as_bytes())
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                StreamError::UnknownVersion { read, known }
+                    if read == BEFORE && known == STREAM_VERSION
+            ),
+            "{error:?}"
+        );
+    }
+
     /// Version 27 holds nothing of what a run leaves on a machine that is
     /// not booted: the two events, the `left_offline` of a change set's
     /// answer and of its handler, and a unit's state with no `active`. A

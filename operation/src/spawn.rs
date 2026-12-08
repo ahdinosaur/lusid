@@ -4,7 +4,7 @@
 use std::pin::Pin;
 
 use lusid_cmd::{Command, CommandError, CommandOutput};
-use tokio::process::{ChildStderr, ChildStdout};
+use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
 
 /// The future an operation returns for its command.
 pub type CommandFuture<E> = Pin<Box<dyn Future<Output = Result<(), E>> + Send + 'static>>;
@@ -22,8 +22,25 @@ pub type CommandFuture<E> = Pin<Box<dyn Future<Output = Result<(), E>> + Send + 
 /// `E` is the caller's `ApplyError`, which each operation family maps
 /// `CommandError` into.
 pub async fn spawn_checked<E>(
-    mut cmd: Command,
+    cmd: Command,
 ) -> Result<(CommandFuture<E>, ChildStdout, ChildStderr), E>
+where
+    E: From<CommandError> + Send + 'static,
+{
+    let (future, stdout, stderr, stdin) = spawn_checked_reading::<E>(cmd).await?;
+    // Nothing writes to the command, so it reads end of input at once
+    // rather than waiting on a pipe that never fills.
+    drop(stdin);
+    Ok((future, stdout, stderr))
+}
+
+/// As [`spawn_checked`], for a command that reads what its operation
+/// writes it: the command's stdin comes back too. The caller writes to it
+/// and drops it, and the command reads end of input then. What is written
+/// there is no word of the command, so no error names it.
+pub async fn spawn_checked_reading<E>(
+    mut cmd: Command,
+) -> Result<(CommandFuture<E>, ChildStdout, ChildStderr, ChildStdin), E>
 where
     E: From<CommandError> + Send + 'static,
 {
@@ -35,9 +52,6 @@ where
         status,
         id: _,
     } = cmd.output().await?;
-    // Nothing writes to an operation's command, so it reads end of input at
-    // once rather than waiting on a pipe that never fills.
-    drop(stdin);
     let future: CommandFuture<E> = Box::pin(async move {
         let status = status.await?;
         if !status.success() {
@@ -45,5 +59,5 @@ where
         }
         Ok(())
     });
-    Ok((future, stdout, stderr))
+    Ok((future, stdout, stderr, stdin))
 }

@@ -1644,11 +1644,11 @@ async fn read_plan(
         })
         .collect();
 
-    // Post-validation preparation. Today only `@resource/podman` compose
-    // variants do work here (reading the compose files to compute the
-    // declared config hash). Other variants pass through. We thread this in
-    // owned-self form via `map_result_async` so the hash lands on the
-    // ResourceParams before `resources()` expansion sees them.
+    // Post-validation preparation. Today only `@resource/podman-compose`
+    // does work here (reading the compose files for what a change holds of
+    // them). Other variants pass through. We thread this in owned-self form
+    // via `map_result_async` so that content lands on the ResourceParams
+    // before `resources()` expansion sees them.
     let resource_params_flat = resource_params_flat
         .map_result_async(
             |params| async move {

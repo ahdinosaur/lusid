@@ -1645,7 +1645,7 @@ mod tests {
             working_dir_span: empty_span(),
             env_file,
             env_file_span,
-            config_hash: None,
+            content: None,
             sudo: false,
         })
     }
