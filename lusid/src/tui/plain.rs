@@ -1143,6 +1143,7 @@ mod tests {
     fn resource_leaf(path: &str) -> PlanTree<Atom> {
         let resource = Resource::File(FileResource::Present {
             mode: None,
+            owner: Default::default(),
             path: FilePath::new(path),
             sudo: false,
         });

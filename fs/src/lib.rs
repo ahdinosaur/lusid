@@ -455,6 +455,73 @@ pub async fn change_owner<P: AsRef<Path>>(
     change_owner_by_id(path, uid, gid).await
 }
 
+/// The user and the group a file that a write makes is to belong to, by
+/// name. A part that is `None` is left as the write leaves it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Owner<'a> {
+    /// The name of the user the file belongs to.
+    pub user: Option<&'a str>,
+    /// The name of the group the file belongs to.
+    pub group: Option<&'a str>,
+}
+
+impl<'a> Owner<'a> {
+    /// The parts of this owner that name a user and a group on this
+    /// machine. A name that names none, or that cannot be looked up here,
+    /// is dropped.
+    pub fn known(self) -> Owner<'a> {
+        Owner {
+            user: self.user.filter(|user| uid_of(user).is_some()),
+            group: self.group.filter(|group| gid_of(group).is_some()),
+        }
+    }
+}
+
+fn uid_of(user: &str) -> Option<u32> {
+    let user = User::from_name(user).ok().flatten()?;
+    Some(user.uid.as_raw())
+}
+
+fn gid_of(group: &str) -> Option<u32> {
+    let group = Group::from_name(group).ok().flatten()?;
+    Some(group.gid.as_raw())
+}
+
+/// Give the file at `path` what of `owner` this process may give it: the
+/// names that name a user and a group here, where the kernel lets this
+/// process give them. A process that is not root gives a file a group it
+/// is in, and no other user: where it may not give the user, it gives the
+/// group alone. A process in a user namespace gives no id the namespace
+/// does not map.
+///
+/// What it may not give, the file keeps as its writer made it, and no
+/// error says so here: a write that is given an owner is followed by the
+/// atoms of its file's `user` and `group`, which fail where the owner
+/// cannot be given and say why. So the write fails no sooner than they.
+async fn give_what_may_be_given(path: &Path, owner: Owner<'_>) -> Result<(), FsError> {
+    let uid = owner.user.and_then(uid_of);
+    let gid = owner.group.and_then(gid_of);
+    if uid.is_none() && gid.is_none() {
+        return Ok(());
+    }
+    // `EINVAL` is an id that the user namespace the process runs in does
+    // not map.
+    let refused = |given: &Result<(), FsError>| {
+        matches!(given, Err(FsError::ChangeOwner { source, .. })
+            if matches!(source.raw_os_error(), Some(nix::libc::EPERM | nix::libc::EINVAL)))
+    };
+    let given = change_owner_by_id(path, uid, gid).await;
+    if !refused(&given) {
+        return given;
+    }
+    // One `chown` gives both or neither, so the group goes again alone.
+    if uid.is_none() || gid.is_none() {
+        return Ok(());
+    }
+    let given = change_owner_by_id(path, None, gid).await;
+    if refused(&given) { Ok(()) } else { given }
+}
+
 pub async fn get_owner_user<P: AsRef<Path>>(path: P) -> Result<Option<User>, FsError> {
     let p = path.as_ref();
     let metadata = fs::metadata(p).await.map_err(|source| FsError::Metadata {
@@ -529,7 +596,7 @@ pub async fn write_file<P: AsRef<Path>>(path: P, data: &[u8]) -> Result<(), FsEr
 /// temp file (permissions, owner, times - so users don't see a file whose mode changed
 /// when it shouldn't have), then rename. Readers never observe a partial write.
 pub async fn write_file_atomic<P: AsRef<Path>>(path: P, data: &[u8]) -> Result<(), FsError> {
-    write_file_atomic_with_initial_mode(path, data, None).await
+    write_file_atomic_with_initial_mode(path, data, None, Owner::default()).await
 }
 
 /// Atomically write `data` to `path`, applying `initial_mode` to the
@@ -545,10 +612,14 @@ pub async fn write_file_atomic<P: AsRef<Path>>(path: P, data: &[u8]) -> Result<(
 /// metadata is NOT copied - the caller's explicit mode wins. Otherwise,
 /// the destination's metadata (mode/owner/times) is preserved across
 /// the write so users don't see surprising mode changes.
+///
+/// The file is then given what of `owner` this process may give it, over
+/// the owner of a file that was at `path`, before it is renamed.
 pub async fn write_file_atomic_with_initial_mode<P: AsRef<Path>>(
     path: P,
     data: &[u8],
     initial_mode: Option<u32>,
+    owner: Owner<'_>,
 ) -> Result<(), FsError> {
     let dest_path = path.as_ref();
     let temp_path = temporary_path_for(dest_path);
@@ -575,6 +646,7 @@ pub async fn write_file_atomic_with_initial_mode<P: AsRef<Path>>(
     if initial_mode.is_none() && path_exists(dest_path).await? {
         copy_metadata(dest_path, &temp_path).await?;
     }
+    give_what_may_be_given(&temp_path, owner).await?;
 
     // Rename temporary path to destination path.
     rename_file(&temp_path, dest_path).await?;
@@ -587,16 +659,20 @@ pub async fn write_file_atomic_with_initial_mode<P: AsRef<Path>>(
 const WHILE_WRITTEN: u32 = 0o600;
 
 /// Atomically write `data` to `path`, which is then at `mode` exactly,
-/// whatever the umask and whatever a file that was at `path` had.
+/// whatever the umask and whatever a file that was at `path` had, and
+/// belongs to what of `owner` this process may give it.
 ///
 /// The sibling temp file is made for its owner alone, takes the bytes, is
-/// set to `mode` and only then renamed. So `path` never names a file at
-/// another mode than `mode`, and the bytes are never readable by more than
-/// `mode` lets read them.
+/// given the owner, set to `mode` and only then renamed. So `path` never
+/// names a file at another mode than `mode`, or the writer's where it may
+/// give it away, and the bytes are never readable by more than `mode`
+/// lets read them. The owner goes first: a change of owner may clear the
+/// set-ID bits of a mode.
 pub async fn write_file_atomic_at_mode<P: AsRef<Path>>(
     path: P,
     data: &[u8],
     mode: u32,
+    owner: Owner<'_>,
 ) -> Result<(), FsError> {
     let dest_path = path.as_ref();
     let temp_path = temporary_path_for(dest_path);
@@ -613,6 +689,7 @@ pub async fn write_file_atomic_at_mode<P: AsRef<Path>>(
         source,
     })?;
     drop(file);
+    give_what_may_be_given(&temp_path, owner).await?;
     change_mode(&temp_path, mode).await?;
 
     rename_file(&temp_path, dest_path).await
@@ -821,31 +898,28 @@ pub async fn copy_file_atomic<F: AsRef<Path>, T: AsRef<Path>>(
     from: F,
     to: T,
 ) -> Result<(), FsError> {
-    copy_file_atomic_with(from.as_ref(), to.as_ref(), None).await
+    copy_file_atomic_as(from, to, None, Owner::default()).await
 }
 
 /// Atomically copy `from` → `to`, as [`copy_file_atomic`] does, but for the
-/// mode: `to` is then at `mode` exactly, whatever the source's mode and the
-/// umask. The copy takes its source's times still.
+/// mode and the owner. With a `mode`, `to` is then at `mode` exactly,
+/// whatever the source's mode and the umask, and with none at its source's
+/// permission bits. It belongs to what of `owner` this process may give it.
+/// The copy takes its source's times still.
 ///
-/// The sibling temp file is made for its owner alone, takes the bytes, is
-/// set to `mode` and only then renamed. So `to` never names a file at
-/// another mode than `mode`.
-pub async fn copy_file_atomic_at_mode<F: AsRef<Path>, T: AsRef<Path>>(
+/// The sibling temp file is made for its owner alone where a `mode` is
+/// given, takes the bytes, is given the owner, set to the mode and only
+/// then renamed. So `to` never names a file at another mode than `mode`, or
+/// the writer's where it may give it away. The owner goes first: a change
+/// of owner may clear the set-ID bits of a mode.
+pub async fn copy_file_atomic_as<F: AsRef<Path>, T: AsRef<Path>>(
     from: F,
     to: T,
-    mode: u32,
-) -> Result<(), FsError> {
-    copy_file_atomic_with(from.as_ref(), to.as_ref(), Some(mode)).await
-}
-
-/// The copy of [`copy_file_atomic`], with the source's permission bits, and
-/// of [`copy_file_atomic_at_mode`], at `mode`.
-async fn copy_file_atomic_with(
-    from_path: &Path,
-    to_path: &Path,
     mode: Option<u32>,
+    owner: Owner<'_>,
 ) -> Result<(), FsError> {
+    let from_path = from.as_ref();
+    let to_path = to.as_ref();
     let temp_path = temporary_path_for(to_path);
 
     {
@@ -895,6 +969,7 @@ async fn copy_file_atomic_with(
                 path: from_path.to_path_buf(),
                 source,
             })?;
+        give_what_may_be_given(&temp_path, owner).await?;
         match mode {
             None => copy_permissions_and_times(&source_metadata, &temp_path).await?,
             Some(mode) => {
@@ -1274,7 +1349,7 @@ mod tests {
             .await
             .unwrap();
 
-        write_file_atomic_with_initial_mode(&dest, b"new", Some(0o600))
+        write_file_atomic_with_initial_mode(&dest, b"new", Some(0o600), Owner::default())
             .await
             .unwrap();
 
@@ -1336,8 +1411,7 @@ mod tests {
     /// `0o666` is a mode no umask in use leaves a new file at, so the copy
     /// is held to the mode it was given and not to one the umask cut.
     #[tokio::test]
-    async fn copy_file_atomic_at_mode_gives_the_copy_that_mode_whatever_its_source_s_and_the_umask()
-    {
+    async fn copy_file_atomic_as_gives_the_copy_its_mode_whatever_its_source_s_and_the_umask() {
         let dir = tempdir().unwrap();
         let source = dir.path().join("source");
         write_file(&source, b"new").await.unwrap();
@@ -1347,10 +1421,10 @@ mod tests {
         change_mode(&tight, 0o640).await.unwrap();
         let loose = dir.path().join("loose");
 
-        copy_file_atomic_at_mode(&source, &tight, 0o600)
+        copy_file_atomic_as(&source, &tight, Some(0o600), Owner::default())
             .await
             .unwrap();
-        copy_file_atomic_at_mode(&source, &loose, 0o666)
+        copy_file_atomic_as(&source, &loose, Some(0o666), Owner::default())
             .await
             .unwrap();
 
@@ -1361,13 +1435,13 @@ mod tests {
 
     /// A mode that lets its owner read nothing is a mode like any other.
     #[tokio::test]
-    async fn copy_file_atomic_at_mode_gives_a_mode_its_owner_cannot_read_under() {
+    async fn copy_file_atomic_as_gives_a_mode_its_owner_cannot_read_under() {
         let dir = tempdir().unwrap();
         let source = dir.path().join("source");
         let dest = dir.path().join("dest");
         write_file(&source, b"new").await.unwrap();
 
-        copy_file_atomic_at_mode(&source, &dest, 0o200)
+        copy_file_atomic_as(&source, &dest, Some(0o200), Owner::default())
             .await
             .unwrap();
 
@@ -1383,15 +1457,126 @@ mod tests {
         change_mode(&tight, 0o644).await.unwrap();
         let loose = dir.path().join("loose");
 
-        write_file_atomic_at_mode(&tight, b"new", 0o600)
+        write_file_atomic_at_mode(&tight, b"new", 0o600, Owner::default())
             .await
             .unwrap();
-        write_file_atomic_at_mode(&loose, b"new", 0o666)
+        write_file_atomic_at_mode(&loose, b"new", 0o666, Owner::default())
             .await
             .unwrap();
 
         assert_eq!(read_file_to_string(&tight).await.unwrap(), "new");
         assert_eq!(get_mode(&tight).await.unwrap() & 0o7777, 0o600);
         assert_eq!(get_mode(&loose).await.unwrap() & 0o7777, 0o666);
+    }
+
+    /// Each way a write that is given an owner lands a file: bytes at a
+    /// mode, bytes at the mode they are made at, and a copy at a mode or
+    /// at its source's. Each writes `bytes` to a file of its own in `dir`
+    /// and gives it `owner`.
+    async fn write_each_way(dir: &Path, bytes: &[u8], owner: Owner<'_>) -> Vec<PathBuf> {
+        let source = dir.join("source");
+        write_file(&source, bytes).await.unwrap();
+        let paths: Vec<PathBuf> = (0..4)
+            .map(|nth| dir.join(format!("written-{nth}")))
+            .collect();
+        write_file_atomic_at_mode(&paths[0], bytes, 0o640, owner)
+            .await
+            .unwrap();
+        write_file_atomic_with_initial_mode(&paths[1], bytes, None, owner)
+            .await
+            .unwrap();
+        copy_file_atomic_as(&source, &paths[2], Some(0o640), owner)
+            .await
+            .unwrap();
+        copy_file_atomic_as(&source, &paths[3], None, owner)
+            .await
+            .unwrap();
+        paths
+    }
+
+    /// The uid and the gid that own the file at `path`.
+    fn owner_ids(path: &Path) -> (u32, u32) {
+        let metadata = std::fs::metadata(path).unwrap();
+        (metadata.uid(), metadata.gid())
+    }
+
+    /// A process that is not root may give its file a group it is in, with
+    /// its own user or with one it may not give. The group is one of the
+    /// test's that a file it makes is not given, where it is in more than
+    /// one; in one alone, this holds that giving a file its own user and
+    /// group is no error.
+    #[tokio::test]
+    async fn a_write_gives_its_file_its_writer_s_user_and_a_group_it_is_in() {
+        let dir = tempdir().unwrap();
+        let uid = nix::unistd::geteuid();
+        let made = std::fs::metadata(dir.path()).unwrap().gid();
+        let groups = nix::unistd::getgroups().unwrap();
+        let gid = groups
+            .iter()
+            .map(|gid| gid.as_raw())
+            .find(|&gid| gid != made && Group::from_gid(gid.into()).ok().flatten().is_some())
+            .unwrap_or(made);
+        let user = User::from_uid(uid)
+            .unwrap()
+            .expect("the test's user has a name");
+        let group = Group::from_gid(gid.into())
+            .unwrap()
+            .expect("the group has a name");
+        let root = User::from_uid(0.into()).unwrap().expect("uid 0 has a name");
+        // Its own user, and root, whom a process that is not root may not
+        // give a file: the group is given all the same.
+        let owners = [
+            Owner {
+                user: Some(&user.name),
+                group: Some(&group.name),
+            },
+            Owner {
+                user: Some(&root.name),
+                group: Some(&group.name),
+            },
+        ];
+
+        for (nth, owner) in owners.into_iter().enumerate() {
+            let dir = dir.path().join(nth.to_string());
+            create_dir(&dir).await.unwrap();
+            for path in write_each_way(&dir, b"x", owner).await {
+                assert_eq!(owner_ids(&path), (uid.as_raw(), gid), "{}", path.display());
+                assert_eq!(read_file_to_string(&path).await.unwrap(), "x");
+            }
+        }
+    }
+
+    /// The atoms of the file's `user` and `group` run after the write, and
+    /// fail there and say why: the write lands its bytes as its writer's.
+    #[tokio::test]
+    async fn a_write_given_an_owner_that_names_nobody_here_or_that_it_may_not_give_lands_as_its_writer_s()
+     {
+        let dir = tempdir().unwrap();
+        let uid = nix::unistd::geteuid().as_raw();
+        let root = User::from_uid(0.into()).unwrap().expect("uid 0 has a name");
+        let root_group = Group::from_gid(0.into())
+            .unwrap()
+            .expect("gid 0 has a name");
+        let nobody = Owner {
+            user: Some("lusid-test-no-such-user"),
+            group: Some("lusid-test-no-such-group"),
+        };
+        // A process that is root may give a file to root: it is its own.
+        let not_to_give = Owner {
+            user: Some(&root.name),
+            group: Some(&root_group.name),
+        };
+
+        for (nth, owner) in [nobody, not_to_give].into_iter().enumerate() {
+            let dir = dir.path().join(nth.to_string());
+            create_dir(&dir).await.unwrap();
+            let made = std::fs::metadata(&dir).unwrap().gid();
+            for path in write_each_way(&dir, b"x", owner).await {
+                assert_eq!(owner_ids(&path), (uid, made), "{}", path.display());
+                assert_eq!(read_file_to_string(&path).await.unwrap(), "x");
+            }
+        }
+        assert_eq!(nobody.known(), Owner::default());
+        assert_eq!(not_to_give.known(), not_to_give);
     }
 }

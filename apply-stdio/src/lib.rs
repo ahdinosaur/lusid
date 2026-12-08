@@ -126,7 +126,7 @@ pub use unapproved::{Difference, Unapproved};
 /// A new field of a change or of a handler's operation raises it too: a
 /// reader that skips the field works out another digest for the change set
 /// than the one it states, and refuses it.
-pub const STREAM_VERSION: u32 = 33;
+pub const STREAM_VERSION: u32 = 34;
 
 /// One line of the stream: an event, its place in the run's stream, and
 /// when it was written.
@@ -2297,6 +2297,7 @@ mod tests {
     fn resource_leaf(path: &str) -> PlanTree<Atom> {
         let resource = Resource::File(FileResource::Present {
             mode: None,
+            owner: Default::default(),
             path: FilePath::new(path),
             sudo: false,
         });

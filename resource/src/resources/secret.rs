@@ -32,7 +32,7 @@ use lusid_causality::{CausalityMeta, CausalityTree};
 use lusid_ctx::Context;
 use lusid_operation::{
     Operation,
-    operations::file::{FileGroup, FileMode, FilePath, FileUser},
+    operations::file::{FileGroup, FileMode, FileOwner, FilePath, FileUser},
 };
 use lusid_params::{DeclaredParams, Kind, Param, ParseError, Shape, StructFields};
 use rimu::Spanned;
@@ -144,6 +144,7 @@ impl ResourceType for Secret {
                     name,
                     path: path.clone(),
                     mode: None,
+                    owner: FileOwner::default(),
                     sudo,
                 },
             ),

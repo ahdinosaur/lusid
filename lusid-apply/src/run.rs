@@ -1777,6 +1777,7 @@ mod tests {
     fn file(path: &str) -> Resource {
         Resource::File(FileResource::Present {
             mode: None,
+            owner: Default::default(),
             path: FilePath::new(path),
             sudo: false,
         })
@@ -3320,6 +3321,7 @@ mod tests {
         let sourced = || {
             Resource::File(FileResource::Sourced {
                 mode: None,
+                owner: Default::default(),
                 source: SourceName::InProject("source".into()),
                 path: FilePath::new("/a"),
                 is_secret: false,

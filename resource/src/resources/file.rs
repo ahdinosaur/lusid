@@ -7,7 +7,9 @@ use lusid_ctx::Context;
 use lusid_fs::SymlinkTarget;
 use lusid_operation::{
     Operation,
-    operations::file::{FileGroup, FileMode, FileOperation, FilePath, FileSource, FileUser},
+    operations::file::{
+        FileGroup, FileMode, FileOperation, FileOwner, FilePath, FileSource, FileUser,
+    },
 };
 use lusid_params::{DeclaredParams, Kind, Param, ParseError, Shape, SourceName, StructFields};
 use rimu::{Span, Spanned};
@@ -330,11 +332,16 @@ pub enum FileResource {
         /// [`Content::Redacted`].
         is_secret: bool,
         /// The mode a write lands the file at: the one the file's mode
-        /// atom asks, which [`FileResource::written_at`] tells this atom
-        /// once the atoms of each key are one. `None` as an item makes
-        /// the atom, and where no item declares a mode for the file.
+        /// atom asks, which [`FileResource::told`] tells this atom once
+        /// the atoms of each key are one. `None` as an item makes the
+        /// atom, and where no item declares a mode for the file.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mode: Option<FileMode>,
+        /// The user and the group a write gives the file: those the file's
+        /// `user` and `group` atoms ask, told as [`Self::Sourced::mode`]
+        /// is. Each is `None` where no item declares it.
+        #[serde(default, skip_serializing_if = "FileOwner::is_empty")]
+        owner: FileOwner,
         /// See [`FileParams::Sourced::sudo`]. Propagated into the emitted
         /// `FileChange`/`FileOperation` so the write happens under
         /// `sudo -n`.
@@ -356,6 +363,9 @@ pub enum FileResource {
         /// See [`FileResource::Sourced::mode`].
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mode: Option<FileMode>,
+        /// See [`FileResource::Sourced::owner`].
+        #[serde(default, skip_serializing_if = "FileOwner::is_empty")]
+        owner: FileOwner,
         /// `@resource/secret` doesn't expose `sudo:` today; this is always
         /// `false`. Carried on the variant for shape-parity with other
         /// `FileResource` arms - cheap insurance against a future
@@ -368,6 +378,9 @@ pub enum FileResource {
         /// See [`FileResource::Sourced::mode`].
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mode: Option<FileMode>,
+        /// See [`FileResource::Sourced::owner`].
+        #[serde(default, skip_serializing_if = "FileOwner::is_empty")]
+        owner: FileOwner,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         sudo: bool,
     },
@@ -396,24 +409,50 @@ pub enum FileResource {
     },
 }
 
+/// What the atom of one aspect of a file asks of it, which a write of the
+/// file is told so that it lands the file so: its mode, its user or its
+/// group.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileAspect {
+    /// The mode of `file.mode:<path>`.
+    Mode(FileMode),
+    /// The user of `file.user:<path>`.
+    User(FileUser),
+    /// The group of `file.group:<path>`.
+    Group(FileGroup),
+}
+
 impl FileResource {
-    /// For the atom of a file's mode: the key of the atom that writes the
-    /// file, and the mode. `None` for every other atom.
-    pub fn mode_of_its_file(&self) -> Option<(AtomKey, FileMode)> {
+    /// For the atom of a file's mode, user or group: the key of the atom
+    /// that writes the file, and what it asks. `None` for every other atom.
+    pub fn aspect_of_its_file(&self) -> Option<(AtomKey, FileAspect)> {
         match self {
-            FileResource::Mode { path, mode, .. } => Some((file_key(path), *mode)),
+            FileResource::Mode { path, mode, .. } => {
+                Some((file_key(path), FileAspect::Mode(*mode)))
+            }
+            FileResource::User { path, user, .. } => {
+                Some((file_key(path), FileAspect::User(user.clone())))
+            }
+            FileResource::Group { path, group, .. } => {
+                Some((file_key(path), FileAspect::Group(group.clone())))
+            }
             _ => None,
         }
     }
 
-    /// This atom, told the mode its file's mode atom asks: a write of the
-    /// file lands it at `mode`. An atom that writes no file is as it was.
-    pub fn written_at(mut self, mode: FileMode) -> Self {
+    /// This atom, told what the atom of an aspect of its file asks: a write
+    /// of the file lands it at that mode, or gives it that user or group.
+    /// An atom that writes no file is as it was.
+    pub fn told(mut self, aspect: FileAspect) -> Self {
         use FileResource::*;
         match &mut self {
-            Sourced { mode: told, .. } | Secret { mode: told, .. } | Present { mode: told, .. } => {
-                *told = Some(mode)
-            }
+            Sourced { mode, owner, .. }
+            | Secret { mode, owner, .. }
+            | Present { mode, owner, .. } => match aspect {
+                FileAspect::Mode(told) => *mode = Some(told),
+                FileAspect::User(told) => owner.user = Some(told),
+                FileAspect::Group(told) => owner.group = Some(told),
+            },
             Linked { .. } | Absent { .. } | Mode { .. } | User { .. } | Group { .. } => {}
         }
         self
@@ -526,6 +565,10 @@ pub enum FileChange {
         /// one: [`FileResource::Sourced::mode`].
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mode: Option<FileMode>,
+        /// The user and the group the write gives the file, where its item
+        /// declares them: [`FileResource::Sourced::owner`].
+        #[serde(default, skip_serializing_if = "FileOwner::is_empty")]
+        owner: FileOwner,
         before: Option<Content>,
         after: Content,
         /// Propagates the resource atom's `sudo:` flag to the emitted
@@ -563,7 +606,11 @@ impl Display for FileChange {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             FileChange::Write {
-                path, source, mode, ..
+                path,
+                source,
+                mode,
+                owner,
+                ..
             } => {
                 write!(f, "File::Write(path = {path}, source = ")?;
                 match source {
@@ -575,6 +622,9 @@ impl Display for FileChange {
                 }
                 if let Some(mode) = mode {
                     write!(f, ", mode = {mode}")?;
+                }
+                if !owner.is_empty() {
+                    write!(f, ", owner = {owner}")?;
                 }
                 write!(f, ")")
             }
@@ -689,6 +739,7 @@ impl ResourceType for File {
                         // keeps `File` itself secrets-agnostic.
                         is_secret: false,
                         mode: None,
+                        owner: FileOwner::default(),
                         sudo,
                     },
                 )];
@@ -718,6 +769,7 @@ impl ResourceType for File {
                     FileResource::Present {
                         path: path.clone(),
                         mode: None,
+                        owner: FileOwner::default(),
                         sudo,
                     },
                 )];
@@ -908,6 +960,7 @@ impl ResourceType for File {
                     source,
                     path,
                     mode,
+                    owner,
                     sudo,
                     ..
                 },
@@ -916,6 +969,7 @@ impl ResourceType for File {
                 path: path.clone(),
                 source: FileSource::Path(source.clone()),
                 mode: *mode,
+                owner: owner.clone(),
                 before: current.clone(),
                 after: desired.clone(),
                 sudo: *sudo,
@@ -938,6 +992,7 @@ impl ResourceType for File {
                     name,
                     path,
                     mode,
+                    owner,
                     sudo,
                 },
                 FileState::NotSourced { current, desired },
@@ -945,6 +1000,7 @@ impl ResourceType for File {
                 path: path.clone(),
                 source: FileSource::Secret(name.clone()),
                 mode: *mode,
+                owner: owner.clone(),
                 before: current.clone(),
                 after: desired.clone(),
                 sudo: *sudo,
@@ -952,16 +1008,23 @@ impl ResourceType for File {
 
             (FileResource::Secret { .. }, FileState::Sourced { .. }) => None,
 
-            (FileResource::Present { path, mode, sudo }, FileState::Absent) => {
-                Some(FileChange::Write {
-                    path: path.clone(),
-                    source: FileSource::Contents(Vec::new()),
-                    mode: *mode,
-                    before: None,
-                    after: Content::Bytes(Vec::new()),
-                    sudo: *sudo,
-                })
-            }
+            (
+                FileResource::Present {
+                    path,
+                    mode,
+                    owner,
+                    sudo,
+                },
+                FileState::Absent,
+            ) => Some(FileChange::Write {
+                path: path.clone(),
+                source: FileSource::Contents(Vec::new()),
+                mode: *mode,
+                owner: owner.clone(),
+                before: None,
+                after: Content::Bytes(Vec::new()),
+                sudo: *sudo,
+            }),
 
             (FileResource::Present { .. }, FileState::Present) => None,
 
@@ -1019,6 +1082,7 @@ impl ResourceType for File {
                 path,
                 source,
                 mode,
+                owner,
                 before: _,
                 after: _,
                 sudo,
@@ -1026,6 +1090,7 @@ impl ResourceType for File {
                 path,
                 source,
                 mode,
+                owner,
                 sudo,
             }),
             FileChange::CreateSymlink { source, path, sudo } => {
@@ -1098,6 +1163,7 @@ mod tests {
 
         let resource = FileResource::Sourced {
             mode: None,
+            owner: Default::default(),
             source: SourceName::within(dir.path(), &source),
             path: file_path(&target),
             is_secret: false,
@@ -1123,6 +1189,7 @@ mod tests {
 
         let resource = FileResource::Sourced {
             mode: None,
+            owner: Default::default(),
             source: SourceName::within(dir.path(), &source),
             path: file_path(&target),
             is_secret: false,
@@ -1151,6 +1218,7 @@ mod tests {
 
         let resource = FileResource::Sourced {
             mode: None,
+            owner: Default::default(),
             source: SourceName::within(dir.path(), &source),
             path: file_path(&target),
             is_secret: false,
@@ -1176,6 +1244,7 @@ mod tests {
 
         let resource = FileResource::Sourced {
             mode: None,
+            owner: Default::default(),
             source: SourceName::within(dir.path(), &source),
             path: file_path(&target),
             is_secret: true,
@@ -1260,6 +1329,7 @@ mod tests {
     fn change_for_sourced_not_sourced_writes_path_source() {
         let resource = FileResource::Sourced {
             mode: None,
+            owner: Default::default(),
             source: SourceName::Outside("/host/src.txt".into()),
             path: FilePath::new("/target/dest.txt"),
             is_secret: false,
@@ -1280,6 +1350,7 @@ mod tests {
                 before,
                 after,
                 mode: _,
+                owner: _,
                 sudo: _,
             } => {
                 assert_eq!(path.as_path(), std::path::Path::new("/target/dest.txt"));
@@ -1377,6 +1448,7 @@ mod serde_tests {
         let plaintext = "topsecret-api-key-value";
         let change = FileChange::Write {
             mode: None,
+            owner: Default::default(),
             path: FilePath::new("/etc/secret"),
             source: FileSource::Secret("api-key".into()),
             before: Some(Content::redacted(plaintext.as_bytes())),
@@ -1516,6 +1588,7 @@ mod sudo_tests {
     fn change_propagates_sudo_from_sourced_resource() {
         let resource = FileResource::Sourced {
             mode: None,
+            owner: Default::default(),
             source: SourceName::Outside("/host/src".into()),
             path: host_path("/etc/foo"),
             is_secret: false,
@@ -1536,6 +1609,7 @@ mod sudo_tests {
     fn operations_propagates_sudo_into_file_operation() {
         let change = FileChange::Write {
             mode: None,
+            owner: Default::default(),
             path: host_path("/etc/foo"),
             source: FileSource::Contents(b"hi".to_vec()),
             before: None,
@@ -1564,17 +1638,20 @@ mod sudo_tests {
                 path: host_path(path),
                 is_secret: false,
                 mode: None,
+                owner: Default::default(),
                 sudo: false,
             },
             FileResource::Secret {
                 name: "api-key".into(),
                 path: host_path(path),
                 mode: None,
+                owner: Default::default(),
                 sudo: false,
             },
             FileResource::Present {
                 path: host_path(path),
                 mode: None,
+                owner: Default::default(),
                 sudo: false,
             },
         ]
@@ -1600,38 +1677,89 @@ mod sudo_tests {
     }
 
     #[test]
-    fn an_atom_that_writes_a_file_writes_it_at_the_mode_it_was_told_and_at_none_untold() {
+    fn an_atom_that_writes_a_file_writes_it_with_what_it_was_told_and_with_nothing_untold() {
+        let owner = FileOwner {
+            user: Some(FileUser::new("www")),
+            group: Some(FileGroup::new("adm")),
+        };
         for resource in atoms_that_write("/etc/foo") {
             let untold = write_of_a_new_file(&resource);
-            assert!(
-                matches!(untold, FileOperation::Write { mode: None, .. }),
-                "{untold:?}"
-            );
+            let FileOperation::Write {
+                mode: None,
+                owner: untold_owner,
+                ..
+            } = untold
+            else {
+                panic!("expected a write at no mode, got {untold:?}");
+            };
+            assert_eq!(untold_owner, FileOwner::default());
 
-            let told = write_of_a_new_file(&resource.written_at(FileMode::new(0o600)));
-            let FileOperation::Write { mode, .. } = told else {
+            let told = resource
+                .told(FileAspect::Mode(FileMode::new(0o600)))
+                .told(FileAspect::User(FileUser::new("www")))
+                .told(FileAspect::Group(FileGroup::new("adm")));
+            let told = write_of_a_new_file(&told);
+            let FileOperation::Write {
+                mode,
+                owner: told_owner,
+                ..
+            } = told
+            else {
                 panic!("expected a write, got {told:?}");
             };
             assert_eq!(mode, Some(FileMode::new(0o600)));
+            assert_eq!(told_owner, owner);
         }
     }
 
     #[test]
-    fn a_mode_atom_names_the_atom_that_writes_its_file_and_no_other_atom_tells_a_mode() {
-        let mode = FileResource::Mode {
-            path: host_path("/etc/foo"),
-            mode: FileMode::new(0o600),
-            sudo: false,
-        };
+    fn the_atoms_of_a_file_s_aspects_name_the_atom_that_writes_it_and_no_other_atom_tells_one() {
+        let path = host_path("/etc/foo");
+        let aspects = [
+            FileResource::Mode {
+                path: path.clone(),
+                mode: FileMode::new(0o600),
+                sudo: false,
+            },
+            FileResource::User {
+                path: path.clone(),
+                user: FileUser::new("www"),
+                sudo: false,
+            },
+            FileResource::Group {
+                path: path.clone(),
+                group: FileGroup::new("adm"),
+                sudo: false,
+            },
+        ];
+        let asked = [
+            FileAspect::Mode(FileMode::new(0o600)),
+            FileAspect::User(FileUser::new("www")),
+            FileAspect::Group(FileGroup::new("adm")),
+        ];
 
-        let (writer, told) = mode.mode_of_its_file().expect("a mode atom tells its mode");
-        assert_eq!(told, FileMode::new(0o600));
-        for resource in atoms_that_write("/etc/foo") {
-            assert_eq!(File::key(&resource, &""), writer);
-            assert_eq!(resource.mode_of_its_file(), None);
+        let others = [
+            FileAspect::Mode(FileMode::new(0o644)),
+            FileAspect::User(FileUser::new("other")),
+            FileAspect::Group(FileGroup::new("other")),
+        ];
+
+        for (atom, asked) in aspects.iter().zip(asked) {
+            let (writer, told) = atom
+                .aspect_of_its_file()
+                .expect("an aspect's atom tells it");
+            assert_eq!(told, asked);
+            for resource in atoms_that_write("/etc/foo") {
+                assert_eq!(File::key(&resource, &""), writer);
+            }
+            // An atom that writes no file is as it was, whatever it is told.
+            for other in others.iter().cloned() {
+                assert_eq!(atom.clone().told(other), *atom);
+            }
         }
-        // An atom that writes no file is as it was, told or not.
-        assert_eq!(mode.clone().written_at(FileMode::new(0o644)), mode);
+        for resource in atoms_that_write("/etc/foo") {
+            assert_eq!(resource.aspect_of_its_file(), None);
+        }
     }
 
     /// `serde(default)` on `sudo` lets older payloads (pre-sudo wire) round-

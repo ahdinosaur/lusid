@@ -39,7 +39,7 @@ The examples below show the `event` alone.
 The first line of every stream is the version:
 
 ```json
-{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":33}}}
+{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":34}}}
 ```
 
 `version` is [`STREAM_VERSION`](src/lib.rs), a whole number. It goes up by
@@ -50,7 +50,7 @@ which the reader refuses too. A new field of an event leaves the version as
 it is, since the reader skips a field it does not know. A new field of a
 change or of a handler's operation does not: a change set's digest is checked
 over what the reader holds of it, so a reader that skips the field refuses
-the change set. Version 33 is such a field, the mode of a file's write. The stream may still
+the change set. Version 33 is such a field, the mode of a file's write, and version 34 another, the user and the group of a file's write. The stream may still
 change between versions of lusid: the number says which stream this is,
 and promises nothing about the next.
 
@@ -100,7 +100,7 @@ record's first line, the version, and then the line whose `seq` is the
 point and every line after it:
 
 ```json
-{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":33}}}
+{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":34}}}
 {"seq":7,"at":"2026-12-06T02:36:43.151Z","event":{"ResourceStatesNodeStart":{"atom":"apt:curl"}}}
 {"seq":8,"at":"2026-12-06T02:36:43.160Z","event":{"ResourceStatesNodeComplete":{"atom":"apt:curl","state":"..."}}}
 ```

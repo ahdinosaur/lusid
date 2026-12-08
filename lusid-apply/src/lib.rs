@@ -3677,6 +3677,7 @@ setup: (params, system) => []
     fn file_resource(path: &str) -> Resource {
         Resource::File(FileResource::Present {
             mode: None,
+            owner: Default::default(),
             path: FilePath::new(path),
             sudo: false,
         })

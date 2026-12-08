@@ -201,6 +201,7 @@ mod tests {
     fn file(path: &str) -> Resource {
         Resource::File(FileResource::Present {
             mode: None,
+            owner: Default::default(),
             path: FilePath::new(path),
             sudo: false,
         })

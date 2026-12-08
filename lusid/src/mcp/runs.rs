@@ -1356,7 +1356,7 @@ mod tests {
             paths.collect()
         };
         let mut events = vec![
-            AppUpdate::StreamVersion { version: 33 },
+            AppUpdate::StreamVersion { version: 34 },
             AppUpdate::HandlersOwed {
                 items: items(&["web/conf", "db"]),
             },
@@ -1412,7 +1412,7 @@ mod tests {
      {
         let record = |by: Option<ToldBy>, ending: RunEnding| -> Vec<AppUpdate> {
             let mut events = vec![
-                AppUpdate::StreamVersion { version: 33 },
+                AppUpdate::StreamVersion { version: 34 },
                 AppUpdate::OperationApplyStart { index: (0, 0) },
             ];
             events.extend(by.map(|by| AppUpdate::RunToldToStop { by }));
@@ -1819,12 +1819,12 @@ mod tests {
                 .collect(),
         };
         let with_differences = [
-            AppUpdate::StreamVersion { version: 33 },
+            AppUpdate::StreamVersion { version: 34 },
             owed.clone(),
             not_as_approved_for(500),
         ];
         let alone = [
-            AppUpdate::StreamVersion { version: 33 },
+            AppUpdate::StreamVersion { version: 34 },
             owed,
             failed(RunErrorKind::Operation { atoms: Vec::new() }, "failed"),
         ];

@@ -9,7 +9,9 @@
 //! Output is still a [`RenderedNode`] so the TUI lowers it through the same
 //! [`crate::Palette`] as everything else.
 
-use lusid_operation::operations::file::{FileGroup, FileMode, FilePath, FileSource, FileUser};
+use lusid_operation::operations::file::{
+    FileGroup, FileMode, FileOwner, FilePath, FileSource, FileUser,
+};
 use lusid_resource::ResourceChange;
 use lusid_resource::file::{Content, FileChange};
 use similar::{ChangeTag, TextDiff};
@@ -57,10 +59,11 @@ fn render_file_change(change: &FileChange, opts: DiffOptions) -> RenderedNode {
             path,
             source,
             mode,
+            owner,
             before,
             after,
             sudo: _,
-        } => render_write(path, source, *mode, before.as_ref(), after, opts),
+        } => render_write(path, source, *mode, owner, before.as_ref(), after, opts),
         FileChange::ChangeMode {
             path,
             mode,
@@ -86,6 +89,7 @@ fn render_write(
     path: &FilePath,
     source: &FileSource,
     mode: Option<FileMode>,
+    owner: &FileOwner,
     before: Option<&Content>,
     after: &Content,
     opts: DiffOptions,
@@ -95,6 +99,9 @@ fn render_write(
     push_plain_line(&mut content, format!("source: {}", source_label(source)));
     if let Some(mode) = mode {
         push_plain_line(&mut content, format!("written at mode: {mode}"));
+    }
+    if !owner.is_empty() {
+        push_plain_line(&mut content, format!("written as owner: {owner}"));
     }
     push_plain_line(&mut content, String::new());
 
@@ -494,6 +501,7 @@ mod tests {
     fn unified(before: &str, after: &str) -> String {
         let change = FileChange::Write {
             mode: None,
+            owner: Default::default(),
             path: FilePath::new("/etc/nginx.conf"),
             source: FileSource::Path(SourceName::Outside("/host/nginx.conf".into())),
             before: Some(Content::Bytes(before.as_bytes().to_vec())),
@@ -507,6 +515,7 @@ mod tests {
     fn a_write_shows_its_source_by_its_name_in_the_project() {
         let change = FileChange::Write {
             mode: None,
+            owner: Default::default(),
             path: FilePath::new("/etc/nginx.conf"),
             source: FileSource::Path(SourceName::InProject("files/nginx.conf".into())),
             before: None,
@@ -527,6 +536,7 @@ mod tests {
                 path: FilePath::new("/etc/nginx.conf"),
                 source: FileSource::Contents(Vec::new()),
                 mode,
+                owner: FileOwner::default(),
                 before: None,
                 after: Content::Bytes(Vec::new()),
                 sudo: false,
@@ -540,6 +550,31 @@ mod tests {
     }
 
     #[test]
+    fn a_write_shows_the_user_and_the_group_it_gives_the_file_where_it_has_them() {
+        let write = |user: Option<&str>, group: Option<&str>| {
+            let change = FileChange::Write {
+                path: FilePath::new("/etc/nginx.conf"),
+                source: FileSource::Contents(Vec::new()),
+                mode: None,
+                owner: FileOwner {
+                    user: user.map(FileUser::new),
+                    group: group.map(FileGroup::new),
+                },
+                before: None,
+                after: Content::Bytes(Vec::new()),
+                sudo: false,
+            };
+            render_file_change(&change, DiffOptions::default()).to_plain_string()
+        };
+
+        let both = write(Some("www"), Some("adm"));
+        assert!(both.contains("written as owner: www:adm\n"), "{both}");
+        let group = write(None, Some("adm"));
+        assert!(group.contains("written as owner: :adm\n"), "{group}");
+        assert!(!write(None, None).contains("owner"));
+    }
+
+    #[test]
     fn unified_diff_shows_added_and_removed_lines() {
         let s = unified("a\nb\nc\n", "a\nbb\nc\n");
         assert!(s.contains("- b"), "missing removed line: {s}");
@@ -550,6 +585,7 @@ mod tests {
     fn unified_diff_for_new_file_marks_all_added() {
         let change = FileChange::Write {
             mode: None,
+            owner: Default::default(),
             path: FilePath::new("/etc/new.conf"),
             source: FileSource::Path(SourceName::Outside("/host/new.conf".into())),
             before: None,
@@ -567,6 +603,7 @@ mod tests {
         let plaintext = "the-password-is-hunter2";
         let change = FileChange::Write {
             mode: None,
+            owner: Default::default(),
             path: FilePath::new("/etc/secret"),
             source: FileSource::Secret("api-key".into()),
             before: Some(Content::redacted(plaintext.as_bytes())),
@@ -584,6 +621,7 @@ mod tests {
         let after = vec![0u8, 1, 2, 3, 5];
         let change = FileChange::Write {
             mode: None,
+            owner: Default::default(),
             path: FilePath::new("/usr/bin/app"),
             source: FileSource::Path(SourceName::Outside("/host/app".into())),
             before: Some(Content::Bytes(before)),
@@ -610,6 +648,7 @@ mod tests {
     fn side_by_side_emits_two_column_layout() {
         let change = FileChange::Write {
             mode: None,
+            owner: Default::default(),
             path: FilePath::new("/etc/nginx.conf"),
             source: FileSource::Path(SourceName::Outside("/host/nginx.conf".into())),
             before: Some(Content::Bytes(b"a\nb\nc\n".to_vec())),
@@ -646,6 +685,7 @@ mod tests {
         // insert with an empty left column.
         let change = FileChange::Write {
             mode: None,
+            owner: Default::default(),
             path: FilePath::new("/etc/nginx.conf"),
             source: FileSource::Path(SourceName::Outside("/host/nginx.conf".into())),
             before: Some(Content::Bytes(b"a\nb\n".to_vec())),
@@ -678,6 +718,7 @@ mod tests {
     fn side_by_side_pure_delete_leaves_right_column_blank() {
         let change = FileChange::Write {
             mode: None,
+            owner: Default::default(),
             path: FilePath::new("/etc/nginx.conf"),
             source: FileSource::Path(SourceName::Outside("/host/nginx.conf".into())),
             before: Some(Content::Bytes(b"a\nb\nc\nd\n".to_vec())),
@@ -740,6 +781,7 @@ mod tests {
         // renderer must not blank the pane if it ever does.
         let change = FileChange::Write {
             mode: None,
+            owner: Default::default(),
             path: FilePath::new("/etc/nginx.conf"),
             source: FileSource::Path(SourceName::Outside("/host/nginx.conf".into())),
             before: Some(Content::Bytes(b"unchanged\n".to_vec())),
@@ -757,6 +799,7 @@ mod tests {
         // here would have hit `side_col_width` and underflowed.
         let change = FileChange::Write {
             mode: None,
+            owner: Default::default(),
             path: FilePath::new("/etc/nginx.conf"),
             source: FileSource::Path(SourceName::Outside("/host/nginx.conf".into())),
             before: Some(Content::Bytes(b"a\n".to_vec())),
@@ -783,6 +826,7 @@ mod tests {
         let after = vec![0xC3, 0x28]; // 0xC3 0x28 is invalid UTF-8.
         let change = FileChange::Write {
             mode: None,
+            owner: Default::default(),
             path: FilePath::new("/usr/bin/x"),
             source: FileSource::Path(SourceName::Outside("/host/x".into())),
             before: Some(Content::Bytes(before)),
@@ -800,6 +844,7 @@ mod tests {
         // mixes plaintext with a secret.
         let change = FileChange::Write {
             mode: None,
+            owner: Default::default(),
             path: FilePath::new("/etc/secret"),
             source: FileSource::Secret("api-key".into()),
             before: Some(Content::Bytes(b"plain-before".to_vec())),

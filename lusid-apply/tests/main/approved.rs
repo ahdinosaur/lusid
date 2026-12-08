@@ -389,6 +389,116 @@ fn an_apply_of_the_approved_change_set_of_an_edit_to_a_file_of_a_declared_mode_u
     assert_eq!(bytes_and_mode(&path), ("second\n".into(), 0o600), "{run}");
 }
 
+/// An `install` that writes each argument it is given on a line of its own
+/// to `record`, then a blank line, and runs the `install` that the rest of
+/// `PATH` holds, past the stubs' directory, which is its first entry.
+fn install_that_records_its_arguments_to(record: &Path) -> String {
+    format!(
+        "#!/bin/sh\n{{ for arg in \"$@\"; do printf '%s\\n' \"$arg\"; done; echo; }} >> '{}'\nPATH=${{PATH#*:}}\nexec install \"$@\"\n",
+        record.display()
+    )
+}
+
+/// The name of the test's own user and of its own group, which a process
+/// that is not root may give a file it owns.
+fn own_user_and_group() -> (String, String) {
+    let id = |flag: &str| {
+        let out = std::process::Command::new("id")
+            .arg(flag)
+            .output()
+            .expect("run id");
+        assert!(out.status.success(), "id {flag}");
+        String::from_utf8(out.stdout)
+            .expect("a name is UTF-8")
+            .trim()
+            .to_string()
+    };
+    (id("-un"), id("-gn"))
+}
+
+/// The arguments of each `install` that [`install_that_records_its_arguments_to`]
+/// recorded to `record`, one list per run of it.
+fn installs_recorded(record: &Path) -> Vec<Vec<String>> {
+    let recorded = fs::read_to_string(record).unwrap_or_default();
+    recorded
+        .split_terminator("\n\n")
+        .map(|run| run.lines().map(str::to_string).collect())
+        .collect()
+}
+
+/// Under `sudo: true` the write is an `install`, which a `sudo` that
+/// grants runs here as the test's own user. The item names the test's own
+/// user and group, which `install` may give the file with no root, and
+/// `install` is handed both, so the file is never the writer's first.
+#[test]
+fn a_write_under_sudo_of_a_file_whose_item_names_a_user_and_a_group_hands_both_to_install() {
+    let (user, group) = own_user_and_group();
+    let rest = format!("      user: \"{user}\"\n      group: \"{group}\"\n      sudo: true\n");
+    let (scratch, path, plan) = file_declared_at_another_mode_than_its_source(&rest);
+    let record = scratch.dir.path().join("install-args");
+    let install = install_that_records_its_arguments_to(&record);
+    let under_sudo = |args: &[&str]| {
+        let programs = [("sudo", GRANTS), ("install", install.as_str())];
+        run_worker_with_programs(scratch.dir.path(), &plan, args, &programs)
+    };
+
+    let made = under_sudo(&["--yes"]);
+    assert_eq!(made.code, Some(0), "{made}");
+    assert_eq!(bytes_and_mode(&path), ("first\n".into(), 0o600), "{made}");
+    write_source(&scratch, "second\n");
+    let preview = under_sudo(&["--preview"]);
+    assert_eq!(preview.code, Some(0), "{preview}");
+    let approved = change_set(&preview);
+    for aspect in ["user", "group"] {
+        let atom = answer(approved, &format!("file.{aspect}:{}", path.display()));
+        assert_eq!(atom["answer"], json!({"NoChange": {}}), "{preview}");
+    }
+    let edited = under_sudo(&["--change-set", &scratch.keep(approved)]);
+
+    assert_eq!(edited.code, Some(0), "{edited}");
+    assert_eq!(
+        bytes_and_mode(&path),
+        ("second\n".into(), 0o600),
+        "{edited}"
+    );
+    let installs = installs_recorded(&record);
+    assert_eq!(installs.len(), 2, "{installs:?}");
+    for args in &installs {
+        let owner = ["-o", user.as_str(), "-g", group.as_str()];
+        assert!(args.windows(4).any(|window| window == owner), "{args:?}");
+    }
+}
+
+/// A user that names nobody on the machine is not handed to `install`,
+/// which would refuse it and write nothing. The write lands the bytes, and
+/// the atom of the file's user fails after it and says why.
+#[test]
+fn a_write_under_sudo_whose_user_names_nobody_lands_its_bytes_and_leaves_the_user_atom_to_fail() {
+    let (_, group) = own_user_and_group();
+    let rest = format!(
+        "      user: \"lusid-test-no-such-user\"\n      group: \"{group}\"\n      sudo: true\n"
+    );
+    let (scratch, path, plan) = file_declared_at_another_mode_than_its_source(&rest);
+    let record = scratch.dir.path().join("install-args");
+    let install = install_that_records_its_arguments_to(&record);
+    let programs = [("sudo", GRANTS), ("install", install.as_str())];
+
+    let run = run_worker_with_programs(scratch.dir.path(), &plan, &["--yes"], &programs);
+
+    assert_ne!(run.code, Some(0), "{run}");
+    assert_eq!(bytes_and_mode(&path), ("first\n".into(), 0o600), "{run}");
+    let installs = installs_recorded(&record);
+    assert_eq!(installs.len(), 1, "{installs:?}");
+    assert!(!installs[0].iter().any(|arg| arg == "-o"), "{installs:?}");
+    assert!(
+        installs[0]
+            .windows(2)
+            .any(|window| window == ["-g", group.as_str()]),
+        "{installs:?}"
+    );
+    assert!(run.to_string().contains("lusid-test-no-such-user"), "{run}");
+}
+
 /// The plan gained an `on_change` after its preview, on an item whose atom
 /// changes as approved. The change set holds no handler for it, and the
 /// message says the plan was edited.

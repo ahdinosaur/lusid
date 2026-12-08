@@ -151,6 +151,47 @@ impl Display for FileGroup {
     }
 }
 
+/// The user and the group a file is to belong to, by name, where its item
+/// declares them. A part that is `None` is left as the write leaves it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileOwner {
+    /// The user the file belongs to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<FileUser>,
+    /// The group the file belongs to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<FileGroup>,
+}
+
+impl FileOwner {
+    /// True where neither a user nor a group is named.
+    pub fn is_empty(&self) -> bool {
+        self.user.is_none() && self.group.is_none()
+    }
+
+    /// The names, as a write takes them.
+    pub fn as_names(&self) -> fs::Owner<'_> {
+        fs::Owner {
+            user: self.user.as_ref().map(FileUser::as_str),
+            group: self.group.as_ref().map(FileGroup::as_str),
+        }
+    }
+}
+
+impl Display for FileOwner {
+    /// `user:group`, as `chown` takes them, with a part that is not named
+    /// left empty.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let names = self.as_names();
+        write!(
+            f,
+            "{}:{}",
+            names.user.unwrap_or_default(),
+            names.group.unwrap_or_default()
+        )
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum FileOperation {
     Write {
@@ -162,6 +203,15 @@ pub enum FileOperation {
         /// under `sudo` any write the default of its kind.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mode: Option<FileMode>,
+        /// The user and the group the file belongs to once it is written,
+        /// where its item declares them. With no `sudo` the file at `path`
+        /// is never the writer's first, where the worker may give it away;
+        /// under `sudo`, `install` gives the owner once the bytes are in. A
+        /// name that names nobody on the machine, or an owner a worker
+        /// that is not root may not give, is left to the file's `user` and
+        /// `group` atoms, which run after and say why they cannot give it.
+        #[serde(default, skip_serializing_if = "FileOwner::is_empty")]
+        owner: FileOwner,
         /// When set, the write happens via a user-cache stage file followed by
         /// `sudo -n install`, so target paths under `/etc/`, `/var/`, etc.
         /// land correctly in an apply on this machine (which runs as the
@@ -209,6 +259,7 @@ impl Display for FileOperation {
                 path,
                 source,
                 mode,
+                owner,
                 sudo,
             } => {
                 write!(f, "{}File::Write(path = {path}, source = ", prefix(*sudo))?;
@@ -221,6 +272,9 @@ impl Display for FileOperation {
                 }
                 if let Some(mode) = mode {
                     write!(f, ", mode = {mode}")?;
+                }
+                if !owner.is_empty() {
+                    write!(f, ", owner = {owner}")?;
                 }
                 write!(f, ")")
             }
@@ -317,6 +371,7 @@ impl OperationType for File {
                 path,
                 source,
                 mode,
+                owner,
                 sudo,
             } => {
                 let mode = mode.map(|mode| mode.as_u32());
@@ -344,32 +399,36 @@ impl OperationType for File {
                     }
                 };
                 if sudo {
-                    apply_write_sudo(ctx, path, resolved, mode).await
+                    apply_write_sudo(ctx, path, resolved, mode, &owner).await
                 } else {
                     Ok((
                         Box::pin(async move {
                             let path = path.as_path();
+                            let owner = owner.as_names();
                             match (resolved, mode) {
                                 (
                                     WriteSource::Bytes(bytes) | WriteSource::SecretBytes(bytes),
                                     Some(mode),
-                                ) => fs::write_file_atomic_at_mode(path, &bytes, mode).await?,
+                                ) => {
+                                    fs::write_file_atomic_at_mode(path, &bytes, mode, owner).await?
+                                }
                                 (WriteSource::Bytes(bytes), None) => {
-                                    fs::write_file_atomic(path, &bytes).await?
+                                    fs::write_file_atomic_with_initial_mode(
+                                        path, &bytes, None, owner,
+                                    )
+                                    .await?
                                 }
                                 (WriteSource::SecretBytes(bytes), None) => {
                                     fs::write_file_atomic_with_initial_mode(
                                         path,
                                         &bytes,
                                         Some(SECRET_INITIAL_MODE),
+                                        owner,
                                     )
                                     .await?
                                 }
-                                (WriteSource::Copy(source), Some(mode)) => {
-                                    fs::copy_file_atomic_at_mode(&source, path, mode).await?
-                                }
-                                (WriteSource::Copy(source), None) => {
-                                    fs::copy_file_atomic(&source, path).await?
+                                (WriteSource::Copy(source), mode) => {
+                                    fs::copy_file_atomic_as(&source, path, mode, owner).await?
                                 }
                             }
                             Ok(())
@@ -459,7 +518,10 @@ impl OperationType for File {
 }
 
 /// Write `source` to `path` under `sudo`: `install` puts the file there
-/// at `mode`, and with none at the default of the source's kind.
+/// at `mode`, and with none at the default of the source's kind. It gives
+/// the file the user and the group of `owner` that name someone here, and
+/// leaves a name that names nobody to the file's own atoms, which then
+/// fail as `chown` does: `install` refuses such a name and writes nothing.
 ///
 /// Note(cc): `install` writes in place, so `path` names a file that is
 /// not whole while the bytes go in. `operation/README.md`, "A file's write
@@ -469,6 +531,7 @@ async fn apply_write_sudo(
     path: FilePath,
     source: WriteSource,
     mode: Option<u32>,
+    owner: &FileOwner,
 ) -> Result<
     (
         Pin<Box<dyn Future<Output = Result<(), FileApplyError>> + Send + 'static>>,
@@ -483,14 +546,24 @@ async fn apply_write_sudo(
     let (stage, default_mode, cleanup) = match source {
         WriteSource::Bytes(bytes) => {
             let stage = sudo_stage_path(ctx).await?;
-            fs::write_file_atomic_with_initial_mode(&stage, &bytes, Some(SUDO_DEFAULT_FILE_MODE))
-                .await?;
+            fs::write_file_atomic_with_initial_mode(
+                &stage,
+                &bytes,
+                Some(SUDO_DEFAULT_FILE_MODE),
+                fs::Owner::default(),
+            )
+            .await?;
             (stage.clone(), SUDO_DEFAULT_FILE_MODE, Some(stage))
         }
         WriteSource::SecretBytes(bytes) => {
             let stage = sudo_stage_path(ctx).await?;
-            fs::write_file_atomic_with_initial_mode(&stage, &bytes, Some(SUDO_SECRET_FILE_MODE))
-                .await?;
+            fs::write_file_atomic_with_initial_mode(
+                &stage,
+                &bytes,
+                Some(SUDO_SECRET_FILE_MODE),
+                fs::Owner::default(),
+            )
+            .await?;
             (stage.clone(), SUDO_SECRET_FILE_MODE, Some(stage))
         }
         WriteSource::Copy(source_path) => (
@@ -504,10 +577,15 @@ async fn apply_write_sudo(
 
     let mut cmd = Command::new("install");
     cmd.arg("-m")
-        .arg(format!("{:o}", mode.unwrap_or(default_mode)))
-        .arg("--")
-        .arg(&stage)
-        .arg(path.as_path());
+        .arg(format!("{:o}", mode.unwrap_or(default_mode)));
+    let owner = owner.as_names().known();
+    if let Some(user) = owner.user {
+        cmd.arg("-o").arg(user);
+    }
+    if let Some(group) = owner.group {
+        cmd.arg("-g").arg(group);
+    }
+    cmd.arg("--").arg(&stage).arg(path.as_path());
     run_sudo_apply(cmd.sudo(), cleanup).await
 }
 
@@ -619,6 +697,7 @@ mod sudo_tests {
             path: FilePath::new("/etc/foo"),
             source: FileSource::Contents(b"hello".to_vec()),
             mode: None,
+            owner: Default::default(),
             sudo: true,
         };
         let json = serde_json::to_string(&op).unwrap();
@@ -637,6 +716,7 @@ mod sudo_tests {
             path: FilePath::new("/tmp/foo"),
             source: FileSource::Contents(b"hello".to_vec()),
             mode: None,
+            owner: Default::default(),
             sudo: false,
         };
         let json = serde_json::to_string(&op).unwrap();
@@ -667,6 +747,7 @@ mod sudo_tests {
             path: FilePath::new("/etc/foo"),
             source: FileSource::Contents(Vec::new()),
             mode: Some(FileMode::new(0o600)),
+            owner: Default::default(),
             sudo: false,
         };
 
@@ -676,6 +757,35 @@ mod sudo_tests {
             op.to_string(),
             "File::Write(path = /etc/foo, source = Contents(0 bytes), mode = 600)"
         );
+    }
+
+    #[test]
+    fn a_write_s_owner_is_on_the_wire_and_in_its_words_where_it_has_one() {
+        let write = |owner: FileOwner| FileOperation::Write {
+            path: FilePath::new("/etc/foo"),
+            source: FileSource::Contents(Vec::new()),
+            mode: None,
+            owner,
+            sudo: false,
+        };
+        let op = write(FileOwner {
+            user: Some(FileUser::new("www")),
+            group: Some(FileGroup::new("adm")),
+        });
+
+        let json = serde_json::to_string(&op).unwrap();
+        assert!(
+            json.contains(r#""owner":{"user":"www","group":"adm"}"#),
+            "{json}"
+        );
+        assert_eq!(
+            op.to_string(),
+            "File::Write(path = /etc/foo, source = Contents(0 bytes), owner = www:adm)"
+        );
+        let none = write(FileOwner::default());
+        let json = serde_json::to_string(&none).unwrap();
+        assert!(!json.contains("owner"), "no owner is no field: {json}");
+        assert!(!none.to_string().contains("owner"));
     }
 
     #[test]

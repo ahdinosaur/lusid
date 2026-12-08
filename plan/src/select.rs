@@ -297,6 +297,7 @@ mod tests {
     fn file(path: &str) -> PlanTree<Resource> {
         let resource = Resource::File(FileResource::Present {
             mode: None,
+            owner: Default::default(),
             path: FilePath::new(path),
             sudo: false,
         });
@@ -320,6 +321,7 @@ mod tests {
             },
             node: Resource::File(FileResource::Present {
                 mode: None,
+                owner: Default::default(),
                 path: FilePath::new(path),
                 sudo: false,
             }),

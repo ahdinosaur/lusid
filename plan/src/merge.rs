@@ -40,11 +40,11 @@ use crate::{
 /// answer here: [`check_entries`](crate::check_entries) refuses the entry
 /// that names it, as it refuses an `id` that no item beside it has.
 ///
-/// An atom that writes a file is told the mode that file's mode atom asks,
-/// where the tree holds one ([`Resource::written_at`]), whichever of its
-/// items declared the mode. It is told once the atoms of each key are
-/// known to agree, so two items agree on a file's content whether or not
-/// each of them names a mode.
+/// An atom that writes a file is told what that file's mode, user and
+/// group atoms ask, where the tree holds them ([`Resource::told`]),
+/// whichever of its items declared each. It is told once the atoms of each
+/// key are known to agree, so two items agree on a file's content whether
+/// or not each of them names a mode, a user or a group.
 ///
 /// # Errors
 ///
@@ -76,12 +76,15 @@ pub fn merge_atoms(tree: &PlanTree<Resource>) -> Result<PlanTree<Atom>, MergeErr
     let mut fates: BTreeMap<usize, Option<Kept>> = BTreeMap::new();
     let mut merged_keys: BTreeSet<AtomKey> = BTreeSet::new();
     let by_key = atoms_by_key(tree);
-    // The mode each atom that writes a file is to land it at, by that
-    // atom's key: the atoms of a key agree, so the first speaks for all.
-    let modes: BTreeMap<AtomKey, _> = by_key
+    // What each atom that writes a file is to land it with, by that atom's
+    // key: the atoms of a key agree, so the first speaks for all.
+    let mut told: BTreeMap<AtomKey, Vec<_>> = BTreeMap::new();
+    for (writer, aspect) in by_key
         .values()
-        .filter_map(|leaves| leaves[0].node.mode_of_its_thing())
-        .collect();
+        .filter_map(|leaves| leaves[0].node.aspect_of_its_thing())
+    {
+        told.entry(writer).or_default().push(aspect);
+    }
     for (key, leaves) in by_key {
         let first = &leaves[0];
         let above_first: BTreeSet<usize> = up(first.index).collect();
@@ -106,11 +109,8 @@ pub fn merge_atoms(tree: &PlanTree<Resource>) -> Result<PlanTree<Atom>, MergeErr
         if leaves.len() > 1 {
             merged_keys.insert(key.clone());
         }
-        let resource = first.node.clone();
-        let resource = match modes.get(&key) {
-            Some(mode) => resource.written_at(*mode),
-            None => resource,
-        };
+        let aspects = told.remove(&key).into_iter().flatten();
+        let resource = aspects.fold(first.node.clone(), Resource::told);
         let atom = Atom {
             key,
             paths,
@@ -315,7 +315,7 @@ impl fmt::Display for MergeCycle {
 mod tests {
     use std::path::PathBuf;
 
-    use lusid_operation::operations::file::{FileMode, FilePath};
+    use lusid_operation::operations::file::{FileGroup, FileMode, FileOwner, FilePath, FileUser};
     use lusid_resource::{
         apt::AptResource,
         command::{CommandResource, CommandStatus},
@@ -362,6 +362,7 @@ mod tests {
     fn file(path: &str) -> PlanTree<Resource> {
         let resource = Resource::File(FileResource::Present {
             mode: None,
+            owner: FileOwner::default(),
             path: FilePath::new(path),
             sudo: false,
         });
@@ -636,6 +637,85 @@ mod tests {
         };
         assert_eq!(written_at("file:/etc/motd"), Some(FileMode::new(0o644)));
         assert_eq!(written_at("file:/etc/other"), None);
+    }
+
+    /// `one` declares the file and its user, `again` the file and its
+    /// group, and `other` its own file and both. Each atom that writes is
+    /// told the user and the group its file's atoms ask, whichever item
+    /// asks them, and the file nobody names an owner for is told none.
+    #[test]
+    fn an_atom_that_writes_a_file_is_told_the_user_and_the_group_that_file_s_atoms_ask_whichever_item_asks_them()
+     {
+        let user = |path: &str, name: &str| {
+            let resource = Resource::File(FileResource::User {
+                path: FilePath::new(path),
+                user: FileUser::new(name),
+                sudo: false,
+            });
+            leaf(PlanMeta::default(), resource)
+        };
+        let group = |path: &str, name: &str| {
+            let resource = Resource::File(FileResource::Group {
+                path: FilePath::new(path),
+                group: FileGroup::new(name),
+                sudo: false,
+            });
+            leaf(PlanMeta::default(), resource)
+        };
+        let tree = root(vec![
+            item(
+                "one",
+                &[],
+                vec![file("/etc/motd"), user("/etc/motd", "www")],
+            ),
+            item(
+                "again",
+                &[],
+                vec![file("/etc/motd"), group("/etc/motd", "adm")],
+            ),
+            item(
+                "other",
+                &[],
+                vec![
+                    file("/etc/other"),
+                    group("/etc/other", "staff"),
+                    user("/etc/other", "bin"),
+                ],
+            ),
+            item("bare", &[], vec![file("/etc/bare")]),
+        ]);
+
+        let merged = merge_atoms(&tree).expect("the atoms agree");
+
+        let owner_of = |key: &str| {
+            let atom = leaves(&merged)
+                .into_iter()
+                .find(|atom| atom.key.to_string() == key)
+                .expect("the tree holds the atom");
+            match &atom.resource {
+                Resource::File(FileResource::Present { owner, mode, .. }) => {
+                    assert_eq!(*mode, None, "no item asks a mode of {key}");
+                    owner.clone()
+                }
+                other => panic!("no file that is present: {other:?}"),
+            }
+        };
+        let owner = |user: &str, group: &str| FileOwner {
+            user: Some(FileUser::new(user)),
+            group: Some(FileGroup::new(group)),
+        };
+        assert_eq!(owner_of("file:/etc/motd"), owner("www", "adm"));
+        assert_eq!(owner_of("file:/etc/other"), owner("bin", "staff"));
+        assert_eq!(owner_of("file:/etc/bare"), FileOwner::default());
+        // The atoms of the user and the group stay, to mend what something
+        // else changes.
+        let keys: Vec<String> = leaves(&merged)
+            .iter()
+            .map(|atom| atom.key.to_string())
+            .collect();
+        for key in ["file.user:/etc/motd", "file.group:/etc/motd"] {
+            assert!(keys.iter().any(|held| held == key), "{keys:?}");
+        }
     }
 
     /// `again` requires `one`, and both declare `/m`: as one atom it would
