@@ -526,6 +526,8 @@ mod tests {
     use std::os::unix::net::UnixListener;
     use std::process::{Command, Stdio};
 
+    use tokio::net::UnixSocket;
+
     use super::*;
 
     /// A VM as a setup that ended would describe it, in `dir`.
@@ -752,6 +754,12 @@ mod tests {
     /// A machine that went down with its VM up leaves both the pid file and
     /// the socket's file. The pid here is of a process that ended and was
     /// waited for.
+    ///
+    /// The socket's file is left by a socket that is bound and never
+    /// listens. A listener this test made and dropped would not do: a
+    /// process another test starts holds a copy of every descriptor of the
+    /// test process until it execs its program, and a connect in that time
+    /// finds the listener there.
     #[tokio::test]
     async fn a_pid_file_whose_process_is_gone_does_not_count_as_a_running_vm() {
         let scratch = tempfile::tempdir().expect("a scratch directory");
@@ -760,10 +768,14 @@ mod tests {
         let pid = gone.id();
         gone.wait().expect("the process ended");
         std::fs::write(vm.paths().qemu_pid_path(), pid.to_string()).expect("the pid file");
-        drop(UnixListener::bind(vm.paths().qemu_qmp_socket_path()).expect("the socket"));
+        let socket = UnixSocket::new_stream().expect("a socket");
+        socket
+            .bind(vm.paths().qemu_qmp_socket_path())
+            .expect("the socket's file");
+        drop(socket);
         assert!(
             vm.paths().qemu_qmp_socket_path().exists(),
-            "the socket's file outlives its listener, as it does a QEMU that was killed"
+            "the socket's file outlives its socket, as it does a QEMU that was killed"
         );
 
         assert!(!vm.is_qemu_running().await.expect("ask whether QEMU runs"));
