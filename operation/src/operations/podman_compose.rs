@@ -3,9 +3,10 @@ use lusid_cmd::{Command, CommandError};
 use lusid_ctx::Context;
 use lusid_params::{ParamsContext, ParseError, ParseParams, QuotedValue, SourceName, StructFields};
 use rimu::{Span, Spanned, Value};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::IgnoredAny};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::{BTreeMap, BTreeSet},
     ffi::OsString,
     fmt::{Display, Write},
     io,
@@ -78,8 +79,8 @@ pub fn compose_config_hash(
     out
 }
 
-/// A source of a compose project that could not be read as its marker was
-/// worked out.
+/// A source of a compose project that could not be read, as its marker
+/// was worked out or its compose files were read for their services.
 #[derive(Error, Debug)]
 #[error("failed to read {path}, a file of the compose project: {source}")]
 pub struct ComposeSourceReadError {
@@ -125,6 +126,173 @@ pub async fn compose_marker(
         &files_bytes,
         env_file_bytes.as_deref(),
     ))
+}
+
+/// The label `podman-compose` gives each container it makes, whose value
+/// is the container's service. Read on `podman-compose` 1.3.0, from what
+/// `podman inspect` printed of a container it made.
+const SERVICE_LABEL: &str = "com.docker.compose.service";
+
+/// The words of the `podman` command that prints the service of each
+/// container of the compose project `project`, one to a line, running or
+/// not. A resource's probe runs it, and an up's script holds it
+/// ([`LOOK_FOR_SERVICES`]).
+pub fn services_made_args(project: &str) -> [String; 6] {
+    [
+        "ps".into(),
+        "-a".into(),
+        "--filter".into(),
+        format!("label=com.docker.compose.project={project}"),
+        "--format".into(),
+        format!("{{{{index .Labels \"{SERVICE_LABEL}\"}}}}"),
+    ]
+}
+
+/// What lusid reads of a compose file: the names of its services, and of
+/// each service the four keys that say it may rightly have no container.
+/// Every other key is passed over, so nothing else of the file is held.
+#[derive(Deserialize)]
+struct ComposeFile {
+    #[serde(default)]
+    services: Option<BTreeMap<String, Option<ComposeService>>>,
+}
+
+#[derive(Deserialize)]
+struct ComposeService {
+    #[serde(default)]
+    profiles: Option<IgnoredAny>,
+    #[serde(default)]
+    extends: Option<IgnoredAny>,
+    #[serde(default)]
+    scale: Option<IgnoredAny>,
+    #[serde(default)]
+    deploy: Option<ComposeDeploy>,
+}
+
+#[derive(Deserialize)]
+struct ComposeDeploy {
+    #[serde(default)]
+    replicas: Option<IgnoredAny>,
+}
+
+impl ComposeService {
+    /// Whether the compose file says of the service something by which an
+    /// up may rightly make it no container: a profile that is not on, a
+    /// count of zero, or a base it extends, which may hold either.
+    fn may_have_no_container(&self) -> bool {
+        self.profiles.is_some()
+            || self.extends.is_some()
+            || self.scale.is_some()
+            || self.deploy.as_ref().is_some_and(|d| d.replicas.is_some())
+    }
+}
+
+/// Why lusid cannot say which services a compose project's files name.
+#[derive(Error, Debug)]
+pub enum ComposeServicesError {
+    /// A compose file could not be read from the project. It was there as
+    /// the plan was read: look at whether it was removed since, and at
+    /// its mode.
+    #[error("cannot read which services the compose project names: {0}")]
+    Read(#[from] ComposeSourceReadError),
+
+    /// The file is not YAML as lusid reads it, or its `services` is no
+    /// mapping of services. The words hold where, and nothing of the
+    /// file: a compose file can hold a password.
+    #[error(
+        "cannot read which services the compose file {path} names{}: lusid reads it as YAML whose `services` is a mapping, to look for each service's container after an up",
+        .at.map(|(line, column)| format!(", at line {line}, column {column}")).unwrap_or_default()
+    )]
+    NotRead {
+        path: SourceName,
+        at: Option<(u64, u64)>,
+    },
+
+    /// A service's name holds a character no compose file may give one, so
+    /// lusid does not look for it by that name.
+    #[error(
+        "the compose file {path} names a service whose name is not made of letters, digits, `.`, `_` and `-` alone"
+    )]
+    ServiceName { path: SourceName },
+}
+
+/// The services that an up of a compose project must leave with a
+/// container: each one that a file of `files` names, in the order of
+/// their names, but for one that any of the files gives `profiles`,
+/// `extends`, `scale` or `deploy.replicas`
+/// ([`ComposeService::may_have_no_container`]). Each of `files` is a
+/// compose file's name and its bytes.
+///
+/// `podman-compose` 1.3.0 exits 0 from an up whose container podman could
+/// not make, so its exit says nothing of this. Nothing here reads what it
+/// printed, and nothing here reads a file as it does: a service that is
+/// left out is one lusid does not look for, and no service is looked for
+/// that the files do not name. A service named twice in one file is read
+/// with the later one winning, as `podman-compose` 1.3.0 was seen to read
+/// it. A file that writes `services`, or one of a service's four keys,
+/// twice is refused.
+fn services_looked_for(
+    files: &[(&SourceName, &[u8])],
+) -> Result<Vec<String>, ComposeServicesError> {
+    let mut named = BTreeSet::new();
+    let mut left_out = BTreeSet::new();
+    for (path, bytes) in files {
+        let options = serde_saphyr::options! {
+            duplicate_keys: serde_saphyr::DuplicateKeyPolicy::LastWins,
+            with_snippet: false,
+        };
+        let file: Option<ComposeFile> = serde_saphyr::from_slice_with_options(bytes, options)
+            .map_err(|error| ComposeServicesError::NotRead {
+                path: (*path).clone(),
+                at: error
+                    .location()
+                    .map(|location| (location.line(), location.column())),
+            })?;
+        let services = file.and_then(|file| file.services).unwrap_or_default();
+        for (name, service) in services {
+            if !is_a_service_name(&name) {
+                return Err(ComposeServicesError::ServiceName {
+                    path: (*path).clone(),
+                });
+            }
+            if service.is_some_and(|service| service.may_have_no_container()) {
+                left_out.insert(name.clone());
+            }
+            named.insert(name);
+        }
+    }
+    Ok(named.difference(&left_out).cloned().collect())
+}
+
+/// Whether `name` is made of letters, digits, `.`, `_` and `-` alone, as
+/// a compose file may name a service. Such a name is a word of a shell
+/// script as it is ([`LOOK_FOR_SERVICES`]).
+fn is_a_service_name(name: &str) -> bool {
+    let is_of_a_name = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-');
+    !name.is_empty() && name.chars().all(is_of_a_name)
+}
+
+/// [`services_looked_for`] over the compose files `files`, each read
+/// where the project at `root` holds it.
+pub async fn compose_services(
+    root: &Path,
+    files: &[SourceName],
+) -> Result<Vec<String>, ComposeServicesError> {
+    let mut read = Vec::with_capacity(files.len());
+    for file in files {
+        let bytes = tokio::fs::read(file.location(root))
+            .await
+            .map_err(|source| ComposeSourceReadError {
+                path: file.clone(),
+                source,
+            })?;
+        read.push((file, bytes));
+    }
+    let read: Vec<_> = read
+        .iter()
+        .map(|(file, bytes)| (*file, bytes.as_slice()))
+        .collect();
+    services_looked_for(&read)
 }
 
 /// Name of the lusid-owned podman secret whose data is a compose project's
@@ -330,6 +498,36 @@ pub enum PodmanComposeApplyError {
     #[error("could not work out the compose project's marker before the up: {0}")]
     ReadSource(#[from] ComposeSourceReadError),
 
+    /// The compose files could not be read for the services an up must
+    /// leave with a container, so nothing ran.
+    #[error("{0}, so the up was not run")]
+    Services(#[from] ComposeServicesError),
+
+    /// The up exited 0 and left a service with no container, which
+    /// `podman-compose` 1.3.0 does where podman could not make one: an
+    /// image that is not there, or a port podman refuses. The project is
+    /// not up, and no marker was installed after it. `ps` is the command
+    /// that lists the containers the project has, and `by_hand` is as in
+    /// [`PodmanComposeApplyError::Withheld`].
+    #[error(
+        "the up of the compose project `{project}` exited 0 and left a service that its compose files name with no container, so the project is not up: `{ps}` lists the containers it has, and what the up printed is withheld from the run's stream, so to read why, {by_hand}"
+    )]
+    NoContainer {
+        project: String,
+        ps: String,
+        by_hand: String,
+    },
+
+    /// The up exited 0, and podman then failed to list the project's
+    /// containers, so nothing says whether each service has one. No
+    /// marker was installed after it. `ps` is as in
+    /// [`PodmanComposeApplyError::NoContainer`], and running it says why:
+    /// what it printed here is withheld with the rest.
+    #[error(
+        "the up of the compose project `{project}` exited 0, and the look for each service's container then failed: run `{ps}` on the machine to read why, since what it printed is withheld from the run's stream with the up's"
+    )]
+    CouldNotLook { project: String, ps: String },
+
     /// A command that ran `podman-compose` exited unsuccessfully. What it
     /// printed says why, and none of that is on the run's stream
     /// ([`PodmanComposeOperation::printed`]). `ran` is the command that
@@ -362,6 +560,53 @@ fn withheld(
         future
             .await
             .map_err(|ran| PodmanComposeApplyError::Withheld { by_hand, ran })
+    })
+}
+
+/// As [`withheld`], for the up of `project`, whose command is
+/// [`UP_AND_LOOK`]: an exit of [`NO_CONTAINER`] is the script's own word
+/// that the up exited 0 and left a service with no container
+/// ([`PodmanComposeApplyError::NoContainer`]), and one of
+/// [`COULD_NOT_LOOK`] that podman could not list the containers
+/// ([`PodmanComposeApplyError::CouldNotLook`]). `up` is the up's
+/// `podman-compose` command for a person ([`compose_by_hand`]), and
+/// `by_hand` what the error of any other failure says to do.
+fn withheld_up(
+    project: &str,
+    sudo: bool,
+    up: &str,
+    working_dir: &SourceName,
+    by_hand_words: String,
+    future: CommandFuture<CommandError>,
+) -> <PodmanCompose as OperationType>::ApplyOutput {
+    // The command for a person lists the containers whole, so it holds
+    // the look's words up to its format.
+    let ps = format!(
+        "{}podman {}",
+        if sudo { "sudo " } else { "" },
+        services_made_args(project)[..4].join(" ")
+    );
+    let project = project.to_owned();
+    let by_hand = by_hand(up, working_dir);
+    Box::pin(async move {
+        future.await.map_err(|ran| {
+            let status = match &ran {
+                CommandError::Status { status, .. } => status.code(),
+                _ => None,
+            };
+            match status {
+                Some(NO_CONTAINER) => PodmanComposeApplyError::NoContainer {
+                    project,
+                    ps,
+                    by_hand,
+                },
+                Some(COULD_NOT_LOOK) => PodmanComposeApplyError::CouldNotLook { project, ps },
+                _ => PodmanComposeApplyError::Withheld {
+                    by_hand: by_hand_words,
+                    ran,
+                },
+            }
+        })
     })
 }
 
@@ -465,12 +710,22 @@ impl OperationType for PodmanCompose {
                     files = ?files.iter().map(|file| file.to_string()).collect::<Vec<_>>(),
                     "[podman-compose] up"
                 );
-                let cmd = build_up(ctx.root(), project, files, working_dir, env_file.as_ref());
+                let root = ctx.root();
+                let services = compose_services(root, files).await?;
+                let cmd = build_up(
+                    root,
+                    project,
+                    files,
+                    working_dir,
+                    env_file.as_ref(),
+                    &services,
+                );
                 let (future, stdout, stderr) =
                     spawn_checked(if *sudo { cmd.sudo() } else { cmd }).await?;
                 let command = compose_by_hand(project, files, env_file.as_ref(), *sudo, "up -d");
+                let what_to_do = by_hand(&command, working_dir);
                 Ok((
-                    withheld(by_hand(&command, working_dir), future),
+                    withheld_up(project, *sudo, &command, working_dir, what_to_do, future),
                     stdout,
                     stderr,
                 ))
@@ -518,7 +773,15 @@ impl OperationType for PodmanCompose {
                 );
                 let root = ctx.root();
                 let marker = compose_marker(root, project, *sudo, files, env_file.as_ref()).await?;
-                let cmd = build_up_and_mark(root, project, files, working_dir, env_file.as_ref());
+                let services = compose_services(root, files).await?;
+                let cmd = build_up_and_mark(
+                    root,
+                    project,
+                    files,
+                    working_dir,
+                    env_file.as_ref(),
+                    &services,
+                );
                 let (future, stdout, stderr, mut stdin) =
                     spawn_checked_reading(if *sudo { cmd.sudo() } else { cmd }).await?;
                 // A command that was handed no marker ends with a `podman
@@ -529,7 +792,11 @@ impl OperationType for PodmanCompose {
                 drop(stdin);
                 let command = compose_by_hand(project, files, env_file.as_ref(), *sudo, "up -d");
                 let what_to_do = by_hand_and_mark(&command, working_dir, project, *sudo);
-                Ok((withheld(what_to_do, future), stdout, stderr))
+                Ok((
+                    withheld_up(project, *sudo, &command, working_dir, what_to_do, future),
+                    stdout,
+                    stderr,
+                ))
             }
             PodmanComposeOperation::MarkerUninstall { project, sudo } => {
                 info!(
@@ -544,18 +811,23 @@ impl OperationType for PodmanCompose {
     }
 }
 
-/// Build the `podman-compose ... up -d` command. Pure: no I/O, no sudo wrap.
-/// Each source is handed to the command where this machine holds it, under
-/// `root` for a source in the project.
+/// Build the command of an up: [`UP_AND_LOOK`] over `podman-compose ...
+/// up -d`, which looks for a container of each of `services` once the up
+/// has exited 0. Pure: no I/O, no sudo wrap. Each source is handed to the
+/// command where this machine holds it, under `root` for a source in the
+/// project, as a word of the command and no part of the script.
 fn build_up(
     root: &Path,
     project: &str,
     files: &[SourceName],
     working_dir: &SourceName,
     env_file: Option<&SourceName>,
+    services: &[String],
 ) -> Command {
-    let mut cmd = Command::new("podman-compose");
+    let script = up_script(UP_AND_LOOK, project, services);
+    let mut cmd = Command::new_sh(&script);
     cmd.current_dir(working_dir.location(root));
+    cmd.arg("podman-compose");
     cmd.args(compose_args(root, project, files, env_file, &["up", "-d"]));
     cmd
 }
@@ -643,20 +915,65 @@ case $status in
 esac
 "#;
 
-/// What [`build_up_and_mark`] runs, as `sh -c <this> podman-compose
-/// <args>` with the marker secret's name, the marker network's and
-/// [`REMOVE_MARKER_NETWORK`] each in the place of its `{...}`. It runs the
-/// `up` it was handed with no input, and where the `up` succeeded installs
-/// the marker: `podman secret create` reads the script's own stdin, which
-/// holds the marker and nothing else, as the secret's data. A failed `up`
-/// ends it with that `up`'s status.
+/// The status an up's script exits with where the up exited 0 and left a
+/// service with no container. An up that itself exits with it ends the
+/// script with 1 ([`UP_AND_LOOK`]). The `podman` commands of a marker
+/// install pass their own status on: podman's manual gives its commands
+/// 125 for a failure of theirs, and `exists` 1.
+const NO_CONTAINER: i32 = 113;
+
+/// The status an up's script exits with where the up exited 0 and `podman
+/// ps` then failed, whatever its own status. Kept from the up's own
+/// status as [`NO_CONTAINER`] is.
+const COULD_NOT_LOOK: i32 = 114;
+
+/// What [`build_up`] runs, as `sh -c <this> podman-compose <args>`: the
+/// `up` it was handed, with no input, and then [`LOOK_FOR_SERVICES`] in
+/// the place of `{look}`, or nothing where no service is looked for. A
+/// failed `up` ends it with that `up`'s status, but for [`NO_CONTAINER`]
+/// and [`COULD_NOT_LOOK`].
+const UP_AND_LOOK: &str = r#""$0" "$@" </dev/null
+status=$?
+case $status in
+0) ;;
+{no_container}|{could_not_look}) exit 1 ;;
+*) exit $status ;;
+esac
+{look}"#;
+
+/// The lines of an up's script that look for a container of each service
+/// in the place of `{services}`, among those `podman ps -a` lists for
+/// the project, running or not: [`services_made_args`] in the place of
+/// `{ps}`. The first service with none ends the script with
+/// [`NO_CONTAINER`], and a `podman` that cannot list them with
+/// [`COULD_NOT_LOOK`]. Each name is one [`services_looked_for`] let through, so it is
+/// a word of the script as it is.
+const LOOK_FOR_SERVICES: &str = r#"made=$(podman {ps} </dev/null) || exit {could_not_look}
+for service in {services}; do
+case "
+$made
+" in
+*"
+$service
+"*) ;;
+*) exit {no_container} ;;
+esac
+done
+"#;
+
+/// What [`build_up_and_mark`] runs: [`UP_AND_LOOK`], and then, with the
+/// marker secret's name, the marker network's and
+/// [`REMOVE_MARKER_NETWORK`] each in the place of its `{...}`, the install
+/// of the marker: `podman secret create` reads the script's own stdin,
+/// which holds the marker and nothing else, as the secret's data. A
+/// failed `up`, or one that left a service with no container, ends the
+/// script before that, so it installs no marker.
 ///
 /// `--replace` puts the new data in the place of a marker secret that is
 /// there. The marker network of an earlier lusid goes first, so a script
 /// that fails there leaves no marker, and the next run brings the project
 /// up again and tries once more.
-const UP_AND_MARK: &str = r#""$0" "$@" </dev/null || exit
-{remove}exec podman secret create --replace -- {secret} -"#;
+const UP_AND_MARK: &str = r#"{up}{remove}exec podman secret create --replace -- {secret} -"#;
 
 /// What [`build_marker_uninstall`] runs, with the names in the place of
 /// each `{...}` as in [`UP_AND_MARK`]: the removal of the marker secret,
@@ -683,8 +1000,10 @@ fn build_up_and_mark(
     files: &[SourceName],
     working_dir: &SourceName,
     env_file: Option<&SourceName>,
+    services: &[String],
 ) -> Command {
-    let mut cmd = Command::new_sh(&marker_script(UP_AND_MARK, project));
+    let script = marker_script(&up_script(UP_AND_MARK, project, services), project);
+    let mut cmd = Command::new_sh(&script);
     cmd.current_dir(working_dir.location(root));
     cmd.arg("podman-compose");
     cmd.args(compose_args(root, project, files, env_file, &["up", "-d"]));
@@ -696,6 +1015,34 @@ fn build_up_and_mark(
 /// failure, which is what a teardown wants.
 fn build_marker_uninstall(project: &str) -> Command {
     Command::new_sh(&marker_script(MARKER_UNINSTALL, project))
+}
+
+/// `script`, one of [`UP_AND_LOOK`] and [`UP_AND_MARK`], with the up of
+/// `project` and the look for a container of each of `services` in their
+/// places. `project` is pre-validated as [`build_down`] says, so it is
+/// interpolated as it is.
+fn up_script(script: &str, project: &str, services: &[String]) -> String {
+    debug_assert!(is_valid_project_name(project), "project not pre-validated");
+    debug_assert!(
+        services.iter().all(|service| is_a_service_name(service)),
+        "a service's name was not checked"
+    );
+    let look = if services.is_empty() {
+        String::new()
+    } else {
+        let [ps, all, filter, label, format_flag, format] = services_made_args(project);
+        LOOK_FOR_SERVICES
+            .replace(
+                "{ps}",
+                &format!("{ps} {all} {filter} {label} {format_flag} '{format}'"),
+            )
+            .replace("{services}", &services.join(" "))
+    };
+    script
+        .replace("{up}", UP_AND_LOOK)
+        .replace("{look}", &look)
+        .replace("{no_container}", &NO_CONTAINER.to_string())
+        .replace("{could_not_look}", &COULD_NOT_LOOK.to_string())
 }
 
 /// `script`, one of [`UP_AND_MARK`] and [`MARKER_UNINSTALL`], with the
@@ -986,13 +1333,16 @@ mod tests {
         let env_file = in_project("compose/.env");
         let root = Path::new("/stage/runs/a/project");
 
-        let up = build_up(root, "app", &files, &working_dir, Some(&env_file));
+        let up = build_up(root, "app", &files, &working_dir, Some(&env_file), &[]);
         let pull = build_pull(root, "app", &files, &working_dir, None);
 
-        assert_eq!(
-            up.to_string(),
-            "podman-compose -p app -f /stage/runs/a/project/compose/app.yaml \
-             --env-file /stage/runs/a/project/compose/.env up -d"
+        let up = up.to_string();
+        assert!(
+            up.ends_with(
+                "' podman-compose -p app -f /stage/runs/a/project/compose/app.yaml \
+                 --env-file /stage/runs/a/project/compose/.env up -d"
+            ),
+            "got: {up}"
         );
         assert_eq!(
             pull.to_string(),
@@ -1008,11 +1358,14 @@ mod tests {
             &[at("/etc/compose/a.yaml"), at("/etc/compose/b.yaml")],
             &at("/etc/compose"),
             None,
+            &[],
         );
         let s = cmd.to_string();
-        assert_eq!(
-            s,
-            "podman-compose -p my_app -f /etc/compose/a.yaml -f /etc/compose/b.yaml up -d"
+        assert!(
+            s.ends_with(
+                "' podman-compose -p my_app -f /etc/compose/a.yaml -f /etc/compose/b.yaml up -d"
+            ),
+            "got: {s}"
         );
     }
 
@@ -1024,6 +1377,7 @@ mod tests {
             &[at("/c/compose.yaml")],
             &at("/c"),
             Some(&at("/c/.env")),
+            &[],
         );
         let s = cmd.to_string();
         assert!(
@@ -1040,6 +1394,7 @@ mod tests {
             &[at("/c/compose.yaml")],
             &at("/c"),
             None,
+            &[],
         );
         let s = cmd.to_string();
         assert!(!s.contains("--env-file"), "env-file should not appear: {s}");
@@ -1053,10 +1408,12 @@ mod tests {
             &[at("/c/compose.yaml")],
             &at("/c"),
             None,
+            &[],
         )
         .sudo();
         let s = cmd.to_string();
-        assert!(s.starts_with("sudo -n podman-compose "), "got: {s}");
+        assert!(s.starts_with("sudo -n sh -c "), "got: {s}");
+        assert!(s.contains("' podman-compose -p app "), "got: {s}");
     }
 
     #[test]
@@ -1095,11 +1452,13 @@ mod tests {
             &[in_project("compose.yaml")],
             &in_project(""),
             Some(&in_project("app.env")),
+            &[],
         );
         let s = cmd.to_string();
         assert!(
             s.starts_with(
-                "sh -c '\"$0\" \"$@\" </dev/null || exit\n\
+                "sh -c '\"$0\" \"$@\" </dev/null\nstatus=$?\n\
+                 case $status in\n0) ;;\n113|114) exit 1 ;;\n*) exit $status ;;\nesac\n\
                  podman network exists -- lusid-compose-marker-app </dev/null\nstatus=$?\n\
                  case $status in\n\
                  0) podman network rm --force -- lusid-compose-marker-app </dev/null || exit ;;\n\
@@ -1116,6 +1475,161 @@ mod tests {
             ),
             "got: {s}"
         );
+    }
+
+    fn looked_for(files: &[&str]) -> Result<Vec<String>, ComposeServicesError> {
+        let path = in_project("compose.yaml");
+        let files: Vec<_> = files.iter().map(|file| (&path, file.as_bytes())).collect();
+        services_looked_for(&files)
+    }
+
+    /// `podman-compose` 1.3.0 was seen to make no container for a service
+    /// with a profile that is not on or with no replicas, and to exit 0.
+    /// A service that extends another may hold either, in a file lusid
+    /// does not read.
+    #[test]
+    fn the_services_looked_for_are_those_the_files_name_but_for_one_that_may_rightly_have_no_container()
+     {
+        let first = "services:
+  web:
+    image: nginx
+  db:
+  debug:
+    image: busybox
+    profiles: [debug]
+  child:
+    extends: {service: web}
+  none:
+    deploy: {replicas: 0}
+  limited:
+    deploy: {resources: {limits: {cpus: '1'}}}
+  many:
+    scale: 3
+volumes:
+  data:
+";
+        let second = "services:
+  web:
+    environment: {A: b}
+  added:
+    image: redis
+  db:
+    profiles: [later]
+";
+
+        assert_eq!(
+            looked_for(&[first, second]).expect("both files are read"),
+            ["added", "limited", "web"]
+        );
+        assert_eq!(
+            looked_for(&["services: {}\n", "volumes: {}\n", ""]).expect("each file is read"),
+            [] as [&str; 0]
+        );
+    }
+
+    /// A file lusid cannot read is refused, never taken to name nothing.
+    /// The error holds where, and no word of the file.
+    #[test]
+    fn a_compose_file_that_cannot_be_read_for_its_services_is_refused_with_no_word_of_the_file() {
+        for file in [
+            "services:\n  web: {image: Wq7-in-the-file\n",
+            "services: Wq7-in-the-file\n",
+            "- Wq7-in-the-file\n",
+            "services:\n  web:\n    deploy: Wq7-in-the-file\n",
+        ] {
+            let error = looked_for(&[file]).expect_err(file);
+            assert!(
+                matches!(error, ComposeServicesError::NotRead { .. }),
+                "{error:?}"
+            );
+            let said = error.to_string();
+            assert!(said.contains("compose.yaml"), "{said}");
+            assert!(!said.contains("Wq7"), "{said}");
+            assert!(!format!("{error:?}").contains("Wq7"), "{error:?}");
+        }
+
+        // The later `web` wins, and it has a profile.
+        let twice = "services:\n  web: {image: a}\n  web: {image: b, profiles: [x]}\n  db: {}\n";
+        assert_eq!(looked_for(&[twice]).expect("a service named twice"), ["db"]);
+        let error = looked_for(&["services: {}\nservices: {web: {}}\n"]).expect_err("twice");
+        assert!(
+            matches!(error, ComposeServicesError::NotRead { .. }),
+            "{error:?}"
+        );
+
+        let error = looked_for(&["services:\n  'a b; c':\n    image: x\n"]).expect_err("a name");
+        assert!(
+            matches!(error, ComposeServicesError::ServiceName { .. }),
+            "{error:?}"
+        );
+    }
+
+    /// What an up's script exits with for the project `app` and the
+    /// services `web` and `db`, where the up exits with `up` and `podman
+    /// ps` prints `made`. `podman` and the up are functions of the shell.
+    fn up_and_look_with(up: u8, made: &str) -> Option<i32> {
+        up_and_look(up, made, 0)
+    }
+
+    /// As [`up_and_look_with`], where `podman ps` exits with `ps`.
+    fn up_and_look(up: u8, made: &str, ps: u8) -> Option<i32> {
+        let services = ["web".to_owned(), "db".to_owned()];
+        let script = format!(
+            "podman() {{ printf '{made}'; return {ps}; }}\nup() {{ return {up}; }}\n{}",
+            up_script(UP_AND_LOOK, "app", &services).replace("\"$0\" \"$@\"", "up")
+        );
+        std::process::Command::new("sh")
+            .arg("-c")
+            .arg(script)
+            .status()
+            .expect("run the script")
+            .code()
+    }
+
+    #[test]
+    fn an_up_s_script_exits_with_its_own_status_where_the_up_exits_0_and_a_service_has_no_container()
+     {
+        assert_eq!(up_and_look_with(0, "web\\ndb\\n"), Some(0));
+        assert_eq!(up_and_look_with(0, "db\\nother\\nweb\\n"), Some(0));
+        assert_eq!(up_and_look_with(0, "web\\n"), Some(NO_CONTAINER));
+        assert_eq!(up_and_look_with(0, ""), Some(NO_CONTAINER));
+        // A name that another one holds is no container of the service.
+        assert_eq!(up_and_look_with(0, "web\\ndb2\\n"), Some(NO_CONTAINER));
+    }
+
+    /// The status that says a service has no container is the script's
+    /// alone: an up that exits with it is a failed up like any other.
+    #[test]
+    fn an_up_s_script_exits_with_the_status_of_a_failed_up_and_never_with_its_own_for_one() {
+        assert_eq!(up_and_look_with(7, ""), Some(7));
+        assert_eq!(up_and_look_with(NO_CONTAINER as u8, "web\\ndb\\n"), Some(1));
+        assert_eq!(
+            up_and_look_with(COULD_NOT_LOOK as u8, "web\\ndb\\n"),
+            Some(1)
+        );
+    }
+
+    /// A `podman` that cannot list the containers is neither a failed up
+    /// nor a service with no container, and the error names it apart.
+    #[test]
+    fn an_up_s_script_exits_with_a_status_of_its_own_where_podman_cannot_list_the_containers() {
+        assert_eq!(up_and_look(0, "", 125), Some(COULD_NOT_LOOK));
+        assert_eq!(up_and_look(0, "web\\ndb\\n", 1), Some(COULD_NOT_LOOK));
+    }
+
+    #[test]
+    fn an_up_s_script_asks_podman_for_the_service_of_each_container_of_the_project() {
+        let script = up_script(UP_AND_LOOK, "app", &["web".to_owned()]);
+        assert!(
+            script.contains(
+                "made=$(podman ps -a --filter label=com.docker.compose.project=app \
+                 --format '{{index .Labels \"com.docker.compose.service\"}}' </dev/null) \
+                 || exit 114\n\
+                 for service in web; do\n"
+            ),
+            "{script}"
+        );
+        assert!(!up_script(UP_AND_LOOK, "app", &[]).contains("podman"));
     }
 
     fn file(body: &[u8]) -> Vec<u8> {

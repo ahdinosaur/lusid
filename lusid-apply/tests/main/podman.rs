@@ -1040,3 +1040,332 @@ fn the_stream_of_a_project_with_no_env_file_holds_nothing_its_podman_compose_pri
         "{run}"
     );
 }
+
+/// A compose file that names two services an up must leave with a
+/// container each.
+const COMPOSE_FILE_OF_TWO_SERVICES: &str = "services:
+  web:
+    image: docker.io/library/busybox:latest
+  db:
+    image: docker.io/library/busybox:latest
+";
+
+/// The marker of the project with [`COMPOSE_FILE_OF_TWO_SERVICES`] and
+/// [`ENV_FILE`], worked out apart from lusid as [`MARKER`] is.
+const MARKER_OF_TWO_SERVICES: &str =
+    "d33af5c52e04df48e62a20ced1708ee52d551a69313d01f85aed82dc9ca4b680";
+
+/// The project of [`project_with`] over [`ENV_FILE`], whose compose file
+/// is [`COMPOSE_FILE_OF_TWO_SERVICES`].
+fn project_of_two_services() -> Scratch {
+    let scratch = project_with(ENV_FILE);
+    let compose_file = scratch.dir.path().join("project/compose.yaml");
+    fs::write(compose_file, COMPOSE_FILE_OF_TWO_SERVICES).expect("write the compose file");
+    scratch
+}
+
+/// A `podman` as [`podman_that_keeps_markers`] has it, but that its `ps`
+/// prints `services`, the service of each container the project holds,
+/// where it is asked for the label `com.docker.compose.service`.
+fn podman_whose_project_holds(state: &std::path::Path, services: &[&str]) -> String {
+    let listed: String = services.iter().map(|s| format!("{s}\\n")).collect();
+    podman_that_keeps_markers(state).replace(
+        r#""ps -a"|"network ls") exit 0 ;;"#,
+        &format!(
+            r#""ps -a")
+    case "$*" in *com.docker.compose.service*) printf '{listed}' ;; esac
+    exit 0 ;;
+  "network ls") exit 0 ;;"#
+        ),
+    )
+}
+
+/// `podman-compose` 1.3.0 exits 0 from an up whose container podman could
+/// not make, as for an image that is not there. Its exit is then no word
+/// that the project is up: podman is asked which services have a
+/// container. One service with none fails the up, and the marker step
+/// after it does not run.
+#[test]
+fn an_up_whose_podman_compose_exits_0_and_leaves_a_service_with_no_container_fails_and_installs_no_marker()
+ {
+    let scratch = project_of_two_services();
+    let state = scratch.dir.path().join("podman");
+
+    let run = run_worker_with_programs(
+        scratch.dir.path(),
+        PROJECT_WITH_AN_ENV_FILE,
+        &["--yes"],
+        &[
+            ("podman", &podman_whose_project_holds(&state, &["web"])),
+            ("podman-compose", "#!/bin/sh\nexit 0\n"),
+        ],
+    );
+
+    assert_eq!(run.code, Some(1), "{run}");
+    assert!(!state.join("secrets").join(MARKER_NAME).exists(), "{run}");
+    let message = failure_message(&run);
+    assert!(
+        message.contains(
+            "the up of the compose project `app` exited 0 and left a service that its compose \
+             files name with no container, so the project is not up: `podman ps -a --filter \
+             label=com.docker.compose.project=app` lists the containers it has, and what the up printed is withheld"
+        ),
+        "{message}"
+    );
+    assert!(
+        message.ends_with(
+            "run `podman-compose -p app -f compose.yaml --env-file app.env up -d` on the \
+             machine, with the project's files: each path of the project is from its root, and \
+             the worker ran the command in the directory `.`"
+        ),
+        "{message}"
+    );
+    assert_eq!(printed_on_the_stream(&run), "", "{run}");
+}
+
+/// The same up, where each service has its container, installs the marker.
+#[test]
+fn an_up_that_leaves_each_service_with_a_container_installs_the_marker() {
+    let scratch = project_of_two_services();
+    let state = scratch.dir.path().join("podman");
+
+    let run = run_worker_with_programs(
+        scratch.dir.path(),
+        PROJECT_WITH_AN_ENV_FILE,
+        &["--yes"],
+        &[
+            (
+                "podman",
+                &podman_whose_project_holds(&state, &["db", "web"]),
+            ),
+            ("podman-compose", "#!/bin/sh\nexit 0\n"),
+        ],
+    );
+
+    assert_eq!(run.code, Some(0), "{run}");
+    assert_eq!(marker_secret(&state), MARKER_OF_TWO_SERVICES, "{run}");
+}
+
+/// A marker says that an up succeeded once. A project that holds the
+/// plan's marker and lacks a container, as one an earlier lusid marked
+/// after such an up or one whose container was removed by hand, is found
+/// as a change that brings it up, and no recreate, which would remove
+/// each container first. With each container there it is no change.
+#[test]
+fn a_compose_project_that_holds_its_marker_and_lacks_a_container_is_found_as_a_change_that_brings_it_up()
+ {
+    let key = "podman-compose@user:app";
+    let preview_of = |services: &[&str]| {
+        let scratch = project_of_two_services();
+        let state = scratch.dir.path().join("podman");
+        keep_marker(&state, "secrets", MARKER_OF_TWO_SERVICES);
+        let run = run_worker_with_podman(
+            scratch.dir.path(),
+            PROJECT_WITH_AN_ENV_FILE,
+            &["--preview"],
+            &podman_whose_project_holds(&state, services),
+        );
+        assert_eq!(run.code, Some(0), "{run}");
+        run
+    };
+
+    for services in [&[][..], &["web"]] {
+        let run = preview_of(services);
+        let change = &answer(change_set(&run), key)["answer"]["Change"]["change"];
+        assert!(change["PodmanCompose"]["Up"].is_object(), "{run}");
+    }
+
+    let run = preview_of(&["web", "db"]);
+    assert_eq!(
+        answer(change_set(&run), key)["answer"],
+        json!({"NoChange": {}}),
+        "{run}"
+    );
+}
+
+/// An apply over such a project runs the up again, and removes nothing:
+/// the stub's log holds no `rm`.
+#[test]
+fn an_apply_over_a_project_that_holds_its_marker_and_lacks_a_container_runs_the_up_again() {
+    let scratch = project_of_two_services();
+    let state = scratch.dir.path().join("podman");
+    keep_marker(&state, "secrets", MARKER_OF_TWO_SERVICES);
+
+    let run = run_worker_with_programs(
+        scratch.dir.path(),
+        PROJECT_WITH_AN_ENV_FILE,
+        &["--yes"],
+        &[
+            ("podman", &podman_whose_project_holds(&state, &[])),
+            (
+                "podman-compose",
+                &podman_compose_that_keeps_its_commands(&state),
+            ),
+        ],
+    );
+
+    assert_eq!(run.code, Some(1), "the up left no container again: {run}");
+    let commands = fs::read_to_string(state.join("commands")).expect("the stubs' commands");
+    assert!(commands.contains("podman-compose -p app "), "{commands}");
+    assert!(!commands.contains(" rm "), "{commands}");
+    assert_eq!(marker_secret(&state), MARKER_OF_TWO_SERVICES, "{run}");
+}
+
+/// A handler's up is held to what a resource's is: the same program's
+/// exit says as little there.
+#[test]
+fn a_handler_s_up_whose_podman_compose_exits_0_and_leaves_a_service_with_no_container_fails() {
+    let scratch = project_of_two_services();
+    let state = scratch.dir.path().join("podman");
+    let plan = handler_plan(&scratch.dir.path().join("made"), "up");
+
+    let run = run_worker_with_programs(
+        scratch.dir.path(),
+        &plan,
+        &["--yes"],
+        &[
+            ("podman", &podman_whose_project_holds(&state, &["db"])),
+            ("podman-compose", "#!/bin/sh\nexit 0\n"),
+        ],
+    );
+
+    assert_eq!(run.code, Some(1), "{run}");
+    assert!(
+        failure_message(&run).contains(
+            "the up of the compose project `app` exited 0 and left a service that its compose \
+             files name with no container"
+        ),
+        "{run}"
+    );
+}
+
+/// A compose file lusid cannot read for its services ends the probe of a
+/// project that holds no marker too, so `podman-compose` is not started,
+/// and the error holds nothing of the file.
+#[test]
+fn a_compose_file_that_cannot_be_read_for_its_services_fails_before_podman_compose_is_started() {
+    let scratch = project_with(ENV_FILE);
+    let state = scratch.dir.path().join("podman");
+    let compose_file = scratch.dir.path().join("project/compose.yaml");
+    fs::write(compose_file, format!("services: {PASSWORD}\n")).expect("write the compose file");
+
+    let run = run_worker_with_programs(
+        scratch.dir.path(),
+        PROJECT_WITH_AN_ENV_FILE,
+        &["--yes"],
+        &[
+            ("podman", &podman_that_keeps_markers(&state)),
+            (
+                "podman-compose",
+                &podman_compose_that_keeps_its_commands(&state),
+            ),
+        ],
+    );
+
+    assert_probe_failed(&run, "podman-compose@user:app");
+    let message = failure_message(&run);
+    assert!(
+        message.contains("cannot read which services the compose file compose.yaml names"),
+        "{message}"
+    );
+    assert_holds_no_password(&run);
+    let commands = fs::read_to_string(state.join("commands")).unwrap_or_default();
+    assert!(!commands.contains("podman-compose"), "{commands}");
+}
+
+/// A compose file that was edited into one lusid cannot read leaves a
+/// marker that is not the plan's. The probe refuses the file there, so no
+/// recreate brings the project down for an up that would then not run.
+#[test]
+fn a_compose_file_that_cannot_be_read_for_its_services_fails_the_probe_of_a_project_that_is_up() {
+    let scratch = project_with(ENV_FILE);
+    let state = scratch.dir.path().join("podman");
+    keep_marker(&state, "secrets", MARKER);
+    let compose_file = scratch.dir.path().join("project/compose.yaml");
+    fs::write(compose_file, format!("services: {PASSWORD}\n")).expect("write the compose file");
+
+    let run = run_worker_with_programs(
+        scratch.dir.path(),
+        PROJECT_WITH_AN_ENV_FILE,
+        &["--yes"],
+        &[
+            ("podman", &podman_that_keeps_markers(&state)),
+            ("podman-compose", "#!/bin/sh\nexit 0\n"),
+        ],
+    );
+
+    assert_probe_failed(&run, "podman-compose@user:app");
+    assert_holds_no_password(&run);
+    assert_eq!(marker_secret(&state), MARKER, "{run}");
+    let commands = fs::read_to_string(state.join("commands")).unwrap_or_default();
+    assert!(!commands.contains(" rm "), "{commands}");
+}
+
+/// A `podman` that cannot list the project's containers after an up is
+/// neither a failed up nor a service with no container: the error names
+/// the look, and no marker is installed.
+#[test]
+fn an_up_after_which_podman_cannot_list_the_containers_fails_by_that_name_and_installs_no_marker() {
+    let scratch = project_of_two_services();
+    let state = scratch.dir.path().join("podman");
+    let podman = podman_that_keeps_markers(&state).replace(
+        r#""ps -a"|"network ls") exit 0 ;;"#,
+        r#""ps -a") echo "Error: the storage cannot be read" >&2; exit 125 ;;"#,
+    );
+
+    let run = run_worker_with_programs(
+        scratch.dir.path(),
+        PROJECT_WITH_AN_ENV_FILE,
+        &["--yes"],
+        &[
+            ("podman", &podman),
+            ("podman-compose", "#!/bin/sh\nexit 0\n"),
+        ],
+    );
+
+    assert_eq!(run.code, Some(1), "{run}");
+    assert!(!state.join("secrets").join(MARKER_NAME).exists(), "{run}");
+    let message = failure_message(&run);
+    assert!(
+        message.ends_with(
+            "the up of the compose project `app` exited 0, and the look for each service's \
+             container then failed: run `podman ps -a --filter \
+             label=com.docker.compose.project=app` on the machine to read why, since what it \
+             printed is withheld from the run's stream with the up's"
+        ),
+        "{message}"
+    );
+}
+
+/// A handler's up refuses such a file too, before `podman-compose` is
+/// started: no probe reads a handler's files.
+#[test]
+fn a_handler_s_up_over_a_compose_file_that_cannot_be_read_for_its_services_fails_before_it_runs() {
+    let scratch = project_with(ENV_FILE);
+    let state = scratch.dir.path().join("podman");
+    let compose_file = scratch.dir.path().join("project/compose.yaml");
+    fs::write(compose_file, format!("services: {PASSWORD}\n")).expect("write the compose file");
+    let plan = handler_plan(&scratch.dir.path().join("made"), "up");
+
+    let run = run_worker_with_programs(
+        scratch.dir.path(),
+        &plan,
+        &["--yes"],
+        &[
+            ("podman", &podman_that_keeps_markers(&state)),
+            (
+                "podman-compose",
+                &podman_compose_that_keeps_its_commands(&state),
+            ),
+        ],
+    );
+
+    assert_eq!(run.code, Some(1), "{run}");
+    assert!(
+        failure_message(&run)
+            .contains("cannot read which services the compose file compose.yaml names, at line 1"),
+        "{run}"
+    );
+    assert_holds_no_password(&run);
+    assert!(!state.join("commands").exists(), "{run}");
+}

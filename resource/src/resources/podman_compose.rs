@@ -8,8 +8,9 @@ use lusid_ctx::Context;
 use lusid_operation::{
     Operation,
     operations::podman_compose::{
-        ComposeSourceReadError, PodmanComposeOperation, compose_config_hash, compose_marker,
-        marker_network_name, marker_secret_name,
+        ComposeServicesError, ComposeSourceReadError, PodmanComposeOperation, compose_config_hash,
+        compose_marker, compose_services, marker_network_name, marker_secret_name,
+        services_made_args,
     },
 };
 use lusid_params::{
@@ -331,6 +332,15 @@ pub enum PodmanComposeState {
         /// The marker itself is never held here: a state is on the stream,
         /// and the marker checks a guess at the env file.
         as_planned: bool,
+
+        /// Whether a service that the plan's compose files name has no
+        /// container, running or not ([`compose_services`]). Looked for
+        /// only where the marker is the plan's, and false elsewhere: a
+        /// project that is not as planned is brought down and up again
+        /// whatever it holds. Such a project is brought up again, and no
+        /// container of it is removed first.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        lacks_a_container: bool,
     },
 }
 
@@ -357,6 +367,12 @@ pub enum PodmanComposeStateError {
     /// at its mode.
     #[error("could not work out the compose project's marker in the probe: {0}")]
     ReadSource(#[from] ComposeSourceReadError),
+
+    /// The compose files could not be read for the services whose
+    /// containers the probe looks for, so it cannot say whether the
+    /// project is up.
+    #[error("{0}, so the probe cannot say whether the project is up")]
+    Services(#[from] ComposeServicesError),
 }
 
 /// What the probe found of a compose project's marker on the machine.
@@ -375,7 +391,8 @@ enum MarkerFound {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum PodmanComposeChange {
-    /// Project absent on target but declared present. Bring it up.
+    /// The project is declared present, and is absent on the target or
+    /// lacks a container of a service its files name. Bring it up.
     Up {
         project: String,
         files: Vec<SourceName>,
@@ -514,7 +531,16 @@ impl ResourceType for PodmanCompose {
             PodmanComposeResource::Present { project, sudo, .. }
             | PodmanComposeResource::Absent { project, sudo } => (project, *sudo),
         };
-        let as_planned = match (probe_marker(project, sudo).await?, resource) {
+        // The files are read for their services whatever the marker says,
+        // so that a compose file lusid cannot read ends the probe: the up
+        // of a recreate would refuse it only once the project is down.
+        let services = match resource {
+            PodmanComposeResource::Present { files, .. } => {
+                compose_services(ctx.root(), files).await?
+            }
+            PodmanComposeResource::Absent { .. } => Vec::new(),
+        };
+        let (as_planned, lacks) = match (probe_marker(project, sudo).await?, resource) {
             (MarkerFound::None, _) => return Ok(PodmanComposeState::Absent),
             (
                 MarkerFound::Secret(on_the_machine),
@@ -522,14 +548,23 @@ impl ResourceType for PodmanCompose {
                     files, env_file, ..
                 },
             ) => {
-                let marker =
-                    compose_marker(ctx.root(), project, sudo, files, env_file.as_ref()).await?;
-                on_the_machine == marker.as_bytes()
+                let root = ctx.root();
+                let marker = compose_marker(root, project, sudo, files, env_file.as_ref()).await?;
+                let as_planned = on_the_machine == marker.as_bytes();
+                // A marker says that an up succeeded once, and nothing of
+                // what the project holds now: `podman-compose` 1.3.0 exits
+                // 0 from an up that made no container, and a container is
+                // removed by hand.
+                let lacks = as_planned && lacks_a_container(project, sudo, &services).await?;
+                (as_planned, lacks)
             }
             (MarkerFound::Secret(_), PodmanComposeResource::Absent { .. })
-            | (MarkerFound::Network, _) => false,
+            | (MarkerFound::Network, _) => (false, false),
         };
-        Ok(PodmanComposeState::Present { as_planned })
+        Ok(PodmanComposeState::Present {
+            as_planned,
+            lacks_a_container: lacks,
+        })
     }
 
     type Change = PodmanComposeChange;
@@ -571,14 +606,28 @@ impl ResourceType for PodmanCompose {
                     content,
                     sudo,
                 },
-                PodmanComposeState::Present { as_planned },
+                PodmanComposeState::Present {
+                    as_planned,
+                    lacks_a_container,
+                },
             ) => {
                 // A marker that is not the plan's (or one kept as a
-                // network) is the sole drift signal. Comparing markers
-                // avoids podman-compose version-dependent labeling quirks:
-                // the marker was written by lusid with the same
-                // `compose_marker` function the probe ran.
-                if *as_planned {
+                // network) is what says the files changed: the marker was
+                // written by lusid with the same `compose_marker` function
+                // the probe ran. A project whose marker is the plan's and
+                // that lacks a container is brought up again, which makes
+                // what is missing. No container is removed first, as a
+                // recreate would.
+                if *as_planned && *lacks_a_container {
+                    Some(PodmanComposeChange::Up {
+                        project: project.clone(),
+                        files: files.clone(),
+                        working_dir: working_dir.clone(),
+                        env_file: env_file.clone(),
+                        content: content.clone(),
+                        sudo: *sudo,
+                    })
+                } else if *as_planned {
                     None
                 } else {
                     Some(PodmanComposeChange::Recreate {
@@ -654,6 +703,34 @@ async fn probe_marker(project: &str, sudo: bool) -> Result<MarkerFound, PodmanCo
         data.pop();
     }
     Ok(MarkerFound::Secret(data))
+}
+
+/// Whether one of `services`, those the project's compose files name
+/// ([`compose_services`]), has no container among those podman lists for
+/// the project, running or not. A project with no service to look for
+/// lacks none, and podman is not asked.
+///
+/// Note(cc): no test holds that what this `podman ps -a` reads is byte
+/// for byte as it was (AGENTS.md, "A probe writes nothing a plan
+/// manages"): the suite runs a stub `podman`, as for the marker's probe.
+/// Trigger: the first test harness that holds a real podman.
+async fn lacks_a_container(
+    project: &str,
+    sudo: bool,
+    services: &[String],
+) -> Result<bool, PodmanComposeStateError> {
+    if services.is_empty() {
+        return Ok(false);
+    }
+    let mut cmd = Command::new("podman");
+    cmd.args(services_made_args(project));
+    let mut cmd = if sudo { cmd.sudo() } else { cmd };
+    let made = cmd.run().await?;
+    let made = String::from_utf8_lossy(&made);
+    let made: Vec<&str> = made.lines().collect();
+    Ok(services
+        .iter()
+        .any(|service| !made.contains(&service.as_str())))
 }
 
 /// Build the operation list for an `Up`: one operation, which brings the
@@ -865,8 +942,26 @@ mod tests {
     #[test]
     fn change_none_when_the_marker_is_the_plan_s() {
         let r = resource("app");
-        let s = PodmanComposeState::Present { as_planned: true };
+        let s = PodmanComposeState::Present {
+            as_planned: true,
+            lacks_a_container: false,
+        };
         assert!(PodmanCompose::change(&r, &s).is_none());
+    }
+
+    /// Such a project is brought up again, and no container is removed:
+    /// a recreate would remove each one that is there.
+    #[test]
+    fn change_up_when_the_marker_is_the_plan_s_and_a_service_lacks_a_container() {
+        let r = resource("app");
+        let s = PodmanComposeState::Present {
+            as_planned: true,
+            lacks_a_container: true,
+        };
+        assert!(matches!(
+            PodmanCompose::change(&r, &s),
+            Some(PodmanComposeChange::Up { .. })
+        ));
     }
 
     /// A reader of the stream who holds the compose files hashes them, and
@@ -935,7 +1030,10 @@ mod tests {
     #[test]
     fn change_recreate_when_the_marker_is_not_the_plan_s() {
         let r = resource("app");
-        let s = PodmanComposeState::Present { as_planned: false };
+        let s = PodmanComposeState::Present {
+            as_planned: false,
+            lacks_a_container: false,
+        };
         let change = PodmanCompose::change(&r, &s).expect("change");
         assert!(matches!(change, PodmanComposeChange::Recreate { .. }));
     }
@@ -946,7 +1044,10 @@ mod tests {
             project: "app".into(),
             sudo: false,
         };
-        let s = PodmanComposeState::Present { as_planned: false };
+        let s = PodmanComposeState::Present {
+            as_planned: false,
+            lacks_a_container: false,
+        };
         let change = PodmanCompose::change(&r, &s).expect("change");
         assert!(matches!(change, PodmanComposeChange::Down { .. }));
     }
