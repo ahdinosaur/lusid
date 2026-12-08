@@ -583,6 +583,7 @@ mod tests {
 
     fn atom(path: &str, item: &str) -> Atom {
         let resource = Resource::File(FileResource::Present {
+            mode: None,
             path: FilePath::new(path),
             sudo: false,
         });
@@ -592,6 +593,7 @@ mod tests {
     /// A write of `after` to the file at `path`, which is not there yet.
     fn write(path: &str, after: Content) -> ResourceChange {
         ResourceChange::File(FileChange::Write {
+            mode: None,
             path: FilePath::new(path),
             source: FileSource::Contents(Vec::new()),
             before: None,

@@ -255,7 +255,8 @@ fn an_apply_with_none_attached_that_answers_ends_as_needing_approval_where_an_un
 /// A program reads the same from the stream: the final event says the
 /// run needs approval, of what and at which epoch, the stream holds the
 /// one ask that nobody answered, and it holds the operations of each epoch
-/// before that one and of no other.
+/// before that one and of no other. The program's write leaves it at its
+/// mode, so the mode's epoch, 2, has none.
 #[test]
 fn under_json_the_final_event_of_a_run_that_needs_approval_says_so_and_no_operation_of_that_epoch_ran()
  {
@@ -293,7 +294,7 @@ fn under_json_the_final_event_of_a_run_that_needs_approval_says_so_and_no_operat
             _ => None,
         })
         .collect();
-    assert_eq!(applied, [0, 1, 2], "{run}");
+    assert_eq!(applied, [0, 1], "{run}");
     assert_eq!(holds(&project.target()), ["tool"], "{run}");
 }
 

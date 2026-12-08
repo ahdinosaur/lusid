@@ -582,6 +582,42 @@ pub async fn write_file_atomic_with_initial_mode<P: AsRef<Path>>(
     Ok(())
 }
 
+/// The mode a file that is to end at a given mode is made with: its owner
+/// alone reads and writes it while its bytes go in.
+const WHILE_WRITTEN: u32 = 0o600;
+
+/// Atomically write `data` to `path`, which is then at `mode` exactly,
+/// whatever the umask and whatever a file that was at `path` had.
+///
+/// The sibling temp file is made for its owner alone, takes the bytes, is
+/// set to `mode` and only then renamed. So `path` never names a file at
+/// another mode than `mode`, and the bytes are never readable by more than
+/// `mode` lets read them.
+pub async fn write_file_atomic_at_mode<P: AsRef<Path>>(
+    path: P,
+    data: &[u8],
+    mode: u32,
+) -> Result<(), FsError> {
+    let dest_path = path.as_ref();
+    let temp_path = temporary_path_for(dest_path);
+
+    let mut file = create_file_with_mode(&temp_path, Some(WHILE_WRITTEN)).await?;
+    file.write_all(data)
+        .await
+        .map_err(|source| FsError::WriteFile {
+            path: temp_path.clone(),
+            source,
+        })?;
+    file.flush().await.map_err(|source| FsError::WriteFile {
+        path: temp_path.clone(),
+        source,
+    })?;
+    drop(file);
+    change_mode(&temp_path, mode).await?;
+
+    rename_file(&temp_path, dest_path).await
+}
+
 /// Write `data` to `path` so that the name is on the disk only with all of
 /// its bytes: a sibling temp file is written and synced, renamed to `path`,
 /// and the directory synced. Once this returns, a machine that goes down
@@ -785,9 +821,31 @@ pub async fn copy_file_atomic<F: AsRef<Path>, T: AsRef<Path>>(
     from: F,
     to: T,
 ) -> Result<(), FsError> {
-    let from_path = from.as_ref();
-    let to_path = to.as_ref();
+    copy_file_atomic_with(from.as_ref(), to.as_ref(), None).await
+}
 
+/// Atomically copy `from` → `to`, as [`copy_file_atomic`] does, but for the
+/// mode: `to` is then at `mode` exactly, whatever the source's mode and the
+/// umask. The copy takes its source's times still.
+///
+/// The sibling temp file is made for its owner alone, takes the bytes, is
+/// set to `mode` and only then renamed. So `to` never names a file at
+/// another mode than `mode`.
+pub async fn copy_file_atomic_at_mode<F: AsRef<Path>, T: AsRef<Path>>(
+    from: F,
+    to: T,
+    mode: u32,
+) -> Result<(), FsError> {
+    copy_file_atomic_with(from.as_ref(), to.as_ref(), Some(mode)).await
+}
+
+/// The copy of [`copy_file_atomic`], with the source's permission bits, and
+/// of [`copy_file_atomic_at_mode`], at `mode`.
+async fn copy_file_atomic_with(
+    from_path: &Path,
+    to_path: &Path,
+    mode: Option<u32>,
+) -> Result<(), FsError> {
     let temp_path = temporary_path_for(to_path);
 
     {
@@ -798,16 +856,19 @@ pub async fn copy_file_atomic<F: AsRef<Path>, T: AsRef<Path>>(
                     path: from_path.to_path_buf(),
                     source,
                 })?;
-        let mut destination_file = fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&temp_path)
-            .await
-            .map_err(|source| FsError::OpenFile {
-                path: temp_path.to_path_buf(),
-                source,
-            })?;
+        let mut destination = fs::OpenOptions::new();
+        destination.create(true).truncate(true).write(true);
+        if mode.is_some() {
+            destination.mode(WHILE_WRITTEN);
+        }
+        let mut destination_file =
+            destination
+                .open(&temp_path)
+                .await
+                .map_err(|source| FsError::OpenFile {
+                    path: temp_path.to_path_buf(),
+                    source,
+                })?;
 
         tokio::io::copy(&mut source_file, &mut destination_file)
             .await
@@ -834,7 +895,15 @@ pub async fn copy_file_atomic<F: AsRef<Path>, T: AsRef<Path>>(
                 path: from_path.to_path_buf(),
                 source,
             })?;
-        copy_permissions_and_times(&source_metadata, &temp_path).await?;
+        match mode {
+            None => copy_permissions_and_times(&source_metadata, &temp_path).await?,
+            Some(mode) => {
+                // The times first: they are set through a read of the
+                // file, which `mode` may not let its owner make.
+                copy_times(&source_metadata, &temp_path)?;
+                change_mode(&temp_path, mode).await?;
+            }
+        }
     }
 
     rename_file(&temp_path, to_path).await?;
@@ -1262,5 +1331,67 @@ mod tests {
         copy_file_atomic(&source, &dest).await.unwrap();
 
         assert_eq!(get_mode(&dest).await.unwrap() & 0o7777, 0o755);
+    }
+
+    /// `0o666` is a mode no umask in use leaves a new file at, so the copy
+    /// is held to the mode it was given and not to one the umask cut.
+    #[tokio::test]
+    async fn copy_file_atomic_at_mode_gives_the_copy_that_mode_whatever_its_source_s_and_the_umask()
+    {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("source");
+        write_file(&source, b"new").await.unwrap();
+        change_mode(&source, 0o644).await.unwrap();
+        let tight = dir.path().join("tight");
+        write_file(&tight, b"old").await.unwrap();
+        change_mode(&tight, 0o640).await.unwrap();
+        let loose = dir.path().join("loose");
+
+        copy_file_atomic_at_mode(&source, &tight, 0o600)
+            .await
+            .unwrap();
+        copy_file_atomic_at_mode(&source, &loose, 0o666)
+            .await
+            .unwrap();
+
+        assert_eq!(read_file_to_string(&tight).await.unwrap(), "new");
+        assert_eq!(get_mode(&tight).await.unwrap() & 0o7777, 0o600);
+        assert_eq!(get_mode(&loose).await.unwrap() & 0o7777, 0o666);
+    }
+
+    /// A mode that lets its owner read nothing is a mode like any other.
+    #[tokio::test]
+    async fn copy_file_atomic_at_mode_gives_a_mode_its_owner_cannot_read_under() {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("source");
+        let dest = dir.path().join("dest");
+        write_file(&source, b"new").await.unwrap();
+
+        copy_file_atomic_at_mode(&source, &dest, 0o200)
+            .await
+            .unwrap();
+
+        assert_eq!(get_mode(&dest).await.unwrap() & 0o7777, 0o200);
+    }
+
+    #[tokio::test]
+    async fn write_file_atomic_at_mode_leaves_the_file_at_that_mode_whatever_was_there_and_the_umask()
+     {
+        let dir = tempdir().unwrap();
+        let tight = dir.path().join("tight");
+        write_file(&tight, b"old").await.unwrap();
+        change_mode(&tight, 0o644).await.unwrap();
+        let loose = dir.path().join("loose");
+
+        write_file_atomic_at_mode(&tight, b"new", 0o600)
+            .await
+            .unwrap();
+        write_file_atomic_at_mode(&loose, b"new", 0o666)
+            .await
+            .unwrap();
+
+        assert_eq!(read_file_to_string(&tight).await.unwrap(), "new");
+        assert_eq!(get_mode(&tight).await.unwrap() & 0o7777, 0o600);
+        assert_eq!(get_mode(&loose).await.unwrap() & 0o7777, 0o666);
     }
 }

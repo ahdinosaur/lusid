@@ -156,6 +156,12 @@ pub enum FileOperation {
     Write {
         path: FilePath,
         source: FileSource,
+        /// The mode the file is at once it is written, where its item
+        /// declares one, and it is never readable by more than that mode
+        /// lets read it. With none, a copy has its source's mode, and
+        /// under `sudo` any write the default of its kind.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<FileMode>,
         /// When set, the write happens via a user-cache stage file followed by
         /// `sudo -n install`, so target paths under `/etc/`, `/var/`, etc.
         /// land correctly in an apply on this machine (which runs as the
@@ -199,24 +205,24 @@ impl Display for FileOperation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let prefix = |sudo: bool| if sudo { "[sudo] " } else { "" };
         match self {
-            FileOperation::Write { path, source, sudo } => {
-                write!(f, "{}", prefix(*sudo))?;
+            FileOperation::Write {
+                path,
+                source,
+                mode,
+                sudo,
+            } => {
+                write!(f, "{}File::Write(path = {path}, source = ", prefix(*sudo))?;
                 match source {
-                    FileSource::Contents(contents) => write!(
-                        f,
-                        "File::Write(path = {}, source = Contents({} bytes))",
-                        path,
-                        contents.len()
-                    ),
-                    FileSource::Path(source_path) => write!(
-                        f,
-                        "File::Write(path = {}, source = Path({}))",
-                        path, source_path
-                    ),
-                    FileSource::Secret(name) => {
-                        write!(f, "File::Write(path = {}, source = Secret({}))", path, name)
+                    FileSource::Contents(contents) => {
+                        write!(f, "Contents({} bytes)", contents.len())?
                     }
+                    FileSource::Path(source_path) => write!(f, "Path({source_path})")?,
+                    FileSource::Secret(name) => write!(f, "Secret({name})")?,
                 }
+                if let Some(mode) = mode {
+                    write!(f, ", mode = {mode}")?;
+                }
+                write!(f, ")")
             }
             FileOperation::CreateSymlink { source, path, sudo } => write!(
                 f,
@@ -261,8 +267,7 @@ impl Display for FileOperation {
 /// - `Bytes` covers inline plan-supplied contents.
 /// - `SecretBytes` covers decrypted-secret plaintext. Treated separately
 ///   so the atomic-write helper can pin mode `0o600` on the temp file
-///   from the moment it's `open(2)`'d - closing the umask-window between
-///   write and the followup `ChangeMode` op.
+///   from the moment it's `open(2)`'d, where the write is given no mode.
 /// - `Copy` covers a path-sourced copy, from where this machine holds the
 ///   source.
 ///
@@ -274,11 +279,11 @@ enum WriteSource {
     Copy(PathBuf),
 }
 
-/// Initial mode pinned on the temp file when writing a decrypted secret.
-/// Matches `lusid_resource::resources::secret::DEFAULT_MODE`; if the plan
-/// declared a more permissive `mode`, the followup `ChangeMode` op
-/// relaxes it after the file lands. The point of pinning here is to
-/// ensure the bytes never sit on disk under umask perms (typically
+/// The mode of a decrypted secret whose write is given none. Matches
+/// `lusid_resource::resources::secret::DEFAULT_MODE`. A secret's write is
+/// given its mode wherever the run's tree holds the secret's mode atom,
+/// which a `secret` item always makes, so this holds for a write made by
+/// hand alone: its bytes never sit on disk under umask perms (typically
 /// `0o644`), even briefly.
 const SECRET_INITIAL_MODE: u32 = 0o600;
 
@@ -308,7 +313,13 @@ impl OperationType for File {
         operation: &Self::Operation,
     ) -> Result<(Self::ApplyOutput, Self::ApplyStdout, Self::ApplyStderr), Self::ApplyError> {
         match operation.clone() {
-            FileOperation::Write { path, source, sudo } => {
+            FileOperation::Write {
+                path,
+                source,
+                mode,
+                sudo,
+            } => {
+                let mode = mode.map(|mode| mode.as_u32());
                 let resolved: WriteSource = match source {
                     FileSource::Contents(bytes) => {
                         info!(
@@ -333,24 +344,32 @@ impl OperationType for File {
                     }
                 };
                 if sudo {
-                    apply_write_sudo(ctx, path, resolved).await
+                    apply_write_sudo(ctx, path, resolved, mode).await
                 } else {
                     Ok((
                         Box::pin(async move {
-                            match resolved {
-                                WriteSource::Bytes(bytes) => {
-                                    fs::write_file_atomic(path.as_path(), &bytes).await?
+                            let path = path.as_path();
+                            match (resolved, mode) {
+                                (
+                                    WriteSource::Bytes(bytes) | WriteSource::SecretBytes(bytes),
+                                    Some(mode),
+                                ) => fs::write_file_atomic_at_mode(path, &bytes, mode).await?,
+                                (WriteSource::Bytes(bytes), None) => {
+                                    fs::write_file_atomic(path, &bytes).await?
                                 }
-                                WriteSource::SecretBytes(bytes) => {
+                                (WriteSource::SecretBytes(bytes), None) => {
                                     fs::write_file_atomic_with_initial_mode(
-                                        path.as_path(),
+                                        path,
                                         &bytes,
                                         Some(SECRET_INITIAL_MODE),
                                     )
                                     .await?
                                 }
-                                WriteSource::Copy(source) => {
-                                    fs::copy_file_atomic(&source, path.as_path()).await?
+                                (WriteSource::Copy(source), Some(mode)) => {
+                                    fs::copy_file_atomic_at_mode(&source, path, mode).await?
+                                }
+                                (WriteSource::Copy(source), None) => {
+                                    fs::copy_file_atomic(&source, path).await?
                                 }
                             }
                             Ok(())
@@ -439,10 +458,17 @@ impl OperationType for File {
     }
 }
 
+/// Write `source` to `path` under `sudo`: `install` puts the file there
+/// at `mode`, and with none at the default of the source's kind.
+///
+/// Note(cc): `install` writes in place, so `path` names a file that is
+/// not whole while the bytes go in. `operation/README.md`, "A file's write
+/// and its mode", says what mode that file was seen to be at.
 async fn apply_write_sudo(
     ctx: &mut Context,
     path: FilePath,
     source: WriteSource,
+    mode: Option<u32>,
 ) -> Result<
     (
         Pin<Box<dyn Future<Output = Result<(), FileApplyError>> + Send + 'static>>,
@@ -452,39 +478,33 @@ async fn apply_write_sudo(
     FileApplyError,
 > {
     check_path_under_sudo(&path)?;
-    let (stage, mode_str, cleanup) = match source {
+    // The stage is the worker's own copy, in its cache: its mode is its
+    // kind's default, whatever mode `path` is to be at.
+    let (stage, default_mode, cleanup) = match source {
         WriteSource::Bytes(bytes) => {
             let stage = sudo_stage_path(ctx).await?;
             fs::write_file_atomic_with_initial_mode(&stage, &bytes, Some(SUDO_DEFAULT_FILE_MODE))
                 .await?;
-            (
-                stage.clone(),
-                format!("{:o}", SUDO_DEFAULT_FILE_MODE),
-                Some(stage),
-            )
+            (stage.clone(), SUDO_DEFAULT_FILE_MODE, Some(stage))
         }
         WriteSource::SecretBytes(bytes) => {
             let stage = sudo_stage_path(ctx).await?;
             fs::write_file_atomic_with_initial_mode(&stage, &bytes, Some(SUDO_SECRET_FILE_MODE))
                 .await?;
-            (
-                stage.clone(),
-                format!("{:o}", SUDO_SECRET_FILE_MODE),
-                Some(stage),
-            )
+            (stage.clone(), SUDO_SECRET_FILE_MODE, Some(stage))
         }
         WriteSource::Copy(source_path) => (
             // Source is already on the operator's filesystem; `install` reads
             // it directly. No staging needed, no cleanup.
             source_path,
-            format!("{:o}", SUDO_DEFAULT_FILE_MODE),
+            SUDO_DEFAULT_FILE_MODE,
             None,
         ),
     };
 
     let mut cmd = Command::new("install");
     cmd.arg("-m")
-        .arg(&mode_str)
+        .arg(format!("{:o}", mode.unwrap_or(default_mode)))
         .arg("--")
         .arg(&stage)
         .arg(path.as_path());
@@ -598,6 +618,7 @@ mod sudo_tests {
         let op = FileOperation::Write {
             path: FilePath::new("/etc/foo"),
             source: FileSource::Contents(b"hello".to_vec()),
+            mode: None,
             sudo: true,
         };
         let json = serde_json::to_string(&op).unwrap();
@@ -615,6 +636,7 @@ mod sudo_tests {
         let op = FileOperation::Write {
             path: FilePath::new("/tmp/foo"),
             source: FileSource::Contents(b"hello".to_vec()),
+            mode: None,
             sudo: false,
         };
         let json = serde_json::to_string(&op).unwrap();
@@ -622,6 +644,7 @@ mod sudo_tests {
             !json.contains("sudo"),
             "sudo:false should be omitted on the wire: {json}"
         );
+        assert!(!json.contains("mode"), "no mode is no field: {json}");
     }
 
     #[test]
@@ -636,6 +659,23 @@ mod sudo_tests {
             }
             other => panic!("expected Write, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_write_s_mode_is_on_the_wire_and_in_its_words_in_octal_where_it_has_one() {
+        let op = FileOperation::Write {
+            path: FilePath::new("/etc/foo"),
+            source: FileSource::Contents(Vec::new()),
+            mode: Some(FileMode::new(0o600)),
+            sudo: false,
+        };
+
+        let json = serde_json::to_string(&op).unwrap();
+        assert!(json.contains(r#""mode":384"#), "{json}");
+        assert_eq!(
+            op.to_string(),
+            "File::Write(path = /etc/foo, source = Contents(0 bytes), mode = 600)"
+        );
     }
 
     #[test]

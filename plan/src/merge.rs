@@ -40,6 +40,12 @@ use crate::{
 /// answer here: [`check_entries`](crate::check_entries) refuses the entry
 /// that names it, as it refuses an `id` that no item beside it has.
 ///
+/// An atom that writes a file is told the mode that file's mode atom asks,
+/// where the tree holds one ([`Resource::written_at`]), whichever of its
+/// items declared the mode. It is told once the atoms of each key are
+/// known to agree, so two items agree on a file's content whether or not
+/// each of them names a mode.
+///
 /// # Errors
 ///
 /// - [`MergeError::KeyConflict`] where the atoms of one key differ, as
@@ -69,7 +75,14 @@ pub fn merge_atoms(tree: &PlanTree<Resource>) -> Result<PlanTree<Atom>, MergeErr
     // for it.
     let mut fates: BTreeMap<usize, Option<Kept>> = BTreeMap::new();
     let mut merged_keys: BTreeSet<AtomKey> = BTreeSet::new();
-    for (key, leaves) in atoms_by_key(tree) {
+    let by_key = atoms_by_key(tree);
+    // The mode each atom that writes a file is to land it at, by that
+    // atom's key: the atoms of a key agree, so the first speaks for all.
+    let modes: BTreeMap<AtomKey, _> = by_key
+        .values()
+        .filter_map(|leaves| leaves[0].node.mode_of_its_thing())
+        .collect();
+    for (key, leaves) in by_key {
         let first = &leaves[0];
         let above_first: BTreeSet<usize> = up(first.index).collect();
         let mut paths = vec![first.path.clone()];
@@ -93,10 +106,15 @@ pub fn merge_atoms(tree: &PlanTree<Resource>) -> Result<PlanTree<Atom>, MergeErr
         if leaves.len() > 1 {
             merged_keys.insert(key.clone());
         }
+        let resource = first.node.clone();
+        let resource = match modes.get(&key) {
+            Some(mode) => resource.written_at(*mode),
+            None => resource,
+        };
         let atom = Atom {
             key,
             paths,
-            resource: first.node.clone(),
+            resource,
         };
         fates.insert(first.index, Some(Kept { atom, joined }));
     }
@@ -343,6 +361,7 @@ mod tests {
 
     fn file(path: &str) -> PlanTree<Resource> {
         let resource = Resource::File(FileResource::Present {
+            mode: None,
             path: FilePath::new(path),
             sudo: false,
         });
@@ -583,6 +602,40 @@ mod tests {
                 vec!["file.mode:/etc/motd"]
             ]
         );
+    }
+
+    /// `one` declares the file alone, and `again` the file and its mode:
+    /// the two agree on the file, and its one atom is told the mode.
+    #[test]
+    fn an_atom_that_writes_a_file_is_told_the_mode_that_file_s_mode_atom_asks_whichever_item_asks_it()
+     {
+        let tree = root(vec![
+            item("one", &[], vec![file("/etc/motd")]),
+            item(
+                "again",
+                &[],
+                vec![
+                    file("/etc/motd"),
+                    leaf(PlanMeta::default(), mode("/etc/motd")),
+                ],
+            ),
+            item("other", &[], vec![file("/etc/other")]),
+        ]);
+
+        let merged = merge_atoms(&tree).expect("the atoms agree");
+
+        let written_at = |key: &str| {
+            let atom = leaves(&merged)
+                .into_iter()
+                .find(|atom| atom.key.to_string() == key)
+                .expect("the tree holds the atom");
+            match &atom.resource {
+                Resource::File(FileResource::Present { mode, .. }) => *mode,
+                other => panic!("no file that is present: {other:?}"),
+            }
+        };
+        assert_eq!(written_at("file:/etc/motd"), Some(FileMode::new(0o644)));
+        assert_eq!(written_at("file:/etc/other"), None);
     }
 
     /// `again` requires `one`, and both declare `/m`: as one atom it would

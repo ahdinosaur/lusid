@@ -133,6 +133,7 @@ mod tests {
 
     fn sourced(source: &str) -> Resource {
         Resource::File(FileResource::Sourced {
+            mode: None,
             source: SourceName::Outside(source.into()),
             path: FilePath::new("/etc/motd"),
             is_secret: false,

@@ -13,6 +13,7 @@ use lusid_causality::CausalityTree;
 use lusid_ctx::Context;
 use lusid_fs::FsError;
 use lusid_operation::Operation;
+use lusid_operation::operations::file::FileMode;
 use lusid_operation::operations::podman_compose::PodmanComposeOperation;
 pub use lusid_operation::{Left, Offline};
 use lusid_params::{DeclaredParams, SourceName, in_a_file};
@@ -513,11 +514,13 @@ fn mark_file_secret_source(resource: Resource, root: &Path, secrets_dir: &Path) 
             source,
             path,
             is_secret: _,
+            mode,
             sudo,
         }) => Resource::File(file::FileResource::Sourced {
             is_secret: file::is_secret_source(&source, root, secrets_dir),
             source,
             path,
+            mode,
             sudo,
         }),
         other => other,
@@ -525,6 +528,37 @@ fn mark_file_secret_source(resource: Resource, root: &Path, secrets_dir: &Path) 
 }
 
 impl Resource {
+    /// What this atom tells the atom that writes its thing: that atom's
+    /// key, and the mode a write is to land the thing at. `Some` for the
+    /// atom of a file's mode, and `None` for every other.
+    ///
+    /// A mode is an atom of its own, since it is probed and changed apart
+    /// from the bytes. But a write makes a file anew, at some mode, so the
+    /// atom that writes is told the mode its file is to be at
+    /// ([`written_at`](Self::written_at)). The mode atom then finds
+    /// nothing to do after a write, and still mends a mode that something
+    /// else changed.
+    ///
+    /// Note(cc): a file's `user` and `group` are not told, so a write
+    /// that replaces a file leaves it the writer's until their atoms run.
+    /// A directory's mode is not either: a directory that is there is
+    /// never made again.
+    pub fn mode_of_its_thing(&self) -> Option<(AtomKey, FileMode)> {
+        match self {
+            Resource::File(resource) => resource.mode_of_its_file(),
+            _ => None,
+        }
+    }
+
+    /// This atom, told the mode a write is to land its thing at. An atom
+    /// that writes no file is as it was.
+    pub fn written_at(self, mode: FileMode) -> Self {
+        match self {
+            Resource::File(resource) => Resource::File(resource.written_at(mode)),
+            other => other,
+        }
+    }
+
     /// Observe this atom on the target machine and return a [`ResourceState`] in the
     /// matching variant.
     pub async fn state(&self, ctx: &mut Context) -> Result<ResourceState, ResourceStateError> {

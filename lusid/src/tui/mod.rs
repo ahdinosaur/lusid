@@ -5186,6 +5186,7 @@ mod tests {
 
     fn resource_leaf(path: &str) -> PlanTree<Atom> {
         let resource = Resource::File(FileResource::Present {
+            mode: None,
             path: FilePath::new(path),
             sudo: false,
         });
@@ -6510,6 +6511,7 @@ mod tests {
     /// first of them first, which is where the tree holds it.
     fn shared_leaf<const N: usize>(path: &str, items: [&str; N]) -> PlanTree<Atom> {
         let resource = Resource::File(FileResource::Present {
+            mode: None,
             path: FilePath::new(path),
             sudo: false,
         });
@@ -8778,6 +8780,7 @@ mod tests {
         use lusid_operation::operations::file::FileSource;
         use lusid_resource::file::{Content, FileChange};
         lusid_resource::ResourceChange::File(FileChange::Write {
+            mode: None,
             path: FilePath::new(path),
             source: FileSource::Contents(Vec::new()),
             before: None,

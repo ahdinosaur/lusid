@@ -17,7 +17,7 @@ const REFUSES: &str = "#!/bin/sh\necho 'sudo: a password is required' >&2\nexit 
 /// A `sudo` that grants: it drops its `-n` and runs the command, whose
 /// exit is then its own. A command that is not on `PATH` is `sudo`'s own
 /// failure, 1.
-const GRANTS: &str = "#!/bin/sh
+pub(crate) const GRANTS: &str = "#!/bin/sh
 shift
 command -v -- \"$1\" >/dev/null 2>&1 || { echo \"sudo: $1: command not found\" >&2; exit 1; }
 exec \"$@\"

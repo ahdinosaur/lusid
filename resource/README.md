@@ -5,7 +5,7 @@ User-facing resource types - the "thing I want on my machine" layer.
 Each resource implements [`ResourceType`], a five-step pipeline:
 
 1. **Params** - user-facing struct, parsed from the plan's Rimu value.
-2. **Resource** - one or more atoms produced from Params. A single `apt { packages: [a, b] }` expands to two atoms. Atoms sit in a [`CausalityTree`] so intra-resource ordering (e.g. `chmod` after `write`) can be declared.
+2. **Resource** - one or more atoms produced from Params. A single `apt { packages: [a, b] }` expands to two atoms. Atoms sit in a [`CausalityTree`] so intra-resource ordering (e.g. `chmod` after `write`) can be declared. One atom is told something of another: the atom that writes a file is told the mode its file's mode atom asks (`Resource::mode_of_its_thing` and `Resource::written_at`), by `lusid_plan::merge_atoms`, so that its write lands the file at that mode.
 3. **State** - observed state for an atom (e.g. `Installed` / `NotInstalled`).
 4. **Change** - delta from State to Resource. `None` means already correct.
 5. **Operations** - concrete actions derived from Change. Defined in [`lusid-operation`](../operation).

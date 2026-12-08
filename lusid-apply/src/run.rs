@@ -1776,6 +1776,7 @@ mod tests {
     /// stands.
     fn file(path: &str) -> Resource {
         Resource::File(FileResource::Present {
+            mode: None,
             path: FilePath::new(path),
             sudo: false,
         })
@@ -3318,6 +3319,7 @@ mod tests {
     fn a_change_other_than_the_approved_one_stops_the_run() {
         let sourced = || {
             Resource::File(FileResource::Sourced {
+                mode: None,
                 source: SourceName::InProject("source".into()),
                 path: FilePath::new("/a"),
                 is_secret: false,

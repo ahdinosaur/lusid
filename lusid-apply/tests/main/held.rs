@@ -853,7 +853,8 @@ fn answer(front_end: &mut Worker, answer: &str) {
 }
 
 /// The epochs of the operations a run whose stream is `stdout` sent to be
-/// applied.
+/// applied. The write of the plan's program leaves it at its mode, so the
+/// mode's epoch, 2, sends none.
 fn applied_epochs(stdout: &str) -> Vec<u64> {
     events_of(stdout)
         .iter()
@@ -878,7 +879,7 @@ fn an_apply_held_to_a_change_set_with_a_front_end_attached_that_answers_yes_appl
     assert_eq!(code, Some(0), "{stdout}\n{stderr}");
     assert!(fixture.target.join("installed").is_file(), "{stderr}");
     assert!(fixture.target.join("fired").is_file(), "{stderr}");
-    assert_eq!(applied_epochs(&stdout), [0, 1, 2, 3, 3], "{stdout}");
+    assert_eq!(applied_epochs(&stdout), [0, 1, 3, 3], "{stdout}");
     let succeeded = json!({ "RunEnded": { "Succeeded": { "had_changes": true } } });
     assert_eq!(events_of(&stdout).pop(), Some(succeeded.clone()));
 
@@ -909,7 +910,7 @@ fn a_no_from_an_attached_front_end_ends_the_run_as_aborted_with_exit_130() {
         json!({ "RunEnded": { "Aborted": { "resource_epoch": 3, "at": "Ask", "by": "No" } } });
     assert_eq!(events_of(&stdout).pop(), Some(aborted));
     assert!(!fixture.target.join("installed").exists(), "{stderr}");
-    assert_eq!(applied_epochs(&stdout), [0, 1, 2], "{stdout}");
+    assert_eq!(applied_epochs(&stdout), [0, 1], "{stdout}");
 }
 
 /// The front end is attached as the run asks, and leaves with no answer:
@@ -952,7 +953,7 @@ fn a_front_end_that_leaves_at_the_ask_with_no_answer_ends_the_run_as_needing_app
         assert!(fixture.target.join("tool").is_file(), "{stderr}");
         assert!(!fixture.target.join("installed").exists(), "{stderr}");
         assert!(!fixture.target.join("fired").exists(), "{stderr}");
-        assert_eq!(applied_epochs(&stdout), [0, 1, 2], "{stdout}");
+        assert_eq!(applied_epochs(&stdout), [0, 1], "{stdout}");
         // A front end whose stdin closed still reads the run to its end.
         if !killed {
             let rest = the_rest(followed);
@@ -1035,7 +1036,7 @@ fn an_attached_front_end_that_cannot_answer_does_not_count_as_someone_there_and_
     let (code, stdout, stderr) = wait_for(worker);
     assert_eq!(code, Some(4), "{stdout}\n{stderr}");
     assert!(!fixture.target.join("installed").exists(), "{stderr}");
-    assert_eq!(applied_epochs(&stdout), [0, 1, 2], "{stdout}");
+    assert_eq!(applied_epochs(&stdout), [0, 1], "{stdout}");
     for (front_end, followed) in [(reads, followed), (from_a_point, followed_from_a_point)] {
         assert!(the_rest(followed).contains("NeedsApproval"));
         let (code, _, stderr) = wait_for(front_end);

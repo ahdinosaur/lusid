@@ -8,7 +8,7 @@ Shipped as both a library (`lusid_apply::apply`) and a binary (`lusid-apply`). E
 
 1. **Plan** - [`lusid_plan::plan`] evaluates Rimu, produces `PlanTree<ResourceParams>`.
 2. **Resources** - each plan node expands into 1+ typed resource atoms ([`map_plan_subitems`] scopes intra-resource ids). `on_change` operations stay on each plan-item branch's `PlanMeta::handlers`; they are not lifted into the atom tree.
-3. **Merge** - [`lusid_plan::merge_atoms`] groups the atoms by key, holds that the atoms of each key are equal, and makes one atom of them, which lists the path of every item that declares it. From here a key names one atom. Atoms of one key that differ end the run as a key conflict, and a merge that gives the order a cycle ends it as a dependency error, both before the tree of atoms is sent and before any probe.
+3. **Merge** - [`lusid_plan::merge_atoms`] groups the atoms by key, holds that the atoms of each key are equal, and makes one atom of them, which lists the path of every item that declares it. From here a key names one atom, and an atom that writes a file holds the mode its file's mode atom asks, which its write lands the file at. Atoms of one key that differ end the run as a key conflict, and a merge that gives the order a cycle ends it as a dependency error, both before the tree of atoms is sent and before any probe.
 4. **Epoch scheduling** - [`lusid_causality::compute_epochs`] orders atoms into topological layers.
 5. **Per-epoch processing** - for each layer in order:
    - **Probes**: probe state for the layer's atoms together, then compute the change per atom, in the layer's order. When an atom changes, it is recorded under the plan-item branch of each item that declares it and has `meta.handlers` (`changed_atoms_by_branch`).
@@ -74,7 +74,8 @@ A preview applies nothing, so a probe must write nothing a plan manages. One pro
   - A layer that holds such a change and an atom that is not as approved stops, as below, and asks nothing.
   - **Offline, nobody is asked.** A worker told [`--offline`](#cli) applies such a change and the handlers it fires, and goes on, held to its change set as before. It sends no `EpochReady` for it and never ends as `NeedsApproval` over one. It sends `UnknownsAppliedOffline` in the ask's place, after the layer's last change and before its first operation, with the summary the ask would have held: so the record says which changes no approval covered, and that the machine was not booted. A layer that holds such a change and an atom that is not as approved stops there too.
 - **A prediction.** The preview probed an atom of a later layer ahead of the changes before it. Where one of those changes did other to the atom than the preview predicted, the run stops as it does for a machine or a plan that changed: the worker cannot tell the two apart. The ending marks each answer that was a prediction.
-  - **A predicted change that is not needed** stops nothing. The atom is as the plan wants it, nothing is done for it, and the layer goes on, its event saying no change. A new file with the `mode` its write already leaves is one: the preview predicts a change of mode, since no file is there, and the apply finds none.
+  - **A predicted change that is not needed** stops nothing. The atom is as the plan wants it, nothing is done for it, and the layer goes on, its event saying no change. A new file whose item names a `mode` is one: the preview predicts a change of mode, since no file is there, and the write lands the file at that mode, so the apply finds none.
+  - **An edit to a file of a declared `mode`** is as approved too. The preview finds the mode as declared and predicts no change, and the write lands the file at that mode, whatever its source's. An owner is not so: see the [`file` type](../docs/reference/resources.md#resourcefile), "What a `mode` is to a write".
   - **Its item's handlers** fire for those of their approved atoms that did change, with the operations approved for them, and not at all where none did. An atom that fires them, where no approval covers its firing of them, stops the run, as "Where it stops" says.
   - **On an answer that was no prediction**, no change where one was approved stops the run: the run made no change before it probed that atom, so the machine or the plan has changed since the preview.
   - **What it costs.** The mark is by layer, so it is on every atom after the run's first change. Where something else than the run made such an atom right after the preview, the run goes on too.
@@ -231,7 +232,7 @@ JSON `AppUpdate`s on stdout; tracing on stderr - nothing else. See [`apply-stdio
 Every line of stdout is one JSON object: an event, in an envelope that numbers it and says when it was written.
 
 ```json
-{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":32}}}
+{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":33}}}
 {"seq":1,"at":"2026-12-06T02:36:43.123Z","event":{"RunStarted":{"run":"20261206-023643-123-apply","kind":"Apply","plan":"plans/web.lusid","selection":[],"change_set":null}}}
 {"seq":3,"at":"2026-12-06T02:36:43.151Z","event":{"ResourcesStart":{}}}
 ```

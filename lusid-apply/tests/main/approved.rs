@@ -10,8 +10,11 @@ use std::{
 
 use serde_json::{Value, json};
 
-use crate::harness::{Run, Say, Scratch, guessed_yes, run_refused, start_worker, wait_for};
+use crate::harness::{
+    Run, Say, Scratch, guessed_yes, run_refused, run_worker_with_programs, start_worker, wait_for,
+};
 use crate::preview::{answer, change_set};
+use crate::sudo::GRANTS;
 
 /// A plan of two epochs under `target`: the directory `first`, and the
 /// file `second`, which requires it and stands beside it. A change to the
@@ -280,6 +283,112 @@ fn an_apply_of_a_new_directory_whose_write_leaves_the_mode_the_plan_wants_succee
     assert_eq!(metadata.permissions().mode() & 0o7777, 0o755, "{run}");
 }
 
+/// A scratch whose project holds the source `conf`, at the mode `0644`,
+/// and the plan of one file sourced from it at `path`, with the mode
+/// `0600` and `rest` after its params, as `sudo: true`.
+fn file_declared_at_another_mode_than_its_source(rest: &str) -> (Scratch, PathBuf, String) {
+    let scratch = Scratch::where_a_program_runs();
+    write_source(&scratch, "first\n");
+    let path = scratch.target().join("conf");
+    let params = format!(
+        "      state: \"sourced\"\n      source: \"./conf\"\n      path: \"{}\"\n{rest}",
+        path.display()
+    );
+    let plan = one_new_thing_plan("file", &params, "0o600");
+    (scratch, path, plan)
+}
+
+/// Write `bytes` to the source `conf` of `scratch`'s project, at the mode
+/// `0644`.
+fn write_source(scratch: &Scratch, bytes: &str) {
+    let project = scratch.dir.path().join("project");
+    fs::create_dir_all(&project).expect("create the project");
+    let source = project.join("conf");
+    fs::write(&source, bytes).expect("write the plan's source");
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o644)).expect("set the mode");
+}
+
+/// The bytes and the mode of the file at `path`.
+fn bytes_and_mode(path: &Path) -> (String, u32) {
+    let mode = fs::metadata(path).expect("the file is there").permissions();
+    let bytes = fs::read_to_string(path).expect("read the file");
+    (bytes, mode.mode() & 0o7777)
+}
+
+/// The run covers the file's own atom and not its mode atom, so the write
+/// is all that ran: the mode the file is at is the one the write left.
+#[test]
+fn a_write_leaves_a_file_at_its_declared_mode_new_or_edited_before_any_mode_atom() {
+    let (scratch, path, plan) = file_declared_at_another_mode_than_its_source("");
+    let file = format!("file:{}", path.display());
+    let only_the_write = ["--yes", "--select", file.as_str()];
+
+    let made = scratch.run_under_umask(&plan, &only_the_write, "022");
+
+    assert_eq!(made.code, Some(0), "{made}");
+    assert_eq!(bytes_and_mode(&path), ("first\n".into(), 0o600), "{made}");
+
+    write_source(&scratch, "second\n");
+    let edited = scratch.run_under_umask(&plan, &only_the_write, "022");
+
+    assert_eq!(edited.code, Some(0), "{edited}");
+    assert_eq!(
+        bytes_and_mode(&path),
+        ("second\n".into(), 0o600),
+        "{edited}"
+    );
+    let mode = format!("file.mode:{}", path.display());
+    for run in [&made, &edited] {
+        let probed = run.events_named("ResourceChangesNode");
+        assert!(probed.iter().all(|event| event["atom"] != mode.as_str()));
+    }
+}
+
+/// The preview probes the mode before the write, finds it as declared and
+/// predicts no change. The write leaves it so, and the apply does not stop.
+#[test]
+fn an_apply_of_the_approved_change_set_of_an_edit_to_a_file_of_a_declared_mode_succeeds_in_one_run()
+{
+    let (scratch, path, plan) = file_declared_at_another_mode_than_its_source("");
+    scratch.apply(&plan);
+    assert_eq!(bytes_and_mode(&path), ("first\n".into(), 0o600));
+    write_source(&scratch, "second\n");
+
+    let preview = scratch.preview(&plan);
+    let approved = change_set(&preview);
+    let mode = answer(approved, &format!("file.mode:{}", path.display()));
+    assert_eq!(mode["answer"], json!({"NoChange": {}}), "{preview}");
+    assert_eq!(mode["follows_a_change"], true, "{preview}");
+    let run = scratch.run_under_umask(&plan, &["--change-set", &scratch.keep(approved)], "022");
+
+    assert_eq!(run.code, Some(0), "{run}");
+    let succeeded = json!({ "RunEnded": { "Succeeded": { "had_changes": true } } });
+    assert_eq!(run.events.last(), Some(&succeeded), "{run}");
+    assert_eq!(bytes_and_mode(&path), ("second\n".into(), 0o600), "{run}");
+}
+
+/// Under `sudo: true` the write is an `install`, which a `sudo` that
+/// grants runs here as the test's own user.
+#[test]
+fn an_apply_of_the_approved_change_set_of_an_edit_to_a_file_of_a_declared_mode_under_sudo_succeeds_in_one_run()
+ {
+    let (scratch, path, plan) = file_declared_at_another_mode_than_its_source("      sudo: true\n");
+    let under_sudo = |args: &[&str]| {
+        run_worker_with_programs(scratch.dir.path(), &plan, args, &[("sudo", GRANTS)])
+    };
+    let made = under_sudo(&["--yes"]);
+    assert_eq!(made.code, Some(0), "{made}");
+    assert_eq!(bytes_and_mode(&path), ("first\n".into(), 0o600), "{made}");
+    write_source(&scratch, "second\n");
+
+    let preview = under_sudo(&["--preview"]);
+    assert_eq!(preview.code, Some(0), "{preview}");
+    let run = under_sudo(&["--change-set", &scratch.keep(change_set(&preview))]);
+
+    assert_eq!(run.code, Some(0), "{run}");
+    assert_eq!(bytes_and_mode(&path), ("second\n".into(), 0o600), "{run}");
+}
+
 /// The plan gained an `on_change` after its preview, on an item whose atom
 /// changes as approved. The change set holds no handler for it, and the
 /// message says the plan was edited.
@@ -481,7 +590,9 @@ pub(crate) const FIRES: &str = r#"    on_change:
           command: "touch {target}/fired"
 "#;
 
-/// The epochs of the operations a run sent to be applied.
+/// The epochs of the operations a run sent to be applied. In
+/// [`program_then_command_plan`] the program's write leaves it at its mode,
+/// so the mode's epoch, 2, sends none.
 fn applied_epochs(run: &Run) -> Vec<u64> {
     let epochs = run.events_named("OperationsApplyEpochAdded");
     let epochs = epochs.iter().map(|epoch| epoch["resource_epoch"].as_u64());
@@ -524,7 +635,7 @@ fn an_unknown_that_turns_out_to_be_a_change_ends_a_run_with_none_attached_as_nee
     // the command's was run.
     assert!(fixture.target.join("tool").is_file(), "{run}");
     assert!(!fixture.target.join("installed").exists(), "{run}");
-    assert_eq!(applied_epochs(&run), [0, 1, 2], "{run}");
+    assert_eq!(applied_epochs(&run), [0, 1], "{run}");
 }
 
 /// A worker told that its machine is not booted asks nobody about that
@@ -575,7 +686,7 @@ fn an_offline_worker_applies_an_unknown_that_turns_out_to_be_a_change_with_its_h
     );
     assert!(fixture.target.join("installed").is_file(), "{run}");
     assert!(fixture.target.join("fired").is_file(), "{run}");
-    assert_eq!(applied_epochs(&run), [0, 1, 2, 3, 3], "{run}");
+    assert_eq!(applied_epochs(&run), [0, 1, 3, 3], "{run}");
     let succeeded = json!({ "RunEnded": { "Succeeded": { "had_changes": true } } });
     assert_eq!(run.events.last(), Some(&succeeded), "{run}");
 
@@ -664,7 +775,7 @@ fn an_apply_whose_starter_answers_yes_applies_the_change_the_preview_could_not_k
 
     assert!(fixture.target.join("installed").is_file(), "{run}");
     assert!(fixture.target.join("fired").is_file(), "{run}");
-    assert_eq!(applied_epochs(&run), [0, 1, 2, 3, 3], "{run}");
+    assert_eq!(applied_epochs(&run), [0, 1, 3, 3], "{run}");
     let succeeded = json!({ "RunEnded": { "Succeeded": { "had_changes": true } } });
     assert_eq!(run.events.last(), Some(&succeeded), "{run}");
 }
@@ -695,7 +806,7 @@ fn a_no_to_the_ask_ends_the_run_as_aborted_with_exit_130_before_the_epoch_s_firs
         assert!(fixture.target.join("tool").is_file(), "{run}");
         assert!(!fixture.target.join("installed").exists(), "{run}");
         assert!(!fixture.target.join("fired").exists(), "{run}");
-        assert_eq!(applied_epochs(&run), [0, 1, 2], "{run}");
+        assert_eq!(applied_epochs(&run), [0, 1], "{run}");
     }
 }
 
@@ -725,7 +836,7 @@ impl ProgramThenCommand {
         assert!(self.target.join("tool").is_file(), "{run}");
         assert!(!self.target.join("installed").exists(), "{run}");
         assert!(!self.target.join("fired").exists(), "{run}");
-        assert_eq!(applied_epochs(run), [0, 1, 2], "{run}");
+        assert_eq!(applied_epochs(run), [0, 1], "{run}");
     }
 }
 

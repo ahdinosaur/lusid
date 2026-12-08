@@ -422,16 +422,20 @@ Create / source / link / remove a file. Same state vocabulary as `@resource/dire
 | `"linked"` | `source` (host-path, required, must be a regular file), `path`, `sudo` (optional bool, default `false`). No `mode`/`user`/`group`. |
 | `"absent"` | `path` (target-path, required), `sudo` (optional bool, default `false`). |
 
-`sudo: true` semantics match `@resource/directory`: writes via stage-and-`sudo
-install` (mode pinned to `0644` by the install; any explicit `mode:` then
-applies through a follow-up `chmod`), symlinks via stage-temp-then-atomic-`mv`,
-removes via `sudo rm -f`. Probes run under `sudo -n` too.
+`sudo: true` semantics match `@resource/directory`: writes via stage-and-`sudo install`, at the item's `mode` and with none at `0644`, symlinks via stage-temp-then-atomic-`mv`, removes via `sudo rm -f`. Probes run under `sudo -n` too.
 
 What a `sourced` file is where its item leaves a field out:
 
 - **No `user` and no `group`.** The file's owner and group are those of any file the worker makes there, whoever owns the source: the user the worker runs as, and that user's group unless the directory gives its own. That is root over SSH, though the SSH user staged the project. See [The user is read, not acted as](./system.md#the-user-is-read-not-acted-as). Under `sudo: true` it is root's.
 - **No `mode`.** The file has the permission bits of `source` as your machine holds it, by every way in: a source that is `0640` there is `0640` on the machine. The set-user-ID, set-group-ID and sticky bits are never copied. Under `sudo: true` the mode is `0644`, whatever the source's. Name a `mode` where the file's mode matters: a checkout's modes follow the umask it was made under.
 - A write replaces the file, so one that was there before keeps neither its owner nor its mode.
+
+What a `mode` is to a write:
+
+- **The file is written at its `mode`.** A write of a `sourced` or a `present` file, new or edited, puts the file at `path` at the item's `mode`: not at its source's mode, not at `0644` under `sudo: true`, and not at one the umask gives. With no `sudo` the file is never at another mode. Under `sudo: true` it is `install` that writes: the one of GNU coreutils 9.7 was watched to keep the file its owner's alone, `0600`, while its bytes go in, and to set the `mode` after. So a file declared `0o600` is at no moment readable by anyone else, and a run that stops after the write leaves it at `0o600`.
+- **The mode is still an atom of its own**, `file.mode:<path>`. After a write it finds nothing to do. It changes the mode where the bytes are as wanted and the mode is not.
+- **Whichever item names it.** Where two items declare one file and one of them names a `mode`, the file's one write is at that mode.
+- **A `user` and a `group` are not written so.** A write that replaces a file leaves it owned as "No `user` and no `group`" says, until the atoms of its `user` and its `group` run, one layer later. So an edit to a file whose item names an owner other than that one changes the owner too, which a preview does not predict: an apply held to the preview's change set stops there, and a fresh preview after it shows the change.
 
 ---
 
@@ -628,7 +632,7 @@ Materialise an age-encrypted secret as a file on the target.
 | --- | --- | --- | --- |
 | `name` | string | yes | Secret name; resolves to `secrets/<name>.age`. |
 | `path` | target-path | yes | Where the plaintext lands. |
-| `mode` | number | optional | Default `0o600`. |
+| `mode` | number | optional | Default `0o600`. The secret is written at it, new or edited, as a [`file`](#resourcefile) is at its `mode`. |
 | `user` | string | optional | Target file owner. |
 | `group` | string | optional | Target file group. |
 | `sudo` | boolean | optional | Default `false`. `true` reads and writes the file under `sudo -n`, as for [`@resource/file`](#resourcefile). |

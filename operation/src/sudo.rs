@@ -20,8 +20,9 @@ use crate::spawn::{CommandFuture, spawn_checked};
 
 /// Default mode applied to staged byte-writes and to `install -m` when no
 /// explicit `mode:` is declared. `0644` avoids `install`'s default `0755`
-/// (executable bit) landing on a plain config file. Explicit `mode:` on the
-/// resource triggers a follow-up `ChangeMode` atom that overrides this.
+/// (executable bit) landing on a plain config file. A write whose item
+/// declares a `mode:` is given that mode, and `install` takes it in this
+/// one's place.
 pub const SUDO_DEFAULT_FILE_MODE: u32 = 0o644;
 
 /// Default mode for `install -d` under sudo. Matches `mkdir`'s usual `0755`
@@ -31,7 +32,8 @@ pub const SUDO_DEFAULT_FILE_MODE: u32 = 0o644;
 pub const SUDO_DEFAULT_DIR_MODE: u32 = 0o755;
 
 /// Stage mode for secret writes - pins `0o600` from `open(2)` so plaintext
-/// never sits on disk under a looser umask, even briefly.
+/// never sits on disk under a looser umask, even briefly. The mode `install`
+/// takes too, where the write is given none.
 pub const SUDO_SECRET_FILE_MODE: u32 = 0o600;
 
 /// Subdirectory under [`Context::paths().cache_dir()`] where sudo-stage temp

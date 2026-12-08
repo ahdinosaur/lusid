@@ -56,10 +56,11 @@ fn render_file_change(change: &FileChange, opts: DiffOptions) -> RenderedNode {
         FileChange::Write {
             path,
             source,
+            mode,
             before,
             after,
             sudo: _,
-        } => render_write(path, source, before.as_ref(), after, opts),
+        } => render_write(path, source, *mode, before.as_ref(), after, opts),
         FileChange::ChangeMode {
             path,
             mode,
@@ -84,6 +85,7 @@ fn render_file_change(change: &FileChange, opts: DiffOptions) -> RenderedNode {
 fn render_write(
     path: &FilePath,
     source: &FileSource,
+    mode: Option<FileMode>,
     before: Option<&Content>,
     after: &Content,
     opts: DiffOptions,
@@ -91,6 +93,9 @@ fn render_write(
     let mut content = Vec::new();
     push_plain_line(&mut content, format!("path: {path}"));
     push_plain_line(&mut content, format!("source: {}", source_label(source)));
+    if let Some(mode) = mode {
+        push_plain_line(&mut content, format!("written at mode: {mode}"));
+    }
     push_plain_line(&mut content, String::new());
 
     let body = render_content_diff(before, after, opts);
@@ -488,6 +493,7 @@ mod tests {
 
     fn unified(before: &str, after: &str) -> String {
         let change = FileChange::Write {
+            mode: None,
             path: FilePath::new("/etc/nginx.conf"),
             source: FileSource::Path(SourceName::Outside("/host/nginx.conf".into())),
             before: Some(Content::Bytes(before.as_bytes().to_vec())),
@@ -500,6 +506,7 @@ mod tests {
     #[test]
     fn a_write_shows_its_source_by_its_name_in_the_project() {
         let change = FileChange::Write {
+            mode: None,
             path: FilePath::new("/etc/nginx.conf"),
             source: FileSource::Path(SourceName::InProject("files/nginx.conf".into())),
             before: None,
@@ -514,6 +521,25 @@ mod tests {
     }
 
     #[test]
+    fn a_write_shows_the_mode_it_lands_the_file_at_where_it_has_one() {
+        let write = |mode: Option<FileMode>| {
+            let change = FileChange::Write {
+                path: FilePath::new("/etc/nginx.conf"),
+                source: FileSource::Contents(Vec::new()),
+                mode,
+                before: None,
+                after: Content::Bytes(Vec::new()),
+                sudo: false,
+            };
+            render_file_change(&change, DiffOptions::default()).to_plain_string()
+        };
+
+        let at_a_mode = write(Some(FileMode::new(0o600)));
+        assert!(at_a_mode.contains("written at mode: 600\n"), "{at_a_mode}");
+        assert!(!write(None).contains("mode"));
+    }
+
+    #[test]
     fn unified_diff_shows_added_and_removed_lines() {
         let s = unified("a\nb\nc\n", "a\nbb\nc\n");
         assert!(s.contains("- b"), "missing removed line: {s}");
@@ -523,6 +549,7 @@ mod tests {
     #[test]
     fn unified_diff_for_new_file_marks_all_added() {
         let change = FileChange::Write {
+            mode: None,
             path: FilePath::new("/etc/new.conf"),
             source: FileSource::Path(SourceName::Outside("/host/new.conf".into())),
             before: None,
@@ -539,6 +566,7 @@ mod tests {
     fn redacted_content_does_not_leak_plaintext() {
         let plaintext = "the-password-is-hunter2";
         let change = FileChange::Write {
+            mode: None,
             path: FilePath::new("/etc/secret"),
             source: FileSource::Secret("api-key".into()),
             before: Some(Content::redacted(plaintext.as_bytes())),
@@ -555,6 +583,7 @@ mod tests {
         let before = vec![0u8, 1, 2, 3, 4];
         let after = vec![0u8, 1, 2, 3, 5];
         let change = FileChange::Write {
+            mode: None,
             path: FilePath::new("/usr/bin/app"),
             source: FileSource::Path(SourceName::Outside("/host/app".into())),
             before: Some(Content::Bytes(before)),
@@ -580,6 +609,7 @@ mod tests {
     #[test]
     fn side_by_side_emits_two_column_layout() {
         let change = FileChange::Write {
+            mode: None,
             path: FilePath::new("/etc/nginx.conf"),
             source: FileSource::Path(SourceName::Outside("/host/nginx.conf".into())),
             before: Some(Content::Bytes(b"a\nb\nc\n".to_vec())),
@@ -615,6 +645,7 @@ mod tests {
         // 2 deletes vs 3 inserts: pair the first two, render the trailing
         // insert with an empty left column.
         let change = FileChange::Write {
+            mode: None,
             path: FilePath::new("/etc/nginx.conf"),
             source: FileSource::Path(SourceName::Outside("/host/nginx.conf".into())),
             before: Some(Content::Bytes(b"a\nb\n".to_vec())),
@@ -646,6 +677,7 @@ mod tests {
     #[test]
     fn side_by_side_pure_delete_leaves_right_column_blank() {
         let change = FileChange::Write {
+            mode: None,
             path: FilePath::new("/etc/nginx.conf"),
             source: FileSource::Path(SourceName::Outside("/host/nginx.conf".into())),
             before: Some(Content::Bytes(b"a\nb\nc\nd\n".to_vec())),
@@ -707,6 +739,7 @@ mod tests {
         // happen in practice (the change wouldn't be emitted) but the
         // renderer must not blank the pane if it ever does.
         let change = FileChange::Write {
+            mode: None,
             path: FilePath::new("/etc/nginx.conf"),
             source: FileSource::Path(SourceName::Outside("/host/nginx.conf".into())),
             before: Some(Content::Bytes(b"unchanged\n".to_vec())),
@@ -723,6 +756,7 @@ mod tests {
         // tolerate narrower inputs without panicking - bad arithmetic
         // here would have hit `side_col_width` and underflowed.
         let change = FileChange::Write {
+            mode: None,
             path: FilePath::new("/etc/nginx.conf"),
             source: FileSource::Path(SourceName::Outside("/host/nginx.conf".into())),
             before: Some(Content::Bytes(b"a\n".to_vec())),
@@ -748,6 +782,7 @@ mod tests {
         let before = vec![1u8, 2, 3];
         let after = vec![0xC3, 0x28]; // 0xC3 0x28 is invalid UTF-8.
         let change = FileChange::Write {
+            mode: None,
             path: FilePath::new("/usr/bin/x"),
             source: FileSource::Path(SourceName::Outside("/host/x".into())),
             before: Some(Content::Bytes(before)),
@@ -764,6 +799,7 @@ mod tests {
         // sides - we don't trust ourselves to compute a "safe" diff that
         // mixes plaintext with a secret.
         let change = FileChange::Write {
+            mode: None,
             path: FilePath::new("/etc/secret"),
             source: FileSource::Secret("api-key".into()),
             before: Some(Content::Bytes(b"plain-before".to_vec())),

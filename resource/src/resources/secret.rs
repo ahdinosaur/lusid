@@ -143,6 +143,7 @@ impl ResourceType for Secret {
                 FileResource::Secret {
                     name,
                     path: path.clone(),
+                    mode: None,
                     sudo,
                 },
             ),
