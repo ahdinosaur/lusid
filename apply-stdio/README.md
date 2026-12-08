@@ -39,7 +39,7 @@ The examples below show the `event` alone.
 The first line of every stream is the version:
 
 ```json
-{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":29}}}
+{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":30}}}
 ```
 
 `version` is [`STREAM_VERSION`](src/lib.rs), a whole number. It goes up by
@@ -50,6 +50,16 @@ which the reader refuses too. A new field of an event leaves the version as
 it is, since the reader skips a field it does not know. The stream may still
 change between versions of lusid: the number says which stream this is,
 and promises nothing about the next.
+
+The version goes up too where a line reads the same and means another
+thing. Version 30 is one: from it on, the output of an operation and an
+error's message hold `<redacted>` in the place of every secret the run
+decrypted, however short, wherever the output was cut, and with or
+without the secret's own last newline. [The secrets
+guide](../docs/guides/secrets.md#where-plaintext-lives) lists what is
+still not replaced, as a secret printed encoded. A stream of version 29
+or before holds such a secret as it was printed. No field says which, so
+the reader tells the two apart by the version, and refuses the older.
 
 `lusid` embeds its worker, so the two are always one version. A reader of
 another build checks the first line before it trusts the rest.
@@ -87,7 +97,7 @@ record's first line, the version, and then the line whose `seq` is the
 point and every line after it:
 
 ```json
-{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":29}}}
+{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":30}}}
 {"seq":7,"at":"2026-12-06T02:36:43.151Z","event":{"ResourceStatesNodeStart":{"atom":"apt:curl"}}}
 {"seq":8,"at":"2026-12-06T02:36:43.160Z","event":{"ResourceStatesNodeComplete":{"atom":"apt:curl","state":"..."}}}
 ```

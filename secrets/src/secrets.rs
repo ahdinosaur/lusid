@@ -3,9 +3,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use secrecy::{ExposeSecret, SecretBox};
+use secrecy::SecretBox;
 
-use crate::redactor::{REDACT_MIN_LEN, Redactor};
+use crate::redactor::{Redactor, pattern};
 
 /// Decrypted secret plaintext. Wrapped in [`Arc`] so cloning (e.g. into a
 /// redactor) is cheap, and in [`SecretBox<String>`] so `Debug` is redacted
@@ -57,21 +57,16 @@ impl Secrets {
         self.values.len()
     }
 
-    /// Build a [`Redactor`] over every secret whose plaintext is at least
-    /// [`REDACT_MIN_LEN`] bytes. Shorter secrets are skipped because
-    /// substring-replacing e.g. a 2-byte secret against arbitrary process
-    /// output would match far too aggressively (`"ab"` would redact every
-    /// occurrence of those two bytes in every log line).
+    /// Build a [`Redactor`] over every secret, however short. What of a
+    /// secret is looked for is its [`pattern`], and a secret whose pattern
+    /// is empty is left out: there is nothing of it to find.
     pub fn redactor(&self) -> Redactor {
-        let mut secrets: Vec<Secret> = self
+        let secrets: Vec<Secret> = self
             .values
             .values()
-            .filter(|s| s.expose_secret().len() >= REDACT_MIN_LEN)
+            .filter(|secret| !pattern(secret).is_empty())
             .cloned()
             .collect();
-        // Longest-first: if secret B is a substring of secret A, redacting
-        // A first ensures B never partially matches inside A's plaintext.
-        secrets.sort_by_key(|s| std::cmp::Reverse(s.expose_secret().len()));
         Redactor::new(secrets)
     }
 }

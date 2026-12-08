@@ -292,6 +292,30 @@ mod tests {
         }
     }
 
+    /// Version 29 holds an operation's output and an error's message with
+    /// a secret under eight bytes, one that a line end cuts and one
+    /// printed without its own last newline in the clear. No line of
+    /// either version says which redaction wrote it, so the two are told
+    /// apart by the version: a reader of this one takes no line of a
+    /// stream redacted the older way.
+    #[test]
+    fn a_stream_from_before_every_staged_secret_was_redacted_is_refused_by_its_version() {
+        const BEFORE: u32 = 29;
+        const { assert!(STREAM_VERSION > BEFORE) };
+
+        let error = StreamReader::new()
+            .read(version_line(BEFORE).as_bytes())
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                StreamError::UnknownVersion { read, known }
+                    if read == BEFORE && known == STREAM_VERSION
+            ),
+            "{error:?}"
+        );
+    }
+
     /// Version 27 holds nothing of what a run leaves on a machine that is
     /// not booted: the two events, the `left_offline` of a change set's
     /// answer and of its handler, and a unit's state with no `active`. A

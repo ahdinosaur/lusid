@@ -16,10 +16,10 @@ use lusid_secrets::Redactor;
 /// The message of `error` as the stream holds it: the error's own text,
 /// with each secret `redactor` holds replaced as in an operation's output.
 ///
-/// The text is redacted whole, where an operation's output is redacted a
-/// chunk at a time. So a secret of two lines is replaced here, and what
-/// else the redaction misses it misses here too
-/// ([`Redactor`]).
+/// The text is redacted whole, and held to what an operation's output
+/// is: a secret is replaced however short, and without the line ends it
+/// starts and ends with. What the redaction misses there it misses here
+/// too ([`Redactor`]).
 pub(crate) fn message_for_stream(error: &impl Display, redactor: &Redactor) -> String {
     redactor.redact(&error.to_string())
 }
@@ -81,6 +81,20 @@ mod tests {
         assert_eq!(
             message_for_stream(&error, &redactor),
             "command failed: git --no-optional-locks status\nbad key:\n<redacted>\n",
+        );
+    }
+
+    /// A message is held to what an operation's output is: a secret is
+    /// replaced however short, and without the line ends it ends with.
+    #[test]
+    fn a_secret_under_eight_bytes_and_one_sealed_with_a_last_newline_are_redacted_in_a_message() {
+        let redactor = redactor_of(&["hunter2", "tokentokentoken\n"]);
+        let error = failed_command("fatal: bad login ci:hunter2 with tokentokentoken, twice\n");
+
+        assert_eq!(
+            message_for_stream(&error, &redactor),
+            "command failed: git --no-optional-locks status\n\
+             fatal: bad login ci:<redacted> with <redacted>, twice\n",
         );
     }
 

@@ -166,16 +166,23 @@ Callers SFTP the bundle to the guest and run `lusid-apply --guest-mode --identit
 
 ## Redactor
 
-`Secrets::redactor()` builds a `Redactor` that substring-replaces every decrypted plaintext with `<redacted>`. `lusid-apply` puts two things through it before they are on the run's stream:
+`Secrets::redactor()` builds a `Redactor` that replaces every decrypted plaintext with `<redacted>`. `lusid-apply` puts two things through it before they are on the run's stream:
 
-- Every chunk of an operation's stdout and stderr.
+- An operation's stdout and stderr, each cut into chunks.
 - Every error's message, whole: the final event's, a failed operation's and a failed atom's (`message_for_stream` in `lusid-apply/src/message.rs`). A message can hold the stderr of a command lusid itself ran.
+
+What it holds to:
+
+- Every secret is a pattern, however short. A secret of one byte blanks that byte wherever it stands.
+- A pattern is the plaintext less the line ends it starts and ends with (`pattern` in `src/redactor.rs`), so a secret sealed with a last newline is found in the middle of a line. A secret that is nothing but line ends is no pattern.
+- In one text, every byte within a secret is replaced, and secrets that overlap, hold one another or stand side by side are one `<redacted>`.
+- A text read in parts is redacted through `Redactor::redact_to_a_cut`, which holds back the end of a part that may be the start of a secret, less than the longest secret, and carries a secret that lies across the cut into the next part. `Redactor::redact_the_rest` takes the last part. `lusid-apply` cuts an operation's output through them at every line end and every cut by length.
 
 Limitations:
 
-- Substring-only. Base64-encoded, JSON-escaped, or boundary-split secrets are not caught. One boundary is: where a caller cuts a text by length, `Redactor::redact_to_a_cut` holds back the end that may be the start of a secret, and `lusid-apply` cuts a long line of an operation's output through it. A secret that a `\r` or a `\n` of the output cuts is not caught.
-- Secrets shorter than `REDACT_MIN_LEN` (8 bytes) are skipped, to avoid false positives on common short sequences.
-- Longest-first ordering handles nested matches but not the interleaved case where two secrets share a suffix with a prefix.
+- The plaintext alone. A secret that is base64-encoded, URL-encoded, JSON-escaped, indented line by line or printed with other line ends than its own is not caught.
+- One text at a time. A secret printed half to a command's stdout and half to its stderr is not caught.
+- The sealed secrets alone. A file kept as it is under the secrets directory is no pattern.
 
 ## CLI
 

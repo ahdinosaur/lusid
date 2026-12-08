@@ -410,19 +410,23 @@ fn a_result_of_the_events_tool_is_within_the_bound_and_says_so_where_it_cut() {
     );
 }
 
-/// The two secrets of [`secrets_printed`]: one under the eight bytes the
-/// stream's redaction starts at, and one that holds a newline, which an
-/// operation's output is cut at.
+/// The three secrets of [`secrets_printed`]: one of seven bytes, one that
+/// holds a newline, which an operation's output is cut at, and one sealed
+/// as an editor leaves a file, with a last newline.
 const SHORT_SECRET: &str = "Zq7Xk9w";
 const CUT_SECRET: (&str, &str) = ("first-half-Kp3mVx8", "second-half-Tn6bQz4");
+const ENDED_SECRET: &str = "Hw4nLs9-ended-Bv2cJx6";
 
-/// A project with two sealed secrets, whose plan writes each to a file
-/// under its target and then runs a command that prints both files. Returns
-/// it with the identity that reads the secrets.
+/// A project with three sealed secrets, whose plan writes each to a file
+/// under its target and then runs a command that prints the first two
+/// files as they are, and the third in the middle of a line, without its
+/// last newline. Returns it with the identity that reads the secrets.
 fn secrets_printed() -> (ScratchProject, String) {
     let project = ScratchProject::new();
     let cut = format!("{}\n{}", CUT_SECRET.0, CUT_SECRET.1);
-    let identity = project.seal_secrets(&[("short", SHORT_SECRET), ("cut", &cut)]);
+    let ended = format!("{ENDED_SECRET}\n");
+    let identity =
+        project.seal_secrets(&[("short", SHORT_SECRET), ("cut", &cut), ("ended", &ended)]);
     project.write_plan(&format!(
         r#"name: "scratch"
 version: "0.1.0"
@@ -445,13 +449,19 @@ setup: (params, system) =>
       name: "cut"
       path: "{target}/cut"
     requires: ["dir"]
+  - module: "@resource/secret"
+    id: "ended"
+    params:
+      name: "ended"
+      path: "{target}/ended"
+    requires: ["dir"]
   - module: "@resource/command"
     id: "prints"
     params:
       status: "install"
       is_installed: "false"
-      install: "cat {target}/short {target}/cut"
-    requires: ["short", "cut"]
+      install: "cat {target}/short {target}/cut; echo token=$(cat {target}/ended)';'"
+    requires: ["short", "cut", "ended"]
 "#,
         target = project.target().display()
     ));
@@ -478,9 +488,10 @@ fn no_result_of_the_events_tool_holds_a_staged_secret_that_an_operation_printed_
         written("cut"),
         format!("{}\n{}", CUT_SECRET.0, CUT_SECRET.1)
     );
-    // The operation printed both, and the record holds both: the stream's
-    // redaction takes no secret under eight bytes, and none that the
-    // output's chunks cut in two.
+    assert_eq!(written("ended"), format!("{ENDED_SECRET}\n"));
+    // The operation printed all three, and the record holds none: the
+    // stream's redaction takes a secret however short, across the line
+    // end the output is cut at, and without its own last newline.
     let (run, _) = only_record(&project);
     let printed: Vec<u8> = fs::read_to_string(project.only_record_file())
         .expect("read the record")
@@ -493,13 +504,8 @@ fn no_result_of_the_events_tool_holds_a_staged_secret_that_an_operation_printed_
         .flatten()
         .collect();
     let printed = String::from_utf8(printed).expect("the output is text");
-    let secrets = [SHORT_SECRET, CUT_SECRET.0, CUT_SECRET.1];
-    for secret in secrets {
-        assert!(
-            printed.contains(secret),
-            "the record holds {secret:?}: {printed:?}"
-        );
-    }
+    let secrets = [SHORT_SECRET, CUT_SECRET.0, CUT_SECRET.1, ENDED_SECRET];
+    assert_eq!(printed, "<redacted><redacted>token=<redacted>;\n");
 
     let results = every_result(&project, &run);
     let (listing, server) = project.mcp(&["mcp"], async |client| {
@@ -513,8 +519,10 @@ fn no_result_of_the_events_tool_holds_a_staged_secret_that_an_operation_printed_
             assert!(!result.contains(secret), "{secret:?} is in {result}");
         }
     }
-    // A result says that the operation printed, and how much: the two
-    // chunks its output was cut into, of 26 and 19 bytes.
+    // A result says that the operation printed, and how much, as the
+    // stream holds it: two chunks, of 10 and 28 bytes. The first line
+    // end falls inside the secret of two lines, whose start is held back
+    // from the first chunk and opens the second.
     let entries = entries(&results);
     let output: Vec<&&Value> = entries
         .iter()
@@ -523,7 +531,7 @@ fn no_result_of_the_events_tool_holds_a_staged_secret_that_an_operation_printed_
     assert_eq!(output.len(), 1, "one operation printed: {output:?}");
     assert_eq!(
         output[0]["stdout"],
-        json!({ "chunks": 2, "bytes": 45, "cut": false, "left_out": null })
+        json!({ "chunks": 2, "bytes": 38, "cut": false, "left_out": null })
     );
     assert_eq!(
         output[0]["stderr"],

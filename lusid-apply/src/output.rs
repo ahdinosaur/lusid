@@ -85,15 +85,20 @@ pub(crate) enum Written {
 /// cursor moves, must reach the consumer as they were printed, so that it
 /// can render them through a terminal emulator.
 ///
-/// A chunk ends at a `\r` or a `\n`, whichever comes first, and holds it.
-/// A `\r\n` pair is two chunks, `b"...\r"` then `b"\n"`, which a terminal
-/// emulator draws the same. The `\r` is what lets a progress bar that
-/// redraws its line reach a watcher as it moves.
+/// What is read is cut at a `\r` or a `\n`, whichever comes first, which
+/// the chunk holds. A `\r\n` pair is two chunks, `b"...\r"` then `b"\n"`,
+/// which a terminal emulator draws the same. The `\r` is what lets a
+/// progress bar that redraws its line reach a watcher as it moves.
 ///
-/// Each chunk is redacted by itself, as text: a byte that is no UTF-8 is
-/// written as U+FFFD. A chunk cut by length holds back what may be the
-/// start of a secret, see [`cut_by_length`]. A secret that a `\r` or a
-/// `\n` cuts is not redacted.
+/// Each chunk is redacted as text: a byte that is no UTF-8 is written as
+/// U+FFFD. No cut hides a secret: at each one, a line end as a cut by
+/// length, the chunk holds back what may be the start of a secret, see
+/// [`cut`]. A chunk that ends at a line end ends with no start of a
+/// secret that has no line end in it. So a line is held back only while
+/// it may be the start of a secret of two lines or more: until the next
+/// line end, the next cut by length or the output's end. It is
+/// then written as a chunk of its own, so no chunk holds a line end but
+/// as its last byte.
 ///
 /// The pipe is read to its end whatever the bound, so the command never
 /// waits on a pipe nobody reads.
@@ -110,24 +115,28 @@ where
     let mut reader = BufReader::new(reader);
     let mut kept = Kept::new(bound);
     let mut buf: Vec<u8> = Vec::with_capacity(4096);
+    // How many bytes `buf` opens with that are within a secret already,
+    // of what the cut before held back.
+    let mut within = 0;
     loop {
         let end = read_chunk(&mut reader, &mut buf, bound.chunk)
             .await
             .map_err(ApplyError::ReadOperationStdio)?;
         let chunk = match end {
             ChunkEnd::Output if buf.is_empty() => break,
-            ChunkEnd::Line | ChunkEnd::Output => {
-                let chunk = redactor.redact(&String::from_utf8_lossy(&buf));
+            ChunkEnd::Output => {
+                let chunk = redactor.redact_the_rest(&String::from_utf8_lossy(&buf), within);
                 buf.clear();
                 chunk.into_bytes()
             }
-            ChunkEnd::Length => cut_by_length(&mut buf, redactor),
+            ChunkEnd::Line | ChunkEnd::Length => cut(&mut buf, &mut within, redactor),
         };
-        if chunk.is_empty() {
-            continue;
-        }
-        if let Some(written) = kept.take(chunk) {
-            write(vec![written]).await?;
+        // What was held back at a line end is written with what came
+        // after it, so it is cut at its line ends again.
+        for chunk in chunk.split_inclusive(|&byte| byte == b'\r' || byte == b'\n') {
+            if let Some(written) = kept.take(chunk.to_vec()) {
+                write(vec![written]).await?;
+            }
         }
     }
     let end = kept.end();
@@ -182,31 +191,34 @@ where
     Ok(ChunkEnd::Length)
 }
 
-/// Take the chunk to write out of `buf`, which was cut by length, and
-/// leave in `buf` what is held back to open the next chunk.
+/// Take the chunk to write out of `buf`, which was cut at a line end or
+/// by length, and leave in `buf` what is held back to open the next chunk.
 ///
-/// A cut by length falls anywhere. So an unfinished UTF-8 character at
-/// the end is held back, and of the text before it what may be the start
-/// of a secret, or is a secret the cut would hide
-/// ([`Redactor::redact_to_a_cut`]). The next chunk opens with what was
-/// held back, so a secret that lies across the cut is whole there, and
-/// the cut writes no U+FFFD of its own.
+/// A cut by length falls anywhere, and a line end falls inside a secret
+/// of two lines. So an unfinished UTF-8 character at the end is held
+/// back, and of the text before it what may be the start of a secret, or
+/// is a secret the cut would hide ([`Redactor::redact_to_a_cut`]). The
+/// next chunk opens with what was held back, so a secret that lies across
+/// the cut is whole there, and the cut writes no U+FFFD of its own.
 ///
-/// What is held back is shorter than twice the longest secret and three
-/// bytes of a character, so `buf` stays under that and one read, however
-/// long the line. Where all of
-/// `buf` is held back, the chunk is empty and the next read goes on from
-/// it.
+/// `within` counts the bytes `buf` opens with that are within a secret
+/// which started before the last cut, and is set for this one.
+///
+/// What is held back is shorter than the longest secret and three bytes
+/// of a character, so `buf` stays under that and one read, however long
+/// the line. Where all of `buf` is held back, the chunk is empty and the
+/// next read goes on from it.
 //
 // Note(cc): a cut by length may fall inside an escape sequence, whose
 // rest a terminal emulator then draws as text. A line of 8 KiB that
 // holds one is rare, and holding the sequence back needs a parser of
 // every kind of sequence here. The trigger is a real command whose
 // output is drawn wrong.
-fn cut_by_length(buf: &mut Vec<u8>, redactor: &Redactor) -> Vec<u8> {
+fn cut(buf: &mut Vec<u8>, within: &mut usize, redactor: &Redactor) -> Vec<u8> {
     let unfinished = buf.split_off(buf.len() - unfinished_char(buf));
     let text = String::from_utf8_lossy(buf);
-    let (chunk, held_back) = redactor.redact_to_a_cut(&text);
+    let (chunk, held_back, still_within) = redactor.redact_to_a_cut(&text, *within);
+    *within = still_within;
     let mut next = held_back.as_bytes().to_vec();
     next.extend_from_slice(&unfinished);
     *buf = next;
@@ -452,16 +464,17 @@ mod tests {
 
     /// A line with no end that is a run of one secret, which overlaps
     /// itself: a secret lies across every place in it. What each cut by
-    /// length holds back stays under twice the secret, so the buffer is
-    /// that and one read, however long the line.
+    /// length holds back stays under the secret, so the buffer is that
+    /// and one read, however long the line.
     #[test]
     fn what_a_cut_by_length_holds_back_stays_bounded_however_long_the_line() {
         let redactor = redactor_of(&["xxxxxxxx"]);
         let mut buf = Vec::new();
+        let mut within = 0;
         for _ in 0..100 {
             buf.extend_from_slice(&[b'x'; 8192]);
-            cut_by_length(&mut buf, &redactor);
-            assert!(buf.len() < 16, "{} bytes held back", buf.len());
+            cut(&mut buf, &mut within, &redactor);
+            assert!(buf.len() < 8, "{} bytes held back", buf.len());
         }
     }
 
@@ -548,6 +561,134 @@ mod tests {
     async fn a_character_that_lies_across_a_cut_by_length_is_written_whole() {
         let all = written("aaaaaaaaaaaaaaaéb".as_bytes(), &Redactor::empty(), SMALL).await;
         assert_eq!(all, vec![chunk("aaaaaaaaaaaaaaa"), chunk("éb")]);
+    }
+
+    /// The first line of the secret ends a chunk, and is held back until
+    /// the second has come.
+    #[tokio::test]
+    async fn a_secret_of_two_lines_is_in_no_chunk() {
+        let redactor = redactor_of(&["first-half\nsecond-half"]);
+        let all = written(
+            b"key:\nfirst-half\nsecond-half\nend\n",
+            &redactor,
+            OUTPUT_BOUND,
+        )
+        .await;
+        assert_eq!(
+            all,
+            vec![chunk("key:\n"), chunk("<redacted>\n"), chunk("end\n")]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_line_held_back_as_the_start_of_a_secret_is_written_where_it_was_none() {
+        let redactor = redactor_of(&["first-half\nsecond-half"]);
+        let all = written(b"first-half\nsecond\rfirst-half\n", &redactor, OUTPUT_BOUND).await;
+        assert_eq!(
+            all,
+            vec![
+                chunk("first-half\n"),
+                chunk("second\r"),
+                chunk("first-half\n")
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_secret_under_eight_bytes_is_in_no_chunk() {
+        let redactor = redactor_of(&["hunter2", "7"]);
+        let all = written(b"pw=hunter2; port 8787\n", &redactor, OUTPUT_BOUND).await;
+        assert_eq!(
+            all,
+            vec![chunk("pw=<redacted>; port 8<redacted>8<redacted>\n")]
+        );
+    }
+
+    /// The secret as an editor leaves it, with a last newline, where a
+    /// command prints it with something else after it.
+    #[tokio::test]
+    async fn a_secret_sealed_with_a_last_newline_is_redacted_in_the_middle_of_a_line() {
+        let redactor = redactor_of(&["hunter2hunter2\n"]);
+        let all = written(
+            b"Authorization: Bearer hunter2hunter2\rpassword=hunter2hunter2;\nhunter2hunter2\n",
+            &redactor,
+            OUTPUT_BOUND,
+        )
+        .await;
+        assert_eq!(
+            all,
+            vec![
+                chunk("Authorization: Bearer <redacted>\r"),
+                chunk("password=<redacted>;\n"),
+                chunk("<redacted>\n"),
+            ]
+        );
+    }
+
+    /// An output as a pipe gives it: one part to a read, and the next
+    /// only once `seen` says how many chunks were written of the parts
+    /// before.
+    struct InParts<'a> {
+        parts: std::slice::Iter<'a, (&'a [u8], usize)>,
+        seen: &'a std::cell::Cell<usize>,
+    }
+
+    impl AsyncRead for InParts<'_> {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            if let Some((part, written_before)) = self.parts.next() {
+                assert_eq!(self.seen.get(), *written_before, "before {part:?}");
+                buf.put_slice(part);
+            }
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// Each part with how many chunks the stream holds before it is
+    /// read. A progress bar's `\r` ends no secret's start, so each of its
+    /// chunks is written before the next is read. The one line that is
+    /// late is the one that may be the start of the secret of two lines,
+    /// until the bytes after it say it was none.
+    #[tokio::test]
+    async fn an_output_with_no_secret_passes_byte_for_byte_and_a_progress_bar_reaches_the_stream_as_it_moves()
+     {
+        let redactor = redactor_of(&["first-half\nsecond-half", "hunter2\n"]);
+        let parts: &[(&[u8], usize)] = &[
+            (b"\x1b[32m 10%\r", 0),
+            (b" 50% \xc3\xa9\r", 1),
+            (b"100% hunter\r", 2),
+            (b"\n", 3),
+            (b"first-half\n", 4),
+            (b"second\n", 4),
+            (b"done", 6),
+        ];
+        let seen = std::cell::Cell::new(0);
+        let mut all = Vec::new();
+        let reader = InParts {
+            parts: parts.iter(),
+            seen: &seen,
+        };
+        read_output(reader, &redactor, OUTPUT_BOUND, async |written| {
+            seen.set(seen.get() + written.len());
+            all.extend(written);
+            Ok(())
+        })
+        .await
+        .expect("read the output");
+
+        assert_eq!(seen.get(), 7);
+        let input: Vec<u8> = parts.iter().flat_map(|(part, _)| part.to_vec()).collect();
+        let output: Vec<u8> = all
+            .into_iter()
+            .flat_map(|written| match written {
+                Written::Chunk(chunk) => chunk,
+                other => panic!("{other:?} in an output within the bound"),
+            })
+            .collect();
+        assert_eq!(output, input);
     }
 
     /// Every chunk [`read_chunk`] gives of `input`, with no bound on a

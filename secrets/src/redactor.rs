@@ -1,40 +1,42 @@
-//! Substring-replace secret plaintexts out of arbitrary strings.
+//! Replace secret plaintexts in arbitrary strings.
 
 use secrecy::ExposeSecret;
 
 use crate::secrets::Secret;
 
-/// Minimum plaintext length eligible for redaction. Shorter secrets are
-/// skipped to avoid pathological false positives when substring-matching
-/// against arbitrary process output.
-pub(crate) const REDACT_MIN_LEN: usize = 8;
-
 /// Placeholder string substituted in place of matched secret plaintext.
 pub(crate) const REDACTED: &str = "<redacted>";
 
-/// Substring-replaces secret plaintexts with [`REDACTED`] in arbitrary
-/// strings. `lusid-apply` scrubs two things with it before they are on a
-/// run's stream: each chunk of an operation's stdout and stderr, and each
-/// error's message.
+/// What of `secret` is looked for: its plaintext less the line ends it
+/// starts and ends with. An editor ends a file with a newline, so a
+/// secret sealed with one is printed without it wherever it does not end
+/// a line, as in `password=<secret>;`. A secret that is nothing but line
+/// ends has an empty pattern, and is looked for nowhere.
+pub(crate) fn pattern(secret: &Secret) -> &str {
+    secret.expose_secret().trim_matches(['\n', '\r'])
+}
+
+/// Replaces secret plaintexts with [`REDACTED`] in arbitrary strings.
+/// `lusid-apply` scrubs two things with it before they are on a run's
+/// stream: an operation's stdout and stderr, and each error's message.
+///
+/// Every secret is a pattern, however short ([`pattern`]): a secret of
+/// one byte blanks that byte wherever it stands, which is its owner's
+/// cost and never a secret in the clear.
 ///
 /// Limitations (read before trusting this for anything load-bearing):
 ///
-/// - **Substring-only.** A secret that appears base64-encoded, escaped,
-///   JSON-serialised, or chunked across multiple read boundaries will not
-///   be caught. This is a best-effort scrub, not a guarantee. A caller
-///   that cuts a text by length redacts it through
+/// - **The plaintext alone.** A secret that appears base64-encoded,
+///   escaped, JSON-serialised, indented line by line or with other line
+///   ends than its own is not caught.
+/// - **A text in parts.** [`redact`](Self::redact) sees one text. A
+///   caller that reads a text in parts redacts each part through
 ///   [`redact_to_a_cut`](Self::redact_to_a_cut), which holds back what
-///   the cut would hide.
-/// - **Short secrets are skipped.** See [`REDACT_MIN_LEN`].
+///   the part's end would hide.
 /// - **Emits plaintext briefly** via [`ExposeSecret`] during each call;
-///   the plaintext is not copied but is borrowed for the length of one
-///   `String::replace`.
-/// - **Overlapping/adjacent secrets are not reliably caught.** Longest-first
-///   ordering handles the nested case (secret B is a substring of secret A)
-///   but not the interleaved case: if A = "foobar" and B = "barfoo" both
-///   appear in "foobarfoo", only one of them will redact, leaving the
-///   other's plaintext visible. In practice this would need two secrets
-///   that share a suffix/prefix by coincidence; flagging anyway.
+///   the plaintext is borrowed and never copied.
+/// - **One text at a time.** A secret printed half to one text and half
+///   to another, as to a command's stdout and its stderr, is not caught.
 #[derive(Clone)]
 pub struct Redactor {
     secrets: Vec<Secret>,
@@ -60,71 +62,112 @@ impl Redactor {
         Self { secrets }
     }
 
-    /// Replace every occurrence of every registered secret plaintext in
-    /// `input` with [`REDACTED`]. Returns `input` unchanged when no
-    /// secrets match (including the trivial empty-redactor case).
+    /// The patterns looked for, none of them empty.
+    fn patterns(&self) -> impl Iterator<Item = &str> {
+        self.secrets.iter().map(pattern)
+    }
+
+    /// Replace every byte of `input` that is within a secret with
+    /// [`REDACTED`], one for each run of such bytes: secrets that
+    /// overlap, hold one another or stand side by side are one run.
+    /// Returns `input` unchanged where it holds no secret.
     pub fn redact(&self, input: &str) -> String {
-        if self.secrets.is_empty() || input.is_empty() {
-            return input.to_string();
+        self.redact_the_rest(input, 0)
+    }
+
+    /// Redact a text that was cut, where more of it is still to be read:
+    /// returns what may be written of it, redacted, the end of `text` to
+    /// hold back and put before what is read next, and how many bytes of
+    /// that end are within a secret already.
+    ///
+    /// A cut may fall inside a secret, whose two parts
+    /// [`redact`](Self::redact) would each let through: a cut by length
+    /// falls anywhere, and a cut at a line end falls inside a secret of
+    /// two lines. So the longest end of `text` that is the start of a
+    /// secret, and not all of it, is held back: the rest of that secret
+    /// may be still to come. It is shorter than the longest secret, so a
+    /// caller's buffer is bounded however long the text.
+    ///
+    /// A secret that is whole in `text` may lie across that place: one
+    /// secret may end as another starts. It is redacted up to there, and
+    /// the count says how much of what is held back it covers. `within`
+    /// is that count from the cut before, of the bytes `text` opens with,
+    /// and is zero for a text's first part. The last part goes to
+    /// [`redact_the_rest`](Self::redact_the_rest).
+    //
+    // Note(cc): what is held back and its count go together, as two
+    // values a caller keeps. A second caller that reads a text in parts
+    // is the trigger for a type that holds both.
+    pub fn redact_to_a_cut<'a>(&self, text: &'a str, within: usize) -> (String, &'a str, usize) {
+        let held_back = self.may_begin_a_secret(text);
+        debug_assert!(
+            held_back < self.patterns().map(str::len).max().unwrap_or(1),
+            "{held_back} bytes held back, as long as the longest secret"
+        );
+        let cut = text.len() - held_back;
+        let (written, within) = self.redact_before(text, cut, within);
+        (written, &text[cut..], within)
+    }
+
+    /// Redact the last part of a text that was cut: `text` opens with
+    /// what the cut before held back, of which `within` bytes are within
+    /// a secret already ([`redact_to_a_cut`](Self::redact_to_a_cut)).
+    pub fn redact_the_rest(&self, text: &str, within: usize) -> String {
+        self.redact_before(text, text.len(), within).0
+    }
+
+    /// Redact `text` up to `cut`, by every secret that is whole in `text`
+    /// and starts before `cut`. Returns with it how many bytes from `cut`
+    /// on are within such a secret. The first `within` bytes of `text`
+    /// are within a secret that started in the part before, whose
+    /// placeholder that part holds.
+    fn redact_before(&self, text: &str, cut: usize, within: usize) -> (String, usize) {
+        if self.secrets.is_empty() {
+            return (text[..cut].to_owned(), 0);
         }
-        let mut out = input.to_string();
-        for secret in &self.secrets {
-            let plaintext = secret.expose_secret();
-            if out.contains(plaintext.as_str()) {
-                out = out.replace(plaintext.as_str(), REDACTED);
+        debug_assert!(
+            text.is_char_boundary(within),
+            "{within} bytes within a secret, of a text of {}",
+            text.len()
+        );
+        let bytes = text.as_bytes();
+        let mut out = String::with_capacity(cut);
+        // Where the text not yet written starts, the run of secrets being
+        // read, from where to where, and whether its placeholder is
+        // written already.
+        let mut clear_from = 0;
+        let mut run = (within > 0).then_some((0, within));
+        let mut placed = within > 0;
+        let mut close = |out: &mut String, (from, to): (usize, usize), placed: &mut bool| {
+            out.push_str(&text[clear_from..from]);
+            if !std::mem::take(placed) {
+                out.push_str(REDACTED);
+            }
+            clear_from = to.min(cut);
+        };
+        for start in 0..cut {
+            if let Some(ended) = run.take_if(|(_, to)| start > *to) {
+                close(&mut out, ended, &mut placed);
+            }
+            let end = self
+                .patterns()
+                .filter(|pattern| bytes[start..].starts_with(pattern.as_bytes()))
+                .map(|pattern| start + pattern.len())
+                .max();
+            if let Some(end) = end {
+                run = Some(match run {
+                    Some((from, to)) => (from, to.max(end)),
+                    None => (start, end),
+                });
             }
         }
-        out
-    }
-
-    /// Redact a text that was cut by length, where more of it is still
-    /// to be read: returns what may be written of it, redacted, and the
-    /// end of `text` to hold back and put before what is read next.
-    ///
-    /// A cut by length falls anywhere, so it may fall inside a secret,
-    /// whose two parts [`redact`](Self::redact) would each let through.
-    /// The end that is held back is where to cut instead:
-    ///
-    /// - The longest end of `text` that is the start of a secret, and not
-    ///   all of it, is held back: the rest of that secret may be still to
-    ///   come.
-    /// - A secret that is whole in `text` and lies across that place is
-    ///   held back whole, the one that starts first. One secret may hold
-    ///   another, as a connection string holds its password, or end as
-    ///   another starts. Replacing the first there would leave nothing
-    ///   that starts the second, and the rest of the second would follow
-    ///   in the clear.
-    ///
-    /// What is held back is shorter than twice the longest secret, so a
-    /// caller's buffer is bounded however long the text. That is why the
-    /// second step is taken once, and not again for a secret that lies
-    /// across the new place: a secret that overlaps itself lies across
-    /// every place in a run of it, and so do three secrets that each end
-    /// as the next starts. Such a run is redacted as
-    /// [`redact`](Self::redact) redacts overlapping secrets, not
-    /// reliably.
-    pub fn redact_to_a_cut<'a>(&self, text: &'a str) -> (String, &'a str) {
-        let may_begin = text.len() - self.may_begin_a_secret(text);
-        let cut = self
-            .starts_a_secret_across(text, may_begin)
-            .unwrap_or(may_begin);
-        let (written, held_back) = text.split_at(cut);
-        debug_assert!(
-            held_back.len() < 2 * self.longest().max(1),
-            "{} bytes held back, with a longest secret of {}",
-            held_back.len(),
-            self.longest()
-        );
-        (self.redact(written), held_back)
-    }
-
-    /// The length of the longest secret, in bytes. Zero with no secret.
-    fn longest(&self) -> usize {
-        self.secrets
-            .iter()
-            .map(|secret| secret.expose_secret().len())
-            .max()
-            .unwrap_or(0)
+        let mut still_within = 0;
+        if let Some(last) = run {
+            close(&mut out, last, &mut placed);
+            still_within = last.1.saturating_sub(cut);
+        }
+        out.push_str(&text[clear_from..cut]);
+        (out, still_within)
     }
 
     /// How many bytes at the end of `text` may be the start of a secret
@@ -136,10 +179,9 @@ impl Redactor {
     /// starts on one.
     fn may_begin_a_secret(&self, text: &str) -> usize {
         let text = text.as_bytes();
-        self.secrets
-            .iter()
-            .map(|secret| {
-                let plaintext = secret.expose_secret().as_bytes();
+        self.patterns()
+            .map(|pattern| {
+                let plaintext = pattern.as_bytes();
                 let longest = plaintext.len().saturating_sub(1).min(text.len());
                 (1..=longest)
                     .rev()
@@ -148,20 +190,6 @@ impl Redactor {
             })
             .max()
             .unwrap_or(0)
-    }
-
-    /// Where the first secret starts that is whole in `text` and lies
-    /// across `cut`: it starts before `cut` and ends after it.
-    fn starts_a_secret_across(&self, text: &str, cut: usize) -> Option<usize> {
-        let text = text.as_bytes();
-        self.secrets
-            .iter()
-            .filter_map(|secret| {
-                let plaintext = secret.expose_secret().as_bytes();
-                let first = (cut + 1).saturating_sub(plaintext.len());
-                (first..cut).find(|&start| text[start..].starts_with(plaintext))
-            })
-            .min()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -211,14 +239,55 @@ mod tests {
         );
     }
 
+    /// A short secret blanks ordinary text too, which is its owner's cost.
     #[test]
-    fn skips_short_secrets() {
-        // Below REDACT_MIN_LEN (8) - skipped entirely to avoid false
-        // positives on common short substrings.
-        let secrets = secrets_from(&[("pin", "12345")]);
-        let redactor = secrets.redactor();
+    fn a_secret_under_eight_bytes_is_replaced_wherever_it_stands() {
+        let redactor = secrets_from(&[("pin", "12345"), ("one", "z")]).redactor();
+        assert_eq!(redactor.len(), 2);
+        assert_eq!(
+            redactor.redact("pin is 12345, size 9z"),
+            "pin is <redacted>, si<redacted>e 9<redacted>"
+        );
+    }
+
+    #[test]
+    fn a_secret_is_replaced_without_the_line_ends_it_starts_and_ends_with() {
+        let redactor = secrets_from(&[("token", "\nhunter2hunter2\r\n\n")]).redactor();
+        assert_eq!(
+            redactor.redact("password=hunter2hunter2; Bearer hunter2hunter2\r"),
+            "password=<redacted>; Bearer <redacted>\r"
+        );
+    }
+
+    #[test]
+    fn a_secret_that_is_nothing_but_line_ends_is_no_pattern() {
+        let redactor = secrets_from(&[("empty", ""), ("blank", "\n\r\n")]).redactor();
         assert!(redactor.is_empty());
-        assert_eq!(redactor.redact("pin is 12345"), "pin is 12345");
+        assert_eq!(redactor.redact("a\n\r\nb"), "a\n\r\nb");
+    }
+
+    /// `e` and `red` are in the placeholder itself, which is written
+    /// once and never read again.
+    #[test]
+    fn a_short_secret_leaves_the_placeholder_of_another_whole() {
+        let redactor =
+            secrets_from(&[("k", "supersecretvalue"), ("e", "e"), ("r", "red")]).redactor();
+        assert_eq!(redactor.redact("a supersecretvalue b"), "a <redacted> b");
+    }
+
+    /// Each of two secrets that overlap is replaced whole, whichever
+    /// starts first and whichever is longer.
+    #[test]
+    fn secrets_that_overlap_are_replaced_as_one_run() {
+        let redactor = secrets_from(&[("a", "foobar"), ("b", "barfoo")]).redactor();
+        assert_eq!(redactor.redact("x foobarfoo y"), "x <redacted> y");
+        let redactor = secrets_from(&[("a", "foo"), ("b", "bar")]).redactor();
+        assert_eq!(
+            redactor.redact("foobar foo bar"),
+            "<redacted> <redacted> <redacted>"
+        );
+        let redactor = secrets_from(&[("a", "bcdefgh"), ("b", "abc")]).redactor();
+        assert_eq!(redactor.redact("abcdefgh!"), "<redacted>!");
     }
 
     #[test]
@@ -267,12 +336,12 @@ mod tests {
         let secrets = secrets_from(&[("k", "supersecretvalue")]);
         let redactor = secrets.redactor();
         assert_eq!(
-            redactor.redact_to_a_cut("a supersecretvalue, then supers"),
-            ("a <redacted>, then ".to_owned(), "supers")
+            redactor.redact_to_a_cut("a supersecretvalue, then supers", 0),
+            ("a <redacted>, then ".to_owned(), "supers", 0)
         );
         assert_eq!(
-            redactor.redact_to_a_cut("nothing to see"),
-            ("nothing to see".to_owned(), "")
+            redactor.redact_to_a_cut("nothing to see", 0),
+            ("nothing to see".to_owned(), "", 0)
         );
     }
 
@@ -287,37 +356,64 @@ mod tests {
         ]);
         let redactor = secrets.redactor();
         assert_eq!(
-            redactor.redact_to_a_cut("dsn=db://hunter2hunter2@ho"),
-            ("dsn=".to_owned(), "db://hunter2hunter2@ho")
+            redactor.redact_to_a_cut("dsn=db://hunter2hunter2@ho", 0),
+            ("dsn=".to_owned(), "db://hunter2hunter2@ho", 0)
         );
     }
 
-    /// The end of the first secret may begin the second. The first is
-    /// whole across the place the second would be held back from, so it
-    /// is held back whole.
+    /// The end of the first secret may begin the second, so it is held
+    /// back. The first is redacted up to there, and the count says that
+    /// what is held back is its end: it is in the clear in neither part,
+    /// whatever comes after.
     #[test]
-    fn a_cut_holds_back_a_whole_secret_whose_end_may_begin_another() {
-        let secrets = secrets_from(&[("a", "abcdefghij12"), ("b", "j12zzzzz")]);
-        let redactor = secrets.redactor();
+    fn a_secret_whose_end_may_begin_another_is_redacted_through_the_cut() {
+        let redactor = secrets_from(&[("a", "abcdefghij12"), ("b", "j12zzzzz")]).redactor();
         assert_eq!(
-            redactor.redact_to_a_cut("xxxxabcdefghij12"),
-            ("xxxx".to_owned(), "abcdefghij12")
+            redactor.redact_to_a_cut("xxxxabcdefghij12", 0),
+            ("xxxx<redacted>".to_owned(), "j12", 3)
+        );
+        assert_eq!(redactor.redact_the_rest("j12 and more", 3), " and more");
+        assert_eq!(redactor.redact_the_rest("j12zzzzz!", 3), "!");
+        assert_eq!(
+            redactor.redact_to_a_cut("j12zzzzzj1", 3),
+            (String::new(), "j1", 0)
         );
     }
 
-    /// A secret that overlaps itself is whole across every place in a run
-    /// of it. Holding back each one that lies across the last would hold
-    /// back the whole run, however long.
+    /// A secret that overlaps itself lies across every place in a run of
+    /// it. Each part of the run is redacted through its cut, and what is
+    /// held back stays shorter than the secret, however long the run.
     #[test]
-    fn a_cut_holds_back_less_than_twice_the_longest_secret_of_a_run_that_repeats_one() {
-        let secrets = secrets_from(&[("k", "xxxxxxxx")]);
-        let redactor = secrets.redactor();
+    fn a_run_that_repeats_a_secret_is_redacted_in_every_part_and_holds_back_less_than_the_secret() {
+        let redactor = secrets_from(&[("k", "xxxxxxxx")]).redactor();
         let run = "x".repeat(80);
-        let (written, held_back) = redactor.redact_to_a_cut(&run);
-        // The end that may begin the secret is seven bytes, and the one
-        // secret that lies across that place starts seven before it.
-        assert_eq!(held_back, "x".repeat(14));
-        assert_eq!(written, format!("{}xx", "<redacted>".repeat(8)));
+        assert_eq!(
+            redactor.redact_to_a_cut(&run, 0),
+            ("<redacted>".to_owned(), "xxxxxxx", 7)
+        );
+        assert_eq!(
+            redactor.redact_to_a_cut(&run, 7),
+            (String::new(), "xxxxxxx", 7)
+        );
+        assert_eq!(redactor.redact_the_rest("xxxxxxx.", 7), ".");
+    }
+
+    /// The same of a secret of three lines that overlaps itself, where
+    /// each cut is at a line end.
+    #[test]
+    fn a_secret_of_lines_that_overlaps_itself_is_redacted_at_every_line_end() {
+        let redactor = secrets_from(&[("k", "a\na\na")]).redactor();
+        let mut text = String::new();
+        let mut within = 0;
+        let mut all = String::new();
+        for _ in 0..6 {
+            text.push_str("a\n");
+            let (written, held_back, still) = redactor.redact_to_a_cut(&text, within);
+            all.push_str(&written);
+            (text, within) = (held_back.to_owned(), still);
+        }
+        all.push_str(&redactor.redact_the_rest(&text, within));
+        assert_eq!(all, "<redacted>\n");
     }
 
     #[test]
