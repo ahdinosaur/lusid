@@ -1392,9 +1392,9 @@ pub const NO_SUCH_PROGRAM: &str = "lusid-test-no-such-program";
 ///
 /// The two atoms are in one epoch, and the worker starts their probes in
 /// the plan's order, each start written before the next. So the first
-/// atom's probe is started before the second's fails, and is never
-/// answered: the worker sends an epoch's answers only once every probe of
-/// it has succeeded.
+/// atom's probe is started before the second's fails. The worker runs it
+/// to its end and sends no answer for it: it sends an epoch's answers only
+/// where every probe of it has succeeded.
 pub const FAILING_PROBE_PLAN: &str = r#"name: "scratch"
 version: "0.1.0"
 

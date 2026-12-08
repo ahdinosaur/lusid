@@ -98,3 +98,57 @@ fn an_operation_that_cannot_start_fails_its_atom_and_the_run() {
     assert_eq!(run.events.last(), Some(&ending), "{run}");
     assert_eq!(run.events_named("RunEnded").len(), 1, "{run}");
 }
+
+/// A failed probe does not cut the epoch's other probes: the worker runs
+/// each to its end before it exits, so no probe's command outlives it. The
+/// final event names the probe that failed, and the stream holds no answer
+/// for the other.
+#[test]
+fn a_failed_probe_waits_for_the_other_probes_of_its_epoch() {
+    let dir = TempDir::new().expect("create the temp dir");
+    let marker = dir.path().join("marker");
+    // Two commands in one epoch. The first's probe writes the marker after
+    // a sleep, and the second's names a program that is not there, so it
+    // fails while the first is still out.
+    let plan = format!(
+        r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/command"
+    id: "slow"
+    params:
+      status: "install"
+      is_installed: "sh -c 'sleep 1; touch {}; true'"
+      install: "true"
+  - module: "@resource/command"
+    id: "not-found"
+    params:
+      status: "install"
+      is_installed: "lusid-test-no-such-program"
+      install: "true"
+"#,
+        marker.display()
+    );
+
+    let run = run_worker(dir.path(), &plan, &["--yes"], &[]);
+
+    assert!(
+        marker.exists(),
+        "the slow probe ended before the worker did: {run}"
+    );
+    assert_eq!(run.code, Some(1), "{run}");
+    let ended = run.events.last().expect("a final event");
+    let error = &ended["RunEnded"]["Failed"]["error"];
+    assert_eq!(error["kind"], "Probe", "{run}");
+    assert_eq!(error["atom"], "command:not-found", "{run}");
+    assert_eq!(
+        run.events_named("ResourceStatesNodeStart").len(),
+        2,
+        "both probes started: {run}"
+    );
+    assert!(
+        run.events_named("ResourceStatesNodeComplete").is_empty(),
+        "no answer is sent of an epoch a probe failed in: {run}"
+    );
+}

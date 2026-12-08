@@ -1953,24 +1953,29 @@ async fn drive(
 }
 
 /// Make the probes of one epoch together, and return what to feed the
-/// core: every atom's answer, or the first failure alone. Each probe's start
-/// event is written as that probe starts. The join returns at the first
-/// probe that fails and drops the rest, so the core hears of no other, and
-/// a probe the join never started is never said to have started. `Err` is
-/// a start event that could not be written.
+/// core: every atom's answer, or one failure alone. Each probe's start
+/// event is written as that probe starts. `Err` is a start event that could
+/// not be written.
 ///
-/// One failure does not end the join: that of a probe the core marked
-/// [`Probe::may_be_unknown`], where the atom's type says the atom cannot
-/// be probed yet. It is an answer, fed back with the rest, and the core
-/// makes the atom unknown.
+/// Every probe is run to its end, after one of them has failed too: a
+/// probe that is dropped leaves its command running, past the worker's
+/// exit, and ending it takes a signal that does not reach what a command
+/// under `sudo` started. So the join returns as late as its slowest probe.
+/// Where a probe failed, the core is fed that failure, the first in the
+/// epoch's order where several did, and hears of no other probe, whatever
+/// it answered.
+///
+/// One failure is an answer, fed back with the rest: that of a probe the
+/// core marked [`Probe::may_be_unknown`], where the atom's type says the
+/// atom cannot be probed yet. The core makes the atom unknown.
 async fn probe_together<F>(probes: Vec<Probe>, ctx: &Context) -> Result<Vec<Input<F>>, ApplyError> {
-    /// Why one probe ended the join.
-    enum Cut {
+    /// Why a probe gave no answer.
+    enum NoAnswer {
         /// Its start event could not be written.
         Unsent(ApplyError),
 
         /// It could not read its atom's state. It carries its atom, since
-        /// the join returns it alone, with nothing to say whose it was.
+        /// it is fed to the core alone.
         Failed {
             atom: usize,
             error: ResourceStateError,
@@ -1986,7 +1991,7 @@ async fn probe_together<F>(probes: Vec<Probe>, ctx: &Context) -> Result<Vec<Inpu
                 may_be_unknown,
                 started,
             } = probe;
-            emit(started).await.map_err(Cut::Unsent)?;
+            emit(started).await.map_err(NoAnswer::Unsent)?;
             match resource.state(&mut ctx).await {
                 Ok(state) => Ok((atom, Ok(state))),
                 Err(error) if may_be_unknown && error.cannot_probe_yet() => {
@@ -1997,20 +2002,21 @@ async fn probe_together<F>(probes: Vec<Probe>, ctx: &Context) -> Result<Vec<Inpu
                     );
                     Ok((atom, Err(error)))
                 }
-                Err(error) => Err(Cut::Failed { atom, error }),
+                Err(error) => Err(NoAnswer::Failed { atom, error }),
             }
         }
     });
-    match futures_util::future::try_join_all(probing).await {
+    let ended = futures_util::future::join_all(probing).await;
+    match ended.into_iter().collect::<Result<Vec<_>, NoAnswer>>() {
         Ok(probed) => Ok(probed
             .into_iter()
             .map(|(atom, found)| Input::Probed { atom, found })
             .collect()),
-        Err(Cut::Failed { atom, error }) => Ok(vec![Input::Probed {
+        Err(NoAnswer::Failed { atom, error }) => Ok(vec![Input::Probed {
             atom,
             found: Err(error),
         }]),
-        Err(Cut::Unsent(error)) => Err(error),
+        Err(NoAnswer::Unsent(error)) => Err(error),
     }
 }
 

@@ -693,8 +693,10 @@ it is folded. Both of these are terminal and only reachable from `Probing`:
   with the error's message. A final event that names an atom in any other
   state is an invalid transition.
 - `ProbeCut`: every other atom still `Probing`, whatever the ending. Its
-  probe was started and never answered, so its state is not known, and it
-  is not failed.
+  probe was started and the stream holds no answer for it, so its state is
+  not known, and it is not failed. The stream does not say how that probe
+  ended: the worker's README, "A failed probe", says what a worker does
+  with one.
 
 A preview's `ChangeSet` ends a probe too. An atom it answers `Unknown` for goes from `Probing` to `Unknown`, which is terminal: no state was read. A change set that answers `Unknown` for an atom in any other state is an invalid transition.
 

@@ -3802,7 +3802,7 @@ fn detail_for_leaf(
         LeafState::ProbeCut { .. } => {
             lines.push(blank_line());
             lines.push(status_line(
-                "Not probed (the run ended before its probe answered)",
+                "No answer (the run ended with none sent for its probe)",
             ));
         }
         LeafState::Unknown { .. } => {
@@ -4988,8 +4988,8 @@ fn is_branch(view: &AppView, arena_index: usize) -> bool {
 fn badge_for_leaf(state: &LeafState, left_offline: Option<Left>) -> Badge {
     match state {
         LeafState::NoChange { .. } if left_offline.is_some() => Badge::LeftOffline,
-        // A probe the run's end cut short gave no state: the atom is where
-        // one not yet started is.
+        // A probe the run's end left unanswered gave no state: the atom is
+        // where one not yet started is.
         LeafState::Planned { .. } | LeafState::ProbeCut { .. } => Badge::Planned,
         // An atom the run leaves out is never probed, and waits for
         // nothing.
@@ -5335,10 +5335,10 @@ mod tests {
     }
 
     /// An atom whose probe failed is drawn as one whose operation failed,
-    /// and an atom whose probe was only cut short is drawn as not started:
+    /// and an atom whose probe was left unanswered is drawn as not started:
     /// neither failed nor running.
     #[test]
-    fn a_failed_probe_is_badged_failed_and_a_probe_cut_short_is_not() {
+    fn a_failed_probe_is_badged_failed_and_a_probe_left_unanswered_is_not() {
         let view = view_ended_on_a_failed_probe();
         let resources = view.resources.as_ref().unwrap();
         // Arena: 0=root, 1=alpha, 2=/a/1, 3=/a/2, 4=beta, 5=/b/1
@@ -5375,7 +5375,7 @@ mod tests {
         );
 
         let cut = detail(3);
-        assert!(cut.contains("Not probed"), "rendered:\n{cut}");
+        assert!(cut.contains("No answer"), "rendered:\n{cut}");
         assert!(!cut.contains("Error"), "rendered:\n{cut}");
         assert!(!cut.contains("Probing"), "rendered:\n{cut}");
     }

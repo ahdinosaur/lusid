@@ -1094,9 +1094,9 @@ pub enum LeafState {
         resource: Resource,
         error: String,
     },
-    /// The atom's probe was started and the run ended before it answered,
-    /// most often because another atom's probe failed. Its state is not
-    /// known, and nothing says its own probe would have failed.
+    /// The atom's probe was started and the run ended with no answer sent
+    /// for it, most often because another atom's probe failed. Its state
+    /// is not known, and nothing says how its own probe ended.
     ProbeCut {
         resource: Resource,
     },
@@ -2056,9 +2056,9 @@ impl AppView {
     }
 
     /// Project per-leaf probe progress: `NotStarted` -> `Started` -> the
-    /// probed state value. A probe that failed, was cut short or cannot be
-    /// made yet read no state, and is `NotStarted` again. A leaf the run
-    /// leaves out is pruned: no probe of it is to come.
+    /// probed state value. A probe that failed, was left unanswered or
+    /// cannot be made yet gave no state, and is `NotStarted` again. A leaf
+    /// the run leaves out is pruned: no probe of it is to come.
     pub fn resource_states_view(&self) -> Option<ProjectedTree<ResourceState>> {
         let tree = self.resources.as_ref()?;
         Some(project(tree, |state| match state {
@@ -3198,7 +3198,7 @@ mod tests {
         );
     }
 
-    /// Neither a failed probe nor one cut short read a state, so each
+    /// Neither a failed probe nor one left unanswered gave a state, so each
     /// projection past the resources shows nothing for it.
     #[test]
     fn a_probe_that_gave_no_state_projects_as_not_started() {

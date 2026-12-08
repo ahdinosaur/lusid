@@ -80,7 +80,7 @@ fn json_stream_opens_with_the_version_and_numbers_its_events_by_one_to_the_final
     // Each way a stream runs: an apply that changes something, one that
     // changes nothing, a preview, a command whose output is written from two
     // futures at once, a command that fails, a probe that fails beside one
-    // that is never answered, and a plan that does not load, whose stream
+    // whose answer is never sent, and a plan that does not load, whose stream
     // is the version and the final event alone.
     type Plan = fn(&ScratchProject) -> String;
     let directory: Plan = |project| directory_plan(&project.target());
@@ -248,6 +248,59 @@ setup: (params, system) =>
     assert!(!logged.contains(SECRET), "{run}");
 }
 
+/// Two commands in one epoch. The first's probe sleeps for a second and
+/// then writes the file at `marker`. The second's names a program that
+/// does not exist, so it fails at once, while the first is still out.
+fn slow_probe_beside_a_failing_one_plan(marker: &Path) -> String {
+    format!(
+        r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/command"
+    id: "slow"
+    params:
+      status: "install"
+      is_installed: "sh -c 'sleep 1; touch {}; true'"
+      install: "true"
+  - module: "@resource/command"
+    id: "not-found"
+    params:
+      status: "install"
+      is_installed: "{NO_SUCH_PROGRAM}"
+      install: "true"
+"#,
+        marker.display()
+    )
+}
+
+/// A probe's command does not outlive the run: where another probe of its
+/// epoch failed, it has still ended by the time `lusid` exits. So its
+/// marker is there at the exit, and nothing writes it after.
+#[test]
+fn failed_probe_leaves_no_other_probe_of_its_epoch_running_after_the_exit() {
+    let project = ScratchProject::new();
+    let marker = project.target();
+    project.write_plan(&slow_probe_beside_a_failing_one_plan(&marker));
+
+    let run = project.lusid(&["apply", MACHINE, "-y", "--json"]);
+    let there_at_the_exit = marker.exists();
+
+    assert_eq!(run.code, Some(1), "{run}");
+    let RunEnding::Failed { error } = ending(&run) else {
+        panic!("the run ended failed: {run}");
+    };
+    let RunErrorKind::Probe { atom } = error.kind else {
+        panic!("the run failed on a probe, not {:?}: {run}", error.kind);
+    };
+    assert_eq!(atom, AtomKey::new("command", "not-found"), "{run}");
+
+    assert!(
+        there_at_the_exit,
+        "the slow probe's command had not ended when lusid exited: {run}"
+    );
+}
+
 #[test]
 fn json_stream_of_a_failed_probe_ends_naming_its_atom_and_folds_to_that_atom_failed() {
     let project = ScratchProject::new();
@@ -275,8 +328,9 @@ fn json_stream_of_a_failed_probe_ends_naming_its_atom_and_folds_to_that_atom_fai
     );
 
     // The stream folds, as a renderer folds it, to the named atom failed
-    // with the error. The other atom's probe was started and never
-    // answered: it is held cut short, neither failed nor still probing.
+    // with the error. The other atom's probe was started and no answer
+    // of it was sent: it is held as `ProbeCut`, neither failed nor still
+    // probing.
     let view = events
         .into_iter()
         .try_fold(AppView::default(), AppView::update)

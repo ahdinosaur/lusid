@@ -260,7 +260,7 @@ pub(crate) struct Probe {
     /// Whether the atom is unknown where its type says that it cannot be
     /// probed yet: the run is a preview, and something the atom requires
     /// is still to be applied. The driver feeds such a failure back with
-    /// the epoch's other answers, where any other ends the epoch's probes.
+    /// the epoch's other answers, where any other is fed alone.
     pub(crate) may_be_unknown: bool,
     /// The event that says this probe has started. The driver sends it as
     /// the probe starts and no sooner, so the stream never says of a probe
