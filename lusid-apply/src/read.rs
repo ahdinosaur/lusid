@@ -19,6 +19,7 @@ use tracing::{debug, info, warn};
 
 use lusid_apply_stdio::{
     AppUpdate, Ended, ListedRun, RunName, Runs, Sequenced, StreamError, StreamReader,
+    says_how_a_run_ended,
 };
 use lusid_ctx::{Paths, PathsError};
 
@@ -48,6 +49,18 @@ pub enum Read {
         /// always, so that every reader is given the version of what it
         /// reads. 0 is the record from its start.
         from: u64,
+
+        /// Write a part of the record and no more: of the lines from the
+        /// point, the first, and each after it for as long as they are no
+        /// more than this many bytes together. Of every other line, only
+        /// what its reader says how the run ended from
+        /// ([`says_how_a_run_ended`]), and the record's last whole line,
+        /// which says how far the record goes. So what such a read writes
+        /// is bounded by this, one line and what the run's plan fires,
+        /// whatever the record's length. `None` is every line from the
+        /// point. It takes no `follow`: a part has an end, and a follow
+        /// has none before the run's.
+        within: Option<u64>,
 
         /// Go on once the record's lines are written, with each line the
         /// run writes after them, until the run is over: its final event
@@ -167,12 +180,17 @@ pub async fn read_records(read: Read) -> Result<(), ReadError> {
         Read::Show {
             run,
             from,
+            within,
             follow,
             answers,
         } => {
             debug_assert!(
                 !answers || (follow && from == 0),
                 "a read answers only where it follows a run from its start"
+            );
+            debug_assert!(
+                within.is_none() || !follow,
+                "a read of a part of a record follows no run"
             );
             // `None` until the first try, then whether this start is
             // attached. Why it is not is said once, at the first try.
@@ -202,7 +220,7 @@ pub async fn read_records(read: Read) -> Result<(), ReadError> {
             } else {
                 Gone::never()
             };
-            show(&dir, &run, from, follow, attach, gone, &mut stdout).await?
+            show(&dir, &run, from, within, follow, attach, gone, &mut stdout).await?
         }
         Read::Cancel { run } => cancel(&dir, &run).await?,
     }
@@ -397,6 +415,9 @@ async fn final_event_at(file: &mut File, whole: u64) -> io::Result<Option<u64>> 
 /// the version line written where the run ended while the follow waited
 /// for the point.
 ///
+/// With `within`, a part of the record is written and no more
+/// ([`write_part`]), and nothing is followed.
+///
 /// `attach` is called each time the run is seen to be in flight, before the
 /// record is looked at: a read that answers the run's asks attaches there,
 /// so it is attached before it writes the line of an ask. It is handed the
@@ -407,24 +428,30 @@ async fn final_event_at(file: &mut File, whole: u64) -> io::Result<Option<u64>> 
 /// run can stand still for as long as a command takes, and a follow with
 /// nothing to write would else stay that long with nobody to read it. It
 /// is looked at only where a follow waits.
+// One more than clippy's limit: how much of the record is written.
+#[allow(clippy::too_many_arguments)]
 async fn show(
     dir: &Path,
     run: &RunName,
     from: u64,
+    within: Option<u64>,
     follow: bool,
     attach: impl FnMut(&Held),
     gone: Gone,
     out: &mut (impl AsyncWrite + Unpin),
 ) -> Result<(), ReadError> {
-    show_in(&held_for(dir, run)?, run, from, follow, attach, gone, out).await
+    let dir = held_for(dir, run)?;
+    show_in(&dir, run, from, within, follow, attach, gone, out).await
 }
 
 /// As [`show`], of the directory that is held: the record is opened, and
 /// its lock read at each look, through `dir`.
+#[allow(clippy::too_many_arguments)]
 async fn show_in(
     dir: &Held,
     run: &RunName,
     from: u64,
+    within: Option<u64>,
     follow: bool,
     mut attach: impl FnMut(&Held),
     mut gone: Gone,
@@ -451,6 +478,18 @@ async fn show_in(
     } else {
         (open()?, false)
     };
+
+    if let Some(within) = within {
+        let len = file.metadata().await.map_err(unread)?.len();
+        let whole = whole_lines_end(&mut file, len).await.map_err(unread)?;
+        let bytes = write_part(&mut file, whole, from, within, out, &unread).await?;
+        out.flush().await.map_err(ReadError::WriteStdout)?;
+        // The number is in the message, where a reader of the log finds
+        // it whatever the log's colors: what a call of a tool that reads
+        // a record moved of it.
+        info!(%run, from, within, "wrote {bytes} bytes of the record, a part of it");
+        return Ok(());
+    }
 
     let mut written = Written { bytes: 0, lines: 0 };
     loop {
@@ -633,6 +672,59 @@ impl Written {
     }
 }
 
+/// Write a part of the first `whole` bytes of `file`, which are whole
+/// lines, and return how many bytes were written:
+///
+/// - the first line, the version, as every read writes it;
+/// - a window of the lines whose number is `from` or more: the first of
+///   them whatever its length, so that a reader from a cursor always moves
+///   on, then each next line for as long as the window's lines are no more
+///   than `within` bytes together;
+/// - of every other line, before the window and after it, each that says
+///   how the run ended ([`says_how_a_run_ended`]), and the record's last
+///   line.
+///
+/// The lines are written in the record's order, each whole. Each line is
+/// read here, to be told from the others, so what this holds is one line.
+async fn write_part(
+    file: &mut File,
+    whole: u64,
+    from: u64,
+    within: u64,
+    out: &mut (impl AsyncWrite + Unpin),
+    unread: &impl Fn(io::Error) -> ReadError,
+) -> Result<u64, ReadError> {
+    file.seek(SeekFrom::Start(0)).await.map_err(unread)?;
+    let mut lines = BufReader::with_capacity(SCAN_CHUNK, file.take(whole));
+    let mut line = Vec::new();
+    let (mut number, mut passed, mut written) = (0u64, 0u64, 0u64);
+    // How many bytes the window's lines took, once it has its first, and
+    // whether a line was since left out of it.
+    let (mut window, mut closed) = (None, false);
+    loop {
+        line.clear();
+        let read = lines.read_until(b'\n', &mut line).await.map_err(unread)? as u64;
+        if read == 0 {
+            return Ok(written);
+        }
+        passed += read;
+        let in_the_window = number >= from.max(1) && !closed && {
+            let taken = window.map_or(read, |taken: u64| taken.saturating_add(read));
+            closed = window.is_some() && taken > within;
+            if !closed {
+                window = Some(taken);
+            }
+            !closed
+        };
+        let is_last = passed == whole;
+        if number == 0 || in_the_window || is_last || says_how_a_run_ended(&line) {
+            out.write_all(&line).await.map_err(ReadError::WriteStdout)?;
+            written += read;
+        }
+        number += 1;
+    }
+}
+
 /// How many bytes of a record are read at a time.
 const SCAN_CHUNK: usize = 64 * 1024;
 
@@ -732,9 +824,18 @@ mod tests {
 
     async fn shown(dir: &Path, run: &str) -> String {
         let mut out = Vec::new();
-        show(dir, &name(run), 0, false, |_| {}, Gone::never(), &mut out)
-            .await
-            .unwrap();
+        show(
+            dir,
+            &name(run),
+            0,
+            None,
+            false,
+            |_| {},
+            Gone::never(),
+            &mut out,
+        )
+        .await
+        .unwrap();
         String::from_utf8(out).unwrap()
     }
 
@@ -906,9 +1007,18 @@ mod tests {
             let mut out = Vec::new();
             let refusals = [
                 list(dir).await.map(drop).unwrap_err(),
-                show(dir, &name(RUN), 0, false, |_| {}, Gone::never(), &mut out)
-                    .await
-                    .unwrap_err(),
+                show(
+                    dir,
+                    &name(RUN),
+                    0,
+                    None,
+                    false,
+                    |_| {},
+                    Gone::never(),
+                    &mut out,
+                )
+                .await
+                .unwrap_err(),
             ];
 
             for refusal in refusals {
@@ -969,6 +1079,7 @@ mod tests {
                 &held,
                 &name(RUN),
                 0,
+                None,
                 follow,
                 |_| {},
                 Gone::never(),
@@ -983,6 +1094,7 @@ mod tests {
                 &held,
                 &name(THEIRS),
                 0,
+                None,
                 follow,
                 |_| {},
                 Gone::never(),
@@ -1038,6 +1150,7 @@ mod tests {
             dir.path(),
             &other,
             0,
+            None,
             false,
             |_| {},
             Gone::never(),
@@ -1095,6 +1208,7 @@ mod tests {
                     dir.path(),
                     &name(RUN),
                     from,
+                    None,
                     follow,
                     |_| {},
                     Gone::never(),
@@ -1113,6 +1227,7 @@ mod tests {
                     dir.path(),
                     &name(RUN),
                     from,
+                    None,
                     follow,
                     |_| {},
                     Gone::never(),
@@ -1131,6 +1246,7 @@ mod tests {
             dir.path(),
             &name(RUN),
             6,
+            None,
             false,
             |_| {},
             Gone::never(),
@@ -1139,6 +1255,143 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(String::from_utf8(out).unwrap(), lines[0]);
+    }
+
+    /// The line that carries the number `seq`, of an event that how a run
+    /// ended is folded from.
+    fn ending_line(seq: u64, event: &str) -> String {
+        format!("{{\"seq\":{seq},\"at\":\"2026-12-06T02:36:43.500Z\",\"event\":{event}}}\n")
+    }
+
+    /// What a read of the record in `dir` from `from` within `within`
+    /// bytes writes.
+    async fn part(dir: &Path, from: u64, within: u64) -> String {
+        let mut out = Vec::new();
+        show(
+            dir,
+            &name(RUN),
+            from,
+            Some(within),
+            false,
+            |_| {},
+            Gone::never(),
+            &mut out,
+        )
+        .await
+        .unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_part_is_the_version_the_lines_from_the_point_that_are_within_the_bound_and_the_last_line()
+     {
+        let lines = six_lines();
+        let dir = kept(RUN, &lines.concat());
+        let middle = lines[2].len() as u64;
+        let pick = |numbers: &[usize]| -> String {
+            numbers.iter().map(|at| lines[*at].as_str()).collect()
+        };
+
+        // Two lines are within a bound of two lines, and of one byte less
+        // than three.
+        for within in [middle * 2, middle * 3 - 1] {
+            assert_eq!(part(dir.path(), 2, within).await, pick(&[0, 2, 3, 5]));
+        }
+        assert_eq!(
+            part(dir.path(), 2, middle * 3).await,
+            pick(&[0, 2, 3, 4, 5])
+        );
+        // The first line from the point is written whatever the bound, so
+        // a reader from a cursor moves on.
+        for within in [0, 1, middle] {
+            assert_eq!(part(dir.path(), 3, within).await, pick(&[0, 3, 5]));
+        }
+        // The points 0 and 1 are the record's second line: the version is
+        // ahead of every part, and is no line of its window.
+        for from in [0, 1] {
+            assert_eq!(part(dir.path(), from, 0).await, pick(&[0, 1, 5]));
+        }
+        // The last line is written once, where the window holds it.
+        assert_eq!(part(dir.path(), 4, u64::MAX).await, pick(&[0, 4, 5]));
+        assert_eq!(part(dir.path(), 5, 0).await, pick(&[0, 5]));
+        // A point past the record: the version and the last line, which
+        // says how far the record goes.
+        assert_eq!(part(dir.path(), 9, 1024).await, pick(&[0, 5]));
+
+        // A record of its version alone, and one of no line.
+        let one = kept(RUN, &lines[0]);
+        assert_eq!(part(one.path(), 0, 1024).await, lines[0]);
+        let none = kept(RUN, "");
+        assert_eq!(part(none.path(), 0, 1024).await, "");
+    }
+
+    #[tokio::test]
+    async fn a_part_holds_each_line_how_the_run_ended_is_folded_from_before_its_window_and_after_it()
+     {
+        let lines = [
+            version_line(STREAM_VERSION),
+            started_line(RUN),
+            ending_line(2, r#"{"HandlersOwed":{"items":["web/conf","db"]}}"#),
+            middle_line(3),
+            middle_line(4),
+            middle_line(5),
+            ending_line(6, r#"{"HandlersSettled":{"items":["db"]}}"#),
+            middle_line(7),
+            ending_line(8, r#"{"RunToldToStop":{"by":"Cancel"}}"#),
+            middle_line(9),
+            ended_line(10),
+        ];
+        let dir = kept(RUN, &lines.concat());
+        let pick = |numbers: &[usize]| -> String {
+            numbers.iter().map(|at| lines[*at].as_str()).collect()
+        };
+
+        assert_eq!(part(dir.path(), 4, 0).await, pick(&[0, 2, 4, 6, 8, 10]));
+        assert_eq!(part(dir.path(), 9, 0).await, pick(&[0, 2, 6, 8, 9, 10]));
+
+        // A record with no final event, as of a run in flight: its last
+        // whole line is written, whatever it holds, and a torn line after
+        // it is not.
+        let in_flight = format!("{}{{\"seq\":10,\"at\"", lines[..10].concat());
+        let dir = kept(RUN, &in_flight);
+        assert_eq!(part(dir.path(), 4, 0).await, pick(&[0, 2, 4, 6, 8, 9]));
+    }
+
+    /// What a part's reader is handed does not grow with the record: a
+    /// record of many times the bound is read within the bound, the
+    /// version and the final event.
+    #[tokio::test]
+    async fn a_part_of_a_record_of_many_times_the_bound_is_no_longer_than_the_bound_and_two_lines()
+    {
+        const WITHIN: u64 = 4 * 1024;
+        let mut lines = vec![version_line(STREAM_VERSION), started_line(RUN)];
+        lines.extend((2..4000).map(middle_line));
+        lines.push(ended_line(4000));
+        let record = lines.concat();
+        assert!(record.len() as u64 > 64 * WITHIN, "{}", record.len());
+        let dir = kept(RUN, &record);
+        let most = lines[0].len() as u64 + WITHIN + lines[4000].len() as u64;
+
+        // Read from 0 and then from the line after each part's window, to
+        // the record's end: every line is in one window, and in no other.
+        let (mut from, mut windows) = (1, 0);
+        while from < 4000 {
+            let part = part(dir.path(), from, WITHIN).await;
+            assert!(
+                part.len() as u64 <= most,
+                "{} bytes from {from}",
+                part.len()
+            );
+            let read: Vec<&str> = part.split_inclusive('\n').collect();
+            let window = &read[1..read.len() - 1];
+            assert!(!window.is_empty(), "the window moves on from {from}");
+            assert_eq!(window, &lines[from as usize..from as usize + window.len()]);
+            assert_eq!(read[read.len() - 1], lines[4000]);
+            from += window.len() as u64;
+            windows += 1;
+        }
+        assert_eq!(from, 4000);
+        assert!(windows > 64, "{windows} windows");
     }
 
     #[tokio::test]
@@ -1162,6 +1415,7 @@ mod tests {
                 dir.path(),
                 &name(RUN),
                 from,
+                None,
                 false,
                 |_| {},
                 Gone::never(),
@@ -1184,6 +1438,7 @@ mod tests {
             dir.path(),
             &name(RUN),
             6,
+            None,
             true,
             |_| {},
             Gone::never(),
@@ -1219,6 +1474,7 @@ mod tests {
             dir.path(),
             &name(RUN),
             0,
+            None,
             true,
             |_| {},
             Gone::never(),
@@ -1235,6 +1491,7 @@ mod tests {
             dir.path(),
             &name(RUN),
             4,
+            None,
             true,
             |_| {},
             Gone::never(),
@@ -1295,7 +1552,17 @@ mod tests {
         let mut followed = BufReader::new(followed).lines();
 
         let follow = tokio::spawn(async move {
-            show(&dir, &name(RUN), 2, true, |_| {}, Gone::never(), &mut out).await
+            show(
+                &dir,
+                &name(RUN),
+                2,
+                None,
+                true,
+                |_| {},
+                Gone::never(),
+                &mut out,
+            )
+            .await
         });
 
         // What the record holds from the point: the version ahead of it.
@@ -1328,7 +1595,17 @@ mod tests {
         let mut followed = BufReader::new(followed).lines();
 
         let follow = tokio::spawn(async move {
-            show(&dir, &name(RUN), 7, true, |_| {}, Gone::never(), &mut out).await
+            show(
+                &dir,
+                &name(RUN),
+                7,
+                None,
+                true,
+                |_| {},
+                Gone::never(),
+                &mut out,
+            )
+            .await
         });
         // The run has not reached the point: the reader is given the
         // version, and the follow waits.
@@ -1366,7 +1643,17 @@ mod tests {
         let mut followed = BufReader::new(followed).lines();
 
         let follow = tokio::spawn(async move {
-            show(&dir, &name(RUN), 0, true, |_| {}, Gone::never(), &mut out).await
+            show(
+                &dir,
+                &name(RUN),
+                0,
+                None,
+                true,
+                |_| {},
+                Gone::never(),
+                &mut out,
+            )
+            .await
         });
         assert_eq!(next_line(&mut followed).await.as_ref(), Some(&lines[0]));
         assert_eq!(next_line(&mut followed).await.as_ref(), Some(&lines[1]));
@@ -1402,10 +1689,9 @@ mod tests {
             io::ErrorKind::BrokenPipe.into()
         });
 
-        let follow =
-            tokio::spawn(
-                async move { show(&dir, &name(RUN), 0, true, |_| {}, gone, &mut out).await },
-            );
+        let follow = tokio::spawn(async move {
+            show(&dir, &name(RUN), 0, None, true, |_| {}, gone, &mut out).await
+        });
         assert_eq!(next_line(&mut followed).await.as_ref(), Some(&lines[0]));
         assert_eq!(next_line(&mut followed).await.as_ref(), Some(&lines[1]));
 

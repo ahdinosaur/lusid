@@ -121,6 +121,14 @@ point and every line after it:
 `lusid-apply --show-run <run> --from <seq>` writes such a stream, and
 `lusid runs <machine> <run> --json --from <seq>` passes it on.
 
+### A part of a record
+
+A consumer that takes a record a piece at a time reads a part of it, with `StreamReader::of_a_part()`. `lusid-apply --show-run <run> --from <seq> --within <bytes>` writes one, and its crate's README, "The record", says which lines a part holds: the version, a window of lines from the point, each line of the rest that says how the run ended, and the last line.
+
+- The lines of a part carry rising numbers, with lines missing between them. The reader holds them to that, and refuses a line it has passed as `OutOfSequence`. It cannot say that it has every line: the consumer tells the window from the rest, by the numbers.
+- The version is line 0 of a part too, and is checked the same way.
+- `says_how_a_run_ended` says, of one line, whether its event is one that how a run ended is folded from: the two `fold_owed` reads, `RunToldToStop` and `RunEnded`. It reads the line for its event's name alone. An event that says more of a run's end gets its name there.
+
 ## The listing of runs
 
 One document of this crate is no stream: [`Runs`](src/runs.rs), the listing of the runs a machine keeps a record of. The worker writes it for `lusid-apply --list-runs`, as one JSON object on one line, and `lusid runs <machine> --json` prints it.

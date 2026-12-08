@@ -433,6 +433,7 @@ impl Job<'_> {
                 Read::Show {
                     run,
                     from,
+                    within,
                     follow,
                     answers,
                 } => {
@@ -444,6 +445,10 @@ impl Job<'_> {
                     if *from > 0 {
                         args.push("--from".to_owned());
                         args.push(from.to_string());
+                    }
+                    if let Some(within) = within {
+                        args.push("--within".to_owned());
+                        args.push(within.to_string());
                     }
                     if *answers {
                         args.push("--answers".to_owned());
@@ -543,6 +548,7 @@ impl Job<'_> {
         let read = Read::Show {
             run: run.clone(),
             from: 0,
+            within: None,
             follow: true,
             answers: false,
         };

@@ -56,6 +56,30 @@ pub const MAX_TEXT_BYTES: usize = 4 * 1024;
 /// `docs/reference/cli.md`, "A bounded result".
 pub const MAX_ITEM_BYTES: usize = MAX_LIST_BYTES / 3;
 
+/// The most bytes of a run's record that one call of the events tool has
+/// the worker write as the window it makes entries of: the bound of a part
+/// (`lusid_apply::Read::Show`, `within`). A part holds one line more where
+/// the window's first line is longer, the version, each line that says how
+/// the run ended and the record's last line.
+///
+/// Four times [`MAX_LIST_BYTES`], 96 KiB. A line is longer than its
+/// entry, which holds no tree and cuts each long text: the lines of an
+/// apply of 1,000 directories were 1.8 times their entries, as measured
+/// on 2026-12-09, and a tree's line is many times its entry. So a window
+/// of the list's own length returns lists that are part empty, and a
+/// longer one moves lines that no entry of the result stands for: read to
+/// its end at this length, that record was moved 2.5 times. An operation's
+/// output is many lines and one entry, so a long one is read over several
+/// results, each of this many bytes of it.
+///
+/// Note(cc): one window for a call, whatever its lines hold. Trigger: an
+/// agent that reads a long output over more results than it has use for,
+/// which is the case for a call that reads a second window where its list
+/// is not full.
+///
+/// `docs/reference/cli.md`, "A bounded result", states the number.
+pub const MAX_READ_BYTES: u64 = 4 * MAX_LIST_BYTES as u64;
+
 /// The most bytes of JSON a tool error's text takes, the words that say it
 /// was cut among them. What a change's text takes, [`MAX_TEXT_BYTES`]: an
 /// error is read by an agent that acts on it next, and the 24 KiB of a

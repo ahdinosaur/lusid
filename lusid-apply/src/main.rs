@@ -80,8 +80,8 @@
 //! `--list-runs` and `--show-run` read the records of this machine's runs
 //! and run no plan: stdout is then the listing, or the record's lines, and
 //! no stream of the start's own. `--show-run` takes `--from`, the line to
-//! start at, and `--follow`, which goes on with a run in flight to its
-//! end. A follow from the run's start takes `--answers`: whoever started
+//! start at, `--within`, which writes a part of the record and no more,
+//! and `--follow`, which goes on with a run in flight to its end. A follow from the run's start takes `--answers`: whoever started
 //! it answers that run's asks on this start's stdin. Each exits `0` once
 //! it has written what it read, whatever became of the runs it read of,
 //! `5` as above, and `2` where the records cannot be read, or where a
@@ -370,7 +370,7 @@ struct Cli {
     /// `/` or a `..` is refused before any path is built from it. A run
     /// this machine keeps no record of is refused by its name, with exit
     /// code 5. This is no run, and keeps no record. Takes `--log`, `--from`,
-    /// `--follow` and `--answers`, and no other argument.
+    /// `--within`, `--follow` and `--answers`, and no other argument.
     #[arg(long = "show-run", value_name = "RUN", conflicts_with_all = OF_A_RUN, conflicts_with = "cancel_run")]
     show_run: Option<RunName>,
 
@@ -394,6 +394,17 @@ struct Cli {
     // `main` refuses it without `--show-run`, as it does `--follow`.
     #[arg(long = "from", value_name = "SEQ")]
     from: Option<u64>,
+
+    /// With `--show-run`, write a part of the record and no more: the
+    /// version, then of the lines from `--from` the first, and each after
+    /// it for as long as they are no more than BYTES together. Of every
+    /// other line, only one that says how the run ended or what it leaves
+    /// owed, and the record's last line. So the lines written carry rising
+    /// numbers, with lines missing between them. Refused beside
+    /// `--follow`: a part has an end.
+    // `main` refuses it without `--show-run`, as it does `--follow`.
+    #[arg(long = "within", value_name = "BYTES", conflicts_with_all = ["follow", "answers"])]
+    within: Option<u64>,
 
     /// Log level (e.g., trace, debug, info, warn, error). Default: info.
     #[arg(long = "log", default_value = "info")]
@@ -467,11 +478,11 @@ async fn start(cli: Cli, paths: Result<Paths, PathsError>) {
         }
     }
 
-    // `--follow` and `--from` say how one run's record is read, and
-    // nothing of any other start. Without `--show-run` each is a command
-    // line the worker cannot use.
-    if (cli.follow || cli.from.is_some()) && cli.show_run.is_none() {
-        error!("--follow or --from is given without --show-run, which each takes");
+    // `--follow`, `--from` and `--within` say how one run's record is
+    // read, and nothing of any other start. Without `--show-run` each is
+    // a command line the worker cannot use.
+    if (cli.follow || cli.from.is_some() || cli.within.is_some()) && cli.show_run.is_none() {
+        error!("--follow, --from or --within is given without --show-run, which each takes");
         std::process::exit(2);
     }
     // A cancel reads no answer: whoever sends one is no front end.
@@ -491,6 +502,7 @@ async fn start(cli: Cli, paths: Result<Paths, PathsError>) {
         (Some(run), _) => Some(Read::Show {
             run,
             from: cli.from.unwrap_or(0),
+            within: cli.within,
             follow: cli.follow,
             answers: cli.answers,
         }),

@@ -100,11 +100,12 @@ where
 }
 
 /// As [`pass_through`], over the record of a run, which a worker in its
-/// reading mode writes on `stdout`: from the line that carries the number
-/// `from`, with the version ahead of it, and where the worker follows the
-/// run, each line as the run writes it. `shown` is set to how the run
-/// ended, which the final event says, as soon as that event is passed on:
-/// whatever comes after, the reader of `out` was told the run's end.
+/// reading mode writes on `stdout`, each line read by `reader`: from a
+/// point, with the version ahead of it, or a part of the record, and where
+/// the worker follows the run, each line as the run writes it. `shown` is
+/// set to how the run ended, which the final event says, as soon as that
+/// event is passed on: whatever comes after, the reader of `out` was told
+/// the run's end.
 ///
 /// A record that ends with no final event is no failed read: where the
 /// worker that read it ended cleanly, this returns `Ok` with `shown` left
@@ -121,7 +122,7 @@ pub async fn pass_record_through<Stdin, Stdout, Stderr, Wait, WaitError, Out, Er
     wait: Pin<Box<Wait>>,
     out: Out,
     err: Err,
-    from: u64,
+    reader: StreamReader,
     shown: &mut Option<RunEnding>,
 ) -> Result<(), TuiError>
 where
@@ -134,7 +135,7 @@ where
     Err: AsyncWrite + Unpin,
 {
     let streams = async {
-        let events = pass_events(stdout, out, StreamReader::from_point(from), shown);
+        let events = pass_events(stdout, out, reader, shown);
         let (reader, ()) = tokio::try_join!(events, async {
             pass_lines(stderr, err).await.map_err(TuiError::PassStderr)
         })?;
@@ -572,7 +573,7 @@ mod tests {
             ended(Ok(())),
             &mut out,
             tokio::io::sink(),
-            from,
+            StreamReader::from_point(from),
             &mut shown,
         );
         let result = tokio::time::timeout(BUDGET, pass)

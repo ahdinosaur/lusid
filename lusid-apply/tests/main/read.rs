@@ -177,8 +177,15 @@ fn a_read_takes_no_argument_of_a_run() {
 
     // A follow and a point are of one run's record, and of nothing else.
     let plan = format!("{root}/plan.lusid");
-    let refused: [&[&str]; 10] = [
+    const RUN: &str = "20200101-000000-000-apply";
+    let refused: [&[&str]; 14] = [
         &["--root", &root, "--plan", &plan, "--follow"],
+        // A part is of one run's record too, and has an end, which a
+        // follow has not before its run's.
+        &["--root", &root, "--plan", &plan, "--within", "64"],
+        &["--list-runs", "--within", "64"],
+        &["--show-run", RUN, "--within", "64", "--follow"],
+        &["--show-run", RUN, "--within", "many"],
         &["--list-runs", "--root", &root],
         &["--list-runs", "--yes"],
         &["--list-runs", "--preview"],
@@ -234,4 +241,74 @@ fn the_worker_shows_a_record_from_a_point_with_its_version_ahead_and_refuses_to_
         )),
         "{stderr}"
     );
+}
+
+/// A plan of one command that prints the numbers 1 to `lines`, each on a
+/// line of its own.
+fn printing_plan(lines: u32) -> String {
+    format!(
+        r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/command"
+    id: "noisy"
+    params:
+      status: "install"
+      is_installed: "false"
+      install: "seq 1 {lines}"
+"#
+    )
+}
+
+/// The bytes a reader is handed of a record do not grow with the record:
+/// `--within` writes the version, the lines from the point that are within
+/// the bound, and the final event, which no line of this run's comes
+/// between. So a record read a part at a time is moved once.
+#[test]
+fn the_worker_within_a_bound_writes_no_more_of_a_record_of_many_times_the_bound_than_the_bound_and_two_lines_and_every_line_once()
+ {
+    const WITHIN: usize = 16 * 1024;
+    let scratch = Scratch::new();
+    let dir = scratch.dir.path();
+    let apply = scratch.run(&printing_plan(5000), &["--yes"]);
+    assert_eq!(apply.code, Some(0), "{apply}");
+    let (name, record) = records(dir).remove(0);
+    let lines: Vec<&str> = record.split_inclusive('\n').collect();
+    let last = lines.len() - 1;
+    assert!(record.len() > 32 * WITHIN, "{} bytes", record.len());
+    let most = lines[0].len() + WITHIN + lines[last].len();
+
+    let within = WITHIN.to_string();
+    let (mut from, mut written, mut parts) = (1, 0, 0);
+    while from <= last {
+        let point = from.to_string();
+        let args = ["--show-run", &name, "--from", &point, "--within", &within];
+        let (code, stdout, stderr) = read_with(dir, &args);
+        assert_eq!(code, Some(0), "{stderr}");
+        assert!(stdout.len() <= most, "{} bytes from {from}", stdout.len());
+        let read: Vec<&str> = stdout.split_inclusive('\n').collect();
+        assert_eq!(read[0], lines[0], "the version is ahead of every part");
+        assert_eq!(read[read.len() - 1], lines[last], "the final event");
+        // What is between them is the window. The part whose window
+        // comes to the record's end holds the final event once.
+        let after_the_version = &read[1..];
+        let window = if from + after_the_version.len() == last + 1 {
+            after_the_version
+        } else {
+            &after_the_version[..after_the_version.len() - 1]
+        };
+        assert!(!window.is_empty(), "the window moves on from {from}");
+        assert_eq!(window, &lines[from..from + window.len()], "from {from}");
+        from += window.len();
+        written += stdout.len();
+        parts += 1;
+    }
+
+    assert_eq!(from, last + 1, "every line was in one window");
+    assert!(parts > 32, "{parts} parts");
+    // The whole record, and for each part the version and the final
+    // event once more.
+    let overhead = (parts - 1) * (lines[0].len() + lines[last].len()) + lines[0].len();
+    assert_eq!(written, record.len() - lines[0].len() + overhead);
 }

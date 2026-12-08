@@ -75,10 +75,15 @@ enum OpeningEvent {
 ///
 /// It holds the lines to their sequence numbers: each carries the number
 /// after the one before it, so a reader that has read to a line has every
-/// line up to it, and none twice.
+/// line up to it, and none twice. A reader [of a part](Self::of_a_part)
+/// holds them only to rise.
 #[derive(Debug)]
 pub struct StreamReader {
     opened: bool,
+
+    /// Whether the stream is a part of a record: lines may be missing
+    /// between two of its lines.
+    part: bool,
 
     /// The number the line after the version carries: 1 for a stream read
     /// from its start.
@@ -113,9 +118,23 @@ impl StreamReader {
     pub fn from_point(point: u64) -> Self {
         Self {
             opened: false,
+            part: false,
             after_the_version: point.max(1),
             next: 0,
             ending: None,
+        }
+    }
+
+    /// A reader for a part of a record, as a worker writes one that reads
+    /// a record within a bound: the version, line 0, and then some of the
+    /// record's lines in their order, with lines left out between them. So
+    /// a line carries a higher number than the one before it, and the
+    /// reader cannot say that it has every line: what reads the part says
+    /// which lines it was given.
+    pub fn of_a_part() -> Self {
+        Self {
+            part: true,
+            ..Self::from_point(0)
         }
     }
 
@@ -148,7 +167,12 @@ impl StreamReader {
             }
         }
         let sequenced: Sequenced = serde_json::from_slice(line).map_err(StreamError::NotAnEvent)?;
-        if sequenced.seq != self.next {
+        let in_sequence = if self.part && self.opened {
+            sequenced.seq >= self.next
+        } else {
+            sequenced.seq == self.next
+        };
+        if !in_sequence {
             return Err(StreamError::OutOfSequence {
                 expected: self.next,
                 read: sequenced.seq,
@@ -610,6 +634,36 @@ mod tests {
                 "from the point {point}"
             );
         }
+    }
+
+    #[test]
+    fn a_reader_of_a_part_takes_lines_with_lines_missing_between_them_and_refuses_one_it_has_passed()
+     {
+        let mut reader = StreamReader::of_a_part();
+        reader
+            .read(version_line(STREAM_VERSION).as_bytes())
+            .unwrap();
+        for seq in [4, 5, 9] {
+            let read = reader.read(numbered(seq).as_bytes()).unwrap().unwrap();
+            assert_eq!(read.seq, seq);
+        }
+
+        for passed in [9, 4, 0] {
+            let error = reader.read(numbered(passed).as_bytes()).unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    StreamError::OutOfSequence { expected: 10, read } if read == passed
+                ),
+                "{passed}: {error:?}"
+            );
+        }
+
+        // A part opens with the version, as every stream does.
+        let error = StreamReader::of_a_part()
+            .read(numbered(4).as_bytes())
+            .unwrap_err();
+        assert!(matches!(error, StreamError::NoVersion { .. }), "{error:?}");
     }
 
     #[test]

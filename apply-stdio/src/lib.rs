@@ -96,6 +96,7 @@ use lusid_plan::{Atom, PlanMeta, PlanPath, PlanTree, SelectionName};
 pub use lusid_resource::ChangeKind;
 use lusid_resource::{AtomKey, Resource, ResourceChange, ResourceParams, ResourceState};
 use lusid_tree::Tree;
+use serde::de::IgnoredAny;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
 
@@ -1559,6 +1560,35 @@ pub fn fold_owed(owed: &mut Vec<PlanPath>, update: &AppUpdate) {
     }
 }
 
+/// Whether `line`, one line of a stream, holds an event that how a run
+/// ended is folded from: the two [`fold_owed`] reads,
+/// [`AppUpdate::RunToldToStop`] and the final event,
+/// [`AppUpdate::RunEnded`]. The line is read for its event's name alone,
+/// so a line of any length costs no more than its reading, and a line that
+/// is no event of this version is none of these.
+///
+/// A worker that writes a part of a record writes each such line of the
+/// rest of it, so that its reader says how the run ended, and what it
+/// leaves owed, without the whole record. An event that says more of a
+/// run's end gets its name here as it is made.
+pub fn says_how_a_run_ended(line: &[u8]) -> bool {
+    #[derive(Deserialize)]
+    struct Line {
+        #[serde(rename = "event")]
+        _event: Event,
+    }
+
+    #[derive(Deserialize)]
+    enum Event {
+        HandlersOwed(IgnoredAny),
+        HandlersSettled(IgnoredAny),
+        RunToldToStop(IgnoredAny),
+        RunEnded(IgnoredAny),
+    }
+
+    serde_json::from_slice::<Line>(line).is_ok()
+}
+
 impl AppView {
     /// Fold one [`AppUpdate`] into the view. See [`LeafState`] for the
     /// per-leaf transition diagram.
@@ -2613,6 +2643,46 @@ mod tests {
         let (epoch, summary) = &v.unknowns_applied_offline[0];
         assert_eq!((*epoch, summary.atoms_changed), (3, 1));
         assert_eq!(summary.change_labels[0].atom, key("/a"));
+    }
+
+    /// Each event that how a run ended is folded from is told by its
+    /// line, and no other is: [`fold_owed`]'s two, the word that a run was
+    /// told to stop, and the final event.
+    #[test]
+    fn a_line_says_how_a_run_ended_where_its_event_is_one_the_ending_is_folded_from() {
+        let line = |event: AppUpdate| {
+            let line = Sequenced {
+                seq: 7,
+                at: "2026-12-06T02:36:43Z".parse().unwrap(),
+                event,
+            };
+            serde_json::to_vec(&line).unwrap()
+        };
+        for event in [
+            AppUpdate::HandlersOwed {
+                items: items(&["web/conf"]),
+            },
+            AppUpdate::HandlersSettled {
+                items: items(&["web/conf"]),
+            },
+            AppUpdate::RunToldToStop { by: ToldBy::Cancel },
+            AppUpdate::RunEnded(RunEnding::Succeeded { had_changes: true }),
+        ] {
+            assert!(says_how_a_run_ended(&line(event.clone())), "{event:?}");
+        }
+        for event in [
+            AppUpdate::ResourcesStart {},
+            AppUpdate::StreamVersion {
+                version: STREAM_VERSION,
+            },
+            AppUpdate::OperationApplyStdout {
+                index: (0, 0),
+                stdout: b"RunEnded".to_vec(),
+            },
+        ] {
+            assert!(!says_how_a_run_ended(&line(event.clone())), "{event:?}");
+        }
+        assert!(!says_how_a_run_ended(b"{\"seq\":7"), "a torn line");
     }
 
     #[test]

@@ -81,7 +81,7 @@ use tokio_util::sync::CancellationToken;
 use lusid_apply::Read;
 use lusid_apply_stdio::{
     Answer, AppUpdate, AtomAnswer, ChangeSet, FiredHandler, ListedRun, RunEnding, RunError,
-    RunErrorKind, RunName, RunNameError, RunStart, Runs,
+    RunErrorKind, RunName, RunNameError, RunStart, Runs, StreamReader,
 };
 use lusid_machine::Remote;
 use lusid_plan::{
@@ -1392,8 +1392,8 @@ impl<V: DevVms> Server<V> {
     }
 
     /// What the run `run` of the machine `machine` names, or of its dev VM,
-    /// leaves owed: a fold of its whole record. `Err` says why it was not
-    /// read.
+    /// leaves owed: a fold of the lines of its record that say so, which a
+    /// part of the record holds each of. `Err` says why it was not read.
     async fn left_owed(
         &self,
         config: &Config,
@@ -1401,13 +1401,13 @@ impl<V: DevVms> Server<V> {
         dev: bool,
         run: &RunName,
     ) -> Result<Vec<PlanPath>, OwedNotRead> {
-        let mut events = runs::Events::from_cursor(run.clone(), 0);
+        let mut events = runs::Events::of_what_is_owed(run.clone());
         self.read_events(config, machine, dev, &mut events).await?;
         Ok(events.left_owed()?)
     }
 
-    /// Read the record of the run `events` folds, of the machine
-    /// `machine` names or of its dev VM, from the fold's point on, with no
+    /// Read the part of the record that `events` asks for, of the run it
+    /// folds, of the machine `machine` names or of its dev VM, with no
     /// follow, into the fold. A run the machine keeps no record of is
     /// [`AppError::NoRecord`].
     async fn read_events(
@@ -1418,10 +1418,11 @@ impl<V: DevVms> Server<V> {
         events: &mut runs::Events,
     ) -> Result<(), AppError> {
         let run = events.run().clone();
-        let point = events.point();
+        let (from, within) = events.part();
         let read = Read::Show {
             run: run.clone(),
-            from: point,
+            from,
+            within: Some(within),
             // The tool never waits on a run.
             follow: false,
             answers: false,
@@ -1430,7 +1431,7 @@ impl<V: DevVms> Server<V> {
         let mut shown = None;
         let renderer = Renderer::JsonOfRecord {
             out: events,
-            from: point,
+            reader: StreamReader::of_a_part(),
             ended: &mut shown,
         };
         let read = self.read(config.clone(), machine.to_owned(), dev, read, renderer);
@@ -2948,7 +2949,7 @@ impl<V: DevVms> Server<V> {
             hold it for that atom as it would fire, and no yes to an ask covered the atom's change. \
             `owed` names each item whose `on_change` handlers the run leaves owed, by its path: \
             each item a `HandlersOwed` entry names, less each a later `HandlersSettled` entry names, \
-            read from the whole record, whatever the cursor. \
+            of the whole record, whatever the cursor. \
             A record with no final event has no `ended`: what a run that did not end leaves owed \
             is read from those two entries, from the record's start. \
             Each key of `ended` is null, or an empty list, where it does not apply. \
@@ -2993,10 +2994,14 @@ impl<V: DevVms> Server<V> {
             The `differences` and the `owed` are at most 8 KiB together, the differences first, \
             each cut at a whole item: `differences_cut` or `owed_cut` is then `returned` and `total`, \
             and is null for all of them. \
-            The `events` and `ended` are at most 24 KiB together. \
-            A list over that is cut at a whole entry: `cut` is then `returned` and `total`, \
-            how many of how many entries the list holds of those the record held from the cursor on, \
-            and is null for a whole list. Ask again from `next` for the rest. ",
+            The `events` and `ended` are at most 24 KiB together, and a call makes entries of \
+            no more of the record than 96 KiB of its lines from the cursor. \
+            So a list ends at a whole entry where it is full, or where those lines end, \
+            which may be in the middle of an operation's output: \
+            the first entry of the next result then carries that output on. \
+            `cut` is null where the list goes to the record's end. \
+            Else it is `returned`, how many entries the list holds, and `lines_left`, \
+            how many lines the record holds from `next` on. Ask again from `next` for the rest. ",
             a_tool_error!()
         ),
         annotations(read_only_hint = false),
@@ -3029,14 +3034,6 @@ impl<V: DevVms> Server<V> {
         let mut events = runs::Events::from_cursor(run.clone(), from);
         if let Err(error) = self.read_events(&config, &machine, dev, &mut events).await {
             return Ok(refused(error));
-        }
-        // What the run leaves owed may be said before the point the read
-        // began at.
-        if let Some(mut whole) = events.read_again_whole() {
-            if let Err(error) = self.read_events(&config, &machine, dev, &mut whole).await {
-                return Ok(refused(error));
-            }
-            events = whole;
         }
         Ok(match events.result() {
             Ok(result) => {

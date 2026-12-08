@@ -16,7 +16,7 @@ use lusid_apply_stdio::{AppUpdate, Sequenced};
 
 use crate::approved_apply::{chain_project, previewed};
 use crate::harness::{
-    FAILING_PROBE_PLAN, MACHINE, McpClient, PLAN_NAME, ScratchProject, directory_plan,
+    FAILING_PROBE_PLAN, MACHINE, McpClient, PLAN_NAME, Run, ScratchProject, directory_plan,
 };
 use crate::mcp::{MAX_LIST_BYTES, call_with, directories_plan, text, value};
 
@@ -48,7 +48,18 @@ pub(crate) async fn run_events(
 /// machine: asked from 0, and then from each cursor it returns, until a
 /// result says that the run ended and that its list is whole.
 pub(crate) fn every_result(project: &ScratchProject, run: &str) -> Vec<Value> {
-    let (results, server) = project.mcp(&["mcp"], async |client| {
+    every_result_and_the_server(project, run, &["mcp"]).0
+}
+
+/// As [`every_result`], of a server started with `args`, with the server's
+/// run: at the log level `info` its stderr holds the log of each worker it
+/// started.
+fn every_result_and_the_server(
+    project: &ScratchProject,
+    run: &str,
+    args: &[&str],
+) -> (Vec<Value>, Run) {
+    let (results, server) = project.mcp(args, async |client| {
         let mut results = Vec::new();
         let mut from = 0;
         loop {
@@ -67,7 +78,7 @@ pub(crate) fn every_result(project: &ScratchProject, run: &str) -> Vec<Value> {
         }
     });
     assert_eq!(server.code, Some(0), "{server}");
-    results
+    (results, server)
 }
 
 /// The entries of `results`, in order.
@@ -314,7 +325,7 @@ fn the_runs_tool_refuses_a_cursor_that_is_no_run_s_name_before_any_machine_is_re
 }
 
 #[test]
-fn the_events_tool_asked_from_0_and_then_from_each_cursor_gives_the_record_s_events_none_missing_and_none_twice_and_its_last_result_says_how_the_run_ended()
+fn the_events_tool_asked_from_0_and_then_from_each_cursor_gives_the_record_s_events_none_missing_and_none_twice_and_each_result_says_how_the_run_ended()
  {
     let project = ScratchProject::new();
     project.write_plan(&directories_plan(&project, 150));
@@ -331,6 +342,10 @@ fn the_events_tool_asked_from_0_and_then_from_each_cursor_gives_the_record_s_eve
     );
     assert_stand_for(&entries(&results), &lines);
     let last = results.last().expect("a result");
+    // Each result says how the run ended, whatever it left out.
+    for result in &results {
+        assert_eq!(result["ended"], last["ended"], "from {}", result["next"]);
+    }
     let final_line = lines.last().expect("a line");
     assert_eq!(
         last["ended"],
@@ -376,6 +391,8 @@ fn a_result_of_the_events_tool_is_within_the_bound_and_says_so_where_it_cut() {
     let applied = project.lusid(&["--no-tui", "apply", MACHINE, "--yes"]);
     assert_eq!(applied.code, Some(0), "{applied}");
     let (run, lines) = only_record(&project);
+    let (_, record) = project.records().remove(0);
+    let line_bytes: Vec<usize> = record.split_inclusive('\n').map(str::len).collect();
 
     let results = every_result(&project, &run);
 
@@ -387,19 +404,25 @@ fn a_result_of_the_events_tool_is_within_the_bound_and_says_so_where_it_cut() {
         let within = bytes(&result["events"]) + bytes(&result["ended"]);
         assert!(within <= MAX_LIST_BYTES, "{within} bytes: {result}");
         if entries.len() < left {
+            // Each line is an entry here, so the lines left are the
+            // entries left.
             assert_eq!(
                 result["cut"],
-                json!({ "returned": entries.len(), "total": left }),
-                "a cut list says how many of how many it holds"
+                json!({ "returned": entries.len(), "lines_left": left - entries.len() }),
+                "a cut list says how many entries it holds and how many lines are left"
             );
             // The entry left out first is the one the next result opens
             // with: the list would be over the bound with it and its
-            // comma.
+            // comma, or its line is past the window of the record that
+            // the call read.
             let left_out = &results[at + 1]["events"][0];
             assert_eq!(left_out["seq"], result["next"], "{left_out}");
+            let (first, next) = (lines.len() - left, lines.len() - left + entries.len());
+            let window: usize = line_bytes[first.max(1)..=next].iter().sum();
             assert!(
-                within + 1 + bytes(left_out) > MAX_LIST_BYTES,
-                "the list is cut at the bound: {within} bytes"
+                within + 1 + bytes(left_out) > MAX_LIST_BYTES || window > MAX_READ_BYTES,
+                "the list is cut at its bound or at the window's: {within} bytes of entries, \
+                 {window} bytes of lines"
             );
         } else {
             assert_eq!(result["cut"], Value::Null, "{result}");
@@ -410,6 +433,112 @@ fn a_result_of_the_events_tool_is_within_the_bound_and_says_so_where_it_cut() {
     assert!(
         results.iter().any(|result| !result["cut"].is_null()),
         "a result was cut"
+    );
+}
+
+/// The most bytes of a record's lines that one call of the events tool has
+/// the worker write as its window, as `docs/reference/cli.md` gives it
+/// under "A bounded result".
+const MAX_READ_BYTES: usize = 96 * 1024;
+
+/// A plan of one command that prints the numbers 1 to `lines`, each on a
+/// line of its own.
+fn printing_plan(lines: u32) -> String {
+    format!(
+        r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/command"
+    id: "noisy"
+    params:
+      status: "install"
+      is_installed: "false"
+      install: "seq 1 {lines}"
+"#
+    )
+}
+
+/// How many bytes each reading worker the server started says it wrote of
+/// a record, in the order they were started: the number in the line each
+/// logs once it has written its part.
+fn bytes_each_worker_wrote(server: &Run) -> Vec<usize> {
+    server
+        .stderr
+        .lines()
+        .filter_map(|line| {
+            let (before, _) = line.split_once(" bytes of the record, a part of it")?;
+            let (_, bytes) = before.rsplit_once("wrote ")?;
+            Some(bytes.parse().expect("the bytes are a number"))
+        })
+        .collect()
+}
+
+/// A read of a run's events moves no more of the record than its window:
+/// each call has the worker write the version, the window and the final
+/// event, whatever the record's length. So this record, read a result at
+/// a time, is moved once, and each line of it still stands in one entry.
+#[test]
+fn a_call_of_the_events_tool_over_a_record_of_many_times_one_result_s_bound_has_the_worker_write_no_more_than_its_window_and_two_lines()
+ {
+    let project = ScratchProject::new();
+    project.write_plan(&printing_plan(100_000));
+    let applied = project.lusid(&["--no-tui", "apply", MACHINE, "--yes"]);
+    assert_eq!(applied.code, Some(0), "{applied}");
+    let (run, lines) = only_record(&project);
+    let (_, record) = project.records().remove(0);
+    assert!(
+        record.len() > 32 * MAX_LIST_BYTES,
+        "the record is many times one result's bound: {} bytes",
+        record.len()
+    );
+    let line_bytes = |at: usize| record.split_inclusive('\n').nth(at).expect("a line").len();
+    let (version, final_event) = (line_bytes(0), line_bytes(lines.len() - 1));
+
+    let (results, server) = every_result_and_the_server(&project, &run, &["--log", "info", "mcp"]);
+
+    // What the worker of one call wrote is bounded by the window: no line
+    // of this run says how it ended but the final event.
+    let most = version + MAX_READ_BYTES + final_event;
+    let written = bytes_each_worker_wrote(&server);
+    assert_eq!(
+        written.len(),
+        results.len(),
+        "one worker for a call: {server}"
+    );
+    for (at, bytes) in written.iter().enumerate() {
+        assert!(*bytes <= most, "call {at}: the worker wrote {bytes} bytes");
+    }
+    // Read to its end, the record was moved once, with the version and
+    // the final event once more for each call: a list of this run's
+    // entries is never full, so each result ends where its window does.
+    let whole: usize = written.iter().sum();
+    assert!(
+        whole <= record.len() + results.len() * (version + final_event),
+        "{whole} bytes for a record of {}",
+        record.len()
+    );
+    assert!(results.len() > 8, "{} results", results.len());
+
+    // The events, none missing and none twice, a result that ends in the
+    // middle of the command's output among them, and each result says how
+    // the run ended.
+    assert_stand_for(&entries(&results), &lines);
+    let ended = &results.last().expect("a result")["ended"];
+    assert_eq!(ended["how"], "succeeded");
+    assert_eq!(ended["seq"], lines.len() - 1);
+    for result in &results {
+        assert_eq!(&result["ended"], ended, "from {}", result["next"]);
+    }
+    assert!(
+        results.windows(2).any(|pair| {
+            let last = pair[0]["events"]
+                .as_array()
+                .and_then(|entries| entries.last());
+            last.is_some_and(|entry| entry["event"] == "OperationOutput")
+                && pair[1]["events"][0]["event"] == "OperationOutput"
+        }),
+        "a result ended in the middle of the output"
     );
 }
 

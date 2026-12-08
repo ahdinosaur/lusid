@@ -1105,6 +1105,7 @@ It sets `readOnlyHint` to `false` and leaves `destructiveHint` unset, as `plan_t
 ```
 
 - **The cursor.** `from` is the [sequence number](#--json) of the first event to return, `0` for the run from its start. `next` is the cursor to ask from next: one past the last event the result holds. Asked from `0` and then from each `next`, the tool gives every event of the record, none missing and none twice.
+- **A call reads a part of the record.** It has the worker write a window of the record's lines from the cursor on, 96 KiB of them, and of every other line only those that say how the run ended, and the last. So a call moves no more of a long record than its window, and a record read to its end is not moved once for each result: see [A bounded result](#a-bounded-result).
 - **It never waits on the run.** For a run in flight the result holds what the record holds now, and a later call from `next` what the run wrote meanwhile, which may be nothing. [`runs <machine> <run>`](#runs-machine) follows a run to its end, and this tool does not. A call does wait while another call of the session has a worker going, as every call that starts one does.
 - **`ended`** is `null` while the record holds no final event: the run is in flight, or it did not end, and `runs_list` says which. Else it says how the run ended, whatever was cut from the list.
   - `seq` is the sequence number of the final event, the record's last, and `at` is when it was written.
@@ -1112,8 +1113,8 @@ It sets `readOnlyHint` to `false` and leaves `destructiveHint` unset, as `plan_t
   - `message` is a failed run's message, with where the error is before it: a plan error's file, line and column, or the key of the atom whose probe failed.
   - `ask` says which ask nobody answered, in a run that needs approval: `epoch`, an epoch's own, or `unknown`, [a change the preview could not know](#a-change-the-preview-could-not-know).
   - `differences` holds what a run held to a change set found other than was approved, for a run that is [not as approved](#--change-set-file) and for an `unknown` ask. Each has its `atom`, by its key, its `difference`, as the stream names it, `Change`, `NoChange`, `OtherChange`, `WasUnknown` or `Handlers`, and `predicted`, whether the approved answer was a prediction, which is `null` where the difference has no such mark. A `Handlers` difference has the `item` whose `on_change` the atom fires where no approval covers it: the change set does not hold it for that atom as it would fire, and no yes to an ask covered the atom's change.
-  - `owed` names each item whose `on_change` handlers the run leaves owed, by its path, in the order they came to be owed: each item a `HandlersOwed` entry names, less each a later `HandlersSettled` entry names. It is read from the whole record, whatever the cursor. The plain log's [`[left owed]` line](#output) names the same. A record with no final event has no `ended`: what a run that did not end leaves owed is read from those two entries, from the record's start.
-  - `told_to_stop` says what told the run to stop, `cancel` or `signal`, where its record says that something did. It is read from the whole record, whatever the cursor. Beside a `how` other than `aborted`, the word came too late: the run had nothing more to start, or it failed first.
+  - `owed` names each item whose `on_change` handlers the run leaves owed, by its path, in the order they came to be owed: each item a `HandlersOwed` entry names, less each a later `HandlersSettled` entry names. It is of the whole record, whatever the cursor. The plain log's [`[left owed]` line](#output) names the same. A record with no final event has no `ended`: what a run that did not end leaves owed is read from those two entries, from the record's start.
+  - `told_to_stop` says what told the run to stop, `cancel` or `signal`, where its record says that something did. It is of the whole record, whatever the cursor. Beside a `how` other than `aborted`, the word came too late: the run had nothing more to start, or it failed first.
   - A key is `null`, or an empty list, where it does not apply.
 - **The run has no more events** once `ended` is set and `cut` is `null`. A call from that result's `next` returns no event, and the same `ended`.
 - **An entry** holds its `seq`, `at`, when its line was written, and `event`, the event's name in [the stream](#--json), with what is worth reading of the event:
@@ -1147,11 +1148,11 @@ It sets `readOnlyHint` to `false` and leaves `destructiveHint` unset, as `plan_t
   - A count's key ends in `_total`, or says what it counts of them, as `atoms_changed`.
   - An operation is named under `operation` as the [plain log](#output) names it, `0.1`: its epoch of operations, then its place in it.
   - `shortened` says which text of the entry was cut: see [A bounded result](#a-bounded-result).
-- **No result holds what an operation printed.** A record holds an operation's output with the run's secrets redacted, and that redaction is not whole: [the secrets guide](../guides/secrets.md#where-plaintext-lives) says what it misses, as a secret printed encoded. A credential lusid does not manage is never redacted. So the tool returns none of the output. An `OperationOutput` entry stands for each chunk an operation printed from its `seq` through its `through`, and counts them: how many `chunks` and how many `bytes` on `stdout`, and on `stderr`. A result that opens in the middle of an operation's output counts from its cursor. `runs <machine> <run>` shows a person the output.
+- **No result holds what an operation printed.** A record holds an operation's output with the run's secrets redacted, and that redaction is not whole: [the secrets guide](../guides/secrets.md#where-plaintext-lives) says what it misses, as a secret printed encoded. A credential lusid does not manage is never redacted. So the tool returns none of the output. An `OperationOutput` entry stands for each chunk an operation printed from its `seq` through its `through`, and counts them: how many `chunks` and how many `bytes` on `stdout`, and on `stderr`. A result that opens in the middle of an operation's output counts from its cursor, and one that ends there counts as far as its last line: an output longer than a call's window is an entry in each of several results, and each of its chunks is counted in one. `runs <machine> <run>` shows a person the output.
   - The entry stands for the stream's two words of [what it left out of an output](#the-record-of-a-run) too, `OperationApplyOutputCut` and `OperationApplyOutputLeftOut`, which have no entry of their own. `cut` is `true` where the stream said, among the entry's lines, that it takes no more of that output until the operation ends. `left_out` is `null`, or how many `chunks` and `bytes` the stream said it left out. The `chunks` and `bytes` beside them count what the record holds.
 - **What a result may still hold of a secret** is what the rest of the stream holds: a file's diff, a command's text and an error's message. A message can hold what a command lusid itself ran wrote on its stderr, and the worker redacts it as it redacts an operation's output, before it is on the stream. So a message holds what that redaction misses, which [the secrets guide](../guides/secrets.md#where-plaintext-lives) lists. A record that an older lusid wrote is of an older version of the stream, and is refused by it. A file whose contents are a secret is shown by its length and its hash, as in `plan_preview`.
 
-The tool reads the record as [`runs <machine> <run> --json --from`](#runs-machine) passes it on, and refuses what that refuses. Each is a tool error:
+The tool reads a part of the record that [`runs <machine> <run> --json --from`](#runs-machine) passes on whole, and refuses what that refuses. Each is a tool error:
 
 - a `run` that is no run's name, before any machine is reached;
 - a run the machine keeps no record of, by its name;
@@ -1305,7 +1306,7 @@ A client that is handed the form and never answers gets no run either.
 ```
 
 - The tool does not wait for the run. The run is its worker's own, and goes on when the call, the session and the server have gone: see [A run goes on without lusid](#a-run-goes-on-without-lusid). A server that ends at its client's going prints that section's line for the run, and exits `0`.
-- Read the run with `run_events`, from `0` until its `ended` is set. A result holds none of what an operation printed.
+- Read the run with `run_events`, from `0` until its `ended` is set and its `cut` is `null`. A result holds none of what an operation printed.
 - Nobody watches the run. It stops before any change the change set does not hold, as `failed` with the kind `not-as-approved`, and `ended` lists each difference. An atom the preview called `Unknown` that turns out to change ends it as `needs-approval`. After either, preview again and apply that change set.
 - One apply runs on a machine at a time. A second is a tool error that names the run in flight.
 
@@ -1336,7 +1337,7 @@ What reaching the machine stages is what `apply <machine>` stages, by each way i
 ```
 
 - The tool does not wait for the run. The run is its worker's own, and goes on when the call, the session and the server have gone, as a run of `change_set_apply` does.
-- Read the run with `run_events`, with `dev` set to `true`, from `0` until its `ended` is set.
+- Read the run with `run_events`, with `dev` set to `true`, from `0` until its `ended` is set and its `cut` is `null`.
 - One apply runs in a VM at a time. A second is a tool error that names the run in flight.
 - What reaching the VM stages is what `apply <machine> --dev` stages, the plan's secrets among it, for the VM's own key.
 - A command the plan declares runs in the VM, with the VM's network and those secrets. What it reaches from there is the plan's own to answer for: lusid keeps the run in the VM, and not what the plan does there.
@@ -1399,7 +1400,7 @@ Each takes `machine` and `run`, and no `dev`. No argument picks a way in, and an
 
 - `told` is true where the cancel was written to the run, which was in flight then.
 - The tool does not wait for the run to end. `ended` is null where the run has not ended as the tool returns, and else says how it ended, as a row of `runs_list` says it. `in_flight` is whether the run is in flight still.
-- Read the run with `run_events` until its `ended` is set.
+- Read the run with `run_events` until its `ended` is set and its `cut` is `null`.
 - `owed` is `null` where the run has not ended, a run that did not end among them, as `run_events` gives no `ended` for one. Else it names each item whose `on_change` handlers the run leaves owed, by its path, as [`run_events`](#tools) does in its `ended`: the tool reads the run's record once more for it, since the listing reads no record's middle. It is at most 8 KiB, and `owed_cut` says what was cut, as `cut` does, and is `null` for all of it.
 - **A run that is over is told nothing.** `told` is false, `ended` says how the run ended, and nothing changes. `ended` is null there for a run that did not end, whose worker was killed.
 
@@ -1451,11 +1452,14 @@ The `digest` and the `counts` of `plan_preview` are no part of its list. They ar
 
 A row of `runs_list` whose `selection` is over 4 KiB holds no name of it: a name is whole or it is no name, so the list is left out whole, and the row's `shortened` holds `selection` and its length. So no row is over the bound by itself, a list that was cut holds a run, and its `next` is always a cursor that moves on.
 
-`run_events` is read from a cursor, so its bound holds three things more:
+`run_events` is read from a cursor, so its bound holds four things more:
 
-- The `events` and the `ended` beside them are at most 24 KiB together. A list that was cut says so in `cut`, where `total` counts the entries the record held from the cursor on, and `next` is where to ask for the rest.
+- The `events` and the `ended` beside them are at most 24 KiB together.
+- A call makes entries of no more of the record than a window of 96 KiB, 98,304 bytes, of its lines from the cursor, and of the first of those lines whatever its length. The worker reads the record through on its own machine, and writes that window and the few lines past it that say how the run ended. So the list ends where it is full, or where the window does, and it can end in the middle of an operation's output. Its `cut` is not the one above, since a read that stops there does not count the entries past it:
+  - `null`: the list goes to the record's end.
+  - `{ "returned": 15, "lines_left": 8986 }`: the list holds 15 entries, and the record holds 8,986 lines from `next` on, which is where to ask for the rest. A run in flight writes more.
 - No entry keeps the cursor from moving on. An entry over 8 KiB, 8,192 bytes, by itself is returned as a `TooLong` entry, which holds the event's name and the length its entry would have.
-- The `differences` and the `owed` of `ended` are at most 8 KiB together, the differences first. Each is cut at a whole item, and `differences_cut` or `owed_cut` then holds `returned` and `total`, as `cut` does, and is `null` for all of them. [`runs <machine> <run> --json`](#runs-machine) holds every one.
+- The `differences` and the `owed` of `ended` are at most 8 KiB together, the differences first. Each is cut at a whole item, and `differences_cut` or `owed_cut` then holds `returned` and `total`, as the `cut` of every other tool does, and is `null` for all of them. [`runs <machine> <run> --json`](#runs-machine) holds every one.
 
 A tool error is one text, and it is at most 4 KiB, 4,096 bytes, counted as the JSON string it makes. A longer one holds its first and its last part, the last being at most 1 KiB, with a line of its own between them that says what was left out there:
 

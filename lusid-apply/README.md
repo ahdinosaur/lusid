@@ -357,6 +357,13 @@ The worker keeps every run's stream on the machine it runs on: each line of the 
   - A record that does not read as a stream of this worker's version is listed by its name, with why under `unread`. No listing fails over one record.
   - `--show-run <run>` writes the record's lines as they were written. A run with no record is refused by its name, with exit code 5.
   - `--from <seq>`, with `--show-run`, starts at the line whose number is `<seq>`: the record's first line, the version, is written ahead of it, then that line and each after it. The lines are counted, and not read, since a line's number is its place in the record. `--from 0` and `--from 1` are the record from its start.
+  - `--within <bytes>`, with `--show-run`, writes a part of the record and no more, for a reader that takes a record a piece at a time, as an MCP tool does. A part is, in the record's order:
+    - the version, as every read writes it;
+    - a window: of the lines from the point, the first, whatever its length, and each after it for as long as the window's lines are no more than `<bytes>` together. The first is always written so that a reader from a point moves on;
+    - of every other line, before the point and past the window, each that how the run ended is folded from: `HandlersOwed`, `HandlersSettled`, `RunToldToStop` and the final event (`says_how_a_run_ended` in [`lusid-apply-stdio`](../apply-stdio));
+    - the record's last whole line, which says how far the record goes.
+    - So the lines of a part carry rising numbers, with lines missing between them, and its reader holds them to that alone (`StreamReader::of_a_part`). What is written is at most the window, the version, the last line and those lines, which are no more than the plan's handlers and a cancel write, whatever the record's length. Each line is read here, for its event's name, and one line is held at a time.
+    - It is refused beside `--follow`, with exit code 2: a part has an end, and a follow has none before its run's. It logs how many bytes it wrote, at `info`.
   - `--follow`, with `--show-run`, goes on once those lines are written: each line the run writes after them is written as it comes, whole, until the run is over. The run is over once the record's last line is the final event, or no worker holds the record. Whether a worker holds it is read before the lines are, so a record that is seen let go holds every line it will. The first such read is under the lock a run begins under, shared, as a listing's is.
     - A run that is over is followed as it is shown: the read returns at once.
     - A run that was killed is followed to its last whole line, and the read exits 0. Its reader finds no final event in what it was given, and knows the run did not end, since a follow returns only once the run is over.
@@ -384,6 +391,7 @@ lusid-apply --root <path> --plan <path.lusid> --system '<json>' [--params '{"k":
              [--answers]
 lusid-apply [--log info] --list-runs
 lusid-apply [--log info] --show-run <run> [--from <seq>] [--follow]
+lusid-apply [--log info] --show-run <run> [--from <seq>] --within <bytes>
 lusid-apply [--log info] --show-run <run> --follow --answers
 lusid-apply [--log info] --cancel-run <run>
 lusid-apply [--log info] --hold-staged <name>

@@ -14,8 +14,10 @@
 //! - **An epoch counted from 1**, as the plain log's line for the final
 //!   event counts one. The stream counts from 0.
 //!
-//! A read from a cursor is folded as its lines arrive, by [`Events`], so
-//! what a tool keeps of a record is bounded whatever the record's length.
+//! A read from a cursor is of a part of the record, within a bound, and is
+//! folded as its lines arrive, by [`Events`]. So what a call moves of a
+//! record, and what a tool keeps of it, is bounded whatever the record's
+//! length.
 
 use std::io;
 use std::pin::Pin;
@@ -814,39 +816,48 @@ pub(super) enum EventsError {
     Json(#[source] serde_json::Error),
 }
 
-/// The fold of one read of a run's record from a cursor: it is written the
-/// record's lines, as `lusid runs <machine> <run> --json --from` passes
-/// them on, and keeps of them what the events tool returns.
+/// The fold of one read of a run's record from a cursor: it is written a
+/// part of the record, as the worker's reading mode writes one within a
+/// bound ([`lusid_apply::Read::Show`], `within`), and keeps of it what the
+/// events tool returns.
 ///
-/// The read starts one line before the cursor, [`Events::point`]. That
-/// line is no entry: it says that the cursor is one the record has, and
-/// where it is the final event, that the run has ended with nothing after
-/// it. So a call from the cursor a run's last result gave says how the run
-/// ended, as that result did.
+/// A part holds a window of the record's lines, from the cursor on, and of
+/// every other line only what says how the run ended, and the record's
+/// last line. So what a call moves of a record is bounded by
+/// [`bound::MAX_READ_BYTES`] whatever the record's length, and a record
+/// read a result at a time is not moved once for each result. Where a
+/// list is full before its window ends, the next call moves the rest of
+/// that window again.
 ///
-/// What a run leaves owed is a fold of its whole record, and a line before
-/// the point may say it. So a read from a point past the record's first
-/// two lines that comes to the final event is made again, from the start
-/// ([`Events::read_again_whole`]), and keeps the same entries.
+/// - **The window** is each line from the cursor that comes with none
+///   missing before it. Each such line stands in one entry. The first
+///   line that comes after a gap is past the window, and so is every line
+///   after it.
+/// - **How the run ended** is folded from every line of the part, a line
+///   before the cursor and one past the window among them: the final
+///   event, what the run leaves owed and what told it to stop. So each
+///   result of a run that has ended says so, wherever its cursor is.
+/// - **The last line** says how far the record goes: whether the cursor is
+///   one the record has, and how many lines are left past the result.
 ///
-/// It keeps entries only until they are over the list's bound, and counts
-/// the rest, so what it holds is bounded whatever the record's length, but
-/// for the items owed so far: no more than the plan has items, for a record
-/// a worker wrote.
+/// It keeps entries only until they are over the list's bound, so what it
+/// holds is bounded whatever the record's length, but for the items owed
+/// so far: no more than the plan has items, for a record a worker wrote.
 #[derive(Debug)]
 pub(super) struct Events {
     run: RunName,
     from: u64,
 
-    /// Whether the read is of the whole record, from its start, and not
-    /// from the line before the cursor.
-    whole: bool,
+    /// The bound of the part the fold is written: the most bytes its
+    /// window's lines take together.
+    within: u64,
 
     /// The bytes of a line whose end has not been written yet.
     pending: Vec<u8>,
 
-    /// Whether the line before the cursor was read, or the cursor is 0.
-    at_a_cursor: bool,
+    /// The number the window's next line carries, and `None` once the
+    /// window is over: a line was missing, or the list is full.
+    window: Option<u64>,
 
     /// The first entries from the cursor, as many as may fit the bound.
     kept: Vec<Entry>,
@@ -854,18 +865,15 @@ pub(super) struct Events {
     /// How many bytes of JSON `kept` took, each entry as it was added.
     kept_bytes: usize,
 
-    /// Whether an entry was left out of `kept`, and so every one after it.
-    full: bool,
+    /// The operation whose output the last entry of `kept` counts, and
+    /// `None` where that entry is of another event.
+    open: Option<(usize, usize)>,
 
-    /// How many entries the record holds from the cursor on.
-    total: usize,
+    /// The number of the last line read: the record's last, once the part
+    /// is read.
+    last: Option<u64>,
 
-    /// The operation whose output the last entry counts, and whether that
-    /// entry is the last of `kept`. `None` where the last entry is of
-    /// another event.
-    open: Option<((usize, usize), bool)>,
-
-    /// The final event, where the read came to it: its sequence number,
+    /// The final event, where the part holds it: its sequence number,
     /// when it was written, and what it says.
     ended: Option<(u64, String, RunEnding)>,
 
@@ -885,14 +893,13 @@ impl Events {
         Self {
             run,
             from,
-            whole: false,
+            within: bound::MAX_READ_BYTES,
             pending: Vec::new(),
-            at_a_cursor: from == 0,
+            window: Some(from),
             kept: Vec::new(),
             kept_bytes: 0,
-            full: false,
-            total: 0,
             open: None,
+            last: None,
             ended: None,
             owed: Vec::new(),
             told: None,
@@ -900,15 +907,13 @@ impl Events {
         }
     }
 
-    /// A fold of the whole record of `run`, for a result from the cursor
-    /// `from`: where a read from the point came to the final event, and
-    /// the record may say before the point what the run owes.
-    pub(super) fn read_again_whole(&self) -> Option<Self> {
-        let past_the_start = self.point() > 1;
-        (self.ended.is_some() && past_the_start && !self.whole).then(|| Self {
-            whole: true,
-            ..Self::from_cursor(self.run.clone(), self.from)
-        })
+    /// A fold of the record of `run` for what the run leaves owed alone
+    /// ([`Events::left_owed`]): its part has a window of one line.
+    pub(super) fn of_what_is_owed(run: RunName) -> Self {
+        Self {
+            within: 0,
+            ..Self::from_cursor(run, 0)
+        }
     }
 
     /// The run whose record the fold reads.
@@ -916,18 +921,14 @@ impl Events {
         &self.run
     }
 
-    /// The point to read the record from: the line before the cursor, or
-    /// the record's start for a fold of the whole record. The version, line
-    /// 0, is read ahead of the point always.
-    pub(super) fn point(&self) -> u64 {
-        if self.whole {
-            0
-        } else {
-            self.from.saturating_sub(1)
-        }
+    /// The part of the record to write the fold: the point its window
+    /// starts at, which is the cursor, and the bound on the window's
+    /// lines. The version, line 0, is ahead of every part.
+    pub(super) fn part(&self) -> (u64, u64) {
+        (self.from, self.within)
     }
 
-    /// Take the next bytes of the record, and fold each line they end.
+    /// Take the next bytes of the part, and fold each line they end.
     fn take(&mut self, bytes: &[u8]) {
         self.pending.extend_from_slice(bytes);
         while let Some(newline) = self.pending.iter().position(|byte| *byte == b'\n') {
@@ -948,7 +949,7 @@ impl Events {
         }
     }
 
-    /// Fold one line of the record.
+    /// Fold one line of the part.
     fn fold(&mut self, Sequenced { seq, at, event }: Sequenced) {
         if let AppUpdate::RunEnded(ending) = &event {
             self.ended = Some((seq, time(at), ending.clone()));
@@ -957,37 +958,38 @@ impl Events {
         if let AppUpdate::RunToldToStop { by } = &event {
             self.told.get_or_insert(*by);
         }
-        if seq + 1 == self.from {
-            self.at_a_cursor = true;
-        }
+        self.last = Some(seq);
         if seq < self.from {
-            // The version, which every read opens with, the line before
-            // the cursor, or a line before it in a read from the start.
+            // A line before the cursor, which says how the run ended.
             return;
         }
+        if self.window != Some(seq) {
+            // A line was missing before this one, so it is past the
+            // window, and so is each line after it.
+            self.window = None;
+            return;
+        }
+        self.window = Some(seq + 1);
+
         let output = said_of_output(&event);
         if let Some((index, stream, said)) = output
-            && let Some((open, is_kept)) = self.open
-            && open == index
+            && self.open == Some(index)
+            && let Some(Entry {
+                event:
+                    EventEntry::OperationOutput {
+                        through,
+                        stdout,
+                        stderr,
+                        ..
+                    },
+                ..
+            }) = self.kept.last_mut()
         {
             // One more line of the operation the last entry counts.
-            if is_kept
-                && let Some(Entry {
-                    event:
-                        EventEntry::OperationOutput {
-                            through,
-                            stdout,
-                            stderr,
-                            ..
-                        },
-                    ..
-                }) = self.kept.last_mut()
-            {
-                *through = seq;
-                match stream {
-                    OutputStream::Stdout => stdout.take(said),
-                    OutputStream::Stderr => stderr.take(said),
-                }
+            *through = seq;
+            match stream {
+                OutputStream::Stdout => stdout.take(said),
+                OutputStream::Stderr => stderr.take(said),
             }
             return;
         }
@@ -1000,36 +1002,28 @@ impl Events {
             event,
             shortened,
         };
-        self.total += 1;
-        let mut is_kept = false;
-        if !self.full {
-            let bytes = match stub_where_too_long(&mut entry) {
-                Ok(bytes) => bytes,
-                Err(error) => {
-                    self.fault.get_or_insert(error);
-                    return;
-                }
-            };
-            // The comma before it, where it is not the first.
-            self.kept_bytes += bytes + usize::from(!self.kept.is_empty());
-            if self.kept_bytes + 2 > bound::MAX_LIST_BYTES {
-                self.full = true;
-            } else {
-                self.open = output.map(|(index, ..)| (index, true));
-                self.kept.push(entry);
-                is_kept = true;
+        let bytes = match stub_where_too_long(&mut entry) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                self.fault.get_or_insert(error);
+                return;
             }
+        };
+        // The comma before it, where it is not the first.
+        self.kept_bytes += bytes + usize::from(!self.kept.is_empty());
+        if self.kept_bytes + 2 > bound::MAX_LIST_BYTES {
+            // The list is full: the window is over at this line.
+            self.window = None;
+            return;
         }
-        if !is_kept {
-            self.open = output.map(|(index, ..)| (index, false));
-        }
+        self.open = output.map(|(index, ..)| index);
+        self.kept.push(entry);
     }
 
-    /// The items whose handlers the run leaves owed, where the fold read
-    /// the whole record, from 0: what a cancel tool returns of a run that
-    /// has ended.
+    /// The items whose handlers the run leaves owed: what a cancel tool
+    /// returns of a run that has ended. A part holds each line that says
+    /// so, whatever its window.
     pub(super) fn left_owed(mut self) -> Result<Vec<PlanPath>, EventsError> {
-        debug_assert_eq!(self.point(), 0, "a fold of the whole record");
         let last = std::mem::take(&mut self.pending);
         self.fold_line(&last);
         match self.fault {
@@ -1039,16 +1033,19 @@ impl Events {
     }
 
     /// What the events tool returns of the read: the entries from the
-    /// cursor that fit the bound with how the run ended beside them, the
-    /// cut, the cursor to ask from next, and how the run ended, where the
-    /// record holds its final event.
+    /// cursor that fit the bound with how the run ended beside them, what
+    /// the record holds past them, the cursor to ask from next, and how
+    /// the run ended, where the record holds its final event.
     pub(super) fn result(mut self) -> Result<Value, EventsError> {
         let last = std::mem::take(&mut self.pending);
         self.fold_line(&last);
         if let Some(fault) = self.fault {
             return Err(EventsError::Fault(fault));
         }
-        if !self.at_a_cursor {
+        // The cursor is one the record has where the record holds the
+        // line before it, which its last line says.
+        let holds_the_line_before = self.last.is_some_and(|last| last + 1 >= self.from);
+        if self.from > 0 && !holds_the_line_before {
             return Err(EventsError::NoSuchCursor {
                 run: self.run,
                 from: self.from,
@@ -1066,20 +1063,36 @@ impl Events {
         // The list and how the run ended are within the bound together.
         let budget = bound::MAX_LIST_BYTES.saturating_sub(ended.to_string().len());
         let (events, _) = bound::fit(&self.kept, budget).map_err(EventsError::Json)?;
-        debug_assert!(
-            self.total == 0 || !events.is_empty(),
-            "the list has room for one entry, so a cursor moves on"
-        );
-        let cut = (events.len() < self.total).then_some(Cut {
-            returned: events.len(),
-            total: self.total,
-        });
         let next = match events.len().checked_sub(1) {
             Some(last) => self.kept[last].last_seq() + 1,
             None => self.from,
         };
+        let lines_left = self.last.map_or(0, |last| (last + 1).saturating_sub(next));
+        debug_assert!(
+            lines_left == 0 || !events.is_empty(),
+            "the window holds its first line and the list has room for one entry, so a cursor \
+             moves on"
+        );
+        let cut = (lines_left > 0).then_some(More {
+            returned: events.len(),
+            lines_left,
+        });
         Ok(json!({ "events": events, "cut": cut, "next": next, "ended": ended }))
     }
+}
+
+/// What a result of the events tool says where the record holds lines
+/// past its entries. A read goes no further into a record than a result
+/// can hold, so it counts the lines that are left, and not their entries:
+/// an operation's output is many lines and one entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+struct More {
+    /// How many entries the list holds.
+    returned: usize,
+
+    /// How many lines the record holds from `next` on, as the read found
+    /// it. A run in flight writes more.
+    lines_left: u64,
 }
 
 /// How many bytes of JSON `entry` takes, once an entry that is over
@@ -1133,7 +1146,9 @@ impl AsyncWrite for Events {
 
 #[cfg(test)]
 mod tests {
-    use lusid_apply_stdio::{AbortedAt, AbortedBy, Ended as ListedEnded, RunError, RunStart};
+    use lusid_apply_stdio::{
+        AbortedAt, AbortedBy, Ended as ListedEnded, RunError, RunStart, says_how_a_run_ended,
+    };
 
     use super::*;
 
@@ -1166,33 +1181,188 @@ mod tests {
     }
 
     /// What the events tool returns from the cursor `from` over a record
-    /// of `events`, as its worker writes that record for the read: the
-    /// first line, then each line from the point on.
+    /// of `events`, as its worker writes the part of that record that the
+    /// read asks for.
     fn read(events: &[AppUpdate], from: u64) -> Result<Value, EventsError> {
         let mut fold = Events::from_cursor(run(), from);
-        write_record(&mut fold, events);
-        // As the tool does, where the read must be made again.
-        if let Some(mut whole) = fold.read_again_whole() {
-            write_record(&mut whole, events);
-            assert!(whole.read_again_whole().is_none(), "one read again at most");
-            fold = whole;
-        }
+        write_part(&mut fold, events);
         fold.result()
     }
 
-    /// Write the record of `events` to `fold`, as its worker writes it for
-    /// the read: the first line, then each line from the point on.
-    fn write_record(fold: &mut Events, events: &[AppUpdate]) {
-        let point = fold.point().max(1) as usize;
-        let written = lines(0, events.to_vec());
-        let first = written.first().into_iter();
-        let rest = written.iter().skip(point);
-        for line in first.chain(rest) {
+    /// The lines of `record` that a part of it holds, from the point
+    /// `from` within `within` bytes, as the worker's reading mode picks
+    /// them (`write_part` in `lusid-apply/src/read.rs`, which the tests of
+    /// the two binaries hold): the version, the window, each line that
+    /// says how the run ended, and the last line.
+    fn part_of(record: &[String], from: u64, within: u64) -> Vec<&String> {
+        let (mut window, mut closed) = (None, false);
+        let mut part = Vec::new();
+        for (number, line) in record.iter().enumerate() {
+            let length = line.len() as u64;
+            let in_the_window = number as u64 >= from.max(1) && !closed && {
+                let taken = window.map_or(length, |taken: u64| taken + length);
+                closed = window.is_some() && taken > within;
+                if !closed {
+                    window = Some(taken);
+                }
+                !closed
+            };
+            let is_last = number + 1 == record.len();
+            if number == 0 || in_the_window || is_last || says_how_a_run_ended(line.as_bytes()) {
+                part.push(line);
+            }
+        }
+        part
+    }
+
+    /// Write the part of the record of `events` that `fold` asks for to
+    /// it.
+    fn write_part(fold: &mut Events, events: &[AppUpdate]) {
+        let (from, within) = fold.part();
+        let record = lines(0, events.to_vec());
+        for line in part_of(&record, from, within) {
             // A line comes in parts as well as whole.
             let (head, tail) = line.as_bytes().split_at(line.len() / 2);
             fold.take(head);
             fold.take(tail);
         }
+    }
+
+    /// As [`read`], of a part whose window is `within` bytes, in place of
+    /// the tool's own bound.
+    fn read_within(events: &[AppUpdate], from: u64, within: u64) -> Value {
+        let mut fold = Events {
+            within,
+            ..Events::from_cursor(run(), from)
+        };
+        write_part(&mut fold, events);
+        fold.result().expect("a result")
+    }
+
+    /// A read goes no further into a record than its window, and each
+    /// result of it still says how the run ended, what the run leaves
+    /// owed and what told it to stop, with the lines that say so before
+    /// the cursor or past the window. A result that ends in the middle of
+    /// an operation's output is carried on by the next: every line stands
+    /// in one entry, and in no other.
+    #[test]
+    fn a_record_read_a_window_at_a_time_gives_every_line_in_one_entry_and_each_result_says_how_the_run_ended_and_how_many_lines_are_left()
+     {
+        let chunks = 40;
+        let mut events = vec![
+            AppUpdate::StreamVersion { version: 34 },
+            AppUpdate::HandlersOwed {
+                items: vec!["web/conf".parse().expect("a path")],
+            },
+            AppUpdate::OperationApplyStart { index: (0, 0) },
+        ];
+        events.extend((0..chunks).map(|at| AppUpdate::OperationApplyStdout {
+            index: (0, 0),
+            stdout: format!("line {at:03}\n").into_bytes(),
+        }));
+        events.extend([
+            AppUpdate::RunToldToStop { by: ToldBy::Cancel },
+            AppUpdate::OperationApplyComplete {
+                index: (0, 0),
+                error: None,
+            },
+            AppUpdate::RunEnded(RunEnding::Aborted {
+                resource_epoch: 0,
+                at: AbortedAt::Operation { index: (1, 0) },
+                by: AbortedBy::Cancel,
+            }),
+        ]);
+        let total = events.len() as u64;
+        // A window of some five chunks.
+        let within = 5 * lines(3, events[3..4].to_vec())[0].len() as u64;
+
+        let (mut from, mut results) = (0, Vec::new());
+        loop {
+            let result = read_within(&events, from, within);
+            let next = result["next"].as_u64().expect("a cursor");
+            assert!(
+                next > from || next == total,
+                "the cursor moves on: {result}"
+            );
+            let left = total - next;
+            if left == 0 {
+                assert_eq!(result["cut"], Value::Null, "{result}");
+            } else {
+                assert_eq!(result["cut"]["lines_left"], left, "{result}");
+            }
+            let ended = &result["ended"];
+            assert_eq!(ended["seq"], total - 1, "from {from}");
+            assert_eq!(ended["how"], "aborted", "from {from}");
+            assert_eq!(ended["owed"], json!(["web/conf"]), "from {from}");
+            assert_eq!(ended["told_to_stop"], "cancel", "from {from}");
+            from = next;
+            results.push(result);
+            if left == 0 {
+                break;
+            }
+        }
+
+        assert!(results.len() > 6, "{} results", results.len());
+        // Each line once, in order, and each chunk counted once.
+        let (mut at, mut counted) = (0, 0);
+        for entry in results
+            .iter()
+            .flat_map(|result| result["events"].as_array().expect("an array"))
+        {
+            assert_eq!(entry["seq"], at, "{entry}");
+            at = entry["through"].as_u64().unwrap_or(at) + 1;
+            if entry["event"] == "OperationOutput" {
+                assert_eq!(entry["operation"], "0.0");
+                counted += entry["stdout"]["chunks"].as_u64().expect("a count");
+            }
+        }
+        assert_eq!(at, total);
+        assert_eq!(counted, chunks);
+        // A result's last entry is of the output, and so is the next
+        // one's first: the output is carried on.
+        let last_of = |result: &Value| {
+            result["events"]
+                .as_array()
+                .expect("an array")
+                .last()
+                .cloned()
+        };
+        assert!(
+            results.windows(2).any(|pair| {
+                last_of(&pair[0]).is_some_and(|entry| entry["event"] == "OperationOutput")
+                    && pair[1]["events"][0]["event"] == "OperationOutput"
+            }),
+            "a result ended in the middle of the output"
+        );
+    }
+
+    /// What a cancel tool reads of a run that has ended: the items owed,
+    /// from a part of one line's window.
+    #[test]
+    fn what_a_run_leaves_owed_is_folded_from_a_part_of_one_line_s_window() {
+        let mut events = two_operations();
+        events.insert(
+            2,
+            AppUpdate::HandlersOwed {
+                items: vec![
+                    "web/conf".parse().expect("a path"),
+                    "db".parse().expect("a path"),
+                ],
+            },
+        );
+        events.insert(
+            7,
+            AppUpdate::HandlersSettled {
+                items: vec!["db".parse().expect("a path")],
+            },
+        );
+        let mut fold = Events::of_what_is_owed(run());
+        assert_eq!(fold.part(), (0, 0));
+
+        write_part(&mut fold, &events);
+
+        let owed = fold.left_owed().expect("the items owed");
+        assert_eq!(owed, ["web/conf".parse::<PlanPath>().expect("a path")]);
     }
 
     fn failed(kind: RunErrorKind, message: &str) -> AppUpdate {
@@ -1880,9 +2050,11 @@ mod tests {
             assert_eq!(result["ended"]["how"], "failed", "whatever was cut");
             let left = total - seqs.len();
             if entries.len() < left {
+                // Each line is an entry here, so the lines left are the
+                // entries left.
                 assert_eq!(
                     result["cut"],
-                    json!({ "returned": entries.len(), "total": left })
+                    json!({ "returned": entries.len(), "lines_left": left - entries.len() })
                 );
                 // The entries are of one length, so one more is as long as
                 // the last, with its comma.

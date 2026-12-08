@@ -65,7 +65,7 @@ use std::{
 use clap::{Args, Parser, Subcommand};
 use comfy_table::Table;
 use lusid_apply::Read;
-use lusid_apply_stdio::{AppUpdate, ChangeSet, ListedRun, RunEnding, RunName, Runs};
+use lusid_apply_stdio::{AppUpdate, ChangeSet, ListedRun, RunEnding, RunName, Runs, StreamReader};
 use lusid_cmd::CommandError;
 use lusid_ctx::{Context, ContextError};
 use lusid_machine::Remote;
@@ -903,12 +903,13 @@ enum Renderer<'events, Out> {
     Json(Out),
 
     /// Pass the lines of a run's record on to `out`, as `Json` does a live
-    /// stream, from the line that carries the number `from`, with the
-    /// version ahead of it. A record with no final event is no failed
+    /// stream, each read by `reader` first: a reader from the point the
+    /// worker writes the record from, with the version ahead of it, or one
+    /// of a part of the record. A record with no final event is no failed
     /// read, and how the run ended is handed back as `PlainOfRecord` does.
     JsonOfRecord {
         out: Out,
-        from: u64,
+        reader: StreamReader,
         ended: &'events mut Option<RunEnding>,
     },
 
@@ -960,7 +961,11 @@ impl Renderer<'static, tokio::io::Stdout> {
         screen: &'events mut Screen,
     ) -> Renderer<'events, tokio::io::Stdout> {
         match self {
-            Renderer::Json(out) => Renderer::JsonOfRecord { out, from, ended },
+            Renderer::Json(out) => Renderer::JsonOfRecord {
+                out,
+                reader: StreamReader::from_point(from),
+                ended,
+            },
             Renderer::Tui(_) => Renderer::Tui(Some(screen)),
             Renderer::Plain => Renderer::PlainOfRecord(ended),
             already @ (Renderer::PlainOfRecord(_)
@@ -1426,6 +1431,7 @@ async fn cmd_runs(
             let mode = Mode::Runs(Read::Show {
                 run: run.clone(),
                 from,
+                within: None,
                 follow: true,
                 answers: renderer.answers(),
             });
@@ -2202,9 +2208,9 @@ where
         Renderer::Json(out) => {
             pass_through(stdin, stdout, stderr, wait, out, tokio::io::stderr()).await
         }
-        Renderer::JsonOfRecord { out, from, ended } => {
+        Renderer::JsonOfRecord { out, reader, ended } => {
             let err = tokio::io::stderr();
-            pass_record_through(stdin, stdout, stderr, wait, out, err, from, ended).await
+            pass_record_through(stdin, stdout, stderr, wait, out, err, reader, ended).await
         }
         Renderer::Events(events) => {
             collect(stdin, stdout, stderr, wait, events, tokio::io::stderr()).await
@@ -5631,12 +5637,14 @@ setup: (params, system) =>
 
     /// The reads of a machine's records, each with the worker's arguments
     /// for it after the log level: the listing, one run's record, that run
-    /// followed, followed from a point, and followed by a front end that
-    /// answers its asks, and a cancel of that run.
-    fn reads() -> [(Read, String); 6] {
+    /// followed, followed from a point, followed by a front end that
+    /// answers its asks, and a part of it from a point, and a cancel of
+    /// that run.
+    fn reads() -> [(Read, String); 7] {
         let show = |from, follow, answers| Read::Show {
             run: run_name(),
             from,
+            within: None,
             follow,
             answers,
         };
@@ -5647,6 +5655,16 @@ setup: (params, system) =>
             (show(0, true, false), format!("{shown} --follow")),
             (show(7, true, false), format!("{shown} --follow --from 7")),
             (show(0, true, true), format!("{shown} --follow --answers")),
+            (
+                Read::Show {
+                    run: run_name(),
+                    from: 7,
+                    within: Some(65536),
+                    follow: false,
+                    answers: false,
+                },
+                format!("{shown} --from 7 --within 65536"),
+            ),
             (
                 Read::Cancel { run: run_name() },
                 format!("--cancel-run {}", run_name()),
@@ -5776,7 +5794,7 @@ setup: (params, system) =>
         let mut ended = None;
         let renderer = Renderer::JsonOfRecord {
             out: &mut written,
-            from: 3,
+            reader: StreamReader::from_point(3),
             ended: &mut ended,
         };
         tokio::time::timeout(STAND_IN_BUDGET, run_worker(way, label, renderer, None))
@@ -5799,6 +5817,7 @@ setup: (params, system) =>
             mode: Mode::Runs(Read::Show {
                 run: run_name(),
                 from: 3,
+                within: None,
                 follow: true,
                 answers: false,
             }),
@@ -6012,6 +6031,7 @@ setup: (params, system) =>
             mode: Mode::Runs(Read::Show {
                 run: run_name(),
                 from: 3,
+                within: None,
                 follow: true,
                 answers: false,
             }),
@@ -6023,7 +6043,7 @@ setup: (params, system) =>
         let mut shown = None;
         let renderer = Renderer::JsonOfRecord {
             out: &mut written,
-            from: 3,
+            reader: StreamReader::from_point(3),
             ended: &mut shown,
         };
         // Joined by hand, as the tests of `left_or` are: `follow_or_leave`
@@ -6348,7 +6368,7 @@ setup: (params, system) =>
             Renderer::PlainOfRecord(&mut ended),
             Renderer::JsonOfRecord {
                 out: tokio::io::sink(),
-                from: 0,
+                reader: StreamReader::from_point(0),
                 ended: &mut None,
             },
             Renderer::Events(&mut events),
