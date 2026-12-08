@@ -13,7 +13,8 @@
 //! run that asks is answered by a front end that attached to it as one that
 //! answers, and needs approval where none is there, and a run that is
 //! canceled, by its name or by a signal to its process, starts nothing
-//! more and ends as aborted, with its final event, and the record of a run
+//! more and ends as aborted, with its final event, and its stream says
+//! that it was told to stop as it is told, and the record of a run
 //! that stops between a change and the handler it fires says that the
 //! handler is owed, whatever stopped the run.
 
@@ -1186,6 +1187,14 @@ fn a_run_held_between_two_operations_of_an_epoch_and_canceled_by_its_name_ends_a
         "by": "Cancel",
     } } });
     assert_eq!(events.last(), Some(&aborted), "{record}");
+    // A held run writes no line, so the stream says that the run was told
+    // once the hold lets go, before the ending.
+    let told = &events[place_of(&events, TOLD_TO_STOP)];
+    assert_eq!(
+        told,
+        &json!({ TOLD_TO_STOP: { "by": "Cancel" } }),
+        "{record}"
+    );
     assert_eq!(indices(&events, "OperationApplyStart"), [json!([0, 0])]);
     assert_eq!(indices(&events, AFTER_AN_OPERATION), [json!([0, 0])]);
     assert!(
@@ -1251,52 +1260,202 @@ fn a_run_canceled_while_an_operation_is_out_lets_it_run_to_its_end_and_starts_no
     assert!(!failed, "{stdout}");
 }
 
+/// The event that says a run was told to stop.
+const TOLD_TO_STOP: &str = "RunToldToStop";
+
+/// Wait until the run of `worker` has written its first event named
+/// `event` on its stdout, with no wait on a clock, and return that event.
+/// Panics where the worker's stdout ends before it.
+fn written_by(worker: &Worker, event: &'static str) -> Value {
+    let stream = BufReader::new(worker.stdout());
+    within_budget("a run to write an event", move || {
+        let mut stream = stream;
+        loop {
+            let mut line = String::new();
+            let read = stream.read_line(&mut line).expect("read the run's stdout");
+            assert_ne!(read, 0, "the run's stdout ended before it wrote {event}");
+            if let Some(written) = events_of(&line)[0].get(event) {
+                return written.clone();
+            }
+        }
+    })
+}
+
+/// Where the first event named `name` stands among `events`.
+fn place_of(events: &[Value], name: &str) -> usize {
+    events
+        .iter()
+        .position(|event| event.get(name).is_some())
+        .unwrap_or_else(|| panic!("no {name} among {events:?}"))
+}
+
+/// The stream says that the run was told to stop as the cancel is read,
+/// and not once the run next looks: the test reads the event while the
+/// handler's command still waits at the FIFO the test holds.
 #[test]
-fn sigterm_to_the_process_of_a_held_run_ends_it_as_aborted_with_a_final_event_in_its_record() {
+fn a_run_canceled_while_an_operation_is_out_writes_that_it_was_told_to_stop_before_that_operation_s_end_and_ends_as_aborted()
+ {
     let scratch = Scratch::new();
     let gate = Gate::new(scratch.dir.path());
-    let plan = three_operations_plan(&scratch.target(), "true");
-
-    let mut worker = start_worker(
-        scratch.dir.path(),
-        &plan,
-        &["--yes"],
-        &[gate.hold_at(AFTER_AN_OPERATION)],
+    let waits = format!(
+        "cat {} > /dev/null",
+        scratch.dir.path().join("gate").display()
     );
-    let held = gate.held(&worker);
+    let plan = three_operations_plan(&scratch.target(), &waits);
+
+    let worker = start_worker(scratch.dir.path(), &plan, &["--yes"], &[]);
+    let out = gate.held(&worker);
+
+    cancel(&scratch, &only_run(&scratch));
+    let told = written_by(&worker, TOLD_TO_STOP);
+    assert_eq!(told, json!({ "by": "Cancel" }));
+    assert_eq!(
+        scratch.target_holds(),
+        ["made"],
+        "the operation is still out"
+    );
+
+    drop(out);
+    let (code, stdout, stderr) = wait_for(worker);
+
+    assert_eq!(code, Some(130), "{stdout}\n{stderr}");
+    let (_, record) = records(scratch.dir.path()).remove(0);
+    assert_eq!(record, stdout, "the record's lines are stdout's");
+    let events = events_of(&record);
+    assert_eq!(indices(&events, AFTER_AN_OPERATION).len(), 2, "{record}");
+    let ends: Vec<usize> = events
+        .iter()
+        .enumerate()
+        .filter(|(_, event)| event.get(AFTER_AN_OPERATION).is_some())
+        .map(|(place, _)| place)
+        .collect();
+    let told_at = place_of(&events, TOLD_TO_STOP);
+    assert!(
+        ends[0] < told_at && told_at < ends[1],
+        "told while the second operation was out: {record}"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e.get(TOLD_TO_STOP).is_some())
+            .count(),
+        1,
+        "written once: {record}"
+    );
+    let aborted = json!({ "RunEnded": { "Aborted": {
+        "resource_epoch": 0,
+        "at": { "Operation": { "index": [1, 1] } },
+        "by": "Cancel",
+    } } });
+    assert_eq!(events.last(), Some(&aborted), "{record}");
+}
+
+/// A plan of one epoch with two operations: the file `made` under
+/// `target`, whose change fires one handler, the run's last operation,
+/// which runs `last`.
+fn last_operation_plan(target: &Path, last: &str) -> String {
+    let target = target.display();
+    format!(
+        r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/file"
+    id: "made"
+    params:
+      state: "present"
+      path: "{target}/made"
+    on_change:
+      - module: "@operation/command"
+        params:
+          command: "{last} && touch {target}/one"
+"#
+    )
+}
+
+/// The cancel came too late: the run had nothing more to start, so it
+/// ends as it would have. Its record says that it was told all the same,
+/// which is how whoever sent the cancel reads that it changed nothing.
+#[test]
+fn a_run_canceled_while_its_last_operation_is_out_ends_as_succeeded_and_its_record_holds_that_it_was_told_to_stop()
+ {
+    let scratch = Scratch::new();
+    let gate = Gate::new(scratch.dir.path());
+    let waits = format!(
+        "cat {} > /dev/null",
+        scratch.dir.path().join("gate").display()
+    );
+    let plan = last_operation_plan(&scratch.target(), &waits);
+
+    let worker = start_worker(scratch.dir.path(), &plan, &["--yes"], &[]);
+    let out = gate.held(&worker);
+
+    cancel(&scratch, &only_run(&scratch));
+    assert_eq!(written_by(&worker, TOLD_TO_STOP), json!({ "by": "Cancel" }));
+    drop(out);
+    let (code, stdout, stderr) = wait_for(worker);
+
+    assert_eq!(code, Some(0), "{stdout}\n{stderr}");
+    assert_eq!(scratch.target_holds(), ["made", "one"], "{stderr}");
+    let (_, record) = records(scratch.dir.path()).remove(0);
+    let events = events_of(&record);
+    let succeeded = json!({ "RunEnded": { "Succeeded": { "had_changes": true } } });
+    assert_eq!(events.last(), Some(&succeeded), "{record}");
+    let told_at = place_of(&events, TOLD_TO_STOP);
+    assert_eq!(events[told_at], json!({ TOLD_TO_STOP: { "by": "Cancel" } }));
+    // The fold says so of a run that has ended too.
+    let view = record
+        .lines()
+        .map(|line| serde_json::from_str::<Sequenced>(line).expect("a line of the record"))
+        .try_fold(AppView::default(), |view, line| view.update(line.event))
+        .expect("the record folds");
+    assert_eq!(view.told_to_stop, Some(lusid_apply_stdio::ToldBy::Cancel));
+}
+
+/// The run is held by an operation that is out, whose command waits at a
+/// FIFO the test holds. The stream says that the signal was taken, which
+/// is what the test waits on: no clock says when a signal has been taken,
+/// and the worker's log is no seam.
+#[test]
+fn sigterm_to_the_process_of_a_run_held_at_an_operation_writes_that_it_was_told_to_stop_and_ends_it_as_aborted_with_a_final_event_in_its_record()
+ {
+    let scratch = Scratch::new();
+    let gate = Gate::new(scratch.dir.path());
+    let waits = format!(
+        "cat {} > /dev/null",
+        scratch.dir.path().join("gate").display()
+    );
+    let plan = three_operations_plan(&scratch.target(), &waits);
+
+    let mut worker = start_worker(scratch.dir.path(), &plan, &["--yes"], &[]);
+    let out = gate.held(&worker);
 
     let pid = Pid::from_raw(worker.id().try_into().expect("a process id"));
     kill(pid, Signal::SIGTERM).expect("signal the worker");
-    // The worker says in its log that it took the signal, which is what
-    // the test waits on: no clock says when a signal has been taken.
-    let log = BufReader::new(worker.stderr());
-    let logged = within_budget("the worker to take the signal", move || {
-        let mut log = log;
-        let mut logged = String::new();
-        loop {
-            let read = log.read_line(&mut logged).expect("read the worker's log");
-            assert_ne!(read, 0, "the worker ended before it took the signal");
-            if logged.contains("a signal told the worker to stop") {
-                return logged;
-            }
-        }
-    });
-    assert!(logged.contains("SIGTERM"), "{logged}");
-    // The signal ended nothing by itself: the run is still held.
+    assert_eq!(written_by(&worker, TOLD_TO_STOP), json!({ "by": "Signal" }));
+    // The signal ended nothing by itself: the operation is still out.
     assert_eq!(worker.try_wait().expect("look at the worker"), None);
+    assert_eq!(scratch.target_holds(), ["made"]);
 
-    drop(held);
+    drop(out);
     let (code, stdout, _) = wait_for(worker);
 
     assert_eq!(code, Some(130), "{stdout}");
-    assert_eq!(scratch.target_holds(), ["made"], "no handler ran");
+    assert_eq!(
+        scratch.target_holds(),
+        ["made", "one"],
+        "the operation that was out ran to its end, and none after it"
+    );
     let (_, record) = records(scratch.dir.path()).remove(0);
+    let events = events_of(&record);
     let aborted = json!({ "RunEnded": { "Aborted": {
         "resource_epoch": 0,
-        "at": { "Operation": { "index": [1, 0] } },
+        "at": { "Operation": { "index": [1, 1] } },
         "by": "Signal",
     } } });
-    assert_eq!(events_of(&record).pop(), Some(aborted), "{record}");
+    assert_eq!(events.last(), Some(&aborted), "{record}");
+    let told_at = place_of(&events, TOLD_TO_STOP);
+    assert_eq!(events[told_at], json!({ TOLD_TO_STOP: { "by": "Signal" } }));
 }
 
 /// A cancel of a run that has ended, and of one that was killed, is
@@ -1360,7 +1519,8 @@ fn a_cancel_of_a_run_that_has_ended_is_refused_by_the_run_s_name_and_changes_not
 /// A cancel is the way out of an ask that waits for good: the starter is
 /// there, its stdin open, and says nothing. The run takes the cancel at
 /// the ask, and ends as aborted there, with nothing of the epoch applied.
-/// A signal to the worker ends the wait the same way.
+/// A signal to the worker ends the wait the same way. Each is said on the
+/// stream ahead of the final event.
 #[test]
 fn a_cancel_and_a_signal_each_end_a_run_that_stands_at_an_ask_its_front_end_never_answers() {
     for by in ["Cancel", "Signal"] {
@@ -1401,7 +1561,18 @@ fn a_cancel_and_a_signal_each_end_a_run_that_stands_at_an_ask_its_front_end_neve
         assert_eq!(status.code(), Some(130), "{by}: {read}");
         let aborted =
             json!({ "RunEnded": { "Aborted": { "resource_epoch": 0, "at": "Ask", "by": by } } });
-        assert_eq!(events_of(&read).pop(), Some(aborted), "{read}");
+        let mut events = events_of(&read);
+        assert_eq!(events.pop(), Some(aborted), "{read}");
+        // The run ends at once, and its stream says all the same that it
+        // was told, between the ask and the final event.
+        let told = json!({ TOLD_TO_STOP: { "by": by } });
+        assert_eq!(events.pop(), Some(told), "{read}");
+        assert!(
+            events
+                .pop()
+                .is_some_and(|ask| ask.get(AT_THE_ASK).is_some()),
+            "{read}"
+        );
         assert!(scratch.target_holds().is_empty(), "nothing was made");
     }
 }

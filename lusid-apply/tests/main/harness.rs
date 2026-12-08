@@ -936,14 +936,6 @@ impl Worker {
         }
     }
 
-    /// What the process writes to its stderr, from its start.
-    pub(crate) fn stderr(&self) -> Reading {
-        Reading {
-            written: self.stderr.clone(),
-            at: 0,
-        }
-    }
-
     /// Stop reading the process's stdout and its stderr, as a watcher that
     /// goes does: this returns once both pipes are closed at this end, so
     /// nobody reads what the process writes from here on.

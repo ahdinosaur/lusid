@@ -123,7 +123,7 @@ pub use unapproved::{Difference, Unapproved};
 /// renamed, removed or given another meaning, or a kind of a failed run's
 /// error added. A [`StreamReader`] refuses an event it does not know, and
 /// so a kind of error it does not know, and skips a field it does not know.
-pub const STREAM_VERSION: u32 = 31;
+pub const STREAM_VERSION: u32 = 32;
 
 /// One line of the stream: an event, its place in the run's stream, and
 /// when it was written.
@@ -500,6 +500,23 @@ pub enum AppUpdate {
     /// A preview that fails sends none.
     ChangeSet(ChangeSet),
 
+    /// The run was told to stop, by a cancel or by a signal: `by` says
+    /// which. Written once, for the first of them, as the run takes it,
+    /// wherever the run stands: while probes or an operation are out, at
+    /// an ask, or between two things it does. So it stands before the end
+    /// of what the run had out then.
+    ///
+    /// It says nothing of how the run ends. A run that was told to stop
+    /// ends as [`RunEnding::Aborted`] where it had something more to
+    /// start once what it had out ended well. Any other ends as it would
+    /// have, succeeded or failed: the cancel came too late, and this
+    /// event is what says that it came. So it may be the
+    /// last line before the final event, after a preview's
+    /// [`AppUpdate::ChangeSet`].
+    RunToldToStop {
+        by: ToldBy,
+    },
+
     /// The final event: the last line of every run's stream, written once,
     /// which says how the run ended. A run that only parses ends with it
     /// too. A stream that ends with no final event is a run whose worker
@@ -871,6 +888,28 @@ pub enum AbortedBy {
 
     /// A signal to the run's own process, `SIGTERM` or `SIGINT`.
     Signal,
+}
+
+/// What told a run to stop, in [`AppUpdate::RunToldToStop`]: the two of
+/// [`AbortedBy`] that reach a run wherever it stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ToldBy {
+    /// A cancel that named the run: a [`CancelRun`] on its road.
+    Cancel,
+
+    /// A signal to the run's own process, `SIGTERM` or `SIGINT`.
+    Signal,
+}
+
+impl ToldBy {
+    /// What told the run to stop, in the words a reader puts after "told
+    /// to stop by ".
+    pub fn words(self) -> &'static str {
+        match self {
+            ToldBy::Cancel => "a cancel",
+            ToldBy::Signal => "a signal to its worker",
+        }
+    }
 }
 
 impl AbortedAt {
@@ -1434,6 +1473,11 @@ pub struct AppView {
     /// final event is folded, so for a stream that a killed worker left
     /// with none.
     pub owed: Vec<PlanPath>,
+    /// What told the run to stop: `Some` once
+    /// [`AppUpdate::RunToldToStop`] is folded. A run that was told and has
+    /// not ended is stopping: it starts nothing more once what it has out
+    /// has ended. It stays `Some` however the run then ends.
+    pub told_to_stop: Option<ToldBy>,
     /// How the run ended, with the error of a failed run: `Some` once
     /// [`AppUpdate::RunEnded`] is folded. The view cannot see its stream
     /// end, so `None` is a run still going or one that ended with no final
@@ -1767,6 +1811,11 @@ impl AppView {
                     })?;
                 }
                 self.change_set = Some(change_set);
+            }
+
+            // The first word counts: the worker writes one.
+            RunToldToStop { by } => {
+                self.told_to_stop.get_or_insert(by);
             }
 
             RunEnded(ending) => {
@@ -3009,6 +3058,46 @@ mod tests {
             }))
             .unwrap();
         assert_eq!(v.progress(), PipelineProgress::Done);
+    }
+
+    #[test]
+    fn a_view_fed_the_event_says_the_run_was_told_to_stop_and_keeps_what_told_it_first_however_the_run_ends()
+     {
+        let v = AppView::default();
+        assert_eq!(v.told_to_stop, None, "nothing told the run to stop");
+
+        let v = v
+            .update(AppUpdate::RunToldToStop { by: ToldBy::Cancel })
+            .unwrap();
+        assert_eq!(v.told_to_stop, Some(ToldBy::Cancel));
+        assert_eq!(v.ending, None, "the event ends nothing");
+
+        // A run that was told too late ends as it would have, and the
+        // view still says that it was told.
+        let v = v
+            .update(AppUpdate::RunToldToStop { by: ToldBy::Signal })
+            .unwrap()
+            .update(AppUpdate::RunEnded(RunEnding::Succeeded {
+                had_changes: false,
+            }))
+            .unwrap();
+        assert_eq!(v.told_to_stop, Some(ToldBy::Cancel));
+    }
+
+    #[test]
+    fn the_event_that_a_run_was_told_to_stop_reads_back_from_its_line_on_the_wire() {
+        let cases = [
+            (ToldBy::Cancel, r#"{"RunToldToStop":{"by":"Cancel"}}"#),
+            (ToldBy::Signal, r#"{"RunToldToStop":{"by":"Signal"}}"#),
+        ];
+        for (by, line) in cases {
+            let written = serde_json::to_string(&AppUpdate::RunToldToStop { by }).unwrap();
+            assert_eq!(written, line);
+            match serde_json::from_str::<AppUpdate>(line).unwrap() {
+                AppUpdate::RunToldToStop { by: read } => assert_eq!(read, by),
+                other => panic!("expected RunToldToStop, got {other:?}"),
+            }
+        }
     }
 
     #[test]

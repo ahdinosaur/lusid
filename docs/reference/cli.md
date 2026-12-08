@@ -437,12 +437,14 @@ On a terminal, with neither `--no-tui` nor `--json`, `runs <machine> <run>` draw
 - **`x` cancels the run, once it has asked.** The key is offered while the run is in flight. Pressing it sends nothing: the footer asks `Tell this run to stop?`, and the pane above the pages says what a cancel leaves behind. Enter or `y` there sends the cancel `--cancel` sends, and Esc sends none. `q` at that ask leaves and sends none.
   - What the pane says: what the run has out runs to its end, it starts nothing more, and it ends as aborted. What it changed stays changed. A handler that a change already made would have fired may be left unfired, which no later apply mends.
   - While the cancel is on its way the footer reads `sending the cancel`, and once it is written `told to stop, and stops once what it has out has ended`. The key is offered no more: [a second cancel would change nothing](#canceling-a-run). The screen follows the run to its final event.
+  - Once the run has taken the cancel, the header reads `stopping: told to stop by a cancel`, until the run ends.
   - A cancel that could not be sent says why in that pane, as for a run that ended meanwhile, and the key is offered again.
   - A yes is kept by a screen that is left before the cancel is written: lusid gives the terminal back and waits for it, unless a signal ends lusid first. Where it then fails, lusid says so on stderr.
 - **A run that did not end** reads `run did not end: its record holds no final event` in the header, and lusid exits `1` as with the plain log.
 - **A run that leaves a handler owed** has a pane `left owed` below the one of a stop, once the run is over: it ended, or it did not end. The pane names each item whose `on_change` the run leaves owed, by its path, as the plain log's `[left owed]` line does, and a screen too short for them all counts the rest. The screen of a live run that ended so has it too.
 - **A run the machine keeps no record of** leaves no screen up: the refusal is printed as with no terminal.
-- `runs <machine> <run> --cancel` tells the run to stop before the screen is drawn. Its line that the run was told is on stderr, so it shows once the screen is left, and the screen still offers `x`.
+- **A run that was told to stop by anyone** says so on every screen of it, since the run's record does: the header reads `stopping: told to stop by a cancel`, or `by a signal to its worker`, the footer reads `told to stop, and stops once what it has out has ended`, and `x` is offered no more. An ask to cancel that stands then goes.
+- `runs <machine> <run> --cancel` tells the run to stop before the screen is drawn. Its line that the run was told is on stderr, so it shows once the screen is left.
 
 ### Canceling a run
 
@@ -459,7 +461,8 @@ run aborted at epoch 2, before its operation 3.1: it was canceled
 - **It ends as aborted**, and the command exits `130`. The final event says where the run stood and what stopped it: before an epoch's probes, at its ask, or before one of its operations, which the final event's line names by its place in the stream. Every operation the record says started has its end there too.
 - **What it changed stays changed.** Epochs applied before it stay applied, and so do the operations of the epoch that ran. Applying again carries on from there.
 - **A handler it never fired is named as owed.** Where the run stopped between a change and the `on_change` that change fires, the plain log's last line of the run says so, the TUI has a pane for it, `run_events` names it in its `ended` and the cancel tools in their `owed`, and [the record](#the-record-of-a-run) holds it. No later apply fires that handler.
-- **A run that ends first ends as it would have.** A cancel that comes after the run's last operation has started changes nothing, and the command shows that ending and exits by it.
+- **The run says that it was told, as it is told.** Its record holds one event for it, `RunToldToStop`, written while what the run has out still runs. The plain log has a `[told to stop]` line for it, the TUI's header reads `stopping`, and `run_events` has an entry.
+- **A run that ends first ends as it would have.** A cancel that comes after the run's last operation has started changes nothing, and the command shows that ending and exits by it. The `[told to stop]` line above another ending than aborted is how to read that the cancel came too late.
 - **At an ask** the cancel ends a run whose front end is there and never answers, which nothing else does.
 - **Nobody is asked.** Whoever runs lusid can already apply to the machine. On the machine, who may cancel a run is who may answer it: the user the run is as, and root. Over SSH the worker that writes the cancel is started under `sudo`, as every worker there is.
 - **A run that is over is refused by its name**, with exit code `1`, and nothing changes: it ended, or its worker was killed. So is a run the machine keeps no record of.
@@ -533,7 +536,7 @@ run succeeded: 3 atom(s) would change, 1 unknown
 
 An atom is unknown where its probe needs something an earlier item of the plan is still to put on the machine, such as the program it runs. Nothing says whether it would change: an apply probes it once what it requires has been applied. [Probes a preview cannot make yet](./resources.md#probes-a-preview-cannot-make-yet) says when each resource's atom can be unknown.
 
-Under [`--json`](#--json) stdout is the worker's stream, and the change set is the event `ChangeSet`, on the line before the final event. The last two lines of the stream of another plan's preview, the digest cut short here:
+Under [`--json`](#--json) stdout is the worker's stream, and the change set is the event `ChangeSet`, on the line before the final event, unless the preview was [told to stop](#canceling-a-run) as it ended. The last two lines of the stream of another plan's preview, the digest cut short here:
 
 ```json
 {"seq":15,"at":"2026-12-06T02:36:44.871Z","event":{"ChangeSet":{"digest":"sha256:41c7d09a...","selection":[],"answers":[{"atom":"apt:curl","paths":["tools"],"resource_type":"apt","follows_a_change":false,"pulled_in":false,"answer":{"NoChange":{}}},{"atom":"directory:/srv/www","paths":["www"],"resource_type":"directory","follows_a_change":false,"pulled_in":false,"answer":{"Change":{"kind":"Added","change":{"Directory":{"Create":{"path":"/srv/www"}}}}}}],"handlers":[]}}}
@@ -1046,7 +1049,8 @@ It sets `readOnlyHint` to `false` and leaves `destructiveHint` unset, as `plan_t
     "owed": [],
     "owed_cut": null,
     "seq": 25,
-    "shortened": []
+    "shortened": [],
+    "told_to_stop": null
   },
   "events": [
     {
@@ -1109,6 +1113,7 @@ It sets `readOnlyHint` to `false` and leaves `destructiveHint` unset, as `plan_t
   - `ask` says which ask nobody answered, in a run that needs approval: `epoch`, an epoch's own, or `unknown`, [a change the preview could not know](#a-change-the-preview-could-not-know).
   - `differences` holds what a run held to a change set found other than was approved, for a run that is [not as approved](#--change-set-file) and for an `unknown` ask. Each has its `atom`, by its key, its `difference`, as the stream names it, `Change`, `NoChange`, `OtherChange`, `WasUnknown` or `Handlers`, and `predicted`, whether the approved answer was a prediction, which is `null` where the difference has no such mark. A `Handlers` difference has the `item` whose `on_change` the atom fires where no approval covers it: the change set does not hold it for that atom as it would fire, and no yes to an ask covered the atom's change.
   - `owed` names each item whose `on_change` handlers the run leaves owed, by its path, in the order they came to be owed: each item a `HandlersOwed` entry names, less each a later `HandlersSettled` entry names. It is read from the whole record, whatever the cursor. The plain log's [`[left owed]` line](#output) names the same. A record with no final event has no `ended`: what a run that did not end leaves owed is read from those two entries, from the record's start.
+  - `told_to_stop` says what told the run to stop, `cancel` or `signal`, where its record says that something did. It is read from the whole record, whatever the cursor. Beside a `how` other than `aborted`, the word came too late: the run had nothing more to start, or it failed first.
   - A key is `null`, or an empty list, where it does not apply.
 - **The run has no more events** once `ended` is set and `cut` is `null`. A call from that result's `next` returns no event, and the same `ended`.
 - **An entry** holds its `seq`, `at`, when its line was written, and `event`, the event's name in [the stream](#--json), with what is worth reading of the event:
@@ -1127,6 +1132,7 @@ It sets `readOnlyHint` to `false` and leaves `destructiveHint` unset, as `plan_t
   | `OperationsNode` | The `atom`, and how many operations its change takes, `operations_total`. |
   | `OperationsLeftOffline` | The resource `epoch`, and the `on_change` `operations` it starts none of, since the machine is not booted, a line for each. |
   | `HandlersOwed`, `HandlersSettled` | The `items`, each by its path: for the first, those whose `on_change` handlers came to be owed, and for the second, those settled. |
+  | `RunToldToStop` | What told the run to stop, under `by`: `cancel` or `signal`. It comes as the run is told, while what it has out still runs. |
   | `OperationsApplyEpochAdded` | The resource `epoch` (counted from `1`, as the plain log's `[epoch]` line gives it), the `phase`, `change` or `on-change`, and the `operations` it runs, a line for each: its name, then the operation as lusid shows it to a person. |
   | `OperationApplyStart`, `OperationApplyComplete` | The `operation`, and for the second its `error`, `null` where it succeeded. |
   | `OperationOutput` | What an operation printed, and what the stream left out of it: see below. |
@@ -1473,6 +1479,15 @@ An operation's output is a line for each chunk, `[op 0.1]` for its stdout and `[
 [op 0.1 left out] 538805 byte(s) of stdout were left out, in 90152 chunk(s), and its end follows
 ```
 
+A run that is told to stop says so in a line, as it is told, and by what, a cancel or a signal to its worker:
+
+```
+[told to stop] by a cancel: the run starts nothing more once what it has out has ended
+```
+
+- The line comes while what the run has out still runs, so before that operation's `[ok]` line.
+- It says nothing of how the run ends. Above `run aborted`, the run stopped. Above any other ending, the word came too late.
+
 The plain log ends with one line that starts with `run `, which says how the run ended.
 
 ### The record of a run
@@ -1532,7 +1547,7 @@ Stdout is then the stream of the `lusid-apply` worker: one JSON object per line,
 Four lines of one run's sixteen:
 
 ```json
-{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":31}}}
+{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":32}}}
 {"seq":1,"at":"2026-12-06T02:36:43.123Z","event":{"RunStarted":{"run":"20261206-023643-123-apply","kind":"Apply","plan":"plans/web.lusid","selection":[],"change_set":null}}}
 {"seq":3,"at":"2026-12-06T02:36:43.151Z","event":{"ResourcesStart":{}}}
 {"seq":15,"at":"2026-12-06T02:36:44.902Z","event":{"RunEnded":{"Succeeded":{"had_changes":true}}}}
@@ -1550,7 +1565,7 @@ For a program that reads it:
 - A stream that ends on any other line is a failed run: the worker panicked or was killed before it could say how it ended. The exit code is not `0`, even where the worker's own was.
 - An empty stream with an exit code that is not `0` is a run that failed in lusid itself, before the worker wrote a line: a config that does not load, a machine that is not in it, no worker embedded for the target, a connection that fails. The error is on stderr.
 - An apply needs `--yes` or `--change-set`. With neither lusid exits `1` before it starts a worker, since it can show no preview and passes no answer on to an ask. Nothing answers an ask under `--json`. An apply of a change set asks about one thing, a change the preview could not know: its stream then holds the `EpochReady` of that ask and ends as `NeedsApproval`: see [Approving an apply](#approving-an-apply). A preview asks nothing, and takes no `--yes`.
-- A preview's stream holds the change set, the event `ChangeSet`, on the line before the final event: see [`preview`](#preview).
+- A preview's stream holds the change set, the event `ChangeSet`, on the line before the final event: see [`preview`](#preview). A preview that was [told to stop](#canceling-a-run) as it ended has a `RunToldToStop` between the two.
 - The exit code is the worker's, as [Exit codes](#exit-codes) gives it, except over a stream lusid refuses. lusid reads each line before it passes it on, and exits `1` over a stream that opens with a version it does not know or with none, over a line that is no event, over a line whose sequence number is not the next, and over a stream whose worker exited `0` with no final event. Over a version it does not know, the error on stderr names the version lusid read and the one it knows. A refused line is not passed on, and no line after it is. Where a run is still in flight as lusid refuses its stream, lusid exits `6` in place of `1`, since that run goes on. lusid embeds its worker, so the two are one version, and none of these happens in a run that works.
 - A stdout that lusid cannot write to exits `6` for a run that is still in flight, which [goes on without lusid](#a-run-goes-on-without-lusid), and `1` for any other. So does a stream that lusid refuses while such a run is in flight. Under [`runs <machine> <run>`](#runs-machine) a stdout that lusid cannot write to exits `6` whatever became of the run, unless the final event was passed on, and a stream that lusid refuses exits `1`.
 - The stream may change between versions of lusid, and the version on its first line changes with it. Nothing more is promised yet.

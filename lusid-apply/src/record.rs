@@ -159,10 +159,10 @@ pub enum RecordError {
 
     /// An apply is in flight on this machine, as this user, and two
     /// applies do not run at once. The apply that was to begin does not,
-    /// and keeps no record. Wait for `run` to end, or stop it with a
-    /// signal to its worker's process.
+    /// and keeps no record. Wait for `run` to end, or cancel it, which
+    /// stops it once what it has out has ended.
     #[error(
-        "the apply {run} is in flight on this machine as this user, whose record is {}, and two applies do not run at once: wait for it to end, or stop it with a signal to its worker's process",
+        "the apply {run} is in flight on this machine as this user, whose record is {}, and two applies do not run at once: wait for it to end, or cancel it, which stops it once what it has out has ended",
         path.display()
     )]
     ApplyInFlight {

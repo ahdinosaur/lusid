@@ -50,7 +50,7 @@ use jiff::Timestamp;
 use lusid_apply_stdio::{
     AbortedAt, AbortedBy, AppUpdate, ChangeSet, ConflictPlace, Difference, EpochAsk, OutputStream,
     RunEnding, RunError, RunErrorKind, RunKind, RunName, RunStart, STREAM_VERSION, Sequenced,
-    SourcePosition, SourceSpan, Unapproved,
+    SourcePosition, SourceSpan, ToldBy, Unapproved,
 };
 use lusid_causality::{EpochError, compute_epochs, compute_requirements};
 use lusid_ctx::{Context, ContextError, Paths, PathsError};
@@ -779,9 +779,11 @@ fn gained_on_change(differences: &[Unapproved]) -> Vec<&PlanPath> {
 /// From this call on the process of an apply or a preview takes `SIGTERM`
 /// and `SIGINT`, for the rest of its life: each tells the run to stop, as
 /// a cancel on its road does, and the run ends as aborted with its final
-/// event ([`stop_signalled`]). So this is called once in a process, by the
-/// worker's binary, and never by a program that has its own use for those
-/// signals. A run that only parses takes neither.
+/// event ([`stop_signalled`]). The stream says once that the run was told
+/// to stop, by a signal or a cancel, as it is told
+/// ([`AppUpdate::RunToldToStop`]). So this is called once in a process, by
+/// the worker's binary, and never by a program that has its own use for
+/// those signals. A run that only parses takes neither.
 ///
 /// The run's record is begun first, so that it holds every line. A run
 /// whose record cannot be begun writes its version and its final event to
@@ -840,7 +842,13 @@ pub async fn apply(options: ApplyOptions) -> Result<(), RunNotSucceeded> {
                         name,
                         change_set: begun.change_set,
                     };
-                    run(options, began, signalled, &mut redactor).await
+                    let (cancel_read, canceled) = watch::channel(false);
+                    let told = ToldToStop {
+                        signalled: signalled.clone(),
+                        canceled,
+                    };
+                    let run = run(options, began, signalled, cancel_read, &mut redactor);
+                    told.through(run).await
                 }
                 Err(error) => Err(error),
             }
@@ -1245,7 +1253,8 @@ fn source_position(source: &str, offset: usize) -> SourcePosition {
 /// The pipeline itself, without the final event. `Ok` holds whether the run
 /// changed anything, which a preview and a [`Mode::ParseOnly`] run never
 /// do. `began` is what [`begin`] found. `signalled` says once a signal has told the worker to stop
-/// ([`stop_signalled`]), for a run that steps its epochs.
+/// ([`stop_signalled`]), for a run that steps its epochs, and `cancel_read`
+/// is what the run's listener tells once it has read a cancel.
 ///
 /// `redactor` is the caller's, to make the final event with: it is filled
 /// here once the run's secrets are decrypted, so it holds them however the
@@ -1254,6 +1263,7 @@ async fn run(
     options: ApplyOptions,
     began: Began,
     signalled: Option<watch::Receiver<bool>>,
+    cancel_read: watch::Sender<bool>,
     redactor: &mut Redactor,
 ) -> Result<bool, ApplyError> {
     let Began {
@@ -1317,7 +1327,9 @@ async fn run(
             Some(Answers::of(stdin, Some(road()?)))
         }
     };
-    let listener = heard.map(Listener::start).transpose()?;
+    let listener = heard
+        .map(|heard| Listener::start(heard, cancel_read))
+        .transpose()?;
 
     let mut ctx = Context::with_paths(&root_path, paths);
     let mut store = Store::new(ctx.paths().cache_dir());
@@ -1802,6 +1814,85 @@ impl Stops<'_> {
     }
 }
 
+/// What tells a run to stop, as the one who writes that it was told waits
+/// for it: a signal that was taken ([`stop_signalled`]), in a run that
+/// takes them, and a cancel its listener has read ([`Listener`]).
+///
+/// The driver looks for both itself, where it would start something
+/// ([`Stops`]), and that look decides what the run does. This only says
+/// on the stream that the run was told, as soon as it was.
+struct ToldToStop {
+    signalled: Option<watch::Receiver<bool>>,
+    canceled: watch::Receiver<bool>,
+}
+
+impl ToldToStop {
+    /// What has told the run to stop by now, if anything has: a signal
+    /// ahead of a cancel, as the driver's look has them.
+    fn by_now(&self) -> Option<ToldBy> {
+        if self.signalled.as_ref().is_some_and(|said| *said.borrow()) {
+            return Some(ToldBy::Signal);
+        }
+        self.canceled.borrow().then_some(ToldBy::Cancel)
+    }
+
+    /// Wait for the first thing that tells the run to stop. It never
+    /// returns for a run nothing tells.
+    async fn comes(&mut self) -> ToldBy {
+        /// Wait until `says` holds true, and for good where it never
+        /// will.
+        async fn said(says: Option<&mut watch::Receiver<bool>>) {
+            if let Some(says) = says {
+                let said = says.wait_for(|said| *said).await.is_ok();
+                if said {
+                    return;
+                }
+            }
+            std::future::pending().await
+        }
+        tokio::select! {
+            biased;
+            () = said(self.signalled.as_mut()) => ToldBy::Signal,
+            () = said(Some(&mut self.canceled)) => ToldBy::Cancel,
+        }
+    }
+
+    /// Drive `run` to its end, and write [`AppUpdate::RunToldToStop`]
+    /// once, as the first thing that tells the run to stop comes: while
+    /// the run waits on what it has out, since the event is written
+    /// beside the run and not by its driver. Nothing of `run` is cut for
+    /// it, and the event is whole before this returns, so it stands
+    /// before the final event.
+    ///
+    /// A run that ends in the same turn as it was told has the event
+    /// written after its end, so every run that was told while it ran
+    /// says so, however it ended. A run whose event could not be written
+    /// ends as it did where that was an error, and else with the event's
+    /// error.
+    async fn through<T>(
+        mut self,
+        run: impl Future<Output = Result<T, ApplyError>>,
+    ) -> Result<T, ApplyError> {
+        let told = |by| emit(AppUpdate::RunToldToStop { by });
+        tokio::pin!(run);
+        let first = tokio::select! {
+            biased;
+            ended = &mut run => Err(ended),
+            by = self.comes() => Ok(by),
+        };
+        let (ended, written) = match first {
+            Ok(by) => tokio::join!(run, told(by)),
+            Err(ended) => match self.by_now() {
+                Some(by) => (ended, told(by).await),
+                None => (ended, Ok(())),
+            },
+        };
+        let ended = ended?;
+        written?;
+        Ok(ended)
+    }
+}
+
 /// Take the signals that stop a run, `SIGTERM` and `SIGINT`, for the rest
 /// of the process's life, and return what says once one has come.
 ///
@@ -1860,6 +1951,8 @@ fn stop_signalled() -> std::io::Result<watch::Receiver<bool>> {
 /// the middle: probes and an operation that are out run to their end, the
 /// core is fed that end, and the run stops before the next thing it would
 /// start. A run that ends before it next looks ends as it would have.
+/// That the run was told to stop is written to the stream beside this, as
+/// it is told and with no look ([`ToldToStop::through`]).
 ///
 /// A preview's core asks for no approval and no operation, so its driver
 /// makes probes and writes events, and nothing else.

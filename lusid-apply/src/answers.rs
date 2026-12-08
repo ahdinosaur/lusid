@@ -74,7 +74,7 @@ use nix::{
     unistd::{UnlinkatFlags, geteuid, mkfifoat, unlinkat},
 };
 use thiserror::Error;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tracing::{debug, info, warn};
 
 use lusid_apply_stdio::{AckAction, AskAnswer, AskToken, CancelRun, RunName};
@@ -785,6 +785,11 @@ pub(crate) enum Asked {
 /// The run's ear: a thread of the process's own that reads the run's
 /// front ends from the run's start to its end ([`Answers::attend`]).
 ///
+/// It says once a cancel is read, as it reads it, to whoever holds the
+/// other end of what it was started with: that is how the stream comes to
+/// say that the run was told to stop while the driver waits on what the
+/// run has out.
+///
 /// The driver asks it three things: whether a cancel has been read, which
 /// it answers after one more look at what is there now, so a cancel that
 /// was written before the question is seen by it; to stand still for an
@@ -799,13 +804,18 @@ pub(crate) struct Listener {
 }
 
 impl Listener {
-    /// Start listening to `answers`.
-    pub(crate) fn start(answers: Answers) -> Result<Self, AnswersError> {
+    /// Start listening to `answers`. `canceled` is told once the first
+    /// cancel is read, as it is read, for whoever waits on one with no
+    /// look of its own.
+    pub(crate) fn start(
+        answers: Answers,
+        canceled: watch::Sender<bool>,
+    ) -> Result<Self, AnswersError> {
         let (woken, wake) = io::pipe().map_err(AnswersError::Listen)?;
         let (told, tells) = mpsc::channel();
         let thread = std::thread::Builder::new()
             .name("lusid-apply-listener".to_owned())
-            .spawn(move || listen(answers, &tells, woken))
+            .spawn(move || listen(answers, &tells, woken, &canceled))
             .map_err(AnswersError::Listen)?;
         Ok(Self {
             told,
@@ -869,8 +879,22 @@ impl Drop for Listener {
     }
 }
 
-/// The listener's thread: read `answers` until `wake` closes.
-fn listen(mut answers: Answers, tells: &mpsc::Receiver<Told>, mut wake: PipeReader) {
+/// Tell `says` that a cancel was read, and say so in the log the first
+/// time.
+fn say_canceled(says: &watch::Sender<bool>) {
+    if !says.send_replace(true) {
+        info!("a cancel was read: the run stops before the next thing it would start");
+    }
+}
+
+/// The listener's thread: read `answers` until `wake` closes, and tell
+/// `says` once a cancel is read.
+fn listen(
+    mut answers: Answers,
+    tells: &mpsc::Receiver<Told>,
+    mut wake: PipeReader,
+    says: &watch::Sender<bool>,
+) {
     // A cancel that was read stands from then on.
     let mut canceled = false;
     // Between `Stand` and `Ask` nothing is read.
@@ -879,12 +903,8 @@ fn listen(mut answers: Answers, tells: &mpsc::Receiver<Told>, mut wake: PipeRead
         if !standing {
             match answers.attend(None, &wake) {
                 Heard::Cancel => {
-                    if !canceled {
-                        info!(
-                            "a cancel was read: the run stops before the next thing it would start"
-                        );
-                    }
                     canceled = true;
+                    say_canceled(says);
                     continue;
                 }
                 Heard::Woken => {}
@@ -909,6 +929,11 @@ fn listen(mut answers: Answers, tells: &mpsc::Receiver<Told>, mut wake: PipeRead
                     "the run looks for a cancel between `Stand` and `Ask`"
                 );
                 canceled |= matches!(answers.hear(None), Took::Cancel);
+                // Said ahead of the reply, so whoever the reply wakes
+                // finds it said.
+                if canceled {
+                    say_canceled(says);
+                }
                 let _ = reply.send(canceled);
             }
             Told::Stand(reply) => {
@@ -924,6 +949,7 @@ fn listen(mut answers: Answers, tells: &mpsc::Receiver<Told>, mut wake: PipeRead
                         Heard::Answered(answered) => Asked::Answered(answered),
                         Heard::Cancel => {
                             canceled = true;
+                            say_canceled(says);
                             Asked::Cancel
                         }
                         // The run waits on this ask no more, and what it
@@ -1939,7 +1965,8 @@ mod tests {
     #[tokio::test]
     async fn a_cancel_written_before_the_run_looks_is_seen_by_that_look() {
         let (dir, run, road) = a_road();
-        let listener = Listener::start(Answers::of(None, Some(road))).unwrap();
+        let listener =
+            Listener::start(Answers::of(None, Some(road)), watch::channel(false).0).unwrap();
         let looks = async {
             assert!(!listener.canceled().await);
 
@@ -1966,7 +1993,8 @@ mod tests {
     #[tokio::test]
     async fn an_answer_written_once_the_ask_stands_counts_and_one_read_before_it_is_dropped() {
         let (dir, run, road) = a_road();
-        let listener = Listener::start(Answers::of(None, Some(road))).unwrap();
+        let listener =
+            Listener::start(Answers::of(None, Some(road)), watch::channel(false).0).unwrap();
         let mut front_end = attach_at(dir.path(), &run)
             .unwrap()
             .expect("a road to attach to");
@@ -2001,7 +2029,11 @@ mod tests {
      {
         let (dir, run, road) = a_road();
         let (stdin, mut starter) = starter();
-        let listener = Listener::start(Answers::of(Some(stdin), Some(road))).unwrap();
+        let listener = Listener::start(
+            Answers::of(Some(stdin), Some(road)),
+            watch::channel(false).0,
+        )
+        .unwrap();
 
         // Before the ask stands. Whenever the run reads the line, with no
         // ask standing or at the ask, it holds no token of that ask.
@@ -2049,7 +2081,8 @@ mod tests {
     #[tokio::test]
     async fn a_listener_at_an_ask_nobody_answers_ends_with_its_run() {
         let (dir, run, road) = a_road();
-        let listener = Listener::start(Answers::of(None, Some(road))).unwrap();
+        let listener =
+            Listener::start(Answers::of(None, Some(road)), watch::channel(false).0).unwrap();
         let _silent = attach_at(dir.path(), &run)
             .unwrap()
             .expect("a road to attach to");

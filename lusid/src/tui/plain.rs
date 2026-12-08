@@ -15,7 +15,7 @@ use lusid_apply::{Gone, reader_gone};
 use lusid_apply_stdio::{
     Answer, AppUpdate, AppView, AtomAnswer, ChangeKind, ChangeSet, Covered, EpochSummary,
     FiredHandler, LeafState, ListedRun, OutputStream, Phase, RunEnding, RunErrorKind, RunKind,
-    StreamError, StreamReader,
+    StreamError, StreamReader, ToldBy,
 };
 use lusid_plan::{PlanPath, SelectionName};
 use lusid_render::Render;
@@ -397,6 +397,7 @@ pub(crate) fn digest(update: &AppUpdate, app: &AppView) -> Option<String> {
             resource_epoch + 1,
             applied_offline_words(summary)
         )),
+        AppUpdate::RunToldToStop { by } => Some(told_to_stop_line(*by)),
         AppUpdate::ChangeSet(change_set) => Some(change_set_lines(change_set, app)),
         AppUpdate::RunEnded(ending) => {
             let line = ending_line(ending, app);
@@ -412,6 +413,15 @@ pub(crate) fn digest(update: &AppUpdate, app: &AppView) -> Option<String> {
             })
         }
     }
+}
+
+/// The line that says a run was told to stop, and by what. It says
+/// nothing of how the run ends, which the run's last line does.
+fn told_to_stop_line(by: ToldBy) -> String {
+    format!(
+        "[told to stop] by {}: the run starts nothing more once what it has out has ended",
+        by.words()
+    )
 }
 
 /// The handlers of `items`, as the lines that say they are owed or settled
@@ -1880,6 +1890,23 @@ mod tests {
         assert_eq!(
             said(AbortedAt::Probes, AbortedBy::Signal),
             "run aborted at epoch 1, before its probes: a signal told its worker to stop"
+        );
+    }
+
+    #[test]
+    fn the_plain_log_says_in_a_line_that_a_run_was_told_to_stop_and_by_what() {
+        let said = |by| digest(&AppUpdate::RunToldToStop { by }, &AppView::default());
+        assert_eq!(
+            said(ToldBy::Cancel).as_deref(),
+            Some(
+                "[told to stop] by a cancel: the run starts nothing more once what it has out has ended"
+            )
+        );
+        assert_eq!(
+            said(ToldBy::Signal).as_deref(),
+            Some(
+                "[told to stop] by a signal to its worker: the run starts nothing more once what it has out has ended"
+            )
         );
     }
 

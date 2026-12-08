@@ -29,7 +29,7 @@ use tokio::io::AsyncWrite;
 use lusid_apply::Gone;
 use lusid_apply_stdio::{
     AppUpdate, Difference, EpochAsk, ListedRun, OutputStream, Phase, RunEnding, RunErrorKind,
-    RunName, Sequenced, Unapproved, fold_owed,
+    RunName, Sequenced, ToldBy, Unapproved, fold_owed,
 };
 use lusid_plan::{PlanPath, SelectionName};
 use lusid_render::{DiffOptions, Render, render_change};
@@ -212,6 +212,12 @@ struct Ended {
     /// What was cut from `owed`.
     owed_cut: Option<Cut>,
 
+    /// What told the run to stop, `cancel` or `signal`, where the record
+    /// says that something did: a fold of the whole record, whatever the
+    /// cursor. A run that was told and did not end as aborted was told
+    /// too late: it had nothing more to start, or it failed first.
+    told_to_stop: Option<&'static str>,
+
     /// The `message`, where it was cut.
     shortened: Vec<Shortened>,
 }
@@ -251,12 +257,14 @@ fn difference_entry(unapproved: &Unapproved) -> DifferenceEntry<'_> {
 }
 
 /// How the run ended whose final event is the line `seq`, written at `at`,
-/// and which leaves the handlers of `owed` owed.
+/// which leaves the handlers of `owed` owed, and which `told` told to
+/// stop, where its record says that something did.
 fn ended(
     seq: u64,
     at: String,
     ending: &RunEnding,
     owed: &[PlanPath],
+    told: Option<ToldBy>,
 ) -> Result<Ended, serde_json::Error> {
     let mut shortened = Vec::new();
     let (message, ask, found): (_, _, &[Unapproved]) = match ending {
@@ -290,8 +298,17 @@ fn ended(
         differences_cut,
         owed,
         owed_cut,
+        told_to_stop: told.map(told_word),
         shortened,
     })
+}
+
+/// What told a run to stop, in a word.
+fn told_word(by: ToldBy) -> &'static str {
+    match by {
+        ToldBy::Cancel => "cancel",
+        ToldBy::Signal => "signal",
+    }
 }
 
 /// Which ask it is, in a word.
@@ -416,6 +433,11 @@ enum EventEntry {
     /// The items whose `on_change` handlers are settled, each by its path.
     HandlersSettled {
         items: Vec<PlanPath>,
+    },
+
+    /// The run was told to stop, and by what: `cancel` or `signal`.
+    RunToldToStop {
+        by: &'static str,
     },
 
     /// The `on_change` operations an epoch starts none of, since the
@@ -661,6 +683,7 @@ fn event_entry(seq: u64, event: AppUpdate, shortened: &mut Vec<Shortened>) -> Ev
         },
         AppUpdate::HandlersOwed { items } => EventEntry::HandlersOwed { items },
         AppUpdate::HandlersSettled { items } => EventEntry::HandlersSettled { items },
+        AppUpdate::RunToldToStop { by } => EventEntry::RunToldToStop { by: told_word(by) },
         AppUpdate::OperationsLeftOffline {
             resource_epoch,
             operations,
@@ -849,6 +872,9 @@ pub(super) struct Events {
     /// The items whose handlers the lines read so far leave owed.
     owed: Vec<PlanPath>,
 
+    /// What told the run to stop, where a line read so far says so.
+    told: Option<ToldBy>,
+
     /// Why a line could not be folded, the first that could not.
     fault: Option<serde_json::Error>,
 }
@@ -869,6 +895,7 @@ impl Events {
             open: None,
             ended: None,
             owed: Vec::new(),
+            told: None,
             fault: None,
         }
     }
@@ -927,6 +954,9 @@ impl Events {
             self.ended = Some((seq, time(at), ending.clone()));
         }
         fold_owed(&mut self.owed, &event);
+        if let AppUpdate::RunToldToStop { by } = &event {
+            self.told.get_or_insert(*by);
+        }
         if seq + 1 == self.from {
             self.at_a_cursor = true;
         }
@@ -1027,7 +1057,7 @@ impl Events {
         }
         let ended = match self.ended {
             Some((seq, at, ending)) => {
-                let ended = ended(seq, at, &ending, &self.owed);
+                let ended = ended(seq, at, &ending, &self.owed, self.told);
                 Some(ended.map_err(EventsError::Json)?)
             }
             None => None,
@@ -1326,7 +1356,7 @@ mod tests {
             paths.collect()
         };
         let mut events = vec![
-            AppUpdate::StreamVersion { version: 31 },
+            AppUpdate::StreamVersion { version: 32 },
             AppUpdate::HandlersOwed {
                 items: items(&["web/conf", "db"]),
             },
@@ -1373,6 +1403,58 @@ mod tests {
         );
         let ended = &read(&events, 7).expect("a result")["ended"];
         assert_eq!(ended["owed"], json!([]), "{ended}");
+    }
+
+    /// Whoever sent a cancel reads from `ended` that the run was told, and
+    /// from `how` whether the word came in time.
+    #[test]
+    fn ended_says_what_told_a_run_to_stop_from_every_cursor_however_the_run_ended_and_the_event_is_an_entry()
+     {
+        let record = |by: Option<ToldBy>, ending: RunEnding| -> Vec<AppUpdate> {
+            let mut events = vec![
+                AppUpdate::StreamVersion { version: 32 },
+                AppUpdate::OperationApplyStart { index: (0, 0) },
+            ];
+            events.extend(by.map(|by| AppUpdate::RunToldToStop { by }));
+            events.push(AppUpdate::OperationApplyComplete {
+                index: (0, 0),
+                error: None,
+            });
+            events.push(AppUpdate::RunEnded(ending));
+            events
+        };
+        let succeeded = RunEnding::Succeeded { had_changes: true };
+        let aborted = RunEnding::Aborted {
+            resource_epoch: 0,
+            at: AbortedAt::Operation { index: (0, 1) },
+            by: AbortedBy::Signal,
+        };
+
+        // Told too late: the run had nothing more to start.
+        let late = record(Some(ToldBy::Cancel), succeeded.clone());
+        let whole = read(&late, 0).expect("a result");
+        assert_eq!(
+            whole["events"][2],
+            json!({
+                "seq": 2,
+                "at": AT_SHOWN,
+                "event": "RunToldToStop",
+                "by": "cancel",
+                "shortened": [],
+            })
+        );
+        for from in 0..=5 {
+            let ended = &read(&late, from).expect("a result")["ended"];
+            assert_eq!(ended["how"], "succeeded", "from {from}: {ended}");
+            assert_eq!(ended["told_to_stop"], "cancel", "from {from}: {ended}");
+        }
+
+        let stopped = &read(&record(Some(ToldBy::Signal), aborted), 0).expect("a result")["ended"];
+        assert_eq!(stopped["how"], "aborted", "{stopped}");
+        assert_eq!(stopped["told_to_stop"], "signal", "{stopped}");
+
+        let untold = &read(&record(None, succeeded), 0).expect("a result")["ended"];
+        assert_eq!(untold["told_to_stop"], Value::Null, "{untold}");
     }
 
     #[test]
@@ -1602,6 +1684,7 @@ mod tests {
                 "owed": [],
                 "owed_cut": null,
                 "shortened": [],
+                "told_to_stop": null,
             })
         );
         let ending = |how: &str, had_changes: Value, epoch: Value, ask: Value, found: Value| {
@@ -1619,6 +1702,7 @@ mod tests {
                 "owed": [],
                 "owed_cut": null,
                 "shortened": [],
+                "told_to_stop": null,
             })
         };
         assert_eq!(
@@ -1735,12 +1819,12 @@ mod tests {
                 .collect(),
         };
         let with_differences = [
-            AppUpdate::StreamVersion { version: 31 },
+            AppUpdate::StreamVersion { version: 32 },
             owed.clone(),
             not_as_approved_for(500),
         ];
         let alone = [
-            AppUpdate::StreamVersion { version: 31 },
+            AppUpdate::StreamVersion { version: 32 },
             owed,
             failed(RunErrorKind::Operation { atoms: Vec::new() }, "failed"),
         ];

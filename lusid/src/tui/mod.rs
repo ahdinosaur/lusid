@@ -1135,18 +1135,34 @@ impl TuiApp {
         !self.child_exited && self.app_view.ending.is_none()
     }
 
+    /// Whether the run is stopping: its stream says that it was told to
+    /// stop, by whoever told it, and it is in flight as far as this
+    /// screen has read.
+    fn stopping(&self) -> bool {
+        let told = self.app_view.told_to_stop.is_some();
+        told && self.leaves_a_run_in_flight() && !self.stream_ended
+    }
+
     /// Whether the cancel key is offered: the run is one `lusid` came
-    /// back to, it is in flight as far as this screen has read, and no
-    /// cancel of this screen's is asked about, on its way or written.
+    /// back to, it is in flight as far as this screen has read, nothing
+    /// has told it to stop, and no cancel of this screen's is asked
+    /// about, on its way or written. A second cancel would change
+    /// nothing.
     fn offers_cancel(&self) -> bool {
         let in_flight = self.came_back && self.leaves_a_run_in_flight() && !self.stream_ended;
-        in_flight && matches!(self.cancel, Cancel::Idle | Cancel::NotSent(_))
+        let untold = self.app_view.told_to_stop.is_none();
+        in_flight && untold && matches!(self.cancel, Cancel::Idle | Cancel::NotSent(_))
     }
 
     /// Whether the screen asks before it sends a cancel. The ask goes
-    /// when the run ends under it.
+    /// when the run ends under it, and when the run is told to stop by
+    /// another.
     fn asks_to_cancel(&self) -> bool {
-        self.cancel == Cancel::Asking && self.leaves_a_run_in_flight() && !self.stream_ended
+        let untold = self.app_view.told_to_stop.is_none();
+        self.cancel == Cancel::Asking
+            && untold
+            && self.leaves_a_run_in_flight()
+            && !self.stream_ended
     }
 
     /// Take the cancel the operator said yes to, where one is still to be
@@ -1388,6 +1404,7 @@ impl TuiApp {
             | AppUpdate::HandlersOwed { .. }
             | AppUpdate::HandlersSettled { .. }
             | AppUpdate::EpochReady { .. }
+            | AppUpdate::RunToldToStop { .. }
             | AppUpdate::ChangeSet(_)
             | AppUpdate::ResourceApplyFailed { .. }
             | AppUpdate::RunEnded(_) => None,
@@ -2931,6 +2948,14 @@ fn status_summary(app: &TuiApp, outcome: Option<&Result<(), TuiError>>) -> (Stri
         )
     } else if app.stream_ended {
         (format!("failed: {}", StreamError::NoFinalEvent), failed)
+    } else if let Some(by) = view.told_to_stop {
+        // The run has not ended, or an arm above would say how. It may
+        // yet end another way than aborted, where it had nothing more to
+        // start.
+        (
+            format!("stopping: told to stop by {}", by.words()),
+            Style::default().fg(Color::Yellow),
+        )
     } else if let Some((_, _, summary)) = &app.pending_epoch {
         let status = match summary.ask {
             EpochAsk::Epoch => "awaiting confirm",
@@ -3072,10 +3097,15 @@ fn footer_hint(app: &TuiApp) -> String {
     if !app.leaves_a_run_in_flight() {
         return format!("{pages} · ? help · q quit");
     }
+    // The stream's word that the run was told is every screen's, and the
+    // screen that sent the cancel says so from when it is written, which
+    // is before the run has read it.
+    let told = " · told to stop, and stops once what it has out has ended";
     let cancel = match app.cancel {
         _ if app.offers_cancel() => format!(" · {CANCEL_KEY} cancel"),
+        _ if app.stopping() => told.to_string(),
         Cancel::Sending => " · sending the cancel".to_string(),
-        Cancel::Told => " · told to stop, and stops once what it has out has ended".to_string(),
+        Cancel::Told => told.to_string(),
         _ => String::new(),
     };
     if app.ends_with_lusid {
@@ -5115,7 +5145,7 @@ mod tests {
     use lusid_apply_stdio::{
         AbortedAt, AbortedBy, AppUpdate, AtomAnswer, ChangeSet, ConflictPlace, Difference,
         FiredHandler, RunError, RunKind, RunName, RunStart, STREAM_VERSION, Sequenced,
-        SourcePosition, SourceSpan, Unapproved,
+        SourcePosition, SourceSpan, ToldBy, Unapproved,
     };
     use lusid_operation::operations::file::FilePath;
     use lusid_plan::{Atom, PlanId, PlanMeta, PlanNodeId, PlanTree, SubItemScope};
@@ -10626,6 +10656,57 @@ mod tests {
             "{shown}"
         );
         assert!(shown.contains("x cancel"), "{shown}");
+    }
+
+    /// The stream says that the run was told to stop, so every screen of
+    /// the run knows, whoever sent the cancel: that of
+    /// `runs <machine> <run> --cancel`, and one that follows a run another
+    /// canceled.
+    #[test]
+    fn a_screen_whose_stream_says_the_run_was_told_to_stop_says_it_is_stopping_and_offers_no_cancel()
+     {
+        for by in [ToldBy::Cancel, ToldBy::Signal] {
+            let mut events = web_apply_begins();
+            events.push(AppUpdate::RunToldToStop { by });
+            let mut back = came_back();
+            read(&mut back, "runs web", &stream_of(events));
+
+            let shown = draw_screen(&mut back.app);
+            let header = format!("stopping: told to stop by {}", by.words());
+            assert!(shown.contains(&header), "the header:\n{shown}");
+            let footer = render_footer(160, &back.app);
+            assert!(footer.contains("told to stop"), "{footer:?}");
+            assert!(!footer.contains("x cancel"), "{footer:?}");
+            press(&mut back, KeyCode::Char('x'));
+            assert!(!back.app.asks_to_cancel(), "the key is offered no more");
+            press(&mut back, KeyCode::Char('y'));
+            assert!(!back.app.take_cancel(), "a second cancel is not sent");
+        }
+
+        // An ask to cancel goes once another has told the run.
+        let mut events = web_apply_begins();
+        events.push(AppUpdate::RunToldToStop { by: ToldBy::Cancel });
+        let lines = stream_of(events);
+        let (told, before) = lines.split_last().expect("the stream has lines");
+        let mut asking = came_back();
+        read(&mut asking, "runs web", before);
+        press(&mut asking, KeyCode::Char('x'));
+        assert!(asking.app.asks_to_cancel());
+        read(&mut asking, "runs web", std::slice::from_ref(told));
+        assert!(!asking.app.asks_to_cancel());
+
+        // A run that ended says how it ended, and nothing of stopping.
+        let mut ended = web_apply_begins();
+        ended.push(AppUpdate::RunToldToStop { by: ToldBy::Cancel });
+        ended.push(AppUpdate::RunEnded(RunEnding::Succeeded {
+            had_changes: true,
+        }));
+        let mut over = came_back();
+        read(&mut over, "runs web", &stream_of(ended));
+        worker_ends(&mut over);
+        let shown = draw_screen(&mut over.app);
+        assert!(!shown.contains("stopping"), "the header:\n{shown}");
+        assert!(!shown.contains("told to stop"), "the footer:\n{shown}");
     }
 
     #[test]

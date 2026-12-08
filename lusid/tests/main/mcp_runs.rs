@@ -348,6 +348,7 @@ fn the_events_tool_asked_from_0_and_then_from_each_cursor_gives_the_record_s_eve
             "owed": [],
             "owed_cut": null,
             "shortened": [],
+            "told_to_stop": null,
         })
     );
     assert_eq!(last["next"], lines.len());

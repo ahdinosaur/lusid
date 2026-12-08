@@ -39,7 +39,7 @@ The examples below show the `event` alone.
 The first line of every stream is the version:
 
 ```json
-{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":31}}}
+{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":32}}}
 ```
 
 `version` is [`STREAM_VERSION`](src/lib.rs), a whole number. It goes up by
@@ -97,7 +97,7 @@ record's first line, the version, and then the line whose `seq` is the
 point and every line after it:
 
 ```json
-{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":31}}}
+{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":32}}}
 {"seq":7,"at":"2026-12-06T02:36:43.151Z","event":{"ResourceStatesNodeStart":{"atom":"apt:curl"}}}
 {"seq":8,"at":"2026-12-06T02:36:43.160Z","event":{"ResourceStatesNodeComplete":{"atom":"apt:curl","state":"..."}}}
 ```
@@ -390,6 +390,15 @@ Outline:
    preview that fails sends no `ChangeSet`.
 
    A preview's atom that cannot be probed yet is sent `ResourceStatesNodeStart` and no event more: it has no state, so (a) has no answer for it, and (b) and (c) nothing to say. The change set answers `Unknown` for it.
+
+   At any point of a run that steps its epochs, after its second line, `RunStarted`, comes `{"RunToldToStop":{"by":"Cancel"}}`: the run was told to stop, and `by` says by what, `"Cancel"`, a cancel that named the run, or `"Signal"`, `SIGTERM` or `SIGINT` to the producer's process.
+
+   - It is written once, for the first of them, as the producer takes it: while probes or an op are out, at an ask, or between two things the run does. So it stands before the end of what the run had out then, and a reader knows from it that the run is stopping.
+   - It says nothing of how the run ends. A run that had something more to start, once what it had out ended well, ends as `Aborted` (5). Any other ends as it would have, succeeded or failed: the word came too late, and this event is what says that it came.
+   - A run that ended as `Aborted` by a cancel or a signal holds it. One that was stopped by a no at its ask holds none.
+   - The lines an output's end is written in stay together: no `RunToldToStop` stands between an `OperationApplyOutputLeftOut` and the chunks after it.
+   - It may be the last line before the final event, where the run was told as it ended. So a reader finds a preview's `ChangeSet` and the `EpochReady` of an ask nobody answered by their names, and never by their place before the final event.
+   - The fold keeps what told the run in `AppView::told_to_stop`, whatever the run's ending.
 
 5. `RunEnded`, the final event. It is the last line of every run's stream,
    written once, and says how the run ended:
@@ -719,6 +728,8 @@ The view holds nothing of a screen. The epoch the TUI asks to confirm, the atom 
 `AppView::change_set` holds a preview's change set once `ChangeSet` is
 folded, and nothing in any other run. The view refuses a change set that
 names a key the tree does not hold, as `NoSuchAtom`.
+
+`AppView::told_to_stop` holds what told the run to stop once `RunToldToStop` is folded, and stays so however the run ends. A view that holds it and no ending is of a run that is stopping.
 
 `AppView::ending` holds how the run ended once `RunEnded` is folded, with
 the error of a failed run. The view cannot see its stream end: the

@@ -1623,8 +1623,8 @@ fn tree_nodes<'tree>(
 /// message is a tool error's text.
 #[derive(Error, Debug, PartialEq, Eq)]
 enum NoChangeSet {
-    /// The stream holds none. A preview that succeeds sends one, on the
-    /// line before its final event.
+    /// The stream holds none. A preview that succeeds sends one, before
+    /// its final event.
     #[error("the run succeeded, and its stream lacks the change set")]
     Lacks,
 
