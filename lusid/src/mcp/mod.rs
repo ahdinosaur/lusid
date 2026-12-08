@@ -52,7 +52,6 @@ mod runs;
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::Arc;
 
 use rmcp::{
     ErrorData, RoleServer, ServerHandler, ServiceExt,
@@ -75,7 +74,7 @@ use rmcp::{
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use thiserror::Error;
-use tokio::sync::{Mutex, MutexGuard, mpsc::UnboundedReceiver};
+use tokio::sync::{Mutex, mpsc::UnboundedReceiver};
 use tokio::task::JoinHandle;
 
 use lusid_apply::Read;
@@ -91,12 +90,16 @@ use lusid_plan::{
 use lusid_render::{DiffOptions, Render, render_change};
 use lusid_resource::{AtomKey, ChangeKind};
 
-use self::rehearse::{DevVms, Rehearsals};
+pub use self::rehearse::NoDevVm;
+use self::rehearse::{Boots, DevVms, NotUp};
 use crate::config::{Config, ConfigError};
 use crate::leave;
 use crate::reach::{Approval, Mode, WayIn};
 use crate::tui::{PassedTo, kind_word, placed};
-use crate::{AppError, Renderer, cancel_run, cmd_run, is_no_record, runs_listing, way_in_to};
+use crate::{
+    AppError, DevVm, Renderer, cancel_of, cancel_told, cmd_run, is_no_record, runs_listing, stage,
+    way_in_to,
+};
 
 /// Why `lusid mcp` ended, where it was not its client closing stdin.
 #[derive(Error, Debug)]
@@ -142,8 +145,7 @@ pub async fn serve(
         one_run: Mutex::new(()),
         previewed: std::sync::Mutex::default(),
         cancels: std::sync::Mutex::default(),
-        one_boot: Arc::default(),
-        rehearsals: Rehearsals::of(rehearse::Qemu, rehearse::BOOT_WAIT),
+        dev_vms: Boots::of(rehearse::Qemu, rehearse::BOOT_WAIT),
     };
     let session = match server.serve(stdio()).await {
         Ok(session) => session,
@@ -172,8 +174,8 @@ pub async fn serve(
     }
 }
 
-/// The server's handler: one per session. `V` is the dev VMs the rehearsal
-/// tool reaches: lusid's own, and in a test a stand-in.
+/// The server's handler: one per session. `V` is the dev VMs its tools
+/// reach: lusid's own, and in a test a stand-in.
 struct Server<V: DevVms> {
     /// The project as it stood when the server started, kept for its path.
     /// A session outlives edits to `lusid.toml`, so a tool reads
@@ -208,18 +210,11 @@ struct Server<V: DevVms> {
     /// The asks `run_cancel` has open. Held as `previewed` is.
     cancels: std::sync::Mutex<cancel::Cancels>,
 
-    /// Held while something of the session may boot a dev VM: by a boot
-    /// the rehearsal tool started, to its end, and by a call of another
-    /// tool that reaches a dev VM, from before its start
-    /// ([`Server::no_boot_beside`]). So one VM is booted at a time, and
-    /// never by two starts at once, which would each make it. A call that
-    /// reaches no dev VM never waits on it, so it waits out no boot the
-    /// rehearsal tool started. A boot that a call of another tool makes
-    /// is part of that call's start, under [`Server::one_run`].
-    one_boot: Arc<Mutex<()>>,
-
-    /// The dev VMs the rehearsal tool reaches, and each boot it has going.
-    rehearsals: Rehearsals<V>,
+    /// The dev VMs the tools reach, and each boot of one the session has
+    /// going. Every call that reaches a dev VM takes its VM from here
+    /// before it takes `one_run`, so no VM boots inside a start, and a
+    /// call that reaches no dev VM waits out no boot.
+    dev_vms: Boots<V>,
 }
 
 /// The key of a tool's `_meta` that says which of the two kinds the tool
@@ -575,15 +570,58 @@ impl<V: DevVms> Server<V> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Wait until no dev VM is booting, for a call that reaches one, where
-    /// `dev` is set: what it returns is held to the end of the call's own
-    /// start, which may boot the VM. `None` for a call that reaches none.
-    async fn no_boot_beside(&self, dev: bool) -> Option<MutexGuard<'_, ()>> {
-        if dev {
-            Some(self.one_boot.lock().await)
-        } else {
-            None
+    /// How a worker in `mode` gets into the machine `machine_id` names by
+    /// `way`, as a call takes it before it starts that worker: for the
+    /// dev VM's way the VM itself, up, and any other way as it is.
+    ///
+    /// The call waits on the session's boot of the VM, for the session's
+    /// wait ([`Boots::up`]), and holds no lock of the server's meanwhile.
+    /// A VM that is not up by then is [`NoDevVm::NotUp`], and nothing was
+    /// started. What a staged run refuses is refused before any boot, as
+    /// `run_dev` refuses it.
+    async fn way_into(
+        &self,
+        way: WayIn,
+        config: &Config,
+        machine_id: &str,
+        mode: &Mode,
+    ) -> Result<In<V::Session>, AppError> {
+        if way != WayIn::Dev {
+            return Ok(In::Way(way));
         }
+        let entry = config.get_machine(machine_id)?;
+        stage::refused_before_the_reach(config.root(), &entry, &self.secrets_dir, mode).await?;
+        Ok(In::Vm(Box::new(self.dev_vms.up(config, machine_id).await?)))
+    }
+
+    /// Run a worker in `mode` for the machine `machine_id` names by `way`,
+    /// to the worker's end: the road of every call that waits on its
+    /// worker. A dev VM is waited on first ([`Server::way_into`]), and
+    /// [`Server::one_run`] is held from then to the worker's end.
+    async fn worker<Out>(
+        &self,
+        way: WayIn,
+        config: Config,
+        machine_id: String,
+        identity_path: Option<PathBuf>,
+        mode: Mode,
+        renderer: Renderer<'_, Out>,
+    ) -> Result<(), AppError>
+    where
+        Out: PassedTo + Send,
+    {
+        let into = self.way_into(way, &config, &machine_id, &mode).await?;
+        let _one_run = self.one_run.lock().await;
+        let secrets_dir = self.secrets_dir.clone();
+        let run = into.run(
+            config,
+            machine_id,
+            secrets_dir,
+            identity_path,
+            mode,
+            renderer,
+        );
+        run.await
     }
 
     /// Run the worker for the machine `machine_id` names, or for its dev
@@ -604,11 +642,8 @@ impl<V: DevVms> Server<V> {
         dev: bool,
         extent: Extent,
     ) -> (Vec<AppUpdate>, Result<(), AppError>) {
-        let _no_boot = self.no_boot_beside(dev).await;
-        let _one_run = self.one_run.lock().await;
         let mut events = Vec::new();
         let renderer = Renderer::<tokio::io::Sink>::Events(&mut events);
-        let secrets_dir = self.secrets_dir.clone();
         let identity_path = self.identity_path.clone();
         let mode = match extent {
             Extent::Parse => Mode::Parse,
@@ -616,16 +651,8 @@ impl<V: DevVms> Server<V> {
         };
         let result = match way_in_to(&config, &machine_id, dev) {
             Ok(way) => {
-                cmd_run(
-                    way,
-                    config,
-                    machine_id,
-                    secrets_dir,
-                    identity_path,
-                    mode,
-                    renderer,
-                )
-                .await
+                let worker = self.worker(way, config, machine_id, identity_path, mode, renderer);
+                worker.await
             }
             Err(error) => Err(error.into()),
         };
@@ -638,6 +665,8 @@ impl<V: DevVms> Server<V> {
                 %worker,
                 "a tool's run ended"
             ),
+            // No run began in a dev VM the call was not given.
+            _ if matches!(result, Err(AppError::NoDevVm(_))) => {}
             _ => tracing::warn!(%worker, "a tool's run ended with no final event"),
         }
         (events, result)
@@ -662,14 +691,12 @@ impl<V: DevVms> Server<V> {
         renderer: Renderer<'_, Out>,
     ) -> Result<(), AppError>
     where
-        Out: PassedTo,
+        Out: PassedTo + Send,
     {
-        let _no_boot = self.no_boot_beside(dev).await;
-        let _one_run = self.one_run.lock().await;
         let way = way_in_to(&config, &machine_id, dev)?;
-        let secrets_dir = self.secrets_dir.clone();
         let mode = Mode::Runs(read);
-        cmd_run(way, config, machine_id, secrets_dir, None, mode, renderer).await
+        self.worker(way, config, machine_id, None, mode, renderer)
+            .await
     }
 
     /// Start an apply held to `change_set` on the machine `machine_id`
@@ -689,38 +716,139 @@ impl<V: DevVms> Server<V> {
     /// an unknown that turns out to change ends it as one that needs
     /// approval, and nothing the change set does not hold is applied.
     ///
-    /// [`Server::one_run`] is held until the run has said its name, and no
-    /// longer. `Err` is a run that ended with no word of what it was: its
-    /// machine was not reached, or its record could not be begun, as beside
-    /// an apply in flight. No run started then.
+    /// A dev VM is waited on first ([`Server::way_into`]), and one that is
+    /// not up starts no run. [`Server::one_run`] is held from then until
+    /// the run has said its name, and no longer. A run that ended with no
+    /// word of what it was started none either: its machine was not
+    /// reached, or its record could not be begun, as beside an apply in
+    /// flight.
     async fn start_apply(
         &self,
         way: WayIn,
         config: Config,
         machine_id: String,
         change_set: ChangeSet,
-    ) -> Result<RunStart, NotStarted> {
-        let _no_boot = self.no_boot_beside(way == WayIn::Dev).await;
-        let _one_start = self.one_run.lock().await;
-        let secrets_dir = self.secrets_dir.clone();
-        let identity_path = self.identity_path.clone();
+    ) -> Result<RunStart, NoRun> {
         let approval = Approval::ChangeSet {
             change_set,
             answers: false,
             name: PREVIEWED_CHANGE_SET.to_owned(),
         };
         let mode = Mode::Apply { approval };
+        let into = self.way_into(way, &config, &machine_id, &mode).await;
+        let into = into.map_err(|error| NoRun::NoWay(Box::new(error)))?;
+        let _one_start = self.one_run.lock().await;
+        let secrets_dir = self.secrets_dir.clone();
+        let identity_path = self.identity_path.clone();
         let (pass, passed) = tokio::sync::mpsc::unbounded_channel();
         let watching = tokio::spawn(async move {
             let renderer = Renderer::<tokio::io::Sink>::Passed(pass);
             let id = machine_id.clone();
-            let ended = cmd_run(way, config, id, secrets_dir, identity_path, mode, renderer).await;
+            let run = into.run(config, id, secrets_dir, identity_path, mode, renderer);
+            let ended = run.await;
             let worker = worker_end(ended.as_ref().err());
             tracing::info!(machine = machine_id, %worker, "the server stopped watching an apply");
             ended
         });
-        said_its_name(passed, watching).await
+        Ok(said_its_name(passed, watching).await?)
     }
+}
+
+/// How a worker a call starts gets into its machine: what
+/// [`Server::way_into`] gives, and nothing else makes one. So a worker for
+/// a dev VM is handed its VM, up, and none boots a VM inside its start.
+enum In<S> {
+    /// In the machine's dev VM, which is up. Boxed, so that a VM's
+    /// fields do not size every way.
+    Vm(Box<DevVm<S>>),
+
+    /// By a way in that is not the dev VM's.
+    Way(WayIn),
+}
+
+impl<S: crate::reach::Session> In<S> {
+    /// Run a worker in `mode` for the machine `machine_id` names this way,
+    /// to the worker's end.
+    async fn run<Out>(
+        self,
+        config: Config,
+        machine_id: String,
+        secrets_dir: PathBuf,
+        identity_path: Option<PathBuf>,
+        mode: Mode,
+        renderer: Renderer<'_, Out>,
+    ) -> Result<(), AppError>
+    where
+        Out: PassedTo + Send,
+    {
+        match self {
+            Self::Vm(vm) => {
+                let run = rehearse::run_in(
+                    *vm,
+                    config,
+                    machine_id,
+                    secrets_dir,
+                    identity_path,
+                    mode,
+                    renderer,
+                );
+                run.await
+            }
+            Self::Way(way) => {
+                debug_assert_ne!(way, WayIn::Dev, "a dev VM is handed over up");
+                let run = cmd_run(
+                    way,
+                    config,
+                    machine_id,
+                    secrets_dir,
+                    identity_path,
+                    mode,
+                    renderer,
+                );
+                run.await
+            }
+        }
+    }
+}
+
+/// How the dev VM stands, where `error` is that of a call that was not
+/// given its VM since the VM is not up yet.
+fn not_up(error: &AppError) -> Option<NotUp> {
+    match error {
+        AppError::NoDevVm(NoDevVm::NotUp { vm, .. }) => Some(*vm),
+        _ => None,
+    }
+}
+
+/// What a reading tool returns where its dev VM is not up within the
+/// call's wait: how the VM stands as `vm`, and null under each of `keys`,
+/// which are what the tool returns of a VM that is up. A result, and no
+/// tool error: nothing failed, and the caller calls again.
+fn not_up_result(vm: NotUp, keys: &[&str]) -> CallToolResult {
+    let nulls = keys
+        .iter()
+        .map(|key| ((*key).to_owned(), serde_json::Value::Null));
+    let mut result = serde_json::Map::from_iter(nulls);
+    result.insert("vm".to_owned(), json!(vm));
+    CallToolResult::structured(result.into())
+}
+
+/// Whether `result` holds each of `keys`, and no other key.
+fn holds_each(result: &serde_json::Value, keys: &[&str]) -> bool {
+    let held = result.as_object();
+    held.is_some_and(|held| {
+        held.len() == keys.len() && keys.iter().all(|key| held.contains_key(*key))
+    })
+}
+
+/// `result` as a tool returns it for a call with `dev`: with `vm` as `up`
+/// where the call reached the machine's dev VM, and as it is for a call
+/// that reached none.
+fn with_vm(mut result: serde_json::Value, dev: bool) -> serde_json::Value {
+    if dev {
+        result["vm"] = json!("up");
+    }
+    result
 }
 
 /// What an apply said it is, once it has said so, from the events that
@@ -784,9 +912,33 @@ enum NoRun {
     #[error("the call was refused: {0}")]
     Refused(#[from] apply::Refused),
 
+    /// The apply would run in the machine's dev VM, which is not ready
+    /// for one, so nobody was asked: the VM is not up yet, its boot failed,
+    /// or a staged run is refused before any boot.
+    #[error("nobody was asked: {0}")]
+    NotAsked(#[source] Box<AppError>),
+
+    /// A person said yes, and the dev VM the apply would run in was not
+    /// up by then, or the run is refused before any boot.
+    #[error("the apply was approved, and nothing was started for it: {0}")]
+    NoWay(#[source] Box<AppError>),
+
     /// A person said yes, and the run ended before it said what it is.
     #[error("the apply was approved and did not start: {0}")]
     NotStarted(#[from] NotStarted),
+}
+
+impl NoRun {
+    /// What a call of the apply tool that starts no run is answered with:
+    /// a tool error that ends by saying so, or the protocol's error where
+    /// [`CannotAsk::refusal`] says so.
+    fn answer(self) -> Result<CallToolResponse, ErrorData> {
+        let message = format!("{self}. No run was started.");
+        match self {
+            Self::CannotAsk(why) => why.refusal("change_set_apply", message).map(Into::into),
+            _ => Ok(tool_error("change_set_apply", message).into()),
+        }
+    }
 }
 
 /// Why nothing says where a tool that asks would reach its machine. Each
@@ -846,21 +998,34 @@ impl<V: DevVms> Server<V> {
 
     /// The first half of a call of the apply tool: open an ask about the
     /// change set the call names, and return it for the client to show a
-    /// person. Nothing starts here.
+    /// person. Nothing starts here. An apply in a dev VM waits on its VM
+    /// first, as the second half does again.
+    ///
+    /// `revision` and `capabilities` are the call's client's, as its
+    /// request's context gives them.
     async fn ask(
         &self,
         call: &ApplyArgs,
-        context: &RequestContext<RoleServer>,
+        revision: Option<&ProtocolVersion>,
+        capabilities: Option<&ClientCapabilities>,
     ) -> Result<InputRequiredResult, NoRun> {
         let ApplyArgs {
             machine,
             dev,
             change_set: digest,
         } = call;
-        let (_, _, reached) = self.where_it_would_run(machine, *dev).await?;
-        let revision = context.protocol_version();
-        let capabilities = context.client_capabilities();
-        can_be_asked(revision.as_ref(), capabilities.as_ref())?;
+        let (config, way, reached) = self.where_it_would_run(machine, *dev).await?;
+        can_be_asked(revision, capabilities)?;
+        // A digest the server does not keep is refused before any wait.
+        self.previewed().named(machine, *dev, digest).map(drop)?;
+        // Nobody is asked about an apply in a dev VM that is not up. The
+        // VM is kept for the call that brings the answer. Every mode that
+        // stages a plan reads it alike, so no mode that applies is made
+        // outside `start_apply`.
+        let into = self.way_into(way, &config, machine, &Mode::Parse).await;
+        if let In::Vm(vm) = into.map_err(|error| NoRun::NotAsked(Box::new(error)))? {
+            self.dev_vms.keep(machine, *vm);
+        }
         let state = ask_state()?;
         let message = {
             let mut previewed = self.previewed();
@@ -1055,8 +1220,9 @@ impl<V: DevVms> Server<V> {
 
     /// Tell the run `run` of the machine `machine` names to stop, by
     /// `way`, and return how the run stands once the cancel is written.
-    /// The one road by which the server cancels a run, through
-    /// [`cancel_run`], the one function that cancels one.
+    /// The one road by which the server cancels a run, as
+    /// [`cancel_run`](crate::cancel_run) cancels one: by a worker in the
+    /// mode [`cancel_of`] gives, whose end [`cancel_told`] reads.
     ///
     /// A cancel that reaches a machine itself asks a person
     /// ([`cancel::asks`]), and `yes` is the proof that one said yes to this
@@ -1083,11 +1249,11 @@ impl<V: DevVms> Server<V> {
         }
         let dev = way == WayIn::Dev;
         let told = {
-            let _no_boot = self.no_boot_beside(dev).await;
-            let _one_run = self.one_run.lock().await;
+            let mut written = Vec::new();
+            let renderer = Renderer::<tokio::io::Sink>::Kept(&mut written);
             let (config, id) = (config.clone(), machine.to_owned());
-            let secrets_dir = self.secrets_dir.clone();
-            match cancel_run(way, config, id, secrets_dir, run.clone()).await {
+            let told = self.worker(way, config, id.clone(), None, cancel_of(&run), renderer);
+            match cancel_told(id, run.clone(), told.await) {
                 Ok(()) => true,
                 Err(AppError::RunOver { .. }) => false,
                 Err(error) => return Err(NoCancel::NotTold(Box::new(error))),
@@ -1906,11 +2072,57 @@ fn bounded(response: CallToolResponse) -> CallToolResponse {
     CallToolResponse::Complete(result)
 }
 
+/// What `plan_tree` returns, by its keys. Each of the four lists here is
+/// what a reading tool that takes `dev` returns, and is null where the
+/// call's dev VM is not up. A debug build holds each to the tool's result
+/// ([`holds_each`]).
+const TREE_KEYS: &[&str] = &["nodes", "cut"];
+
+/// What `runs_list` returns, by its keys.
+const LIST_KEYS: &[&str] = &["runs", "cut", "next"];
+
+/// What `run_events` returns, by its keys.
+const EVENTS_KEYS: &[&str] = &["events", "cut", "next", "ended"];
+
+/// What `plan_preview` returns, by its keys.
+const PREVIEW_KEYS: &[&str] = &["entries", "cut", "digest", "selection", "counts", "covers"];
+
 /// What every tool's description says of a tool error's bound.
 macro_rules! a_tool_error {
     () => {
         "A tool error's text is at most 4 KiB: a longer one holds its first and its last, \
         and between them a line that says how many of its bytes were left out."
+    };
+}
+
+/// What a call with `dev` set to true waits on before it starts anything:
+/// the words every tool that takes `dev` shares, and `dev_run_cancel`. The
+/// number is [`rehearse::BOOT_WAIT`], which a test holds.
+macro_rules! waiting_on_a_dev_vm {
+    () => {
+        "A call that reaches a dev VM first waits up to 180 seconds for the VM to be ready. \
+        The server boots a VM that is not running, and makes one that does not exist yet, \
+        from a cloud image lusid downloads, which can take minutes. \
+        The boot is the server's, and goes on whatever becomes of the call. \
+        One VM boots at a time in a session. \
+        Where the VM is not ready by then, nothing is started in it, \
+        and a later call waits on the same boot. \
+        A boot that fails is a tool error of the call that finds it, and the next call boots anew. \
+        So is a session into the VM that is gone since its boot: \
+        the tool error says so, and the next call boots anew. "
+    };
+}
+
+/// What a reading tool returns of a dev VM: the words the reading tools
+/// that take `dev` share.
+macro_rules! a_dev_vm_that_is_not_up {
+    () => {
+        "A result of a call with `dev` set to true holds `vm`, which is `up` \
+        where the tool read what it returns in the VM. \
+        Where the VM is not ready within the wait, `vm` is `booting`, \
+        or `waiting` where its boot has not begun since another VM of the session is booting, \
+        and every other key of the result is null: that is a result, and no tool error. \
+        Call again until `vm` is `up`. "
     };
 }
 
@@ -1920,15 +2132,13 @@ macro_rules! reaching_for_a_run {
     () => {
         "What reaching the machine does, by the way. \
         On this machine, the run writes lusid's worker into lusid's cache directory here. \
-        In the dev VM, it boots the machine's VM where it is not running, \
-        as `lusid preview <machine> --dev` does, \
-        and copies into it the worker, and into a directory of the run's own \
+        In the dev VM, which the call waited on, \
+        it copies into the VM the worker, and into a directory of the run's own \
         the plan directory, what the plan reads of the project outside that directory, \
         and the plan's secrets where it has any. \
         The secrets go with the VM's own key, which reads them. \
         The run removes its directory at its end, and the worker stays. \
-        A VM that does not exist yet is made first, from a cloud image lusid downloads, \
-        and the VM is left running. \
+        The VM is left running. \
         Over SSH, it connects to the machine and stages lusid's own files \
         under /var/lib/lusid there, with sudo for a user other than root: \
         the worker, and in a directory of the run's own the plan directory, \
@@ -1953,10 +2163,8 @@ macro_rules! reaching_to_read {
         What reaching the machine stages there is lusid's worker, and nothing else: \
         no plan and no secrets. \
         On this machine, the read writes lusid's worker into lusid's cache directory here. \
-        In the dev VM, it boots the machine's VM where it is not running, \
-        as `lusid runs <machine> --dev` does, and copies the worker into it. \
-        A VM that does not exist yet is made first, from a cloud image lusid downloads, \
-        and the VM is left running. \
+        In the dev VM, which the call waited on, it copies the worker into the VM. \
+        The VM is left running. \
         Over SSH, it connects to the machine and puts the worker under /var/lib/lusid there, \
         with sudo for a user other than root, and sets whose that directory and \
         lusid's stage in it are. \
@@ -2081,6 +2289,8 @@ impl<V: DevVms> Server<V> {
             Changes nothing a plan manages. \
             ",
             reaching_for_a_run!(),
+            waiting_on_a_dev_vm!(),
+            a_dev_vm_that_is_not_up!(),
             "A plan error is a tool error that holds the plan file, the line and the column \
             where the error has a place in the file, and the message. \
             In the dev VM and over SSH the file is the copy on the machine. \
@@ -2099,6 +2309,9 @@ impl<V: DevVms> Server<V> {
             Err(error) => return Ok(tool_error("plan_tree", error)),
         };
         let (events, result) = self.run(config, machine, dev, Extent::Parse).await;
+        if let Some(vm) = result.as_ref().err().and_then(not_up) {
+            return Ok(not_up_result(vm, TREE_KEYS));
+        }
         if let Err(ending) = succeeded(&events, result) {
             return Ok(tool_error("plan_tree", ending));
         }
@@ -2111,7 +2324,11 @@ impl<V: DevVms> Server<V> {
         let tree = PlanFlatTree::from(tree);
         let nodes = tree_nodes(&tree, &atom_epoch);
         Ok(match bound::fit(&nodes, bound::MAX_LIST_BYTES) {
-            Ok((nodes, cut)) => CallToolResult::structured(json!({ "nodes": nodes, "cut": cut })),
+            Ok((nodes, cut)) => {
+                let result = json!({ "nodes": nodes, "cut": cut });
+                debug_assert!(holds_each(&result, TREE_KEYS));
+                CallToolResult::structured(with_vm(result, dev))
+            }
             Err(error) => tool_error(
                 "plan_tree",
                 format!("failed to encode the tree as JSON: {error}"),
@@ -2176,7 +2393,10 @@ impl<V: DevVms> Server<V> {
             for as long as it runs: it is the one `change_set_apply` applies, named by its `digest`. \
             ",
             reaching_for_a_run!(),
-            "A file's diff holds the text the file has on the machine and the text the plan \
+            waiting_on_a_dev_vm!(),
+            a_dev_vm_that_is_not_up!(),
+            "No change set is kept of a call whose VM was not up. \
+            A file's diff holds the text the file has on the machine and the text the plan \
             would write. A file whose contents are a secret is shown by its length and its hash. \
             A run that failed is a tool error that holds the message: a plan error with its \
             place in the plan file, and a failed probe with its atom's key. \
@@ -2207,6 +2427,9 @@ impl<V: DevVms> Server<V> {
         };
         let extent = Extent::Preview { selection };
         let (events, result) = self.run(config, machine.clone(), dev, extent).await;
+        if let Some(vm) = result.as_ref().err().and_then(not_up) {
+            return Ok(not_up_result(vm, PREVIEW_KEYS));
+        }
         if let Err(ending) = succeeded(&events, result) {
             return Ok(tool_error("plan_preview", ending));
         }
@@ -2219,14 +2442,18 @@ impl<V: DevVms> Server<V> {
         let counts = counts(&change_set);
         let entries = preview_entries(&change_set);
         Ok(match bound::fit(&entries, bound::MAX_LIST_BYTES) {
-            Ok((entries, cut)) => CallToolResult::structured(json!({
-                "entries": entries,
-                "cut": cut,
-                "digest": change_set.digest(),
-                "selection": change_set.selection(),
-                "counts": counts,
-                "covers": covers(&change_set),
-            })),
+            Ok((entries, cut)) => {
+                let result = json!({
+                    "entries": entries,
+                    "cut": cut,
+                    "digest": change_set.digest(),
+                    "selection": change_set.selection(),
+                    "counts": counts,
+                    "covers": covers(&change_set),
+                });
+                debug_assert!(holds_each(&result, PREVIEW_KEYS));
+                CallToolResult::structured(with_vm(result, dev))
+            }
             Err(error) => tool_error(
                 "plan_preview",
                 format!("failed to encode the change set as JSON: {error}"),
@@ -2283,7 +2510,14 @@ impl<V: DevVms> Server<V> {
             over SSH where the entry has a `remote`, and else on this machine, \
             which must then be the machine named. ",
             reaching_for_a_run!(),
-            "The change set goes where the worker reads it: on this machine into lusid's cache \
+            waiting_on_a_dev_vm!(),
+            "With `dev` set to true the tool waits so before it asks, \
+            so that nobody is asked about a VM that is not up: \
+            a VM that is not ready by then is a tool error that says it is booting, \
+            or waits for its boot, and to call again. Nobody is asked, and no run starts. \
+            The call that brings a yes waits the same, and a VM that is not ready then \
+            is a tool error too. \
+            The change set goes where the worker reads it: on this machine into lusid's cache \
             directory, as a file only this user reads, which is removed once the run is over \
             or as the server ends, \
             and in the dev VM and over SSH into the run's own directory. ",
@@ -2303,22 +2537,21 @@ impl<V: DevVms> Server<V> {
         InputResponses(responses): InputResponses,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
+        let revision = context.protocol_version();
+        let capabilities = context.client_capabilities();
         let outcome = match state {
             // A call that answers no ask is asked, whatever it holds: an
             // answer that came with no ask before it counts for nothing.
-            None => self.ask(&call, &context).await.map(Into::into),
+            None => {
+                let asked = self.ask(&call, revision.as_ref(), capabilities.as_ref());
+                asked.await.map(Into::into)
+            }
             Some(state) => self
                 .answered(&call, &state, responses.as_ref())
                 .await
                 .map(Into::into),
         };
-        outcome.or_else(|error| {
-            let message = format!("{error}. No run was started.");
-            match error {
-                NoRun::CannotAsk(why) => why.refusal("change_set_apply", message).map(Into::into),
-                _ => Ok(tool_error("change_set_apply", message).into()),
-            }
-        })
+        outcome.or_else(NoRun::answer)
     }
 
     #[tool(
@@ -2343,15 +2576,12 @@ impl<V: DevVms> Server<V> {
             the run is its worker's own, and goes on when this call, this session \
             and the server have gone. Read it with `run_events`, with `dev` set to true, \
             from its start to its `ended`. \
-            A VM that is not running is booted first, and one that does not exist yet is made, \
-            from a cloud image lusid downloads, which can take minutes. \
-            A call waits up to 180 seconds for the VM to be ready for a run. \
-            Where it is not ready by then, the tool returns `vm` as `booting` and `run` as null: \
-            no run was started, the VM goes on booting whatever becomes of the call, \
-            and a later call waits on the same boot. Call again until `vm` is `up`. \
-            A boot that fails is a tool error of the call that finds it, and the next call boots anew. \
-            One VM boots at a time, and a call of another tool with `dev` set to true \
-            waits while one does. \
+            ",
+            waiting_on_a_dev_vm!(),
+            "Where the VM is not ready within the wait, the tool returns `run` as null and `vm` \
+            as `booting`, or as `waiting` where its boot has not begun \
+            since another VM of the session is booting: no run was started. \
+            That is a result, and no tool error. Call again until `vm` is `up`. \
             The run copies into the VM the worker, and into a directory of the run's own \
             the plan directory, what the plan reads of the project outside that directory, \
             and the plan's secrets where it has any. \
@@ -2471,11 +2701,13 @@ impl<V: DevVms> Server<V> {
             as `plan_rehearse` and `runs_list` with `dev` set to true give it. \
             `run_cancel` cancels a run on a machine itself, and asks a person. ",
             canceling!(),
-            "A VM that is not running is booted first, as `lusid runs <machine> --dev` boots it, \
-            and the worker is copied into it. \
-            A VM that does not exist yet is made first, from a cloud image lusid downloads, \
-            and the VM is left running: such a VM holds no run, so the call is then a tool error. \
-            A call waits while another call of the session boots a VM. \
+            waiting_on_a_dev_vm!(),
+            "A VM that is not ready within the wait is a tool error that says it is booting, \
+            or waits for its boot, and to call again. Each start of the worker waits so: \
+            where the cancel was written and a later start finds the VM not ready, \
+            the tool error is the one that says the run was told. \
+            The worker is copied into the VM, and the VM is left running. \
+            A VM that was made for the call holds no run, so the call is then a tool error. \
             The runs are those of the VM's own user. ",
             a_tool_error!()
         ),
@@ -2528,6 +2760,8 @@ impl<V: DevVms> Server<V> {
             are null. \
             A machine keeps the newest 100 runs of each kind. ",
             reaching_to_read!(),
+            waiting_on_a_dev_vm!(),
+            a_dev_vm_that_is_not_up!(),
             "A `plan` or an `unread` over 4 KiB as a JSON string is cut to its first 4 KiB, \
             and the row's `shortened` then holds its `field` and its whole length in `bytes`. \
             A `selection` over 4 KiB is left out whole, and `shortened` says so the same way. \
@@ -2568,7 +2802,10 @@ impl<V: DevVms> Server<V> {
         let renderer = Renderer::<tokio::io::Sink>::Kept(&mut written);
         let read = self.read(config, machine.clone(), dev, Read::List, renderer);
         if let Err(error) = read.await {
-            return Ok(tool_error("runs_list", not_read(&machine, &error)));
+            return Ok(match not_up(&error) {
+                Some(vm) => not_up_result(vm, LIST_KEYS),
+                None => tool_error("runs_list", not_read(&machine, &error)),
+            });
         }
         let listing = match runs_listing(&written) {
             Ok(listing) => listing,
@@ -2576,7 +2813,10 @@ impl<V: DevVms> Server<V> {
         };
         Ok(
             match runs_listed(&listing, before.as_ref(), bound::MAX_LIST_BYTES) {
-                Ok(listed) => CallToolResult::structured(listed),
+                Ok(listed) => {
+                    debug_assert!(holds_each(&listed, LIST_KEYS));
+                    CallToolResult::structured(with_vm(listed, dev))
+                }
                 Err(error) => tool_error(
                     "runs_list",
                     format!("failed to encode the runs as JSON: {error}"),
@@ -2662,6 +2902,8 @@ impl<V: DevVms> Server<V> {
             before any machine is reached, a record another version of lusid wrote, \
             and a `from` past what the record holds. ",
             reaching_to_read!(),
+            waiting_on_a_dev_vm!(),
+            a_dev_vm_that_is_not_up!(),
             "A text that is over 4 KiB as a JSON string, a `change`, a `state`, an `operations`, \
             an `error` or the `message`, is cut to its first 4 KiB, \
             and the `shortened` beside it then holds its `field` and its whole length in `bytes`. \
@@ -2696,9 +2938,10 @@ impl<V: DevVms> Server<V> {
             Ok(config) => config,
             Err(error) => return Ok(tool_error("run_events", error)),
         };
-        let refused = |error: AppError| match error {
-            AppError::NoRecord { .. } => tool_error("run_events", error),
-            error => tool_error("run_events", not_read(&machine, &error)),
+        let refused = |error: AppError| match (not_up(&error), error) {
+            (Some(vm), _) => not_up_result(vm, EVENTS_KEYS),
+            (None, error @ AppError::NoRecord { .. }) => tool_error("run_events", error),
+            (None, error) => tool_error("run_events", not_read(&machine, &error)),
         };
         let mut events = runs::Events::from_cursor(run.clone(), from);
         if let Err(error) = self.read_events(&config, &machine, dev, &mut events).await {
@@ -2713,7 +2956,10 @@ impl<V: DevVms> Server<V> {
             events = whole;
         }
         Ok(match events.result() {
-            Ok(result) => CallToolResult::structured(result),
+            Ok(result) => {
+                debug_assert!(holds_each(&result, EVENTS_KEYS));
+                CallToolResult::structured(with_vm(result, dev))
+            }
             Err(error) => tool_error("run_events", error),
         })
     }

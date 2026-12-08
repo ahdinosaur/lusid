@@ -103,6 +103,13 @@ impl Ssh {
             .map_err(SshError::Terminal)
     }
 
+    /// Whether the session has closed: its server went away or closed it,
+    /// so that no channel can be opened in it (`russh` 0.60.2,
+    /// `src/client/mod.rs`, `Handle::is_closed`).
+    pub fn is_closed(&self) -> bool {
+        self.session.is_closed()
+    }
+
     /// Disconnect the SSH session.
     #[tracing::instrument(skip(self))]
     pub async fn disconnect(&mut self) -> Result<(), SshError> {

@@ -68,9 +68,9 @@ lusid apply web --root /mnt/image --yes
 
 1. **Check.** No tool checks a plan. Run `lusid check web` where you have a shell. Where you have none, the rehearsal is what finds a mistake.
 2. **Rehearse.** Call `plan_rehearse` with `machine`. It returns `run`, the name of the run it started.
-   - **`run` is null**: no run started. Call again, until `run` is a name. A boot that failed is a tool error: tell the operator, and stop.
+   - **`run` is null**: no run started. Call again, until `run` is a name. A boot that failed is a tool error: tell the operator, and stop. A tool error that says to call again is none: call again.
    - Read the run with `run_events`, with `dev` set to true, from `0` until `ended` is set.
-   - Rehearse before any other call with `dev` set to true. Such a call waits out a boot with no word, which may be longer than your client lets a call run.
+   - `vm` says how the VM stands: `booting`, or `waiting` where another VM's boot has the turn. Any call with `dev` set to true waits on the VM so, for up to 180 seconds. A reading tool then returns `vm` with null under each other key: call again until `vm` is `up`.
 3. **Preview.** Call `plan_preview` with `machine`. It returns the change set and its `digest`.
 4. **The operator approves.** Tell them each change, and wait for their yes.
 5. **Apply.** Call `change_set_apply` with `machine` and `change_set`, the digest. It returns the run's name, and `run_events` reads the run.

@@ -789,7 +789,7 @@ An MCP client starts this command as a stdio server, for the project `--config` 
 - It runs until the client closes stdin, and then exits `0`, whatever the client asked before: a client may send `server/discover` and go. A stdin that can no longer be read counts as closed. Where an apply the session started is in flight then, the run goes on, and the server names it on stderr as it goes: the session's end is no failure, so the code is `0` and not the `6` of a command that leaves a run.
 - `lusid.toml` is read when the server starts, as for every command, and again at each call of a tool that reads the project, so a tool answers for the file as it stands. A tool that fails returns a tool error, a result with `isError` set and the message as its text, cut where it is long as [A bounded result](#a-bounded-result) says: a `lusid.toml` that no longer loads is one. The one exception is a call of [`change_set_apply`](#change_set_apply) or of [`run_cancel`](#run_cancel-and-dev_run_cancel) from a client on revision 2026-07-28 or later that declares no form, which gets the protocol's own error, as the protocol demands. A call of a tool the server does not list, a writing tool under `--reading` among them, is no tool that fails: it gets the protocol's error for an unknown tool.
 - The server starts one worker at a time. A call that needs a run, or a read of a machine's records, waits while another call's goes on. An apply is not waited out: [`change_set_apply`](#change_set_apply) and [`plan_rehearse`](#plan_rehearse) each return once their run has said its name, and later calls go on beside the run.
-- One dev VM boots at a time. A call that reaches a dev VM waits while one boots. A call that reaches none does not wait on a VM that `plan_rehearse` boots. It does wait where another tool's call boots a VM, since that boot is part of that call's start.
+- One dev VM boots at a time, and a boot is the server's, and no call's. A call that reaches a dev VM waits up to 180 seconds on its VM's boot, and says so where the VM is not up by then: see [A call that reaches a dev VM](#a-call-that-reaches-a-dev-vm). It waits on its VM before it waits its turn to start a worker, so a call that reaches no dev VM waits on no boot.
 
 ### Tools
 
@@ -809,11 +809,11 @@ The protocol's `readOnlyHint` does not tell the kinds apart. It is a hint, and i
 | `run_events` | `machine` and `dev`, as above. `run`, a run's name. `from`, a cursor, `0` where it is not given. | The run's events from the cursor on, the cursor to ask from next, and how the run ended. |
 | `resource_types` | None. | The resource types a plan can declare, each with the params it takes. |
 | `change_set_apply` | `machine` and `dev`, as above. `change_set`, the `digest` a `plan_preview` of this session returned for the machine. | The name of the run that started, once a person has said yes. See [`change_set_apply`](#change_set_apply). |
-| `plan_rehearse` | `machine`, a machine's id, and `select`, as `plan_preview` takes it. No `dev`: it runs in the machine's dev VM and nowhere else. | The name of the run that started in the dev VM, with nobody asked, or that the VM is booting still. See [`plan_rehearse`](#plan_rehearse). |
+| `plan_rehearse` | `machine`, a machine's id, and `select`, as `plan_preview` takes it. No `dev`: it runs in the machine's dev VM and nowhere else. | The name of the run that started in the dev VM, with nobody asked, or that the VM is not up yet. See [`plan_rehearse`](#plan_rehearse). |
 | `run_cancel` | `machine`, a machine's id, and `run`, a run's name. No `dev`: it reaches the machine itself. | Whether the run was told to stop, once a person has said yes, and how the run stands. See [`run_cancel` and `dev_run_cancel`](#run_cancel-and-dev_run_cancel). |
 | `dev_run_cancel` | The same two. No `dev`: it reaches the machine's dev VM and nowhere else. | The same, with nobody asked. |
 
-A result is one JSON object, as the call's `structuredContent`, and the same JSON as its one block of text.
+A result is one JSON object, as the call's `structuredContent`, and the same JSON as its one block of text. A reading tool's result of a call with `dev` set to `true` holds one key more, `vm`, as [A call that reaches a dev VM](#a-call-that-reaches-a-dev-vm) says.
 
 `machines_list` returns the machines under `machines`, and reads `lusid.toml` and nothing else:
 
@@ -874,7 +874,7 @@ The machine is reached as its entry says, as for [`preview <machine>`](#preview-
 | Way in | What it does |
 | --- | --- |
 | This machine, for an entry with no `remote` | Runs the worker on this machine, and writes the worker into lusid's cache directory here. The machine named must be this one, by its hostname. |
-| The dev VM, with `dev` | Boots the machine's VM where it is not running, as [`--dev`](#--dev) does, and makes it first where there is none. The VM is left running. Copies into it the worker, and into a directory of the run's own the plan directory, what the plan reads of the project outside that directory, and the plan's secrets where it has any, with the VM's own key, which reads them. The run removes its directory at its end, and the worker stays. |
+| The dev VM, with `dev` | The call first waits on the VM, as [A call that reaches a dev VM](#a-call-that-reaches-a-dev-vm) says: the server boots it where it is not running, and makes it first where there is none. The VM is left running. Copies into it the worker, and into a directory of the run's own the plan directory, what the plan reads of the project outside that directory, and the plan's secrets where it has any, with the VM's own key, which reads them. The run removes its directory at its end, and the worker stays. |
 | Over SSH, for an entry with a `remote` | Connects to the machine over SSH and stages lusid's own files under `/var/lib/lusid` there, which is root's, with `sudo -n` for a user other than root: the plan directory, what the plan reads of the project outside that directory, and the plan's secrets where it has any, in a directory of the run's own in `/var/lib/lusid/stage`, the SSH user's alone, and the worker, root's, at `/var/lib/lusid/lusid-apply`. The run removes its directory at its end, and the worker stays. A host key seen for the first time is added to `~/.ssh/known_hosts` here. |
 
 A run that did not succeed is a tool error. The tool reads how the run ended from the stream's final event and from how the worker exited, and returns the tree only where both say the run succeeded. A plan error's text holds the plan file, the line and the column where the error has a place in the file, then the message, then how the worker exited. So does a `host-path` or a `resource-prepare` error's, where the plan writes the source:
@@ -1165,7 +1165,7 @@ Both tools reach the machine as its entry says, as [`runs <machine>`](#runs-mach
 | Way in | What it does |
 | --- | --- |
 | This machine, for an entry with no `remote` | Writes the worker into lusid's cache directory here, and reads the records of the user lusid runs as. |
-| The dev VM, with `dev` | Boots the machine's VM where it is not running, as [`--dev`](#--dev) does, and makes it first where there is none. The VM is left running. Copies the worker into it. |
+| The dev VM, with `dev` | The call first waits on the VM, as [A call that reaches a dev VM](#a-call-that-reaches-a-dev-vm) says: the server boots it where it is not running, and makes it first where there is none. The VM is left running. Copies the worker into it. |
 | Over SSH, for an entry with a `remote` | Connects to the machine over SSH and puts the worker at `/var/lib/lusid/lusid-apply`, with `sudo -n` for a user other than root, and sets whose `/var/lib/lusid` and the stage in it are, as every start does. The worker reads root's records. A host key seen for the first time is added to `~/.ssh/known_hosts` here. |
 
 Each sets `readOnlyHint` to `false` and leaves `destructiveHint` unset, as `plan_tree` does: reaching a machine writes lusid's worker there.
@@ -1222,6 +1222,30 @@ The whole catalog is under the list's bound today. The tool takes no argument, s
 
 It sets `readOnlyHint`, as `machines_list` does.
 
+### A call that reaches a dev VM
+
+Five tools take `dev`: `plan_tree`, `plan_preview`, `runs_list`, `run_events` and `change_set_apply`. A call of one with `dev` set to `true` reaches the machine's dev VM, and so does every call of `plan_rehearse` and of `dev_run_cancel`. A VM that is not running is booted first, and one that does not exist yet is made, from a cloud image lusid downloads. That can take minutes, and one client limits a call to 240 seconds. So the boot is the server's, and no call's:
+
+- A call waits up to 180 seconds for the VM to be ready: booted, reached over SSH, and past the first-boot check of its image. It starts nothing meanwhile, and waits its turn to start a worker only once its VM is up.
+- Where the VM is ready by then, the call goes on in it. The result of a reading tool and of `plan_rehearse` then holds `vm` as `up`.
+- Where it is not, the call starts nothing, and says how the VM stands: `booting` where this machine's VM is booting, and `waiting` where its boot has not begun, since another VM of the session is booting.
+  - A reading tool returns that as `vm`, with `null` under every other key the tool returns, and `plan_rehearse` with `run` as `null`. That is a result, and no tool error: nothing failed. Here `runs_list`:
+
+    ```json
+    { "cut": null, "next": null, "runs": null, "vm": "booting" }
+    ```
+
+  - `plan_preview` keeps no change set of such a call.
+  - `change_set_apply` and `dev_run_cancel` answer with a tool error that says the same, and to call again. [`change_set_apply`](#change_set_apply) has what that means for its ask.
+- The boot goes on, whatever becomes of the call. A later call waits on the same boot, for up to 180 seconds more. So call again until `vm` is `up`.
+- A boot that fails is a tool error of the call that finds it, and the next call boots anew.
+- One VM boots at a time in a session. The boot of a second machine's VM waits its turn, and a call for that machine returns `waiting` until its boot begins. A VM that is running waits its turn too: its boot is then the connection over SSH and the first-boot check.
+- A boot hands the call that finds it up the session it opened into the VM. Where that session is gone by then, since the VM went down or was started again, the call is a tool error that says so, and that says to call again: the next call boots anew.
+- The lock is the server's own. A `lusid` at a terminal that starts the same VM at the same instant is not kept apart from it.
+- A server that ends while a VM is being made cuts that where it stands, as an `apply <machine> --dev` that is ended there does. A VM that has started goes on booting.
+
+The commands are not so: `preview <machine> --dev` and the others boot their VM in the command, where a person watches.
+
 ### `change_set_apply`
 
 `change_set_apply` applies one approved change set to one machine. Of the server's two tools that apply, it is the one that can reach a machine itself.
@@ -1270,6 +1294,8 @@ A client on revision 2026-07-28 or later that declares no `elicitation` in form 
 
 A client that is handed the form and never answers gets no run either.
 
+**In a dev VM, the VM is up before anybody is asked.** With `dev` set, the call waits on the machine's VM as [A call that reaches a dev VM](#a-call-that-reaches-a-dev-vm) says, before it asks. A boot that failed, and a plan or a secrets directory whose `..` follows a symlink, are tool errors there too, with nobody asked. A VM that is not ready by then is a tool error that says it is booting, or waits for its boot, and to call again: nobody is asked, and no run starts. The call that brings the yes waits the same, so a VM that went down since the ask is a tool error too, and its yes is spent: call again for a new ask.
+
 **What the ask does not hold.** It stops a mistake, and no more. A client may hand the server's form to its model, or to a hook that answers for the person, and the server cannot tell. Who may reach the machine is settled by the credentials that reach it, its SSH key and its `sudo`, which stay the operator's.
 
 **What it returns.** The run's name, once the run has said it:
@@ -1309,23 +1335,18 @@ What reaching the machine stages is what `apply <machine>` stages, by each way i
 - What reaching the VM stages is what `apply <machine> --dev` stages, the plan's secrets among it, for the VM's own key.
 - A command the plan declares runs in the VM, with the VM's network and those secrets. What it reaches from there is the plan's own to answer for: lusid keeps the run in the VM, and not what the plan does there.
 
-**Where the VM is not up.** A VM that is not running is booted first, and one that does not exist yet is made, from a cloud image lusid downloads. That can take minutes, and one client limits a call to 240 seconds. So the boot is the server's, and no call's:
+**Where the VM is not up.** The call waits on its VM as [A call that reaches a dev VM](#a-call-that-reaches-a-dev-vm) says, for up to 180 seconds:
 
-- A call waits up to 180 seconds for the VM to be ready for a run: booted, reached over SSH, and past the first-boot check of its image.
 - Where the VM is ready by then, the call starts the run and returns its name.
-- Where it is not, the call starts no run, and returns that the VM is booting:
+- Where it is not, the call starts no run, and returns how the VM stands, as `booting` or as `waiting`:
 
   ```json
   { "machine": "web", "run": null, "select": [], "vm": "booting" }
   ```
 
-- The boot goes on, whatever becomes of the call. A later call waits on the same boot, for up to 180 seconds more, and starts the run once the VM is ready. So call again until `vm` is `up`.
+- A later call waits on the same boot, for up to 180 seconds more, and starts the run once the VM is ready. So call again until `vm` is `up`.
 - No run starts between two calls. A rehearsal applies the plan as it stands at the call that returns its name.
 - A call the client canceled, or gave up on, goes on in the server. Where it was waiting on its VM, or on its turn to start behind another call's run, the run still starts once that wait ends, and its name goes to nobody. `runs_list` with `dev` set names it.
-- A boot that fails is a tool error of the call that finds it, and the next call boots anew.
-- One VM boots at a time. The boot of a second machine's VM waits its turn. So does a call of another tool with `dev` set, for as long as the boot takes, which can be longer than a client lets a call run. A rehearsal waits on such a call in its turn, and returns `booting` where that call has not ended in time.
-- The lock is the server's own. A `lusid` at a terminal that starts the same VM at the same instant is not kept apart from it.
-- A server that ends while a VM is being made cuts that where it stands, as an `apply <machine> --dev` that is ended there does. A VM that has started goes on booting.
 
 Each of these is a tool error, and no run starts. Every tool error the tool makes itself ends with the sentence "No run was started":
 
@@ -1333,7 +1354,7 @@ Each of these is a tool error, and no run starts. Every tool error the tool make
 - a plan whose `..` follows a symlink, with [the error a check gives](#check), and a secrets directory whose `..` follows one, each before any VM is booted. A mistake a check finds for another cause stops no rehearsal: the run in the VM says it, as a run at a terminal does
 - a plan that could not be read for what the run stages, for a fault of lusid's and no mistake of the plan, before any VM is booted
 - a boot that failed
-- a run that ended before it said its name, as beside an apply in flight in the VM
+- a run that ended before it said its name, as beside an apply in flight in the VM, or over a session into the VM that is gone since its boot
 
 Arguments that do not read are refused before the tool runs, with a tool error in the words of the protocol's library.
 
@@ -1377,7 +1398,7 @@ Each of these is a tool error, and no run is told to stop. Such an error ends wi
 
 Two tool errors do not end so: the one that says the run was told to stop and that the read of how it stands failed, and the one that says the run was told, has ended and that the read of what it leaves owed failed.
 
-What reaching the run stages is lusid's worker, and nothing else: no plan and no secrets. The worker is started twice, once to write the cancel beside the run's record and once to read the machine's listing of its runs, and a third time for a run that has ended, to read its record for what it leaves owed. `dev_run_cancel` boots a VM that is not running, as `runs <machine> --dev` does, and a VM made so holds no run.
+What reaching the run stages is lusid's worker, and nothing else: no plan and no secrets. The worker is started twice, once to write the cancel beside the run's record and once to read the machine's listing of its runs, and a third time for a run that has ended, to read its record for what it leaves owed. `dev_run_cancel` waits on its VM before each of those starts, as [A call that reaches a dev VM](#a-call-that-reaches-a-dev-vm) says. A VM that is not ready by then is a tool error that says so, and to call again: it is the one that says the run was told, where the cancel was written first. A VM made for the call holds no run.
 
 **`run_cancel` asks a person on every call**, and no run is told to stop without their yes. The run may be one the operator started at their own terminal. The two asks are those of [`change_set_apply`](#change_set_apply): the client's, by `_meta["anthropic/requiresUserInteraction"]`, and the server's own form, by the protocol's `input_required`. The form says what the yes is to:
 

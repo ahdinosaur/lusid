@@ -781,6 +781,23 @@ fn a_tool_error_for_an_argument_that_does_not_read_is_cut_to_the_bound_too() {
     assert!(!project.target().exists(), "no run started: {run}");
 }
 
+/// What a tool that takes `dev` says of the wait a call makes on its dev
+/// VM's boot.
+const DEV_VM_WAIT: &str = "A call that reaches a dev VM first waits up to 180 seconds for the VM to be ready. \
+     The server boots a VM that is not running, and makes one that does not exist yet, \
+     from a cloud image lusid downloads, which can take minutes. \
+     The boot is the server's, and goes on whatever becomes of the call. \
+     One VM boots at a time in a session. \
+     Where the VM is not ready by then, nothing is started in it, \
+     and a later call waits on the same boot.";
+
+/// What a reading tool that takes `dev` says of a result where its dev VM
+/// is not up.
+const DEV_VM_NOT_UP: &str = "Where the VM is not ready within the wait, `vm` is `booting`, \
+     or `waiting` where its boot has not begun since another VM of the session is booting, \
+     and every other key of the result is null: that is a result, and no tool error. \
+     Call again until `vm` is `up`.";
+
 #[test]
 fn each_tool_that_reaches_a_machine_says_what_that_does_each_way() {
     let project = ScratchProject::new();
@@ -823,10 +840,10 @@ fn each_tool_that_reaches_a_machine_says_what_that_does_each_way() {
             // This machine.
             "On this machine, the read writes lusid's worker into lusid's cache directory here.",
             // The dev VM.
-            "In the dev VM, it boots the machine's VM where it is not running, \
-             as `lusid runs <machine> --dev` does, and copies the worker into it. \
-             A VM that does not exist yet is made first, from a cloud image lusid downloads, \
-             and the VM is left running.",
+            "In the dev VM, which the call waited on, it copies the worker into the VM. \
+             The VM is left running.",
+            DEV_VM_WAIT,
+            DEV_VM_NOT_UP,
             // Over SSH.
             "Over SSH, it connects to the machine and puts the worker under /var/lib/lusid there, \
              with sudo for a user other than root, and sets whose that directory and \
@@ -856,15 +873,15 @@ fn each_tool_that_reaches_a_machine_says_what_that_does_each_way() {
             // This machine.
             "On this machine, the run writes lusid's worker into lusid's cache directory here.",
             // The dev VM.
-            "In the dev VM, it boots the machine's VM where it is not running, \
-             as `lusid preview <machine> --dev` does, \
-             and copies into it the worker, and into a directory of the run's own \
+            "In the dev VM, which the call waited on, \
+             it copies into the VM the worker, and into a directory of the run's own \
              the plan directory, what the plan reads of the project outside that directory, \
              and the plan's secrets where it has any. \
              The secrets go with the VM's own key, which reads them. \
              The run removes its directory at its end, and the worker stays. \
-             A VM that does not exist yet is made first, from a cloud image lusid downloads, \
-             and the VM is left running.",
+             The VM is left running.",
+            DEV_VM_WAIT,
+            DEV_VM_NOT_UP,
             // Over SSH.
             "Over SSH, it connects to the machine and stages lusid's own files \
              under /var/lib/lusid there, with sudo for a user other than root: \

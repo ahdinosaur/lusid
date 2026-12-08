@@ -222,7 +222,7 @@ impl Previewed {
 
     /// The change set kept for `machine`, where it is the one `digest`
     /// names.
-    fn named(&self, machine: &str, dev: bool, digest: &str) -> Result<&ChangeSet, Refused> {
+    pub fn named(&self, machine: &str, dev: bool, digest: &str) -> Result<&ChangeSet, Refused> {
         let Some(kept) = self.by_target.get(&(machine.to_owned(), dev)) else {
             return Err(Refused::NonePreviewed {
                 machine: machine.to_owned(),

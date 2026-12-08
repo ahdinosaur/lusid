@@ -674,6 +674,12 @@ pub enum AppError {
     )]
     RunOver { machine_id: String, run: RunName },
 
+    /// A call of an MCP tool started nothing in its machine's dev VM: the
+    /// VM was not handed to it, or the session into it is gone. No command
+    /// comes here: one boots its VM itself.
+    #[error("nothing was started in the dev VM: {0}")]
+    NoDevVm(#[from] mcp::NoDevVm),
+
     /// `runs` followed a run to its final event, which says the run did
     /// not succeed. `code` is what a worker exits with for that ending,
     /// and so what `lusid` exits with: the read itself went well.
@@ -1458,9 +1464,27 @@ pub(crate) async fn cancel_run(
 ) -> Result<(), AppError> {
     let mut written = Vec::new();
     let renderer = Renderer::<tokio::io::Stdout>::Kept(&mut written);
-    let mode = Mode::Runs(Read::Cancel { run: run.clone() });
+    let mode = cancel_of(&run);
     let id = machine_id.clone();
-    match cmd_run(way, config, id, secrets_dir, None, mode, renderer).await {
+    let told = cmd_run(way, config, id, secrets_dir, None, mode, renderer).await;
+    cancel_told(machine_id, run, told)
+}
+
+/// The mode of the worker that writes a cancel to the run `run`. With
+/// [`cancel_told`] it is a cancel, for a caller that starts the worker by
+/// a road of its own, as the MCP server does into a dev VM.
+pub(crate) fn cancel_of(run: &RunName) -> Mode {
+    Mode::Runs(Read::Cancel { run: run.clone() })
+}
+
+/// What a cancel of the run `run` of `machine_id` came to, where `told`
+/// is how the worker that was to write it ended: as [`cancel_run`] says.
+pub(crate) fn cancel_told(
+    machine_id: String,
+    run: RunName,
+    told: Result<(), AppError>,
+) -> Result<(), AppError> {
+    match told {
         Err(error) if is_no_record(&error) => Err(AppError::NoRecord { machine_id, run }),
         Err(error) if is_run_over(&error) => Err(AppError::RunOver { machine_id, run }),
         told => told,

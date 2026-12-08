@@ -658,13 +658,17 @@ pub(crate) struct Worker {
 /// One way into a machine: what `lusid` needs of a machine to run a worker
 /// on it. `local`, `dev` and `remote` each meet it, and a new way in, such
 /// as a root that is entered and not booted, is one more type that does.
-pub(crate) trait Way {
+///
+/// Each method's future is `Send`, and so is a [`Session`]'s, so that a
+/// run by a way whose session's type is not named can go on a task: the
+/// MCP server's run in a dev VM, which a test hands a stand-in.
+pub(crate) trait Way: Send {
     /// Put on the machine what the worker needs there, lusid's own files
     /// and no more, and start the worker. A step that fails ends the run
     /// before any worker starts, and the start lets go of the run's own
     /// directory, or the local way's change set, where it staged one: no
     /// worker began that would give it back.
-    async fn start(&mut self) -> Result<Worker, AppError>;
+    fn start(&mut self) -> impl Future<Output = Result<Worker, AppError>> + Send;
 
     /// Give back what the way took for this run and the run does not give
     /// back itself: its session, and for the local way the change set it
@@ -674,7 +678,7 @@ pub(crate) trait Way {
     /// What the dev and the remote way staged for the run is the run's to
     /// give back: its worker removes it at the run's end, which may come
     /// after `lusid` has gone.
-    async fn give_back(&mut self);
+    fn give_back(&mut self) -> impl Future<Output = ()> + Send;
 }
 
 /// Run a worker on the machine `way` reaches, render its stream to its end
@@ -789,7 +793,7 @@ pub(crate) type Ran = (Option<u32>, String, String);
 /// The connection the dev and the remote way reach their machine over,
 /// and the way into a root its root. Every step one of them takes there
 /// is one of these five, so a stand-in for the session sees them all.
-pub(crate) trait Session {
+pub(crate) trait Session: Send {
     /// Run a short **one-shot** command to its end, where the caller wants
     /// to inspect the output (bootstrap, install, cleanup).
     ///
@@ -797,14 +801,17 @@ pub(crate) trait Session {
     /// blocks until both stdout and stderr hit EOF, which only happens when
     /// the remote process closes its file descriptors. The worker is
     /// started through [`start`](Self::start).
-    async fn run(&mut self, command: &str) -> Result<Ran, AppError>;
+    fn run(&mut self, command: &str) -> impl Future<Output = Result<Ran, AppError>> + Send;
 
     /// Put one of lusid's own files, or a directory of them, on the
     /// machine.
-    async fn put(&mut self, volume: SshVolume) -> Result<(), AppError>;
+    fn put(&mut self, volume: SshVolume) -> impl Future<Output = Result<(), AppError>> + Send;
 
     /// Start the worker, through the machine's shell.
-    async fn start(&mut self, command: &WorkerCommand) -> Result<Worker, AppError>;
+    fn start(
+        &mut self,
+        command: &WorkerCommand,
+    ) -> impl Future<Output = Result<Worker, AppError>> + Send;
 
     /// Start the worker's file as what holds a run's directory for this
     /// start, through the machine's shell: a process of this session,
@@ -813,11 +820,22 @@ pub(crate) trait Session {
     /// stdin ends. It ends then, and its stdin ends
     /// when the session closes, whoever closes it. So a start that is
     /// ended leaves a directory nobody holds, and takes no step for it.
-    async fn hold(&mut self, command: &WorkerCommand) -> Result<Worker, AppError>;
+    fn hold(
+        &mut self,
+        command: &WorkerCommand,
+    ) -> impl Future<Output = Result<Worker, AppError>> + Send;
 
     /// Close the session. It cannot fail the run, so it logs what goes
     /// wrong.
-    async fn close(&mut self);
+    fn close(&mut self) -> impl Future<Output = ()> + Send;
+
+    /// Whether the connection has gone since it was opened, so that no
+    /// step can be taken over it: its machine went down, or closed it.
+    /// For a caller that was handed a session some time ago, as the MCP
+    /// server is by a dev VM's boot. A session that cannot go says no.
+    fn gone(&self) -> bool {
+        false
+    }
 }
 
 impl Session for Ssh {
@@ -865,6 +883,9 @@ impl Session for Ssh {
         if let Err(err) = self.disconnect().await {
             tracing::debug!(?err, "ssh disconnect failed");
         }
+    }
+    fn gone(&self) -> bool {
+        self.is_closed()
     }
 }
 
@@ -914,6 +935,7 @@ pub(crate) mod stand_in {
         fails_puts_at: Option<&'static str>,
         disk: Option<PathBuf>,
         in_flight_until: Option<watch::Receiver<()>>,
+        gone: bool,
     }
 
     impl StandIn {
@@ -926,6 +948,7 @@ pub(crate) mod stand_in {
                 fails_puts_at: None,
                 disk: None,
                 in_flight_until: None,
+                gone: false,
             }
         }
 
@@ -964,6 +987,13 @@ pub(crate) mod stand_in {
         /// as `put that failed at <where>`, and nothing is put.
         pub fn failing_puts_at(mut self, text: &'static str) -> Self {
             self.fails_puts_at = Some(text);
+            self
+        }
+
+        /// The same session, which has gone: its machine went down since
+        /// it was opened.
+        pub fn gone(mut self) -> Self {
+            self.gone = true;
             self
         }
 
@@ -1088,6 +1118,10 @@ pub(crate) mod stand_in {
 
         async fn close(&mut self) {
             self.steps.push("close".to_owned());
+        }
+
+        fn gone(&self) -> bool {
+            self.gone
         }
     }
 
