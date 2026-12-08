@@ -2151,20 +2151,31 @@ fn draw_ui(frame: &mut ratatui::Frame, app: &mut TuiApp, outcome: Option<&Result
             ("change set", text, usize::from(frame.area().height / 3))
         }),
     };
-    let pane = pane.map(|(title, text, most)| {
+    // Below it, once the run is over, what it leaves owed: a stop's pane
+    // may stand above it, as for a run that stopped in a later epoch than
+    // the change that owes a handler. It may take a quarter of the screen.
+    let quarter = usize::from(frame.area().height / 4);
+    let owed = left_owed(app).map(|owed| {
+        let text = owed_text(owed, inner_width, quarter.saturating_sub(2));
+        (LEFT_OWED, text, quarter)
+    });
+    let sized = |(title, text, most): (&'static str, Text<'static>, usize)| {
         let height = wrapped_rows(&text, inner_width) + 2;
         (title, text, height.min(most) as u16)
-    });
-    let pane_height = pane.as_ref().map_or(0, |(_, _, height)| *height);
+    };
+    let pane = pane.map(sized);
+    let owed = owed.map(sized);
+    let height_of = |pane: &Option<(_, _, u16)>| pane.as_ref().map_or(0, |(_, _, height)| *height);
     let layout = Layout::default()
         .direction(Direction::Vertical)
         .constraints(
             [
-                Constraint::Length(1),           // header strip
-                Constraint::Length(1),           // tab strip
-                Constraint::Length(pane_height), // a stop, an ask, or a preview's change set
-                Constraint::Min(3),              // body
-                Constraint::Length(1),           // footer hints / filter prompt
+                Constraint::Length(1),                // header strip
+                Constraint::Length(1),                // tab strip
+                Constraint::Length(height_of(&pane)), // a stop, an ask, or a preview's change set
+                Constraint::Length(height_of(&owed)), // what the run leaves owed
+                Constraint::Min(3),                   // body
+                Constraint::Length(1),                // footer hints / filter prompt
             ]
             .as_ref(),
         )
@@ -2172,19 +2183,21 @@ fn draw_ui(frame: &mut ratatui::Frame, app: &mut TuiApp, outcome: Option<&Result
 
     draw_header(frame, layout[0], app, outcome);
     draw_tab_strip(frame, layout[1], app);
-    if let Some((title, text, _)) = pane {
-        let widget = Paragraph::new(text)
-            .block(Block::default().borders(Borders::ALL).title(title))
-            .wrap(Wrap { trim: false });
-        frame.render_widget(widget, layout[2]);
+    for (pane, area) in [(pane, layout[2]), (owed, layout[3])] {
+        if let Some((title, text, _)) = pane {
+            let widget = Paragraph::new(text)
+                .block(Block::default().borders(Borders::ALL).title(title))
+                .wrap(Wrap { trim: false });
+            frame.render_widget(widget, area);
+        }
     }
-    let body = layout[3];
+    let body = layout[4];
     match app.page {
         UiPage::Tree => draw_tree_page(frame, body, app),
         UiPage::Epochs => draw_epochs_page(frame, body, app),
         UiPage::Stderr => draw_stderr_page(frame, body, app),
     }
-    draw_footer(frame, layout[4], app);
+    draw_footer(frame, layout[5], app);
     if app.show_help {
         draw_help_overlay(frame, body, app);
     }
@@ -2491,6 +2504,26 @@ fn fit_items(
         lines.push(Line::from(format!("  and {unnamed} more")));
     }
     Text::from(lines)
+}
+
+/// The items whose handlers the run leaves owed, read from the fold alone
+/// ([`AppView::owed`]), once the run is over: it ended, or its stream
+/// ended with no final event, which a session's close did not cut. `None`
+/// while the run goes on, and for one that leaves nothing owed.
+fn left_owed(app: &TuiApp) -> Option<&[PlanPath]> {
+    let view = &app.app_view;
+    let over = view.ending.is_some() || (app.stream_ended && !app.end_not_reported);
+    (over && !view.owed.is_empty()).then_some(view.owed.as_slice())
+}
+
+/// What a run leaves owed, as the pane below the one of a stop holds it:
+/// each item by its path, as many as fit a pane `width` columns wide
+/// inside and at most `most` rows tall, then a count of the rest. The
+/// plain log's `[left owed]` line names the same.
+fn owed_text(owed: &[PlanPath], width: u16, most: usize) -> Text<'static> {
+    let head = Line::from("the run leaves the on_change of these items owed:");
+    let items = owed.iter().map(|item| vec![bullet_line(&item.to_string())]);
+    fit_items(head, items.collect(), 0, width, most)
 }
 
 /// What a yes to the ask before a cancel does, as the pane above the pages
@@ -2913,6 +2946,10 @@ fn status_summary(app: &TuiApp, outcome: Option<&Result<(), TuiError>>) -> (Stri
 /// What the screen says of a run whose stream was cut by its session's
 /// close, with no final event: the run is its worker's, and did not fail.
 const SESSION_CLOSED: &str = "session closed: the run goes on";
+
+/// The title of the pane that names what a run leaves owed, as the plain
+/// log's `[left owed]` line does.
+const LEFT_OWED: &str = "left owed";
 
 /// Whether `outcome` is a worker whose end was not reported: the session to
 /// its machine closed with no exit status, as a lost connection does. A
@@ -10301,6 +10338,73 @@ mod tests {
         assert_eq!(back.ending(), Some(&succeeded));
     }
 
+    /// The events of an apply of [`web_tree`] that owes the handlers of
+    /// `web` once its change of `/a` begins, and that stops, as `ending`
+    /// says, before those handlers run: canceled, say, before its second
+    /// epoch's probes.
+    fn web_stopped_before_its_handler(ending: Option<RunEnding>) -> Vec<AppUpdate> {
+        let mut events = web_apply_begins();
+        let change = events
+            .iter()
+            .position(|event| matches!(event, AppUpdate::OperationsApplyEpochAdded { .. }))
+            .expect("the change's phase");
+        let owed = AppUpdate::HandlersOwed {
+            items: vec!["web".parse().expect("a path")],
+        };
+        events.insert(change, owed);
+        events.extend(ending.map(AppUpdate::RunEnded));
+        events
+    }
+
+    /// The ending of a run canceled before its second epoch's probes.
+    fn canceled_before_the_second_epoch() -> RunEnding {
+        RunEnding::Aborted {
+            resource_epoch: 1,
+            at: AbortedAt::Probes,
+            by: AbortedBy::Cancel,
+        }
+    }
+
+    /// The pane that names what a run leaves owed stands once the run is
+    /// over: it ended, or its stream ended with no final event, as a
+    /// record of a killed worker does. It does not stand while the run
+    /// goes on, for a stream a closed session cut, whose run goes on, nor
+    /// for a run that settled what it owed.
+    #[test]
+    fn what_a_run_leaves_owed_has_its_pane_once_the_run_is_over_and_only_then() {
+        let pane = |screen: &mut Screen| draw_screen(&mut screen.app).contains(LEFT_OWED);
+
+        let mut in_flight = came_back();
+        let lines = stream_of(web_stopped_before_its_handler(None));
+        read(&mut in_flight, "runs web", &lines);
+        assert!(!pane(&mut in_flight), "a run in flight leaves nothing yet");
+        // The record ends there: its worker was killed.
+        let _ = in_flight.app.end_stream();
+        in_flight.app.child_exited = true;
+        let shown = draw_screen(&mut in_flight.app);
+        assert!(shown.contains(plain::NOT_ENDED_LINE), "{shown}");
+        assert!(shown.contains(LEFT_OWED), "{shown}");
+        assert!(shown.contains("  • web"), "{shown}");
+
+        // A live run's stream that its session's close cut.
+        let mut cut = Screen::new();
+        read(&mut cut, "apply web", &lines);
+        let _ = cut.app.end_stream();
+        cut.app.end_not_reported = true;
+        assert!(!pane(&mut cut), "the run goes on");
+
+        // A run that fired the handler leaves nothing owed.
+        let mut settled = web_stopped_before_its_handler(None);
+        settled.push(AppUpdate::HandlersSettled {
+            items: vec!["web".parse().expect("a path")],
+        });
+        settled.push(AppUpdate::RunEnded(RunEnding::Succeeded {
+            had_changes: true,
+        }));
+        let mut app = app_after_run("apply web", settled);
+        assert!(!draw_screen(&mut app).contains(LEFT_OWED));
+    }
+
     #[test]
     fn a_record_with_no_final_event_is_followed_to_the_run_s_final_event() {
         let lines = web_record();
@@ -11009,6 +11113,43 @@ mod tests {
             left => panic!("{left:?}"),
         };
         assert!(matches!(failure, WorkerFailure::Exited { code: 1 }));
+    }
+
+    /// A run canceled between a change and the handler the change fires
+    /// leaves the handler owed, and the screen of its record names the
+    /// handler so, read from the fold alone. The screen its live run ended
+    /// on does too.
+    #[tokio::test]
+    async fn the_screen_of_a_record_whose_run_stopped_between_a_change_and_its_handler_names_the_handler_as_owed()
+     {
+        let ending = canceled_before_the_second_epoch();
+        let lines = stream_of(web_stopped_before_its_handler(Some(ending)));
+        for mut screen in [came_back(), Screen::new()] {
+            let (_, _) = shown(&mut screen, async |hands| {
+                hands.writes(&lines).await;
+                hands.stream_ends();
+                hands.worker_ends(Ok(()));
+                let seen = hands.sees(LEFT_OWED).await;
+                assert!(seen.text.contains("aborted at epoch 2"), "{}", seen.text);
+                assert!(
+                    seen.text
+                        .contains("the run leaves the on_change of these items owed:"),
+                    "{}",
+                    seen.text
+                );
+                assert!(seen.text.contains("  • web"), "{}", seen.text);
+                hands.press(KeyCode::Char('q'));
+            })
+            .await;
+            let owed: Vec<String> = screen
+                .app
+                .app_view
+                .owed
+                .iter()
+                .map(|item| item.to_string())
+                .collect();
+            assert_eq!(owed, ["web"]);
+        }
     }
 
     /// A stream that ended with no final event fails the run `lusid`

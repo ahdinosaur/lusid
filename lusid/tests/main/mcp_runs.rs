@@ -345,6 +345,8 @@ fn the_events_tool_asked_from_0_and_then_from_each_cursor_gives_the_record_s_eve
             "ask": null,
             "differences": [],
             "differences_cut": null,
+            "owed": [],
+            "owed_cut": null,
             "shortened": [],
         })
     );

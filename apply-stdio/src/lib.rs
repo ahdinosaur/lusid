@@ -1492,6 +1492,26 @@ pub enum AppViewError {
     KeyNamesTwoAtoms { atom: AtomKey },
 }
 
+/// Fold `update` into `owed`, the items whose handlers a run leaves owed so
+/// far, in the order they came to be owed: an item
+/// [`AppUpdate::HandlersOwed`] names is added once, and one
+/// [`AppUpdate::HandlersSettled`] names is taken out. Every other event
+/// leaves it as it is. [`AppView::owed`] is folded by it, and so is a
+/// reader that keeps nothing else of a run.
+pub fn fold_owed(owed: &mut Vec<PlanPath>, update: &AppUpdate) {
+    match update {
+        AppUpdate::HandlersOwed { items } => {
+            for item in items {
+                if !owed.contains(item) {
+                    owed.push(item.clone());
+                }
+            }
+        }
+        AppUpdate::HandlersSettled { items } => owed.retain(|item| !items.contains(item)),
+        _ => {}
+    }
+}
+
 impl AppView {
     /// Fold one [`AppUpdate`] into the view. See [`LeafState`] for the
     /// per-leaf transition diagram.
@@ -1666,16 +1686,7 @@ impl AppView {
                 self.unknowns_applied_offline
                     .push((resource_epoch, summary));
             }
-            HandlersOwed { items } => {
-                for item in items {
-                    if !self.owed.contains(&item) {
-                        self.owed.push(item);
-                    }
-                }
-            }
-            HandlersSettled { items } => {
-                self.owed.retain(|owed| !items.contains(owed));
-            }
+            HandlersOwed { .. } | HandlersSettled { .. } => fold_owed(&mut self.owed, &update),
             OperationApplyStart { index: (e, o) } => {
                 let op = self.op_mut(e, o)?;
                 op.is_complete = false;

@@ -653,7 +653,7 @@ A handler is the `on_change` of a plan item. It is **owed** from the start of th
   - An operation counts for each item that has a handler written alike it. Two items' handlers that are alike are one operation where their kind merges, as commands and `systemd` operations do, and its end may settle several items.
   - No kind of operation an `on_change` takes is merged into one that is written another way. Were one to be, the worker could not tell which operation a handler went into, so each operation of that kind in its epoch of operations would count for the handler's item.
   - A handler whose operation failed is never settled, and neither is one the run stopped before.
-- **What a run leaves owed** is each item a `HandlersOwed` named, less each a `HandlersSettled` named. `AppView::owed` holds it, in the order the items came to be owed. It needs no final event, so it holds for the stream of a killed worker.
+- **What a run leaves owed** is each item a `HandlersOwed` named, less each a `HandlersSettled` named. `AppView::owed` holds it, in the order the items came to be owed, folded by `fold_owed`, which a reader that keeps no view folds through too. It needs no final event, so it holds for the stream of a killed worker.
   - A handler fires at least once, and a reader may find one owed that ran: a worker killed between a handler's end and its `HandlersSettled` leaves it so.
 - **On a machine that is not booted**, an item whose every `on_change` operation is nothing to do there is never named: the run starts none of them (`OperationsLeftOffline`). An item with any other operation, as a command, is owed as on any machine.
 - A preview sends neither event: it makes no change.

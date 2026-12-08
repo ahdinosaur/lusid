@@ -37,6 +37,7 @@ use crate::harness::{
 };
 use crate::mcp::{plan_preview, text, value};
 use crate::mcp_apply::{apply, previewed, yes};
+use crate::mcp_cancel::{run_cancel, yes_to_both};
 use crate::mcp_runs::{run_events, runs_list};
 use crate::preview::program_then_command;
 
@@ -1534,6 +1535,43 @@ const AFTER_THE_CHANGE: &str = "OperationApplyComplete";
 /// `conf` owed.
 const LEFT_OWED: &str = "[left owed] the on_change of conf";
 
+/// A project of [`directory_with_a_handler_plan`] whose one apply was
+/// canceled between its change and the handler the change fires, with
+/// the run's name: the change was made and the handler never ran. The
+/// `lusid` that canceled it followed its record to its end, and named the
+/// handler as owed.
+fn canceled_between_the_change_and_its_handler() -> (ScratchProject, String) {
+    let project = ScratchProject::new();
+    let reloaded = project.target().join("reloaded");
+    project.write_plan(&directory_with_a_handler_plan(
+        &project.target(),
+        &format!("touch {}", reloaded.display()),
+    ));
+    let HeldRun {
+        project,
+        lusid,
+        watched,
+        run,
+        held,
+        _gate,
+    } = held_at(project, AFTER_THE_CHANGE);
+
+    let (mut canceler, mut log) = tell_to_stop(&project, &run);
+    drop(held);
+    let lusid = over(&project, watched, lusid);
+    assert_eq!(lusid.code, Some(130), "{lusid}");
+    assert!(project.target().is_dir(), "the change was made");
+    assert!(!reloaded.exists(), "the handler never ran");
+    let (followed, _) = within_budget("the lusid that canceled to end", move || {
+        let mut followed = String::new();
+        log.read_to_string(&mut followed)
+            .expect("read lusid's stderr");
+        (followed, canceler.wait().expect("wait on lusid"))
+    });
+    assert!(followed.contains(LEFT_OWED), "{followed}");
+    (project, run)
+}
+
 /// A run is canceled between its change and the handler the change
 /// fires. The plain log of its record names the handler as owed, as its
 /// last line of the run, after the final event's. So does the plain log
@@ -1542,29 +1580,8 @@ const LEFT_OWED: &str = "[left owed] the on_change of conf";
 #[test]
 fn the_plain_log_of_the_record_of_a_run_stopped_between_a_change_and_its_handler_names_the_handler_as_owed()
  {
-    let project = ScratchProject::new();
-    let reloaded = project.target().join("reloaded");
-    project.write_plan(&directory_with_a_handler_plan(
-        &project.target(),
-        &format!("touch {}", reloaded.display()),
-    ));
-    let held = held_at(project, AFTER_THE_CHANGE);
-    let (project, run) = (&held.project, &held.run);
-
-    let (mut canceler, mut log) = tell_to_stop(project, run);
-    drop(held.held);
-    let lusid = over(project, held.watched, held.lusid);
-    assert_eq!(lusid.code, Some(130), "{lusid}");
-    assert!(project.target().is_dir(), "the change was made");
-    assert!(!reloaded.exists(), "the handler never ran");
-    // The lusid that canceled followed the run's record to its end.
-    let (followed, _) = within_budget("the lusid that canceled to end", move || {
-        let mut followed = String::new();
-        log.read_to_string(&mut followed)
-            .expect("read lusid's stderr");
-        (followed, canceler.wait().expect("wait on lusid"))
-    });
-    assert!(followed.contains(LEFT_OWED), "{followed}");
+    let (project, run) = canceled_between_the_change_and_its_handler();
+    let (project, run) = (&project, &run);
 
     let shown = project.lusid(&["runs", MACHINE, run]);
     assert_eq!(shown.code, Some(130), "{shown}");
@@ -1598,6 +1615,66 @@ fn the_plain_log_of_the_record_of_a_run_stopped_between_a_change_and_its_handler
         "run did not end: its record holds no final event"
     );
     assert_eq!(at(LEFT_OWED), Some(did_not_end + 1), "{shown}");
+}
+
+/// Over the record of that run, the events tool names the handler as
+/// owed in `ended`, from the record's start and from a cursor past the
+/// event that said it, and each of the two events of what is owed is an
+/// entry that names its items. A cancel tool that finds the run over
+/// names it too.
+#[test]
+fn the_events_tool_and_a_cancel_tool_over_the_record_of_a_run_stopped_between_a_change_and_its_handler_name_the_handler_as_owed()
+ {
+    let (project, run) = canceled_between_the_change_and_its_handler();
+    let lines = lines_of(&project.only_record_file());
+    let owed_at = lines
+        .iter()
+        .position(|line| matches!(line.event, AppUpdate::HandlersOwed { .. }))
+        .expect("the record says the handler is owed") as u64;
+    let past_it = owed_at + 2;
+
+    let ((whole, from_past_it), server) = project.mcp(&["mcp"], async |client| {
+        (
+            run_events(client, MACHINE, &run, 0).await,
+            run_events(client, MACHINE, &run, past_it).await,
+        )
+    });
+
+    assert_eq!(server.code, Some(0), "{server}");
+    let whole = value(&whole);
+    let entries = whole["events"].as_array().expect("events is an array");
+    let owed = entries
+        .iter()
+        .find(|entry| entry["event"] == "HandlersOwed")
+        .expect("an entry of the event");
+    assert_eq!(owed["seq"], owed_at, "{server}");
+    assert_eq!(owed["items"], json!(["conf"]), "{server}");
+    assert!(
+        !entries
+            .iter()
+            .any(|entry| entry["event"] == "HandlersSettled"),
+        "no handler was settled: {server}"
+    );
+    for result in [whole, value(&from_past_it)] {
+        let ended = &result["ended"];
+        assert_eq!(ended["how"], "aborted", "{server}");
+        assert_eq!(ended["owed"], json!(["conf"]), "{server}");
+        assert_eq!(ended["owed_cut"], Value::Null, "{server}");
+    }
+    let first = &value(&from_past_it)["events"][0];
+    assert_eq!(first["seq"], past_it, "{server}");
+
+    // A cancel tool finds the run over, tells it nothing, and returns what
+    // it leaves owed as the events tool does.
+    let person = Person::who_answers(yes_to_both());
+    let (over, server) =
+        project.mcp_asking(&person, &[], async |client| run_cancel(client, &run).await);
+    assert_eq!(server.code, Some(0), "{server}");
+    let over = value(&over);
+    assert_eq!(over["told"], false, "{over}");
+    assert_eq!(over["ended"]["how"], "aborted", "{over}");
+    assert_eq!(over["owed"], json!(["conf"]), "{over}");
+    assert_eq!(over["owed_cut"], Value::Null, "{over}");
 }
 
 /// A live run's plain log says the same: a handler that failed stays

@@ -963,6 +963,35 @@ enum NoCancel {
         #[source]
         error: Box<AppError>,
     },
+
+    /// The run has ended, and the read of its record for what it leaves
+    /// owed failed. `told` is whether the cancel was written first.
+    #[error(
+        "the run {run} {}has ended, and what it leaves owed was not read: {error}",
+        if *told { "was told to stop and " } else { "" }
+    )]
+    OwedNotRead {
+        run: RunName,
+        told: bool,
+        #[source]
+        error: Box<OwedNotRead>,
+    },
+}
+
+/// Why what a run that has ended leaves owed was not read off its record.
+#[derive(Error, Debug)]
+enum OwedNotRead {
+    /// The record was not read.
+    #[error(transparent)]
+    Read(#[from] AppError),
+
+    /// A line of the record did not fold.
+    #[error(transparent)]
+    Fold(#[from] runs::EventsError),
+
+    /// What is owed could not be written as JSON.
+    #[error("failed to encode what is owed as JSON: {0}")]
+    Json(#[from] serde_json::Error),
 }
 
 impl NoCancel {
@@ -970,7 +999,9 @@ impl NoCancel {
     /// that left the run untold, that none was told.
     fn text(&self) -> String {
         match self {
-            Self::ToldAndNotRead { .. } => format!("{self}."),
+            Self::ToldAndNotRead { .. } | Self::OwedNotRead { told: true, .. } => {
+                format!("{self}.")
+            }
             _ => format!("{self}. No run was told to stop."),
         }
     }
@@ -1001,6 +1032,15 @@ struct Canceled {
 
     /// Whether the run is in flight still.
     in_flight: bool,
+
+    /// The items whose `on_change` handlers the run leaves owed, each by
+    /// its path, as `run_events` gives them in its `ended`: `None` for a
+    /// run that has not ended, and as many as fit
+    /// [`bound::MAX_ITEM_BYTES`].
+    owed: Option<Vec<serde_json::Value>>,
+
+    /// What was cut from `owed`.
+    owed_cut: Option<bound::Cut>,
 }
 
 impl<V: DevVms> Server<V> {
@@ -1025,7 +1065,9 @@ impl<V: DevVms> Server<V> {
     /// The cancel is written and not waited out: the run takes it once
     /// what it has out has ended. A run that is over is told nothing, and
     /// is returned as it ended. How the run stands is read off the
-    /// machine's listing, after the cancel.
+    /// machine's listing, after the cancel, and what a run that has ended
+    /// leaves owed off its record, read whole, since a listing reads no
+    /// record's middle.
     async fn tell_to_stop(
         &self,
         way: WayIn,
@@ -1052,7 +1094,13 @@ impl<V: DevVms> Server<V> {
         tracing::info!(machine, %run, told, "a tool's cancel was written, or found its run over");
         let mut written = Vec::new();
         let renderer = Renderer::<tokio::io::Sink>::Kept(&mut written);
-        let read = self.read(config, machine.to_owned(), dev, Read::List, renderer);
+        let read = self.read(
+            config.clone(),
+            machine.to_owned(),
+            dev,
+            Read::List,
+            renderer,
+        );
         let listed = read.await.and_then(|()| runs_listing(&written));
         let listed = listed.and_then(|listing| {
             let found = listing.runs.into_iter().find(|listed| listed.run == run);
@@ -1062,14 +1110,32 @@ impl<V: DevVms> Server<V> {
             })
         });
         match listed {
-            Ok(listed) => Ok(Canceled {
-                run,
-                machine: machine.to_owned(),
-                dev,
-                told,
-                ended: runs::ended_of(&listed),
-                in_flight: listed.in_flight,
-            }),
+            Ok(listed) => {
+                let (owed, owed_cut) = match listed.ended {
+                    Some(_) => {
+                        let owed = self.left_owed(&config, machine, dev, &run).await;
+                        let owed =
+                            owed.and_then(|owed| Ok(bound::fit(&owed, bound::MAX_ITEM_BYTES)?));
+                        let (owed, cut) = owed.map_err(|error| NoCancel::OwedNotRead {
+                            run: run.clone(),
+                            told,
+                            error: Box::new(error),
+                        })?;
+                        (Some(owed), cut)
+                    }
+                    None => (None, None),
+                };
+                Ok(Canceled {
+                    run,
+                    machine: machine.to_owned(),
+                    dev,
+                    told,
+                    ended: runs::ended_of(&listed),
+                    in_flight: listed.in_flight,
+                    owed,
+                    owed_cut,
+                })
+            }
             Err(error) if told => Err(NoCancel::ToldAndNotRead {
                 run,
                 error: Box::new(error),
@@ -1078,6 +1144,58 @@ impl<V: DevVms> Server<V> {
                 run,
                 error: Box::new(error),
             }),
+        }
+    }
+
+    /// What the run `run` of the machine `machine` names, or of its dev VM,
+    /// leaves owed: a fold of its whole record. `Err` says why it was not
+    /// read.
+    async fn left_owed(
+        &self,
+        config: &Config,
+        machine: &str,
+        dev: bool,
+        run: &RunName,
+    ) -> Result<Vec<PlanPath>, OwedNotRead> {
+        let mut events = runs::Events::from_cursor(run.clone(), 0);
+        self.read_events(config, machine, dev, &mut events).await?;
+        Ok(events.left_owed()?)
+    }
+
+    /// Read the record of the run `events` folds, of the machine
+    /// `machine` names or of its dev VM, from the fold's point on, with no
+    /// follow, into the fold. A run the machine keeps no record of is
+    /// [`AppError::NoRecord`].
+    async fn read_events(
+        &self,
+        config: &Config,
+        machine: &str,
+        dev: bool,
+        events: &mut runs::Events,
+    ) -> Result<(), AppError> {
+        let run = events.run().clone();
+        let point = events.point();
+        let read = Read::Show {
+            run: run.clone(),
+            from: point,
+            // The tool never waits on a run.
+            follow: false,
+            answers: false,
+        };
+        // How the run ended is read by the fold, from the line itself.
+        let mut shown = None;
+        let renderer = Renderer::JsonOfRecord {
+            out: events,
+            from: point,
+            ended: &mut shown,
+        };
+        let read = self.read(config.clone(), machine.to_owned(), dev, read, renderer);
+        match read.await {
+            Err(error) if is_no_record(&error) => Err(AppError::NoRecord {
+                machine_id: machine.to_owned(),
+                run,
+            }),
+            read => read,
         }
     }
 
@@ -1823,6 +1941,7 @@ macro_rules! canceling {
         and so do the operations that ran. \
         A cancel that comes while a change is out lets the change end \
         and starts no handler that the change fires, and no later apply fires that handler. \
+        Once the run has ended, `run_events` names that handler's item in its `ended`, under `owed`. \
         A run that ends before it takes the cancel ends as it would have, as `succeeded` among it. \
         A preview takes a cancel too, and then gives no change set. \
         Returns `run`, `machine` and `dev`, and `told`: true where the cancel was written \
@@ -1833,20 +1952,26 @@ macro_rules! canceling {
         `at`, `how`, `had_changes`, `kind` and `epoch`. \
         `in_flight` is whether the run is in flight still: \
         read it with `run_events` until its `ended` is set. \
+        `owed` is null where the run has not ended, and else names each item whose `on_change` \
+        handlers the run leaves owed, by its path, as the `owed` of `run_events` does: \
+        a run that has ended has its record read once more for it. \
+        `owed_cut` says what was cut of it past 8 KiB, and is null for all of it. \
         A run that is over is told nothing, and nothing changes: \
         `told` is false, and `ended` says how the run ended, \
         or is null for a run that did not end, whose worker was killed. \
         A run the machine keeps no record of is a tool error, \
         and so is a `run` that is no run's name, before any machine is reached. \
         A tool error ends with `No run was told to stop.`, \
-        but the one that says the run was told and how it stands was not read. \
+        but the one that says the run was told and how it stands was not read, \
+        and the one that says the run was told and what it leaves owed was not read. \
         Arguments that do not read are refused before the tool runs, \
         in words of the protocol's library. \
         The tool runs no command of its caller's. \
         The cancel starts lusid's worker where the run is, \
         which writes the cancel beside the run's record and ends: \
         it runs no plan, is no run and keeps no record of its own. \
-        A second start of the worker then reads the machine's listing of its runs. \
+        A second start of the worker then reads the machine's listing of its runs, \
+        and for a run that has ended a third reads its record. \
         What reaching the run stages there is lusid's worker, and nothing else: \
         no plan and no secrets. "
     };
@@ -2450,6 +2575,11 @@ impl<V: DevVms> Server<V> {
             changed since the preview. A `Handlers` difference has the `item` whose \
             `on_change` the atom fires where no approval covers it: the change set does not \
             hold it for that atom as it would fire, and no yes to an ask covered the atom's change. \
+            `owed` names each item whose `on_change` handlers the run leaves owed, by its path: \
+            each item a `HandlersOwed` entry names, less each a later `HandlersSettled` entry names, \
+            read from the whole record, whatever the cursor. \
+            A record with no final event has no `ended`: what a run that did not end leaves owed \
+            is read from those two entries, from the record's start. \
             Each key of `ended` is null, or an empty list, where it does not apply. \
             The run has no more events once `ended` is set and `cut` is null. \
             An entry of `events` holds its `seq`, its sequence number, `at`, when it was written, \
@@ -2467,6 +2597,8 @@ impl<V: DevVms> Server<V> {
             `UnknownsAppliedOffline` holds the `atoms` an epoch changes with no approval, \
             since the machine is not booted and the preview could not know those changes. \
             `OperationApplyComplete` holds the `error` of an operation that failed, or null. \
+            `HandlersOwed` holds the `items` whose `on_change` handlers came to be owed, \
+            and `HandlersSettled` the `items` that are settled, each by its path. \
             No result holds what an operation printed: an `OperationOutput` entry stands for \
             each chunk of output from its `seq` through its `through`, and holds how many \
             `chunks` and `bytes` the operation wrote on `stdout` and on `stderr`, and none of them. \
@@ -2485,8 +2617,9 @@ impl<V: DevVms> Server<V> {
             "A text that is over 4 KiB as a JSON string, a `change`, a `state`, an `operations`, \
             an `error` or the `message`, is cut to its first 4 KiB, \
             and the `shortened` beside it then holds its `field` and its whole length in `bytes`. \
-            The `differences` are at most 8 KiB, cut at a whole difference: \
-            `differences_cut` is then `returned` and `total`, and is null for all of them. \
+            The `differences` and the `owed` are at most 8 KiB together, the differences first, \
+            each cut at a whole item: `differences_cut` or `owed_cut` is then `returned` and `total`, \
+            and is null for all of them. \
             The `events` and `ended` are at most 24 KiB together. \
             A list over that is cut at a whole entry: `cut` is then `returned` and `total`, \
             how many of how many entries the list holds of those the record held from the cursor on, \
@@ -2514,35 +2647,21 @@ impl<V: DevVms> Server<V> {
             Ok(config) => config,
             Err(error) => return Ok(tool_error("run_events", error)),
         };
+        let refused = |error: AppError| match error {
+            AppError::NoRecord { .. } => tool_error("run_events", error),
+            error => tool_error("run_events", not_read(&machine, &error)),
+        };
         let mut events = runs::Events::from_cursor(run.clone(), from);
-        let point = events.point();
-        let read = Read::Show {
-            run: run.clone(),
-            from: point,
-            // The tool never waits on a run.
-            follow: false,
-            answers: false,
-        };
-        // How the run ended is read by the fold, from the line itself.
-        let mut shown = None;
-        let renderer = Renderer::JsonOfRecord {
-            out: &mut events,
-            from: point,
-            ended: &mut shown,
-        };
-        match self
-            .read(config, machine.clone(), dev, read, renderer)
-            .await
-        {
-            Ok(()) => {}
-            Err(error) if is_no_record(&error) => {
-                let error = AppError::NoRecord {
-                    machine_id: machine,
-                    run,
-                };
-                return Ok(tool_error("run_events", error));
+        if let Err(error) = self.read_events(&config, &machine, dev, &mut events).await {
+            return Ok(refused(error));
+        }
+        // What the run leaves owed may be said before the point the read
+        // began at.
+        if let Some(mut whole) = events.read_again_whole() {
+            if let Err(error) = self.read_events(&config, &machine, dev, &mut whole).await {
+                return Ok(refused(error));
             }
-            Err(error) => return Ok(tool_error("run_events", not_read(&machine, &error))),
+            events = whole;
         }
         Ok(match events.result() {
             Ok(result) => CallToolResult::structured(result),

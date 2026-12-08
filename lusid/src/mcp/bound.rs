@@ -43,7 +43,8 @@ pub const MAX_TEXT_BYTES: usize = 4 * 1024;
 /// differences of a run that stopped stand beside its events.
 ///
 /// A third of [`MAX_LIST_BYTES`]. What stands beside the events of a run
-/// is then its differences, at most this, a message of
+/// is then its differences and what it leaves owed, at most this
+/// together, a message of
 /// [`MAX_TEXT_BYTES`], and a few hundred bytes of words of a fixed
 /// length: under 13 KiB. So the list always has room for one item, and a
 /// cursor always moves on.

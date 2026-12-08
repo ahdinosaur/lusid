@@ -28,7 +28,7 @@ use tokio::io::AsyncWrite;
 
 use lusid_apply_stdio::{
     AppUpdate, Difference, EpochAsk, ListedRun, OutputStream, Phase, RunEnding, RunErrorKind,
-    RunName, Sequenced, Unapproved,
+    RunName, Sequenced, Unapproved, fold_owed,
 };
 use lusid_plan::{PlanPath, SelectionName};
 use lusid_render::{DiffOptions, Render, render_change};
@@ -202,6 +202,15 @@ struct Ended {
     /// What was cut from `differences`.
     differences_cut: Option<Cut>,
 
+    /// The items whose `on_change` handlers the run leaves owed, each by
+    /// its path, in the order they came to be owed: a fold of the whole
+    /// record, whatever the cursor. As many as fit
+    /// [`bound::MAX_ITEM_BYTES`] together with `differences`.
+    owed: Vec<Value>,
+
+    /// What was cut from `owed`.
+    owed_cut: Option<Cut>,
+
     /// The `message`, where it was cut.
     shortened: Vec<Shortened>,
 }
@@ -240,8 +249,14 @@ fn difference_entry(unapproved: &Unapproved) -> DifferenceEntry<'_> {
     }
 }
 
-/// How the run ended whose final event is the line `seq`, written at `at`.
-fn ended(seq: u64, at: String, ending: &RunEnding) -> Result<Ended, serde_json::Error> {
+/// How the run ended whose final event is the line `seq`, written at `at`,
+/// and which leaves the handlers of `owed` owed.
+fn ended(
+    seq: u64,
+    at: String,
+    ending: &RunEnding,
+    owed: &[PlanPath],
+) -> Result<Ended, serde_json::Error> {
     let mut shortened = Vec::new();
     let (message, ask, found): (_, _, &[Unapproved]) = match ending {
         RunEnding::Succeeded { .. } | RunEnding::Aborted { .. } => (None, None, &[]),
@@ -258,7 +273,13 @@ fn ended(seq: u64, at: String, ending: &RunEnding) -> Result<Ended, serde_json::
         } => (None, Some(ask_word(*ask)), differences.as_slice()),
     };
     let found: Vec<DifferenceEntry> = found.iter().map(difference_entry).collect();
-    let (differences, differences_cut) = bound::fit(&found, bound::MAX_ITEM_BYTES)?;
+    // The two lists are within the one bound together, so that the events
+    // beside them have room for an entry: the differences leave room for
+    // the brackets of an empty `owed`.
+    let (differences, differences_cut) = bound::fit(&found, bound::MAX_ITEM_BYTES - 2)?;
+    let differences_bytes = serde_json::to_string(&differences)?.len();
+    let room = bound::MAX_ITEM_BYTES.saturating_sub(differences_bytes);
+    let (owed, owed_cut) = bound::fit(owed, room)?;
     Ok(Ended {
         seq,
         how: how_ended(at, ending),
@@ -266,6 +287,8 @@ fn ended(seq: u64, at: String, ending: &RunEnding) -> Result<Ended, serde_json::
         ask,
         differences,
         differences_cut,
+        owed,
+        owed_cut,
         shortened,
     })
 }
@@ -383,12 +406,16 @@ enum EventEntry {
         operations_total: usize,
     },
 
-    /// Handlers have come to be owed. The entry holds the event's name
-    /// alone.
-    HandlersOwed {},
+    /// The items whose `on_change` handlers have come to be owed, each by
+    /// its path.
+    HandlersOwed {
+        items: Vec<PlanPath>,
+    },
 
-    /// Handlers are settled. The entry holds the event's name alone.
-    HandlersSettled {},
+    /// The items whose `on_change` handlers are settled, each by its path.
+    HandlersSettled {
+        items: Vec<PlanPath>,
+    },
 
     /// The `on_change` operations an epoch starts none of, since the
     /// machine is not booted: a line for each, as lusid shows it to a
@@ -631,8 +658,8 @@ fn event_entry(seq: u64, event: AppUpdate, shortened: &mut Vec<Shortened>) -> Ev
             atom,
             operations_total: count_tree_leaves(&operations),
         },
-        AppUpdate::HandlersOwed { .. } => EventEntry::HandlersOwed {},
-        AppUpdate::HandlersSettled { .. } => EventEntry::HandlersSettled {},
+        AppUpdate::HandlersOwed { items } => EventEntry::HandlersOwed { items },
+        AppUpdate::HandlersSettled { items } => EventEntry::HandlersSettled { items },
         AppUpdate::OperationsLeftOffline {
             resource_epoch,
             operations,
@@ -773,12 +800,23 @@ pub(super) enum EventsError {
 /// it. So a call from the cursor a run's last result gave says how the run
 /// ended, as that result did.
 ///
+/// What a run leaves owed is a fold of its whole record, and a line before
+/// the point may say it. So a read from a point past the record's first
+/// two lines that comes to the final event is made again, from the start
+/// ([`Events::read_again_whole`]), and keeps the same entries.
+///
 /// It keeps entries only until they are over the list's bound, and counts
-/// the rest, so what it holds is bounded whatever the record's length.
+/// the rest, so what it holds is bounded whatever the record's length, but
+/// for the items owed so far: no more than the plan has items, for a record
+/// a worker wrote.
 #[derive(Debug)]
 pub(super) struct Events {
     run: RunName,
     from: u64,
+
+    /// Whether the read is of the whole record, from its start, and not
+    /// from the line before the cursor.
+    whole: bool,
 
     /// The bytes of a line whose end has not been written yet.
     pending: Vec<u8>,
@@ -807,6 +845,9 @@ pub(super) struct Events {
     /// when it was written, and what it says.
     ended: Option<(u64, String, RunEnding)>,
 
+    /// The items whose handlers the lines read so far leave owed.
+    owed: Vec<PlanPath>,
+
     /// Why a line could not be folded, the first that could not.
     fault: Option<serde_json::Error>,
 }
@@ -817,6 +858,7 @@ impl Events {
         Self {
             run,
             from,
+            whole: false,
             pending: Vec::new(),
             at_a_cursor: from == 0,
             kept: Vec::new(),
@@ -825,13 +867,36 @@ impl Events {
             total: 0,
             open: None,
             ended: None,
+            owed: Vec::new(),
             fault: None,
         }
     }
 
-    /// The point to read the record from: the line before the cursor.
+    /// A fold of the whole record of `run`, for a result from the cursor
+    /// `from`: where a read from the point came to the final event, and
+    /// the record may say before the point what the run owes.
+    pub(super) fn read_again_whole(&self) -> Option<Self> {
+        let past_the_start = self.point() > 1;
+        (self.ended.is_some() && past_the_start && !self.whole).then(|| Self {
+            whole: true,
+            ..Self::from_cursor(self.run.clone(), self.from)
+        })
+    }
+
+    /// The run whose record the fold reads.
+    pub(super) fn run(&self) -> &RunName {
+        &self.run
+    }
+
+    /// The point to read the record from: the line before the cursor, or
+    /// the record's start for a fold of the whole record. The version, line
+    /// 0, is read ahead of the point always.
     pub(super) fn point(&self) -> u64 {
-        self.from.saturating_sub(1)
+        if self.whole {
+            0
+        } else {
+            self.from.saturating_sub(1)
+        }
     }
 
     /// Take the next bytes of the record, and fold each line they end.
@@ -860,12 +925,13 @@ impl Events {
         if let AppUpdate::RunEnded(ending) = &event {
             self.ended = Some((seq, time(at), ending.clone()));
         }
+        fold_owed(&mut self.owed, &event);
         if seq + 1 == self.from {
             self.at_a_cursor = true;
         }
         if seq < self.from {
-            // The version, which every read opens with, or the line
-            // before the cursor.
+            // The version, which every read opens with, the line before
+            // the cursor, or a line before it in a read from the start.
             return;
         }
         let output = said_of_output(&event);
@@ -928,6 +994,19 @@ impl Events {
         }
     }
 
+    /// The items whose handlers the run leaves owed, where the fold read
+    /// the whole record, from 0: what a cancel tool returns of a run that
+    /// has ended.
+    pub(super) fn left_owed(mut self) -> Result<Vec<PlanPath>, EventsError> {
+        debug_assert_eq!(self.point(), 0, "a fold of the whole record");
+        let last = std::mem::take(&mut self.pending);
+        self.fold_line(&last);
+        match self.fault {
+            Some(fault) => Err(EventsError::Fault(fault)),
+            None => Ok(self.owed),
+        }
+    }
+
     /// What the events tool returns of the read: the entries from the
     /// cursor that fit the bound with how the run ended beside them, the
     /// cut, the cursor to ask from next, and how the run ended, where the
@@ -946,7 +1025,10 @@ impl Events {
             });
         }
         let ended = match self.ended {
-            Some((seq, at, ending)) => Some(ended(seq, at, &ending).map_err(EventsError::Json)?),
+            Some((seq, at, ending)) => {
+                let ended = ended(seq, at, &ending, &self.owed);
+                Some(ended.map_err(EventsError::Json)?)
+            }
             None => None,
         };
         let ended = serde_json::to_value(ended).map_err(EventsError::Json)?;
@@ -1057,6 +1139,19 @@ mod tests {
     /// first line, then each line from the point on.
     fn read(events: &[AppUpdate], from: u64) -> Result<Value, EventsError> {
         let mut fold = Events::from_cursor(run(), from);
+        write_record(&mut fold, events);
+        // As the tool does, where the read must be made again.
+        if let Some(mut whole) = fold.read_again_whole() {
+            write_record(&mut whole, events);
+            assert!(whole.read_again_whole().is_none(), "one read again at most");
+            fold = whole;
+        }
+        fold.result()
+    }
+
+    /// Write the record of `events` to `fold`, as its worker writes it for
+    /// the read: the first line, then each line from the point on.
+    fn write_record(fold: &mut Events, events: &[AppUpdate]) {
         let point = fold.point().max(1) as usize;
         let written = lines(0, events.to_vec());
         let first = written.first().into_iter();
@@ -1067,7 +1162,6 @@ mod tests {
             fold.take(head);
             fold.take(tail);
         }
-        fold.result()
     }
 
     fn failed(kind: RunErrorKind, message: &str) -> AppUpdate {
@@ -1217,6 +1311,67 @@ mod tests {
         assert_eq!(seqs(1).first(), Some(&(1, 1)));
         assert_eq!(seqs(5), [(5, 5), (6, 6), (7, 7), (8, 8), (9, 9)]);
         assert_eq!(seqs(9), [(9, 9)]);
+    }
+
+    /// The items whose handlers a run leaves owed are a fold of its whole
+    /// record, so `ended` names them from every cursor, one past the
+    /// events that said them among them. Each of the two events is an
+    /// entry that names its items.
+    #[test]
+    fn ended_names_what_the_run_leaves_owed_from_every_cursor_and_each_event_of_it_names_its_items()
+    {
+        let items = |paths: &[&str]| -> Vec<PlanPath> {
+            let paths = paths.iter().map(|path| path.parse().expect("a path"));
+            paths.collect()
+        };
+        let mut events = vec![
+            AppUpdate::StreamVersion { version: 31 },
+            AppUpdate::HandlersOwed {
+                items: items(&["web/conf", "db"]),
+            },
+            AppUpdate::OperationApplyStart { index: (0, 0) },
+            AppUpdate::OperationApplyComplete {
+                index: (0, 0),
+                error: None,
+            },
+            AppUpdate::HandlersSettled {
+                items: items(&["db"]),
+            },
+            AppUpdate::RunEnded(RunEnding::Aborted {
+                resource_epoch: 0,
+                at: AbortedAt::Operation { index: (1, 0) },
+                by: AbortedBy::Cancel,
+            }),
+        ];
+
+        let whole = read(&events, 0).expect("a result");
+        assert_eq!(
+            whole["events"][1],
+            json!({
+                "seq": 1,
+                "at": AT_SHOWN,
+                "event": "HandlersOwed",
+                "items": ["web/conf", "db"],
+                "shortened": [],
+            })
+        );
+        assert_eq!(whole["events"][4]["event"], "HandlersSettled");
+        assert_eq!(whole["events"][4]["items"], json!(["db"]));
+        for from in 0..=6 {
+            let ended = &read(&events, from).expect("a result")["ended"];
+            assert_eq!(ended["owed"], json!(["web/conf"]), "from {from}: {ended}");
+            assert_eq!(ended["owed_cut"], Value::Null, "from {from}");
+        }
+
+        // A run that settled each item it owed leaves none.
+        events.insert(
+            5,
+            AppUpdate::HandlersSettled {
+                items: items(&["web/conf"]),
+            },
+        );
+        let ended = &read(&events, 7).expect("a result")["ended"];
+        assert_eq!(ended["owed"], json!([]), "{ended}");
     }
 
     #[test]
@@ -1443,6 +1598,8 @@ mod tests {
                     difference("/e", "Handlers", Value::Null, json!("web/conf")),
                 ],
                 "differences_cut": null,
+                "owed": [],
+                "owed_cut": null,
                 "shortened": [],
             })
         );
@@ -1458,6 +1615,8 @@ mod tests {
                 "ask": ask,
                 "differences": found,
                 "differences_cut": null,
+                "owed": [],
+                "owed_cut": null,
                 "shortened": [],
             })
         };
@@ -1561,6 +1720,47 @@ mod tests {
         // the last, with its comma.
         let one_more = differences[0].to_string().len() + 1;
         assert!(bytes + one_more > bound::MAX_ITEM_BYTES, "cut at the bound");
+    }
+
+    /// What a run leaves owed shares the bound of its differences, so that
+    /// `ended` leaves the events room for an entry. Each list cut says so,
+    /// with or without differences beside it.
+    #[test]
+    fn what_a_run_leaves_owed_and_its_differences_are_within_one_bound_together_and_each_cut_says_so()
+     {
+        let owed = AppUpdate::HandlersOwed {
+            items: (0..2000)
+                .map(|at| format!("item{at:05}").parse().expect("a path"))
+                .collect(),
+        };
+        let with_differences = [
+            AppUpdate::StreamVersion { version: 31 },
+            owed.clone(),
+            not_as_approved_for(500),
+        ];
+        let alone = [
+            AppUpdate::StreamVersion { version: 31 },
+            owed,
+            failed(RunErrorKind::Operation { atoms: Vec::new() }, "failed"),
+        ];
+
+        for (events, differences_total) in [(&with_differences[..], 500), (&alone[..], 0)] {
+            let ended = read(events, 0).expect("a result")["ended"].clone();
+            let owed = ended["owed"].as_array().expect("an array");
+            assert_eq!(
+                ended["owed_cut"],
+                json!({ "returned": owed.len(), "total": 2000 })
+            );
+            let bytes = ended["differences"].to_string().len() + ended["owed"].to_string().len();
+            assert!(bytes <= bound::MAX_ITEM_BYTES, "{bytes} bytes");
+            if differences_total == 0 {
+                // The keys are of one length: one more is as long as the
+                // last, with its comma.
+                assert_eq!(owed[0], "item00000");
+                let one_more = owed[0].to_string().len() + 1;
+                assert!(bytes + one_more > bound::MAX_ITEM_BYTES, "cut at the bound");
+            }
+        }
     }
 
     #[test]

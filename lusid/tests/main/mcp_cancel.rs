@@ -31,14 +31,14 @@ const AT_THE_FIRST_CHANGE: &str = "OperationApplyStart";
 
 /// A yes to each of the two asks a session here is handed: the apply
 /// tool's and the cancel tool's, each of which reads its own box.
-fn yes_to_both() -> Value {
+pub(crate) fn yes_to_both() -> Value {
     json!({ "action": "accept", "content": { "apply": true, "cancel": true } })
 }
 
 /// Call `run_cancel` for the run `run` of the project's machine. The
 /// client answers the server's ask with whoever is at it, and sends the
 /// call again.
-async fn run_cancel(client: &McpClient, run: &str) -> CallToolResult {
+pub(crate) async fn run_cancel(client: &McpClient, run: &str) -> CallToolResult {
     let arguments = json!({ "machine": MACHINE, "run": run });
     call_with(client, "run_cancel", arguments).await
 }
@@ -125,6 +125,7 @@ fn a_held_run_the_apply_tool_started_is_canceled_by_its_handle_with_the_ask_answ
     let told = json!({
         "run": run, "machine": MACHINE, "dev": false,
         "told": true, "ended": null, "in_flight": true,
+        "owed": null, "owed_cut": null,
     });
     assert_eq!(*value(&canceled), told, "{server}");
     assert_eq!(*value(&again), told, "{server}");
@@ -396,6 +397,8 @@ fn a_cancel_of_a_run_that_has_ended_says_so_by_the_run_s_name_and_changes_nothin
     assert_eq!(over["in_flight"], false, "{over}");
     assert_eq!(over["ended"]["how"], "succeeded", "{over}");
     assert_eq!(over["ended"]["had_changes"], true, "{over}");
+    assert_eq!(over["owed"], json!([]), "nothing owed: {over}");
+    assert_eq!(over["owed_cut"], Value::Null, "{over}");
     // The record and the target are as they were.
     assert_eq!(
         fs::read_to_string(project.record_file(&run)).expect("read the record"),

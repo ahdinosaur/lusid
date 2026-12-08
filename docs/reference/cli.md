@@ -427,6 +427,7 @@ On a terminal, with neither `--no-tui` nor `--json`, `runs <machine> <run>` draw
   - A cancel that could not be sent says why in that pane, as for a run that ended meanwhile, and the key is offered again.
   - A yes is kept by a screen that is left before the cancel is written: lusid gives the terminal back and waits for it, unless a signal ends lusid first. Where it then fails, lusid says so on stderr.
 - **A run that did not end** reads `run did not end: its record holds no final event` in the header, and lusid exits `1` as with the plain log.
+- **A run that leaves a handler owed** has a pane `left owed` below the one of a stop, once the run is over: it ended, or it did not end. The pane names each item whose `on_change` the run leaves owed, by its path, as the plain log's `[left owed]` line does, and a screen too short for them all counts the rest. The screen of a live run that ended so has it too.
 - **A run the machine keeps no record of** leaves no screen up: the refusal is printed as with no terminal.
 - `runs <machine> <run> --cancel` tells the run to stop before the screen is drawn. Its line that the run was told is on stderr, so it shows once the screen is left, and the screen still offers `x`.
 
@@ -444,7 +445,7 @@ run aborted at epoch 2, before its operation 3.1: it was canceled
 - **So a cancel waits for what is out.** A command that never ends holds the cancel with it. End that command on the machine, which fails its operation and the run, or kill the worker outright, which leaves a record with no final event.
 - **It ends as aborted**, and the command exits `130`. The final event says where the run stood and what stopped it: before an epoch's probes, at its ask, or before one of its operations, which the final event's line names by its place in the stream. Every operation the record says started has its end there too.
 - **What it changed stays changed.** Epochs applied before it stay applied, and so do the operations of the epoch that ran. Applying again carries on from there.
-- **A handler it never fired is named as owed.** Where the run stopped between a change and the `on_change` that change fires, the plain log's last line of the run says so, and [the record](#the-record-of-a-run) holds it. No later apply fires that handler.
+- **A handler it never fired is named as owed.** Where the run stopped between a change and the `on_change` that change fires, the plain log's last line of the run says so, the TUI has a pane for it, `run_events` names it in its `ended` and the cancel tools in their `owed`, and [the record](#the-record-of-a-run) holds it. No later apply fires that handler.
 - **A run that ends first ends as it would have.** A cancel that comes after the run's last operation has started changes nothing, and the command shows that ending and exits by it.
 - **At an ask** the cancel ends a run whose front end is there and never answers, which nothing else does.
 - **Nobody is asked.** Whoever runs lusid can already apply to the machine. On the machine, who may cancel a run is who may answer it: the user the run is as, and root. Over SSH the worker that writes the cancel is started under `sudo`, as every worker there is.
@@ -1029,6 +1030,8 @@ It sets `readOnlyHint` to `false` and leaves `destructiveHint` unset, as `plan_t
     "how": "succeeded",
     "kind": null,
     "message": null,
+    "owed": [],
+    "owed_cut": null,
     "seq": 25,
     "shortened": []
   },
@@ -1092,6 +1095,7 @@ It sets `readOnlyHint` to `false` and leaves `destructiveHint` unset, as `plan_t
   - `message` is a failed run's message, with where the error is before it: a plan error's file, line and column, or the key of the atom whose probe failed.
   - `ask` says which ask nobody answered, in a run that needs approval: `epoch`, an epoch's own, or `unknown`, [a change the preview could not know](#a-change-the-preview-could-not-know).
   - `differences` holds what a run held to a change set found other than was approved, for a run that is [not as approved](#--change-set-file) and for an `unknown` ask. Each has its `atom`, by its key, its `difference`, as the stream names it, `Change`, `NoChange`, `OtherChange`, `WasUnknown` or `Handlers`, and `predicted`, whether the approved answer was a prediction, which is `null` where the difference has no such mark. A `Handlers` difference has the `item` whose `on_change` the atom fires where no approval covers it: the change set does not hold it for that atom as it would fire, and no yes to an ask covered the atom's change.
+  - `owed` names each item whose `on_change` handlers the run leaves owed, by its path, in the order they came to be owed: each item a `HandlersOwed` entry names, less each a later `HandlersSettled` entry names. It is read from the whole record, whatever the cursor. The plain log's [`[left owed]` line](#output) names the same. A record with no final event has no `ended`: what a run that did not end leaves owed is read from those two entries, from the record's start.
   - A key is `null`, or an empty list, where it does not apply.
 - **The run has no more events** once `ended` is set and `cut` is `null`. A call from that result's `next` returns no event, and the same `ended`.
 - **An entry** holds its `seq`, `at`, when its line was written, and `event`, the event's name in [the stream](#--json), with what is worth reading of the event:
@@ -1109,7 +1113,7 @@ It sets `readOnlyHint` to `false` and leaves `destructiveHint` unset, as `plan_t
   | `ResourceLeftOffline` | The `atom`, and under `left` what it wants that the run leaves, since its machine is [not booted](./resources.md#offline), as the plain log says it. It comes ahead of the atom's `ResourceChangesNode`. |
   | `OperationsNode` | The `atom`, and how many operations its change takes, `operations_total`. |
   | `OperationsLeftOffline` | The resource `epoch`, and the `on_change` `operations` it starts none of, since the machine is not booted, a line for each. |
-  | `HandlersOwed`, `HandlersSettled` | Nothing more. The first says that handlers came to be owed and the second that some are settled, and [the plain log](#output) names their items. |
+  | `HandlersOwed`, `HandlersSettled` | The `items`, each by its path: for the first, those whose `on_change` handlers came to be owed, and for the second, those settled. |
   | `OperationsApplyEpochAdded` | The resource `epoch` (counted from `1`, as the plain log's `[epoch]` line gives it), the `phase`, `change` or `on-change`, and the `operations` it runs, a line for each: its name, then the operation as lusid shows it to a person. |
   | `OperationApplyStart`, `OperationApplyComplete` | The `operation`, and for the second its `error`, `null` where it succeeded. |
   | `OperationOutput` | What an operation printed, and what the stream left out of it: see below. |
@@ -1329,19 +1333,20 @@ Each takes `machine` and `run`, and no `dev`. No argument picks a way in, and an
 
 - **Nothing is cut in the middle.** The probes or the operation the run has out run to their own end. The run starts nothing more, and ends as `aborted`.
 - **The tool cannot end what is out.** The run may go on after the tool returns, for as long as its operation does. A command that never ends holds the run, and a second cancel changes nothing.
-- **What the run changed stays changed.** A cancel that comes while a change is out lets the change end, and starts no handler that the change fires. No later apply fires that handler.
+- **What the run changed stays changed.** A cancel that comes while a change is out lets the change end, and starts no handler that the change fires. No later apply fires that handler. Once the run has ended, [`run_events`](#tools) names that handler's item in its `ended`, under `owed`, and so does this tool's `owed`.
 - **A run that ends first ends as it would have**, as `succeeded` among it.
 - A cancel sent twice is one cancel, so a call made again does no harm.
 
 **What it returns.** How the run stands, once the cancel is written:
 
 ```json
-{ "dev": false, "ended": null, "in_flight": true, "machine": "web", "run": "20261206-023643-123-apply", "told": true }
+{ "dev": false, "ended": null, "in_flight": true, "machine": "web", "owed": null, "owed_cut": null, "run": "20261206-023643-123-apply", "told": true }
 ```
 
 - `told` is true where the cancel was written to the run, which was in flight then.
 - The tool does not wait for the run to end. `ended` is null where the run has not ended as the tool returns, and else says how it ended, as a row of `runs_list` says it. `in_flight` is whether the run is in flight still.
 - Read the run with `run_events` until its `ended` is set.
+- `owed` is `null` where the run has not ended, a run that did not end among them, as `run_events` gives no `ended` for one. Else it names each item whose `on_change` handlers the run leaves owed, by its path, as [`run_events`](#tools) does in its `ended`: the tool reads the run's record once more for it, since the listing reads no record's middle. It is at most 8 KiB, and `owed_cut` says what was cut, as `cut` does, and is `null` for all of it.
 - **A run that is over is told nothing.** `told` is false, `ended` says how the run ended, and nothing changes. `ended` is null there for a run that did not end, whose worker was killed.
 
 Each of these is a tool error, and no run is told to stop. Such an error ends with the sentence "No run was told to stop.":
@@ -1349,10 +1354,11 @@ Each of these is a tool error, and no run is told to stop. Such an error ends wi
 - a `run` that is no run's name, before any machine is reached and before anybody is asked
 - a run the machine keeps no record of
 - a machine that was not reached
+- a run that is over, where the read of how it ended failed, or of what it leaves owed
 
-One tool error does not end so: the one that says the run was told to stop, and that the read of how it stands failed.
+Two tool errors do not end so: the one that says the run was told to stop and that the read of how it stands failed, and the one that says the run was told, has ended and that the read of what it leaves owed failed.
 
-What reaching the run stages is lusid's worker, and nothing else: no plan and no secrets. The worker is started twice, once to write the cancel beside the run's record and once to read the machine's listing of its runs. `dev_run_cancel` boots a VM that is not running, as `runs <machine> --dev` does, and a VM made so holds no run.
+What reaching the run stages is lusid's worker, and nothing else: no plan and no secrets. The worker is started twice, once to write the cancel beside the run's record and once to read the machine's listing of its runs, and a third time for a run that has ended, to read its record for what it leaves owed. `dev_run_cancel` boots a VM that is not running, as `runs <machine> --dev` does, and a VM made so holds no run.
 
 **`run_cancel` asks a person on every call**, and no run is told to stop without their yes. The run may be one the operator started at their own terminal. The two asks are those of [`change_set_apply`](#change_set_apply): the client's, by `_meta["anthropic/requiresUserInteraction"]`, and the server's own form, by the protocol's `input_required`. The form says what the yes is to:
 
@@ -1395,7 +1401,7 @@ A row of `runs_list` whose `selection` is over 4 KiB holds no name of it: a name
 
 - The `events` and the `ended` beside them are at most 24 KiB together. A list that was cut says so in `cut`, where `total` counts the entries the record held from the cursor on, and `next` is where to ask for the rest.
 - No entry keeps the cursor from moving on. An entry over 8 KiB, 8,192 bytes, by itself is returned as a `TooLong` entry, which holds the event's name and the length its entry would have.
-- The `differences` of `ended` are at most 8 KiB. They are cut at a whole difference, and `differences_cut` then holds `returned` and `total`, as `cut` does, and is `null` for all of them. [`runs <machine> <run> --json`](#runs-machine) holds every one.
+- The `differences` and the `owed` of `ended` are at most 8 KiB together, the differences first. Each is cut at a whole item, and `differences_cut` or `owed_cut` then holds `returned` and `total`, as `cut` does, and is `null` for all of them. [`runs <machine> <run> --json`](#runs-machine) holds every one.
 
 ## Output
 
