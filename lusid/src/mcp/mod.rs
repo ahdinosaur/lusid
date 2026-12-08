@@ -1872,8 +1872,8 @@ fn resource_types_listed(max_bytes: usize) -> Result<serde_json::Value, serde_js
 /// reach most callers without its message (`rmcp` 3.12.1, `src/model.rs`,
 /// the doc of `CallToolResult::error`).
 ///
-/// The log on stderr holds the whole text, which no bound holds. The
-/// caller's is cut on its way out, by [`bounded`].
+/// At `warn` the log on stderr holds the whole text, which no bound holds.
+/// The caller's is cut on its way out, by [`bounded`].
 fn tool_error(tool: &str, error: impl std::fmt::Display) -> CallToolResult {
     tracing::warn!(tool, %error, "a tool failed");
     CallToolResult::error(vec![ContentBlock::text(error.to_string())])

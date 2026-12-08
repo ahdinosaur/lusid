@@ -688,7 +688,7 @@ fn a_tool_error_over_its_bound_is_cut_to_it_and_says_how_much_was_left_out() {
     let state = "x".repeat(40_000);
     project.write_plan(&directory_plan(&project.target()).replace("present", &state));
 
-    let ((tree, preview), run) = project.mcp(&["mcp"], async |client| {
+    let ((tree, preview), run) = project.mcp(&["--log", "warn", "mcp"], async |client| {
         (
             plan_tree(client, "scratch").await,
             plan_preview(client, "scratch").await,
@@ -724,11 +724,22 @@ fn a_tool_error_over_its_bound_is_cut_to_it_and_says_how_much_was_left_out() {
             "{tool}: the error ends as it did: {last:?}"
         );
     }
-    // The log holds the whole of each: no bound holds stderr.
-    assert!(
-        run.stderr.matches(&state).count() >= 2,
-        "the server's log holds each error whole"
-    );
+    // The server's own log holds the whole of each, at `warn`: no bound
+    // holds that line. The worker logs the plan error too, and `lusid`
+    // passes its lines on, but a worker that carries on waits on no write
+    // to its log, so a line of its own this long may be cut, and then the
+    // next line of the log follows it with no newline between.
+    for tool in ["plan_tree", "plan_preview"] {
+        // The field's value as the log writes it, in its quotes. The log
+        // colors the field's name, so `tool=` does not come right before.
+        let named = format!("{tool:?}");
+        assert!(
+            run.stderr.lines().any(|line| {
+                line.contains("a tool failed") && line.contains(&named) && line.contains(&state)
+            }),
+            "the server's log holds the error of {tool} whole"
+        );
+    }
 }
 
 /// An argument that does not read is answered by `rmcp`, in a tool error
