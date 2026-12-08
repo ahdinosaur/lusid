@@ -38,6 +38,14 @@
 //!   changed in this epoch or an earlier one, run the same way. A handler
 //!   fires once. An atom that several items declare is an atom of each of
 //!   them, so a change to it fires the handlers of each, once each.
+//! - **What is owed.** A handler is owed from the start of the change
+//!   phase that holds a change which fires it, until every operation that
+//!   ran for its item has ended well. The core says each item as it comes
+//!   to be owed ([`AppUpdate::HandlersOwed`]) and as it is settled
+//!   ([`AppUpdate::HandlersSettled`]), by the item's path, so the stream
+//!   of a run that stops at any point between the two says what the run
+//!   leaves owed. On a machine that is not booted, an item whose every
+//!   handler is nothing to do there is never owed.
 //! - **A failure.** The first probe or operation that fails ends the run.
 //!   The text of an operation's failure goes into its events through the
 //!   run's redactor ([`message_for_stream`]).
@@ -321,8 +329,31 @@ pub(crate) enum Ending<F> {
     },
 }
 
-/// An operation, or a subtree of them, with the atoms it runs for.
-type Attributed<T> = (BTreeSet<usize>, T);
+/// What an operation runs for.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct RunsFor {
+    /// The atoms, each by its arena index: the one atom of a change, and
+    /// the atoms that fired a handler. An operation that fails names
+    /// them.
+    atoms: BTreeSet<usize>,
+    /// The plan-item branches whose handler the operation is, each by its
+    /// arena index, and none for the operation of a change. An item is
+    /// settled once each operation that runs for it has ended well.
+    items: BTreeSet<usize>,
+}
+
+impl RunsFor {
+    /// An operation of the change of `atom`.
+    fn change_of(atom: usize) -> Self {
+        Self {
+            atoms: BTreeSet::from([atom]),
+            items: BTreeSet::new(),
+        }
+    }
+}
+
+/// An operation, or a subtree of them, with what it runs for.
+type Attributed<T> = (RunsFor, T);
 
 /// One run of a planned tree, and where it stands.
 pub(crate) struct Run {
@@ -353,6 +384,9 @@ pub(crate) struct Run {
     /// which branches, so a handler that fails names the atoms that fired
     /// it.
     changed_atoms_by_branch: HashMap<usize, BTreeSet<usize>>,
+    /// The branches whose handlers the run has said are owed and has not
+    /// said are settled.
+    owed: BTreeSet<usize>,
     /// Whether an atom was found to change, in an epoch already diffed.
     found_changes: bool,
     /// The atoms whose change an ask approved in a run held to a change
@@ -402,7 +436,7 @@ enum Stage {
     /// One operation of the epoch is out.
     Operating {
         index: (usize, usize),
-        atoms: BTreeSet<usize>,
+        runs_for: RunsFor,
         queue: OperationQueue,
     },
 
@@ -485,6 +519,7 @@ impl Run {
             requires,
             unsettled: BTreeSet::new(),
             changed_atoms_by_branch: HashMap::new(),
+            owed: BTreeSet::new(),
             found_changes: false,
             asked: BTreeSet::new(),
             writes,
@@ -608,15 +643,45 @@ impl Run {
                 differences: needs,
             })),
 
-            (Stage::Operating { index, queue, .. }, Input::OperationDone(Ok(()))) => {
+            (
+                Stage::Operating {
+                    index,
+                    runs_for,
+                    queue,
+                },
+                Input::OperationDone(Ok(())),
+            ) => {
                 effects.push(Effect::Emit(AppUpdate::OperationApplyComplete {
                     index,
                     error: None,
                 }));
+                // An item is settled once no operation that runs for it
+                // is still to run: each that ran has ended well, or the
+                // run would have ended.
+                let settled: Vec<usize> = runs_for
+                    .items
+                    .into_iter()
+                    .filter(|item| !queue.runs_for_item(*item))
+                    .collect();
+                if !settled.is_empty() {
+                    for item in &settled {
+                        self.owed.remove(item);
+                    }
+                    effects.push(Effect::Emit(AppUpdate::HandlersSettled {
+                        items: settled.iter().map(|&item| self.item_at(item)).collect(),
+                    }));
+                }
                 self.next_operation(queue, &mut effects);
             }
 
-            (Stage::Operating { index, atoms, .. }, Input::OperationDone(Err(failure))) => {
+            (
+                Stage::Operating {
+                    index,
+                    runs_for: RunsFor { atoms, .. },
+                    ..
+                },
+                Input::OperationDone(Err(failure)),
+            ) => {
                 let error = message_for_stream(&failure, &self.redactor);
                 effects.push(Effect::Emit(AppUpdate::OperationApplyComplete {
                     index,
@@ -721,6 +786,23 @@ impl Run {
             Ok(PlanFlatTreeNode::Leaf { node, .. }) => node,
             _ => unreachable!("the core addresses an atom by the arena index of its leaf"),
         }
+    }
+
+    /// The meta of the plan-item branch at `branch`, one with handlers.
+    fn handler_branch_at(&self, branch: usize) -> &PlanMeta {
+        match self.tree.get(branch) {
+            Ok(PlanFlatTreeNode::Branch { meta, .. }) => meta,
+            _ => unreachable!("a handler is held under the arena index of its item's branch"),
+        }
+    }
+
+    /// The path of the plan item whose branch is at `branch`: what an
+    /// event names an item by.
+    fn item_at(&self, branch: usize) -> PlanPath {
+        self.handler_branch_at(branch)
+            .item_path()
+            .expect("a branch with handlers is a plan item's")
+            .clone()
     }
 
     /// The key of the atom at `atom`, the arena index of its leaf: what an
@@ -945,7 +1027,7 @@ impl Run {
                 changes.extend(
                     operations
                         .into_iter()
-                        .map(|subtree| (BTreeSet::from([atom]), subtree)),
+                        .map(|subtree| (RunsFor::change_of(atom), subtree)),
                 );
             }
         }
@@ -1087,12 +1169,17 @@ impl Run {
     }
 
     /// Begin a phase of an epoch with the operations it is to run, each
-    /// subtree with the atoms it runs for: one atom for a change, and the
-    /// atoms that fired it for a handler.
+    /// subtree with what it runs for: one atom for a change, and for a
+    /// handler its item and the atoms that fired it.
+    ///
+    /// By the time an epoch's change phase begins, the run is to make
+    /// each change the epoch found, so that phase begins by saying which
+    /// handlers those changes leave owed.
     ///
     /// The operations are ordered into operation epochs, and merged by
-    /// family within each. A merge joins the atoms of what it merges, so
-    /// an operation that fails names every atom it ran for.
+    /// family within each. A merge joins what the merged operations run
+    /// for, so an operation that fails names every atom it ran for, and
+    /// one that ends well counts for every item it ran for.
     fn begin_phase<F>(
         &mut self,
         resource_epoch: usize,
@@ -1100,6 +1187,9 @@ impl Run {
         subtrees: Vec<Attributed<PlanTree<Operation>>>,
         effects: &mut Vec<Effect<F>>,
     ) {
+        if phase == Phase::Change {
+            self.say_owed(effects);
+        }
         if subtrees.is_empty() {
             return self.end_phase(resource_epoch, phase, effects);
         }
@@ -1107,7 +1197,7 @@ impl Run {
             meta: PlanMeta::default(),
             children: subtrees
                 .into_iter()
-                .map(|(atoms, subtree)| tag_subtree_with_atoms(&atoms, subtree))
+                .map(|(runs_for, subtree)| tag_subtree(&runs_for, subtree))
                 .collect(),
         };
         match compute_epochs(combined.map(Some).map_meta(PlanMeta::to_causality)) {
@@ -1129,6 +1219,43 @@ impl Run {
         }
     }
 
+    /// Say which handlers have come to be owed, as an epoch's change phase
+    /// begins: those of each branch under which an atom was found to
+    /// change, in this epoch or an earlier one, that the run has not said
+    /// before. The run makes every such change: an epoch's changes are
+    /// approved before its change phase, or on a machine that is not
+    /// booted said as applied with no approval, and a run stops at the
+    /// first epoch that is neither.
+    ///
+    /// A branch whose every handler is nothing to do on a machine that is
+    /// not booted is never owed: the run starts none of them.
+    fn say_owed<F>(&mut self, effects: &mut Vec<Effect<F>>) {
+        // A set of arena indices, so the items are in the tree's order.
+        let newly: BTreeSet<usize> = self
+            .changed_atoms_by_branch
+            .keys()
+            .copied()
+            .filter(|branch| !self.owed.contains(branch) && self.runs_a_handler(*branch))
+            .collect();
+        if newly.is_empty() {
+            return;
+        }
+        effects.push(Effect::Emit(AppUpdate::HandlersOwed {
+            items: newly.iter().map(|&branch| self.item_at(branch)).collect(),
+        }));
+        self.owed.extend(newly);
+    }
+
+    /// Whether this run starts an operation for the handlers of `branch`:
+    /// one of them is other than nothing to do on a machine that is not
+    /// booted.
+    fn runs_a_handler(&self, branch: usize) -> bool {
+        let handlers = &self.handler_branch_at(branch).handlers;
+        handlers
+            .iter()
+            .any(|handler| !self.is_nothing_to_do(handler))
+    }
+
     /// Ask for the next operation of a phase. Where the operation epoch in
     /// hand has none left, send the next operation epoch, and where the
     /// phase has none left, end it.
@@ -1138,9 +1265,9 @@ impl Run {
     /// with each that is sent.
     fn next_operation<F>(&mut self, mut queue: OperationQueue, effects: &mut Vec<Effect<F>>) {
         loop {
-            if let Some((atoms, operation)) = queue.rest.pop_front() {
+            if let Some((runs_for, operation)) = queue.rest.pop_front() {
                 debug_assert!(
-                    !atoms.is_empty(),
+                    !runs_for.atoms.is_empty(),
                     "an operation runs for no atom, so its failure would name none",
                 );
                 debug_assert!(
@@ -1153,13 +1280,17 @@ impl Run {
                     index,
                     // A set of arena indices, so the keys are in the
                     // tree's order.
-                    atoms: atoms.iter().map(|&atom| self.key_of(atom)).collect(),
+                    atoms: runs_for
+                        .atoms
+                        .iter()
+                        .map(|&atom| self.key_of(atom))
+                        .collect(),
                     operation,
                     started: AppUpdate::OperationApplyStart { index },
                 });
                 self.stage = Stage::Operating {
                     index,
-                    atoms,
+                    runs_for,
                     queue,
                 };
                 return;
@@ -1199,7 +1330,16 @@ impl Run {
                 }
                 self.begin_phase(resource_epoch, Phase::OnChange, handlers, effects);
             }
-            Phase::OnChange => self.begin_epoch(resource_epoch + 1, effects),
+            Phase::OnChange => {
+                debug_assert!(
+                    self.owed
+                        .iter()
+                        .all(|branch| self.latest_epoch_by_branch.get(branch)
+                            != Some(&resource_epoch)),
+                    "a handler due in resource epoch {resource_epoch} is still owed once the epoch's handlers have all ended well",
+                );
+                self.begin_epoch(resource_epoch + 1, effects)
+            }
         }
     }
 
@@ -1220,10 +1360,7 @@ impl Run {
     /// The handlers of `branch` as they fire for the changes of `atoms`,
     /// as a change set holds them.
     fn fired_handler(&self, branch: usize, atoms: &BTreeSet<usize>) -> FiredHandler {
-        let meta = match self.tree.get(branch) {
-            Ok(PlanFlatTreeNode::Branch { meta, .. }) => meta,
-            _ => unreachable!("an atom's change is recorded under a branch with handlers"),
-        };
+        let meta = self.handler_branch_at(branch);
         let left_offline = meta
             .handlers
             .iter()
@@ -1231,10 +1368,7 @@ impl Run {
             .cloned()
             .collect();
         FiredHandler {
-            item: meta
-                .item_path()
-                .expect("a branch with handlers is a plan item's")
-                .clone(),
+            item: self.item_at(branch),
             // A set of arena indices, so sorted here by key.
             atoms: atoms
                 .iter()
@@ -1279,8 +1413,9 @@ impl Run {
             .collect()
     }
 
-    /// The handlers due in this epoch, each with the atoms that fired it,
-    /// so that a handler that fails marks those and no sibling that stood.
+    /// The handlers due in this epoch, each with its item and the atoms
+    /// that fired it, so that a handler that fails marks those and no
+    /// sibling that stood, and one that ends well counts for its item.
     /// A branch's changed atoms are taken as its handlers are, and a
     /// branch has one last epoch, so a handler fires once.
     ///
@@ -1316,7 +1451,10 @@ impl Run {
                     continue;
                 }
                 due.push((
-                    trigger_atoms.clone(),
+                    RunsFor {
+                        atoms: trigger_atoms.clone(),
+                        items: BTreeSet::from([*branch]),
+                    },
                     PlanTree::Leaf {
                         meta: PlanMeta::default(),
                         node: handler.clone(),
@@ -1344,6 +1482,16 @@ impl Run {
             None => Vec::new(),
         };
         ChangeSet::of_selection(selection, std::mem::take(&mut self.answers), handlers)
+    }
+}
+
+impl OperationQueue {
+    /// Whether an operation that is still to be asked for runs for the
+    /// item whose branch is at `item`.
+    fn runs_for_item(&self, item: usize) -> bool {
+        let later = self.later.iter().flatten();
+        let mut to_run = self.rest.iter().chain(later);
+        to_run.any(|(runs_for, _)| runs_for.items.contains(&item))
     }
 }
 
@@ -1384,58 +1532,86 @@ fn not_held(fired: FiredHandler) -> impl Iterator<Item = Unapproved> {
     })
 }
 
-/// Tag every leaf of a subtree of operations with `atoms`, and keep each
-/// branch's meta, so that the atoms an operation runs for go with it
+/// Tag every leaf of a subtree of operations with `runs_for`, and keep
+/// each branch's meta, so that what an operation runs for goes with it
 /// through `compute_epochs` and the merge.
-fn tag_subtree_with_atoms(
-    atoms: &BTreeSet<usize>,
+fn tag_subtree(
+    runs_for: &RunsFor,
     subtree: PlanTree<Operation>,
 ) -> PlanTree<Attributed<Operation>> {
     match subtree {
         Tree::Leaf { meta, node } => Tree::Leaf {
             meta,
-            node: (atoms.clone(), node),
+            node: (runs_for.clone(), node),
         },
         Tree::Branch { meta, children } => Tree::Branch {
             meta,
             children: children
                 .into_iter()
-                .map(|c| tag_subtree_with_atoms(atoms, c))
+                .map(|c| tag_subtree(runs_for, c))
                 .collect(),
         },
     }
 }
 
-/// Merge an op-epoch's worth of attributed ops, preserving each merged op's
-/// source-atom attribution.
+/// Merge an op-epoch's worth of attributed ops, preserving what each
+/// merged op runs for: its atoms and its items.
 ///
 /// `Operation::merge` partitions inputs by family and produces outputs of
-/// the same family, so we record the per-family atom-set union pre-merge
+/// the same family, and says nothing of which inputs an output stands for.
+///
+/// The atoms are kept by family: we record the per-family union pre-merge
 /// and look it back up per merged op. Distinct ops within a family (e.g.
 /// `apt install` vs `apt remove`) all inherit that family-wide union -
 /// over-attribution that is acceptable since apply halts on the first
 /// failure anyway.
+///
+/// The items are kept closer, since an item is settled by the operations
+/// that run for it and no other: a merged op runs for each item that had
+/// an op written alike it, so one op that two items share counts for
+/// both. An item's op that no merged op is written alike went into
+/// another op of its family, and nothing says which, so every op of that
+/// family runs for the item.
 fn merge_with_attributions(ops: Vec<Attributed<Operation>>) -> Vec<Attributed<Operation>> {
     let mut atoms_per_family: HashMap<Discriminant<Operation>, BTreeSet<usize>> = HashMap::new();
+    // Each handler's op as it was before the merge, with its items.
+    let mut handlers: Vec<(BTreeSet<usize>, Operation)> = Vec::new();
     let plain_ops: Vec<Operation> = ops
         .into_iter()
-        .map(|(atoms, op)| {
+        .map(|(RunsFor { atoms, items }, op)| {
             atoms_per_family
                 .entry(std::mem::discriminant(&op))
                 .or_default()
                 .extend(atoms);
+            if !items.is_empty() {
+                handlers.push((items, op.clone()));
+            }
             op
         })
         .collect();
 
-    Operation::merge(plain_ops)
+    let merged = Operation::merge(plain_ops);
+    let mut merged_away: HashMap<Discriminant<Operation>, BTreeSet<usize>> = HashMap::new();
+    for (items, op) in &handlers {
+        if !merged.iter().any(|merged| written_alike(merged, op)) {
+            merged_away
+                .entry(std::mem::discriminant(op))
+                .or_default()
+                .extend(items);
+        }
+    }
+    merged
         .into_iter()
         .map(|op| {
-            let atoms = atoms_per_family
-                .get(&std::mem::discriminant(&op))
-                .cloned()
-                .unwrap_or_default();
-            (atoms, op)
+            let family = std::mem::discriminant(&op);
+            let atoms = atoms_per_family.get(&family).cloned().unwrap_or_default();
+            let mut items: BTreeSet<usize> = handlers
+                .iter()
+                .filter(|(_, handler)| written_alike(handler, &op))
+                .flat_map(|(items, _)| items.iter().copied())
+                .collect();
+            items.extend(merged_away.get(&family).into_iter().flatten());
+            (RunsFor { atoms, items }, op)
         })
         .collect()
 }
@@ -1789,6 +1965,12 @@ mod tests {
         told(&run.step(input))
     }
 
+    /// Each of `items` by its path.
+    fn paths(items: &[PlanPath]) -> String {
+        let items: Vec<String> = items.iter().map(PlanPath::to_string).collect();
+        items.join(", ")
+    }
+
     fn sent(event: &AppUpdate) -> String {
         match event {
             AppUpdate::RunCovers { covered } => {
@@ -1822,6 +2004,8 @@ mod tests {
                 )
             }
             AppUpdate::OperationsNode { atom, .. } => format!("OperationsNode {atom}"),
+            AppUpdate::HandlersOwed { items } => format!("HandlersOwed {}", paths(items)),
+            AppUpdate::HandlersSettled { items } => format!("HandlersSettled {}", paths(items)),
             AppUpdate::UnknownsAppliedOffline {
                 resource_epoch,
                 summary,
@@ -2453,6 +2637,7 @@ mod tests {
             step(&mut run, Input::OperationDone(Ok(()))),
             [
                 "OperationApplyComplete 2.0",
+                "HandlersSettled conf",
                 "-> end: succeeded, with changes",
             ],
         );
@@ -2474,6 +2659,246 @@ mod tests {
                 "ResourceStatesNodeComplete file:/b: Present",
                 "ResourceChangesNode file:/b: no change",
                 "-> end: succeeded, with no change",
+            ],
+        );
+    }
+
+    /// The items whose handlers a run that wrote `effects` leaves owed,
+    /// each by its path: each it said is owed, less each it said is
+    /// settled. This is the fold a reader of the stream makes
+    /// (`AppView::owed`).
+    fn leaves_owed(effects: &[Effect<Failure>]) -> Vec<String> {
+        let mut owed: Vec<String> = Vec::new();
+        for effect in effects {
+            match effect {
+                Effect::Emit(AppUpdate::HandlersOwed { items }) => {
+                    owed.extend(items.iter().map(PlanPath::to_string));
+                }
+                Effect::Emit(AppUpdate::HandlersSettled { items }) => {
+                    owed.retain(|held| !items.iter().any(|item| item.to_string() == *held));
+                }
+                _ => {}
+            }
+        }
+        owed
+    }
+
+    /// [`item_with_a_handler`], stepped to where the change of `/a` is
+    /// made in epoch 0 and the probe of `/b` is out in epoch 1, where the
+    /// handler of `conf` is due: the run stands between a change and the
+    /// handler it fires. With it, every effect so far.
+    fn between_a_change_and_its_handler() -> (Run, Vec<Effect<Failure>>) {
+        let (mut run, mut effects) = item_with_a_handler();
+        effects.extend(run.step(probed(2, absent())));
+        effects.extend(run.step(Input::Approved));
+        effects.extend(run.step(Input::OperationDone(Ok(()))));
+        (run, effects)
+    }
+
+    /// A handler is owed from the start of the change phase that holds a
+    /// change which fires it: the item is named ahead of the change's
+    /// first operation, and once, though a later epoch changes another
+    /// atom of it. A cancel between the change and the handler leaves it
+    /// owed.
+    #[test]
+    fn a_run_canceled_between_a_change_and_its_handler_leaves_the_handler_owed_by_its_item_s_path()
+    {
+        let (mut run, mut effects) = item_with_a_handler();
+        effects.extend(run.step(probed(2, absent())));
+        assert_eq!(
+            leaves_owed(&effects),
+            [] as [&str; 0],
+            "nothing is approved"
+        );
+        let approved = run.step(Input::Approved);
+        assert_eq!(
+            told(&approved),
+            [
+                "HandlersOwed conf",
+                "OperationsApplyEpochAdded 0: epoch 0, Change, 1 operations",
+                "OperationApplyStart 0.0",
+                "-> run 0.0",
+            ],
+        );
+        effects.extend(approved);
+        effects.extend(run.step(Input::OperationDone(Ok(()))));
+        effects.extend(run.step(Input::Canceled {
+            by: AbortedBy::Cancel,
+        }));
+        assert!(matches!(
+            effects.last(),
+            Some(Effect::End(Ending::Aborted { .. }))
+        ));
+        assert_eq!(leaves_owed(&effects), ["conf"]);
+
+        // A cancel fed in place of the change's own operation leaves it
+        // owed too: the phase had begun.
+        let (mut run, mut effects) = item_with_a_handler();
+        effects.extend(run.step(probed(2, absent())));
+        effects.extend(run.step(Input::Approved));
+        effects.extend(run.step(Input::Canceled {
+            by: AbortedBy::Signal,
+        }));
+        assert_eq!(leaves_owed(&effects), ["conf"]);
+
+        // A no at the ask of the epoch that holds the change leaves
+        // nothing owed: no change phase began.
+        let (mut run, mut effects) = item_with_a_handler();
+        effects.extend(run.step(probed(2, absent())));
+        effects.extend(run.step(Input::Canceled { by: AbortedBy::No }));
+        assert_eq!(leaves_owed(&effects), [] as [&str; 0]);
+    }
+
+    /// A failed operation ends the run, and the handler stays owed:
+    /// whether the operation is the change's own, or the handler's.
+    #[test]
+    fn a_handler_stays_owed_where_the_change_s_operation_or_its_own_fails() {
+        let (mut run, mut effects) = item_with_a_handler();
+        effects.extend(run.step(probed(2, absent())));
+        effects.extend(run.step(Input::Approved));
+        effects.extend(run.step(Input::OperationDone(Err("disk full"))));
+        assert!(matches!(
+            effects.last(),
+            Some(Effect::End(Ending::OperationFailed { .. }))
+        ));
+        assert_eq!(leaves_owed(&effects), ["conf"]);
+
+        let (mut run, mut effects) = between_a_change_and_its_handler();
+        effects.extend(run.step(probed(3, present())));
+        let fires = run.step(Input::Approved);
+        assert_eq!(commands(&fires), ["true"]);
+        effects.extend(fires);
+        let failed = run.step(Input::OperationDone(Err("no such unit")));
+        assert_eq!(
+            told(&failed),
+            [
+                "OperationApplyComplete 1.0: no such unit",
+                "ResourceApplyFailed file:/a: no such unit",
+                "-> end: an operation failed for file:/a: no such unit",
+            ],
+        );
+        effects.extend(failed);
+        assert_eq!(leaves_owed(&effects), ["conf"]);
+    }
+
+    /// The handler is due in a later epoch than its change, and that
+    /// epoch's ask finds nobody: the run needs approval, and the handler
+    /// is owed since the earlier epoch's change phase began.
+    #[test]
+    fn an_ask_nobody_answers_in_a_later_epoch_than_the_change_leaves_the_handler_owed() {
+        let (mut run, mut effects) = between_a_change_and_its_handler();
+        effects.extend(run.step(probed(3, present())));
+        assert!(matches!(
+            effects.last(),
+            Some(Effect::AskApproval {
+                resource_epoch: 1,
+                ..
+            })
+        ));
+        effects.extend(run.step(Input::Unanswered));
+        assert!(matches!(
+            effects.last(),
+            Some(Effect::End(Ending::NeedsApproval { .. }))
+        ));
+        assert_eq!(leaves_owed(&effects), ["conf"]);
+    }
+
+    /// An item's two handlers are two operations. The item is settled
+    /// after the second and not the first, so a run stopped between them
+    /// leaves it owed, and a run that fired both leaves nothing owed.
+    #[test]
+    fn an_item_is_settled_once_every_operation_that_ran_for_it_has_ended_well() {
+        let handlers = vec![shell_op("reload one"), shell_op("reload two")];
+        let tree = plain_branch(vec![item("conf", handlers, &["/a"])]);
+        let (mut run, mut effects) = started(
+            atoms(tree),
+            vec![vec![(2, file("/a"))]],
+            requires(&[]),
+            None,
+            Writes::Asked,
+        );
+        effects.extend(run.step(probed(2, absent())));
+        effects.extend(run.step(Input::Approved));
+        effects.extend(run.step(Input::OperationDone(Ok(()))));
+        assert_eq!(
+            step(&mut run, Input::OperationDone(Ok(()))),
+            [
+                "OperationApplyComplete 1.0",
+                "OperationApplyStart 1.1",
+                "-> run 1.1",
+            ],
+        );
+        assert_eq!(leaves_owed(&effects), ["conf"]);
+        let ended = run.step(Input::OperationDone(Ok(())));
+        assert_eq!(
+            told(&ended),
+            [
+                "OperationApplyComplete 1.1",
+                "HandlersSettled conf",
+                "-> end: succeeded, with changes",
+            ],
+        );
+        effects.extend(ended);
+        assert_eq!(leaves_owed(&effects), [] as [&str; 0]);
+    }
+
+    /// Two items with a handler each, of two commands. The first ends
+    /// well and its item is settled there. The second fails, and its item
+    /// alone stays owed.
+    #[test]
+    fn a_handler_that_fails_leaves_its_own_item_owed_and_not_one_whose_handler_ended_well() {
+        let tree = plain_branch(vec![
+            item("one", vec![shell_op("reload one")], &["/a"]),
+            item("two", vec![shell_op("reload two")], &["/b"]),
+        ]);
+        let epochs = vec![vec![(2, file("/a")), (4, file("/b"))]];
+        let (mut run, mut effects) =
+            started(atoms(tree), epochs, requires(&[]), None, Writes::Asked);
+        effects.extend(run.step(probed(2, absent())));
+        effects.extend(run.step(probed(4, absent())));
+        effects.extend(run.step(Input::Approved));
+        effects.extend(run.step(Input::OperationDone(Ok(()))));
+        effects.extend(run.step(Input::OperationDone(Ok(()))));
+        let first = run.step(Input::OperationDone(Ok(())));
+        assert_eq!(
+            told(&first),
+            [
+                "OperationApplyComplete 1.0",
+                "HandlersSettled one",
+                "OperationApplyStart 1.1",
+                "-> run 1.1",
+            ],
+        );
+        effects.extend(first);
+        effects.extend(run.step(Input::OperationDone(Err("no such unit"))));
+        assert_eq!(leaves_owed(&effects), ["two"]);
+    }
+
+    /// Two items whose handlers are written alike fire one operation
+    /// between them. It counts for each: its end settles both.
+    #[test]
+    fn an_operation_merged_across_two_items_settles_each_of_them() {
+        let tree = plain_branch(vec![
+            item("one", vec![shell_op("reload nginx")], &["/a"]),
+            item("two", vec![shell_op("reload nginx")], &["/b"]),
+        ]);
+        let epochs = vec![vec![(2, file("/a")), (4, file("/b"))]];
+        let (mut run, _) = started(atoms(tree), epochs, requires(&[]), None, Writes::Asked);
+        step(&mut run, probed(2, absent()));
+        step(&mut run, probed(4, absent()));
+        assert_eq!(
+            step(&mut run, Input::Approved).first().map(String::as_str),
+            Some("HandlersOwed one, two"),
+        );
+        step(&mut run, Input::OperationDone(Ok(())));
+        let fires = run.step(Input::OperationDone(Ok(())));
+        assert_eq!(commands(&fires), ["reload nginx"]);
+        assert_eq!(
+            step(&mut run, Input::OperationDone(Ok(()))),
+            [
+                "OperationApplyComplete 1.0",
+                "HandlersSettled one, two",
+                "-> end: succeeded, with changes",
             ],
         );
     }
@@ -2621,6 +3046,7 @@ mod tests {
             step(&mut run, Input::OperationDone(Ok(()))),
             [
                 "OperationApplyComplete 1.0",
+                "HandlersSettled one",
                 "-> probe, of epoch 1: 4 (ResourceStatesNodeStart file:/b)",
             ],
         );
@@ -2648,6 +3074,7 @@ mod tests {
             step(&mut run, Input::OperationDone(Ok(()))),
             [
                 "OperationApplyComplete 2.0",
+                "HandlersSettled again",
                 "-> end: succeeded, with changes",
             ],
         );
@@ -3176,6 +3603,7 @@ mod tests {
         assert_eq!(
             step(&mut run, Input::Approved),
             [
+                "HandlersOwed web",
                 "OperationsApplyEpochAdded 1: epoch 1, Change, 2 operations",
                 "OperationApplyStart 1.0",
                 "-> run 1.0",
@@ -3197,6 +3625,7 @@ mod tests {
             step(&mut run, Input::OperationDone(Ok(()))),
             [
                 "OperationApplyComplete 2.0",
+                "HandlersSettled web",
                 "-> probe, of epoch 2: 7 (ResourceStatesNodeStart file:/d)",
             ],
         );
@@ -3265,6 +3694,7 @@ mod tests {
             told(&diffed)[6..],
             [
                 "UnknownsAppliedOffline 1: 1 of 2 atoms change, 1 handlers fire",
+                "HandlersOwed web",
                 "OperationsApplyEpochAdded 1: epoch 1, Change, 2 operations",
                 "OperationApplyStart 1.0",
                 "-> run 1.0",
@@ -3858,6 +4288,7 @@ mod tests {
                 "OperationsNode file:/b",
                 "ResourceStatesNodeComplete file:/c: Present",
                 "ResourceChangesNode file:/c: no change",
+                "HandlersOwed web",
                 "OperationsApplyEpochAdded 1: epoch 1, Change, 1 operations",
                 "OperationApplyStart 1.0",
                 "-> run 1.0",
@@ -4327,6 +4758,7 @@ mod tests {
             step(&mut run, Input::OperationDone(Ok(()))),
             [
                 "OperationApplyComplete 1.0",
+                "HandlersSettled conf",
                 "-> end: succeeded, with changes"
             ]
         );
@@ -4636,6 +5068,7 @@ mod tests {
             step(&mut run, Input::OperationDone(Ok(()))),
             [
                 "OperationApplyComplete 1.0",
+                "HandlersSettled conf",
                 "-> end: succeeded, with changes"
             ]
         );
@@ -4696,6 +5129,44 @@ mod tests {
                 "-> end: succeeded, with changes",
             ]
         );
+    }
+
+    /// On a machine that is not booted, a handler of a unit's restart
+    /// alone is never owed: the run starts no operation of it. One that
+    /// runs a command beside the restart is owed as on any machine, and
+    /// a run stopped before the command leaves it so.
+    #[test]
+    fn offline_a_handler_that_is_all_nothing_to_do_is_never_owed_and_one_that_runs_a_command_is() {
+        let of = |handlers: Vec<Operation>, machine: Machine| {
+            let tree = plain_branch(vec![item("conf", handlers, &["/a", "/b"])]);
+            let epochs = vec![vec![(2, file("/a"))], vec![(3, file("/b"))]];
+            let (mut run, mut effects) = Run::start::<Failure>(
+                atoms(tree),
+                epochs,
+                requires(&[(3, 2)]),
+                None,
+                Writes::Asked,
+                Redactor::empty(),
+                machine,
+            );
+            effects.extend(run.step(probed(2, absent())));
+            effects.extend(run.step(Input::Approved));
+            effects.extend(run.step(Input::OperationDone(Ok(()))));
+            effects.extend(run.step(Input::Canceled {
+                by: AbortedBy::Signal,
+            }));
+            leaves_owed(&effects)
+        };
+        assert_eq!(
+            of(vec![restarts_nginx()], Machine::Offline),
+            [] as [&str; 0]
+        );
+        assert_eq!(
+            of(vec![restarts_nginx(), handler_op()], Machine::Offline),
+            ["conf"]
+        );
+        // On a live machine the restart runs, so it is owed.
+        assert_eq!(of(vec![restarts_nginx()], Machine::Live), ["conf"]);
     }
 
     #[test]
@@ -4924,9 +5395,9 @@ mod tests {
     }
 
     #[test]
-    fn tag_subtree_attaches_atoms_to_every_leaf() {
+    fn tag_subtree_attaches_what_it_runs_for_to_every_leaf() {
         // Branch with two leaves: every descendant leaf inherits the same
-        // atom set; branch metadata is preserved.
+        // atoms and items; branch metadata is preserved.
         let subtree: PlanTree<Operation> = PlanTree::Branch {
             meta: PlanMeta::default(),
             children: vec![
@@ -4940,12 +5411,15 @@ mod tests {
                 },
             ],
         };
-        let atoms: BTreeSet<usize> = [3, 4].into_iter().collect();
-        let tagged = tag_subtree_with_atoms(&atoms, subtree);
+        let runs_for = RunsFor {
+            atoms: BTreeSet::from([3, 4]),
+            items: BTreeSet::from([1]),
+        };
+        let tagged = tag_subtree(&runs_for, subtree);
         let leaves = collect_leaves(&tagged);
         assert_eq!(leaves.len(), 2);
-        for (leaf_atoms, _) in &leaves {
-            assert_eq!(leaf_atoms, &atoms);
+        for (leaf_runs_for, _) in &leaves {
+            assert_eq!(leaf_runs_for, &runs_for);
         }
     }
 
@@ -4956,18 +5430,26 @@ mod tests {
         }
     }
 
+    /// A handler of the item whose branch is at `item`, fired by `atom`.
+    fn handler_of(item: usize, atom: usize) -> RunsFor {
+        RunsFor {
+            atoms: BTreeSet::from([atom]),
+            items: BTreeSet::from([item]),
+        }
+    }
+
     #[test]
-    fn merge_with_attributions_unions_atoms_across_dedup() {
-        // Two identical Command ops from different atoms collapse to one
-        // merged op carrying the union of their atom sets.
+    fn merge_with_attributions_unions_atoms_and_items_across_dedup() {
+        // Two identical Command ops, handlers of two items fired by two
+        // atoms, collapse to one merged op that runs for both items and
+        // both atoms.
         let op = shell_op("reload nginx");
-        let merged = merge_with_attributions(vec![
-            (BTreeSet::from([1]), op.clone()),
-            (BTreeSet::from([7]), op),
-        ]);
+        let merged =
+            merge_with_attributions(vec![(handler_of(0, 1), op.clone()), (handler_of(6, 7), op)]);
         assert_eq!(merged.len(), 1);
-        let (atoms, _) = &merged[0];
-        assert_eq!(atoms, &BTreeSet::from([1, 7]));
+        let (runs_for, _) = &merged[0];
+        assert_eq!(runs_for.atoms, BTreeSet::from([1, 7]));
+        assert_eq!(runs_for.items, BTreeSet::from([0, 6]));
     }
 
     #[test]
@@ -4976,12 +5458,28 @@ mod tests {
         // union - this is the conservative over-attribution noted in the
         // function's doc-comment.
         let merged = merge_with_attributions(vec![
-            (BTreeSet::from([1]), shell_op("echo a")),
-            (BTreeSet::from([2]), shell_op("echo b")),
+            (RunsFor::change_of(1), shell_op("echo a")),
+            (RunsFor::change_of(2), shell_op("echo b")),
         ]);
         assert_eq!(merged.len(), 2);
-        for (atoms, _) in &merged {
-            assert_eq!(atoms, &BTreeSet::from([1, 2]));
+        for (runs_for, _) in &merged {
+            assert_eq!(runs_for.atoms, BTreeSet::from([1, 2]));
+            assert!(runs_for.items.is_empty());
+        }
+    }
+
+    /// Two items whose handlers are two commands: each op keeps its own
+    /// item, though both name the atoms of the family.
+    #[test]
+    fn merge_with_attributions_keeps_each_item_on_the_op_written_alike_its_own() {
+        let merged = merge_with_attributions(vec![
+            (handler_of(0, 1), shell_op("reload a")),
+            (handler_of(6, 7), shell_op("reload b")),
+        ]);
+        let items: Vec<&BTreeSet<usize>> = merged.iter().map(|(runs, _)| &runs.items).collect();
+        assert_eq!(items, [&BTreeSet::from([0]), &BTreeSet::from([6])]);
+        for (runs_for, _) in &merged {
+            assert_eq!(runs_for.atoms, BTreeSet::from([1, 7]));
         }
     }
 

@@ -1354,7 +1354,7 @@ enum NotSucceeded {
 
     /// The final event says the run was aborted at an epoch: told no at
     /// its ask, or canceled. The epoch is counted from 1, as the plain
-    /// log's last line counts one.
+    /// log's line for the final event counts one.
     #[error("the run was aborted at epoch {epoch} ({})", worker_end(.worker.as_deref()))]
     Aborted {
         epoch: usize,

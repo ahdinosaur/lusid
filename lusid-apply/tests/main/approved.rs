@@ -556,16 +556,23 @@ fn an_offline_worker_applies_an_unknown_that_turns_out_to_be_a_change_with_its_h
         json!(["command:check"]),
         "{run}"
     );
-    // It stands just before the operations of the epoch it is of.
+    // It stands just before the operations of the epoch it is of: only
+    // the word of which handlers those changes leave owed is between.
     let said_at = run
         .events
         .iter()
-        .position(|event| event.get("UnknownsAppliedOffline").is_some());
+        .position(|event| event.get("UnknownsAppliedOffline").is_some())
+        .expect("the run says so");
     let applied_at = run
         .events
         .iter()
-        .position(|event| event["OperationsApplyEpochAdded"]["resource_epoch"] == 3);
-    assert_eq!(said_at.map(|at| at + 1), applied_at, "{run}");
+        .position(|event| event["OperationsApplyEpochAdded"]["resource_epoch"] == 3)
+        .expect("the epoch's operations");
+    assert_eq!(
+        run.events[said_at + 1..applied_at],
+        [json!({ "HandlersOwed": { "items": ["check"] } })],
+        "{run}"
+    );
     assert!(fixture.target.join("installed").is_file(), "{run}");
     assert!(fixture.target.join("fired").is_file(), "{run}");
     assert_eq!(applied_epochs(&run), [0, 1, 2, 3, 3], "{run}");

@@ -12,7 +12,9 @@
 //! run that asks is answered by a front end that attached to it as one that
 //! answers, and needs approval where none is there, and a run that is
 //! canceled, by its name or by a signal to its process, starts nothing
-//! more and ends as aborted, with its final event.
+//! more and ends as aborted, with its final event, and the record of a run
+//! that stops between a change and the handler it fires says that the
+//! handler is owed, whatever stopped the run.
 
 use std::{
     fs,
@@ -26,6 +28,8 @@ use nix::{
     unistd::Pid,
 };
 use serde_json::{Value, json};
+
+use lusid_apply_stdio::{AppView, Sequenced};
 
 use crate::approved::{FIRES, ProgramThenCommand};
 use crate::harness::{
@@ -1328,4 +1332,242 @@ fn a_preview_canceled_before_its_probes_ends_as_aborted_and_sends_no_change_set(
             || event.get("ResourceStatesNodeStart").is_some()),
         "{stdout}"
     );
+}
+
+/// The items whose handlers the run of `record` leaves owed, each by its
+/// path: what the fold every reader shares holds once it has taken each
+/// line of the record, whether or not the last is a final event.
+fn left_owed(record: &str) -> Vec<String> {
+    let mut view = AppView::default();
+    for line in record.lines() {
+        let line: Sequenced = serde_json::from_str(line).expect("a record's line is an event");
+        view = view.update(line.event).expect("the fold takes the event");
+    }
+    view.owed.iter().map(ToString::to_string).collect()
+}
+
+/// The paths each event named `name` among `events` names, in order.
+fn items_named(events: &[Value], name: &str) -> Vec<Value> {
+    events
+        .iter()
+        .filter_map(|event| event.get(name))
+        .map(|event| event["items"].clone())
+        .collect()
+}
+
+/// The run is held once its change is made, and canceled there: the
+/// handlers the change fires never start. Its record says that they are
+/// owed, by their item's path, in a line written ahead of the change's
+/// first operation.
+#[test]
+fn a_run_stopped_between_a_change_and_the_handler_it_fires_leaves_the_handler_owed_by_its_item_s_path()
+ {
+    let scratch = Scratch::new();
+    let gate = Gate::new(scratch.dir.path());
+    let plan = three_operations_plan(&scratch.target(), "true");
+
+    let worker = start_worker(
+        scratch.dir.path(),
+        &plan,
+        &["--yes"],
+        &[gate.hold_at(AFTER_AN_OPERATION)],
+    );
+    let held = gate.held(&worker);
+    cancel(&scratch, &only_run(&scratch));
+    drop(held);
+    let (code, stdout, stderr) = wait_for(worker);
+
+    assert_eq!(code, Some(130), "{stdout}\n{stderr}");
+    assert_eq!(scratch.target_holds(), ["made"], "no handler ran: {stderr}");
+    let (_, record) = records(scratch.dir.path()).remove(0);
+    assert_eq!(left_owed(&record), ["made"], "{record}");
+    let events = events_of(&record);
+    let said = |name: &str| {
+        let at = events.iter().position(|event| event.get(name).is_some());
+        at.unwrap_or_else(|| panic!("the record holds no {name}: {record}"))
+    };
+    assert!(
+        said("HandlersOwed") < said("OperationApplyStart"),
+        "{record}"
+    );
+    assert_eq!(
+        items_named(&events, "HandlersSettled"),
+        [] as [Value; 0],
+        "{record}"
+    );
+}
+
+/// A plan of one item whose change waits at the FIFO `gate`, and makes
+/// nothing, and whose handler makes the file `reloaded` under `target`.
+fn waiting_change_plan(gate: &Path, target: &Path) -> String {
+    let (gate, target) = (gate.display(), target.display());
+    format!(
+        r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/command"
+    id: "conf"
+    params:
+      status: "install"
+      is_installed: "test -e {target}/never"
+      install: "cat {gate} > /dev/null"
+    on_change:
+      - module: "@operation/command"
+        params:
+          command: "touch {target}/reloaded"
+"#
+    )
+}
+
+/// The worker is killed while its change is out, so it writes no line
+/// more: its record holds no final event, and no word of how the change
+/// ended. The handler is owed all the same, since it came to be owed
+/// before the change began.
+#[test]
+fn the_record_of_a_worker_killed_while_its_change_was_out_holds_no_final_event_and_says_the_handler_is_owed()
+ {
+    let scratch = Scratch::new();
+    let gate = Gate::new(scratch.dir.path());
+    let plan = waiting_change_plan(&scratch.dir.path().join("gate"), &scratch.target());
+
+    let mut worker = start_worker(scratch.dir.path(), &plan, &["--yes"], &[]);
+    // The open returns once the change's command has opened the other
+    // end: the change is out.
+    let out = gate.held(&worker);
+    worker.kill().expect("kill the worker");
+    worker.wait().expect("wait on the worker");
+    drop(out);
+
+    let (_, record) = records(scratch.dir.path()).remove(0);
+    let events = events_of(&record);
+    assert!(
+        !events.iter().any(|event| event.get("RunEnded").is_some()),
+        "{record}"
+    );
+    assert_eq!(
+        indices(&events, "OperationApplyStart"),
+        [json!([0, 0])],
+        "{record}"
+    );
+    assert_eq!(
+        indices(&events, AFTER_AN_OPERATION),
+        [] as [Value; 0],
+        "{record}"
+    );
+    assert_eq!(left_owed(&record), ["conf"], "{record}");
+    assert!(scratch.target_holds().is_empty(), "no handler ran");
+}
+
+/// A run that fired its handlers says the item is settled, after the last
+/// of them, and leaves nothing owed. A run whose handler failed says no
+/// such thing, and leaves it owed.
+#[test]
+fn a_run_that_fired_its_handler_leaves_nothing_owed_and_a_handler_whose_operation_failed_stays_owed()
+ {
+    let scratch = Scratch::new();
+    let fired = scratch.run(
+        &three_operations_plan(&scratch.target(), "true"),
+        &["--yes"],
+    );
+    assert_eq!(fired.code, Some(0), "{fired}");
+    assert_eq!(scratch.target_holds(), ["made", "one", "two"], "{fired}");
+    assert_eq!(
+        items_named(&fired.events, "HandlersOwed"),
+        [json!(["made"])],
+        "{fired}"
+    );
+    assert_eq!(
+        items_named(&fired.events, "HandlersSettled"),
+        [json!(["made"])],
+        "{fired}"
+    );
+    // The item is settled by its second handler's end, and not its first.
+    let ends_before_it_is_settled = fired
+        .events
+        .iter()
+        .take_while(|event| event.get("HandlersSettled").is_none())
+        .filter(|event| event.get(AFTER_AN_OPERATION).is_some())
+        .count();
+    assert_eq!(ends_before_it_is_settled, 3, "{fired}");
+    let (_, record) = records(scratch.dir.path()).remove(0);
+    assert_eq!(left_owed(&record), [] as [&str; 0], "{record}");
+
+    let scratch = Scratch::new();
+    let failed = scratch.run(
+        &three_operations_plan(&scratch.target(), "false"),
+        &["--yes"],
+    );
+    assert_eq!(failed.code, Some(1), "{failed}");
+    assert_eq!(scratch.target_holds(), ["made"], "{failed}");
+    let ending = &failed.events.last().expect("a final event")["RunEnded"]["Failed"]["error"];
+    assert_eq!(ending["kind"], "Operation", "{failed}");
+    assert_eq!(ending["atoms"], json!([made_key(&scratch)]), "{failed}");
+    let (_, record) = records(scratch.dir.path()).remove(0);
+    assert_eq!(left_owed(&record), ["made"], "{record}");
+}
+
+/// The key of the file `made` under the target of `scratch`.
+fn made_key(scratch: &Scratch) -> String {
+    format!("file:{}/made", scratch.target().display())
+}
+
+/// [`three_operations_plan`]'s item, with a restart of a unit as its one
+/// handler.
+fn restart_alone_plan(target: &Path) -> String {
+    let target = target.display();
+    format!(
+        r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/file"
+    id: "made"
+    params:
+      state: "present"
+      path: "{target}/made"
+    on_change:
+      - module: "@operation/systemd"
+        params:
+          action: "restart"
+          name: "nginx.service"
+"#
+    )
+}
+
+/// A worker told its machine is not booted says what it leaves owed as
+/// any run does: stopped between a change and a handler that runs a
+/// command, it leaves that handler owed. A handler that is a unit's
+/// restart alone is never owed there: the run starts no operation of it,
+/// and says so.
+#[test]
+fn an_offline_run_stopped_before_a_handler_that_runs_a_command_leaves_it_owed_and_a_handler_of_a_unit_s_restart_alone_is_never_owed()
+ {
+    let scratch = Scratch::new();
+    let gate = Gate::new(scratch.dir.path());
+    let plan = three_operations_plan(&scratch.target(), "true");
+    let worker = start_worker(
+        scratch.dir.path(),
+        &plan,
+        &["--offline", "--yes"],
+        &[gate.hold_at(AFTER_AN_OPERATION)],
+    );
+    let held = gate.held(&worker);
+    cancel(&scratch, &only_run(&scratch));
+    drop(held);
+    let (code, stdout, stderr) = wait_for(worker);
+    assert_eq!(code, Some(130), "{stdout}\n{stderr}");
+    assert_eq!(scratch.target_holds(), ["made"], "no handler ran: {stderr}");
+    let (_, record) = records(scratch.dir.path()).remove(0);
+    assert_eq!(left_owed(&record), ["made"], "{record}");
+
+    let scratch = Scratch::new();
+    let restarts = restart_alone_plan(&scratch.target());
+    let run = scratch.run(&restarts, &["--offline", "--yes"]);
+    assert_eq!(run.code, Some(0), "{run}");
+    assert_eq!(scratch.target_holds(), ["made"], "{run}");
+    // The change fired the handler, and the run started none of it.
+    assert_eq!(run.events_named("OperationsLeftOffline").len(), 1, "{run}");
+    assert!(run.events_named("HandlersOwed").is_empty(), "{run}");
+    assert!(run.events_named("HandlersSettled").is_empty(), "{run}");
 }

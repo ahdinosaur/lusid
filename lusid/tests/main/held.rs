@@ -20,7 +20,7 @@ use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
     path::Path,
-    process::{Child, ChildStdout},
+    process::{Child, ChildStderr, ChildStdout},
 };
 
 use nix::{
@@ -32,8 +32,8 @@ use serde_json::{Value, json};
 use lusid_apply_stdio::{AppUpdate, RunEnding, Sequenced};
 
 use crate::harness::{
-    Gate, MACHINE, Person, Run, ScratchProject, directory_plan, wait_for, wait_until_over,
-    within_budget,
+    Gate, MACHINE, Person, Run, ScratchProject, directory_plan, final_line, wait_for,
+    wait_until_over, within_budget,
 };
 use crate::mcp::{plan_preview, text, value};
 use crate::mcp_apply::{apply, previewed, yes};
@@ -873,11 +873,7 @@ fn a_front_end_attached_from_the_start_writes_the_whole_stream_equal_to_the_reco
     // The plain log of the followed run ends as the run's own would.
     assert_eq!(plain.code, Some(0), "{plain}");
     assert_eq!(plain.stdout, "", "{plain}");
-    assert_eq!(
-        crate::harness::final_line(&plain),
-        "run succeeded: 1 change(s)",
-        "{plain}"
-    );
+    assert_eq!(final_line(&plain), "run succeeded: 1 change(s)", "{plain}");
     assert_finished(&project);
     drop(lines_to_the_end(watched));
     assert_eq!(wait_for(lusid).code, Some(0));
@@ -1224,7 +1220,7 @@ fn the_command_a_follower_prints_as_it_leaves_run_once_the_run_is_let_go_exits_a
     let words: Vec<&str> = command.split(' ').skip(1).collect();
     let came_back = project.lusid(&words);
     assert_eq!(came_back.code, Some(1), "{came_back}");
-    let last = crate::harness::final_line(&came_back);
+    let last = final_line(&came_back);
     assert!(last.starts_with("run failed (operation)"), "{came_back}");
 }
 
@@ -1424,6 +1420,28 @@ fn the_plain_log_and_json_attached_from_the_start_or_from_a_point_are_not_someon
     }
 }
 
+/// Start `lusid runs <machine> <run> --cancel` over the held run `run`,
+/// and return it once it has told the run to stop, with the rest of its
+/// stderr. lusid says so once its worker has written the cancel: no clock
+/// says when a cancel is written.
+fn tell_to_stop(project: &ScratchProject, run: &str) -> (Child, BufReader<ChildStderr>) {
+    let mut canceler = project.start(&["runs", MACHINE, run, "--cancel"], &[]);
+    let log = BufReader::new(canceler.stderr.take().expect("lusid's stderr is a pipe"));
+    let told = format!("told the run {run} to stop");
+    let log = within_budget("lusid to tell the run to stop", move || {
+        let mut log = log;
+        loop {
+            let mut line = String::new();
+            let read = log.read_line(&mut line).expect("read lusid's stderr");
+            assert_ne!(read, 0, "lusid ended before it told the run to stop");
+            if line.contains(&told) {
+                return log;
+            }
+        }
+    });
+    (canceler, log)
+}
+
 /// A person stops a run with `lusid runs <machine> <run> --cancel`: the
 /// run is told to stop, which lusid says once the cancel is written, and
 /// then followed to its end. Held before its probes, the run makes none
@@ -1435,22 +1453,7 @@ fn lusid_runs_with_cancel_cancels_a_held_run_which_ends_as_aborted_once_let_go()
     let held = held_at(one_directory_project(), BEFORE_THE_PROBES);
     let (project, run) = (&held.project, &held.run);
 
-    let mut canceler = project.start(&["runs", MACHINE, run, "--cancel"], &[]);
-    let log = BufReader::new(canceler.stderr.take().expect("lusid's stderr is a pipe"));
-    let told = format!("told the run {run} to stop");
-    // lusid says so once its worker has written the cancel: no clock says
-    // when a cancel is written.
-    let mut log = within_budget("lusid to tell the run to stop", move || {
-        let mut log = log;
-        loop {
-            let mut line = String::new();
-            let read = log.read_line(&mut line).expect("read lusid's stderr");
-            assert_ne!(read, 0, "lusid ended before it told the run to stop");
-            if line.contains(&told) {
-                return log;
-            }
-        }
-    });
+    let (mut canceler, mut log) = tell_to_stop(project, run);
     assert!(!project.target().exists(), "nothing is made yet");
 
     drop(held.held);
@@ -1498,4 +1501,129 @@ fn lusid_runs_with_cancel_cancels_a_held_run_which_ends_as_aborted_once_let_go()
         fs::read_to_string(project.only_record_file()).expect("read the record"),
         record
     );
+}
+
+/// A plan of one item, `conf`: the directory at `target`, whose change
+/// fires a handler that runs `command`.
+fn directory_with_a_handler_plan(target: &Path, command: &str) -> String {
+    format!(
+        r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/directory"
+    id: "conf"
+    params:
+      state: "present"
+      path: "{}"
+    on_change:
+      - module: "@operation/command"
+        params:
+          command: "{command}"
+"#,
+        target.display()
+    )
+}
+
+/// The event that says an operation has ended. A run of
+/// [`directory_with_a_handler_plan`] held at its first stands between its
+/// change and the handler the change fires.
+const AFTER_THE_CHANGE: &str = "OperationApplyComplete";
+
+/// The line of the plain log that says the run leaves the handler of
+/// `conf` owed.
+const LEFT_OWED: &str = "[left owed] the on_change of conf";
+
+/// A run is canceled between its change and the handler the change
+/// fires. The plain log of its record names the handler as owed, as its
+/// last line of the run, after the final event's. So does the plain log
+/// of a record that holds no final event, as a killed worker leaves one,
+/// after the line that says the run did not end.
+#[test]
+fn the_plain_log_of_the_record_of_a_run_stopped_between_a_change_and_its_handler_names_the_handler_as_owed()
+ {
+    let project = ScratchProject::new();
+    let reloaded = project.target().join("reloaded");
+    project.write_plan(&directory_with_a_handler_plan(
+        &project.target(),
+        &format!("touch {}", reloaded.display()),
+    ));
+    let held = held_at(project, AFTER_THE_CHANGE);
+    let (project, run) = (&held.project, &held.run);
+
+    let (mut canceler, mut log) = tell_to_stop(project, run);
+    drop(held.held);
+    let lusid = over(project, held.watched, held.lusid);
+    assert_eq!(lusid.code, Some(130), "{lusid}");
+    assert!(project.target().is_dir(), "the change was made");
+    assert!(!reloaded.exists(), "the handler never ran");
+    // The lusid that canceled followed the run's record to its end.
+    let (followed, _) = within_budget("the lusid that canceled to end", move || {
+        let mut followed = String::new();
+        log.read_to_string(&mut followed)
+            .expect("read lusid's stderr");
+        (followed, canceler.wait().expect("wait on lusid"))
+    });
+    assert!(followed.contains(LEFT_OWED), "{followed}");
+
+    let shown = project.lusid(&["runs", MACHINE, run]);
+    assert_eq!(shown.code, Some(130), "{shown}");
+    let log: Vec<&str> = shown.stderr.lines().collect();
+    let at = |line: &str| log.iter().position(|said| *said == line);
+    let owed = at("[owed] the on_change of conf").expect("the handler came to be owed");
+    let ended = at(final_line(&shown)).expect("the final event's line");
+    let left = at(LEFT_OWED).expect("the run leaves the handler owed");
+    assert!(owed < ended && ended + 1 == left, "{shown}");
+    assert!(
+        !shown.stderr.contains("[settled]"),
+        "no handler was settled: {shown}"
+    );
+
+    // The record of a worker killed there: this run's, less its final
+    // event.
+    let killed = "20991231-235959-000-apply";
+    let record = fs::read_to_string(project.only_record_file()).expect("read the record");
+    let (whole, _) = record
+        .trim_end()
+        .rsplit_once('\n')
+        .expect("the record has lines");
+    project.write_record(killed, &format!("{whole}\n"));
+    let shown = project.lusid(&["runs", MACHINE, killed]);
+    assert_eq!(shown.code, Some(1), "{shown}");
+    let log: Vec<&str> = shown.stderr.lines().collect();
+    let at = |line: &str| log.iter().position(|said| *said == line);
+    let did_not_end = at(final_line(&shown)).expect("the line of a run that did not end");
+    assert_eq!(
+        final_line(&shown),
+        "run did not end: its record holds no final event"
+    );
+    assert_eq!(at(LEFT_OWED), Some(did_not_end + 1), "{shown}");
+}
+
+/// A live run's plain log says the same: a handler that failed stays
+/// owed, and one that ran to a good end is settled and not left.
+#[test]
+fn the_plain_log_of_a_live_run_names_a_handler_that_failed_as_left_owed_and_one_that_ran_as_settled()
+ {
+    let project = ScratchProject::new();
+    project.write_plan(&directory_with_a_handler_plan(&project.target(), "false"));
+    let failed = project.lusid(&["apply", MACHINE, "--yes"]);
+    assert_eq!(failed.code, Some(1), "{failed}");
+    assert!(
+        final_line(&failed).starts_with("run failed (operation): "),
+        "{failed}"
+    );
+    assert!(
+        failed.stderr.lines().any(|line| line == LEFT_OWED),
+        "{failed}"
+    );
+
+    let project = ScratchProject::new();
+    project.write_plan(&directory_with_a_handler_plan(&project.target(), "true"));
+    let fired = project.lusid(&["apply", MACHINE, "--yes"]);
+    assert_eq!(fired.code, Some(0), "{fired}");
+    let said = |line: &str| fired.stderr.lines().any(|said| said == line);
+    assert!(said("[owed] the on_change of conf"), "{fired}");
+    assert!(said("[settled] the on_change of conf"), "{fired}");
+    assert!(!fired.stderr.contains("[left owed]"), "{fired}");
 }

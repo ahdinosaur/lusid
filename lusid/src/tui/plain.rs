@@ -16,7 +16,7 @@ use lusid_apply_stdio::{
     FiredHandler, LeafState, ListedRun, OutputStream, Phase, RunEnding, RunErrorKind, RunKind,
     StreamError, StreamReader,
 };
-use lusid_plan::SelectionName;
+use lusid_plan::{PlanPath, SelectionName};
 use lusid_render::Render;
 use lusid_resource::AtomKey;
 use lusid_tree::Tree;
@@ -216,11 +216,17 @@ where
         }
     }
 
+    // A stream with no final event has no line of its own for what its
+    // run leaves owed, so it is said after the line that says the run
+    // did not end.
     if stream_of == StreamOf::LiveRun
         && let Some(outcome) = &outcome
         && let Some(line) = cut_stream_line(&stream_end, outcome)
     {
         say(line)?;
+        if let Some(owed) = left_owed_line(&app) {
+            say(owed)?;
+        }
     }
     // The worker's own failure comes first: it holds the exit code, and a
     // worker that failed is why its stream has no final event.
@@ -229,15 +235,20 @@ where
         (Some(Err(failure)), _, _) => Err(failure),
         // The worker read the record to its run's end, and it holds no
         // final event: the run did not end.
-        (Some(Ok(())), Err(StreamError::NoFinalEvent), StreamOf::Record) => say(NOT_ENDED_LINE),
+        (Some(Ok(())), Err(StreamError::NoFinalEvent), StreamOf::Record) => {
+            say(NOT_ENDED_LINE)?;
+            left_owed_line(&app).map_or(Ok(()), say)
+        }
         (Some(Ok(())), stream_end, _) => Ok(stream_end?),
     }
 }
 
 /// Render one [`AppUpdate`] into its digest: one line, except for three
-/// events. The final event of a run that failed on a probe has two, whose
-/// atom is reported failed first. A preview's change set has a line more
-/// for each change and each handler. The change of an atom of which the
+/// events. The final event has a line more ahead of its own where the run
+/// failed on a probe, whose atom is reported failed first, and a line
+/// more after it where the run leaves a handler owed
+/// ([`left_owed_line`]). A preview's change set has a line more for each
+/// change and each handler. The change of an atom of which the
 /// run leaves something has a line more for what is left. `None` for
 /// events the plain log intentionally suppresses
 /// (`ResourcesStart`/`ResourcesComplete` only bracket the single tree event,
@@ -306,6 +317,8 @@ pub(crate) fn digest(update: &AppUpdate, app: &AppView) -> Option<String> {
             resource_epoch + 1,
             left_offline_words(operations)
         )),
+        AppUpdate::HandlersOwed { items } => Some(format!("[owed] {}", on_change_of(items))),
+        AppUpdate::HandlersSettled { items } => Some(format!("[settled] {}", on_change_of(items))),
         AppUpdate::OperationsNode { atom, operations } => {
             let n = count_tree_leaves(operations);
             Some(format!("[ops] {}: {n} operation(s)", atom_name(app, atom)))
@@ -387,12 +400,37 @@ pub(crate) fn digest(update: &AppUpdate, app: &AppView) -> Option<String> {
         AppUpdate::ChangeSet(change_set) => Some(change_set_lines(change_set, app)),
         AppUpdate::RunEnded(ending) => {
             let line = ending_line(ending, app);
-            Some(match failed_probe_line(ending, app) {
+            let line = match failed_probe_line(ending, app) {
                 Some(failed) => format!("{failed}\n{line}"),
+                None => line,
+            };
+            // The final event settles nothing, so the view before it
+            // holds what the run leaves owed.
+            Some(match left_owed_line(app) {
+                Some(owed) => format!("{line}\n{owed}"),
                 None => line,
             })
         }
     }
+}
+
+/// The handlers of `items`, as the lines that say they are owed or settled
+/// name them: each item by its path.
+fn on_change_of(items: &[PlanPath]) -> String {
+    let items: Vec<String> = items.iter().map(PlanPath::to_string).collect();
+    format!("the on_change of {}", items.join(", "))
+}
+
+/// The line that says which handlers a run leaves owed, as `app` holds
+/// them once the run's last event is folded: a change of each item was
+/// approved, and the run ended before every operation of the item's
+/// `on_change` had ended well. `None` for a run that leaves none.
+///
+/// It is the log's last line of the run, after the final event's or the
+/// line that says the stream holds none, and starts with no `run `: the
+/// final event's line alone does ([`ending_line`]).
+fn left_owed_line(app: &AppView) -> Option<String> {
+    (!app.owed.is_empty()).then(|| format!("[left owed] {}", on_change_of(&app.owed)))
 }
 
 /// The lines for a preview's change set, its last word before the final
@@ -1282,6 +1320,58 @@ mod tests {
             digest(&left, &AppView::default()).unwrap(),
             "[left] resource 1 phase on-change: nothing to do on a machine that is not booted: \
              Systemd::Restart(nginx.service)"
+        );
+    }
+
+    /// A run says each item whose handlers come to be owed and each that
+    /// is settled, by its path. The final event of a run that leaves one
+    /// owed has a line more, after its own, and that of a run that settled
+    /// every one has none.
+    #[test]
+    fn digest_names_each_handler_that_is_owed_or_settled_and_the_final_event_those_left_owed() {
+        let items = |paths: &[&str]| -> Vec<PlanPath> {
+            paths
+                .iter()
+                .map(|path| path.parse().expect("a path"))
+                .collect()
+        };
+        let owed = AppUpdate::HandlersOwed {
+            items: items(&["web/conf", "db"]),
+        };
+        let settled = AppUpdate::HandlersSettled {
+            items: items(&["db"]),
+        };
+        assert_eq!(
+            digest(&owed, &AppView::default()).as_deref(),
+            Some("[owed] the on_change of web/conf, db")
+        );
+        assert_eq!(
+            digest(&settled, &AppView::default()).as_deref(),
+            Some("[settled] the on_change of db")
+        );
+
+        let aborted = ended(RunEnding::Aborted {
+            resource_epoch: 0,
+            at: AbortedAt::Operation { index: (1, 0) },
+            by: AbortedBy::Cancel,
+        });
+        let stopped = folded(vec![owed.clone(), settled]);
+        assert_eq!(
+            digest(&aborted, &stopped).as_deref(),
+            Some(
+                "run aborted at epoch 1, before its operation 1.0: it was canceled\n\
+                 [left owed] the on_change of web/conf"
+            )
+        );
+        let all_settled = folded(vec![
+            owed,
+            AppUpdate::HandlersSettled {
+                items: items(&["web/conf", "db"]),
+            },
+        ]);
+        assert_eq!(
+            digest(&aborted, &all_settled).as_deref(),
+            Some("run aborted at epoch 1, before its operation 1.0: it was canceled")
         );
     }
 

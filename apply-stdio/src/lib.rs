@@ -123,7 +123,7 @@ pub use unapproved::{Difference, Unapproved};
 /// renamed, removed or given another meaning, or a kind of a failed run's
 /// error added. A [`StreamReader`] refuses an event it does not know, and
 /// so a kind of error it does not know, and skips a field it does not know.
-pub const STREAM_VERSION: u32 = 30;
+pub const STREAM_VERSION: u32 = 31;
 
 /// One line of the stream: an event, its place in the run's stream, and
 /// when it was written.
@@ -341,6 +341,38 @@ pub enum AppUpdate {
     OperationsLeftOffline {
         resource_epoch: usize,
         operations: Vec<Operation>,
+    },
+
+    /// The plan items whose `on_change` handlers have come to be owed,
+    /// each by its path: a change of the epoch whose change phase begins
+    /// here fires them, which the run is now to make. Sent as that phase begins, ahead of
+    /// its first operation, so the handlers of a run that stops at any
+    /// point after it are owed, those of a worker killed while the change
+    /// is out among them. An item is named once, in the first epoch that
+    /// holds a change of it, and an epoch that newly owes none sends
+    /// nothing.
+    ///
+    /// The event names an item and no atom: what is owed is the item's
+    /// handlers, whichever of its atoms changed.
+    ///
+    /// On a machine that is not booted, an item whose every `on_change`
+    /// operation is nothing to do there is never named: the run starts
+    /// none of them, and nothing of them is owed.
+    HandlersOwed {
+        items: Vec<PlanPath>,
+    },
+
+    /// The plan items whose `on_change` handlers are settled, each by its
+    /// path: every operation that ran for the item has ended well. Sent
+    /// after the `OperationApplyComplete` of the last of them. An
+    /// operation merged across items counts for each of them, so one
+    /// operation's end may settle several.
+    ///
+    /// An item that [`HandlersOwed`](Self::HandlersOwed) named and that
+    /// this event never names is what the run leaves owed
+    /// ([`AppView::owed`]).
+    HandlersSettled {
+        items: Vec<PlanPath>,
     },
 
     /// Per-operation lifecycle during apply. `index = (op_epoch_index, op_index)`,
@@ -1395,6 +1427,13 @@ pub struct AppView {
     /// booted, each summary with its resource epoch: an entry for each
     /// [`AppUpdate::UnknownsAppliedOffline`] folded.
     pub unknowns_applied_offline: Vec<(usize, EpochSummary)>,
+    /// The plan items whose `on_change` handlers the run leaves owed, each
+    /// by its path, in the order they came to be owed: each item a
+    /// [`AppUpdate::HandlersOwed`] named, less each a later
+    /// [`AppUpdate::HandlersSettled`] named. It holds whether or not a
+    /// final event is folded, so for a stream that a killed worker left
+    /// with none.
+    pub owed: Vec<PlanPath>,
     /// How the run ended, with the error of a failed run: `Some` once
     /// [`AppUpdate::RunEnded`] is folded. The view cannot see its stream
     /// end, so `None` is a run still going or one that ended with no final
@@ -1626,6 +1665,16 @@ impl AppView {
             } => {
                 self.unknowns_applied_offline
                     .push((resource_epoch, summary));
+            }
+            HandlersOwed { items } => {
+                for item in items {
+                    if !self.owed.contains(&item) {
+                        self.owed.push(item);
+                    }
+                }
+            }
+            HandlersSettled { items } => {
+                self.owed.retain(|owed| !items.contains(owed));
             }
             OperationApplyStart { index: (e, o) } => {
                 let op = self.op_mut(e, o)?;
@@ -2403,6 +2452,79 @@ mod tests {
         let (epoch, operations) = &v.operations_left_offline[0];
         assert_eq!((*epoch, operations.len()), (1, 1));
         assert!(v.operations_epochs.is_empty(), "none of them is run");
+    }
+
+    fn items(paths: &[&str]) -> Vec<PlanPath> {
+        paths
+            .iter()
+            .map(|path| path.parse().expect("a path"))
+            .collect()
+    }
+
+    /// What a run leaves owed is each item it said is owed, less each it
+    /// said is settled, in the order they came to be owed. The view holds
+    /// it with no final event folded, as for the stream of a killed
+    /// worker, and the final event changes nothing of it. The events name
+    /// no atom, so they fold with no tree.
+    #[test]
+    fn the_view_keeps_what_a_run_leaves_owed_which_is_owed_less_settled() {
+        let v = AppView::default()
+            .update(AppUpdate::HandlersOwed {
+                items: items(&["web/conf", "db"]),
+            })
+            .unwrap();
+        assert_eq!(v.owed, items(&["web/conf", "db"]));
+        let v = v
+            .update(AppUpdate::HandlersOwed {
+                items: items(&["cache"]),
+            })
+            .unwrap()
+            .update(AppUpdate::HandlersSettled {
+                items: items(&["db"]),
+            })
+            .unwrap();
+        assert_eq!(v.owed, items(&["web/conf", "cache"]));
+        assert!(v.ending.is_none(), "no final event is folded");
+
+        let ended = v
+            .clone()
+            .update(AppUpdate::RunEnded(RunEnding::Aborted {
+                resource_epoch: 0,
+                at: AbortedAt::Operation { index: (1, 0) },
+                by: AbortedBy::Cancel,
+            }))
+            .unwrap();
+        assert_eq!(ended.owed, v.owed);
+
+        let v = v
+            .update(AppUpdate::HandlersSettled {
+                items: items(&["web/conf", "cache"]),
+            })
+            .unwrap();
+        assert!(v.owed.is_empty());
+    }
+
+    #[test]
+    fn the_events_of_what_is_owed_name_each_item_by_its_path_on_the_wire() {
+        let cases = [
+            (
+                AppUpdate::HandlersOwed {
+                    items: items(&["web/conf", "db"]),
+                },
+                r#"{"HandlersOwed":{"items":["web/conf","db"]}}"#,
+            ),
+            (
+                AppUpdate::HandlersSettled {
+                    items: items(&["db"]),
+                },
+                r#"{"HandlersSettled":{"items":["db"]}}"#,
+            ),
+        ];
+        for (event, line) in cases {
+            assert_eq!(serde_json::to_string(&event).unwrap(), line);
+            let read: AppUpdate = serde_json::from_str(line).unwrap();
+            assert_eq!(serde_json::to_string(&read).unwrap(), line);
+        }
     }
 
     /// The view keeps what a run applied with no approval, under its

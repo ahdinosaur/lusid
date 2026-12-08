@@ -1382,6 +1382,8 @@ impl TuiApp {
             | AppUpdate::ResourcesNode { .. }
             | AppUpdate::ResourcesComplete {}
             | AppUpdate::RunCovers { .. }
+            | AppUpdate::HandlersOwed { .. }
+            | AppUpdate::HandlersSettled { .. }
             | AppUpdate::EpochReady { .. }
             | AppUpdate::ChangeSet(_)
             | AppUpdate::ResourceApplyFailed { .. }

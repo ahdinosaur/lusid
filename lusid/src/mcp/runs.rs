@@ -11,8 +11,8 @@
 //!   an operation printed, and holds no byte of them.
 //! - **No tree.** A tree is larger than the list's bound, so an entry
 //!   counts what it holds.
-//! - **An epoch counted from 1**, as the plain log's last line counts
-//!   one. The stream counts from 0.
+//! - **An epoch counted from 1**, as the plain log's line for the final
+//!   event counts one. The stream counts from 0.
 //!
 //! A read from a cursor is folded as its lines arrive, by [`Events`], so
 //! what a tool keeps of a record is bounded whatever the record's length.
@@ -383,6 +383,13 @@ enum EventEntry {
         operations_total: usize,
     },
 
+    /// Handlers have come to be owed. The entry holds the event's name
+    /// alone.
+    HandlersOwed {},
+
+    /// Handlers are settled. The entry holds the event's name alone.
+    HandlersSettled {},
+
     /// The `on_change` operations an epoch starts none of, since the
     /// machine is not booted: a line for each, as lusid shows it to a
     /// person.
@@ -624,6 +631,8 @@ fn event_entry(seq: u64, event: AppUpdate, shortened: &mut Vec<Shortened>) -> Ev
             atom,
             operations_total: count_tree_leaves(&operations),
         },
+        AppUpdate::HandlersOwed { .. } => EventEntry::HandlersOwed {},
+        AppUpdate::HandlersSettled { .. } => EventEntry::HandlersSettled {},
         AppUpdate::OperationsLeftOffline {
             resource_epoch,
             operations,

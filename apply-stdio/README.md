@@ -39,7 +39,7 @@ The examples below show the `event` alone.
 The first line of every stream is the version:
 
 ```json
-{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":30}}}
+{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":31}}}
 ```
 
 `version` is [`STREAM_VERSION`](src/lib.rs), a whole number. It goes up by
@@ -97,7 +97,7 @@ record's first line, the version, and then the line whose `seq` is the
 point and every line after it:
 
 ```json
-{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":30}}}
+{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":31}}}
 {"seq":7,"at":"2026-12-06T02:36:43.151Z","event":{"ResourceStatesNodeStart":{"atom":"apt:curl"}}}
 {"seq":8,"at":"2026-12-06T02:36:43.160Z","event":{"ResourceStatesNodeComplete":{"atom":"apt:curl","state":"..."}}}
 ```
@@ -335,7 +335,9 @@ Outline:
 
       On a machine that is not booted such a run asks nobody. In the ask's place it sends `UnknownsAppliedOffline { resource_epoch, summary }`, once for the epoch, and goes straight on to (e): no approval covers those changes, and the event is what says so. Its `summary` is the one the ask would have held, with the `ask` as `Unknown`.
 
-   e. **Change phase**:
+   e. **Change phase**: first `HandlersOwed { items }`, where a change of
+      the epoch fires handlers that no earlier epoch's change did: see
+      [What a run leaves owed](#what-a-run-leaves-owed). Then
       `OperationsApplyEpochAdded { epoch_index, resource_epoch, phase: Change, operations }`
       with merged change ops, then per-op
       `OperationApplyStart` / `OperationApplyStdout` / `OperationApplyStderr` /
@@ -370,6 +372,8 @@ Outline:
       in this epoch and which had at least one atom change.
 
       On a machine that is not booted, a handler that acts on what is running is nothing to do, as a unit's restart. The run starts none of those, and holds none in an `OperationsApplyEpochAdded`. It says which it left, once for an epoch that has one, as the phase begins: `OperationsLeftOffline { resource_epoch, operations }`, each operation once, in the order the handlers fire.
+
+      After the `OperationApplyComplete` of the last operation that ran for an item comes `HandlersSettled { items }`, which names the item: see [What a run leaves owed](#what-a-run-leaves-owed).
 
    On the first failing op, an extra `OperationApplyComplete { error: Some(..) }`
    is emitted, followed by one `ResourceApplyFailed { atom, error }` per
@@ -633,6 +637,27 @@ since the one that was approved.
   compared: they say how an answer was come by, and not what an apply
   would do. So two change sets of different digests may differ in nothing.
 
+## What a run leaves owed
+
+A handler is the `on_change` of a plan item. It is **owed** from the start of the change phase that holds a change which fires it, until every operation that ran for its item has ended well. Two events say so, each of an item by its path, as a `FiredHandler` names one, and of no atom:
+
+```json
+{"HandlersOwed":{"items":["web/conf","db"]}}
+{"HandlersSettled":{"items":["db"]}}
+```
+
+- **`HandlersOwed`** names each item whose handlers have come to be owed. It is sent as an epoch's change phase begins, ahead of its first operation: by then the epoch's changes are approved, or on a machine that is not booted said as applied with no approval (`UnknownsAppliedOffline`). It names an item once, in the first epoch that holds a change of it. An epoch that newly owes none sends nothing.
+  - So a handler is owed before its change is made. A worker killed while the change is out leaves it owed, whether or not the change landed.
+  - A handler may be due in a later epoch than its change, the last epoch that holds an atom of its item. It is owed through every epoch between.
+- **`HandlersSettled`** names each item that is settled: no operation that runs for it is still to run, and each that ran ended well. It comes after the `OperationApplyComplete` of the last of them.
+  - An operation counts for each item that has a handler written alike it. Two items' handlers that are alike are one operation where their kind merges, as commands and `systemd` operations do, and its end may settle several items.
+  - No kind of operation an `on_change` takes is merged into one that is written another way. Were one to be, the worker could not tell which operation a handler went into, so each operation of that kind in its epoch of operations would count for the handler's item.
+  - A handler whose operation failed is never settled, and neither is one the run stopped before.
+- **What a run leaves owed** is each item a `HandlersOwed` named, less each a `HandlersSettled` named. `AppView::owed` holds it, in the order the items came to be owed. It needs no final event, so it holds for the stream of a killed worker.
+  - A handler fires at least once, and a reader may find one owed that ran: a worker killed between a handler's end and its `HandlersSettled` leaves it so.
+- **On a machine that is not booted**, an item whose every `on_change` operation is nothing to do there is never named: the run starts none of them (`OperationsLeftOffline`). An item with any other operation, as a command, is owed as on any machine.
+- A preview sends neither event: it makes no change.
+
 ## AppView
 
 A per-leaf state machine over the atoms tree, plus the operations each op
@@ -642,7 +667,7 @@ per-leaf events trigger transitions and invalid (state, event) pairs return
 `AppViewError::InvalidLeafTransition`. `Failed` is terminal and only
 reachable from `Changed { ops: Some }`. See [`LeafState`](src/lib.rs).
 
-A leaf holds what the run leaves of its atom on a machine that is not booted, `left_offline`, once a `ResourceLeftOffline` names the atom, which the view takes between the atom's probe and its change. `AppView::left_offline_of_atom` reads it. A reader shows a `NoChange` leaf that holds one as not as wanted: the plain log gives it a `[left]` line in place of `[ok]`, and the TUI a badge of its own. The view keeps each `OperationsLeftOffline` under `operations_left_offline`, and each `UnknownsAppliedOffline` under `unknowns_applied_offline`.
+A leaf holds what the run leaves of its atom on a machine that is not booted, `left_offline`, once a `ResourceLeftOffline` names the atom, which the view takes between the atom's probe and its change. `AppView::left_offline_of_atom` reads it. A reader shows a `NoChange` leaf that holds one as not as wanted: the plain log gives it a `[left]` line in place of `[ok]`, and the TUI a badge of its own. The view keeps each `OperationsLeftOffline` under `operations_left_offline`, and each `UnknownsAppliedOffline` under `unknowns_applied_offline`. It keeps [what the run leaves owed](#what-a-run-leaves-owed) under `owed`.
 
 An atom that several items declare is one leaf of the tree, so the view
 holds it once, where it stands, and the TUI's tree and the plain log each

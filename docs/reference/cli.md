@@ -402,7 +402,7 @@ With a run named, that run is shown from its record, as its live run was shown, 
   - A refusal is no leaving. It keeps its code and its words, since coming back gets the same refusal: a run with no record, a record this lusid cannot read, a `--from` past a run's end. So does a command that never comes to follow, as one whose machine cannot be reached.
   - Once lusid has shown how the run ended, it exits as the run ended, whatever comes after.
   - On this machine a follower that leaves ends the worker that read the record for it, and waits for it to end. A follower that is killed outright leaves that worker, and so does one over SSH. Such a worker holds nothing of the run, and ends once the run writes a line or is over.
-- **A run that did not end.** Its record holds no final event, and no worker holds it. It is shown as far as the last whole line of its record. The plain log then ends with `run did not end: its record holds no final event`, and under `--json` the last line is no final event. lusid exits `1`, and its error says the run did not end.
+- **A run that did not end.** Its record holds no final event, and no worker holds it. It is shown as far as the last whole line of its record. The plain log then says `run did not end: its record holds no final event`, with a `[left owed]` line after it where the run left a handler owed, and under `--json` the last line is no final event. lusid exits `1`, and its error says the run did not end.
 - **`--from <seq>`, under `--json`.** Start at the line whose sequence number is `<seq>`, for a reader that has the lines before it. Every line from that one on is written, none missing and none twice. The stream's first line, the version, is written ahead of it, so stdout opens with line `0` and goes on at `<seq>`: check the version before you read on, as [under `--json`](#--json). `--from 0` and `--from 1` are the stream from its start.
   - A run in flight that has not written line `<seq>` yet is waited on.
   - A `<seq>` past the final event of a run that has ended is refused, with exit code `2`: the error names the line the run ended at. Where the run was in flight as the command began, and ended before it reached `<seq>`, stdout holds the version line and nothing else.
@@ -442,8 +442,9 @@ run aborted at epoch 2, before its operation 3.1: it was canceled
 
 - **Nothing is cut in the middle.** The run takes the cancel wherever it stands. The probes or the operation it has out run to their own end, and the run starts nothing more: no later operation of the epoch, and no later epoch. An operation that is cut may leave a machine worse than either of its ends, as a package manager stopped half way does.
 - **So a cancel waits for what is out.** A command that never ends holds the cancel with it. End that command on the machine, which fails its operation and the run, or kill the worker outright, which leaves a record with no final event.
-- **It ends as aborted**, and the command exits `130`. The final event says where the run stood and what stopped it: before an epoch's probes, at its ask, or before one of its operations, which the last line names by its place in the stream. Every operation the record says started has its end there too.
+- **It ends as aborted**, and the command exits `130`. The final event says where the run stood and what stopped it: before an epoch's probes, at its ask, or before one of its operations, which the final event's line names by its place in the stream. Every operation the record says started has its end there too.
 - **What it changed stays changed.** Epochs applied before it stay applied, and so do the operations of the epoch that ran. Applying again carries on from there.
+- **A handler it never fired is named as owed.** Where the run stopped between a change and the `on_change` that change fires, the plain log's last line of the run says so, and [the record](#the-record-of-a-run) holds it. No later apply fires that handler.
 - **A run that ends first ends as it would have.** A cancel that comes after the run's last operation has started changes nothing, and the command shows that ending and exits by it.
 - **At an ask** the cancel ends a run whose front end is there and never answers, which nothing else does.
 - **Nobody is asked.** Whoever runs lusid can already apply to the machine. On the machine, who may cancel a run is who may answer it: the user the run is as, and root. Over SSH the worker that writes the cancel is started under `sudo`, as every worker there is.
@@ -1108,6 +1109,7 @@ It sets `readOnlyHint` to `false` and leaves `destructiveHint` unset, as `plan_t
   | `ResourceLeftOffline` | The `atom`, and under `left` what it wants that the run leaves, since its machine is [not booted](./resources.md#offline), as the plain log says it. It comes ahead of the atom's `ResourceChangesNode`. |
   | `OperationsNode` | The `atom`, and how many operations its change takes, `operations_total`. |
   | `OperationsLeftOffline` | The resource `epoch`, and the `on_change` `operations` it starts none of, since the machine is not booted, a line for each. |
+  | `HandlersOwed`, `HandlersSettled` | Nothing more. The first says that handlers came to be owed and the second that some are settled, and [the plain log](#output) names their items. |
   | `OperationsApplyEpochAdded` | The resource `epoch` (counted from `1`, as the plain log's `[epoch]` line gives it), the `phase`, `change` or `on-change`, and the `operations` it runs, a line for each: its name, then the operation as lusid shows it to a person. |
   | `OperationApplyStart`, `OperationApplyComplete` | The `operation`, and for the second its `error`, `null` where it succeeded. |
   | `OperationOutput` | What an operation printed, and what the stream left out of it: see below. |
@@ -1417,6 +1419,20 @@ An operation is named by its epoch and its place in it, as `op 0.1`, and an epoc
 
 A run of [a part of the plan](#selecting-a-part-of-a-plan) has a `[selection]` line before its first probe, which names the selection and counts what it covers.
 
+A run says which `on_change` handlers it owes, each by its item's path:
+
+```
+[owed] the on_change of web/conf, db
+[settled] the on_change of db
+run aborted at epoch 1, before its operation 1.1: it was canceled
+[left owed] the on_change of web/conf
+```
+
+- `[owed]` comes once the run is to make a change that fires the item's handlers, ahead of that change's first operation, and `[settled]` once every operation that ran for the item has ended well.
+- `[left owed]` is the log's last line of a run that ended with a handler still owed: the run was canceled, failed or needed approval between the change and the handler, or the handler's own operation failed. It comes after the final event's line. For a run with no final event, as one whose worker was killed, it comes after the line that says so.
+- No later apply fires a handler that a run left owed.
+- A worker killed between a handler's end and its `[settled]` line leaves a handler named as owed that ran.
+
 An operation's output is a line for each chunk, `[op 0.1]` for its stdout and `[op 0.1 err]` for its stderr. The stream holds [a bounded part of an output](#the-record-of-a-run), and of one that printed more the log says where it stops and how much was left out before its end, as the TUI does in the operation's pane:
 
 ```
@@ -1461,6 +1477,8 @@ The record of a run [into a root](#--root-dir) is kept on the machine that ran l
 - The newest 100 applies and the newest 100 previews of each entry are kept. A build counts against no run of this machine's own.
 - lusid makes `builds`, `<machine>` and the `lusid` in it for its user alone, mode `0700`, before it enters the root. Where one is there and is not a directory of that user's alone, or cannot be made, the build is refused by name with the root untouched, and exits `1`.
 - The worker writes each line as the run goes, through a bind of that directory onto the run's `/run`. So a build that was killed leaves its record there, with no final event.
+- A build that stops between a change and the `on_change` that change fires leaves that handler unfired, and its record names the handler as owed: `HandlersOwed` holds the item's path, and no `HandlersSettled` after it does. The plain log of the build ends with a `[left owed]` line for it. No later build fires it: run the handler in the root by hand, or build a fresh root.
+  - A handler that only acts on what is running, as a unit's restart, is never owed in a build: it is [nothing to do](./resources.md#offline) there, and the machine starts its units at its boot.
 - One apply of an entry at a time, on one machine as one user: a second is refused while the first is in flight, with exit `2`, and changes nothing in its root. To build one entry twice at once, give each job its own `XDG_STATE_HOME`.
 - Two projects that hold an entry of one id share its directory.
 
@@ -1481,7 +1499,7 @@ Stdout is then the stream of the `lusid-apply` worker: one JSON object per line,
 Four lines of one run's sixteen:
 
 ```json
-{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":30}}}
+{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":31}}}
 {"seq":1,"at":"2026-12-06T02:36:43.123Z","event":{"RunStarted":{"run":"20261206-023643-123-apply","kind":"Apply","plan":"plans/web.lusid","selection":[],"change_set":null}}}
 {"seq":3,"at":"2026-12-06T02:36:43.151Z","event":{"ResourcesStart":{}}}
 {"seq":15,"at":"2026-12-06T02:36:44.902Z","event":{"RunEnded":{"Succeeded":{"had_changes":true}}}}
