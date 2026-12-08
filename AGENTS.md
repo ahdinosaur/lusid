@@ -433,7 +433,7 @@ The core asks for no operation that no approval covers: every road to `begin_pha
 - Check a project's plans, with no machine reached:
   - `cargo run -p lusid -- --config <dir> check`
 - Run tests:
-  - `just test` (builds the worker for this machine first; the tests that run the `lusid` binary fail under a plain `cargo test`)
+  - `just test`: builds the worker for this machine, which the tests that run the `lusid` binary need, then runs the tests under `cargo nextest run` and the doctests under `cargo test --doc`. Needs `cargo-nextest`. The `justfile` says why nextest.
 - Lint:
   - `cargo clippy --workspace --all-targets -- -D warnings`
 - Format:

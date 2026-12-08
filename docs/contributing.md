@@ -146,9 +146,9 @@ cargo clippy --workspace -- -D warnings
 cargo fmt --all
 ```
 
-`just test` runs the whole suite. It builds `lusid-apply` for your machine alone, embeds it in the `lusid` under test, then runs the workspace's tests, with any arguments you add passed to `cargo test`. It needs no cross compiler.
+`just test` runs the whole suite. It builds `lusid-apply` for your machine alone, embeds it in the `lusid` under test, then runs the workspace's tests under [nextest](https://nexte.st), with any arguments you add passed to `cargo nextest run`, and the doctests under `cargo test --doc`. It needs no cross compiler, and it needs `cargo-nextest`, as the [README's prerequisites](../README.md#development) say. The recipe's comment in the `justfile` says why each test runs in a process of its own.
 
-The tests under `lusid/tests/main/` are one test program, a module per file. They run the built `lusid` binary over a scratch project in a temp dir, so they need that worker. Under a plain `cargo test` they fail and say so, since a worker staged in `./embed/` may be older than the code.
+The tests under `lusid/tests/main/` are one test program, a module per file. They run the built `lusid` binary over a scratch project in a temp dir, so they need that worker. Run outside `just test` they fail and say so, since a worker staged in `./embed/` may be older than the code.
 
 The `justfile` has shortcuts for the examples - e.g. `just nginx-cluster-apply-a` chains the worker build, CLI build, and apply.
 

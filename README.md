@@ -251,6 +251,8 @@ An operation is an action that actually runs on your computer - installing a pac
 - Arch: `sudo pacman -S aarch64-linux-gnu-gcc aarch64-linux-gnu-glibc`
 - All: `rustup target add x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu`
 
+The tests need [`cargo-nextest`](https://nexte.st) as well: `cargo install cargo-nextest --locked`.
+
 The aarch64 linker is wired up in `.cargo/config.toml`. CI builds each arch on a native runner, so this isn't needed in `release.yml`.
 
 ```sh
@@ -264,7 +266,7 @@ The example recipes (e.g. `just nginx-cluster-apply-a`) chain both steps.
 
 You get one binary at `./target/release/lusid`. The worker is extracted to `~/.cache/lusid/lusid-apply/<version>/<arch>/` on the first run on this machine, and streamed over SFTP for a run in a dev VM or over SSH.
 
-Run the tests with `just test`. It builds the worker for your machine alone, so it needs no cross-compile toolchain.
+Run the tests with `just test`. It builds the worker for your machine alone, so it needs no cross-compile toolchain. It runs the tests under nextest.
 
 ## Related projects
 

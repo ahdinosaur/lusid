@@ -30,11 +30,19 @@ build-lusid-apply:
 # Builds `lusid-apply` from the code as it stands, for this machine alone,
 # and embeds it in the `lusid` under test straight from cargo's output
 # (`LUSID_APPLY_NATIVE_BINARY` in `lusid/build.rs`). Needs no cross
-# compiler. Extra arguments go to `cargo test`, e.g. `just test plan_mistake`
-# for the tests with that in their name.
+# compiler, and needs `cargo-nextest`.
+#
+# The tests run under nextest, each in a process of its own: under
+# `cargo test` a binary's tests share one process, and a child that one
+# test starts holds a copy of every descriptor the others hold open until
+# it execs. Extra arguments go to `cargo nextest run`, e.g.
+# `just test plan_mistake` for the tests with that in their name. nextest
+# runs no doctests, so `cargo test --doc` runs them after, every time and
+# with no extra arguments.
 test *args:
   cargo build -p lusid-apply --locked
-  env -u LUSID_APPLY_BINARIES_DIR LUSID_APPLY_NATIVE_BINARY={{ justfile_directory() }}/target/debug/lusid-apply cargo test --workspace --all-features --locked {{ args }}
+  env -u LUSID_APPLY_BINARIES_DIR LUSID_APPLY_NATIVE_BINARY={{ justfile_directory() }}/target/debug/lusid-apply cargo nextest run --workspace --all-features --locked {{ args }}
+  env -u LUSID_APPLY_BINARIES_DIR LUSID_APPLY_NATIVE_BINARY={{ justfile_directory() }}/target/debug/lusid-apply cargo test --doc --workspace --all-features --locked
 
 # -----------------------------------------------------------------------------
 # Example: examples/nginx-cluster
