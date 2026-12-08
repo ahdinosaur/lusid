@@ -133,18 +133,46 @@ pub async fn compose_marker(
 /// `podman inspect` printed of a container it made.
 const SERVICE_LABEL: &str = "com.docker.compose.service";
 
+/// The states of a container that did not start, as `podman ps` prints
+/// its `.State`: podman holds it as made, or as made ready, and not as
+/// one that runs or has ended. `podman-ps(1)` of podman 5.4.2 lists the
+/// states as `created`, `initialized`, `exited`, `paused`, `running` and
+/// `unknown`, and `podman-init(1)` says that to initialize a container
+/// does not start it.
+///
+/// Seen on podman 5.4.2 with `podman-compose` 1.3.0: a container whose
+/// host port another program held, and one whose command its image lacks,
+/// were each left `created` by an up that exited 0. A container that ran
+/// was `exited` after it ended, whatever its status, and after the
+/// machine started again.
+///
+/// Most such containers never ran, and not all: podman 5.4.2 puts a
+/// container it made ready and then cleaned up back to `created`
+/// (`cleanupRuntime` in its `libpod/container_internal.go`), and a start
+/// makes an ended container ready first (`prepareToStart` there). So a
+/// container that ran and whose later start failed can be `created`
+/// again. It is down either way. One such start was run, of a container
+/// whose port was held, and left it `exited`.
+const NOT_STARTED: [&str; 2] = ["created", "initialized"];
+
 /// The words of the `podman` command that prints the service of each
-/// container of the compose project `project`, one to a line, running or
-/// not. A resource's probe runs it, and an up's script holds it
+/// container of the compose project `project` that started, one to a
+/// line, running or not. A container that did not start
+/// ([`NOT_STARTED`]) gets an empty line, so its service is not among
+/// them. A resource's probe runs it, and an up's script holds it
 /// ([`LOOK_FOR_SERVICES`]).
 pub fn services_made_args(project: &str) -> [String; 6] {
+    let started = NOT_STARTED.map(|state| format!("(ne .State \"{state}\")"));
     [
         "ps".into(),
         "-a".into(),
         "--filter".into(),
         format!("label=com.docker.compose.project={project}"),
         "--format".into(),
-        format!("{{{{index .Labels \"{SERVICE_LABEL}\"}}}}"),
+        format!(
+            "{{{{if and {}}}}}{{{{index .Labels \"{SERVICE_LABEL}\"}}}}{{{{end}}}}",
+            started.join(" ")
+        ),
     ]
 }
 
@@ -217,9 +245,9 @@ pub enum ComposeServicesError {
 }
 
 /// The services that an up of a compose project must leave with a
-/// container: each one that a file of `files` names, in the order of
-/// their names, but for one that any of the files gives `profiles`,
-/// `extends`, `scale` or `deploy.replicas`
+/// container that started: each one that a file of `files` names, in the
+/// order of their names, but for one that any of the files gives
+/// `profiles`, `extends`, `scale` or `deploy.replicas`
 /// ([`ComposeService::may_have_no_container`]). Each of `files` is a
 /// compose file's name and its bytes.
 ///
@@ -503,14 +531,17 @@ pub enum PodmanComposeApplyError {
     #[error("{0}, so the up was not run")]
     Services(#[from] ComposeServicesError),
 
-    /// The up exited 0 and left a service with no container, which
-    /// `podman-compose` 1.3.0 does where podman could not make one: an
-    /// image that is not there, or a port podman refuses. The project is
-    /// not up, and no marker was installed after it. `ps` is the command
-    /// that lists the containers the project has, and `by_hand` is as in
+    /// The up exited 0 and left a service with no container that
+    /// started, which `podman-compose` 1.3.0 does where podman could not
+    /// make one, as for an image that is not there or a port podman
+    /// refuses, and where podman could not start the one it made, as for
+    /// a host port another program holds or a command the image lacks.
+    /// The project is not up, and no marker was installed after it. `ps`
+    /// is the command that lists the containers the project has, with the
+    /// state of each, and `by_hand` is as in
     /// [`PodmanComposeApplyError::Withheld`].
     #[error(
-        "the up of the compose project `{project}` exited 0 and left a service that its compose files name with no container, so the project is not up: `{ps}` lists the containers it has, and what the up printed is withheld from the run's stream, so to read why, {by_hand}"
+        "the up of the compose project `{project}` exited 0 and left a service that its compose files name with no container, or with one that did not start, so the project is not up: `{ps}` lists the containers it has and the state of each, and what the up printed is withheld from the run's stream, so to read why, {by_hand}"
     )]
     NoContainer {
         project: String,
@@ -565,7 +596,7 @@ fn withheld(
 
 /// As [`withheld`], for the up of `project`, whose command is
 /// [`UP_AND_LOOK`]: an exit of [`NO_CONTAINER`] is the script's own word
-/// that the up exited 0 and left a service with no container
+/// that the up exited 0 and left a service with no container that started
 /// ([`PodmanComposeApplyError::NoContainer`]), and one of
 /// [`COULD_NOT_LOOK`] that podman could not list the containers
 /// ([`PodmanComposeApplyError::CouldNotLook`]). `up` is the up's
@@ -916,10 +947,10 @@ esac
 "#;
 
 /// The status an up's script exits with where the up exited 0 and left a
-/// service with no container. An up that itself exits with it ends the
-/// script with 1 ([`UP_AND_LOOK`]). The `podman` commands of a marker
-/// install pass their own status on: podman's manual gives its commands
-/// 125 for a failure of theirs, and `exists` 1.
+/// service with no container that started. An up that itself exits with
+/// it ends the script with 1 ([`UP_AND_LOOK`]). The `podman` commands of a
+/// marker install pass their own status on: podman's manual gives its
+/// commands 125 for a failure of theirs, and `exists` 1.
 const NO_CONTAINER: i32 = 113;
 
 /// The status an up's script exits with where the up exited 0 and `podman
@@ -943,8 +974,8 @@ esac
 
 /// The lines of an up's script that look for a container of each service
 /// in the place of `{services}`, among those `podman ps -a` lists for
-/// the project, running or not: [`services_made_args`] in the place of
-/// `{ps}`. The first service with none ends the script with
+/// the project as started, running or not: [`services_made_args`] in the
+/// place of `{ps}`. The first service with none ends the script with
 /// [`NO_CONTAINER`], and a `podman` that cannot list them with
 /// [`COULD_NOT_LOOK`]. Each name is one [`services_looked_for`] let through, so it is
 /// a word of the script as it is.
@@ -966,8 +997,8 @@ done
 /// [`REMOVE_MARKER_NETWORK`] each in the place of its `{...}`, the install
 /// of the marker: `podman secret create` reads the script's own stdin,
 /// which holds the marker and nothing else, as the secret's data. A
-/// failed `up`, or one that left a service with no container, ends the
-/// script before that, so it installs no marker.
+/// failed `up`, or one that left a service with no container that
+/// started, ends the script before that, so it installs no marker.
 ///
 /// `--replace` puts the new data in the place of a marker secret that is
 /// there. The marker network of an earlier lusid goes first, so a script
@@ -1597,6 +1628,16 @@ volumes:
         assert_eq!(up_and_look_with(0, "web\\ndb2\\n"), Some(NO_CONTAINER));
     }
 
+    /// podman prints an empty line for a container that did not start
+    /// ([`services_made_args`]), so its service is as one with no
+    /// container, whatever else the project holds.
+    #[test]
+    fn an_up_s_script_exits_with_its_own_status_where_a_service_s_one_container_did_not_start() {
+        assert_eq!(up_and_look_with(0, "web\\n\\n"), Some(NO_CONTAINER));
+        assert_eq!(up_and_look_with(0, "\\n\\n"), Some(NO_CONTAINER));
+        assert_eq!(up_and_look_with(0, "\\nweb\\n\\ndb\\n"), Some(0));
+    }
+
     /// The status that says a service has no container is the script's
     /// alone: an up that exits with it is a failed up like any other.
     #[test]
@@ -1623,7 +1664,8 @@ volumes:
         assert!(
             script.contains(
                 "made=$(podman ps -a --filter label=com.docker.compose.project=app \
-                 --format '{{index .Labels \"com.docker.compose.service\"}}' </dev/null) \
+                 --format '{{if and (ne .State \"created\") (ne .State \"initialized\")}}\
+                 {{index .Labels \"com.docker.compose.service\"}}{{end}}' </dev/null) \
                  || exit 114\n\
                  for service in web; do\n"
             ),

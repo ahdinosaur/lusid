@@ -1078,20 +1078,11 @@ fn project_of_two_services() -> Scratch {
     scratch
 }
 
-/// A `podman` as [`podman_that_keeps_markers`] has it, but that its `ps`
-/// prints `services`, the service of each container the project holds,
-/// where it is asked for the label `com.docker.compose.service`.
+/// A `podman` whose project holds one running container of each of
+/// `services` ([`podman_whose_containers_are`]).
 fn podman_whose_project_holds(state: &std::path::Path, services: &[&str]) -> String {
-    let listed: String = services.iter().map(|s| format!("{s}\\n")).collect();
-    podman_that_keeps_markers(state).replace(
-        r#""ps -a"|"network ls") exit 0 ;;"#,
-        &format!(
-            r#""ps -a")
-    case "$*" in *com.docker.compose.service*) printf '{listed}' ;; esac
-    exit 0 ;;
-  "network ls") exit 0 ;;"#
-        ),
-    )
+    let containers: Vec<_> = services.iter().map(|s| (*s, "running")).collect();
+    podman_whose_containers_are(state, &containers)
 }
 
 /// `podman-compose` 1.3.0 exits 0 from an up whose container podman could
@@ -1121,8 +1112,9 @@ fn an_up_whose_podman_compose_exits_0_and_leaves_a_service_with_no_container_fai
     assert!(
         message.contains(
             "the up of the compose project `app` exited 0 and left a service that its compose \
-             files name with no container, so the project is not up: `podman ps -a --filter \
-             label=com.docker.compose.project=app` lists the containers it has, and what the up printed is withheld"
+             files name with no container, or with one that did not start, so the project is \
+             not up: `podman ps -a --filter label=com.docker.compose.project=app` lists the \
+             containers it has and the state of each, and what the up printed is withheld"
         ),
         "{message}"
     );
@@ -1251,6 +1243,124 @@ fn a_handler_s_up_whose_podman_compose_exits_0_and_leaves_a_service_with_no_cont
         ),
         "{run}"
     );
+}
+
+/// A `podman` as [`podman_that_keeps_markers`] has it, but that its `ps`
+/// answers for a project that holds `containers`, each a service and the
+/// state of its one container. Asked for the label
+/// `com.docker.compose.service`, it prints what podman 5.4.2 was seen to
+/// print for the format it is handed: the service of each container, and
+/// an empty line for a container whose state the format leaves out with
+/// `(ne .State "<state>")`. So a look that leaves no state out is told of
+/// every container.
+fn podman_whose_containers_are(state: &std::path::Path, containers: &[(&str, &str)]) -> String {
+    let listed: String = containers
+        .iter()
+        .map(|(service, listed_as)| {
+            format!(
+                "      case \"$*\" in *'(ne .State \"{listed_as}\")'*) echo ;; *) echo {service} ;; esac\n"
+            )
+        })
+        .collect();
+    podman_that_keeps_markers(state).replace(
+        r#""ps -a"|"network ls") exit 0 ;;"#,
+        &format!(
+            r#""ps -a")
+    case "$*" in
+      *com.docker.compose.service*)
+{listed}      ;;
+    esac
+    exit 0 ;;
+  "network ls") exit 0 ;;"#
+        ),
+    )
+}
+
+/// `podman-compose` 1.3.0 exits 0 from an up whose container podman made
+/// and could not start, as for a host port another program holds or a
+/// command the image lacks. podman lists such a container as `created`,
+/// and one that `podman init` made ready as `initialized`. A service whose
+/// one container did not start fails the up as one with no container
+/// does, a resource's and a handler's alike, and the marker step does not
+/// run.
+#[test]
+fn an_up_whose_podman_compose_exits_0_and_leaves_a_container_that_did_not_start_fails_and_installs_no_marker()
+ {
+    for not_started in ["created", "initialized"] {
+        let scratch = project_of_two_services();
+        let state = scratch.dir.path().join("podman");
+        let podman =
+            podman_whose_containers_are(&state, &[("web", "running"), ("db", not_started)]);
+        let programs = [
+            ("podman", podman.as_str()),
+            ("podman-compose", "#!/bin/sh\nexit 0\n"),
+        ];
+
+        let run = run_worker_with_programs(
+            scratch.dir.path(),
+            PROJECT_WITH_AN_ENV_FILE,
+            &["--yes"],
+            &programs,
+        );
+
+        assert_eq!(run.code, Some(1), "{not_started}: {run}");
+        assert!(!state.join("secrets").join(MARKER_NAME).exists(), "{run}");
+        let message = failure_message(&run);
+        assert!(
+            message.contains(
+                "the up of the compose project `app` exited 0 and left a service that its \
+                 compose files name with no container, or with one that did not start, so the \
+                 project is not up"
+            ),
+            "{not_started}: {message}"
+        );
+
+        let plan = handler_plan(&scratch.dir.path().join("made"), "up");
+        let run = run_worker_with_programs(scratch.dir.path(), &plan, &["--yes"], &programs);
+        assert_eq!(run.code, Some(1), "{not_started}: {run}");
+        assert!(
+            failure_message(&run).contains("or with one that did not start"),
+            "{not_started}: {run}"
+        );
+    }
+}
+
+/// The probe finds a project that holds the plan's marker and a container
+/// that did not start as it finds one that lacks the container: a change
+/// that brings it up, and no recreate. One whose container started and
+/// ended is no change.
+#[test]
+fn a_compose_project_that_holds_its_marker_and_a_container_that_did_not_start_is_found_as_a_change_that_brings_it_up()
+ {
+    let key = "podman-compose@user:app";
+    let preview_of = |db: &str| {
+        let scratch = project_of_two_services();
+        let state = scratch.dir.path().join("podman");
+        keep_marker(&state, "secrets", MARKER_OF_TWO_SERVICES);
+        let run = run_worker_with_podman(
+            scratch.dir.path(),
+            PROJECT_WITH_AN_ENV_FILE,
+            &["--preview"],
+            &podman_whose_containers_are(&state, &[("web", "running"), ("db", db)]),
+        );
+        assert_eq!(run.code, Some(0), "{db}: {run}");
+        run
+    };
+
+    for not_started in ["created", "initialized"] {
+        let run = preview_of(not_started);
+        let change = &answer(change_set(&run), key)["answer"]["Change"]["change"];
+        assert!(change["PodmanCompose"]["Up"].is_object(), "{run}");
+    }
+
+    for started in ["running", "exited", "paused"] {
+        let run = preview_of(started);
+        assert_eq!(
+            answer(change_set(&run), key)["answer"],
+            json!({"NoChange": {}}),
+            "{started}: {run}"
+        );
+    }
 }
 
 /// A compose file lusid cannot read for its services ends the probe of a

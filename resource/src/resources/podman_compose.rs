@@ -334,7 +334,8 @@ pub enum PodmanComposeState {
         as_planned: bool,
 
         /// Whether a service that the plan's compose files name has no
-        /// container, running or not ([`compose_services`]). Looked for
+        /// container that started, running or not ([`compose_services`]):
+        /// none at all, or none but one that did not start. Looked for
         /// only where the marker is the plan's, and false elsewhere: a
         /// project that is not as planned is brought down and up again
         /// whatever it holds. Such a project is brought up again, and no
@@ -531,7 +532,8 @@ enum MarkerFound {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum PodmanComposeChange {
     /// The project is declared present, and is absent on the target or
-    /// lacks a container of a service its files name. Bring it up.
+    /// lacks a container that started of a service its files name. Bring
+    /// it up.
     Up {
         project: String,
         files: Vec<SourceName>,
@@ -704,8 +706,8 @@ impl ResourceType for PodmanCompose {
                 let as_planned = on_the_machine == marker.as_bytes();
                 // A marker says that an up succeeded once, and nothing of
                 // what the project holds now: `podman-compose` 1.3.0 exits
-                // 0 from an up that made no container, and a container is
-                // removed by hand.
+                // 0 from an up that made no container, or made one it could
+                // not start, and a container is removed by hand.
                 let lacks = as_planned && lacks_a_container(project, sudo, &services).await?;
                 (as_planned, lacks)
             }
@@ -858,7 +860,8 @@ async fn probe_marker(project: &str, sudo: bool) -> Result<MarkerFound, PodmanCo
 
 /// Whether one of `services`, those the project's compose files name
 /// ([`compose_services`]), has no container among those podman lists for
-/// the project, running or not. A project with no service to look for
+/// the project as started, running or not
+/// ([`services_made_args`]). A project with no service to look for
 /// lacks none, and podman is not asked.
 ///
 /// Note(cc): no test holds that what this `podman ps -a` reads is byte
