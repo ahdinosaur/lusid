@@ -132,7 +132,7 @@ A `host-path` source under the secrets directory is staged as any other source o
 
 What becomes of a plan a check calls a mistake goes by the mistake:
 
-- **A `..` that follows a symlink starts no run.** The copy holds no symlink, so the run would take the `..` out by the text and read another file than the path names here. lusid ends before it reaches the machine or brings up a dev VM, with the error a check gives, on stderr: the plan file, the place and the symlink's name. It exits `1`, and nothing is on stdout, under `--json` too. That holds for a `module` and for a `host-path`, in the machine's plan file and in a nested plan. The MCP tool [`plan_rehearse`](#plan_rehearse) brings its dev VM up first, and then ends with the same error and takes no step in the VM.
+- **A `..` that follows a symlink starts no run.** The copy holds no symlink, so the run would take the `..` out by the text and read another file than the path names here. lusid ends before it reaches the machine or brings up a dev VM, with the error a check gives, on stderr: the plan file, the place and the symlink's name. It exits `1`, and nothing is on stdout, under `--json` too. That holds for a `module` and for a `host-path`, in the machine's plan file and in a nested plan. The MCP tool [`plan_rehearse`](#plan_rehearse) ends the same way, before it boots its dev VM: its tool error holds the same error.
 - **Any other mistake stops no run before its worker starts.** Its plan file's directory alone is staged, and its run reads the plan on the machine and says what it finds there. The run reads the `system` a check reads, so a mistake that rests on the plan and the entry alone, as a read of `system.user` for an entry that declares no user, ends the run as it ends the check.
 - **A `..` that follows a symlink, after another mistake.** A read stops at its first mistake, so where that is a mistake of another kind, nothing has read the paths after it. Should the plan then read on the machine, the run reads those paths by their text, in a copy of the plan file's directory with every symlink left out: a `..` that follows a symlink here is taken out with the part before it, and a file reached through a symlink is not there. A plan that a check calls sound has no such path.
 
@@ -1305,6 +1305,8 @@ What reaching the machine stages is what `apply <machine>` stages, by each way i
 Each of these is a tool error, and no run starts. Every tool error the tool makes itself ends with the sentence "No run was started":
 
 - a machine `lusid.toml` does not hold, and a text that is no name of a selection, each before any VM is booted
+- a plan whose `..` follows a symlink, with [the error a check gives](#check), and a secrets directory whose `..` follows one, each before any VM is booted. A mistake a check finds for another cause stops no rehearsal: the run in the VM says it, as a run at a terminal does
+- a plan that could not be read for what the run stages, for a fault of lusid's and no mistake of the plan, before any VM is booted
 - a boot that failed
 - a run that ended before it said its name, as beside an apply in flight in the VM
 

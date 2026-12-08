@@ -140,6 +140,23 @@ fn copied_with(root: &Path, directory: &Path, place: &Path) -> bool {
     })
 }
 
+/// What a staged run in `mode` of the plan of `entry`, in the project at
+/// `root`, refuses before it reaches its machine: a secrets directory
+/// ([`secrets_place`]) and a plan ([`read_beside`]) whose `..` follows a
+/// symlink. A way that must first bring its machine up, as a dev VM's
+/// boot, calls this before it, so that no boot is spent on a run that
+/// cannot start. The run reads both again once its machine is up.
+pub(crate) async fn refused_before_the_reach(
+    root: &Path,
+    entry: &MachineConfig,
+    secrets_dir: &Path,
+    mode: &Mode,
+) -> Result<(), AppError> {
+    secrets_place(root, secrets_dir, mode)?;
+    read_beside(root, entry, secrets_dir, mode).await?;
+    Ok(())
+}
+
 /// What a run in `mode` of the plan of `entry` stages beside the plan
 /// file's directory, in the project at `root`: [`beside`], of the plan as
 /// it reads on this machine for the machine the entry declares, as a check

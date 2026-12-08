@@ -2192,8 +2192,10 @@ impl<V: DevVms> Server<V> {
             A command the plan declares runs in the VM, with the VM's network and those secrets: \
             what it reaches from there is the plan's own to answer for. \
             One apply runs in a VM at a time: a second is a tool error that names the run in flight. \
-            A machine `lusid.toml` does not hold and a text that is no name of a selection \
-            are each a tool error, before any VM is booted. \
+            A machine `lusid.toml` does not hold, a text that is no name of a selection, \
+            a plan whose `..` follows a symlink, with the error a check gives, \
+            and a secrets directory whose `..` follows one are each a tool error, \
+            before any VM is booted. \
             Every tool error the tool makes itself ends with `No run was started.` \
             Arguments that do not read are refused before the tool runs, in words of the protocol's library. \
             The tool runs no command of its caller's: what runs is what the plan declares.",

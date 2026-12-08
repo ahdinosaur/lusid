@@ -13,6 +13,11 @@
 //! run and returns its name. Where it is not, the call returns that the VM
 //! is booting, with no run started, and a later call waits on the same
 //! boot.
+//!
+//! What a run in the VM refuses before its first step, a plan whose `..`
+//! follows a symlink and a secrets directory whose `..` does, is found
+//! before the boot, as `lusid apply <machine> --dev` finds it, so that no
+//! boot is spent on a run that cannot start.
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -32,7 +37,7 @@ use lusid_ssh::Ssh;
 use super::{NoSelectionName, NotStarted, Server, said_its_name, selection_named, worker_end};
 use crate::config::{Config, ConfigError};
 use crate::reach::{Approval, Mode};
-use crate::{AppError, DevVm, Renderer, boot_dev, run_in_dev_vm};
+use crate::{AppError, DevVm, Renderer, boot_dev, run_in_dev_vm, stage, tui};
 
 /// How long a call of the rehearsal tool waits for its dev VM to be ready
 /// for a run. One client limits a call to 240 seconds, and what follows
@@ -236,6 +241,35 @@ pub(super) enum NoRehearsal {
     #[error("the project gives no dev VM to rehearse in: {0}")]
     NoMachine(#[from] ConfigError),
 
+    /// A path the plan reads holds a `..` that follows a symlink. The copy
+    /// staged in the VM holds no symlink, so the run would read another
+    /// file there. `error` is the mistake a check of the plan gives. Write
+    /// the path so that no symlink comes before the `..`.
+    #[error(
+        "the plan has a mistake ({}): {}",
+        tui::kind_word(&error.kind),
+        tui::placed(&error.kind, &error.message)
+    )]
+    PlanRefused {
+        /// Boxed, so that a mistake's fields do not size every error.
+        error: Box<lusid_apply_stdio::RunError>,
+    },
+
+    /// The secrets directory the server was started with holds a `..`
+    /// that follows a symlink, so the run would stage the secrets at
+    /// another place in the project than the plan's text names. Start the
+    /// server with a secrets directory named so that no symlink comes
+    /// before the `..`.
+    #[error("the secrets directory cannot be spelled one way: {0}")]
+    SecretsDir(#[source] lusid_params::DotDotAfterSymlink),
+
+    /// What the run stages could not be read before the boot, for another
+    /// cause than those two: the machine's `params` in `lusid.toml` do not
+    /// encode, or the read's thread panicked, which is a fault of lusid's.
+    /// The error says which, and the log on stderr holds the rest.
+    #[error("the rehearsal's plan could not be read before the boot: {0}")]
+    NotRead(#[source] Box<AppError>),
+
     /// The boot of the machine's dev VM failed.
     #[error("the dev VM of machine {machine:?} did not come up: {error}")]
     NotUp {
@@ -260,10 +294,27 @@ pub(super) enum NoRehearsal {
     NotStarted(#[from] NotStarted),
 }
 
+impl NoRehearsal {
+    /// A refusal of what the run would stage, found before the boot
+    /// ([`stage::refused_before_the_reach`]). A refusal that function
+    /// gains gets a variant of its own here, so that it is not called a
+    /// fault of lusid's.
+    fn before_the_boot(error: AppError) -> Self {
+        match error {
+            AppError::PlanRefused { error } => Self::PlanRefused { error },
+            AppError::SecretsDir(error) => Self::SecretsDir(error),
+            other => Self::NotRead(Box::new(other)),
+        }
+    }
+}
+
 impl<V: DevVms> Server<V> {
     /// A call of the rehearsal tool, for the machine `machine` names and
     /// the part of its plan that `select` names: the tool's result. The
-    /// machine is looked up before any VM is booted for it.
+    /// machine is looked up, and the secrets directory spelled and the
+    /// plan read for what a run in the VM refuses, before any VM is booted
+    /// for it, as [`run_dev`](crate::run_dev) does. The run reads the plan
+    /// again once the VM is up, as it then stands.
     pub(super) async fn rehearse(
         &self,
         machine: &str,
@@ -271,7 +322,14 @@ impl<V: DevVms> Server<V> {
     ) -> Result<serde_json::Value, NoRehearsal> {
         let selection = selection_named(select)?;
         let config = self.project().await?;
-        config.get_machine(machine)?;
+        let entry = config.get_machine(machine)?;
+        // Every mode that stages a plan reads it alike, so the read is made
+        // as a parse's, and no mode that applies is made outside
+        // `start_rehearsal`.
+        let read_as = Mode::Parse;
+        let refused =
+            stage::refused_before_the_reach(config.root(), &entry, &self.secrets_dir, &read_as);
+        refused.await.map_err(NoRehearsal::before_the_boot)?;
         let up = self.rehearsals.up(&self.one_boot, &config, machine);
         let Some(vm) = up.await? else {
             tracing::info!(
@@ -428,7 +486,7 @@ mod tests {
     /// flight until it is dropped.
     struct Rehearsed {
         server: Server<StandInVms>,
-        _project: tempfile::TempDir,
+        project: tempfile::TempDir,
         steps: Steps,
         boots: Arc<AtomicUsize>,
         up: watch::Sender<bool>,
@@ -499,7 +557,7 @@ setup: (params, system) =>
         };
         Rehearsed {
             server,
-            _project: project,
+            project,
             steps,
             boots,
             up,
@@ -526,6 +584,13 @@ setup: (params, system) =>
     fn started(steps: &Steps) -> Option<String> {
         let taken = steps.taken();
         taken.into_iter().find(|step| step.starts_with("start "))
+    }
+
+    /// The text of a tool error.
+    fn tool_text(result: &CallToolResult) -> String {
+        let content = serde_json::to_value(&result.content).expect("the content encodes");
+        let text = content[0]["text"].as_str().expect("a tool error's text");
+        text.to_owned()
     }
 
     #[test]
@@ -628,5 +693,134 @@ setup: (params, system) =>
         );
         let started = started(&rehearsed.steps).expect("a worker was started");
         assert!(started.contains(" --yes "), "{started}");
+    }
+
+    /// Write `plan` as the machine `web`'s plan file in the project of
+    /// `rehearsed`, and give the mistake a check of it gives, where it
+    /// gives one.
+    async fn with_plan(
+        rehearsed: &Rehearsed,
+        plan: &str,
+    ) -> Result<(), lusid_apply_stdio::RunError> {
+        let project = rehearsed.project.path();
+        std::fs::write(project.join("plans/web.lusid"), plan).expect("write the plan");
+        let config = rehearsed.server.project().await.expect("the project loads");
+        let entry = config.get_machine("web").expect("the project holds web");
+        let secrets_dir = &rehearsed.server.secrets_dir;
+        let options = crate::check::check_options(project, &entry, secrets_dir)
+            .expect("the entry's params encode");
+        lusid_apply::check(options).await.map(drop)
+    }
+
+    /// By its text `./linked/../tools.lusid` is `plans/tools.lusid`, which
+    /// is there. On disk it is the `tools.lusid` above where the symlink
+    /// leads. The copy a rehearsal stages holds no symlink, so its worker
+    /// would read the first.
+    #[tokio::test]
+    async fn a_rehearsal_of_a_plan_whose_module_holds_a_dot_dot_after_a_symlink_is_a_tool_error_with_the_plan_error_a_check_gives_and_boots_no_vm()
+     {
+        let rehearsed = server(true, STAND_IN_BUDGET).await;
+        let project = rehearsed.project.path();
+        let tools = "name: \"tools\"\nversion: \"0.1.0\"\n\nsetup: (params, system) => []\n";
+        std::fs::write(project.join("plans/tools.lusid"), tools).expect("write the nested plan");
+        std::fs::create_dir_all(project.join("shared/real")).expect("make the symlink's target");
+        std::os::unix::fs::symlink("../shared/real", project.join("plans/linked"))
+            .expect("create the symlink");
+        let web = "name: \"web\"\nversion: \"0.1.0\"\n\nsetup: (params, system) =>\n  \
+                   - module: \"./linked/../tools.lusid\"\n    id: \"tools\"\n";
+        let checked = with_plan(&rehearsed, web)
+            .await
+            .expect_err("a check calls the plan a mistake");
+        let lusid_apply_stdio::RunErrorKind::Plan { file, span } = &checked.kind else {
+            panic!("a plan error: {checked:?}");
+        };
+        assert_eq!(file, "plans/web.lusid");
+        assert!(span.is_some(), "the mistake is placed: {checked:?}");
+
+        let result = rehearse(&rehearsed.server, &[]).await;
+
+        assert_eq!(result.is_error, Some(true), "{result:?}");
+        let text = tool_text(&result);
+        // The file, the place and the symlink's name, as a check gives them.
+        let placed = crate::tui::placed(&checked.kind, &checked.message);
+        assert!(text.contains(&placed), "{text}");
+        assert!(
+            text.contains(r#"follows the symlink "plans/linked""#),
+            "{text}"
+        );
+        assert!(text.ends_with("No run was started."), "{text}");
+        assert_eq!(
+            rehearsed.boots.load(Ordering::Relaxed),
+            0,
+            "no boot was started"
+        );
+        let taken = rehearsed.steps.taken();
+        assert_eq!(taken, [""; 0], "the session took no step");
+    }
+
+    /// Only a `..` that follows a symlink stops a rehearsal before its
+    /// boot. Any other mistake a check finds is the worker's to say, as it
+    /// is for a run at a terminal: here a read of `system.user` where the
+    /// entry declares no user.
+    #[tokio::test]
+    async fn a_rehearsal_of_a_plan_a_check_calls_a_mistake_for_another_cause_still_boots_and_starts_its_run()
+     {
+        let rehearsed = server(true, STAND_IN_BUDGET).await;
+        let web = r#"name: "web"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/directory"
+    id: "home"
+    params:
+      state: "present"
+      path: system.user.home + "/.config"
+"#;
+        let checked = with_plan(&rehearsed, web).await;
+        assert!(checked.is_err(), "a check calls the plan a mistake");
+
+        let result = rehearse(&rehearsed.server, &[]).await;
+
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        assert_eq!(
+            result.structured_content,
+            Some(json!({ "run": RUN, "machine": "web", "select": [], "vm": "up" }))
+        );
+        assert_eq!(rehearsed.boots.load(Ordering::Relaxed), 1);
+        assert!(
+            started(&rehearsed.steps).is_some(),
+            "a worker was started: {:?}",
+            rehearsed.steps.taken()
+        );
+    }
+
+    /// The secrets directory the server was started with is refused as it
+    /// is for a run at a terminal, before any boot.
+    #[tokio::test]
+    async fn a_rehearsal_where_the_secrets_directory_holds_a_dot_dot_after_a_symlink_is_a_tool_error_and_boots_no_vm()
+     {
+        let mut rehearsed = server(true, STAND_IN_BUDGET).await;
+        let project = rehearsed.project.path().to_path_buf();
+        std::fs::create_dir_all(project.join("shared/real")).expect("make the symlink's target");
+        std::os::unix::fs::symlink("shared/real", project.join("linked"))
+            .expect("create the symlink");
+        rehearsed.server.secrets_dir = project.join("linked/../secrets");
+
+        let result = rehearse(&rehearsed.server, &[]).await;
+
+        assert_eq!(result.is_error, Some(true), "{result:?}");
+        let text = tool_text(&result);
+        assert!(
+            text.starts_with("the secrets directory cannot be spelled one way"),
+            "{text}"
+        );
+        assert!(text.ends_with("No run was started."), "{text}");
+        assert_eq!(
+            rehearsed.boots.load(Ordering::Relaxed),
+            0,
+            "no boot was started"
+        );
+        let taken = rehearsed.steps.taken();
+        assert_eq!(taken, [""; 0], "the session took no step");
     }
 }

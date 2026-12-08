@@ -2988,11 +2988,11 @@ pub(crate) async fn boot_dev(config: &Config, machine_id: &str) -> Result<DevVm<
 /// The run of a machine's dev VM: boot the VM ([`boot_dev`]), then run the
 /// worker there ([`run_in_dev_vm`]).
 ///
-/// Bringing the VM up may take minutes, and `stage::read_beside` may
-/// refuse the plan, which starts no run, as `stage::secrets_place` may
-/// refuse the secrets directory. So the directory is spelled and the
-/// plan read once before the boot, for those refusals alone. `run_in_dev_vm` reads it again, as it
-/// stands once the VM is up, for what the way stages.
+/// Bringing the VM up may take minutes, and a staged run may be refused
+/// for its plan or its secrets directory. So both are read once before
+/// the boot, for those refusals alone
+/// ([`stage::refused_before_the_reach`]). `run_in_dev_vm` reads them
+/// again, as they stand once the VM is up, for what the way stages.
 async fn run_dev<Out>(
     config: Config,
     machine_id: String,
@@ -3005,8 +3005,7 @@ where
     Out: PassedTo,
 {
     let entry = config.get_machine(&machine_id)?;
-    stage::secrets_place(config.root(), &secrets_dir, &mode)?;
-    stage::read_beside(config.root(), &entry, &secrets_dir, &mode).await?;
+    stage::refused_before_the_reach(config.root(), &entry, &secrets_dir, &mode).await?;
     let vm = boot_dev(&config, &machine_id).await?;
     run_in_dev_vm(
         vm,
