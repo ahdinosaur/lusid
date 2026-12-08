@@ -152,7 +152,7 @@ vm = { cpu_count = 4, memory_size = 4294967296, graphics = true }
 | `cpu_count` | integer | backend default | Number of vCPUs. |
 | `memory_size` | integer (bytes) | backend default | RAM in bytes (e.g. `4294967296` = 4 GiB). |
 | `disk_size` | integer (bytes) | backend default | Virtual size of the guest root disk overlay. Raise this when the plan installs a lot of software - cloud images ship with a small partition. |
-| `graphics` | bool | `true` | Open a QEMU display window. Set false for a VM with no desktop. |
+| `graphics` | bool | `true` | Open a QEMU display window. Set false for a VM with no desktop, and on a machine with no display, where QEMU ends at once with `gtk initialization failed`. Read at each start of the VM. The other keys are read when the VM is made. |
 
 ## ⚠️ Don't put secrets in `params`
 

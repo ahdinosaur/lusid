@@ -266,6 +266,8 @@ The worker in the VM is who the entry's own way would have it be, so that what p
 - [`runs <machine> --dev`](#runs-machine), with `--cancel` and without, starts its worker as the run's was, so it reads the records that run kept.
 - An item with no `sudo` that writes where only root can passes in such a rehearsal as it passes over SSH.
 - A VM that an earlier lusid ran such an entry in keeps those runs' records in the home of its login, where `runs <machine> --dev` no longer reads. Nothing removes them, and a person may.
+- **What it needs on this machine** is in [the installation guide](../installation.md#for-dev-vms-local-qemu): the QEMU of the machine's `arch`, `qemu-img` and `mkisofs`. One that is not on the `PATH` is refused by its name, before a VM is made, and lusid exits `1`.
+- **A QEMU that ends before the VM is up** ends the run, and lusid exits `1`. One that ends as it starts, before it detaches, gives what it wrote: a VM with [`graphics`](./lusid-toml.md#vm) on, its default, opens a window, so with no display QEMU ends at once with `gtk initialization failed`, and an entry for a session with no display sets `vm = { graphics = false }`. One that ends later, before the VM answers on SSH, has written its words to `/dev/null` by then: the error says that it ended, and that lusid's log under `--log debug` holds the command QEMU was started with.
 
 A change set is of the machine its preview probed. Hand `apply --dev` the stream of a `preview --dev`, and `apply` that of a `preview`.
 

@@ -84,7 +84,7 @@ pub async fn setup_instance(
         memory_size,
         cpu_count,
         disk_size,
-        graphics,
+        graphics: _,
     } = machine.vm.clone().unwrap_or_default();
 
     let VmImage {
@@ -130,7 +130,6 @@ pub async fn setup_instance(
         cpu_count,
         disk_size,
         ports,
-        graphics,
         // TODO(cc): plumb through global lusid config so KVM can be disabled
         // on hosts without `/dev/kvm` access. `instance_start` currently
         // defaults this to `true`, which will fail on such hosts.

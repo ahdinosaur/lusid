@@ -25,8 +25,14 @@ reachable over SSH at `127.0.0.1:<ssh_port>`. Behind that single call:
    caller-supplied [`VmPort`]s. OVMF boots the overlay's ESP via the UEFI
    removable-media fallback (`\EFI\BOOT\BOOTX64.EFI`), so the guest's own
    bootloader picks up its kernel and initramfs - in-guest kernel upgrades
-   "just work" on the next boot.
-5. **Wait** - poll `127.0.0.1:<ssh_port>` until SSH accepts TCP.
+   "just work" on the next boot. The start waits for QEMU to detach. A QEMU
+   that ends first, as one with `graphics` on that finds no display, ends
+   the start with an error that holds what it wrote to its stderr, as
+   `gtk initialization failed`.
+5. **Wait** - poll `127.0.0.1:<ssh_port>` until SSH accepts TCP, for as long
+   as QEMU answers on its QMP socket. A QEMU that ends once it has detached
+   ends the wait with an error, with none of its words: a QEMU that has
+   detached writes its stderr to `/dev/null`.
 
 [`Vm::stop`] kills qemu via `SIGKILL` on the pid in `qemu.pid`, and does
 nothing where no QEMU of the instance runs; [`Vm::remove`] deletes the whole
@@ -109,10 +115,13 @@ A VM's login is the user a session is opened as. The caller picks it with `VmOpt
 
 ## Dependencies
 
-External binaries looked up on `PATH` at context init (missing any fails
-fast with a clear error - see [`ExecutablePaths`](src/paths.rs)):
+External binaries looked up on `PATH` at context init, before a setup. A
+missing one is refused by its name (see [`ExecutablePaths`](src/paths.rs)):
 
-- `qemu-system-x86_64`, `qemu-system-aarch64`, `qemu-img` (qemu)
+- `qemu-system-<arch>` for the VM's arch alone: `qemu-system-x86_64` for an
+  x86-64 VM, `qemu-system-aarch64` for an aarch64 one. A kept VM is
+  started with the QEMU of the arch it was made with.
+- `qemu-img` (qemu)
 - `mkisofs` (genisoimage)
 
 OVMF firmware is read from `/usr/share/OVMF/OVMF_{CODE,VARS}_4M.fd`.

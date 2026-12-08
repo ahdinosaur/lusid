@@ -82,7 +82,7 @@ If you want to apply plans inside a local VM, install QEMU and the image-buildin
 - **Debian**
 
   ```sh
-  sudo apt install qemu-system-x86 qemu-utils genisoimage
+  sudo apt install qemu-system-x86 qemu-utils genisoimage ovmf
   ```
 
 - **Arch**
@@ -90,6 +90,8 @@ If you want to apply plans inside a local VM, install QEMU and the image-buildin
   ```sh
   sudo pacman -S qemu-full cdrtools
   ```
+
+A dev VM runs the QEMU of its machine's `arch`: `qemu-system-x86_64` for `x86-64`, and `qemu-system-aarch64` for `aarch64`. lusid looks for that one, `qemu-img` and `mkisofs` on the `PATH`, and refuses a `--dev` run by the name of the one that is missing.
 
 You don't need these to apply to a real machine you already own, without `--dev`.
 

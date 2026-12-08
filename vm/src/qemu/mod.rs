@@ -1,15 +1,27 @@
 use std::fmt::{Debug, Write};
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
 use std::{ffi::OsStr, net::Ipv4Addr, path::Path};
+
 use thiserror::Error;
-use tokio::process::{Child, Command};
+use tokio::process::Command;
 
 use crate::instance::VmPort;
 
 #[derive(Error, Debug)]
 pub enum QemuError {
-    #[error(transparent)]
+    /// QEMU could not be started, or what it wrote could not be read.
+    #[error("failed to start QEMU or read what it wrote: {0}")]
     Io(#[from] std::io::Error),
+
+    /// QEMU ended before it detached, so the VM never came up: as where
+    /// it opens a display and finds none, which an entry mends with
+    /// `vm = { graphics = false }`. What it wrote says why.
+    #[error("QEMU ended before the VM came up, {status}, and wrote to its stderr: {}", said(.stderr))]
+    Ended { status: ExitStatus, stderr: String },
+}
+
+fn said(stderr: &str) -> &str {
+    if stderr.is_empty() { "nothing" } else { stderr }
 }
 
 pub struct Qemu {
@@ -142,19 +154,45 @@ impl Qemu {
         self
     }
 
-    /// Start QEMU, which detaches once the VM is set up. Its stdout is
-    /// discarded: ours may be a stream a program reads (`lusid --json`),
-    /// where a line of QEMU's would be read as an event. Its stderr stays
-    /// ours, so what it prints there is still seen.
-    pub async fn spawn(self) -> Result<Child, QemuError> {
+    /// Start QEMU, and return once it has detached. Under `-daemonize`
+    /// the process started here ends once the VM is set up, with success,
+    /// or ends with failure where QEMU could not set it up, as where it
+    /// opens a display and finds none. Its stdout is discarded: ours may be
+    /// a stream a program reads (`lusid --json`), where a line of QEMU's
+    /// would be read as an event. Its stderr is read here whole: a QEMU
+    /// that ended gives it as [`QemuError::Ended`], and one that detached
+    /// has it logged as a warning. A QEMU that detached has pointed its
+    /// own stderr at `/dev/null`, so the read ends with the process
+    /// started here.
+    ///
+    /// Note(cc): that rests on what Debian's `qemu-system-x86`
+    /// 1:10.0.13+ds-0+deb13u1 was seen to do, its daemon's fds 0 to 2 being
+    /// `/dev/null` once it detached, and not on its source, which is GPL.
+    /// A QEMU that kept the pipe open would hold the start here. Trigger:
+    /// a start that does not return once `qemu.pid` names a live QEMU.
+    pub async fn start(self) -> Result<(), QemuError> {
         let mut command = self.command;
 
         command.arg("-daemonize");
         command.stdout(Stdio::null());
+        command.stderr(Stdio::piped());
 
-        let child = command.spawn()?;
+        let output = command.spawn()?.wait_with_output().await?;
+        let stderr = String::from_utf8_lossy(&output.stderr)
+            .trim_end()
+            .to_owned();
 
-        Ok(child)
+        if !output.status.success() {
+            return Err(QemuError::Ended {
+                status: output.status,
+                stderr,
+            });
+        }
+        if !stderr.is_empty() {
+            tracing::warn!(stderr = %stderr, "QEMU wrote to its stderr as it started the VM");
+        }
+
+        Ok(())
     }
 }
 
@@ -162,7 +200,13 @@ impl Qemu {
 mod tests {
     use std::time::Duration;
 
+    use tokio::time::timeout;
+
     use super::*;
+
+    /// The test's budget for a start, so that a start that hangs fails as
+    /// a hang. The start itself waits on no clock.
+    const BUDGET: Duration = Duration::from_secs(300);
 
     /// QEMU is started before the worker, by a `lusid` whose stdout may be
     /// a stream a program reads (`lusid apply <machine> --dev --json`). So
@@ -170,7 +214,7 @@ mod tests {
     #[tokio::test]
     async fn spawned_qemu_is_not_given_our_stdout() {
         // A shell stands in for QEMU, and exits 0 only when its stdout is
-        // `/dev/null`. `-daemonize`, which `spawn` adds, is its `$1`, and
+        // `/dev/null`. `-daemonize`, which `start` adds, is its `$1`, and
         // it does not read it.
         let mut qemu = Qemu::new("sh");
         qemu.command.args([
@@ -179,12 +223,41 @@ mod tests {
             "qemu",
         ]);
 
-        let mut child = qemu.spawn().await.expect("start the stand-in");
-        let status = tokio::time::timeout(Duration::from_secs(300), child.wait())
+        timeout(BUDGET, qemu.start())
             .await
-            .expect("the stand-in ended")
-            .expect("wait on the stand-in");
+            .expect("the start returned")
+            .expect("the stand-in's stdout is /dev/null");
+    }
 
-        assert!(status.success(), "the stand-in's stdout is not /dev/null");
+    /// A QEMU with a display to open and none to find ends at once, with
+    /// `gtk initialization failed`. The start ends with it, and with what
+    /// it wrote.
+    #[tokio::test]
+    async fn the_start_of_a_vm_ends_once_its_qemu_has_ended_before_it_detached_with_what_qemu_wrote_to_its_stderr()
+     {
+        let mut qemu = Qemu::new("sh");
+        qemu.command.args([
+            "-c",
+            "echo 'qemu-system-x86_64: some warning' >&2; echo 'gtk initialization failed' >&2; exit 1",
+            "qemu",
+        ]);
+
+        let error = timeout(BUDGET, qemu.start())
+            .await
+            .expect("the start returned")
+            .expect_err("the stand-in ended");
+
+        let QemuError::Ended { status, stderr } = &error else {
+            panic!("not an end of QEMU: {error:?}");
+        };
+        assert_eq!(status.code(), Some(1));
+        assert_eq!(
+            stderr,
+            "qemu-system-x86_64: some warning\ngtk initialization failed"
+        );
+        assert!(
+            error.to_string().ends_with("gtk initialization failed"),
+            "the error ends with QEMU's last words: {error}"
+        );
     }
 }

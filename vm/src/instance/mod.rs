@@ -34,6 +34,7 @@ use tokio::time::sleep;
 use crate::{
     context::{Context, ContextError},
     image::{VmImageError, image_user},
+    paths::Paths,
     utils::is_tcp_port_open,
 };
 
@@ -89,6 +90,30 @@ pub enum VmError {
         #[source]
         source: std::io::Error,
     },
+
+    /// The QMP socket's path is one a Unix socket cannot have, as one that
+    /// is too long. It lies under lusid's data directory, so a shorter data
+    /// directory mends it.
+    #[error(
+        "the VM's QMP socket, {path}, cannot be a Unix socket's path ({source}): \
+         a VM is kept under lusid's data directory, so give lusid a shorter one, \
+         as by setting `XDG_DATA_HOME` on Linux"
+    )]
+    QemuSocketPath {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
+    /// The VM's QEMU had detached, and ended before the VM answered on
+    /// SSH. What it wrote then went to `/dev/null`, so the error points at
+    /// the debug log, which holds the command it was started with.
+    #[error(
+        "the QEMU of the VM `{id}` ended before the VM answered on SSH, after it had \
+         detached, so what it wrote is lost: lusid's log under `--log debug` holds \
+         the command it was started with, to run by hand"
+    )]
+    QemuEnded { id: String },
 
     #[error("failed to serialize or deserialize state: {0}")]
     StateSerde(#[source] serde_json::Error),
@@ -237,7 +262,6 @@ pub struct Vm {
     /// `setup_overlay`. `None` falls back to the crate default.
     pub disk_size: Option<DiskSize>,
     pub ports: Vec<VmPort>,
-    pub graphics: Option<bool>,
     pub kvm: Option<bool>,
     /// Image-supplied shell snippet to run over SSH after the guest's port 22
     /// opens, before the caller drives the VM. Lets per-image defaults drain
@@ -251,7 +275,8 @@ impl Vm {
     ///
     /// Idempotent: if `<instance_dir>/state.json` already exists it is loaded
     /// instead of rebuilt, and qemu is only spawned if none answers on the
-    /// instance's QMP socket. Blocks until `127.0.0.1:<ssh_port>` answers.
+    /// instance's QMP socket. Blocks until `127.0.0.1:<ssh_port>` answers,
+    /// or until the QEMU it started has ended.
     ///
     /// A directory with no `state.json`, or an empty one, is what a setup
     /// that was cut left, by its process ending or its machine going down:
@@ -262,8 +287,6 @@ impl Vm {
     /// A VM that is there with another login than `options.login` asks for
     /// is refused ([`OtherLogin`]) before it is started or reached.
     pub async fn run(ctx: &mut BaseContext, options: VmOptions<'_>) -> Result<Vm, VmError> {
-        let mut ctx = Context::create(ctx)?;
-
         let VmOptions {
             instance_id,
             machine,
@@ -271,10 +294,15 @@ impl Vm {
             login,
         } = options;
 
-        let _lock = StartLock::take(&ctx.paths().instance_lock(instance_id)).await?;
+        let paths = Paths::new(ctx.paths().clone());
+        let _lock = StartLock::take(&paths.instance_lock(instance_id)).await?;
 
-        let instance_dir = ctx.paths().instance_dir(instance_id);
-        let instance = match Vm::load_or_clear(&instance_dir).await? {
+        let kept = Vm::load_or_clear(&paths.instance_dir(instance_id)).await?;
+        // A kept VM is started as it was made, whatever its entry says now.
+        let arch = kept.as_ref().map_or(machine.arch, |vm| vm.arch);
+        let mut ctx = Context::create(ctx, arch)?;
+
+        let instance = match kept {
             Some(instance) => {
                 let given = asked_login(login, &image_user(machine).await?);
                 if instance.has_another_login_than(&given) {
@@ -303,18 +331,34 @@ impl Vm {
         };
 
         if !instance.is_qemu_running().await? {
-            instance.start(&mut ctx).await?;
-
-            loop {
-                if instance.is_ssh_open() {
-                    break;
-                }
-
-                sleep(Duration::from_millis(100)).await;
-            }
+            // Read from the entry at each start, and never kept: an entry
+            // set to no window, after a start that found no display, is
+            // started so the next time.
+            let graphics = machine.vm.as_ref().and_then(|vm| vm.graphics);
+            instance.start(&mut ctx, graphics).await?;
+            instance.wait_for_ssh().await?;
         }
 
         Ok(instance)
+    }
+
+    /// Wait until the VM answers on its SSH port, for as long as its QEMU
+    /// runs. A QEMU that ends once it has detached, as one that is killed,
+    /// ends the wait: what it wrote is lost by then, since a QEMU that has
+    /// detached writes to `/dev/null`.
+    async fn wait_for_ssh(&self) -> Result<(), VmError> {
+        loop {
+            if self.is_ssh_open() {
+                return Ok(());
+            }
+            if !self.is_qemu_running().await? {
+                return Err(VmError::QemuEnded {
+                    id: self.id.clone(),
+                });
+            }
+
+            sleep(Duration::from_millis(100)).await;
+        }
     }
 
     fn paths(&self) -> VmPaths<'_> {
@@ -417,8 +461,8 @@ impl Vm {
         Ok(())
     }
 
-    async fn start(&self, ctx: &mut Context) -> Result<(), VmError> {
-        Ok(instance_start(ctx.executables(), self).await?)
+    async fn start(&self, ctx: &mut Context, graphics: Option<bool>) -> Result<(), VmError> {
+        Ok(instance_start(ctx.executables(), self, graphics).await?)
     }
 
     /// Whether this instance's QEMU process is there: whether something
@@ -442,6 +486,9 @@ impl Vm {
                 ) =>
             {
                 Ok(false)
+            }
+            Err(source) if source.kind() == ErrorKind::InvalidInput => {
+                Err(VmError::QemuSocketPath { path, source })
             }
             Err(source) => Err(VmError::QemuSocket { path, source }),
         }
@@ -530,6 +577,10 @@ mod tests {
 
     use super::*;
 
+    /// The test's budget for a wait, so that a wait that hangs fails as a
+    /// hang.
+    const BUDGET: Duration = Duration::from_secs(300);
+
     /// A VM as a setup that ended would describe it, in `dir`.
     fn vm_in(dir: &Path) -> Vm {
         Vm {
@@ -545,7 +596,6 @@ mod tests {
             cpu_count: None,
             disk_size: None,
             ports: Vec::new(),
-            graphics: None,
             kvm: None,
             ready_check: None,
         }
@@ -835,6 +885,45 @@ mod tests {
             std::os::unix::process::ExitStatusExt::signal(&status),
             Some(Signal::SIGKILL as i32),
             "the process ended, and not by `stop`"
+        );
+    }
+
+    /// A VM whose QEMU is gone, with no listener on its QMP socket, and
+    /// whose SSH port nothing listens on.
+    #[tokio::test]
+    async fn the_wait_for_a_vm_s_ssh_ends_once_its_qemu_has_ended() {
+        let scratch = tempfile::tempdir().expect("a scratch directory");
+        let mut vm = vm_in(scratch.path());
+        vm.ssh_port = crate::utils::get_free_tcp_port().expect("a free port");
+
+        let error = tokio::time::timeout(BUDGET, vm.wait_for_ssh())
+            .await
+            .expect("the wait ended")
+            .expect_err("QEMU is gone");
+
+        assert!(
+            matches!(&error, VmError::QemuEnded { id } if id == "machine"),
+            "not the end of the VM's QEMU: {error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_vm_whose_qmp_socket_path_is_too_long_for_a_unix_socket_is_refused_with_what_to_do() {
+        let scratch = tempfile::tempdir().expect("a scratch directory");
+        let vm = vm_in(&scratch.path().join("d".repeat(120)));
+
+        let error = vm
+            .is_qemu_running()
+            .await
+            .expect_err("the path is too long");
+
+        assert!(
+            matches!(&error, VmError::QemuSocketPath { .. }),
+            "not a refusal of the socket's path: {error:?}"
+        );
+        assert!(
+            error.to_string().contains("`XDG_DATA_HOME`"),
+            "the refusal says what to do: {error}"
         );
     }
 

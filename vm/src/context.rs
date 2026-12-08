@@ -2,6 +2,7 @@ use thiserror::Error;
 
 use lusid_ctx::{Context as BaseContext, ContextError as BaseContextError};
 use lusid_http::HttpClient;
+use lusid_system::Arch;
 
 use crate::paths::{ExecutablePaths, ExecutablePathsError, Paths};
 
@@ -16,7 +17,8 @@ pub enum ContextError {
 
 /// VM-crate-internal context: the pieces of the base [`BaseContext`] that the
 /// VM pipeline touches (HTTP for image downloads, filesystem paths for
-/// images/instances, resolved executable paths for qemu/qemu-img/mkisofs).
+/// images/instances, resolved executable paths for the QEMU of the VM's
+/// arch, qemu-img and mkisofs).
 #[derive(Debug, Clone)]
 pub struct Context {
     http_client: HttpClient,
@@ -25,10 +27,11 @@ pub struct Context {
 }
 
 impl Context {
-    pub fn create(base: &mut BaseContext) -> Result<Self, ContextError> {
+    /// The context of a VM of `arch`.
+    pub fn create(base: &mut BaseContext, arch: Arch) -> Result<Self, ContextError> {
         let http_client = base.http_client().clone();
         let paths = Paths::new(base.paths().clone());
-        let executables = ExecutablePaths::new()?;
+        let executables = ExecutablePaths::new(arch)?;
         Ok(Self {
             http_client,
             paths,

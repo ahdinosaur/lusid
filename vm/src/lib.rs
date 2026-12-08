@@ -15,13 +15,19 @@
 //! 2. **Save** - sync what the setup wrote to the disk, then serialize
 //!    [`Vm`] to `<instance_dir>/state.json`, written last, synced, and whole
 //!    or not at all. That file alone says the setup ended.
-//! 3. **Start** - spawn `qemu-system-*` daemonized, with the overlay and
+//! 3. **Start** - spawn `qemu-system-<arch>` daemonized, with the overlay and
 //!    cloud-init ISO as virtio drives, UEFI pflash, a QMP socket, and a
 //!    user-mode NIC forwarding the guest's port 22 to a freshly-picked host
 //!    port (plus any caller-supplied [`VmPort`]s). OVMF boots the overlay's
 //!    ESP via the UEFI removable-media fallback path, so the guest's own
-//!    bootloader (GRUB, systemd-boot, ...) handles kernel + initramfs.
-//! 4. **Wait** - poll `127.0.0.1:<ssh_port>` until SSH answers.
+//!    bootloader (GRUB, systemd-boot, ...) handles kernel + initramfs. The
+//!    start returns once QEMU has detached. A QEMU that ends first, as one
+//!    that opens a display and finds none, is an error that holds what it
+//!    wrote to its stderr.
+//! 4. **Wait** - poll `127.0.0.1:<ssh_port>` until SSH answers, for as long
+//!    as QEMU answers on its QMP socket. A QEMU that ends once it has
+//!    detached is an error with none of its words, which it wrote to
+//!    `/dev/null`.
 //! 5. **Stop** - `SIGKILL` the qemu pid stored in `<instance_dir>/qemu.pid`,
 //!    and nothing where no QEMU of the instance runs.
 //!
@@ -80,8 +86,10 @@
 //!
 //! ## Dependencies (must be on `PATH`)
 //!
-//! `qemu-system-x86_64`, `qemu-system-aarch64`, `qemu-img`, `mkisofs`
-//! (genisoimage). See the crate README for install instructions.
+//! The QEMU of the VM's arch (`qemu-system-x86_64` or `qemu-system-aarch64`,
+//! and not the other), `qemu-img` and `mkisofs` (genisoimage), looked for
+//! before a setup. A missing one is refused by its name. See the crate
+//! README for install instructions.
 
 mod context;
 mod image;

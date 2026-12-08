@@ -1,6 +1,8 @@
 //! Spawn qemu for a prepared [`Vm`]. Assembles the argv via [`Qemu`] and
-//! launches it daemonized; the pid ends up in `<instance_dir>/qemu.pid` where
-//! [`Vm::stop`](super::Vm::stop) can find it later.
+//! launches it daemonized, and returns once it has detached; the pid ends
+//! up in `<instance_dir>/qemu.pid` where [`Vm::stop`](super::Vm::stop) can
+//! find it later. A QEMU that ends before it detaches is an error, with
+//! what it wrote to its stderr.
 //!
 //! OVMF firmware boots the overlay's ESP via the UEFI removable-media fallback
 //! path (`\EFI\BOOT\BOOTX64.EFI`), so the guest's own bootloader picks up the
@@ -8,7 +10,8 @@
 //! upgrades, which is the whole point of doing it this way.
 //!
 //! Defaults when the [`Vm`]'s optional fields are `None`: 8 GiB memory, 2
-//! CPUs, graphics on, KVM on. The SSH forward is always prepended to the
+//! CPUs, KVM on. `graphics` is the entry's, read at each start, and on where
+//! the entry says nothing. The SSH forward is always prepended to the
 //! caller-supplied `ports` so it survives any reordering.
 
 use lusid_system::{CpuCount, MemorySize};
@@ -30,6 +33,7 @@ pub enum VmStartError {
 pub(super) async fn instance_start(
     executables: &ExecutablePaths,
     instance: &Vm,
+    graphics: Option<bool>,
 ) -> Result<(), VmStartError> {
     let Vm {
         id: _instance_id,
@@ -44,7 +48,6 @@ pub(super) async fn instance_start(
         cpu_count,
         disk_size: _,
         ports,
-        graphics,
         kvm,
         ready_check: _,
     } = instance;
@@ -64,11 +67,7 @@ pub(super) async fn instance_start(
     let graphics = graphics.unwrap_or(true);
     let kvm = kvm.unwrap_or(true);
 
-    let qemu_executable = match arch {
-        lusid_system::Arch::X86_64 => executables.qemu_x86_64(),
-        lusid_system::Arch::Aarch64 => executables.qemu_aarch64(),
-    };
-    let mut qemu = Qemu::new(qemu_executable);
+    let mut qemu = Qemu::new(executables.qemu());
 
     qemu.easy()
         .cpu_count(cpu_count.to_string())
@@ -92,7 +91,7 @@ pub(super) async fn instance_start(
 
     tracing::debug!(cmd = ?qemu, "spawning QEMU");
 
-    let _child = qemu.spawn().await?;
+    qemu.start().await?;
 
     tracing::info!(
         arch=?arch,
