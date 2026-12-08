@@ -2,6 +2,11 @@
 //! whole against a stub `podman`. The stub exits as podman's manual says
 //! `exists` does, so these hold what the probe makes of an exit code, and
 //! nothing of podman itself.
+//!
+//! A compose project's probe asks `podman --version` before anything
+//! else, so each stub here opens by answering it, as the podman the
+//! marker's commands were run on, 5.4.2, unless its test is of the
+//! version ([`podman_of_version`]).
 
 use std::fs;
 
@@ -14,13 +19,18 @@ use crate::{
     preview::{answer, change_set},
 };
 
-/// A `podman` that cannot reach its storage: every command fails with 125,
-/// podman's code for an error of its own.
-const COULD_NOT_LOOK: &str = "#!/bin/sh\necho 'Error: the storage cannot be read' >&2\nexit 125\n";
+/// A `podman` that cannot reach its storage: every command that reads it
+/// fails with 125, podman's code for an error of its own.
+const COULD_NOT_LOOK: &str = "#!/bin/sh
+if [ \"$1\" = --version ]; then echo 'podman version 5.4.2'; exit 0; fi
+echo 'Error: the storage cannot be read' >&2
+exit 125
+";
 
 /// A `podman` on a machine that holds nothing: `exists` answers 1, and
 /// every other command fails as podman does for a thing that is not there.
 const NOTHING_THERE: &str = "#!/bin/sh
+if [ \"$1\" = --version ]; then echo 'podman version 5.4.2'; exit 0; fi
 case \"$2\" in
   exists) exit 1 ;;
 esac
@@ -145,6 +155,7 @@ const OTHER_MARKER: &str = "c40d9136584f9296140cafa80981abc5e3e85f2a438a392a62ab
 fn project_is_up() -> String {
     format!(
         r#"#!/bin/sh
+if [ "$1" = --version ]; then echo 'podman version 5.4.2'; exit 0; fi
 case "$1 $2" in
   "secret exists") exit 0 ;;
   "secret inspect") echo '{MARKER}'; exit 0 ;;
@@ -257,6 +268,7 @@ fn a_compose_project_whose_env_file_changed_is_found_as_a_change_and_one_whose_e
 #[test]
 fn a_compose_project_whose_marker_is_the_network_of_an_earlier_lusid_is_found_as_a_change() {
     let podman = r#"#!/bin/sh
+if [ "$1" = --version ]; then echo 'podman version 5.4.2'; exit 0; fi
 case "$1 $2" in
   "secret exists") exit 1 ;;
   "network exists") exit 0 ;;
@@ -275,6 +287,7 @@ exit 125
 fn podman_that_keeps_its_creates(created: &std::path::Path) -> String {
     format!(
         r#"#!/bin/sh
+if [ "$1" = --version ]; then echo 'podman version 5.4.2'; exit 0; fi
 case "$1 $2" in
   "secret exists"|"network exists") exit 1 ;;
   "secret create") cat >> '{}'; exit 0 ;;
@@ -368,6 +381,7 @@ fn an_up_of_a_compose_project_that_fails_installs_no_marker() {
 /// `--showsecret`. It brings no container up: `ps` and `network ls` list
 /// nothing.
 const PODMAN_THAT_KEEPS_MARKERS: &str = r#"#!/bin/sh
+if [ "$1" = --version ]; then echo 'podman version 5.4.2'; exit 0; fi
 state='{state}'
 mkdir -p "$state/networks" "$state/secrets"
 echo "podman $*" >> "$state/commands"
@@ -1368,4 +1382,208 @@ fn a_handler_s_up_over_a_compose_file_that_cannot_be_read_for_its_services_fails
     );
     assert_holds_no_password(&run);
     assert!(!state.join("commands").exists(), "{run}");
+}
+
+/// A `podman` of version `version`, as `podman --version` prints it, on a
+/// machine that holds nothing: `exists` answers 1. It writes each command
+/// it is asked for, whole, as a line of the file `commands` in `state`.
+fn podman_of_version(state: &std::path::Path, version: &str) -> String {
+    format!(
+        r#"#!/bin/sh
+echo "podman $*" >> '{commands}'
+if [ "$1" = --version ]; then echo 'podman version {version}'; exit 0; fi
+case "$2" in
+  exists) exit 1 ;;
+esac
+echo "Error: not a command of this stub: $*" >&2
+exit 125
+"#,
+        commands = state.join("commands").display()
+    )
+}
+
+/// What a probe of a compose project says of podman 4.6.2, as the end of
+/// its error's message.
+const OLDER_THAN_THE_MARKER_NEEDS: &str = "`podman --version` printed `podman version 4.6.2`, and \
+     a compose project needs podman 4.7.0 or later: an older podman lacks commands lusid keeps \
+     the project's marker with";
+
+/// podman 4.6.2 takes `podman secret exists` and lacks `podman secret
+/// create --replace`, so a preview there would promise an up whose marker
+/// step then fails on every run. The probe refuses it by name first, and
+/// asks podman nothing more. A project wanted gone is refused the same,
+/// since its removal runs `podman secret rm --ignore`.
+#[test]
+fn a_preview_of_a_compose_project_on_podman_4_6_2_fails_by_name_and_asks_for_no_marker() {
+    for plan in [PROJECT_WITH_AN_ENV_FILE, PROJECT_ABSENT] {
+        let scratch = project_with(ENV_FILE);
+        let state = scratch.dir.path();
+
+        let run = run_worker_with_programs(
+            state,
+            plan,
+            &["--preview"],
+            &[
+                ("podman", &podman_of_version(state, "4.6.2")),
+                (
+                    "podman-compose",
+                    &podman_compose_that_keeps_its_commands(state),
+                ),
+            ],
+        );
+
+        assert_probe_failed(&run, "podman-compose@user:app");
+        let message = failure_message(&run);
+        assert!(message.ends_with(OLDER_THAN_THE_MARKER_NEEDS), "{message}");
+        let commands = fs::read_to_string(state.join("commands")).expect("podman was started");
+        assert_eq!(commands, "podman --version\n", "{run}");
+    }
+}
+
+/// A podman of 4.7.0 or later is asked for the marker, whatever its build
+/// adds to the version.
+#[test]
+fn a_preview_of_a_compose_project_on_podman_4_7_0_or_a_version_with_a_suffix_asks_for_the_marker() {
+    for version in ["4.7.0", "4.9.4-rhel", "5.4.2-dev"] {
+        let scratch = project_with(ENV_FILE);
+        let state = scratch.dir.path();
+
+        let run = run_worker_with_programs(
+            state,
+            PROJECT_WITH_AN_ENV_FILE,
+            &["--preview"],
+            &[
+                ("podman", &podman_of_version(state, version)),
+                (
+                    "podman-compose",
+                    &podman_compose_that_keeps_its_commands(state),
+                ),
+            ],
+        );
+
+        assert_eq!(run.code, Some(0), "{version}: {run}");
+        let change = &answer(change_set(&run), "podman-compose@user:app")["answer"]["Change"];
+        assert!(change["change"]["PodmanCompose"]["Up"].is_object(), "{run}");
+        let commands = fs::read_to_string(state.join("commands")).expect("podman was started");
+        assert!(
+            commands.starts_with("podman --version\npodman secret exists "),
+            "{version}: {commands}"
+        );
+    }
+}
+
+/// [`PROJECT_WITH_AN_ENV_FILE`] after an item that will change and that
+/// it requires, as one that installs a newer podman would be.
+const PROJECT_AFTER_A_CHANGE: &str = r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/command"
+    id: "first"
+    params:
+      status: "install"
+      is_installed: "false"
+      install: "true"
+  - module: "@resource/podman-compose"
+    id: "app"
+    params:
+      state: "present"
+      project: "app"
+      files: ["./compose.yaml"]
+      env_file: "./app.env"
+    requires: ["first"]
+"#;
+
+/// An earlier item may replace an older podman, as one that is not there
+/// yet may be installed, so a preview cannot yet probe the project: it is
+/// unknown. The apply probes it once that item is applied, and refuses the
+/// podman it then finds, before anything of the project is changed.
+#[test]
+fn a_compose_project_on_podman_4_6_2_after_a_change_it_requires_is_unknown_in_a_preview_and_refused_in_the_apply()
+ {
+    let scratch = project_with(ENV_FILE);
+    let state = scratch.dir.path();
+    let podman = podman_of_version(state, "4.6.2");
+    let programs = [
+        ("podman", podman.as_str()),
+        (
+            "podman-compose",
+            &podman_compose_that_keeps_its_commands(state),
+        ),
+    ];
+
+    let run = run_worker_with_programs(state, PROJECT_AFTER_A_CHANGE, &["--preview"], &programs);
+    assert_eq!(run.code, Some(0), "{run}");
+    let unknown = answer(change_set(&run), "podman-compose@user:app");
+    assert_eq!(unknown["answer"], json!({"Unknown": {}}), "{run}");
+
+    let run = run_worker_with_programs(state, PROJECT_AFTER_A_CHANGE, &["--yes"], &programs);
+    assert_probe_failed(&run, "podman-compose@user:app");
+    let message = failure_message(&run);
+    assert!(message.ends_with(OLDER_THAN_THE_MARKER_NEEDS), "{message}");
+    let commands = fs::read_to_string(state.join("commands")).expect("podman was started");
+    assert!(!commands.contains("secret"), "{commands}");
+    assert!(!commands.contains("podman-compose"), "{commands}");
+}
+
+/// Under `sudo: true` the marker's commands are root's, so it is root's
+/// podman whose version is asked.
+#[test]
+fn the_probe_of_a_project_under_sudo_asks_root_s_podman_for_its_version() {
+    let scratch = project_with(ENV_FILE);
+    let state = scratch.dir.path();
+    let asked = state.join("sudo.log");
+
+    let run = run_worker_with_programs(
+        state,
+        PROJECT_UNDER_SUDO,
+        &["--preview"],
+        &[
+            ("sudo", &sudo_that_grants(&asked)),
+            ("podman", &podman_of_version(state, "4.6.2")),
+        ],
+    );
+
+    assert_probe_failed(&run, "podman-compose:app");
+    let message = failure_message(&run);
+    assert!(
+        message.ends_with(
+            &OLDER_THAN_THE_MARKER_NEEDS.replace("podman --version", "sudo podman --version")
+        ),
+        "{message}"
+    );
+    let asked = fs::read_to_string(&asked).expect("sudo was asked");
+    assert!(asked.contains("podman --version"), "{asked}");
+}
+
+/// A version the probe cannot read, and a `podman --version` that fails,
+/// each fail the probe with what podman printed: nothing falls back to
+/// asking for the marker all the same.
+#[test]
+fn a_podman_whose_version_cannot_be_read_fails_the_probe_with_what_it_printed() {
+    let unreadable = "#!/bin/sh\necho 'podman version 4.7'\n";
+    let failed = "#!/bin/sh\necho 'Error: unknown flag: --version' >&2\nexit 125\n";
+    for (podman, said) in [
+        (
+            unreadable,
+            "printed \"podman version 4.7\\n\", which is no podman version lusid can read",
+        ),
+        (
+            failed,
+            "could not ask podman for its version: podman --version (exit status: 125)\nError: unknown flag: --version",
+        ),
+    ] {
+        let scratch = project_with(ENV_FILE);
+
+        let run = run_worker_with_podman(
+            scratch.dir.path(),
+            PROJECT_WITH_AN_ENV_FILE,
+            &["--preview"],
+            podman,
+        );
+
+        assert_probe_failed(&run, "podman-compose@user:app");
+        let message = failure_message(&run);
+        assert!(message.contains(said), "{message}");
+    }
 }

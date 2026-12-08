@@ -39,7 +39,7 @@ Every atom has a key, an [`AtomKey`](./src/key.rs): its resource type, what name
    - A location comes from a `target-path` field, which is spelled one way.
 4. Derive `PartialEq` and `Eq` on its atom, with a test beside the key's that holds when two atoms of one key agree. Two atoms of one key that are not equal are a key conflict, so an atom holds only what its item asks and how the thing is reached.
 5. Say when its atom cannot be probed yet, in `ResourceType::cannot_probe_yet`, with a test beside it for each case in which it says so:
-   - It is true of a probe's error that says something the atom rests on is not on the machine, such as the program the probe starts: `CommandError::program_not_found`.
+   - It is true of a probe's error that says something the atom rests on is not on the machine, such as the program the probe starts: `CommandError::program_not_found`. It is true too of one that says what is there is too old for the atom, which an earlier item may replace: `PodmanComposeStateError::PodmanTooOld`.
    - It reads the error's variants and never a message's text. Where only a message could tell, it says no, and the probe has failed.
    - A probe under `sudo` that reads its answer from how a program exited asks with `Command::ask_under_sudo`, never with `Command::sudo`: `sudo` exits 1 where it ran nothing, so a plain exit of 1 says nothing of the program. A `sudo` that ran nothing is then the probe's error, and a program that is not there is a `program_not_found`.
    - A probe that can answer for a machine without the thing answers, with a state, and returns no error.

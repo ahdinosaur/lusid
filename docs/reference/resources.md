@@ -117,7 +117,7 @@ A [preview](./cli.md#preview) probes every atom before anything is applied. A pr
 
 Such an atom is **unknown** in the preview's change set, where both of these hold:
 
-- Its resource type says so, from what the probe met: a program the probe starts is not on the machine. The table below has each type.
+- Its resource type says so, from what the probe met: a program the probe starts is not on the machine, or for `podman-compose`, is too old. The table below has each type.
 - Something the atom [requires](../concepts/dependencies.md) is still to be applied: an atom it requires would change or is unknown itself, or requires one that is, however far back.
 
 So give the item its order: an item whose probe runs a program that another item installs `requires` that item.
@@ -144,7 +144,7 @@ What each type's probe does where what it rests on is not there:
 | `flatpak-remote` | Runs `flatpak`. An installation that is not set up is an answer: the remote is absent. | `flatpak` is not on the machine. |
 | `git` | Where the checkout's directory is not there, answers absent and runs nothing. Otherwise runs `git`. | The directory is there, and `git` is not on the machine. |
 | `group` | Asks the C library for the group, and starts no program. A group that is not there is an answer. A lookup that failed is not, and fails the probe. The C library reports a failure only of the last service `nsswitch.conf` lists for the database: where an earlier one fails and the last says no such group, the answer is still absent. | Never. |
-| `podman`, `podman-compose` | Runs `podman container exists`, or `podman secret exists` for a project's marker, and inspects what is there. For a project with no marker secret it runs `podman network exists` too, for the marker network an earlier lusid made. For a project that is there and wanted up, it then reads the project's compose files and its env file, and a file it cannot read fails the probe, by name. An exit of 1 is an answer: absent. Any other failure of `podman` fails the probe. Under `sudo: true` it runs under `sudo`, and a `sudo` that ran nothing fails the probe. | `podman` is not on the machine, or `sudo` under `sudo: true`. |
+| `podman`, `podman-compose` | For a project, first runs `podman --version`, and fails the probe where podman is older than 4.7.0, as [the marker's commands](#resourcepodman-compose) say. Runs `podman container exists`, or `podman secret exists` for a project's marker, and inspects what is there. For a project with no marker secret it runs `podman network exists` too, for the marker network an earlier lusid made. For a project that is there and wanted up, it then reads the project's compose files and its env file, and a file it cannot read fails the probe, by name. An exit of 1 is an answer: absent. Any other failure of `podman` fails the probe. Under `sudo: true` it runs under `sudo`, and a `sudo` that ran nothing fails the probe. | `podman` is not on the machine, or `sudo` under `sudo: true`. For a project, also where podman is older than 4.7.0, since an earlier item may install a newer one. |
 | `systemd` | Runs `systemctl`. A unit that is not there is an answer: disabled and inactive. | `systemctl` is not on the machine. |
 | `user` | Asks the C library for the account and its primary group, and runs `id` for an account that is there. An account that is not there is an answer. A lookup that failed is not, as for `group`. | `id` is not on the machine. |
 
@@ -613,12 +613,18 @@ Lusid invokes `podman-compose -p <project> -f <files...> up -d` to bring the pro
 
 **A marker an earlier lusid made** is a network of that name, with the hash as a label. lusid makes no such network, and does not read the label. A project whose only marker is such a network is found as a change: it is brought down and up again, once, which removes the network and leaves the marker as a secret. A project that is wanted gone is brought down, and the network goes with it.
 
-**The marker's commands**: each is one the machine's podman takes, with no flag but those its `--help` lists on podman 5.4.2, the one version they were run on. A podman that lacks one of them fails the probe or the operation, with the command in the error.
+**The marker's commands**: each is one the machine's podman takes, with no flag but those its `--help` lists on podman 5.4.2, the one version they were run on. They need podman 4.7.0 or later: by podman's `RELEASE_NOTES.md` at the tag `v5.4.2`, `podman secret exists` is new in 4.5.0, and `podman secret create --replace`, `podman secret inspect --showsecret` and `podman secret rm --ignore` are each new in 4.7.0. Debian 12 ships podman 4.3.1, so a compose project cannot be managed there, and lusid keeps no marker another way.
 
 - The probe runs `podman secret exists`, then `podman secret inspect --showsecret --format '{{.SecretData}}'` for a marker that is there, and `podman ps -a` as above where that marker is the plan's.
 - The install runs once `podman-compose up -d` has succeeded and each service that is looked for has a container: `podman network exists` and a `podman network rm --force` of a marker network that is there, then `podman secret create --replace lusid-compose-marker-<project> -`, which reads the hash on its stdin. So the hash is a word of no command, and a marker the install meets, as one another run made since the probe, ends with the new hash.
 - The removal, before a `down`, is `podman secret rm --ignore`, then the two network commands: podman's manual gives `podman network rm` no flag that passes over a network that is not there, so lusid asks first. A marker that is not there is no failure.
 - Under `sudo: true` each runs as root, through `sudo -n`.
+
+**The version the probe asks for**:
+
+- Before it asks for the marker, the probe of a project, wanted up or gone, runs `podman --version`, as root under `sudo: true`, and reads the version from the line it prints, `podman version 5.4.2`. A podman older than 4.7.0 fails the probe, with an error that names the version found and 4.7.0, so a preview refuses too and the apply changes nothing of the project. What a build adds after the three numbers, as `4.9.4-rhel` or `5.4.2-dev`, is not read, so a pre-release of 4.7.0 is taken as 4.7.0. A line lusid cannot read, or a `podman --version` that fails, fails the probe with what podman printed.
+- Where an earlier item that the project requires is still to be applied, a preview finds the project unknown in place of failing, as for a podman that is not there yet: that item may install a newer podman. The apply probes the project once that item is applied, and fails there if podman is still older.
+- A handler's `@operation/podman-compose` asks no version: it runs no marker command.
 
 **What a run writes of the files**: the marker stays on the machine. It has no key, so whoever holds it and the compose files can hash each guess at a short secret in the env file and compare.
 

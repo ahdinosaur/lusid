@@ -3,7 +3,7 @@ use std::path::Path;
 
 use async_trait::async_trait;
 use lusid_causality::{CausalityMeta, CausalityTree};
-use lusid_cmd::{Command, CommandError};
+use lusid_cmd::{Command, CommandError, ExitUnderSudo};
 use lusid_ctx::Context;
 use lusid_operation::{
     Operation,
@@ -373,6 +373,145 @@ pub enum PodmanComposeStateError {
     /// project is up.
     #[error("{0}, so the probe cannot say whether the project is up")]
     Services(#[from] ComposeServicesError),
+
+    /// The machine's podman, the one the marker's commands would run, is
+    /// older than [`MARKER_PODMAN`]. lusid keeps no marker another way, so
+    /// such a podman is refused before anything is asked of the project.
+    /// The fix is a newer podman on the machine.
+    #[error(
+        "`{command}` printed `{printed}`, and a compose project needs podman {MARKER_PODMAN} or later: an older podman lacks commands lusid keeps the project's marker with"
+    )]
+    PodmanTooOld { command: String, printed: String },
+
+    /// `podman --version` exited 0 and printed no version lusid reads
+    /// ([`read_podman_version`]), so the probe cannot say whether that
+    /// podman takes the marker's commands. Look at what `podman` is on the
+    /// machine, as the probe's user or root finds it: a wrapper that prints
+    /// more than podman's line is one such.
+    #[error(
+        "`{command}` printed {printed:?}, which is no podman version lusid can read, so the probe cannot say whether that podman takes the commands of a compose project's marker"
+    )]
+    PodmanVersionUnreadable { command: String, printed: String },
+
+    /// `podman --version` ran and failed, or under `sudo` exited other
+    /// than 0. What it printed on its stderr says why: run the command on
+    /// the machine to read it again.
+    #[error("could not ask podman for its version: {command} ({ended})\n{stderr}")]
+    PodmanVersionFailed {
+        command: String,
+        ended: String,
+        stderr: String,
+    },
+}
+
+/// The first podman that takes every command of a compose project's
+/// marker. By podman's `RELEASE_NOTES.md` at the tag `v5.4.2`, `podman
+/// secret exists` is new in 4.5.0, and `podman secret create --replace`,
+/// `podman secret inspect --showsecret` and `podman secret rm --ignore` are
+/// each new in 4.7.0.
+const MARKER_PODMAN: PodmanVersion = PodmanVersion {
+    major: 4,
+    minor: 7,
+    patch: 0,
+};
+
+/// A podman's version, by its three numbers alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct PodmanVersion {
+    major: u64,
+    minor: u64,
+    patch: u64,
+}
+
+impl Display for PodmanVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}.{}.{}", self.major, self.minor, self.patch)
+    }
+}
+
+/// The version in what `podman --version` printed: one line, `<program>
+/// version <version>`, as `podman version 5.4.2`, which is cobra's line for
+/// the version podman gives it (`cmd/podman/root.go` at `v5.4.2`). The
+/// version is three numbers, and may go on with what a build adds after a
+/// `-` or a `+`, as `4.9.4-rhel` and `5.4.2-dev` do. That is not read, so
+/// a pre-release of a version is taken as the version. `None` for a line
+/// of any other shape.
+fn read_podman_version(printed: &str) -> Option<PodmanVersion> {
+    let line = printed.strip_suffix('\n').unwrap_or(printed);
+    let [_program, "version", version] = *line.split(' ').collect::<Vec<_>>() else {
+        return None;
+    };
+    let end = version
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(version.len());
+    let (numbers, added) = version.split_at(end);
+    if !(added.is_empty() || added.starts_with(['-', '+'])) {
+        return None;
+    }
+    // `numbers` holds digits and dots alone, so a part that is not a
+    // number is an empty one, which `parse` refuses.
+    let [major, minor, patch] = *numbers.split('.').collect::<Vec<_>>() else {
+        return None;
+    };
+    Some(PodmanVersion {
+        major: major.parse().ok()?,
+        minor: minor.parse().ok()?,
+        patch: patch.parse().ok()?,
+    })
+}
+
+/// Refuse a machine whose podman is older than [`MARKER_PODMAN`], asked
+/// with `podman --version` as the marker's commands would be run: under
+/// `sudo` where the item has `sudo: true`, asked so that a `sudo` that ran
+/// nothing and a `podman` that is not there are each told apart
+/// ([`Command::ask_under_sudo`]).
+///
+/// Note(cc): no test holds that `podman --version` writes nothing a plan
+/// manages (AGENTS.md, "A probe writes nothing a plan manages"): the suite
+/// runs a stub `podman`. Run by hand on podman 5.4.2 as a user, with an
+/// empty `HOME` and `XDG_RUNTIME_DIR` of its own, it made the two empty
+/// directories `containers` and `libpod` in the runtime directory, and
+/// `~/.config`, of mode `0700`, where `XDG_CONFIG_HOME` was not set and
+/// there was none. A plan may manage `~/.config`. Trigger: the first test
+/// harness that holds a real podman.
+async fn refuse_an_older_podman(sudo: bool) -> Result<(), PodmanComposeStateError> {
+    let mut cmd = Command::new("podman");
+    cmd.arg("--version");
+    let command = if sudo {
+        format!("sudo {cmd}")
+    } else {
+        cmd.to_string()
+    };
+    let (stdout, failed) = if sudo {
+        let asked = cmd.ask_under_sudo().await?;
+        let failed = (asked.exit != ExitUnderSudo::Zero)
+            .then(|| ("under sudo, not exit 0".to_string(), asked.stderr));
+        (asked.stdout, failed)
+    } else {
+        let outcome = cmd.outcome().await?;
+        let failed =
+            (!outcome.status.success()).then(|| (outcome.status.to_string(), outcome.stderr));
+        (outcome.stdout, failed)
+    };
+    if let Some((ended, stderr)) = failed {
+        return Err(PodmanComposeStateError::PodmanVersionFailed {
+            command,
+            ended,
+            stderr: String::from_utf8_lossy(&stderr).trim_end().to_string(),
+        });
+    }
+    let printed = String::from_utf8_lossy(&stdout);
+    match read_podman_version(&printed) {
+        Some(version) if version >= MARKER_PODMAN => Ok(()),
+        Some(_) => Err(PodmanComposeStateError::PodmanTooOld {
+            command,
+            printed: printed.trim_end().to_string(),
+        }),
+        None => Err(PodmanComposeStateError::PodmanVersionUnreadable {
+            command,
+            printed: printed.into_owned(),
+        }),
+    }
 }
 
 /// What the probe found of a compose project's marker on the machine.
@@ -514,9 +653,18 @@ impl ResourceType for PodmanCompose {
     type StateError = PodmanComposeStateError;
 
     /// The probe starts `podman`, or `sudo` under `sudo: true`, where it
-    /// asks in a way that tells a `podman` that is not there too.
+    /// asks in a way that tells a `podman` that is not there too. A podman
+    /// too old for the marker is one an earlier item may replace.
     fn cannot_probe_yet(error: &Self::StateError) -> bool {
-        matches!(error, PodmanComposeStateError::Command(error) if error.program_not_found())
+        match error {
+            PodmanComposeStateError::Command(error) => error.program_not_found(),
+            PodmanComposeStateError::PodmanTooOld { .. } => true,
+            PodmanComposeStateError::Exists(_)
+            | PodmanComposeStateError::ReadSource(_)
+            | PodmanComposeStateError::Services(_)
+            | PodmanComposeStateError::PodmanVersionUnreadable { .. }
+            | PodmanComposeStateError::PodmanVersionFailed { .. } => false,
+        }
     }
 
     /// The marker of a project that is wanted up is worked out here, from
@@ -531,6 +679,9 @@ impl ResourceType for PodmanCompose {
             PodmanComposeResource::Present { project, sudo, .. }
             | PodmanComposeResource::Absent { project, sudo } => (project, *sudo),
         };
+        // Before the marker is asked for, so that a preview on such a
+        // machine promises no change that the apply's marker step refuses.
+        refuse_an_older_podman(sudo).await?;
         // The files are read for their services whatever the marker says,
         // so that a compose file lusid cannot read ends the probe: the up
         // of a recreate would refuse it only once the project is down.
@@ -1449,6 +1600,72 @@ mod key_tests {
 }
 
 #[cfg(test)]
+mod version_tests {
+    use super::*;
+
+    fn version(major: u64, minor: u64, patch: u64) -> PodmanVersion {
+        PodmanVersion {
+            major,
+            minor,
+            patch,
+        }
+    }
+
+    #[test]
+    fn the_version_line_podman_prints_is_read_with_or_without_a_build_s_suffix() {
+        for (printed, read) in [
+            ("podman version 5.4.2\n", version(5, 4, 2)),
+            ("podman version 5.4.2", version(5, 4, 2)),
+            ("podman version 4.9.4-rhel\n", version(4, 9, 4)),
+            ("podman version 5.4.2-dev\n", version(5, 4, 2)),
+            ("podman version 4.7.0-rc1\n", version(4, 7, 0)),
+            ("podman version 4.7.0+build.3\n", version(4, 7, 0)),
+            ("podman version 4.6.2\n", version(4, 6, 2)),
+            ("podman version 10.0.0\n", version(10, 0, 0)),
+            ("podman-remote version 5.4.2\n", version(5, 4, 2)),
+        ] {
+            assert_eq!(read_podman_version(printed), Some(read), "{printed:?}");
+        }
+    }
+
+    #[test]
+    fn a_line_of_any_other_shape_is_no_version() {
+        for printed in [
+            "",
+            "\n",
+            "podman version\n",
+            "version 5.4.2\n",
+            "podman version 5.4\n",
+            "podman version 5.4.2.1\n",
+            "podman version v5.4.2\n",
+            "podman version 5.4.2rc1\n",
+            "podman version 5..2\n",
+            "podman version 5.4.x\n",
+            "podman version 5.4.2 extra\n",
+            "podman release 5.4.2\n",
+            "podman version 5.4.2\npodman version 5.4.2\n",
+            "podman version 99999999999999999999999.0.0\n",
+            "Error: unknown flag: --version\n",
+        ] {
+            assert_eq!(read_podman_version(printed), None, "{printed:?}");
+        }
+    }
+
+    #[test]
+    fn the_marker_needs_podman_4_7_0_whatever_a_build_adds_to_it() {
+        let read = |printed: &str| read_podman_version(printed).expect("a version");
+        assert!(read("podman version 4.6.2\n") < MARKER_PODMAN);
+        assert!(read("podman version 4.6.99-rhel\n") < MARKER_PODMAN);
+        assert!(read("podman version 3.99.99\n") < MARKER_PODMAN);
+        assert!(read("podman version 4.7.0\n") >= MARKER_PODMAN);
+        assert!(read("podman version 4.7.0-rc1\n") >= MARKER_PODMAN);
+        assert!(read("podman version 4.10.0\n") >= MARKER_PODMAN);
+        assert!(read("podman version 5.0.0\n") >= MARKER_PODMAN);
+        assert_eq!(MARKER_PODMAN.to_string(), "4.7.0");
+    }
+}
+
+#[cfg(test)]
 mod unknown_tests {
     use super::*;
     use crate::probe::cannot_probe_yet_without_its_program;
@@ -1459,6 +1676,22 @@ mod unknown_tests {
             PodmanCompose::cannot_probe_yet(&error.into())
         })
         .await;
+    }
+
+    /// An earlier item may bring a newer podman, as a preview cannot know.
+    /// A version podman printed that lusid cannot read is no such case.
+    #[test]
+    fn a_podman_compose_atom_cannot_be_probed_yet_where_podman_is_older_than_the_marker_needs() {
+        let too_old = PodmanComposeStateError::PodmanTooOld {
+            command: "podman --version".into(),
+            printed: "podman version 4.6.2".into(),
+        };
+        assert!(PodmanCompose::cannot_probe_yet(&too_old));
+        let unreadable = PodmanComposeStateError::PodmanVersionUnreadable {
+            command: "podman --version".into(),
+            printed: "podman version 4.6".into(),
+        };
+        assert!(!PodmanCompose::cannot_probe_yet(&unreadable));
     }
 
     #[test]

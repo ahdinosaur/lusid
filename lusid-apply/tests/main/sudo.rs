@@ -37,7 +37,9 @@ exec \"$sh\" \"$@\"
 
 /// A `podman` on a machine that holds nothing: `exists` answers 1, and
 /// every other command fails as podman does for a thing that is not there.
+/// It is podman 5.4.2, which a compose project's probe asks first.
 const NOTHING_THERE: &str = "#!/bin/sh
+if [ \"$1\" = --version ]; then echo 'podman version 5.4.2'; exit 0; fi
 case \"$2\" in
   exists) exit 1 ;;
 esac

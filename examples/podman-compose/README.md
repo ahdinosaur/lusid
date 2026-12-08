@@ -20,7 +20,7 @@ The point of this example is to show:
 
 ## Prerequisites
 
-- `podman` and `podman-compose` installed on the target machine.
+- `podman` 4.7.0 or later and `podman-compose` installed on the target machine.
 - No conflicting `lusid_demo` project already up on the same runtime.
 
 ## Try it
