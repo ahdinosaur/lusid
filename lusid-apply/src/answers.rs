@@ -22,7 +22,8 @@
 //! ask the run stands at counts. One that holds another is dropped, so a
 //! line written unseen approves nothing, and nor does an answer that comes
 //! late, of a later ask. A line that is no answer is a no, and a line that
-//! holds no token is no answer.
+//! holds no token, or a key more than its token and its yes or no, is no
+//! answer.
 //!
 //! A cancel is one line too, a [`CancelRun`], which names no ask
 //! ([`cancel`]). The run reads both doors from its start to its end, on a
@@ -1894,6 +1895,26 @@ mod tests {
         let mut answers = Bounded::of(None, Some(road));
         assert!(cancel_at(dir.path(), &run).unwrap(), "a road to cancel by");
         assert!(answers.canceled_between_asks());
+        assert_eq!(answers.next(1), Answered::Nobody);
+    }
+
+    /// A line that holds the ask's token and a yes, and a key more, is no
+    /// answer: at the ask it is a no that says so, and where no ask stands
+    /// it is dropped, and answers no later ask.
+    #[test]
+    fn a_yes_with_a_key_more_is_a_no_at_an_ask_and_dropped_where_none_stands() {
+        const KEY_MORE: &str =
+            "{\"token\":\"01010101010101010101010101010101\",\"action\":\"apply\",\"x\":1}\n";
+
+        let (mut answers, mut starter) = answered_by_its_starter();
+        starter.write_all(KEY_MORE.as_bytes()).unwrap();
+        starter.write_all(YES.as_bytes()).unwrap();
+        assert_eq!(answers.next(1), Answered::NotAnAnswer);
+
+        let (mut answers, mut starter) = answered_by_its_starter();
+        starter.write_all(KEY_MORE.as_bytes()).unwrap();
+        assert!(!answers.canceled_between_asks());
+        drop(starter);
         assert_eq!(answers.next(1), Answered::Nobody);
     }
 

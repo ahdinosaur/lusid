@@ -783,7 +783,7 @@ pub struct SourcePosition {
 /// and a no ends the run as aborted at that epoch. It goes to the worker
 /// inside an [`AskAnswer`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "action", rename_all = "lowercase")]
+#[serde(rename_all = "lowercase")]
 pub enum AckAction {
     Apply,
     Abort,
@@ -825,11 +825,16 @@ impl AskToken {
 /// another front end has answered the same ask, approves nothing of a later
 /// one. The worker drops an answer that does not hold the token of the ask
 /// it stands at, and reads a line that holds no token as no answer.
+///
+/// A line with a key more than `token` and `action` is no answer either:
+/// a key the worker does not read could narrow what its writer meant by a
+/// yes, and the worker would read a whole yes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AskAnswer {
     /// The `token` of the `EpochReady` this answers.
     pub token: AskToken,
-    #[serde(flatten)]
+    /// Yes or no to that ask.
     pub action: AckAction,
 }
 
@@ -4277,6 +4282,27 @@ mod tests {
             r#"{"token":3,"action":"apply"}"#,
             r#"{"token":"3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c"}"#,
             r#"{"token":"3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c","action":"maybe"}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<AskAnswer>(no_answer).is_err(),
+                "{no_answer}"
+            );
+        }
+    }
+
+    /// An answer's line holds the ask's token and a yes or a no, each
+    /// once, and no key more. A key the worker does not read could narrow
+    /// what the front end meant by its yes, so a line with one is no
+    /// answer, though it holds the token and a yes. A key given twice is
+    /// no answer either: which of the two counts is no reader's to guess.
+    #[test]
+    fn a_line_with_a_key_more_or_a_key_twice_is_no_answer() {
+        for no_answer in [
+            r#"{"token":"3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c","action":"apply","x":1}"#,
+            r#"{"x":1,"token":"3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c","action":"apply"}"#,
+            r#"{"token":"3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c","action":"abort","resource_epoch":3}"#,
+            r#"{"token":"3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c","action":"apply","token":"3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c"}"#,
+            r#"{"token":"3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c","action":"apply","action":"abort"}"#,
         ] {
             assert!(
                 serde_json::from_str::<AskAnswer>(no_answer).is_err(),
