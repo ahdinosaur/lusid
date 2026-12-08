@@ -2236,10 +2236,12 @@ where
 /// makes, and the [`REMOTE_STAGE`].
 const REMOTE_ROOT: &str = "/var/lib/lusid";
 
-/// The directory a run over SSH stages into, the SSH user's alone. Holds
-/// under `runs` one directory for each run, named for the one start
-/// ([`run_stage`]), and for a user other than root the worker before root
-/// installs it.
+/// The stage of a machine reached over SSH, root's, which holds a
+/// directory for each SSH user that stages there, that user's alone: a
+/// start writes only into its own user's, so it takes nothing from a start
+/// of another user. A user's directory holds under `runs` one directory
+/// for each run, named for the one start ([`RunStage`]), and for a user
+/// other than root the worker before root installs it.
 const REMOTE_STAGE: &str = "/var/lib/lusid/stage";
 
 /// What a way stages for one run alone, each at its name in the directory
@@ -2250,9 +2252,12 @@ const REMOTE_STAGE: &str = "/var/lib/lusid/stage";
 /// from a run in flight, and the run removes the whole directory at its
 /// end.
 struct RunStage {
-    /// The one name of the run's directory in the stage, which names the
-    /// one start. The worker and what holds the directory for the start
-    /// are each told this, and never a path.
+    /// Whose part of the stage the directory is in: the session's user.
+    user: String,
+
+    /// The one name of the run's directory in that user's stage, which
+    /// names the one start. The worker and what holds the directory for
+    /// the start are each told these two, and never a path.
     name: String,
 
     /// The run's directory on the worker's machine.
@@ -2260,12 +2265,13 @@ struct RunStage {
 }
 
 impl RunStage {
-    /// The directory of the run that `start` names, for the worker at
-    /// `worker`: where the worker itself looks for it
+    /// The directory of the run that `start` names, staged by `user`, for
+    /// the worker at `worker`: where the worker itself looks for it
     /// ([`lusid_apply::staged_for`]).
-    fn of(worker: &str, start: &str) -> Self {
-        let dir = lusid_apply::staged_for(Path::new(worker), start);
+    fn of(worker: &str, user: &str, start: &str) -> Self {
+        let dir = lusid_apply::staged_for(Path::new(worker), user, start);
         Self {
+            user: user.to_owned(),
             name: start.to_owned(),
             dir: dir.to_string_lossy().into_owned(),
         }
@@ -2297,8 +2303,8 @@ impl RunStage {
     /// start's: a run that begins on the machine removes each directory
     /// nobody holds. So nothing is staged before this returns.
     async fn hold<S: Session>(&self, session: &mut S, worker: &str) -> Result<HeldStage, AppError> {
-        let command =
-            WorkerCommand::new(worker, vec!["--hold-staged".to_owned(), self.name.clone()]);
+        let args = ["--stage-of", &self.user, "--hold-staged", &self.name];
+        let command = WorkerCommand::new(worker, args.map(str::to_owned).to_vec());
         let Worker {
             mut stdin,
             stdout,
@@ -2572,7 +2578,7 @@ impl<S: Session> Way for RemoteWay<'_, S> {
         // 1. Make lusid's directory, and 2. put the worker in it, root's.
         let guest_apply_path =
             put_roots_worker(&mut self.session, self.worker, login, &self.tag).await?;
-        let stage = RunStage::of(&guest_apply_path, &self.tag);
+        let stage = RunStage::of(&guest_apply_path, login, &self.tag);
         let guest_project = stage.project();
 
         // A read of the records stages nothing of a run: its worker is
@@ -2585,7 +2591,8 @@ impl<S: Session> Way for RemoteWay<'_, S> {
         }
 
         // 3. Have the directory of this run's own made and held, as the
-        //    SSH user, who stages into it. Every later step stages there.
+        //    SSH user, in that user's own stage. Every later step stages
+        //    there.
         //    No step clears or writes over what another run staged: that
         //    run may be in flight, and reads it. A start that fails from
         //    here on lets its directory go, so that what held it removes
@@ -2672,7 +2679,7 @@ impl<S: Session> RemoteWay<'_, S> {
                 &guest_project,
                 secrets,
                 change_set.as_deref(),
-                Some(&stage.name),
+                Some(stage),
             )?
             .carrying_on();
 
@@ -2951,14 +2958,15 @@ async fn put_worker_beside<S: Session>(
 /// whose login may not be: the remote way, and the dev way for an entry
 /// whose worker is root.
 ///
-/// First lusid's directory is made root's and the stage the login's alone
-/// ([`bootstrap_remote_dirs`]), so that SFTP can write into the stage and
-/// nowhere else. Then the worker is put, and never by a write to the path
-/// a worker is started from: a run in flight runs from the file there.
+/// First lusid's directory and the stage are made root's, and the login's
+/// own directory in the stage the login's alone
+/// ([`bootstrap_remote_dirs`]), so that SFTP can write into that directory
+/// and nowhere else. Then the worker is put, and never by a write to the
+/// path a worker is started from: a run in flight runs from the file there.
 /// Root puts it beside that path and renames it. For any other login it is
-/// uploaded to the stage, then installed root-owned via `sudo -n` beside
-/// the path in lusid's directory, which only root can change, and renamed
-/// there: what root starts is what was installed.
+/// uploaded to the login's stage, then installed root-owned via `sudo -n`
+/// beside the path in lusid's directory, which only root can change, and
+/// renamed there: what root starts is what was installed.
 async fn put_roots_worker<S: Session>(
     session: &mut S,
     worker: &'static [u8],
@@ -2971,7 +2979,7 @@ async fn put_roots_worker<S: Session>(
         put_worker_beside(session, worker, &path, tag).await?;
         return Ok(path);
     }
-    let upload_path = format!("{REMOTE_STAGE}/lusid-apply.{tag}.upload");
+    let upload_path = format!("{REMOTE_STAGE}/{login}/lusid-apply.{tag}.upload");
     let beside = format!("{path}.{tag}.new");
     session
         .put(SshVolume::FileBytes {
@@ -3004,19 +3012,34 @@ fn started_as_root(command: WorkerCommand, login: &str) -> WorkerCommand {
     }
 }
 
-/// Make [`REMOTE_ROOT`] root's with mode `0755`, and [`REMOTE_STAGE`] and
-/// its `runs` the SSH user's, the stage with mode `0700`, under `sudo -n`
-/// for a user other than root. Idempotent, and run on every
-/// start, so whoever owns these directories and whatever their modes, the
-/// worker starts in this layout: the SSH user can enter lusid's directory,
-/// and of the worker, the records and the stage can change only the stage.
-/// The two `chmod`s give five digits, which clears a setgid bit an earlier
-/// owner left. It makes no `runs`: the worker makes that, and refuses one
-/// that is not its user's alone.
+/// Make [`REMOTE_ROOT`] and [`REMOTE_STAGE`] root's with mode `0755`, and
+/// the directory of `user` in the stage that user's with mode `0700`,
+/// under `sudo -n` for a user other than root. Idempotent, and run on
+/// every start, so whoever owns these directories and whatever their
+/// modes, the worker starts in this layout: the SSH user can enter lusid's
+/// directory, and of the worker, the records and the stage can change only
+/// its own part of the stage.
 ///
-/// `user` is expected to be validated by `validate_ssh_user`; we still apply
-/// `shell_words::quote` as defense in depth so the shell command remains safe
-/// if the validator is ever relaxed. The paths are constants with no
+/// No step gives a directory to the start's user that another user stages
+/// into: the two that every user shares go to root by every start, and the
+/// third is the start's user's own. So a start takes nothing from a start
+/// of another user that is still staging.
+///
+/// The `chmod`s give five digits, which clears a setgid bit an earlier
+/// owner left. It makes no `runs`: the worker makes the one of the records,
+/// and refuses one that is not its user's alone, and what holds a run's
+/// directory makes the one of the user's stage, as that user.
+///
+/// Note(cc): `chown` and `chmod` follow a link. Where an earlier lusid gave
+/// the whole stage to one user, a link that user left at the directory of
+/// another leads that one's first step to the link's target. That user had
+/// `sudo` there already. Trigger to refuse a link there by name: a user who
+/// stages on a machine and is not trusted with root there.
+///
+/// `user` is expected to be validated by `validate_ssh_user`, so it is one
+/// name with no character the shell reads; we still apply
+/// `shell_words::quote` as defense in depth so the shell command remains
+/// safe if the validator is ever relaxed. The paths are constants with no
 /// character the shell reads.
 async fn bootstrap_remote_dirs<S: Session>(
     session: &mut S,
@@ -3025,11 +3048,12 @@ async fn bootstrap_remote_dirs<S: Session>(
 ) -> Result<(), AppError> {
     let sudo = if is_root { "" } else { "sudo -n " };
     let (root, stage) = (REMOTE_ROOT, REMOTE_STAGE);
+    let own = shell_words::quote(&format!("{stage}/{user}")).into_owned();
     let cmd = format!(
-        "{sudo}mkdir -p {root} {stage} {stage}/runs \
-         && {sudo}chown root:root {root} && {sudo}chmod 00755 {root} \
-         && {sudo}chown {user} {stage} {stage}/runs \
-         && {sudo}chmod 00700 {stage}",
+        "{sudo}mkdir -p {root} {stage} \
+         && {sudo}chown root:root {root} {stage} && {sudo}chmod 00755 {root} {stage} \
+         && {sudo}mkdir -p {own} \
+         && {sudo}chown {user} {own} && {sudo}chmod 00700 {own}",
         user = shell_words::quote(user),
     );
     let (exit, _stdout, stderr) = session.run(&cmd).await?;
@@ -3333,7 +3357,7 @@ impl<S: Session> Way for DevWay<'_, S> {
                 path
             }
         };
-        let stage = RunStage::of(&guest_apply_path, &self.tag);
+        let stage = RunStage::of(&guest_apply_path, self.user, &self.tag);
         let guest_project = stage.project();
 
         // A read of the records stages nothing of a run. Its worker is
@@ -3460,7 +3484,7 @@ impl<S: Session> DevWay<'_, S> {
                 &guest_project,
                 secrets,
                 change_set.as_deref(),
-                Some(&stage.name),
+                Some(stage),
             )?
             .carrying_on();
 
@@ -4296,12 +4320,21 @@ mod tests {
         }
     }
 
-    /// The directory the remote way stages for a run, whose start the
-    /// stand-in ways here name `t`: one of the stage beside the worker.
-    const REMOTE_RUN: &str = "/var/lib/lusid/stage/runs/t";
+    /// The directory the remote way stages for a run as `root`, whose start
+    /// the stand-in ways here name `t`: one of that user's stage, in the
+    /// stage beside the worker.
+    const ROOTS_RUN: &str = "/var/lib/lusid/stage/root/runs/t";
 
-    /// The directory the dev way stages for a run of the start `t`.
-    const DEV_RUN: &str = "/home/debian/stage/runs/t";
+    /// The directory the remote way stages for a run as `deploy`.
+    const DEPLOYS_RUN: &str = "/var/lib/lusid/stage/deploy/runs/t";
+
+    /// The directory the dev way stages for a run whose worker is root, as
+    /// the image's login `debian`.
+    const DEBIANS_RUN: &str = "/var/lib/lusid/stage/debian/runs/t";
+
+    /// The directory the dev way stages for a run of the start `t` whose
+    /// worker is the VM's login.
+    const DEV_RUN: &str = "/home/debian/stage/debian/runs/t";
 
     /// The words every way in tells a worker what its plan reads as
     /// `system` by: what the entry of [`web_entry`] declares.
@@ -4309,20 +4342,34 @@ mod tests {
 
     /// The step the remote way has the directory of its run made and held
     /// by, as the SSH user and with no `sudo`, which fails where the name
-    /// is taken: the worker's file is told the directory's one name.
-    const REMOTE_HOLDS_ITS_RUN: &str = "hold /var/lib/lusid/lusid-apply --hold-staged t";
+    /// is taken: the worker's file is told whose stage, and the
+    /// directory's one name.
+    const ROOT_HOLDS_ITS_RUN: &str =
+        "hold /var/lib/lusid/lusid-apply --stage-of root --hold-staged t";
+
+    /// That step as `deploy`.
+    const DEPLOY_HOLDS_ITS_RUN: &str =
+        "hold /var/lib/lusid/lusid-apply --stage-of deploy --hold-staged t";
+
+    /// That step of a dev run whose worker is root.
+    const DEBIAN_HOLDS_ITS_RUN: &str =
+        "hold /var/lib/lusid/lusid-apply --stage-of debian --hold-staged t";
 
     /// The step the dev way has the directory of its run made and held by.
-    const DEV_HOLDS_ITS_RUN: &str = "hold /home/debian/lusid-apply --hold-staged t";
+    const DEV_HOLDS_ITS_RUN: &str =
+        "hold /home/debian/lusid-apply --stage-of debian --hold-staged t";
 
     /// What a remote run as a user other than root takes first: lusid's
-    /// directory root's, and the stage that user's alone. It makes no
-    /// `runs` of the records: the worker makes that, as root.
+    /// directory and the stage root's, and that user's own directory in
+    /// the stage that user's alone. It makes no `runs`: the worker makes
+    /// the one of the records, as root, and what holds a run's directory
+    /// the one of the user's stage.
     const BOOTSTRAP_AS_DEPLOY: &str = "run sudo -n mkdir -p /var/lib/lusid /var/lib/lusid/stage \
-        /var/lib/lusid/stage/runs \
-        && sudo -n chown root:root /var/lib/lusid && sudo -n chmod 00755 /var/lib/lusid \
-        && sudo -n chown deploy /var/lib/lusid/stage /var/lib/lusid/stage/runs \
-        && sudo -n chmod 00700 /var/lib/lusid/stage";
+        && sudo -n chown root:root /var/lib/lusid /var/lib/lusid/stage \
+        && sudo -n chmod 00755 /var/lib/lusid /var/lib/lusid/stage \
+        && sudo -n mkdir -p /var/lib/lusid/stage/deploy \
+        && sudo -n chown deploy /var/lib/lusid/stage/deploy \
+        && sudo -n chmod 00700 /var/lib/lusid/stage/deploy";
 
     /// The two steps the dev way puts its worker by: the bytes beside the
     /// path a worker is started from, named for this start, then a rename
@@ -4339,23 +4386,34 @@ mod tests {
     ];
 
     /// The two steps the remote way puts its worker by as a user other
-    /// than root: the upload into the stage, then root's install beside
-    /// the worker's path and its rename over it.
+    /// than root: the upload into that user's stage, then root's install
+    /// beside the worker's path and its rename over it.
     const DEPLOY_PUTS_THE_WORKER: [&str; 2] = [
-        r#"put "worker" at /var/lib/lusid/stage/lusid-apply.t.upload, mode 755"#,
-        "run sudo -n install -m 0755 -o root -g root /var/lib/lusid/stage/lusid-apply.t.upload \
+        r#"put "worker" at /var/lib/lusid/stage/deploy/lusid-apply.t.upload, mode 755"#,
+        "run sudo -n install -m 0755 -o root -g root /var/lib/lusid/stage/deploy/lusid-apply.t.upload \
          /var/lib/lusid/lusid-apply.t.new \
          && sudo -n mv -f /var/lib/lusid/lusid-apply.t.new /var/lib/lusid/lusid-apply \
-         && rm -f /var/lib/lusid/stage/lusid-apply.t.upload",
+         && rm -f /var/lib/lusid/stage/deploy/lusid-apply.t.upload",
+    ];
+
+    /// Those two steps of a dev run whose worker is root, as the image's
+    /// login `debian`.
+    const DEBIAN_PUTS_THE_WORKER: [&str; 2] = [
+        r#"put "worker" at /var/lib/lusid/stage/debian/lusid-apply.t.upload, mode 755"#,
+        "run sudo -n install -m 0755 -o root -g root /var/lib/lusid/stage/debian/lusid-apply.t.upload \
+         /var/lib/lusid/lusid-apply.t.new \
+         && sudo -n mv -f /var/lib/lusid/lusid-apply.t.new /var/lib/lusid/lusid-apply \
+         && rm -f /var/lib/lusid/stage/debian/lusid-apply.t.upload",
     ];
 
     /// What a remote run as root takes first: the layout a user other than
     /// root gets, with no `sudo`.
     const BOOTSTRAP_AS_ROOT: &str = "run mkdir -p /var/lib/lusid /var/lib/lusid/stage \
-        /var/lib/lusid/stage/runs \
-        && chown root:root /var/lib/lusid && chmod 00755 /var/lib/lusid \
-        && chown root /var/lib/lusid/stage /var/lib/lusid/stage/runs \
-        && chmod 00700 /var/lib/lusid/stage";
+        && chown root:root /var/lib/lusid /var/lib/lusid/stage \
+        && chmod 00755 /var/lib/lusid /var/lib/lusid/stage \
+        && mkdir -p /var/lib/lusid/stage/root \
+        && chown root /var/lib/lusid/stage/root \
+        && chmod 00700 /var/lib/lusid/stage/root";
 
     #[tokio::test]
     async fn the_remote_way_as_a_user_other_than_root_keeps_lusids_directory_roots_stages_in_order_under_its_run_s_own_name_and_starts_a_worker_that_owns_the_run()
@@ -4387,12 +4445,12 @@ mod tests {
                 BOOTSTRAP_AS_DEPLOY.to_owned(),
                 DEPLOY_PUTS_THE_WORKER[0].to_owned(),
                 DEPLOY_PUTS_THE_WORKER[1].to_owned(),
-                REMOTE_HOLDS_ITS_RUN.to_owned(),
-                format!(r#"put "sealed" at {REMOTE_RUN}/secrets/api_token.age, mode 600"#),
-                format!("put the directory /project/plans at {REMOTE_RUN}/project/plans"),
-                format!("put {json:?} at {REMOTE_RUN}/change-set.json, mode 600"),
+                DEPLOY_HOLDS_ITS_RUN.to_owned(),
+                format!(r#"put "sealed" at {DEPLOYS_RUN}/secrets/api_token.age, mode 600"#),
+                format!("put the directory /project/plans at {DEPLOYS_RUN}/project/plans"),
+                format!("put {json:?} at {DEPLOYS_RUN}/change-set.json, mode 600"),
                 format!(
-                    r#"start sudo -n /var/lib/lusid/lusid-apply --root {REMOTE_RUN}/project --plan {REMOTE_RUN}/project/plans/web.lusid --log info {SYSTEM} --guest-mode --identity /etc/ssh/ssh_host_ed25519_key --secrets-dir {REMOTE_RUN}/secrets --change-set {REMOTE_RUN}/change-set.json --change-set-name preview.jsonl --params '{{"greeting":"it'\''s on"}}' --staged t --carry-on"#
+                    r#"start sudo -n /var/lib/lusid/lusid-apply --root {DEPLOYS_RUN}/project --plan {DEPLOYS_RUN}/project/plans/web.lusid --log info {SYSTEM} --guest-mode --identity /etc/ssh/ssh_host_ed25519_key --secrets-dir {DEPLOYS_RUN}/secrets --change-set {DEPLOYS_RUN}/change-set.json --change-set-name preview.jsonl --params '{{"greeting":"it'\''s on"}}' --stage-of deploy --staged t --carry-on"#
                 ),
                 "the worker ended".to_owned(),
                 "close".to_owned(),
@@ -4419,12 +4477,12 @@ mod tests {
                 BOOTSTRAP_AS_ROOT.to_owned(),
                 ROOT_PUTS_THE_WORKER[0].to_owned(),
                 ROOT_PUTS_THE_WORKER[1].to_owned(),
-                REMOTE_HOLDS_ITS_RUN.to_owned(),
-                format!("put the directory /project/plans at {REMOTE_RUN}/project/plans"),
+                ROOT_HOLDS_ITS_RUN.to_owned(),
+                format!("put the directory /project/plans at {ROOTS_RUN}/project/plans"),
                 format!(
-                    "start /var/lib/lusid/lusid-apply --root {REMOTE_RUN}/project \
-                     --plan {REMOTE_RUN}/project/plans/web.lusid --log info {SYSTEM} --parse-only \
-                     --staged t --carry-on"
+                    "start /var/lib/lusid/lusid-apply --root {ROOTS_RUN}/project \
+                     --plan {ROOTS_RUN}/project/plans/web.lusid --log info {SYSTEM} --parse-only \
+                     --stage-of root --staged t --carry-on"
                 ),
                 "the worker ended".to_owned(),
                 "close".to_owned(),
@@ -4459,7 +4517,7 @@ mod tests {
                     "start /home/debian/lusid-apply --root {DEV_RUN}/project \
                      --plan {DEV_RUN}/project/plans/web.lusid --log info {SYSTEM} --guest-mode \
                      --identity {DEV_RUN}/identity --secrets-dir {DEV_RUN}/secrets --yes \
-                     --staged t --carry-on"
+                     --stage-of debian --staged t --carry-on"
                 ),
                 "the worker ended".to_owned(),
                 "close".to_owned(),
@@ -4497,7 +4555,7 @@ mod tests {
     /// What a dev run whose worker is root takes first, as the image's
     /// login `debian`: the step of a remote run as a user other than root.
     fn bootstrap_as_debian() -> String {
-        BOOTSTRAP_AS_DEPLOY.replace("chown deploy ", "chown debian ")
+        BOOTSTRAP_AS_DEPLOY.replace("deploy", "debian")
     }
 
     /// The words a worker is told what its plan reads as `system` by, for
@@ -4529,14 +4587,14 @@ mod tests {
             [
                 "run cloud-init status --wait".to_owned(),
                 bootstrap_as_debian(),
-                DEPLOY_PUTS_THE_WORKER[0].to_owned(),
-                DEPLOY_PUTS_THE_WORKER[1].to_owned(),
-                REMOTE_HOLDS_ITS_RUN.to_owned(),
-                format!("put the directory /project/plans at {REMOTE_RUN}/project/plans"),
+                DEBIAN_PUTS_THE_WORKER[0].to_owned(),
+                DEBIAN_PUTS_THE_WORKER[1].to_owned(),
+                DEBIAN_HOLDS_ITS_RUN.to_owned(),
+                format!("put the directory /project/plans at {DEBIANS_RUN}/project/plans"),
                 format!(
-                    "start sudo -n /var/lib/lusid/lusid-apply --root {REMOTE_RUN}/project \
-                     --plan {REMOTE_RUN}/project/plans/web.lusid --log info {system} --yes \
-                     --staged t --carry-on"
+                    "start sudo -n /var/lib/lusid/lusid-apply --root {DEBIANS_RUN}/project \
+                     --plan {DEBIANS_RUN}/project/plans/web.lusid --log info {system} --yes \
+                     --stage-of debian --staged t --carry-on"
                 ),
                 "the worker ended".to_owned(),
                 "close".to_owned(),
@@ -4577,7 +4635,7 @@ mod tests {
                 format!(
                     "start /home/debian/lusid-apply --root {DEV_RUN}/project \
                      --plan {DEV_RUN}/project/plans/web.lusid --log info {SYSTEM} --yes \
-                     --staged t --carry-on"
+                     --stage-of debian --staged t --carry-on"
                 ),
                 "the worker ended".to_owned(),
                 "close".to_owned(),
@@ -4590,7 +4648,7 @@ mod tests {
     #[tokio::test]
     async fn a_dev_run_of_an_entry_with_no_remote_and_a_declared_user_stages_in_the_declared_home_and_starts_its_worker_there_with_no_sudo()
      {
-        const RUN: &str = "/srv/deploy/stage/runs/t";
+        const RUN: &str = "/srv/deploy/stage/deploy/runs/t";
         let entry = local_entry(Some("deploy"));
         let system = system_of(&entry.machine);
         let session = clean_session(Some(0));
@@ -4613,12 +4671,12 @@ mod tests {
                 "run cloud-init status --wait".to_owned(),
                 r#"put "worker" at /srv/deploy/lusid-apply.t.new, mode 755"#.to_owned(),
                 "run mv -f /srv/deploy/lusid-apply.t.new /srv/deploy/lusid-apply".to_owned(),
-                "hold /srv/deploy/lusid-apply --hold-staged t".to_owned(),
+                "hold /srv/deploy/lusid-apply --stage-of deploy --hold-staged t".to_owned(),
                 format!("put the directory /project/plans at {RUN}/project/plans"),
                 format!(
                     "start /srv/deploy/lusid-apply --root {RUN}/project \
                      --plan {RUN}/project/plans/web.lusid --log info {system} --yes \
-                     --staged t --carry-on"
+                     --stage-of deploy --staged t --carry-on"
                 ),
                 "the worker ended".to_owned(),
                 "close".to_owned(),
@@ -4653,8 +4711,8 @@ mod tests {
                 [
                     "run cloud-init status --wait".to_owned(),
                     bootstrap_as_debian(),
-                    DEPLOY_PUTS_THE_WORKER[0].to_owned(),
-                    DEPLOY_PUTS_THE_WORKER[1].to_owned(),
+                    DEBIAN_PUTS_THE_WORKER[0].to_owned(),
+                    DEBIAN_PUTS_THE_WORKER[1].to_owned(),
                     format!("start sudo -n /var/lib/lusid/lusid-apply --log info {reading}"),
                     "the worker ended".to_owned(),
                     "close".to_owned(),
@@ -4688,13 +4746,13 @@ mod tests {
         assert_eq!(
             staged,
             [
-                &format!(r#"put "the vm's key" at {REMOTE_RUN}/identity, mode 600"#),
-                &format!(r#"put "sealed" at {REMOTE_RUN}/secrets/api_token.age"#),
+                &format!(r#"put "the vm's key" at {DEBIANS_RUN}/identity, mode 600"#),
+                &format!(r#"put "sealed" at {DEBIANS_RUN}/secrets/api_token.age"#),
                 &format!(
-                    "start sudo -n /var/lib/lusid/lusid-apply --root {REMOTE_RUN}/project \
-                     --plan {REMOTE_RUN}/project/plans/web.lusid --log info {SYSTEM} --guest-mode \
-                     --identity {REMOTE_RUN}/identity --secrets-dir {REMOTE_RUN}/secrets --yes \
-                     --staged t --carry-on"
+                    "start sudo -n /var/lib/lusid/lusid-apply --root {DEBIANS_RUN}/project \
+                     --plan {DEBIANS_RUN}/project/plans/web.lusid --log info {SYSTEM} --guest-mode \
+                     --identity {DEBIANS_RUN}/identity --secrets-dir {DEBIANS_RUN}/secrets --yes \
+                     --stage-of debian --staged t --carry-on"
                 ),
             ],
             "{steps:#?}"
@@ -4760,12 +4818,12 @@ mod tests {
         assert_eq!(
             puts(steps.taken()),
             [
-                format!("put the directory /project/plans at {REMOTE_RUN}/project/plans"),
+                format!("put the directory /project/plans at {ROOTS_RUN}/project/plans"),
                 format!(
                     "put the file /project/shared/tools.lusid \
-                     at {REMOTE_RUN}/project/shared/tools.lusid"
+                     at {ROOTS_RUN}/project/shared/tools.lusid"
                 ),
-                format!("put the directory /project/site at {REMOTE_RUN}/project/site"),
+                format!("put the directory /project/site at {ROOTS_RUN}/project/site"),
             ]
         );
 
@@ -4835,7 +4893,7 @@ remote = { host = "web-a.invalid" }
         assert!(checked.is_ok(), "a check calls the plan sound: {checked:?}");
 
         let remote = remote_as("root");
-        let ways = [("parse web", REMOTE_RUN), ("parse web --dev", DEV_RUN)];
+        let ways = [("parse web", ROOTS_RUN), ("parse web --dev", DEV_RUN)];
         for (label, run) in ways {
             let staged_project = format!("{}/project", run.trim_start_matches('/'));
             let disk = tempfile::TempDir::new().expect("create the stand-in disk");
@@ -5009,7 +5067,7 @@ setup: (params, system) =>
         let secrets_dir = project.join("secrets");
 
         let remote = remote_as("root");
-        let ways = [("parse web", REMOTE_RUN), ("parse web --dev", DEV_RUN)];
+        let ways = [("parse web", ROOTS_RUN), ("parse web --dev", DEV_RUN)];
         for (label, run) in ways {
             let disk = tempfile::TempDir::new().expect("create the stand-in disk");
             let session = clean_session(Some(0)).onto(disk.path());
@@ -5383,15 +5441,15 @@ setup: (params, system) =>
                 format!(
                     "start /home/debian/lusid-apply --root {DEV_RUN}/project \
                      --plan {DEV_RUN}/project/plans/web.lusid --log info {SYSTEM} --preview \
-                     --staged t --carry-on"
+                     --stage-of debian --staged t --carry-on"
                 ),
             ),
             (
                 "preview web",
                 format!(
-                    "start /var/lib/lusid/lusid-apply --root {REMOTE_RUN}/project \
-                     --plan {REMOTE_RUN}/project/plans/web.lusid --log info {SYSTEM} --preview \
-                     --staged t --carry-on"
+                    "start /var/lib/lusid/lusid-apply --root {ROOTS_RUN}/project \
+                     --plan {ROOTS_RUN}/project/plans/web.lusid --log info {SYSTEM} --preview \
+                     --stage-of root --staged t --carry-on"
                 ),
             ),
         ];
@@ -5450,7 +5508,7 @@ setup: (params, system) =>
         // worker that directory: the plan file has the same name there.
         let staged = [
             ("parse web --dev", format!("{DEV_RUN}/project")),
-            ("parse web", format!("{REMOTE_RUN}/project")),
+            ("parse web", format!("{ROOTS_RUN}/project")),
         ];
         for (label, project) in staged {
             let session = clean_session(Some(0));
@@ -6230,11 +6288,15 @@ setup: (params, system) =>
                     DEV_RUN
                 } else if user == "root in the dev VM" {
                     kept_of(dev_way_of(session, job, &entry.machine, None), "web --dev").await;
-                    REMOTE_RUN
+                    DEBIANS_RUN
                 } else {
                     let remote = remote_as(user);
                     kept_of(remote_way(session, job, &remote, sealed_secret()), "web").await;
-                    REMOTE_RUN
+                    if user == "root" {
+                        ROOTS_RUN
+                    } else {
+                        DEPLOYS_RUN
+                    }
                 };
                 let steps = steps.taken();
                 let line = steps.iter().find_map(|step| step.strip_prefix("start "));
@@ -6520,7 +6582,7 @@ setup: (params, system) =>
                     "start /home/debian/lusid-apply --root {DEV_RUN}/project \
                      --plan {DEV_RUN}/project/plans/web.lusid --log info {SYSTEM} \
                      --change-set {DEV_RUN}/change-set.json --change-set-name preview.jsonl \
-                     --staged t --carry-on"
+                     --stage-of debian --staged t --carry-on"
                 ),
                 "the worker ended".to_owned(),
                 "close".to_owned(),
@@ -6551,14 +6613,14 @@ setup: (params, system) =>
                 BOOTSTRAP_AS_ROOT.to_owned(),
                 ROOT_PUTS_THE_WORKER[0].to_owned(),
                 ROOT_PUTS_THE_WORKER[1].to_owned(),
-                REMOTE_HOLDS_ITS_RUN.to_owned(),
-                format!("put the directory /project/plans at {REMOTE_RUN}/project/plans"),
-                format!("put {json:?} at {REMOTE_RUN}/change-set.json, mode 600"),
+                ROOT_HOLDS_ITS_RUN.to_owned(),
+                format!("put the directory /project/plans at {ROOTS_RUN}/project/plans"),
+                format!("put {json:?} at {ROOTS_RUN}/change-set.json, mode 600"),
                 format!(
-                    "start /var/lib/lusid/lusid-apply --root {REMOTE_RUN}/project \
-                     --plan {REMOTE_RUN}/project/plans/web.lusid --log info {SYSTEM} \
-                     --change-set {REMOTE_RUN}/change-set.json --change-set-name preview.jsonl \
-                     --staged t --carry-on"
+                    "start /var/lib/lusid/lusid-apply --root {ROOTS_RUN}/project \
+                     --plan {ROOTS_RUN}/project/plans/web.lusid --log info {SYSTEM} \
+                     --change-set {ROOTS_RUN}/change-set.json --change-set-name preview.jsonl \
+                     --stage-of root --staged t --carry-on"
                 ),
                 "the worker ended".to_owned(),
                 "close".to_owned(),
@@ -6606,7 +6668,7 @@ setup: (params, system) =>
                 format!(
                     "start /home/debian/lusid-apply --root {DEV_RUN}/project \
                      --plan '{DEV_RUN}/project/web plan.lusid' --log info {SYSTEM} --yes \
-                     --staged t --carry-on"
+                     --stage-of debian --staged t --carry-on"
                 ),
                 "the worker ended".to_owned(),
                 "close".to_owned(),
@@ -6659,7 +6721,7 @@ setup: (params, system) =>
             let dev_steps = steps.taken();
 
             let ways = [
-                ("remote", remote_steps, REMOTE_RUN, REMOTE_HOLDS_ITS_RUN),
+                ("remote", remote_steps, DEPLOYS_RUN, DEPLOY_HOLDS_ITS_RUN),
                 ("dev", dev_steps, DEV_RUN, DEV_HOLDS_ITS_RUN),
             ];
             for (way, steps, run, holds_it) in ways {
@@ -6842,7 +6904,7 @@ setup: (params, system) =>
     }
 
     /// The directory staged for the run of `steps`, as its worker's
-    /// machine names it: `stage/runs/<name>` beside the worker's own file,
+    /// machine names it: `stage/<user>/runs/<name>` beside the worker's own file,
     /// for the name the worker is told.
     fn staged_dir(steps: &[String]) -> String {
         let line = steps.iter().find_map(|step| step.strip_prefix("start "));
@@ -6850,8 +6912,11 @@ setup: (params, system) =>
         // The worker's own file is the first word that is a path: `sudo`
         // and its flag come before it for a user other than root.
         let worker = words.iter().find(|word| word.starts_with('/'));
-        let name = started_with(steps, "--staged");
-        lusid_apply::staged_for(Path::new(worker.expect("a worker's path")), &name)
+        let (user, name) = (
+            started_with(steps, "--stage-of"),
+            started_with(steps, "--staged"),
+        );
+        lusid_apply::staged_for(Path::new(worker.expect("a worker's path")), &user, &name)
             .to_string_lossy()
             .into_owned()
     }
@@ -6900,7 +6965,9 @@ setup: (params, system) =>
                 // told was staged for it, which is named for its start.
                 assert_eq!(&started_with(&steps, "--staged"), tag);
                 let run = staged_dir(&steps);
-                assert!(run.ends_with(&format!("/stage/runs/{tag}")), "{run}");
+                let user = started_with(&steps, "--stage-of");
+                assert_eq!(user, if dev { "debian" } else { "deploy" });
+                assert!(run.ends_with(&format!("/stage/{user}/runs/{tag}")), "{run}");
                 let in_its_run = |path: &String| path.starts_with(&format!("{run}/"));
                 for flag in ["--root", "--secrets-dir", "--change-set"] {
                     let read = started_with(&steps, flag);
@@ -6929,7 +6996,7 @@ setup: (params, system) =>
     async fn a_run_s_directory_whose_name_is_taken_fails_the_start_before_anything_is_staged_there()
     {
         let remote = remote_as("root");
-        for (label, run) in [("apply web --dev", DEV_RUN), ("apply web", REMOTE_RUN)] {
+        for (label, run) in [("apply web --dev", DEV_RUN), ("apply web", ROOTS_RUN)] {
             let session = clean_session(Some(0)).refusing("--hold-staged");
             let steps = session.steps();
 
@@ -6977,8 +7044,8 @@ setup: (params, system) =>
         // The dev way twice: as the VM's login, and as root.
         let ways = [
             ("apply web --dev", &login, DEV_RUN, DEV_HOLDS_ITS_RUN),
-            ("apply web --dev", &entry, REMOTE_RUN, REMOTE_HOLDS_ITS_RUN),
-            ("apply web", &entry, REMOTE_RUN, REMOTE_HOLDS_ITS_RUN),
+            ("apply web --dev", &entry, DEBIANS_RUN, DEBIAN_HOLDS_ITS_RUN),
+            ("apply web", &entry, DEPLOYS_RUN, DEPLOY_HOLDS_ITS_RUN),
         ];
         for (label, entry, run, holds_it) in ways {
             let dev = label.ends_with("--dev");
@@ -7229,26 +7296,135 @@ setup: (params, system) =>
         }
 
         // The check itself: each of these takes from a run's directory.
-        let run = "/var/lib/lusid/stage/runs/first";
+        let run = "/var/lib/lusid/stage/deploy/runs/first";
         for step in [
-            "run sudo -n rm -rf /var/lib/lusid/stage/runs && sudo -n mkdir -p /var/lib/lusid/stage/runs",
-            "run rm -f /var/lib/lusid/stage/runs/first/change-set.json",
-            "run rm -rf /var/lib/lusid/stage/runs/first/secrets",
-            "put the directory /project/plans at /var/lib/lusid/stage/runs/first/project/plans",
+            "run sudo -n rm -rf /var/lib/lusid/stage/deploy/runs && sudo -n mkdir -p /var/lib/lusid/stage/deploy/runs",
+            "run rm -f /var/lib/lusid/stage/deploy/runs/first/change-set.json",
+            "run rm -rf /var/lib/lusid/stage/deploy/runs/first/secrets",
+            "put the directory /project/plans at /var/lib/lusid/stage/deploy/runs/first/project/plans",
             "put the directory /project at /var/lib/lusid/stage",
-            r#"put "sealed" at /var/lib/lusid/stage/runs/first/secrets/api_token.age, mode 600"#,
+            r#"put "sealed" at /var/lib/lusid/stage/deploy/runs/first/secrets/api_token.age, mode 600"#,
         ] {
             assert!(takes_from(step, run), "{step}");
         }
         for step in [
-            "hold /var/lib/lusid/lusid-apply --hold-staged second",
-            "run mkdir -p /var/lib/lusid/stage/runs/second",
-            "run sudo -n chown deploy /var/lib/lusid/stage /var/lib/lusid/stage/runs",
-            "put the directory /project/plans at /var/lib/lusid/stage/runs/second/project/plans",
-            "run rm -f /var/lib/lusid/stage/lusid-apply.second.upload",
+            "hold /var/lib/lusid/lusid-apply --stage-of deploy --hold-staged second",
+            "run mkdir -p /var/lib/lusid/stage/deploy/runs/second",
+            "run sudo -n chown deploy /var/lib/lusid/stage/deploy",
+            "put the directory /project/plans at /var/lib/lusid/stage/deploy/runs/second/project/plans",
+            "run rm -f /var/lib/lusid/stage/deploy/lusid-apply.second.upload",
         ] {
             assert!(!takes_from(step, run), "{step}");
         }
+    }
+
+    /// Each `chown` and `chmod` of `steps`, as the command, what it gives
+    /// and the one directory it gives it to.
+    fn sets(steps: &[String]) -> Vec<(String, String, String)> {
+        let commands = steps
+            .iter()
+            .filter_map(|step| step.strip_prefix("run "))
+            .flat_map(|line| line.split(" && "));
+        let mut sets = Vec::new();
+        for command in commands {
+            let words: Vec<&str> = command.split_whitespace().collect();
+            let words = words.strip_prefix(&["sudo", "-n"]).unwrap_or(&words);
+            if let [command @ ("chown" | "chmod"), gives, dirs @ ..] = words {
+                for dir in dirs {
+                    sets.push((command.to_string(), gives.to_string(), dir.to_string()));
+                }
+            }
+        }
+        sets
+    }
+
+    /// What the start of `steps` sets on a directory that the start of
+    /// `others` stages into, on the way to a file it puts, and that the
+    /// start of `others` does not set so itself: whose the directory is,
+    /// or who may enter it.
+    fn takes_the_stage_from(steps: &[String], others: &[String]) -> Vec<(String, String, String)> {
+        let into = puts_at(others);
+        let own = sets(others);
+        sets(steps)
+            .into_iter()
+            .filter(|set| into.iter().any(|path| Path::new(path).starts_with(&set.2)))
+            .filter(|set| !own.contains(set))
+            .collect()
+    }
+
+    /// A machine has one stage, and each SSH user a directory of its own
+    /// in it. So a start as one user leaves another user's start, which
+    /// may be in the middle of its upload, every directory it stages into
+    /// as it made it.
+    #[tokio::test]
+    async fn no_step_of_a_start_as_one_ssh_user_changes_whose_a_directory_is_that_a_start_as_another_user_stages_into()
+     {
+        let change_set = ChangeSet::new(Vec::new(), Vec::new());
+        let entry = web_entry(None);
+        let mut starts = Vec::new();
+        for user in ["deploy", "ops", "root"] {
+            let session = clean_session(Some(0));
+            let steps = session.steps();
+            let remote = remote_as(user);
+            let way = remote_way(session, held_to(&change_set), &remote, sealed_secret());
+            run_within_budget(way, "apply web").await.unwrap();
+            starts.push((user, steps.taken()));
+        }
+        // A dev VM whose worker is root stages as a run over SSH does, as
+        // the image's login.
+        let session = clean_session(Some(0));
+        let steps = session.steps();
+        let way = dev_way_of(session, held_to(&change_set), &entry.machine, None);
+        run_within_budget(way, "apply web --dev").await.unwrap();
+        starts.push(("debian", steps.taken()));
+
+        for (user, steps) in &starts {
+            // Every file a start puts for its run is in its user's own
+            // directory of the stage, which no other start names.
+            let own = format!("{REMOTE_STAGE}/{user}");
+            let staged = staged_dir(steps);
+            assert!(staged.starts_with(&format!("{own}/")), "{user}: {staged}");
+            for (other, others) in &starts {
+                if other == user {
+                    continue;
+                }
+                let taking = takes_the_stage_from(steps, others);
+                assert!(taking.is_empty(), "{user} beside {other}: {taking:?}");
+                let names_the_other_s: Vec<&String> =
+                    others.iter().filter(|step| step.contains(&own)).collect();
+                assert!(
+                    names_the_other_s.is_empty(),
+                    "{other} beside {user}: {names_the_other_s:?}"
+                );
+            }
+        }
+
+        // The check itself: with one stage for every user, which each
+        // start gives to its own, a start as root takes it from a start as
+        // `deploy` that is still staging.
+        let one_stage_as = |sudo: &str, user: &str| {
+            vec![
+                format!(
+                    "run {sudo}mkdir -p /var/lib/lusid /var/lib/lusid/stage /var/lib/lusid/stage/runs \
+                     && {sudo}chown root:root /var/lib/lusid && {sudo}chmod 00755 /var/lib/lusid \
+                     && {sudo}chown {user} /var/lib/lusid/stage /var/lib/lusid/stage/runs \
+                     && {sudo}chmod 00700 /var/lib/lusid/stage"
+                ),
+                "put the directory /project/plans at /var/lib/lusid/stage/runs/t/project/plans"
+                    .to_owned(),
+            ]
+        };
+        let give = |user: &str, dir: &str| ("chown".to_owned(), user.to_owned(), dir.to_owned());
+        assert_eq!(
+            takes_the_stage_from(
+                &one_stage_as("", "root"),
+                &one_stage_as("sudo -n ", "deploy")
+            ),
+            [
+                give("root", "/var/lib/lusid/stage"),
+                give("root", "/var/lib/lusid/stage/runs"),
+            ]
+        );
     }
 
     #[tokio::test]

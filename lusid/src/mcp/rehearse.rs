@@ -940,7 +940,7 @@ setup: (params, system) =>
         // `remote`, over the copy of the project staged for this run.
         assert!(
             started.starts_with(
-                "start sudo -n /var/lib/lusid/lusid-apply --root /var/lib/lusid/stage/runs/"
+                "start sudo -n /var/lib/lusid/lusid-apply --root /var/lib/lusid/stage/debian/runs/"
             ),
             "{started}"
         );

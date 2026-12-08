@@ -457,14 +457,18 @@ fn in_scratch(command: &mut Command, dir: &Path, stdout: Stdio) {
     }
 }
 
-/// A machine a way in staged a run on: the built worker as a file of its
-/// own in a scratch directory, with the stage beside it. The worker knows
-/// its stage by where its own file is, so a test of what a run was staged
-/// starts the worker from here.
+/// A machine a way in staged a run on, as one user: the built worker as a
+/// file of its own in a scratch directory, with the stage beside it, and
+/// in the stage that user's own part. The worker knows its stage by where
+/// its own file is, so a test of what a run was staged starts the worker
+/// from here.
 pub(crate) struct Machine {
     /// The scratch directory, which a worker here keeps everything of its
     /// own inside.
     dir: PathBuf,
+
+    /// Who stages here: the name of this user's part of the stage.
+    user: String,
 }
 
 impl Machine {
@@ -477,15 +481,29 @@ impl Machine {
         if fs::hard_link(built, &worker).is_err() {
             fs::copy(built, &worker).expect("copy the built worker");
         }
-        fs::create_dir_all(dir.join("stage").join("runs")).expect("make the stage");
-        Self {
+        let machine = Self {
             dir: dir.to_owned(),
-        }
+            user: "deploy".to_owned(),
+        };
+        fs::create_dir_all(machine.runs()).expect("make the stage");
+        machine
     }
 
-    /// The directory of the stage that holds one directory for each run.
+    /// This machine as `user` stages on it: the one worker, and that
+    /// user's own part of the stage.
+    pub(crate) fn staged_on_by(&self, user: &str) -> Self {
+        let machine = Self {
+            dir: self.dir.clone(),
+            user: user.to_owned(),
+        };
+        fs::create_dir_all(machine.runs()).expect("make the user's stage");
+        machine
+    }
+
+    /// The directory of this user's stage that holds one directory for
+    /// each run.
     pub(crate) fn runs(&self) -> PathBuf {
-        self.dir.join("stage").join("runs")
+        self.dir.join("stage").join(&self.user).join("runs")
     }
 
     /// Stage a run under the name `start`, as a way in does: `plan` as the
@@ -513,6 +531,7 @@ impl Machine {
             .arg("--plan")
             .arg(staged.join("project").join("plan.lusid"))
             .args(["--system", &declared()])
+            .args(["--stage-of", &self.user])
             .arg("--staged")
             .arg(told)
             .args(args);
@@ -558,7 +577,10 @@ impl Machine {
     fn holder_of(&self, start: &str) -> Command {
         let mut command = Command::new(self.dir.join("lusid-apply"));
         in_scratch(&mut command, &self.dir, Stdio::piped());
-        command.arg("--hold-staged").arg(start);
+        command
+            .args(["--stage-of", &self.user])
+            .arg("--hold-staged")
+            .arg(start);
         command
     }
 

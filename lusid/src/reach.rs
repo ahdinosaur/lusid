@@ -34,7 +34,7 @@ use crate::config::ConfigError;
 use crate::leave::Watched;
 use crate::tui::{PassedTo, TuiError};
 use crate::worker::{WorkerEnd, WorkerFailure};
-use crate::{AppError, Renderer, render};
+use crate::{AppError, Renderer, RunStage, render};
 
 /// Which way in a run takes: where its worker runs, and how `lusid` gets
 /// there.
@@ -394,11 +394,12 @@ impl Job<'_> {
     /// the worker is told that directory under `project` too, as
     /// `--project-secrets-dir`. `change_set` is where the way staged the
     /// file of [`change_set_file`](Self::change_set_file), as the worker's
-    /// machine names it. `staged` is the name of the directory the way
-    /// staged for this run alone, which holds all of those, and `None` for
-    /// a way that stages no such directory: the worker is told the name as
-    /// `--staged`, builds the path itself, and removes the directory at the
-    /// run's end, since the way may be gone by then.
+    /// machine names it. `staged` is the directory the way staged for this
+    /// run alone, which holds all of those, and `None` for a way that
+    /// stages no such directory: the worker is told whose part of the
+    /// stage it is in as `--stage-of` and its name as `--staged`, builds
+    /// the path itself, and removes the directory at the run's end, since
+    /// the way may be gone by then.
     ///
     /// An apply held to a change set that the way staged nowhere is
     /// refused: its worker would be started with no approval, and ask.
@@ -420,7 +421,7 @@ impl Job<'_> {
         project: &str,
         secrets: Vec<String>,
         change_set: Option<&str>,
-        staged: Option<&str>,
+        staged: Option<&RunStage>,
     ) -> Result<WorkerCommand, AppError> {
         if let Mode::Runs(read) = &self.mode {
             debug_assert!(
@@ -527,8 +528,9 @@ impl Job<'_> {
             args.push(serde_json::to_string(params)?);
         }
         if let Some(staged) = staged {
-            args.push("--staged".to_owned());
-            args.push(staged.to_owned());
+            for word in ["--stage-of", &staged.user, "--staged", &staged.name] {
+                args.push(word.to_owned());
+            }
         }
         Ok(WorkerCommand::new(worker, args))
     }

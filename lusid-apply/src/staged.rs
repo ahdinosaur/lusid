@@ -6,9 +6,12 @@
 //! run".
 //!
 //! The directory is one of the stage beside the worker's own file
-//! ([`staged_for`]). The worker may run as root, and is told the one name
-//! of the directory, never a path: it builds the path itself, so no path on
-//! a command line says what it removes.
+//! ([`staged_for`]), in the part of it that is the staging user's alone:
+//! who a start reaches the machine as. So two users of one machine each
+//! stage where the other writes nothing, and a start of one takes nothing
+//! from a start of the other. The worker may run as root, and is told that
+//! user's name and the one name of the directory, never a path: it builds
+//! the path itself, so no path on a command line says what it removes.
 //!
 //! A lock says whose a directory is, `flock`'s, and nothing else does: no
 //! mark is written. A start holds its directory from the making, through a
@@ -19,10 +22,10 @@
 //! killed run's, or one of a start that was ended. The next run to begin
 //! on the machine removes it ([`Staged::clear_left`]).
 //!
-//! One lock of the stage, on the directory that holds each run's, is held
-//! where a directory is made, where a worker takes its own and where an
-//! unheld one is removed. So no run removes a directory in the instant
-//! before its start holds it, and no worker takes one that is being
+//! One lock of each user's stage, on the directory that holds each run's,
+//! is held where a directory is made there, where a worker takes its own
+//! and where an unheld one is removed. So no run removes a directory in the
+//! instant before its start holds it, and no worker takes one that is being
 //! removed.
 
 use std::{
@@ -39,13 +42,14 @@ use tracing::{debug, warn};
 /// The directory beside the worker that a way stages into.
 const STAGE: &str = "stage";
 
-/// The directory of the stage that holds one directory for each run.
+/// The directory of a user's stage that holds one directory for each run.
 const RUNS: &str = "runs";
 
 /// The directory of the stage beside `worker` that holds one directory for
-/// each run. `None` for a `worker` that names no file in a directory.
-fn runs_beside(worker: &Path) -> Option<PathBuf> {
-    Some(worker.parent()?.join(STAGE).join(RUNS))
+/// each run `user` staged. `None` for a `worker` that names no file in a
+/// directory.
+fn runs_beside(worker: &Path, user: &str) -> Option<PathBuf> {
+    Some(worker.parent()?.join(STAGE).join(user).join(RUNS))
 }
 
 /// Whether `name` is one part of a path, which names one thing in a
@@ -59,20 +63,23 @@ fn is_one_name(name: &str) -> bool {
 }
 
 /// The directory a way stages one run's files in, for the worker at
-/// `worker`: `stage/runs/<start>` beside the worker's own file, where
-/// `start` is a name of the one start, a word with no `/`. The way and the
-/// worker both read it here, so the worker takes what the way staged.
+/// `worker`: `stage/<user>/runs/<start>` beside the worker's own file.
+/// `user` is who the way reaches the machine as, whose alone `stage/<user>`
+/// is, and `start` a name of the one start. Each is a word with no `/`. The
+/// way and the worker both read it here, so the worker takes what the way
+/// staged.
 ///
 /// # Panics
 ///
 /// Where `worker` names no file in a directory, which no way's worker
-/// path does.
-pub fn staged_for(worker: &Path, start: &str) -> PathBuf {
+/// path does. In a debug build, where `user` or `start` is not one part of
+/// a path: the worker refuses such a name itself.
+pub fn staged_for(worker: &Path, user: &str, start: &str) -> PathBuf {
     debug_assert!(
-        is_one_name(start),
-        "a start's name is one part of a path: {start:?}"
+        is_one_name(user) && is_one_name(start),
+        "a user's name and a start's are each one part of a path: {user:?}, {start:?}"
     );
-    runs_beside(worker)
+    runs_beside(worker, user)
         .expect("a worker's path names a file in a directory")
         .join(start)
 }
@@ -86,19 +93,19 @@ pub enum StagedError {
     NoWorkerPath(#[source] io::Error),
 
     /// What the command line gave is not one part of a path, so it names
-    /// no directory of one run. Start the worker through `lusid`, which
-    /// names the directory.
+    /// no user's stage and no directory of one run. Start the worker
+    /// through `lusid`, which names both.
     #[error(
-        "{told:?} is not the one name of a run's directory in the stage beside this worker: nothing was removed, and no run begins"
+        "{told:?} is not the one name of a user's stage beside this worker, or of a run's directory in it: nothing was removed, and no run begins"
     )]
     NotAName {
         /// What the command line named.
         told: String,
     },
 
-    /// The stage beside the worker is not one: `stage` or `runs` in the
-    /// worker's directory is missing, is no directory, is a link, or could
-    /// not be made for a start.
+    /// The stage beside the worker is not one: `stage` in the worker's
+    /// directory, the user's own in it or that one's `runs` is missing, is
+    /// no directory, is a link, or could not be made for a start.
     #[error(
         "the stage beside this worker, {}, is no directory of its own: {source}: nothing was removed, and no run begins",
         runs.display()
@@ -107,7 +114,7 @@ pub enum StagedError {
         /// The directory that would hold each run's directory.
         runs: PathBuf,
 
-        /// What the system said, or which of the two is no directory.
+        /// What the system said, or which of the three is no directory.
         #[source]
         source: io::Error,
     },
@@ -142,13 +149,15 @@ pub enum StagedError {
     },
 }
 
-/// The directory that holds each run's directory in the stage beside
-/// `worker`, as the disk has it: the worker's own directory with every
-/// link in it followed, then `stage/runs` by those two names, neither a
-/// link. So a name in it is one name in the stage, and no link of the
-/// stage leads a removal elsewhere. With `make`, each of the two that is
-/// missing is made first.
-fn runs_on_disk(worker: &Path, make: bool) -> Result<PathBuf, StagedError> {
+/// The directory that holds the directory of each run `user` staged, in
+/// the stage beside `worker`, as the disk has it: the worker's own
+/// directory with every link in it followed, then `stage/<user>/runs` by
+/// those three names, none a link. So a name in it is one name in the
+/// stage, and no link of the stage leads a removal elsewhere. With `make`,
+/// each of the three that is missing is made first, the user's own for
+/// that user alone. Over SSH the first two are there: only root makes
+/// them, as the start begins.
+fn runs_on_disk(worker: &Path, user: &str, make: bool) -> Result<PathBuf, StagedError> {
     let found = || -> io::Result<PathBuf> {
         let beside = worker.parent().ok_or_else(|| {
             io::Error::new(
@@ -157,10 +166,11 @@ fn runs_on_disk(worker: &Path, make: bool) -> Result<PathBuf, StagedError> {
             )
         })?;
         let stage = fs::canonicalize(beside)?.join(STAGE);
-        let runs = stage.join(RUNS);
-        for dir in [&stage, &runs] {
+        let users = stage.join(user);
+        let runs = users.join(RUNS);
+        for (dir, mode) in [(&stage, 0o755), (&users, 0o700), (&runs, 0o700)] {
             if make {
-                match fs::create_dir(dir) {
+                match DirBuilder::new().mode(mode).create(dir) {
                     Ok(()) => {}
                     // One that is there is left as it is, and checked
                     // below.
@@ -178,15 +188,15 @@ fn runs_on_disk(worker: &Path, make: bool) -> Result<PathBuf, StagedError> {
         Ok(runs)
     };
     found().map_err(|source| StagedError::NoStage {
-        runs: runs_beside(worker).unwrap_or_default(),
+        runs: runs_beside(worker, user).unwrap_or_default(),
         source,
     })
 }
 
-/// The stage's lock, held: on the directory that holds each run's. What
-/// makes a run's directory, takes one or removes one nobody holds is
-/// handed this, so none of the three is done without it. It is given back
-/// when this is dropped.
+/// The lock of one user's stage, held: on the directory that holds each
+/// run's. What makes a run's directory there, takes one or removes one
+/// nobody holds is handed this, so none of the three is done without it.
+/// It is given back when this is dropped.
 struct StageLock(#[expect(dead_code, reason = "held for its lock, and never read")] File);
 
 /// Take the stage's lock, on `runs`, and wait for it. It is held for an
@@ -245,6 +255,19 @@ fn leads_to(dir: &Path, held: &File) -> io::Result<bool> {
     }
 }
 
+/// [`runs_on_disk`], for the run `name` of `user`, once each of the two is
+/// known to be one part of a path.
+fn runs_of(user: &str, name: &str, worker: &Path, make: bool) -> Result<PathBuf, StagedError> {
+    for told in [user, name] {
+        if !is_one_name(told) {
+            return Err(StagedError::NotAName {
+                told: told.to_owned(),
+            });
+        }
+    }
+    runs_on_disk(worker, user, make)
+}
+
 /// The line what holds the directory `name` for a start writes on its
 /// stdout once the directory is made and held, with no line end: one JSON
 /// value, as everything the worker writes there is. The start that asked
@@ -266,22 +289,17 @@ pub struct Holder {
 }
 
 impl Holder {
-    /// Make the directory `name` in the stage beside this worker's own
-    /// file, for the user this is run as alone, and hold it. Refused where
-    /// the name is taken: no two starts share a directory.
-    pub fn make(name: &str) -> Result<Self, StagedError> {
+    /// Make the directory `name` in the stage of `user` beside this
+    /// worker's own file, for the user this is run as alone, and hold it.
+    /// Refused where the name is taken: no two starts share a directory.
+    pub fn make(user: &str, name: &str) -> Result<Self, StagedError> {
         let worker = std::env::current_exe().map_err(StagedError::NoWorkerPath)?;
-        Self::make_beside(name, &worker)
+        Self::make_beside(user, name, &worker)
     }
 
     /// [`make`](Self::make), for a worker whose own file is `worker`.
-    fn make_beside(name: &str, worker: &Path) -> Result<Self, StagedError> {
-        if !is_one_name(name) {
-            return Err(StagedError::NotAName {
-                told: name.to_owned(),
-            });
-        }
-        let runs = runs_on_disk(worker, true)?;
+    fn make_beside(user: &str, name: &str, worker: &Path) -> Result<Self, StagedError> {
+        let runs = runs_of(user, name, worker, true)?;
         let dir = runs.join(name);
         // Made and held under the stage's lock, so no run that begins
         // finds it made and not yet held.
@@ -348,12 +366,15 @@ impl Holder {
 /// The directory that was staged for this run alone, held by this run
 /// until it is given back.
 ///
-/// Note(cc): the name is checked once, as the directory is taken, and is
-/// looked up again where it is removed. Whoever owns the stage can swap a
-/// part of that path for a link in between. Over SSH that owner may already
-/// run the worker as root, so the check guards against a wrong name, and is
-/// no wall between two users. Trigger to remove through the held directory
-/// instead: a stage whose owner is not trusted with root.
+/// Note(cc): a name is checked once, as a directory is taken or found to
+/// be nobody's, and is looked up again where it is removed. Whoever owns a
+/// user's part of the stage can swap a part of a path in it for a link in
+/// between, and a worker that is root reads every user's part
+/// ([`clear_left`](Self::clear_left)). Over SSH each such owner may already
+/// run the worker as root, so the checks guard against a wrong name, and
+/// are no wall between two users. Trigger to remove through the held
+/// directory instead: a user who stages on a machine and is not trusted
+/// with root there.
 ///
 /// Note(cc): the lock is shared, so a second worker told the same name
 /// takes the directory too, and each removes it at its end. `lusid` names
@@ -369,23 +390,18 @@ pub struct Staged {
 }
 
 impl Staged {
-    /// Take the directory `name` in the stage beside this worker's own
-    /// file, which the command line says was staged for this run, as this
-    /// run's own: hold its lock. Refused where `name` is not one part of a
-    /// path, and where no directory stands under it.
-    pub fn take(name: &str) -> Result<Self, StagedError> {
+    /// Take the directory `name` in the stage of `user` beside this
+    /// worker's own file, which the command line says was staged for this
+    /// run, as this run's own: hold its lock. Refused where either is not
+    /// one part of a path, and where no directory stands under them.
+    pub fn take(user: &str, name: &str) -> Result<Self, StagedError> {
         let worker = std::env::current_exe().map_err(StagedError::NoWorkerPath)?;
-        Self::take_beside(name, &worker)
+        Self::take_beside(user, name, &worker)
     }
 
     /// [`take`](Self::take), for a worker whose own file is `worker`.
-    fn take_beside(name: &str, worker: &Path) -> Result<Self, StagedError> {
-        if !is_one_name(name) {
-            return Err(StagedError::NotAName {
-                told: name.to_owned(),
-            });
-        }
-        let runs = runs_on_disk(worker, false)?;
+    fn take_beside(user: &str, name: &str, worker: &Path) -> Result<Self, StagedError> {
+        let runs = runs_of(user, name, worker, false)?;
         let dir = runs.join(name);
         // Under the stage's lock, so no run that begins and no start that
         // lets go removes the directory between its opening and its lock.
@@ -399,15 +415,40 @@ impl Staged {
         }
     }
 
-    /// Remove each directory of this stage that nobody holds: a killed
-    /// run gives nothing back, and neither does a start that was ended
-    /// before its worker began. A directory whose run is in flight is
-    /// left, and so is one a start still holds. It cannot fail this run,
-    /// so it logs what goes wrong.
+    /// Remove each directory of the stage that nobody holds, in every
+    /// user's part of it that this worker can read: a killed run gives
+    /// nothing back, and neither does a start that was ended before its
+    /// worker began. A directory whose run is in flight is left, and so is
+    /// one a start still holds. It cannot fail this run, so it logs what
+    /// goes wrong.
     pub fn clear_left(&self) {
-        let Some(runs) = self.dir.parent() else {
+        // The run's directory is `<stage>/<user>/runs/<name>`
+        // ([`runs_beside`]).
+        let Some(stage) = self.dir.ancestors().nth(3) else {
             return;
         };
+        let users = match fs::read_dir(stage) {
+            Ok(users) => users,
+            Err(error) => {
+                warn!(%error, stage = %stage.display(), "the stage cannot be listed, so what nobody holds is left");
+                return;
+            }
+        };
+        for user in users.flatten() {
+            let runs = user.path().join(RUNS);
+            // What is no stage of a user's is left as it is: a link is
+            // not followed, and a user who has staged no run has no `runs`.
+            let is_a_directory =
+                |dir: &Path| fs::symlink_metadata(dir).is_ok_and(|found| found.is_dir());
+            if is_a_directory(&user.path()) && is_a_directory(&runs) {
+                self.clear_left_in(&runs);
+            }
+        }
+    }
+
+    /// [`clear_left`](Self::clear_left), in the one user's stage whose
+    /// runs are in `runs`.
+    fn clear_left_in(&self, runs: &Path) {
         let stage = match lock_stage(runs) {
             Ok(stage) => stage,
             Err(error) => {
@@ -479,15 +520,18 @@ fn clear_if_unheld(dir: &Path, _stage: &StageLock) -> io::Result<bool> {
 mod tests {
     use super::*;
 
-    /// A scratch directory with a worker's file in it, and the stage's
-    /// directory of runs beside that.
+    /// The user whose stage the tests of one user stage in.
+    const U: &str = "deploy";
+
+    /// A scratch directory with a worker's file in it, and beside that the
+    /// directory of runs in the stage of [`U`].
     fn machine() -> (tempfile::TempDir, PathBuf, PathBuf) {
         let dir = tempfile::TempDir::new().expect("create the temp dir");
         // The temp dir may itself be reached through a link.
         let root = fs::canonicalize(dir.path()).expect("the temp dir is there");
         let worker = root.join("lusid-apply");
         fs::write(&worker, "").expect("write the worker's file");
-        let runs = root.join("stage").join("runs");
+        let runs = root.join("stage").join(U).join("runs");
         fs::create_dir_all(&runs).expect("make the stage");
         (dir, worker, runs)
     }
@@ -520,8 +564,8 @@ mod tests {
     #[test]
     fn the_way_and_the_worker_name_one_directory_for_a_start() {
         assert_eq!(
-            staged_for(Path::new("/var/lib/lusid/lusid-apply"), "7-1"),
-            Path::new("/var/lib/lusid/stage/runs/7-1")
+            staged_for(Path::new("/var/lib/lusid/lusid-apply"), "deploy", "7-1"),
+            Path::new("/var/lib/lusid/stage/deploy/runs/7-1")
         );
     }
 
@@ -531,7 +575,7 @@ mod tests {
         let (_dir, worker, runs) = machine();
         let dir = staged(&runs, "a");
 
-        let taken = Staged::take_beside("a", &worker).expect("the directory is taken");
+        let taken = Staged::take_beside(U, "a", &worker).expect("the directory is taken");
         assert_eq!(holds(&dir), ["secrets"], "no mark is written");
         assert!(dir.join("secrets").join("api_token.age").exists());
 
@@ -566,8 +610,8 @@ mod tests {
         ];
         for told in not_a_name {
             for refused in [
-                Staged::take_beside(&told, &worker).map(drop),
-                Holder::make_beside(&told, &worker).map(drop),
+                Staged::take_beside(U, &told, &worker).map(drop),
+                Holder::make_beside(U, &told, &worker).map(drop),
             ] {
                 let error = refused.expect_err("the name is refused");
                 assert!(
@@ -576,9 +620,23 @@ mod tests {
                 );
             }
         }
+        // A user's name that is not one part of a path is refused as a
+        // run's is.
+        for user in ["", "..", "deploy/runs", "/"] {
+            for refused in [
+                Staged::take_beside(user, "a", &worker).map(drop),
+                Holder::make_beside(user, "a", &worker).map(drop),
+            ] {
+                let error = refused.expect_err("the user's name is refused");
+                assert!(
+                    matches!(error, StagedError::NotAName { .. }),
+                    "{user:?}: {error:?}"
+                );
+            }
+        }
         // One name each, under which no directory of a run stands.
         for told in ["missing", "link", "a-file"] {
-            let error = Staged::take_beside(told, &worker).expect_err("the name is refused");
+            let error = Staged::take_beside(U, told, &worker).expect_err("the name is refused");
             assert!(
                 matches!(error, StagedError::Take { .. }),
                 "{told:?}: {error:?}"
@@ -595,29 +653,34 @@ mod tests {
     }
 
     #[test]
-    fn a_stage_that_is_a_link_or_whose_runs_is_one_is_no_stage_for_a_worker_or_for_what_holds_a_directory()
+    fn a_stage_that_is_a_link_or_whose_part_for_a_user_or_its_runs_is_one_is_no_stage_for_a_worker_or_for_what_holds_a_directory()
      {
         let scratch = tempfile::TempDir::new().unwrap();
         let root = fs::canonicalize(scratch.path()).unwrap();
         let elsewhere = root.join("elsewhere");
-        fs::create_dir_all(elsewhere.join("runs").join("kept")).unwrap();
-        // A stage that is a link, and a stage whose `runs` is one.
+        let kept = elsewhere.join(U).join("runs").join("kept");
+        fs::create_dir_all(&kept).unwrap();
+        // A stage that is a link, one whose part for the user is a link,
+        // and one whose `runs` is.
         let linked_stage = root.join("linked-stage");
         fs::create_dir(&linked_stage).unwrap();
         std::os::unix::fs::symlink(&elsewhere, linked_stage.join("stage")).unwrap();
+        let linked_user = root.join("linked-user");
+        fs::create_dir_all(linked_user.join("stage")).unwrap();
+        std::os::unix::fs::symlink(elsewhere.join(U), linked_user.join("stage").join(U)).unwrap();
         let linked_runs = root.join("linked-runs");
-        fs::create_dir_all(linked_runs.join("stage")).unwrap();
+        fs::create_dir_all(linked_runs.join("stage").join(U)).unwrap();
         std::os::unix::fs::symlink(
-            elsewhere.join("runs"),
-            linked_runs.join("stage").join("runs"),
+            elsewhere.join(U).join("runs"),
+            linked_runs.join("stage").join(U).join("runs"),
         )
         .unwrap();
 
-        for beside in [linked_stage, linked_runs] {
+        for beside in [linked_stage, linked_user, linked_runs] {
             let worker = beside.join("lusid-apply");
             for refused in [
-                Staged::take_beside("kept", &worker).map(drop),
-                Holder::make_beside("made", &worker).map(drop),
+                Staged::take_beside(U, "kept", &worker).map(drop),
+                Holder::make_beside(U, "made", &worker).map(drop),
             ] {
                 let error = refused.expect_err("the stage is refused");
                 assert!(
@@ -627,7 +690,7 @@ mod tests {
             }
         }
 
-        assert_eq!(holds(&elsewhere.join("runs")), ["kept"]);
+        assert_eq!(holds(kept.parent().unwrap()), ["kept"]);
     }
 
     #[test]
@@ -638,14 +701,17 @@ mod tests {
         let scratch = tempfile::TempDir::new().unwrap();
         let root = fs::canonicalize(scratch.path()).unwrap();
         let worker = root.join("lusid-apply");
-        let runs = root.join("stage").join("runs");
+        let runs = root.join("stage").join(U).join("runs");
 
-        let holder = Holder::make_beside("a", &worker).expect("the directory is made");
+        let holder = Holder::make_beside(U, "a", &worker).expect("the directory is made");
         let made = fs::metadata(runs.join("a")).expect("the directory is there");
         assert!(made.is_dir());
         assert_eq!(made.permissions().mode() & 0o777, 0o700);
+        // The user's part of the stage is that user's alone too.
+        let users = fs::metadata(root.join("stage").join(U)).expect("the user's stage is there");
+        assert_eq!(users.permissions().mode() & 0o777, 0o700);
 
-        let error = Holder::make_beside("a", &worker).expect_err("the name is taken");
+        let error = Holder::make_beside(U, "a", &worker).expect_err("the name is taken");
         assert!(
             matches!(&error, StagedError::Make { source, .. } if source.kind() == io::ErrorKind::AlreadyExists),
             "{error:?}"
@@ -658,13 +724,13 @@ mod tests {
     fn a_start_that_lets_go_before_any_worker_began_removes_its_directory_and_a_worker_started_on_it_after_is_refused()
      {
         let (_dir, worker, runs) = machine();
-        let holder = Holder::make_beside("a", &worker).expect("the directory is made");
+        let holder = Holder::make_beside(U, "a", &worker).expect("the directory is made");
         stage_into(&runs.join("a"));
 
         holder.let_go();
 
         assert_eq!(holds(&runs), Vec::<String>::new());
-        let error = Staged::take_beside("a", &worker).expect_err("no directory is there");
+        let error = Staged::take_beside(U, "a", &worker).expect_err("no directory is there");
         assert!(
             matches!(&error, StagedError::Take { source, .. } if source.kind() == io::ErrorKind::NotFound),
             "{error:?}"
@@ -674,9 +740,9 @@ mod tests {
     #[test]
     fn a_start_that_lets_go_after_the_run_s_worker_took_the_directory_leaves_it_to_the_run() {
         let (_dir, worker, runs) = machine();
-        let holder = Holder::make_beside("a", &worker).expect("the directory is made");
+        let holder = Holder::make_beside(U, "a", &worker).expect("the directory is made");
         stage_into(&runs.join("a"));
-        let taken = Staged::take_beside("a", &worker).expect("the directory is taken");
+        let taken = Staged::take_beside(U, "a", &worker).expect("the directory is taken");
 
         holder.let_go();
 
@@ -687,7 +753,7 @@ mod tests {
         );
         // And it is the run's alone now: a run that begins leaves it.
         let own = staged(&runs, "own");
-        let begun = Staged::take_beside("own", &worker).expect("the directory is taken");
+        let begun = Staged::take_beside(U, "own", &worker).expect("the directory is taken");
         begun.clear_left();
         assert_eq!(holds(&runs), ["a", "own"]);
         taken.give_back();
@@ -700,8 +766,8 @@ mod tests {
     fn a_start_that_lets_go_once_its_run_has_ended_removes_nothing_that_stands_under_the_name_then()
     {
         let (_dir, worker, runs) = machine();
-        let holder = Holder::make_beside("a", &worker).expect("the directory is made");
-        let taken = Staged::take_beside("a", &worker).expect("the directory is taken");
+        let holder = Holder::make_beside(U, "a", &worker).expect("the directory is made");
+        let taken = Staged::take_beside(U, "a", &worker).expect("the directory is taken");
         taken.give_back();
         // Something else stands under the name now.
         let other = staged(&runs, "a");
@@ -717,10 +783,10 @@ mod tests {
         let (_dir, worker, runs) = machine();
         // A killed run's: a worker took it, and holds no lock now.
         let killed = staged(&runs, "killed");
-        drop(Staged::take_beside("killed", &worker).expect("the directory is taken"));
+        drop(Staged::take_beside(U, "killed", &worker).expect("the directory is taken"));
         // One whose start was ended with what held it killed: made, staged
         // into, and held by nobody.
-        drop(Holder::make_beside("ended", &worker).expect("the directory is made"));
+        drop(Holder::make_beside(U, "ended", &worker).expect("the directory is made"));
         stage_into(&runs.join("ended"));
         // What an earlier lusid left, with its mark or with none.
         let marked = staged(&runs, "marked");
@@ -728,16 +794,16 @@ mod tests {
         // A run in flight, which holds its lock, and whose start has let
         // go.
         let in_flight = staged(&runs, "in-flight");
-        let going = Staged::take_beside("in-flight", &worker).expect("the directory is taken");
+        let going = Staged::take_beside(U, "in-flight", &worker).expect("the directory is taken");
         // A start that is still staging: what holds it for the start does.
-        let staging = Holder::make_beside("staging", &worker).expect("the directory is made");
+        let staging = Holder::make_beside(U, "staging", &worker).expect("the directory is made");
         stage_into(&runs.join("staging"));
         // What is no run's directory is left as it is.
         fs::write(runs.join("a-file"), "").unwrap();
         std::os::unix::fs::symlink(&in_flight, runs.join("link")).unwrap();
 
         let own = staged(&runs, "own");
-        let begun = Staged::take_beside("own", &worker).expect("the directory is taken");
+        let begun = Staged::take_beside(U, "own", &worker).expect("the directory is taken");
         begun.clear_left();
 
         assert!(!killed.exists(), "what the killed run left is gone");
@@ -776,5 +842,45 @@ mod tests {
         let error = hold(&dir, opened, &stage).expect_err("the directory is not taken");
         assert_eq!(error.kind(), io::ErrorKind::NotFound, "{error:?}");
         assert_eq!(holds(&dir), ["secrets"], "and what stands there is left");
+    }
+
+    #[test]
+    fn a_run_that_begins_removes_what_nobody_holds_in_every_user_s_stage_and_nothing_a_start_of_another_user_holds_or_that_is_no_stage()
+     {
+        let (scratch, worker, runs) = machine();
+        let root = fs::canonicalize(scratch.path()).unwrap();
+        let others = root.join("stage").join("root").join("runs");
+        fs::create_dir_all(&others).unwrap();
+        // Another user's killed run, and that user's start still staging.
+        let killed = staged(&others, "killed");
+        let staging =
+            Holder::make_beside("root", "staging", &worker).expect("the directory is made");
+        stage_into(&others.join("staging"));
+        // What stands in the stage and is no user's part of it: a file, a
+        // directory with no `runs`, and a link to a directory that has one.
+        let elsewhere = root.join("elsewhere");
+        fs::create_dir_all(elsewhere.join("runs").join("kept")).unwrap();
+        fs::write(root.join("stage").join("a-file"), "").unwrap();
+        fs::create_dir_all(root.join("stage").join("no-runs").join("kept")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, root.join("stage").join("link")).unwrap();
+
+        staged(&runs, "own");
+        let begun = Staged::take_beside(U, "own", &worker).expect("the directory is taken");
+        begun.clear_left();
+
+        assert!(
+            !killed.exists(),
+            "what the other user's killed run left is gone"
+        );
+        assert_eq!(holds(&others), ["staging"]);
+        assert_eq!(holds(&others.join("staging")), ["secrets"]);
+        assert_eq!(holds(&elsewhere.join("runs")), ["kept"]);
+        assert_eq!(holds(&root.join("stage").join("no-runs")), ["kept"]);
+        begun.give_back();
+        staging.let_go();
+        assert_eq!(
+            holds(&root.join("stage")),
+            ["a-file", U, "link", "no-runs", "root"]
+        );
     }
 }

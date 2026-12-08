@@ -67,9 +67,10 @@
 //! A run started with `--staged` was staged a directory of its own, which
 //! it removes at its end, however it ended: a way in that stages for a run
 //! may be gone by then. The directory is one of the stage beside this
-//! worker's own file, and `--staged` takes its one name. A name that is not
-//! one part of a path, or that no directory stands under, exits `2` with
-//! no stream, and removes nothing.
+//! worker's own file, in the part of it that is one user's alone:
+//! `--staged` takes the directory's one name, and `--stage-of` that user's.
+//! A name that is not one part of a path, or that no directory stands
+//! under, exits `2` with no stream, and removes nothing.
 //!
 //! `--hold-staged` runs no plan: it makes such a directory and holds it for
 //! the start that will stage into it, until its stdin ends. Stdout is one
@@ -106,7 +107,9 @@ use lusid_ctx::{Paths, PathsError};
 use lusid_system::System;
 
 /// Every argument that says something of a plan or of a run of one, which
-/// a read of the records takes none of.
+/// a read of the records takes none of. `stage_of` is not here, since what
+/// holds a run's directory takes it and none of these: it names what it
+/// conflicts with itself.
 const OF_A_RUN: [&str; 17] = [
     "root_path",
     "plan_path",
@@ -314,25 +317,35 @@ struct Cli {
     /// removes each directory of the stage that nobody holds: a killed
     /// run's, and one of a start that was ended.
     ///
-    /// NAME is one name, and the directory is `stage/runs/<NAME>` beside
-    /// this worker's own file. A path, a `..` or a name with a `/` in it is
-    /// refused, and so is a name no directory stands under, before
-    /// anything is removed: the worker may run as root, and no path on its
-    /// command line says what it removes.
-    #[arg(long = "staged", value_name = "NAME")]
+    /// NAME is one name, and the directory is `stage/<USER>/runs/<NAME>`
+    /// beside this worker's own file, for the USER of `--stage-of`. A
+    /// path, a `..` or a name with a `/` in it is refused, and so is a name
+    /// no directory stands under, before anything is removed: the worker
+    /// may run as root, and no path on its command line says what it
+    /// removes.
+    #[arg(long = "staged", value_name = "NAME", requires = "stage_of")]
     staged: Option<String>,
 
-    /// Make the directory `stage/runs/<NAME>` beside this worker's own
-    /// file, for the user this is run as alone, and hold it for the start
-    /// that stages a run into it, and run no plan. Refused where the name
-    /// is taken.
+    /// Whose part of the stage the directory of `--staged` or of
+    /// `--hold-staged` is in: the user that staged the run, who reached
+    /// this machine to start it. `stage/<USER>` beside this worker's own
+    /// file is that user's alone, so two users of one machine each stage
+    /// where the other writes nothing. USER is one name, as NAME is.
+    #[arg(long = "stage-of", value_name = "USER", conflicts_with_all = ["list_runs", "show_run", "cancel_run"])]
+    stage_of: Option<String>,
+
+    /// Make the directory `stage/<USER>/runs/<NAME>` beside this worker's
+    /// own file, for the USER of `--stage-of`, who should be who this is
+    /// run as, and for the user this is run as alone. Hold it for the start that stages a run into it,
+    /// and run no plan. Refused where the name is taken.
     ///
     /// Stdout is one line of JSON, `{"held":"<NAME>"}`, once the directory
     /// is made. It is held until this start's stdin ends: whoever started
-    /// this has let go, or has gone. The directory is then removed, with all that was
-    /// staged in it, unless the run's worker has taken it by then, which
-    /// removes it at the run's end. Takes `--log` and no other argument.
-    #[arg(long = "hold-staged", value_name = "NAME", conflicts_with_all = OF_A_RUN, conflicts_with_all = ["list_runs", "show_run", "cancel_run", "answers", "follow", "from"])]
+    /// this has let go, or has gone. The directory is then removed, with
+    /// all that was staged in it, unless the run's worker has taken it by
+    /// then, which removes it at the run's end. Takes `--stage-of` and
+    /// `--log`, and no other argument.
+    #[arg(long = "hold-staged", value_name = "NAME", requires = "stage_of", conflicts_with_all = OF_A_RUN, conflicts_with_all = ["list_runs", "show_run", "cancel_run", "answers", "follow", "from"])]
     hold_staged: Option<String>,
 
     /// List the runs this machine keeps a record of, as the user this is
@@ -518,8 +531,15 @@ async fn start(cli: Cli, paths: Result<Paths, PathsError>) {
         return;
     }
     // What holds a run's directory for its start is no run either.
+    // `--stage-of` is there with either flag that names a directory: the
+    // command line is refused without it.
+    debug_assert!(
+        cli.stage_of.is_some() || (cli.staged.is_none() && cli.hold_staged.is_none()),
+        "a directory was named and no user's stage"
+    );
+    let stage_of = cli.stage_of.as_deref().unwrap_or_default();
     if let Some(name) = cli.hold_staged.as_deref() {
-        let code = hold_staged(name);
+        let code = hold_staged(stage_of, name);
         if code != 0 {
             std::process::exit(code);
         }
@@ -529,7 +549,11 @@ async fn start(cli: Cli, paths: Result<Paths, PathsError>) {
     // begun, and given back on every way out from here. A name that is not
     // a directory of the run's to remove ends the start as a command line
     // that does not read: with no stream.
-    let staged = match cli.staged.as_deref().map(Staged::take) {
+    let staged = match cli
+        .staged
+        .as_deref()
+        .map(|name| Staged::take(stage_of, name))
+    {
         Some(Ok(staged)) => {
             staged.clear_left();
             Some(staged)
@@ -554,15 +578,15 @@ fn parse_system(json: &str) -> Result<System, String> {
     serde_json::from_str(json).map_err(|error| format!("it does not read as a system: {error}"))
 }
 
-/// Make the run's directory `name` and hold it until stdin ends, then let
-/// it go, and return the code the worker exits with: `2` where the
-/// directory could not be made, with nothing on stdout.
+/// Make the run's directory `name` in the stage of `user` and hold it
+/// until stdin ends, then let it go, and return the code the worker exits
+/// with: `2` where the directory could not be made, with nothing on stdout.
 ///
 /// The read of stdin blocks this thread, which runs nothing else. Its end
 /// is how a start says it lets go, and how the machine says the start's
 /// session has closed: a pipe whose last writer has gone reads as ended.
-fn hold_staged(name: &str) -> i32 {
-    let holder = match Holder::make(name) {
+fn hold_staged(user: &str, name: &str) -> i32 {
+    let holder = match Holder::make(user, name) {
         Ok(holder) => holder,
         Err(err) => {
             error!("{err}");

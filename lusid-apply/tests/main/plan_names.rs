@@ -198,7 +198,10 @@ setup: (params, system) =>
 }
 
 /// The directories the remote and the dev way stage a run in.
-const STAGES: [&str; 2] = ["var/lib/lusid/stage/runs/t", "home/debian/stage/runs/t"];
+const STAGES: [&str; 2] = [
+    "var/lib/lusid/stage/deploy/runs/t",
+    "home/debian/stage/debian/runs/t",
+];
 
 /// The secrets a worker in a dev VM or over SSH decrypts are staged beside
 /// the staged project, so its `--secrets-dir` is no directory of the

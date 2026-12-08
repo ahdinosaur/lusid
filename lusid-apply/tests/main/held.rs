@@ -712,6 +712,69 @@ fn a_run_that_begins_removes_what_was_staged_for_a_killed_run_and_nothing_of_a_r
     assert_eq!(holds(&machine.runs()), Vec::<String>::new());
 }
 
+/// Two users of one machine each stage in a part of the stage that is
+/// their own, and the worker reads every part: a run removes what a killed
+/// run left whoever staged it, and nothing a start of the other user still
+/// holds. What stands in the stage and is no user's part of it, a link
+/// that leads outside among it, is not followed.
+#[test]
+fn a_worker_removes_what_was_staged_for_its_run_and_what_a_killed_run_of_either_user_left_and_nothing_outside_the_stage()
+ {
+    let scratch = Scratch::where_a_program_runs();
+    let deploy = Machine::in_dir(scratch.dir.path());
+    let root = deploy.staged_on_by("root");
+    let plan = one_directory_plan(&scratch.target());
+    let stage = scratch.dir.path().join("stage");
+    // A directory outside the stage that is shaped as a user's part of
+    // it, and a link in the stage that leads to it.
+    let elsewhere = scratch.dir.path().join("elsewhere");
+    fs::create_dir_all(elsewhere.join("runs").join("kept")).expect("make a directory outside");
+    std::os::unix::fs::symlink(&elsewhere, stage.join("link")).expect("make the link");
+
+    // A run of each user, killed where it is held once its start has
+    // gone: what was staged for it stays, and nobody holds it.
+    let mut left = Vec::new();
+    for machine in [&deploy, &root] {
+        let holder = machine.hold("killed");
+        let killed = machine.stage("killed", &plan);
+        let dir = scratch.dir.path().join(format!("gate-{}", left.len()));
+        fs::create_dir(&dir).expect("make the gate's directory");
+        let gate = Gate::new(&dir);
+        let mut worker = machine.start("killed", &["--yes"], &[gate.hold_at(BEFORE_THE_CHANGE)]);
+        let held = gate.held(&worker);
+        assert_eq!(holder.let_go(), Some(0));
+        worker.kill().expect("kill the worker");
+        within_budget("the killed worker to end", move || {
+            worker.wait().expect("wait on the worker")
+        });
+        drop(held);
+        assert_eq!(holds(&killed), ["project", "secrets"]);
+        left.push(killed);
+    }
+    // A start of the other user that is still staging.
+    let staging = root.hold("staging");
+    let still_staged = root.stage("staging", &plan);
+
+    // A run of the first user begins, and goes to its end.
+    let holder = deploy.hold("run");
+    let own = deploy.stage("run", &plan);
+    let run = deploy.run("run", &["--yes"]);
+    assert_eq!(run.code, Some(0), "{run}");
+
+    assert!(!own.exists(), "the run gave its own back");
+    for killed in &left {
+        assert!(!killed.exists(), "{killed:?} is gone");
+    }
+    assert_eq!(holds(&still_staged), ["project", "secrets"]);
+    assert_eq!(holds(&root.runs()), ["staging"]);
+    assert_eq!(holds(&deploy.runs()), Vec::<String>::new());
+    assert_eq!(holds(&elsewhere.join("runs")), ["kept"]);
+    assert_eq!(holds(&stage), ["deploy", "link", "root"]);
+    assert_eq!(holder.let_go(), Some(0));
+    assert_eq!(staging.let_go(), Some(0));
+    assert_eq!(holds(&root.runs()), Vec::<String>::new());
+}
+
 /// The start holds the directory until the run's worker has it, and lets
 /// go after: as `lusid` leaves a run, or its session closes under it.
 #[test]

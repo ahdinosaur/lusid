@@ -96,7 +96,8 @@ fn a_worker_told_a_name_that_is_not_one_part_of_a_path_refuses_with_no_stream_an
     fs::write(elsewhere.join("kept"), "kept").expect("write a file there");
     std::os::unix::fs::symlink(&elsewhere, machine.runs().join("link")).expect("make the link");
 
-    const NOT_A_NAME: &str = "is not the one name of a run's directory in the stage";
+    const NOT_A_NAME: &str =
+        "is not the one name of a user's stage beside this worker, or of a run's directory in it";
     const NOT_TAKEN: &str = "cannot be taken";
     let refused = [
         // A path, the run's own among them.
@@ -232,14 +233,45 @@ fn what_holds_a_directory_for_a_start_refuses_a_name_that_is_taken_or_is_not_one
     assert_eq!(holds(&machine.runs()), Vec::<String>::new());
 }
 
+/// Each flag that names a directory needs the user whose stage it is in:
+/// the worker never looks for a run's directory in a stage it was not told.
+#[test]
+fn a_worker_and_what_holds_a_directory_told_a_name_and_no_user_s_stage_are_refused_with_exit_2_and_nothing_made_or_removed()
+ {
+    let scratch = Scratch::where_a_program_runs();
+    let machine = Machine::in_dir(scratch.dir.path());
+    let staged = machine.stage("run", "no plan at all");
+    let plan = staged.join("project").join("plan.lusid");
+    let plan = plan.to_string_lossy();
+    let root = staged.join("project");
+    let root = root.to_string_lossy();
+
+    for args in [
+        vec!["--root", &root, "--plan", &plan, "--yes", "--staged", "run"],
+        vec!["--hold-staged", "held"],
+    ] {
+        let (code, stdout, stderr) = crate::harness::read_with(scratch.dir.path(), &args);
+
+        assert_eq!(code, Some(2), "{args:?}: {stderr}");
+        assert_eq!(stdout, "", "{args:?}");
+        assert!(stderr.contains("--stage-of"), "{args:?}: {stderr}");
+    }
+
+    assert!(!records_dir(scratch.dir.path()).exists(), "no run began");
+    assert_eq!(holds(&machine.runs()), ["run"]);
+    assert_eq!(holds(&staged), ["project", "secrets"]);
+}
+
 #[test]
 fn a_read_of_the_records_is_told_of_nothing_staged() {
     let scratch = Scratch::where_a_program_runs();
     let machine = Machine::in_dir(scratch.dir.path());
     let staged = machine.stage("run", "no plan at all");
 
-    let (code, _, stderr) =
-        crate::harness::read_with(scratch.dir.path(), &["--list-runs", "--staged", "run"]);
+    let (code, _, stderr) = crate::harness::read_with(
+        scratch.dir.path(),
+        &["--list-runs", "--stage-of", "deploy", "--staged", "run"],
+    );
 
     assert_eq!(code, Some(2), "{stderr}");
     assert!(staged.exists(), "{stderr}");
