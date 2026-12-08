@@ -770,10 +770,12 @@ fn a_lusid_that_a_signal_ends_ends_its_run_in_a_root_and_takes_out_what_it_made_
         let project = ScratchProject::new();
         // An operation that says it has started, and then leaves a process
         // that no signal of a terminal ends, with a FIFO open to write: the
-        // FIFO reads to its end once the run's process space is gone.
+        // FIFO reads to its end once the run's process space is gone. The
+        // process opens the FIFO only once it ignores those signals, so the
+        // open the test waits on below says no signal the test sends can end it.
         project.write_plan(&observing_plan().replace(
             "(sleep 100000 > /dev/null 2>&1 &)",
-            "echo started > /started && (trap '' HUP INT; exec sleep 100000) > /ended",
+            "echo started > /started && (trap '' HUP INT; exec sleep 100000 > /ended)",
         ));
         let before = root.listing();
         let args = ["--no-tui", "apply", MACHINE, "--root", &root.arg(), "-y"];
