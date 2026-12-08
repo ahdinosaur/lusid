@@ -1,5 +1,5 @@
 use base64ct::LineEnding;
-use lusid_fs::{self as fs, FsError};
+use lusid_fs::{self as fs, FsError, Owner};
 use russh::keys::key::safe_rng;
 use russh::keys::ssh_key::private::Ed25519Keypair;
 use russh::keys::{PrivateKey, PublicKey};
@@ -38,6 +38,9 @@ pub struct SshKeypair {
 const PRIVATE_KEY_FILE: &str = "id_ed25519";
 const PUBLIC_KEY_FILE: &str = "id_ed25519.pub";
 
+/// The mode of the private key's file, whatever the umask.
+const PRIVATE_KEY_MODE: u32 = 0o600;
+
 impl SshKeypair {
     /// Load an existing keypair if present, otherwise create and save a new one.
     #[tracing::instrument(skip_all)]
@@ -67,6 +70,12 @@ impl SshKeypair {
     }
 
     /// Save the keypair as OpenSSH files.
+    ///
+    /// The private key's file is its owner's alone from its first byte: it
+    /// is made with mode `0600` under another name and then renamed to
+    /// its own, so the key is never in a file the umask left open, nor in
+    /// one that was at the path before. The directory may be one another
+    /// user of the machine can enter.
     #[tracing::instrument(skip_all)]
     pub async fn save(&self, directory: &Path) -> Result<(), SshKeypairError> {
         fs::setup_directory_access(directory).await?;
@@ -78,9 +87,13 @@ impl SshKeypair {
         let private_key_string = self.private_key.to_openssh(LineEnding::default())?;
 
         fs::write_file(&public_key_path, public_key_string.as_bytes()).await?;
-        fs::write_file(&private_key_path, private_key_string.as_bytes()).await?;
-
-        fs::change_mode(&private_key_path, 0o600).await?;
+        fs::write_file_atomic_at_mode(
+            &private_key_path,
+            private_key_string.as_bytes(),
+            PRIVATE_KEY_MODE,
+            Owner::default(),
+        )
+        .await?;
 
         debug!(
             public_key = %public_key_path.display(),
@@ -198,6 +211,44 @@ mod tests {
         // must say no so callers don't surface a misleading "decrypt with
         // ssh-keygen -p" hint.
         assert!(!err.is_encrypted());
+    }
+
+    /// `save` gives the key a file of its own: the file that was at the
+    /// path, which may be open or linked elsewhere at any mode, is not
+    /// written into, as its second name shows. The key's file ends for its
+    /// owner alone under a umask that cuts nothing from a new file's mode.
+    /// That it is so from its first byte is not seen from here:
+    /// `write_file_atomic_at_mode` in `lusid-fs` makes it so.
+    #[tokio::test]
+    async fn save_leaves_the_private_key_s_file_for_its_owner_alone_under_a_umask_of_000_and_writes_into_no_file_that_was_there()
+     {
+        use nix::sys::stat::{Mode, umask};
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let private_key_path = dir.path().join(PRIVATE_KEY_FILE);
+        let other_name = dir.path().join("other-name");
+        std::fs::write(&private_key_path, b"was there").unwrap();
+        std::fs::set_permissions(&private_key_path, std::fs::Permissions::from_mode(0o644))
+            .unwrap();
+        std::fs::hard_link(&private_key_path, &other_name).unwrap();
+
+        let before = umask(Mode::empty());
+        let saved = SshKeypair::create().unwrap().save(dir.path()).await;
+        umask(before);
+        saved.unwrap();
+
+        let mode = std::fs::metadata(&private_key_path)
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o7777, 0o600);
+        load_private_key(&private_key_path).await.unwrap();
+        // No `assert_eq!`: a failure would print the key's bytes.
+        assert!(
+            std::fs::read(&other_name).unwrap() == b"was there",
+            "the key was written into the file that was at its path"
+        );
     }
 
     #[test]

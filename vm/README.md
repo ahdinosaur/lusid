@@ -49,6 +49,14 @@ A VM's login is the user a session is opened as. The caller picks it with `VmOpt
 - **[`Vm::run`] refuses a VM kept with another login** than the one it is handed, by the name, the home or the primary group, before it starts or reaches the VM (`OtherLogin`). The refusal names the VM, both logins, the `kill` that ends its QEMU where it runs, and the directory to remove. It never remakes a VM unasked, since the disk goes with it.
 - **A home that is in the image already is left whose it was.** `useradd` makes a home that is not there, with its parents, and does not take over one that is.
 
+## Another user of the machine
+
+An instance's directory is under the data directory, which may be one another user of the machine can enter: lusid sets no mode on it or on a directory above it. This section holds for a user who can enter the directory and cannot write in it, as under a umask that leaves a new directory to its owner to write. Two things are kept from that user, and the last line says what is not.
+
+- **The private key.** Its file is its owner's alone from its first byte (`SshKeypair::save` in `lusid-ssh`).
+- **The VM's SSH port.** A session into a VM is held to no host key, so whoever listens on `127.0.0.1:<ssh_port>` is taken for the VM, and is handed what a run stages. QEMU listens there from before it detaches until it ends, and nobody else can listen there meanwhile. Where another process holds the port first, QEMU ends before it detaches, with `Could not set up host forwarding rule`, and the start fails with those words before anything connects. Seen with Debian's `qemu-system-x86` 1:10.0.13+ds-0+deb13u1 on Linux 6.12, for a holder on `127.0.0.1` and on every address.
+- **What is not held.** A QEMU that ends by itself between its start and the connect leaves the port to whoever takes it next. Another user cannot signal it; a machine that runs out of memory may end it.
+
 ## What a start reads of an instance
 
 - **A VM exists** where its `state.json` does and holds bytes. A directory

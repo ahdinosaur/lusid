@@ -10,11 +10,14 @@ Built on [`russh`]. The public surface is [`Ssh`]:
 - `Ssh::terminal` - forward the current TTY (with `SIGWINCH` for window resize) to a remote interactive shell.
 - `Ssh::disconnect` - clean channel teardown.
 
-[`SshKeypair`] manages a local ed25519 keypair (`id_ed25519[.pub]`) - load from disk or generate and save.
+[`SshKeypair`] manages a local ed25519 keypair (`id_ed25519[.pub]`) - load from disk or generate and save. The private key's file is made with mode `0600` under another name and then renamed to its own, so the key is never in a file the umask left open to another user, nor in one that was at the path before.
 
 ## Host key verification
 
-`NoCheckHandler` skips host key verification. This is intentional for the current use case: lusid connects only to VMs it has just booted. Revisit if SSHing into arbitrary remote machines becomes a use case.
+Each connection says how the server's host key is held, by `HostKeyVerification` on `SshConnectOptions`:
+
+- `Tofu` holds the server to an OpenSSH `known_hosts` file: a host that is not in it is added at the first connection, and one whose key differs from its line is refused. For a remote machine.
+- `Disabled` holds the server to nothing, so the caller must know by other means who listens at the address. `lusid` uses it for a dev VM alone, whose port `lusid-vm` answers for (its README, "Another user of the machine").
 
 ## References
 

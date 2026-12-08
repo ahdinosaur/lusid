@@ -12,9 +12,9 @@
 //! Host-key verification is configured per-connection via
 //! [`HostKeyVerification`] on [`SshConnectOptions`]: real remote machines use
 //! [`HostKeyVerification::Tofu`] against a `known_hosts` file (standard
-//! OpenSSH trust-on-first-use), while ephemeral targets (dev VMs the caller
-//! has just booted with a fresh keypair) opt into
-//! [`HostKeyVerification::Disabled`].
+//! OpenSSH trust-on-first-use), while a target whose address the caller
+//! answers for by other means (a dev VM's forwarded port on this machine)
+//! opts into [`HostKeyVerification::Disabled`].
 
 mod command;
 mod connect;

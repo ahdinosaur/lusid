@@ -22,8 +22,8 @@ where
     pub retry: SshConnectRetry,
     /// Strategy for verifying the server's host key. Pick
     /// [`HostKeyVerification::Tofu`] for real remote machines and
-    /// [`HostKeyVerification::Disabled`] only for ephemeral local targets
-    /// (e.g. dev VMs the caller has just booted).
+    /// [`HostKeyVerification::Disabled`] only for a local target whose
+    /// address the caller answers for (e.g. a dev VM's forwarded port).
     pub host_key_verification: HostKeyVerification,
 }
 

@@ -3171,7 +3171,10 @@ pub(crate) async fn boot_dev(config: &Config, machine_id: &str) -> Result<DevVm<
         username: vm.user.clone(),
         timeout: DEV_VM_SSH_TIMEOUT,
         retry: SshConnectRetry::Booting,
-        // Dev VM: ephemeral host key regenerated each boot, no point pinning.
+        // The server on this port is held to no host key. `Vm::run` gave
+        // the port: its QEMU holds it for as long as it runs, and one that
+        // cannot take it fails the boot (`lusid-vm`'s README, "Another
+        // user of the machine").
         host_key_verification: HostKeyVerification::Disabled,
     })
     .await?;
@@ -3540,7 +3543,10 @@ async fn ssh_dev(config: Config, machine_id: String) -> Result<(), AppError> {
         username: vm.user.clone(),
         timeout: DEV_VM_SSH_TIMEOUT,
         retry: SshConnectRetry::Booting,
-        // Dev VM: ephemeral host key regenerated each boot, no point pinning.
+        // The server on this port is held to no host key. `Vm::run` gave
+        // the port: its QEMU holds it for as long as it runs, and one that
+        // cannot take it fails the boot (`lusid-vm`'s README, "Another
+        // user of the machine").
         host_key_verification: HostKeyVerification::Disabled,
     })
     .await?;

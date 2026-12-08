@@ -33,10 +33,10 @@ use crate::stream::ReadStream;
 pub enum HostKeyVerification {
     /// Skip verification entirely.
     ///
-    /// Only safe for ephemeral targets whose host key is locally generated
-    /// and not reused - e.g. a dev VM we just booted with a fresh keypair,
-    /// or a CI sandbox. **Never** use against real remote infrastructure;
-    /// the connection becomes trivially MITM-able.
+    /// Only safe where the caller knows by other means who listens at the
+    /// address - e.g. a dev VM's forwarded port on this machine, which its
+    /// QEMU holds for as long as it runs. **Never** use against real
+    /// remote infrastructure; the connection becomes trivially MITM-able.
     Disabled,
     /// Trust-on-first-use against an OpenSSH-format `known_hosts` file.
     ///
