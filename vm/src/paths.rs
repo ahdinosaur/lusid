@@ -1,4 +1,3 @@
-use std::env;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
@@ -84,14 +83,10 @@ pub struct ExecutablePaths {
 }
 
 impl ExecutablePaths {
-    pub fn new(arch: Arch) -> Result<ExecutablePaths, ExecutablePathsError> {
-        Self::on(arch, env::var_os("PATH"))
-    }
-
     /// Find each program in `path`, a list as `PATH` holds one, and never
     /// in the current directory. A test hands its own, since `PATH` is the
     /// whole process's.
-    fn on(arch: Arch, path: Option<OsString>) -> Result<ExecutablePaths, ExecutablePathsError> {
+    pub fn on(arch: Arch, path: Option<OsString>) -> Result<ExecutablePaths, ExecutablePathsError> {
         let find = |program: &'static str| {
             which_in_global(program, path.as_ref())
                 .and_then(|mut found| found.next().ok_or(which::Error::CannotFindBinaryPath))

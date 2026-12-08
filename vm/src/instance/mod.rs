@@ -18,6 +18,8 @@ use nix::{
     unistd::Pid,
 };
 use serde::{Deserialize, Serialize};
+use std::env;
+use std::ffi::OsString;
 use std::io::ErrorKind;
 use std::num::ParseIntError;
 use std::time::Duration;
@@ -287,6 +289,17 @@ impl Vm {
     /// A VM that is there with another login than `options.login` asks for
     /// is refused ([`OtherLogin`]) before it is started or reached.
     pub async fn run(ctx: &mut BaseContext, options: VmOptions<'_>) -> Result<Vm, VmError> {
+        Self::run_on(ctx, options, env::var_os("PATH")).await
+    }
+
+    /// [`run`](Self::run), with the VM's programs found in `path`, a list
+    /// as `PATH` holds one. A test hands its own, since `PATH` is the whole
+    /// process's.
+    async fn run_on(
+        ctx: &mut BaseContext,
+        options: VmOptions<'_>,
+        path: Option<OsString>,
+    ) -> Result<Vm, VmError> {
         let VmOptions {
             instance_id,
             machine,
@@ -300,7 +313,7 @@ impl Vm {
         let kept = Vm::load_or_clear(&paths.instance_dir(instance_id)).await?;
         // A kept VM is started as it was made, whatever its entry says now.
         let arch = kept.as_ref().map_or(machine.arch, |vm| vm.arch);
-        let mut ctx = Context::create(ctx, arch)?;
+        let mut ctx = Context::create(ctx, arch, path)?;
 
         let instance = match kept {
             Some(instance) => {
@@ -576,6 +589,7 @@ mod tests {
     use tokio::net::UnixSocket;
 
     use super::*;
+    use crate::qemu::QemuError;
 
     /// The test's budget for a wait, so that a wait that hangs fails as a
     /// hang.
@@ -900,6 +914,126 @@ mod tests {
             .await
             .expect("the wait ended")
             .expect_err("QEMU is gone");
+
+        assert!(
+            matches!(&error, VmError::QemuEnded { id } if id == "machine"),
+            "not the end of the VM's QEMU: {error:?}"
+        );
+    }
+
+    /// A base context whose directories are all under `scratch`.
+    fn context_in(scratch: &Path) -> BaseContext {
+        let paths = lusid_ctx::Paths::new(
+            scratch.join("data"),
+            scratch.join("cache"),
+            scratch.join("runtime"),
+            scratch.join("state"),
+        );
+        BaseContext::with_paths(scratch, paths)
+    }
+
+    /// The entry of a Debian 13 x86-64 machine, whose image `images.toml`
+    /// holds.
+    fn entry() -> Machine {
+        toml::from_str(
+            r#"
+hostname = "machine"
+arch = "x86-64"
+os = { type = "linux", linux = "debian", debian = 13 }
+"#,
+        )
+        .expect("the test's entry is one")
+    }
+
+    /// A `PATH` of one directory under `scratch`, in which the shell
+    /// script `qemu` stands in for the QEMU of an x86-64 VM, and an empty
+    /// one for each other program a VM needs.
+    fn path_whose_qemu_is(scratch: &Path, qemu: &str) -> OsString {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = scratch.join("bin");
+        std::fs::create_dir(&dir).expect("the directory of the stand-ins");
+        for (program, script) in [
+            ("qemu-system-x86_64", qemu),
+            ("qemu-img", ""),
+            ("mkisofs", ""),
+        ] {
+            let file = dir.join(program);
+            std::fs::write(&file, format!("#!/bin/sh\n{script}\n")).expect("write a stand-in");
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755))
+                .expect("make the stand-in executable");
+        }
+        dir.into_os_string()
+    }
+
+    /// A scratch family of lusid's directories that holds the VM `machine`,
+    /// made already and not running, and the `PATH` on which `qemu` stands
+    /// in for its QEMU. Nothing listens on the VM's SSH port.
+    async fn a_made_vm_whose_qemu_is(qemu: &str) -> (tempfile::TempDir, BaseContext, OsString) {
+        let scratch = tempfile::tempdir().expect("a scratch directory");
+        let ctx = context_in(scratch.path());
+        let dir = Paths::new(ctx.paths().clone()).instance_dir("machine");
+        std::fs::create_dir_all(&dir).expect("the instance directory");
+        let mut vm = vm_in(&dir);
+        vm.ssh_port = crate::utils::get_free_tcp_port().expect("a free port");
+        vm.save().await.expect("save the state");
+        let path = path_whose_qemu_is(scratch.path(), qemu);
+        (scratch, ctx, path)
+    }
+
+    /// Run the VM `machine`, with its programs found in `path`.
+    async fn boot(ctx: &mut BaseContext, path: &OsString) -> Result<Vm, VmError> {
+        let machine = entry();
+        let options = VmOptions {
+            instance_id: "machine",
+            machine: &machine,
+            ports: Vec::new(),
+            login: None,
+        };
+
+        tokio::time::timeout(BUDGET, Vm::run_on(ctx, options, Some(path.clone())))
+            .await
+            .expect("the boot ended")
+    }
+
+    /// The stand-in writes what Debian's `qemu-system-x86` 10.0.13 was seen
+    /// to write, told to use KVM with a `/dev/kvm` that is no KVM device,
+    /// before it ended with the status 1.
+    #[tokio::test]
+    async fn a_boot_whose_qemu_exits_with_an_error_ends_as_failed_with_what_qemu_printed() {
+        let (_scratch, mut ctx, path) = a_made_vm_whose_qemu_is(
+            "echo 'qemu-system-x86_64: -accel kvm: failed to initialize kvm: Inappropriate ioctl for device' >&2; exit 1",
+        )
+        .await;
+
+        let error = boot(&mut ctx, &path)
+            .await
+            .expect_err("QEMU ended with an error");
+
+        let VmError::Start(VmStartError::Qemu(QemuError::Ended { status, stderr })) = &error else {
+            panic!("not an end of QEMU as it started: {error:?}");
+        };
+        assert_eq!(status.code(), Some(1));
+        assert_eq!(
+            stderr,
+            "qemu-system-x86_64: -accel kvm: failed to initialize kvm: Inappropriate ioctl for device"
+        );
+        assert!(
+            error
+                .to_string()
+                .ends_with("failed to initialize kvm: Inappropriate ioctl for device"),
+            "the failure ends with QEMU's words: {error}"
+        );
+    }
+
+    /// A QEMU that detached and is gone at once: the process that was
+    /// started ends with success, and nothing answers on the QMP socket.
+    #[tokio::test]
+    async fn a_boot_whose_qemu_is_gone_once_it_has_detached_ends_as_failed_and_does_not_wait_on_its_ssh_port()
+     {
+        let (_scratch, mut ctx, path) = a_made_vm_whose_qemu_is("exit 0").await;
+
+        let error = boot(&mut ctx, &path).await.expect_err("QEMU is gone");
 
         assert!(
             matches!(&error, VmError::QemuEnded { id } if id == "machine"),

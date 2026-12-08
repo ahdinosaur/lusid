@@ -1,3 +1,5 @@
+use std::ffi::OsString;
+
 use thiserror::Error;
 
 use lusid_ctx::{Context as BaseContext, ContextError as BaseContextError};
@@ -27,11 +29,16 @@ pub struct Context {
 }
 
 impl Context {
-    /// The context of a VM of `arch`.
-    pub fn create(base: &mut BaseContext, arch: Arch) -> Result<Self, ContextError> {
+    /// The context of a VM of `arch`, whose programs are found in `path`,
+    /// a list as `PATH` holds one.
+    pub fn create(
+        base: &mut BaseContext,
+        arch: Arch,
+        path: Option<OsString>,
+    ) -> Result<Self, ContextError> {
         let http_client = base.http_client().clone();
         let paths = Paths::new(base.paths().clone());
-        let executables = ExecutablePaths::new(arch)?;
+        let executables = ExecutablePaths::on(arch, path)?;
         Ok(Self {
             http_client,
             paths,

@@ -267,7 +267,7 @@ The worker in the VM is who the entry's own way would have it be, so that what p
 - An item with no `sudo` that writes where only root can passes in such a rehearsal as it passes over SSH.
 - A VM that an earlier lusid ran such an entry in keeps those runs' records in the home of its login, where `runs <machine> --dev` no longer reads. Nothing removes them, and a person may.
 - **What it needs on this machine** is in [the installation guide](../installation.md#for-dev-vms-local-qemu): the QEMU of the machine's `arch`, `qemu-img` and `mkisofs`. One that is not on the `PATH` is refused by its name, before a VM is made, and lusid exits `1`.
-- **A QEMU that ends before the VM is up** ends the run, and lusid exits `1`. One that ends as it starts, before it detaches, gives what it wrote: a VM with [`graphics`](./lusid-toml.md#vm) on, its default, opens a window, so with no display QEMU ends at once with `gtk initialization failed`, and an entry for a session with no display sets `vm = { graphics = false }`. One that ends later, before the VM answers on SSH, has written its words to `/dev/null` by then: the error says that it ended, and that lusid's log under `--log debug` holds the command QEMU was started with.
+- **A QEMU that ends before the VM is up** ends the run, and lusid exits `1`. One that ends as it starts, before it detaches, gives what it wrote: a VM with [`graphics`](./lusid-toml.md#vm) on, its default, opens a window, so with no display QEMU ends at once with `gtk initialization failed`, and an entry for a session with no display sets `vm = { graphics = false }`. A VM is started with KVM, so a QEMU that cannot use `/dev/kvm` ends so too, with `failed to initialize kvm` and why. One that ends later, before the VM answers on SSH, has written its words to `/dev/null` by then: the error says that it ended, and that lusid's log under `--log debug` holds the command QEMU was started with.
 
 A change set is of the machine its preview probed. Hand `apply --dev` the stream of a `preview --dev`, and `apply` that of a `preview`.
 
@@ -1368,7 +1368,7 @@ Each of these is a tool error, and no run starts. Every tool error the tool make
 - a machine `lusid.toml` does not hold, and a text that is no name of a selection, each before any VM is booted
 - a plan whose `..` follows a symlink, with [the error a check gives](#check), and a secrets directory whose `..` follows one, each before any VM is booted. A mistake a check finds for another cause stops no rehearsal: the run in the VM says it, as a run at a terminal does
 - a plan that could not be read for what the run stages, for a fault of lusid's and no mistake of the plan, before any VM is booted
-- a boot that failed
+- a boot that failed, with the boot's error. [`--dev`](#--dev) has two such errors: a program a VM needs is not on the `PATH`, and QEMU ended before the VM was up. The next call boots anew
 - a run that ended before it said its name, as beside an apply in flight in the VM, or over a session into the VM that is gone since its boot
 
 Arguments that do not read are refused before the tool runs, with a tool error in the words of the protocol's library.

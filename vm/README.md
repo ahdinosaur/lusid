@@ -28,7 +28,8 @@ reachable over SSH at `127.0.0.1:<ssh_port>`. Behind that single call:
    "just work" on the next boot. The start waits for QEMU to detach. A QEMU
    that ends first, as one with `graphics` on that finds no display, ends
    the start with an error that holds what it wrote to its stderr, as
-   `gtk initialization failed`.
+   `gtk initialization failed`. So does one that cannot use `/dev/kvm`,
+   KVM being on, with `failed to initialize kvm`.
 5. **Wait** - poll `127.0.0.1:<ssh_port>` until SSH accepts TCP, for as long
    as QEMU answers on its QMP socket. A QEMU that ends once it has detached
    ends the wait with an error, with none of its words: a QEMU that has
