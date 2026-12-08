@@ -79,7 +79,7 @@ fn strings(value: &Value) -> Vec<&str> {
 }
 
 /// Every value held under the field `name` in `value`, at any depth.
-fn fields_named<'a>(value: &'a Value, name: &str) -> Vec<&'a Value> {
+pub(crate) fn fields_named<'a>(value: &'a Value, name: &str) -> Vec<&'a Value> {
     match value {
         Value::Array(items) => items
             .iter()

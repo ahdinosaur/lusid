@@ -14,8 +14,9 @@
 //! Two changes are the same where they are written the same on the wire
 //! ([`written_alike`]), which is what a change set's digest is computed over. So an approved
 //! change is one the person who approved it could have read, to the last
-//! field: a file's bytes before and after among them, a secret's by their
-//! length and hash.
+//! field: a file's bytes before and after among them. A secret's bytes are
+//! there by their length alone, so a secret that changed to another of its
+//! length since the preview is the same change.
 
 use std::collections::{BTreeMap, BTreeSet};
 

@@ -340,6 +340,28 @@ mod tests {
         );
     }
 
+    /// A stream of version 34 holds a secret file's content as its length
+    /// and the SHA-256 of its bytes, which checks a guess at a short
+    /// secret. A reader of this version takes no line of one, so nothing
+    /// it shows or returns of a record holds such a digest.
+    #[test]
+    fn a_stream_that_holds_the_digest_of_a_secret_file_s_content_is_refused_by_its_version() {
+        const BEFORE: u32 = 34;
+        const { assert!(STREAM_VERSION > BEFORE) };
+
+        let error = StreamReader::new()
+            .read(version_line(BEFORE).as_bytes())
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                StreamError::UnknownVersion { read, known }
+                    if read == BEFORE && known == STREAM_VERSION
+            ),
+            "{error:?}"
+        );
+    }
+
     /// Version 27 holds nothing of what a run leaves on a machine that is
     /// not booted: the two events, the `left_offline` of a change set's
     /// answer and of its handler, and a unit's state with no `active`. A

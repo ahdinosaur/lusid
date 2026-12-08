@@ -1804,7 +1804,7 @@ fn neither_the_plan_tree_nor_the_preview_tool_writes_a_secret_s_plaintext_in_a_r
             .find(|entry| entry["key"] == key.as_str())
             .unwrap_or_else(|| panic!("the entry of {key}: {server}"));
         let change = entry["change"].as_str().expect("a change is text");
-        let placeholder = format!("+ <redacted: {} bytes, sha256:", secret.len());
+        let placeholder = format!("+ <redacted: {} bytes>", secret.len());
         assert!(change.contains(&placeholder), "{change:?}: {server}");
     }
 }

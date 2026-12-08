@@ -410,10 +410,7 @@ fn redacted_diff_placeholder(
 
 fn content_placeholder(c: &Content) -> String {
     match c {
-        Content::Redacted { len, sha256 } => {
-            let prefix = sha256.get(..16).unwrap_or(sha256.as_str());
-            format!("<redacted: {len} bytes, sha256:{prefix}>")
-        }
+        Content::Redacted { len } => format!("<redacted: {len} bytes>"),
         Content::Bytes(b) => format!("<{} bytes>", b.len()),
     }
 }
@@ -613,6 +610,25 @@ mod tests {
         let s = render_file_change(&change, DiffOptions::default()).to_plain_string();
         assert!(!s.contains(plaintext), "plaintext leaked: {s}");
         assert!(s.contains("<redacted:"), "no redacted placeholder: {s}");
+    }
+
+    /// The placeholder is the length and nothing else, so a secret that
+    /// changes to another of its length reads the same on both sides.
+    #[test]
+    fn a_secret_s_placeholder_holds_its_length_and_no_digest() {
+        let change = FileChange::Write {
+            mode: None,
+            owner: Default::default(),
+            path: FilePath::new("/etc/secret"),
+            source: FileSource::Secret("pin".into()),
+            before: Some(Content::redacted(b"pin9310")),
+            after: Content::redacted(b"pin4827"),
+            sudo: false,
+        };
+        let s = render_file_change(&change, DiffOptions::default()).to_plain_string();
+        assert!(s.contains("- <redacted: 7 bytes>\n"), "{s}");
+        assert!(s.contains("+ <redacted: 7 bytes>"), "{s}");
+        assert!(!s.contains("sha256"), "{s}");
     }
 
     #[test]

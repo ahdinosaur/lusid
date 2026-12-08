@@ -127,7 +127,10 @@ pub use unapproved::{Difference, Unapproved};
 /// A new field of a change or of a handler's operation raises it too: a
 /// reader that skips the field works out another digest for the change set
 /// than the one it states, and refuses it.
-pub const STREAM_VERSION: u32 = 34;
+///
+/// The version says what a record holds of a secret file's content too:
+/// from 35 on, its length and nothing worked out from its bytes.
+pub const STREAM_VERSION: u32 = 35;
 
 /// One line of the stream: an event, its place in the run's stream, and
 /// when it was written.

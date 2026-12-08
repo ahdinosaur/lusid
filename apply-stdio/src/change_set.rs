@@ -1118,8 +1118,8 @@ mod tests {
         assert!(ChangeSetDiff::between(&first, &second).is_empty());
     }
 
-    /// A secret's content is a hash and a length in a change, and the
-    /// change set holds the change as it is.
+    /// A secret's content is its length in a change, and the change set
+    /// holds the change as it is.
     #[test]
     fn a_secret_s_content_stays_redacted_in_a_change_set() {
         let change = write("/etc/key", Content::redacted(b"hunter2 is the plaintext"));
@@ -1131,6 +1131,6 @@ mod tests {
         assert!(!wire.contains("hunter2"), "{wire}");
         let wire: Value = serde_json::from_str(&wire).expect("the wire is JSON");
         let after = &wire["answers"][0]["answer"]["Change"]["change"]["File"]["Write"]["after"];
-        assert_eq!(after["Redacted"]["len"], 24, "{after}");
+        assert_eq!(after, &serde_json::json!({ "Redacted": { "len": 24 } }));
     }
 }

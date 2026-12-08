@@ -15,7 +15,6 @@ use lusid_params::{DeclaredParams, Kind, Param, ParseError, Shape, SourceName, S
 use rimu::{Span, Spanned};
 use secrecy::ExposeSecret;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::probe::{self, ProbeError};
@@ -25,18 +24,26 @@ use crate::{AtomKey, ChangeKind, Offline, ResourceChangeTrait, ResourceType};
 ///
 /// Carrying the bytes lets downstream renderers (the TUI detail pane in
 /// particular) show unified diffs of the change. For sources flagged as
-/// secret, we ship `Redacted { len, sha256 }` instead so the plaintext never
-/// hits operator scrollback. The hash still answers "did this secret
-/// change?" without revealing the content.
+/// secret, we ship `Redacted { len }` instead so the plaintext never hits
+/// operator scrollback.
+///
+/// A redacted content holds its length and nothing worked out from its
+/// bytes: no digest, salted or keyed or cut short. Whoever reads a state
+/// or a change could hash each guess at a short secret and compare, and a
+/// stream, a record and a change set hold every state and change. Whether
+/// a secret changed is said by the state and the change that hold the
+/// content, which the probe works out from the bytes themselves. So two
+/// secrets of one length are the same `Redacted`, and no two of them are
+/// to be compared to tell whether a secret changed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Content {
     Bytes(#[serde(with = "base64_bytes")] Vec<u8>),
-    Redacted { len: usize, sha256: String },
+    Redacted { len: usize },
 }
 
 impl Content {
-    /// Construct from raw bytes. When `redact` is set, the bytes are hashed
-    /// and dropped; otherwise they're carried verbatim.
+    /// Construct from raw bytes. When `redact` is set, the bytes are
+    /// counted and dropped; otherwise they're carried verbatim.
     pub fn from_bytes(bytes: Vec<u8>, redact: bool) -> Self {
         if redact {
             Content::redacted(&bytes)
@@ -45,21 +52,16 @@ impl Content {
         }
     }
 
-    /// Hash `bytes` into a [`Content::Redacted`] without ever storing them.
+    /// The [`Content::Redacted`] of `bytes`: their length, with none of
+    /// them stored.
     pub fn redacted(bytes: &[u8]) -> Self {
-        let mut hasher = Sha256::new();
-        hasher.update(bytes);
-        let digest: [u8; 32] = hasher.finalize().into();
-        Content::Redacted {
-            len: bytes.len(),
-            sha256: hex_encode(&digest),
-        }
+        Content::Redacted { len: bytes.len() }
     }
 
     pub fn len(&self) -> usize {
         match self {
             Content::Bytes(b) => b.len(),
-            Content::Redacted { len, .. } => *len,
+            Content::Redacted { len } => *len,
         }
     }
 
@@ -72,21 +74,9 @@ impl Display for Content {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Content::Bytes(b) => write!(f, "Bytes({} bytes)", b.len()),
-            Content::Redacted { len, sha256 } => {
-                let prefix = sha256.get(..16).unwrap_or(sha256.as_str());
-                write!(f, "Redacted({len} bytes, sha256:{prefix})")
-            }
+            Content::Redacted { len } => write!(f, "Redacted({len} bytes)"),
         }
     }
-}
-
-fn hex_encode(bytes: &[u8]) -> String {
-    use std::fmt::Write;
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        let _ = write!(&mut s, "{b:02x}");
-    }
-    s
 }
 
 /// True when `source` points into (or under) `secrets_dir`, for the project
@@ -1255,10 +1245,9 @@ mod tests {
         match state {
             FileState::NotSourced {
                 current: None,
-                desired: Content::Redacted { len, sha256 },
+                desired: Content::Redacted { len },
             } => {
                 assert_eq!(len, "super-secret".len());
-                assert_eq!(sha256.len(), 64);
             }
             other => panic!("expected NotSourced with Redacted desired, got {other:?}"),
         }
@@ -1388,23 +1377,20 @@ mod tests {
 mod serde_tests {
     use super::*;
 
+    /// Nothing of a redacted content is worked out from its bytes, so
+    /// two secrets of one length are written alike, and what is written
+    /// is the length alone.
     #[test]
-    fn content_redacts_with_stable_hash() {
-        let bytes = b"the password is hunter2";
-        let redacted = Content::redacted(bytes);
-        match redacted {
-            Content::Redacted { len, sha256 } => {
-                assert_eq!(len, bytes.len());
-                assert_eq!(sha256.len(), 64);
-                // Identical bytes hash identically.
-                let again = Content::redacted(bytes);
-                match again {
-                    Content::Redacted { sha256: again, .. } => assert_eq!(again, sha256),
-                    _ => unreachable!(),
-                }
-            }
-            _ => unreachable!(),
-        }
+    fn a_redacted_content_holds_its_length_and_nothing_of_its_bytes() {
+        let redacted = Content::redacted(b"pin4827");
+
+        assert_eq!(redacted, Content::redacted(b"pin9310"));
+        assert_ne!(redacted, Content::redacted(b"pin48271"));
+        assert_eq!(
+            serde_json::to_value(&redacted).unwrap(),
+            serde_json::json!({ "Redacted": { "len": 7 } })
+        );
+        assert_eq!(redacted.to_string(), "Redacted(7 bytes)");
     }
 
     #[test]

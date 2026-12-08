@@ -235,7 +235,7 @@ fn no_event_of_a_staged_run_holds_the_content_of_a_file_sourced_from_the_staged_
 
         // The preview probed the file and predicted its write, which is
         // where a file's content goes on the stream. The content is there
-        // as its length and its hash.
+        // as its length.
         let lengths: Vec<String> = run
             .events
             .iter()

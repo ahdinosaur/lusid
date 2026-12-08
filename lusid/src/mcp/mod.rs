@@ -2474,7 +2474,7 @@ impl<V: DevVms> Server<V> {
             a_dev_vm_that_is_not_up!(),
             "No change set is kept of a call whose VM was not up. \
             A file's diff holds the text the file has on the machine and the text the plan \
-            would write. A file whose contents are a secret is shown by its length and its hash. \
+            would write. A file whose contents are a secret is shown by its length alone. \
             A run that failed is a tool error that holds the message: a plan error with its \
             place in the plan file, and a failed probe with its atom's key. \
             A text that is over 4 KiB as a JSON string, a `change` or an `operations`, \

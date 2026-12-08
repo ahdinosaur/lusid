@@ -25,6 +25,7 @@ mod record;
 mod requires_key;
 mod root_apply;
 mod runs;
+mod secret_change;
 mod selection;
 mod skill;
 mod sourced_owner;

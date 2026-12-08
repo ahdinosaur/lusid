@@ -39,7 +39,7 @@ The examples below show the `event` alone.
 The first line of every stream is the version:
 
 ```json
-{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":34}}}
+{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":35}}}
 ```
 
 `version` is [`STREAM_VERSION`](src/lib.rs), a whole number. It goes up by
@@ -50,7 +50,9 @@ which the reader refuses too. A new field of an event leaves the version as
 it is, since the reader skips a field it does not know. A new field of a
 change or of a handler's operation does not: a change set's digest is checked
 over what the reader holds of it, so a reader that skips the field refuses
-the change set. Version 33 is such a field, the mode of a file's write, and version 34 another, the user and the group of a file's write. The stream may still
+the change set. Version 33 is such a field, the mode of a file's write, and version 34 another, the user and the group of a file's write. A field
+removed raises it as well: version 35 holds a secret file's content as its
+length alone, where 34 held the SHA-256 of its bytes too. The stream may still
 change between versions of lusid: the number says which stream this is,
 and promises nothing about the next.
 
@@ -100,7 +102,7 @@ record's first line, the version, and then the line whose `seq` is the
 point and every line after it:
 
 ```json
-{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":34}}}
+{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":35}}}
 {"seq":7,"at":"2026-12-06T02:36:43.151Z","event":{"ResourceStatesNodeStart":{"atom":"apt:curl"}}}
 {"seq":8,"at":"2026-12-06T02:36:43.160Z","event":{"ResourceStatesNodeComplete":{"atom":"apt:curl","state":"..."}}}
 ```
@@ -588,7 +590,7 @@ empty:
   `@resource/`.
 - `answer` is one of three:
   - `{"NoChange":{}}` for an atom that is as the plan wants it.
-  - `{"Change":{"kind":...,"change":...}}` for one that would change. `kind` is `Added`, `Removed` or `Modified`. `change` is the change itself, as `ResourceChangesNode` (4b) holds it for the atom. A secret's content is redacted in it, to its length and its hash.
+  - `{"Change":{"kind":...,"change":...}}` for one that would change. `kind` is `Added`, `Removed` or `Modified`. `change` is the change itself, as `ResourceChangesNode` (4b) holds it for the atom. A secret's content is redacted in it, to its length alone: `{"Redacted":{"len":7}}`, with nothing worked out from its bytes, so two secrets of one length are written alike.
   - `{"Unknown":{}}` for one the preview could not probe, with no kind and no change. The atom's probe needs something that is not on the machine yet, such as a program it starts, and something the atom requires is still to be applied: an atom it requires would change or is unknown itself, or requires one that is. An apply probes the atom once that is applied. The [resources reference](../docs/reference/resources.md#probes-a-preview-cannot-make-yet) says when each type's atom can be unknown.
 - `follows_a_change` says whether an apply would probe this atom
   after it has made a change: the atom is in a later resource epoch than an
