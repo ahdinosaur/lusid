@@ -53,7 +53,7 @@ setup: (params, system) =>
 | `hostname` | The entry's `hostname`. |
 | `arch` | The entry's `arch`. |
 | `os` | The entry's `os`. |
-| `user` | The entry's [`user`](./lusid-toml.md#user), with the three fields as written. An entry that declares none gives the plan no `system.user`. |
+| `user` | The entry's [`user`](./lusid-toml.md#user), with the three fields as written. `lusid.toml` is refused as it loads where a name or a group is empty or the home is not spelled as a target path is, so a plan reads no such user. An entry that declares none gives the plan no `system.user`. |
 
 - Nothing is read off a machine in their place: not the hostname, the architecture or the OS of the machine lusid or its worker runs on, and not the user who runs either.
 - The entry's `remote.user` is the SSH login, and stands in for nothing.

@@ -199,6 +199,80 @@ user = {user}
         assert!(unknown.to_string().contains("unknown field"), "{unknown}");
     }
 
+    /// An entry whose `user` is the inline table `user`, read from text.
+    fn entry_with_user(user: &str) -> Result<Machine, toml::de::Error> {
+        toml::from_str(&format!(
+            r#"
+hostname = "web-a"
+arch = "x86-64"
+os = {{ type = "linux", linux = "debian", debian = 13 }}
+user = {user}
+"#
+        ))
+    }
+
+    fn entry_with_home(home: &str) -> Result<Machine, toml::de::Error> {
+        entry_with_user(&format!(
+            r#"{{ name = "deploy", home = "{home}", primary_group = "deploy" }}"#
+        ))
+    }
+
+    #[test]
+    fn a_declared_user_whose_home_is_relative_is_refused_by_the_key_home() {
+        let refused = entry_with_home("srv/deploy").unwrap_err();
+        let message = refused.to_string();
+        assert!(message.contains("`home`"), "{message}");
+        assert!(message.contains("must be absolute"), "{message}");
+        assert!(message.contains("srv/deploy"), "{message}");
+        // Placed at the entry's `user`, as a missing field of it is.
+        let missing = entry_with_user(r#"{ name = "deploy", home = "/srv/deploy" }"#).unwrap_err();
+        let start = |error: &toml::de::Error| error.span().map(|span| span.start);
+        assert!(start(&refused).is_some(), "{message}");
+        assert_eq!(start(&refused), start(&missing), "{message}");
+
+        let empty = entry_with_home("").unwrap_err().to_string();
+        assert!(empty.contains("`home`"), "{empty}");
+    }
+
+    #[test]
+    fn a_declared_home_is_spelled_the_one_way_a_target_path_is() {
+        for home in [
+            "/srv/../deploy",
+            "/srv/./deploy",
+            "/srv//deploy",
+            "//srv",
+            "/srv/deploy/",
+            "/..",
+        ] {
+            let refused = entry_with_home(home)
+                .expect_err(&format!("{home:?} is taken"))
+                .to_string();
+            assert!(refused.contains("`home`"), "{home:?}: {refused}");
+            assert!(refused.contains(home), "{home:?}: {refused}");
+        }
+        for home in ["/srv/deploy", "/root", "/"] {
+            let machine = entry_with_home(home).unwrap_or_else(|e| panic!("{home:?}: {e}"));
+            assert_eq!(machine.user.unwrap().home, PathBuf::from(home));
+        }
+    }
+
+    #[test]
+    fn a_declared_user_with_an_empty_name_or_primary_group_is_refused_by_the_key() {
+        let name =
+            entry_with_user(r#"{ name = "", home = "/srv/deploy", primary_group = "deploy" }"#)
+                .unwrap_err()
+                .to_string();
+        assert!(name.contains("`name`"), "{name}");
+        assert!(!name.contains("`primary_group`"), "{name}");
+
+        let group =
+            entry_with_user(r#"{ name = "deploy", home = "/srv/deploy", primary_group = "" }"#)
+                .unwrap_err()
+                .to_string();
+        assert!(group.contains("`primary_group`"), "{group}");
+        assert!(!group.contains("`name`"), "{group}");
+    }
+
     #[test]
     fn machine_without_remote_round_trips() {
         let m: Machine = toml::from_str(

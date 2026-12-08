@@ -111,6 +111,18 @@ The user a plan reads as [`system.user`](./system.md), in a [`lusid check`](./cl
 | `primary_group` | string | The user's primary group, as `system.user.primary_group`. |
 
 - All three are required, and nothing is filled in: no machine is read to find a home or a group from a name. A key that is none of the three is refused.
+- `name` and `primary_group` are not empty.
+- `home` is held to what a target path in a plan is held to: absolute, with no `.` or `..` part, no empty part, so no `//`, and no `/` at its end. A plan builds the paths it writes from the home, and a home outside that rule would give it none it may write. `/` is taken, and a path a plan builds as `system.user.home + "/x"` is then `//x`, which the plan's read refuses.
+- A `user` outside these rules is refused as `lusid.toml` loads, before any plan is read, by the key and at its entry, as a missing key is. So it is refused for every verb, and for every machine of the file:
+
+  ```text
+  failed to parse machines file /home/me/project/lusid.toml: TOML parse error at line 7, column 1
+    |
+  7 | [machines.web-a]
+    | ^^^^^^^^^^^^^^^^
+  a user's `home` "srv/deploy" must be absolute
+  ```
+
 - An entry with no `user` gives a plan no `system.user`, and a plan that reads it has a mistake at the read, in a check and in a run. A plan that reads no user needs none declared.
 - It is no login. [`remote.user`](#remote) is the user SSH connects as, and no plan reads that one.
 - The worker reads it and does not act as it. An operation runs as the user the worker runs as: whoever runs lusid for an entry with no `remote`, and root for one reached over SSH. Under [`--dev`](./cli.md#--dev) it is root for an entry with a `remote`. For one with none it is this `user`, whom the dev VM is made with as its login where it is not root, and the user of the cloud image where none is declared. A change of the name, the home or the primary group has the VM made with the old one refused until it is removed. What an item makes with no owner named is that user's. Declare the user the plan is written for.

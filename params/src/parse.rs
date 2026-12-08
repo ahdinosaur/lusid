@@ -722,7 +722,7 @@ fn parse_source_name(
 /// Parse a target-path field into an absolute path string on the managed host.
 ///
 /// Accepts a [`Value::TargetPath`], or a [`Value::String`]. Either way the
-/// path must be absolute and spelled the one way [`is_one_spelling`] allows,
+/// path must be absolute and spelled the one way [`lusid_system::is_one_spelling`] allows,
 /// so that one location is written one way in every plan.
 pub fn parse_target_path(value: Spanned<Value>) -> Result<String, Spanned<ParseError>> {
     let (value, span) = value.take();
@@ -745,30 +745,13 @@ pub fn parse_target_path(value: Spanned<Value>) -> Result<String, Spanned<ParseE
             span,
         ));
     }
-    if !is_one_spelling(&path) {
+    if !lusid_system::is_one_spelling(&path) {
         return Err(Spanned::new(
             ParseError::TargetPathNotOneSpelling { value: path },
             span,
         ));
     }
     Ok(path)
-}
-
-/// Whether the absolute `path` is the one spelling of its location that its
-/// text alone can settle: no `.` or `..` part, no empty part, so no `//`,
-/// and no `/` at its end, but for `/` itself.
-///
-/// The other spellings are refused, not rewritten. Taking a `..` out by the
-/// text names another file where the part before it is a symlink, and a `/`
-/// at the end asks that the path be a directory. No symlink is followed, so
-/// two paths that pass may still reach one file.
-fn is_one_spelling(path: &str) -> bool {
-    path == "/"
-        || path.strip_prefix('/').is_some_and(|parts| {
-            parts
-                .split('/')
-                .all(|part| !matches!(part, "" | "." | ".."))
-        })
 }
 
 /// Parse a homogeneous list, applying `parse_item` to each element.

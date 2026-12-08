@@ -5,6 +5,7 @@ edition = "2024"
 license.workspace = true
 
 [dependencies]
+lusid-system = { path = "../system", version = "0.2" }
 rimu-interop = { path = "../rimu-interop", version = "0.2" }
 displaydoc.workspace = true
 indexmap.workspace = true

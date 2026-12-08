@@ -245,6 +245,37 @@ fn a_plan_that_reads_the_user_of_an_entry_that_declares_none_is_a_mistake_at_the
     assert_no_worker_was_started(&project, &run);
 }
 
+#[test]
+fn check_of_an_entry_whose_declared_home_is_relative_refuses_lusid_toml_and_reads_no_plan() {
+    // The plan reads the home only in a command, which holds it to no rule.
+    let project =
+        elsewhere(r#"user = { name = "deploy", home = "srv/deploy", primary_group = "deploy" }"#);
+    project.write_plan(
+        r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/command"
+    params:
+      is_installed: "test -e " + system.user.home + "/.rc"
+      install: "touch " + system.user.home + "/.rc"
+"#,
+    );
+
+    let run = project.lusid(&["check"]);
+
+    assert_ne!(run.code, Some(0), "{run}");
+    assert!(run.code.is_some(), "{run}");
+    assert!(run.stderr.contains("lusid.toml"), "{run}");
+    assert!(run.stderr.contains("`home`"), "{run}");
+    assert!(run.stderr.contains("srv/deploy"), "{run}");
+    assert!(!run.stdout.contains("[sound]"), "{run}");
+    assert!(!run.stdout.contains("[mistake]"), "{run}");
+    assert!(!run.stderr.contains("[sound]"), "{run}");
+    assert!(!run.stderr.contains("[mistake]"), "{run}");
+    assert_no_worker_was_started(&project, &run);
+}
+
 /// The one object `run` wrote on stdout under `--json`. Panics unless
 /// stdout is that object on one line, and nothing else.
 fn report(run: &Run) -> Value {

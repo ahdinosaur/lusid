@@ -373,7 +373,7 @@ An apply asks before each epoch that has something to do, and `--yes` answers ea
 ```
 
 - **Every run takes it.** A worker started to read a plan with none is refused by name, with exit 2 and no stream: it reads no fact off its machine in its place. A read of the records, `--hold-staged` among them, reads no plan and takes none.
-- **`user` may be left out.** The plan is then given no `system.user`, and a read of it is a plan error at the read. A key that is none of the four is refused.
+- **`user` may be left out.** The plan is then given no `system.user`, and a read of it is a plan error at the read. A key that is none of the four is refused. A `user` is held to the rules `lusid.toml` holds one to, a name and a group that are not empty and a home spelled as a target path is, and one outside them is refused with exit 2 and no stream.
 - **The OS is held against the machine.** An apply or a preview reads the machine's OS from `/etc/os-release` before it reads the plan, and one handed another ends as failed with the kind `Environment` and exit 2, by a message that names both: nothing is probed. `--parse-only` probes nothing and holds the OS against nothing.
 - **The hostname is held against nothing.** An entry may stand for many machines made from one image. `lusid` holds it against its own machine for an entry with no `remote`, before any worker starts.
 - **The user is read, never acted as.** An operation runs as the user the worker runs as.

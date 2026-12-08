@@ -14,6 +14,7 @@ mod arch;
 mod hardware;
 mod id;
 mod os;
+mod path;
 mod user;
 
 use serde::Deserialize;
@@ -23,6 +24,7 @@ pub use crate::arch::*;
 pub use crate::hardware::*;
 pub use crate::id::*;
 pub use crate::os::*;
+pub use crate::path::*;
 pub use crate::user::*;
 
 /// Information about a machine, surfaced to plan scripts.
