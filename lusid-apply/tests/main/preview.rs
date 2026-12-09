@@ -12,7 +12,7 @@ use crate::harness::{Run, Scratch, run_refused};
 /// A plan of two epochs: the directory `dir` under `target`, and a file in
 /// it, which requires the directory. `on_change` is appended to the
 /// directory's item as it is.
-fn two_epoch_plan(target: &Path, on_change: &str) -> String {
+pub(crate) fn two_epoch_plan(target: &Path, on_change: &str) -> String {
     let target = target.display();
     format!(
         r#"name: "scratch"

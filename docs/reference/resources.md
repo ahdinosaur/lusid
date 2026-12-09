@@ -199,7 +199,7 @@ The table has, for each type, the probed state that counts as nothing there. An 
 - **A link reads as made where the path held nothing.** With `state: "linked"`, a file or a directory reads as made where nothing was at the path, as changed where a file, a directory or a link to somewhere else was there, and as found where the path was the wanted link. The probe reads the link itself and follows none, so a link whose target is missing is something there.
 - **Under any other state, a link that leads nowhere reads as nothing there.** The other probes of a `file` and a `directory`, and those of a `git` checkout and an `apt-repo`'s sources file, follow a link at the path, so a link whose target is missing is read as a path with nothing at it: an atom that wants the thing there reads as made.
 - **A mode, an owner and a `keep_only` are never made.** Each is an aspect of a file or a directory that is there.
-- The reading is a pure function, `ResourceType::first`. No run keeps it yet: a [managed set](./lusid-toml.md#set) holds no entry for an atom.
+- The reading is a pure function, `ResourceType::first`. An apply keeps it in the machine's [managed set](./lusid-toml.md#set), in the entry of the atom's key, and the reading of the first apply that applied the atom stays: no later run writes over it.
 
 ---
 

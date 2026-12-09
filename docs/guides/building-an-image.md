@@ -61,7 +61,7 @@ An apply into a root leaves one file of lusid's there, with the two directories 
 /var/lib/lusid/sets/my-project.json
 ```
 
-- It is the managed set the entry names, by its [`set`](../reference/lusid-toml.md#set): which set this is, and the plan file that wrote it.
+- It is the managed set the entry names, by its [`set`](../reference/lusid-toml.md#set): which set this is, the plan file that wrote it, and each thing the build applied, with [what lusid did first](../reference/resources.md#what-lusid-did-first) to it. A unit has no reading of its starting there, since nothing is started in a root: the first live apply adds it.
 - Leave it in the image. The first live `lusid apply` on a machine made from the image reads it, where that machine's entry writes the same `set`.
 - A machine made with a fresh `/var` holds no set, and its first live run starts one.
 - A build that is refused, or ends as a plan error, makes none of the three, and neither does a preview.

@@ -105,10 +105,8 @@ fn a_run_this_harness_starts_on_the_local_way_is_handed_a_scratch_directory_for_
     let apply = project.lusid(&["--no-tui", "apply", MACHINE, "-y"]);
     assert_eq!(apply.code, Some(0), "{apply}");
     let set = std::fs::read_to_string(sets.join("lusid-test.json")).expect("read the set");
-    assert_eq!(
-        set.trim_end(),
-        r#"{"version":1,"name":"lusid-test","plan":"plan.lusid"}"#
-    );
+    let opens = r#"{"version":2,"name":"lusid-test","plan":"plan.lusid","entries":["#;
+    assert!(set.starts_with(opens), "{set}");
     let read = std::fs::read_to_string(project.target().join("sets-variable"));
     assert_eq!(read.expect("the command ran"), "unset");
 

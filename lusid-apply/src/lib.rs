@@ -98,8 +98,8 @@ pub use crate::record::{RECORDS_KEPT, RecordError, make_private_dir};
 use crate::run::{Effect, Ending, Input, Planned, Probe, Run, Writes};
 pub use crate::session::{OwnSessionError, never_wait_on, own_session};
 pub use crate::set::{
-    Kept, KeptAsRoot, SET_VERSION, SETS_DIR, Set, SetError, SetName, SetNameError, Sets,
-    keep_until_let_go, starts_what_keeps_a_set,
+    Entry, Keeper, Kept, KeptAsRoot, SET_VERSION, SETS_DIR, Set, SetError, SetName, SetNameError,
+    Sets, keep_until_let_go, starts_what_keeps_a_set,
 };
 pub use crate::staged::{Holder, Staged, StagedError, held_line, staged_for};
 
@@ -1669,17 +1669,22 @@ async fn run(
     // An apply is the one writer of the machine's sets from here to the
     // end of the run: itself, or the start of itself as root that it
     // holds.
-    let (kept, kept_as_root) = match (keeps, as_root) {
-        (false, _) => (None, None),
-        (true, false) => (Some(sets.keep(&set, &plan_name)?), None),
-        (true, true) => (None, Some(sets.keep_as_root(&set, &plan_name).await?)),
+    let mut keeper = match (keeps, as_root) {
+        (false, _) => None,
+        (true, false) => Some(Keeper::Itself(sets.keep(&set, &plan_name)?)),
+        (true, true) => Some(Keeper::AsRoot(sets.keep_as_root(&set, &plan_name).await?)),
     };
-    let ending = drive(run, opening, epochs_count, &mut ctx, redactor, stops).await;
+    let driven = Driven {
+        epochs_count,
+        ctx: &mut ctx,
+        redactor,
+        keeper: keeper.as_mut(),
+    };
+    let ending = drive(run, opening, driven, stops).await;
     // Whatever ended the run, its set takes a writer again before the
     // final event is written: the start that held it as root has ended.
-    drop(kept);
-    if let Some(kept) = kept_as_root {
-        kept.let_go().await;
+    if let Some(keeper) = keeper {
+        keeper.let_go().await;
     }
     // Nothing of the run starts `sudo` from here on.
     drop(held);
@@ -2326,6 +2331,10 @@ fn ended_with_no_password(asked: Option<&Asked>, total: usize, again: Again) -> 
 ///   the core ends as a run that needs approval.
 /// - An operation is run to its end, its output streamed as it comes,
 ///   after its start event is written.
+/// - An epoch's entries are recorded in the run's set through its keeper,
+///   and are on disk before the next effect is done. A set that cannot be
+///   written ends the run at once, as [`ApplyError::Set`]: no operation
+///   starts that the set does not name.
 ///
 /// A cancel is looked for through `stops` before an epoch's probes are
 /// made and before an operation is started, and is fed in place of each.
@@ -2341,11 +2350,15 @@ fn ended_with_no_password(asked: Option<&Asked>, total: usize, again: Again) -> 
 async fn drive(
     mut run: Run,
     opening: Vec<Effect<OperationFailure>>,
-    epochs_count: usize,
-    ctx: &mut Context,
-    redactor: &Redactor,
+    driven: Driven<'_>,
     mut stops: Stops<'_>,
 ) -> Result<Ending<OperationFailure>, ApplyError> {
+    let Driven {
+        epochs_count,
+        ctx,
+        redactor,
+        mut keeper,
+    } = driven;
     let mut effects: VecDeque<Effect<OperationFailure>> = opening.into();
     loop {
         let effect = effects
@@ -2433,9 +2446,35 @@ async fn drive(
                 effects.extend(run.step(Input::OperationDone(done)));
             }
 
+            Effect::Record {
+                resource_epoch,
+                entries,
+            } => {
+                debug!(
+                    epoch = resource_epoch,
+                    entries = entries.len(),
+                    "recording in the set"
+                );
+                let keeper = keeper
+                    .as_mut()
+                    .expect("the core records for an apply alone, which keeps its set");
+                keeper.record(entries).await?;
+            }
+
             Effect::End(ending) => return Ok(ending),
         }
     }
+}
+
+/// What the driver of a run does its effects with.
+struct Driven<'a> {
+    /// How many resource epochs the plan has, for a log line.
+    epochs_count: usize,
+    ctx: &'a mut Context,
+    /// What an operation's output goes through.
+    redactor: &'a Redactor,
+    /// The run's set as its writer holds it, and `None` for a preview.
+    keeper: Option<&'a mut Keeper>,
 }
 
 /// Make the probes of one epoch together, and return what to feed the

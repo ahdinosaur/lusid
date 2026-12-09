@@ -30,6 +30,13 @@
 //!   nobody is there ([`Input::Unanswered`]) the run ends as one that
 //!   needs approval ([`Ending::NeedsApproval`]), before the epoch's first
 //!   operation.
+//! - **The managed set.** An apply records every atom of an epoch in its
+//!   set ([`Effect::Record`]) as the epoch's change phase begins: once the
+//!   epoch's changes are approved, and before its first operation is asked
+//!   for. Each atom is recorded with what lusid did first to its thing,
+//!   read from this epoch's probe, one that stands as it is among them, as
+//!   found. An epoch that no approval covers records nothing, and neither
+//!   does a preview.
 //! - **The change phase** ([`Phase::Change`]). The operations of the
 //!   epoch's changes are ordered into operation epochs, merged by family
 //!   within each, and run one at a time.
@@ -157,6 +164,7 @@ use lusid_tree::Tree;
 use crate::approval::Approved;
 use crate::message::message_for_stream;
 use crate::offline::{Machine, RefusedOffline, RefusedPart};
+use crate::set::Entry;
 
 /// Whether a run makes the changes it finds, and what approves them.
 #[derive(Debug)]
@@ -222,8 +230,9 @@ pub(crate) enum Input<F> {
 }
 
 /// What the core asks of the driver. The driver does a step's effects in
-/// order. [`Emit`](Effect::Emit) and [`End`](Effect::End) take no answer,
-/// and each other effect is answered with one [`Input`].
+/// order. [`Emit`](Effect::Emit), [`Record`](Effect::Record) and
+/// [`End`](Effect::End) take no answer, and each other effect is answered
+/// with one [`Input`].
 #[derive(Debug)]
 #[expect(
     clippy::large_enum_variant,
@@ -266,6 +275,17 @@ pub(crate) enum Effect<F> {
         atoms: Vec<AtomKey>,
         operation: Operation,
         started: AppUpdate,
+    },
+
+    /// Record these entries in the run's managed set, and go on once they
+    /// are on disk: the atoms of `resource_epoch` that the run covers, in
+    /// the epoch's order, each as this epoch's probe read it. It comes
+    /// before the effect of the epoch's first operation, so the set names
+    /// a thing before the run touches it, and a run that stops anywhere
+    /// after leaves what it did. Only an apply asks for it.
+    Record {
+        resource_epoch: usize,
+        entries: Vec<Entry>,
     },
 
     /// The run has ended. It is a step's last effect, and the run's.
@@ -449,6 +469,10 @@ pub(crate) struct Run {
     /// that is not booted nobody is asked, and such an atom is here from
     /// the epoch that found its change.
     asked: BTreeSet<usize>,
+    /// An apply's entries for the atoms of the epoch in hand, from its
+    /// diff until its change phase begins and records them. An epoch that
+    /// stops the run before that leaves them here, recorded nowhere.
+    to_record: Vec<Entry>,
     writes: Writes,
     /// A preview's answer for each atom diffed so far. An apply keeps
     /// none.
@@ -589,6 +613,7 @@ impl Run {
             fired_unchanged: BTreeSet::new(),
             found_changes: false,
             asked: BTreeSet::new(),
+            to_record: Vec::new(),
             writes,
             answers: Vec::new(),
             operation_epochs_sent: 0,
@@ -1031,6 +1056,24 @@ impl Run {
         self.atom_at(atom).key.clone()
     }
 
+    /// What the run's set holds of the atom at `atom`, which is `resource`
+    /// and was probed as `state`: where the plan declares it and what it
+    /// requires, as this run read them, and what lusid did first to its
+    /// thing, as its type reads `state`.
+    fn entry_of(&self, atom: usize, resource: &Resource, state: &ResourceState) -> Entry {
+        let Atom { key, paths, .. } = self.atom_at(atom);
+        let required = self.requires.get(&atom).into_iter().flatten();
+        Entry {
+            key: key.clone(),
+            paths: paths.clone(),
+            requires: required.map(|&required| self.key_of(required)).collect(),
+            // A probe runs under `sudo` only by its item's own word,
+            // `sudo: true`: no type's probe is always under it.
+            sudo: resource.under_sudo().probe,
+            first: resource.first(state),
+        }
+    }
+
     /// The atoms of `cover`, as the event that opens the run names them:
     /// each by its key, in the order of the keys, so that two runs of one
     /// plan and one selection write the same line.
@@ -1173,6 +1216,10 @@ impl Run {
             let key = self.key_of(atom);
             let change = resource.change(&state);
             let left = self.left_offline(&resource);
+            if !matches!(self.writes, Writes::Off) {
+                let entry = self.entry_of(atom, &resource, &state);
+                self.to_record.push(entry);
+            }
             effects.push(Effect::Emit(AppUpdate::ResourceStatesNodeComplete {
                 atom: key.clone(),
                 state,
@@ -1397,8 +1444,9 @@ impl Run {
     /// handler its item and the atoms that fired it.
     ///
     /// By the time an epoch's change phase begins, the run is to make
-    /// each change the epoch found, so that phase begins by saying which
-    /// handlers those changes leave owed.
+    /// each change the epoch found, so that phase begins by recording the
+    /// epoch's atoms in the run's set and saying which handlers those
+    /// changes leave owed.
     ///
     /// The operations are ordered into operation epochs, and merged by
     /// family within each. A merge joins what the merged operations run
@@ -1412,6 +1460,13 @@ impl Run {
         effects: &mut Vec<Effect<F>>,
     ) {
         if phase == Phase::Change {
+            let entries = std::mem::take(&mut self.to_record);
+            if !entries.is_empty() {
+                effects.push(Effect::Record {
+                    resource_epoch,
+                    entries,
+                });
+            }
             self.say_owed(effects);
         }
         if subtrees.is_empty() {
@@ -1977,6 +2032,7 @@ mod tests {
     use lusid_params::SourceName;
     use lusid_plan::{PlanId, SelectionName, merge_atoms, select};
     use lusid_resource::file::{Content, FileResource, FileState, FileStateError};
+    use lusid_resource::{Did, First};
 
     use super::*;
     use crate::message::redactor_of;
@@ -2112,12 +2168,37 @@ mod tests {
     /// it is about, and each other effect behind an arrow. An effect that
     /// asks for an epoch's probes is one line, which gives each atom's
     /// address and the event its probe starts with. An event names an
-    /// atom by its key, as `file:/a`.
+    /// atom by its key, as `file:/a`. An effect that records an epoch's
+    /// atoms in the set has no line here: [`told_with_records`] gives it
+    /// one.
     fn told(effects: &[Effect<Failure>]) -> Vec<String> {
+        let unrecorded = |line: &String| !line.starts_with("-> record");
+        told_with_records(effects)
+            .into_iter()
+            .filter(unrecorded)
+            .collect()
+    }
+
+    /// [`told`], with a line for each effect that records an epoch's
+    /// atoms: each atom's key and its first reading, as the set writes it.
+    fn told_with_records(effects: &[Effect<Failure>]) -> Vec<String> {
         effects
             .iter()
             .map(|effect| match effect {
                 Effect::Emit(event) => sent(event),
+                Effect::Record {
+                    resource_epoch,
+                    entries,
+                } => {
+                    let entries: Vec<String> = entries
+                        .iter()
+                        .map(|entry| {
+                            let first = serde_json::to_string(&entry.first).expect("a reading");
+                            format!("{} {first}", entry.key)
+                        })
+                        .collect();
+                    format!("-> record, of epoch {resource_epoch}: {}", entries.join(", "))
+                }
                 Effect::Probe {
                     resource_epoch,
                     probes,
@@ -2404,6 +2485,88 @@ mod tests {
                 "-> end: succeeded, with changes",
             ],
         );
+    }
+
+    /// The effect that records an atom in the run's set is
+    /// [`Effect::Record`], and it comes in the epoch the atom is applied
+    /// in: once that epoch's ask has its yes, and ahead of the epoch's
+    /// first operation. It holds every atom of the epoch, one that stands
+    /// among them, as found. An epoch whose ask nobody answers records
+    /// nothing.
+    #[test]
+    fn an_apply_records_each_atom_in_its_own_epoch_once_the_epoch_is_approved_and_before_its_first_operation()
+     {
+        let (mut run, opening) = two_epochs();
+        let mut before_the_yes = told_with_records(&opening);
+        before_the_yes.extend(told_with_records(&run.step(probed(4, present()))));
+        before_the_yes.extend(told_with_records(&run.step(probed(2, absent()))));
+        assert_eq!(
+            before_the_yes.last().map(String::as_str),
+            Some("-> ask, of epoch 0")
+        );
+        assert!(
+            !before_the_yes
+                .iter()
+                .any(|line| line.starts_with("-> record"))
+        );
+
+        assert_eq!(
+            told_with_records(&run.step(Input::Approved)),
+            [
+                r#"-> record, of epoch 0: file:/a {"thing":"made"}, file:/b {"thing":"found"}"#,
+                "OperationsApplyEpochAdded 0: epoch 0, Change, 1 operations",
+                "OperationApplyStart 0.0",
+                "-> run 0.0",
+            ],
+        );
+        // Nothing of epoch 1 is recorded as epoch 0 ends, nor as it is
+        // diffed.
+        let mut into_epoch_1 = run.step(Input::OperationDone(Ok(())));
+        into_epoch_1.extend(run.step(probed(6, absent())));
+        assert_eq!(told(&into_epoch_1), told_with_records(&into_epoch_1));
+
+        let approved = run.step(Input::Approved);
+        let Some(Effect::Record {
+            resource_epoch: 1,
+            entries,
+        }) = approved.first()
+        else {
+            panic!(
+                "the yes to epoch 1 records its atoms first: {:?}",
+                told_with_records(&approved)
+            );
+        };
+        let key = |key: &str| key.parse::<AtomKey>().expect("the test's key is one");
+        assert_eq!(
+            entries,
+            &[Entry {
+                key: key("file:/c"),
+                paths: vec!["c".parse().expect("the test's path is one")],
+                requires: vec![key("file:/a")],
+                sudo: false,
+                first: First::Thing(Did::Made),
+            }]
+        );
+
+        // An epoch with nothing to do asks nothing, and is recorded as it
+        // is found: each atom as found.
+        let (mut run, _) = two_epochs();
+        run.step(probed(2, present()));
+        assert_eq!(
+            told_with_records(&run.step(probed(4, present())))[4..],
+            [
+                r#"-> record, of epoch 0: file:/a {"thing":"found"}, file:/b {"thing":"found"}"#,
+                "-> probe, of epoch 1: 6 (ResourceStatesNodeStart file:/c)",
+            ],
+        );
+
+        // An ask nobody answers ends the run with its epoch not recorded,
+        // and a preview records nothing at all.
+        let found = |atom| probed(atom, absent());
+        let unanswered = stepped(two_epochs(), found, There::Nobody);
+        assert_eq!(told(&unanswered), told_with_records(&unanswered));
+        let previewed = stepped_to_its_end(two_epochs_with(Writes::Off), found);
+        assert_eq!(told(&previewed), told_with_records(&previewed));
     }
 
     /// A preview probes every epoch before anything is changed: `/c`, in
@@ -3906,7 +4069,7 @@ mod tests {
                     There::Nobody => effects.extend(run.step(Input::Unanswered)),
                     There::NoAsk => panic!("the run asked for an approval"),
                 },
-                Effect::Emit(_) | Effect::End(_) => {}
+                Effect::Emit(_) | Effect::Record { .. } | Effect::End(_) => {}
             }
             asked.push(effect);
         }

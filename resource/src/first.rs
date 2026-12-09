@@ -1,7 +1,12 @@
 //! What lusid did first to a thing, read from the first probe of its atom.
 
+use serde::{Deserialize, Serialize};
+
 /// What lusid did first to one thing, or to one aspect of a thing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// Written as one word, as `"made"`: a managed set holds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Did {
     /// Nothing was there, and lusid made it.
     Made,
@@ -31,7 +36,12 @@ impl Did {
 
 /// What lusid did first to the thing an atom manages: the answer of
 /// [`ResourceType::first`](crate::ResourceType::first).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// Written as `{"thing":"made"}`, or as
+/// `{"unit":{"enabling":"made","starting":"found"}}`, with no `starting`
+/// where the probe did not read it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum First {
     /// The atom manages one thing.
     Thing(Did),
@@ -42,6 +52,7 @@ pub enum First {
         enabling: Did,
         /// Whether the unit runs. `None` where the probe did not read it,
         /// as on a machine that is not booted.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         starting: Option<Did>,
     },
 }
@@ -50,6 +61,23 @@ impl First {
     /// The reading of an atom that manages one thing: [`Did::read`].
     pub fn thing(as_wanted: bool, nothing_there: bool) -> Self {
         First::Thing(Did::read(as_wanted, nothing_there))
+    }
+
+    /// This reading, an earlier run's, beside `later`, a later run's of
+    /// the same atom: what lusid did first is never read again. The one
+    /// thing a later run adds is a unit's starting, where no run before it
+    /// read whether the unit ran, as a build into a root does not.
+    pub fn kept_beside(self, later: First) -> First {
+        match (self, later) {
+            (
+                First::Unit {
+                    enabling,
+                    starting: None,
+                },
+                First::Unit { starting, .. },
+            ) => First::Unit { enabling, starting },
+            (first, _) => first,
+        }
     }
 }
 
@@ -66,6 +94,43 @@ mod tests {
         assert_eq!(Did::read(true, false), Did::Found);
         assert_eq!(Did::read(false, true), Did::Made);
         assert_eq!(Did::read(false, false), Did::Changed);
+    }
+
+    #[test]
+    fn a_first_reading_is_kept_beside_a_later_one_and_a_unit_takes_the_starting_no_run_had_read() {
+        let made = First::Thing(Did::Made);
+        assert_eq!(made.kept_beside(First::Thing(Did::Found)), made);
+
+        let unit = |enabling, starting| First::Unit { enabling, starting };
+        let in_a_root = unit(Did::Made, None);
+        assert_eq!(
+            in_a_root.kept_beside(unit(Did::Found, Some(Did::Made))),
+            unit(Did::Made, Some(Did::Made))
+        );
+        let live = unit(Did::Made, Some(Did::Made));
+        assert_eq!(live.kept_beside(unit(Did::Found, Some(Did::Found))), live);
+        assert_eq!(live.kept_beside(unit(Did::Found, None)), live);
+    }
+
+    #[test]
+    fn a_reading_is_written_as_a_word_under_what_it_is_of() {
+        let written = |first: First| serde_json::to_string(&first).expect("write the reading");
+        assert_eq!(written(First::Thing(Did::Made)), r#"{"thing":"made"}"#);
+        let unit = First::Unit {
+            enabling: Did::Changed,
+            starting: None,
+        };
+        assert_eq!(written(unit), r#"{"unit":{"enabling":"changed"}}"#);
+        let read: First =
+            serde_json::from_str(r#"{"unit":{"enabling":"found","starting":"made"}}"#)
+                .expect("read the reading");
+        assert_eq!(
+            read,
+            First::Unit {
+                enabling: Did::Found,
+                starting: Some(Did::Made),
+            }
+        );
     }
 
     #[test]

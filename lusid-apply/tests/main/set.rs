@@ -30,6 +30,15 @@ fn set_in(sets: &Path) -> Value {
     serde_json::from_str(&text).expect("the set is JSON")
 }
 
+/// Everything `set` says but its entries, which it holds: so a set that
+/// says one thing more, as a machine's name, differs.
+fn said_beside_its_entries(mut set: Value) -> Value {
+    let said = set.as_object_mut().expect("a set is an object");
+    let entries = said.remove("entries").expect("a set holds its entries");
+    assert!(entries.is_array(), "{entries}");
+    set
+}
+
 /// The names of what `dir` holds, in order.
 pub(crate) fn names_in(dir: &Path) -> Vec<String> {
     let mut names: Vec<String> = fs::read_dir(dir)
@@ -175,11 +184,11 @@ fn after_an_apply_the_set_says_its_version_the_name_it_was_asked_by_and_the_plan
 
     assert_eq!(run.code, Some(0), "{run}");
     assert_eq!(
-        set_in(&sets),
-        json!({"version": 1, "name": SET, "plan": "plan.lusid"})
+        said_beside_its_entries(set_in(&sets)),
+        json!({"version": 2, "name": SET, "plan": "plan.lusid"})
     );
     let text = fs::read_to_string(set_file(&sets)).expect("read the set");
-    assert!(text.starts_with(r#"{"version":1,"#), "{text}");
+    assert!(text.starts_with(r#"{"version":2,"#), "{text}");
     assert_eq!(mode_of(&sets), 0o755);
     assert_eq!(mode_of(&set_file(&sets)), 0o644);
     // The file the writer wrote the set into is gone, and it left no lock.
@@ -201,10 +210,7 @@ fn an_apply_of_a_second_plan_file_under_the_same_name_leaves_the_set_holding_the
     let run = run_keeping_sets_in(dir, &sets, "other.lusid", &plan, &["--yes"]);
 
     assert_eq!(run.code, Some(0), "{run}");
-    assert_eq!(
-        set_in(&sets),
-        json!({"version": 1, "name": SET, "plan": "other.lusid"})
-    );
+    assert_eq!(set_in(&sets)["plan"], "other.lusid");
 }
 
 /// A preview reads the set and makes nothing: no directory where there is
@@ -343,11 +349,11 @@ fn a_run_with_no_set_and_a_run_whose_set_names_its_own_plan_file_each_say_nothin
 #[test]
 fn a_set_that_cannot_be_read_and_one_that_says_another_name_each_refuse_the_run_before_any_probe() {
     let another = json!({"version": 1, "name": "another", "plan": "plan.lusid"}).to_string();
-    let newer = json!({"version": 2, "name": SET, "plan": "plan.lusid", "more": []}).to_string();
+    let newer = json!({"version": 3, "name": SET, "plan": "plan.lusid", "more": []}).to_string();
     let cases = [
         ("not a set", "does not read as a set"),
         (another.as_str(), r#"says it is the set "another""#),
-        (newer.as_str(), "is of version 2"),
+        (newer.as_str(), "is of version 3"),
     ];
     for (text, why) in cases {
         for args in [&["--yes"][..], &["--preview"][..]] {
@@ -489,8 +495,8 @@ fn an_apply_by_a_worker_that_is_not_root_leaves_a_set_that_is_root_s_at_0644_in_
     let set: Value = serde_json::from_str(&machine.read(&format!("lusid/sets/{SET}.json")))
         .expect("the set is JSON");
     assert_eq!(
-        set,
-        json!({"version": 1, "name": SET, "plan": "plan.lusid"})
+        said_beside_its_entries(set),
+        json!({"version": 2, "name": SET, "plan": "plan.lusid"})
     );
     // The plan's own change is the worker's, and no doing of root's: the
     // test's user, which the worker ran as, owns what it made.

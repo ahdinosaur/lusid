@@ -321,10 +321,9 @@ fn after_a_build_the_root_holds_the_set_the_two_directories_above_it_and_nothing
     // The set is on the root's own disk, and says the entry's name and
     // the plan file that wrote it.
     let set = fs::read_to_string(root.at("var/lib/lusid/sets/lusid-test.json"));
-    assert_eq!(
-        set.expect("read the set").trim_end(),
-        format!(r#"{{"version":1,"name":"lusid-test","plan":"{PLAN_NAME}"}}"#)
-    );
+    let opens = format!(r#"{{"version":2,"name":"lusid-test","plan":"{PLAN_NAME}","entries":["#);
+    let set = set.expect("read the set");
+    assert!(set.starts_with(&opens), "{set}");
     for (place, mode) in [
         ("var/lib/lusid", 0o755),
         ("var/lib/lusid/sets", 0o755),
@@ -341,6 +340,35 @@ fn after_a_build_the_root_holds_the_set_the_two_directories_above_it_and_nothing
     let again = apply_into(&project, &root);
     assert_eq!(again.code, Some(0), "{again}");
     assert_eq!(root.changed_since(&before), with_the_set(&[&made]));
+}
+
+/// A build records what it applies as a live apply does, in the root's
+/// own set, so the image says what lusid made in it. Fails by name where
+/// the privilege to enter a root is missing
+/// ([`ScratchProject::lusid_as_root`]).
+#[test]
+fn after_a_build_the_set_in_the_root_holds_an_entry_for_each_atom_of_the_plan() {
+    let root = ScratchRoot::new();
+    let project = ScratchProject::new();
+    project.write_plan(&file_plan(MADE));
+
+    let run = apply_into(&project, &root);
+
+    assert_eq!(run.code, Some(0), "{run}");
+    let set = fs::read_to_string(root.at("var/lib/lusid/sets/lusid-test.json"));
+    let set: serde_json::Value =
+        serde_json::from_str(&set.expect("read the set")).expect("the set is JSON");
+    assert_eq!(
+        set["entries"],
+        serde_json::json!([{
+            "key": format!("file:{MADE}"),
+            "paths": ["made"],
+            "requires": [],
+            "sudo": false,
+            "first": { "thing": "made" },
+        }]),
+        "{run}"
+    );
 }
 
 #[test]

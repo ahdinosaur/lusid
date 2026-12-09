@@ -20,17 +20,27 @@
 //! it, so a set is whole on disk at every instant, and a run that is
 //! killed leaves the set as its last whole write made it.
 //!
+//! A set holds an entry for each atom an apply has applied ([`Entry`]),
+//! with what lusid did first to the thing. An apply records an epoch's
+//! entries once the epoch's changes are approved and before its first
+//! operation starts ([`Kept::record`]), so a run that fails, is stopped or
+//! is killed leaves what it did. A removal will read them.
+//!
 //! A worker that is not root reads the machine's set itself, and keeps it
 //! as root: it starts its own binary under `sudo`
 //! ([`Sets::keep_as_root`]), and that start is the writer, for as long as
-//! the worker holds its stdin open ([`keep_until_let_go`]). So one piece
-//! of code makes, checks, locks and writes a set, whoever the worker is.
+//! the worker holds its stdin open ([`keep_until_let_go`]). The worker
+//! writes each epoch's entries down that stdin as one line, and reads one
+//! line back once they are on disk, so no entry costs a `sudo`. So one
+//! piece of code makes, checks, locks and writes a set, whoever the worker
+//! is.
 
 use std::{
+    collections::HashMap,
     fmt,
     fs::{File, TryLockError},
     future::Future,
-    io::{self, Read as _, Write as _},
+    io::{self, BufRead as _, Read as _, Write as _},
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     pin::Pin,
@@ -48,14 +58,15 @@ use nix::{
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::{
-    io::{AsyncBufReadExt as _, AsyncReadExt as _, BufReader},
-    process::ChildStdin,
+    io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader},
+    process::{ChildStdin, ChildStdout},
 };
 use tracing::{debug, info};
 
 use lusid_apply_stdio::AnotherPlan;
 use lusid_cmd::{Command, CommandError, CommandOutput};
-use lusid_plan::{ItemId, ItemIdError};
+use lusid_plan::{ItemId, ItemIdError, PlanPath};
+use lusid_resource::{AtomKey, First};
 
 /// Where a machine's sets lie, on the machine and in a root alike. A
 /// constant, and never read from the worker's state directory or from the
@@ -63,9 +74,14 @@ use lusid_plan::{ItemId, ItemIdError};
 /// the builder's disk, and the set has to stay in the root.
 pub const SETS_DIR: &str = "/var/lib/lusid/sets";
 
-/// The version a set opens with. A set of any other is refused: what it
+/// The version a set opens with. A set of a later one is refused: what it
 /// holds may mean something this worker does not know.
-pub const SET_VERSION: u32 = 1;
+pub const SET_VERSION: u32 = 2;
+
+/// The version of a set that held no entries, which says nothing else
+/// another way: it is read as a set with none, and written as
+/// [`SET_VERSION`] by the apply that reads it.
+const VERSION_WITH_NO_ENTRIES: u32 = 1;
 
 /// What a set's file name ends in, after the set's name: the file holds
 /// one JSON object.
@@ -137,9 +153,76 @@ pub struct Set {
     /// The plan file that last wrote the set, by its name in the project.
     /// A fact a person reads, and no part of what tells sets apart.
     pub plan: String,
+
+    /// An entry for each atom an apply of this set has applied, in the
+    /// order the atoms were first applied in. A removal reads the order
+    /// to undo in from each entry's `requires`, which a later apply
+    /// rewrites, and from this order only between entries that no such
+    /// edge orders.
+    #[serde(default)]
+    pub entries: Vec<Entry>,
+}
+
+/// What a set holds of one atom an apply applied: what no probe can read
+/// back. The key says the thing's type, its name and whether it is the
+/// user's own, as a unit's `user` is, so an entry holds none of the three
+/// beside it.
+///
+/// On disk:
+/// `{"key":"file:/etc/motd","paths":["web/motd"],"requires":[],"sudo":true,"first":{"thing":"made"}}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Entry {
+    /// What the atom is on the machine. A set holds one entry of a key.
+    pub key: AtomKey,
+
+    /// The path of each plan item that declared the atom, as the apply
+    /// that last applied it read the plan.
+    pub paths: Vec<PlanPath>,
+
+    /// The keys of the atoms this one required directly, in that apply.
+    pub requires: Vec<AtomKey>,
+
+    /// Whether the atom was probed and changed under `sudo` by its item's
+    /// own word, `sudo: true`, in that apply: the one thing an undo needs
+    /// that neither the key nor a probe says.
+    pub sudo: bool,
+
+    /// What lusid did first to the thing: the reading of the first apply
+    /// that applied the atom, which no later one writes over.
+    pub first: First,
 }
 
 impl Set {
+    /// Record `entries`, the atoms an apply is about to apply, each as
+    /// this run read it. An atom the set holds keeps its first reading
+    /// ([`First::kept_beside`]) and its place, and takes the rest from
+    /// this run. An atom the set does not hold is added after every entry
+    /// it holds, in the order given.
+    pub fn record(&mut self, entries: Vec<Entry>) {
+        let mut held: HashMap<AtomKey, usize> = HashMap::new();
+        for (place, entry) in self.entries.iter().enumerate() {
+            held.insert(entry.key.clone(), place);
+        }
+        for entry in entries {
+            match held.get(&entry.key) {
+                Some(&place) => {
+                    let first = self.entries[place].first.kept_beside(entry.first);
+                    self.entries[place] = Entry { first, ..entry };
+                }
+                None => {
+                    held.insert(entry.key.clone(), self.entries.len());
+                    self.entries.push(entry);
+                }
+            }
+        }
+        debug_assert_eq!(
+            held.len(),
+            self.entries.len(),
+            "a set holds one entry of a key"
+        );
+    }
+
     /// What a run of the plan file `plan` says of this set where the set
     /// names another plan file as the last that wrote it, and `None`
     /// where it names `plan`.
@@ -213,6 +296,20 @@ pub enum SetError {
         /// The user this worker runs as.
         uid: u32,
         /// What `sudo`, or the start it ran, said.
+        why: String,
+    },
+
+    /// The start of this worker that keeps the set as root did not write
+    /// the entries it was handed: `why` is what it said, or that it has
+    /// gone. The run goes no further: no operation starts that the set
+    /// does not name.
+    #[error(
+        "the set {} was not written by the start of this worker that keeps it as root: {why}", path.display()
+    )]
+    NotWrittenAsRoot {
+        /// The set's file.
+        path: PathBuf,
+        /// What that start said, or how it went.
         why: String,
     },
 
@@ -305,7 +402,7 @@ pub enum SetError {
     /// The set opens with a version this worker does not know: a newer
     /// lusid wrote it. Run that lusid.
     #[error(
-        "the set {} is of version {found}, and this worker reads version {SET_VERSION} alone", path.display()
+        "the set {} is of version {found}, and this worker reads the versions {VERSION_WITH_NO_ENTRIES} and {SET_VERSION} alone", path.display()
     )]
     OtherVersion {
         /// The set's file.
@@ -410,9 +507,9 @@ impl Sets {
     /// lusid's, and on a machine `/var/lib` is there.
     ///
     /// A set that is there is read first, and refused as [`Sets::read`]
-    /// refuses it. Refused too where another run writes a set of this
-    /// directory, and where this worker may not write the machine's sets
-    /// ([`Sets::may_be_kept`]).
+    /// refuses it. Its entries stay as they were. Refused too where
+    /// another run writes a set of this directory, and where this worker
+    /// may not write the machine's sets ([`Sets::may_be_kept`]).
     pub fn keep(&self, name: &SetName, plan: &str) -> Result<Kept, SetError> {
         self.may_be_kept()?;
         let made = || {
@@ -454,7 +551,10 @@ impl Sets {
             }
         }
         // Under the lock, so what is read is what the write goes over.
-        let found = self.read_in(&dir, name)?;
+        let (was, entries) = match self.read_in(&dir, name)? {
+            Some(found) => (Some(found.plan), found.entries),
+            None => (None, Vec::new()),
+        };
         let kept = Kept {
             dir,
             path,
@@ -463,12 +563,13 @@ impl Sets {
                 version: SET_VERSION,
                 name: name.to_string(),
                 plan: plan.to_owned(),
+                entries,
             },
         };
         kept.write()?;
-        match found {
-            Some(found) if found.plan != plan => {
-                info!(set = %name, was = %found.plan, now = %plan, "the set was last written by another plan file, and holds this one's name now");
+        match was {
+            Some(was) if was != plan => {
+                info!(set = %name, %was, now = %plan, "the set was last written by another plan file, and holds this one's name now");
             }
             Some(_) => debug!(set = %name, "the set is kept"),
             None => info!(set = %name, path = %kept.path.display(), "made the set"),
@@ -539,10 +640,16 @@ impl Sets {
             String::from_utf8_lossy(&said).trim_end().to_owned()
         });
         let mut line = String::new();
-        let read = BufReader::new(stdout).read_line(&mut line).await;
+        let mut stdout = BufReader::new(stdout);
+        let read = stdout.read_line(&mut line).await;
         if read.is_ok() && line.trim_end() == kept_line(name) {
             info!(set = %name, "the set is kept, by a start of this worker as root");
-            return Ok(KeptAsRoot { stdin, status });
+            return Ok(KeptAsRoot {
+                path: self.set_path(name),
+                stdin,
+                stdout,
+                status,
+            });
         }
         // No word that the set is kept: `sudo` ran nothing, or what it ran
         // was refused the set. Each has said which, and has ended or ends
@@ -665,7 +772,7 @@ fn read_set(text: &str, asked: &SetName, path: &Path) -> Result<Set, SetError> {
         source,
     };
     let Versioned { version } = serde_json::from_str(text).map_err(not_a_set)?;
-    if version != u64::from(SET_VERSION) {
+    if version != u64::from(SET_VERSION) && version != u64::from(VERSION_WITH_NO_ENTRIES) {
         return Err(SetError::OtherVersion {
             path: path.to_owned(),
             found: version,
@@ -741,6 +848,43 @@ impl Kept {
         renameat(&self.dir, new.as_str(), &self.dir, set.as_str())
             .map_err(|error| unwritten(error.into()))
     }
+
+    /// Record `entries` in the set ([`Set::record`]) and write it. They
+    /// are on disk once this returns.
+    pub fn record(&mut self, entries: Vec<Entry>) -> Result<(), SetError> {
+        self.set.record(entries);
+        self.write()
+    }
+}
+
+/// What the start that keeps a set answers a line of entries with, as one
+/// line of JSON: `{"recorded":2}`, how many it was handed, once the set
+/// that holds them is on disk, or `{"not_recorded":"<why>"}`.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Answer {
+    Recorded(usize),
+    NotRecorded(String),
+}
+
+/// Record in `kept` the entries `line` holds, a JSON list of them, and
+/// give the answer to write back.
+///
+/// Note(cc): root writes here what a worker that is not root hands it,
+/// as that worker read its plan: a line of any length, and entries held
+/// to their shape alone. `sudo` granted that worker root, so it is
+/// trusted as root is. The first removal that deletes on an entry weighs
+/// whether that still holds.
+fn record_line(kept: &mut Kept, line: &str) -> Answer {
+    let entries: Vec<Entry> = match serde_json::from_str(line) {
+        Ok(entries) => entries,
+        Err(error) => return Answer::NotRecorded(format!("the line holds no entries: {error}")),
+    };
+    let count = entries.len();
+    match kept.record(entries) {
+        Ok(()) => Answer::Recorded(count),
+        Err(error) => Answer::NotRecorded(error.to_string()),
+    }
 }
 
 /// The argument that starts the worker's binary as what keeps a set for a
@@ -773,19 +917,21 @@ fn kept_line(name: &SetName) -> String {
 
 /// Keep the machine's set `name`, with `plan` as the plan file that wrote
 /// it, as [`Sets::keep`] does, and hold it until stdin ends: whoever
-/// started this has let go, or has gone. Returns the code the worker exits
+/// started this has let go, or has gone. Until then each line of stdin is
+/// a list of entries to record ([`KeptAsRoot::record`]), answered with one
+/// line on stdout once the set is written. Returns the code the worker exits
 /// with: `0` once it has let the set go, and `2`, with nothing on stdout
 /// and the refusal as one line on stderr, where the set could not be kept.
 /// Neither is 1, which `sudo` exits with where it ran nothing.
 ///
 /// This is what a worker that is not root starts as root
-/// ([`Sets::keep_as_root`]). Stdout is one line of JSON, `{"kept":"<name>"}`,
+/// ([`Sets::keep_as_root`]). The first line of stdout is `{"kept":"<name>"}`,
 /// once the set is written. One that is not root itself is refused as any
 /// worker that writes the machine's sets is.
 ///
 /// The read of stdin blocks this thread, which runs nothing else.
 pub fn keep_until_let_go(name: &SetName, plan: &str) -> i32 {
-    let kept = match Sets::of_the_machine().keep(name, plan) {
+    let mut kept = match Sets::of_the_machine().keep(name, plan) {
         Ok(kept) => kept,
         Err(error) => {
             // A stderr that has gone changes no exit.
@@ -796,8 +942,19 @@ pub fn keep_until_let_go(name: &SetName, plan: &str) -> i32 {
     let mut stdout = io::stdout().lock();
     // Where nobody takes the line the worker has gone, and stdin ends.
     let _ = writeln!(stdout, "{}", kept_line(name)).and_then(|()| stdout.flush());
-    // A read that fails is a stdin that has ended.
-    let _ = io::copy(&mut io::stdin().lock(), &mut io::sink());
+    // A read that fails is a stdin that has ended, and so is an answer
+    // nobody takes.
+    for line in io::stdin().lock().lines() {
+        let Ok(line) = line else { break };
+        let answer = record_line(&mut kept, &line);
+        let answer = serde_json::to_string(&answer).expect("an answer is written as JSON");
+        if writeln!(stdout, "{answer}")
+            .and_then(|()| stdout.flush())
+            .is_err()
+        {
+            break;
+        }
+    }
     drop(kept);
     0
 }
@@ -807,7 +964,10 @@ pub fn keep_until_let_go(name: &SetName, plan: &str) -> i32 {
 /// ([`keep_until_let_go`]), from the apply's first write of the set until
 /// this is let go, or dropped, which ends that start's stdin.
 pub struct KeptAsRoot {
+    /// Where the set is, for a message alone.
+    path: PathBuf,
     stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
     status: Pin<Box<dyn Future<Output = Result<ExitStatus, CommandError>> + Send>>,
 }
 
@@ -822,14 +982,73 @@ impl KeptAsRoot {
     /// so the machine's sets take a writer again once this returns.
     /// Dropping this lets go too, and waits for nothing.
     pub async fn let_go(self) {
-        let Self { stdin, status } = self;
+        let Self { stdin, status, .. } = self;
         drop(stdin);
         let _ = status.await;
+    }
+
+    /// Record `entries` as [`Kept::record`] does, by the start that keeps
+    /// the set: one line down its stdin, and its answer back once the set
+    /// is on disk.
+    pub async fn record(&mut self, entries: &[Entry]) -> Result<(), SetError> {
+        let mut line = serde_json::to_string(entries).expect("an entry is written as JSON");
+        line.push('\n');
+        let mut answer = String::new();
+        let asked = async {
+            self.stdin.write_all(line.as_bytes()).await?;
+            self.stdin.flush().await?;
+            self.stdout.read_line(&mut answer).await
+        };
+        let why = match asked.await {
+            Ok(0) => "it has gone, with no answer".to_owned(),
+            Ok(_) => match serde_json::from_str(&answer) {
+                Ok(Answer::Recorded(count)) if count == entries.len() => return Ok(()),
+                Ok(Answer::NotRecorded(why)) => why,
+                Ok(Answer::Recorded(_)) | Err(_) => {
+                    format!("it answered {:?}, which is no answer", answer.trim_end())
+                }
+            },
+            Err(error) => format!("it has gone: {error}"),
+        };
+        Err(SetError::NotWrittenAsRoot {
+            path: self.path.clone(),
+            why,
+        })
+    }
+}
+
+/// A set as the apply that writes it holds it, whoever the worker is.
+#[derive(Debug)]
+pub enum Keeper {
+    /// The worker writes the set itself.
+    Itself(Kept),
+    /// A start of the worker as root writes it.
+    AsRoot(KeptAsRoot),
+}
+
+impl Keeper {
+    /// Record `entries` in the set: they are on disk once this returns.
+    pub async fn record(&mut self, entries: Vec<Entry>) -> Result<(), SetError> {
+        match self {
+            Keeper::Itself(kept) => kept.record(entries),
+            Keeper::AsRoot(kept) => kept.record(&entries).await,
+        }
+    }
+
+    /// Let the set go, so the machine's sets take a writer again once
+    /// this returns ([`KeptAsRoot::let_go`]).
+    pub async fn let_go(self) {
+        match self {
+            Keeper::Itself(kept) => drop(kept),
+            Keeper::AsRoot(kept) => kept.let_go().await,
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use lusid_resource::Did;
+
     use super::*;
 
     #[test]
@@ -877,11 +1096,106 @@ mod tests {
             version: SET_VERSION,
             name: "web".to_owned(),
             plan: "plans/web.lusid".to_owned(),
+            entries: Vec::new(),
         };
         assert_eq!(kept.set(), &wrote);
         // A reader beside the writer finds the set whole.
         assert_eq!(sets.read(&name("web")).expect("read the set"), Some(wrote));
         assert_eq!(sets.read(&name("other")).expect("no file is no set"), None);
+    }
+
+    fn entry(key: &str, path: &str, first: First) -> Entry {
+        Entry {
+            key: key.parse().expect("a key"),
+            paths: vec![path.parse().expect("a path")],
+            requires: Vec::new(),
+            sudo: false,
+            first,
+        }
+    }
+
+    /// An entry the set holds keeps its first reading and its place, and
+    /// takes where the plan declares it from the apply that applied it
+    /// last. A new entry stands after those the set holds. The next
+    /// writer of the set finds them all.
+    #[test]
+    fn a_recorded_entry_keeps_its_first_reading_and_its_place_and_the_next_writer_keeps_every_entry()
+     {
+        let scratch = tempfile::TempDir::new().expect("create the temp dir");
+        let sets = Sets::handed(scratch.path().join("sets"));
+        let (made, found) = (First::Thing(Did::Made), First::Thing(Did::Found));
+        let mut kept = sets.keep(&name("web"), "web.lusid").expect("keep the set");
+        let first = vec![
+            entry("file:/a", "a", made),
+            entry("file:/b", "b", found),
+            entry("file:/c", "c", made),
+        ];
+        kept.record(first.clone()).expect("record the entries");
+        drop(kept);
+
+        let mut kept = sets.keep(&name("web"), "web.lusid").expect("keep the set");
+        assert_eq!(kept.set().entries, first);
+        kept.record(vec![
+            entry("file:/d", "d", made),
+            entry("file:/a", "moved/a", found),
+        ])
+        .expect("record the entries");
+
+        let read = sets.read(&name("web")).expect("read the set");
+        assert_eq!(
+            read.expect("the set is there").entries,
+            [
+                entry("file:/a", "moved/a", made),
+                entry("file:/b", "b", found),
+                entry("file:/c", "c", made),
+                entry("file:/d", "d", made),
+            ]
+        );
+    }
+
+    /// A set of the version that held no entries says nothing else another
+    /// way, so it reads as a set with none. One of a later version is
+    /// refused, whatever it holds.
+    #[test]
+    fn a_set_of_the_version_before_entries_reads_as_one_with_none_and_a_later_version_is_refused() {
+        let path = Path::new("/scratch/sets/web.json");
+        let read = |text: &str| read_set(text, &name("web"), path);
+
+        let before = read(r#"{"version":1,"name":"web","plan":"web.lusid"}"#).expect("a set");
+        assert_eq!(before.entries, []);
+
+        let later = read(r#"{"version":3,"name":"web","plan":"web.lusid","entries":[]}"#);
+        let refused = later.expect_err("refused");
+        assert!(
+            matches!(refused, SetError::OtherVersion { found: 3, .. }),
+            "{refused:?}"
+        );
+    }
+
+    /// What the start that keeps a set as root answers a line with: how
+    /// many entries it recorded, and for a line that holds none, why not,
+    /// with the set left as it was.
+    #[test]
+    fn a_line_of_entries_is_recorded_and_answered_with_their_count_and_a_line_that_holds_none_is_answered_with_why()
+     {
+        let scratch = tempfile::TempDir::new().expect("create the temp dir");
+        let sets = Sets::handed(scratch.path().join("sets"));
+        let mut kept = sets.keep(&name("web"), "web.lusid").expect("keep the set");
+        let entries = vec![entry("file:/a", "a", First::Thing(Did::Made))];
+        let line = serde_json::to_string(&entries).expect("write the entries");
+
+        assert_eq!(record_line(&mut kept, &line), Answer::Recorded(1));
+        let answer = record_line(&mut kept, "not entries");
+        assert!(matches!(&answer, Answer::NotRecorded(why) if why.contains("holds no entries")));
+
+        let read = sets.read(&name("web")).expect("read the set");
+        assert_eq!(read.expect("the set is there").entries, entries);
+        let written = |answer: Answer| serde_json::to_string(&answer).expect("write the answer");
+        assert_eq!(written(Answer::Recorded(1)), r#"{"recorded":1}"#);
+        assert_eq!(
+            written(Answer::NotRecorded("why".into())),
+            r#"{"not_recorded":"why"}"#
+        );
     }
 
     #[test]

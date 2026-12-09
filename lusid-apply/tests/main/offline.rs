@@ -257,7 +257,7 @@ const GRANTS: &str = "#!/bin/sh\nshift\nexec \"$@\"\n";
 
 /// Run the worker over [`RESTARTS_AND_A_UNIT`] with `args`, and give the
 /// run with each command `systemctl` was asked for, in order.
-fn run_with_a_unit(scratch: &Scratch, args: &[&str]) -> (Run, Vec<String>) {
+pub(crate) fn run_with_a_unit(scratch: &Scratch, args: &[&str]) -> (Run, Vec<String>) {
     let log = scratch.dir.path().join("systemctl.log");
     let _ = fs::remove_file(&log);
     let systemctl = systemctl_that_logs(&log);
