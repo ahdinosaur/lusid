@@ -1156,10 +1156,12 @@ It sets `readOnlyHint` to `false` and leaves `destructiveHint` unset, as `plan_t
       "change_set": "sha256:7c1f93b2...",
       "ended": {
         "at": "2026-12-06T02:41:05.412Z",
+        "by": null,
         "epoch": 2,
         "had_changes": null,
         "how": "failed",
-        "kind": "not-as-approved"
+        "kind": "not-as-approved",
+        "stood": null
       },
       "in_flight": false,
       "kind": "apply",
@@ -1179,7 +1181,13 @@ It sets `readOnlyHint` to `false` and leaves `destructiveHint` unset, as `plan_t
   - A run that succeeded has `had_changes`: whether it changed anything, which is `false` for every preview and parse.
   - A run that failed has the `kind` of its error, in the word the plain log gives it, as `plan`, `probe`, `operation` or `not-as-approved`.
   - A run that was aborted, needs approval or is not as approved has the `epoch` it stopped at, counted from `1`, as the plain log's last line counts one.
-  - Each of the three is `null` where it does not apply.
+  - A run that was aborted has `stood`, where it stood: `before its probes`, `at its ask` or `before its operation 1.0` of its epoch, with the operation named as an entry of `run_events` names one, or, for a run stopped before its first epoch, whose `epoch` is then `1`, `before its probes, at the ask for the sudo password` or `before its probes, in the removals of what the description stopped naming`.
+  - A run that was aborted has `by` too, what stopped it, in a word to branch on:
+    - `no`: a front end said no to its ask.
+    - `not-an-answer`: a front end wrote a line that is no answer while its ask stood.
+    - `cancel`: a cancel that named the run, whoever sent it.
+    - `signal`: a signal to its worker.
+  - Each of these is `null` where it does not apply.
 - A row holds no message and no difference, so that a failed run takes no more of the list than another. `run_events` returns both for one run, in its `ended`.
 - `in_flight` is `true` for a run that has not ended and whose worker still holds its record. A run with no `ended` that is not in flight did not end: its worker was killed, or could not write its record to the end.
 - `unread` is `null` for a record that reads. Else it says why the record does not, as one another version of lusid wrote, and `began`, `plan`, `change_set` and `ended` are `null`. `shortened` says whether that text or the `plan` was cut, or the `selection` left out: see [A bounded result](#a-bounded-result).
@@ -1196,6 +1204,7 @@ It sets `readOnlyHint` to `false` and leaves `destructiveHint` unset, as `plan_t
   "ended": {
     "ask": null,
     "at": "2026-12-06T02:36:44.902Z",
+    "by": null,
     "differences": [],
     "differences_cut": null,
     "epoch": null,
@@ -1207,6 +1216,7 @@ It sets `readOnlyHint` to `false` and leaves `destructiveHint` unset, as `plan_t
     "owed_cut": null,
     "seq": 25,
     "shortened": [],
+    "stood": null,
     "told_to_stop": null
   },
   "events": [
@@ -1271,7 +1281,7 @@ It sets `readOnlyHint` to `false` and leaves `destructiveHint` unset, as `plan_t
   - It is read from the record's last line, whatever the cursor: a run that stands at that ask writes nothing after it until it is answered or told to stop. A run that was killed there has the same last line, and `runs_list` says whether a run is in flight.
 - **`ended`** is `null` while the record holds no final event: the run is in flight, or it did not end, and `runs_list` says which. Else it says how the run ended, whatever was cut from the list.
   - `seq` is the sequence number of the final event, the record's last, and `at` is when it was written.
-  - `how`, `had_changes`, `kind` and `epoch` are as a row of `runs_list` has them. The epoch is counted from `1`, where the stream's final event counts from `0`.
+  - `how`, `had_changes`, `kind`, `epoch`, `stood` and `by` are as a row of `runs_list` has them. The epoch is counted from `1`, where the stream's final event counts from `0`.
   - `message` is a failed run's message, with where the error is before it: a plan error's file, line and column, or the key of the atom whose probe failed.
   - `ask` says which ask nobody answered, in a run that needs approval: `epoch`, an epoch's own, `unknown`, [a change the preview could not know](#a-change-the-preview-could-not-know), `removals`, the ask about what the run would [remove](#what-the-description-stopped-naming), which comes before the first epoch, so `epoch` is then `1`, or `sudo-password`, the ask for [the password `sudo` wants](#a-step-that-needs-root), which comes before the first epoch, so `epoch` is then `1`.
   - `differences` holds what a run held to a change set found other than was approved, for a run that is [not as approved](#--change-set-file) and for an `unknown` ask. Each has its `atom`, by its key, its `difference`, as the stream names it, `Change`, `NoChange`, `OtherChange`, `WasUnknown` or `Handlers`, and `predicted`, whether the approved answer was a prediction, which is `null` where the difference has no such mark. A `Handlers` difference has the `item` whose `on_change` the atom fires where no approval covers it: the change set does not hold it for that atom as it would fire, and no yes to an ask covered the atom's change.
@@ -1602,7 +1612,7 @@ Each takes `machine` and `run`, and no `dev`. No argument picks a way in, and an
 ```
 
 - `told` is true where the cancel was written to the run, which was in flight then.
-- The tool does not wait for the run to end. `ended` is null where the run has not ended as the tool returns, and else says how it ended, as a row of `runs_list` says it. `in_flight` is whether the run is in flight still.
+- The tool does not wait for the run to end. `ended` is null where the run has not ended as the tool returns, and else says how it ended, as a row of `runs_list` says it: for a run that was aborted, `stood` and `by` say where it stood and whether a cancel stopped it or something else did. `in_flight` is whether the run is in flight still.
 - Read the run with `run_events` until its `ended` is set and its `cut` is `null`.
 - `owed` is `null` where the run has not ended, a run that did not end among them, as `run_events` gives no `ended` for one. Else it names each item whose `on_change` handlers the run leaves owed, by its path, as [`run_events`](#tools) does in its `ended`: the tool reads the run's record once more for it, since the listing reads no record's middle. It is at most 8 KiB, and `owed_cut` says what was cut, as `cut` does, and is `null` for all of it.
 - **A run that is over is told nothing.** `told` is false, `ended` says how the run ended, and nothing changes. `ended` is null there for a run that did not end, whose worker was killed.

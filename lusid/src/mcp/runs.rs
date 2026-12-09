@@ -29,9 +29,9 @@ use tokio::io::AsyncWrite;
 
 use lusid_apply::Gone;
 use lusid_apply_stdio::{
-    AnotherPlan, AppUpdate, Carried, CarriedOn, Difference, Dropped, EpochAsk, ListedRun,
-    OutputStream, Phase, RecordNotRead, Removal, RemovalCame, RunEnding, RunErrorKind, RunName,
-    Sequenced, ToldBy, Unapproved, fold_owed,
+    AbortedBy, AnotherPlan, AppUpdate, Carried, CarriedOn, Difference, Dropped, EpochAsk,
+    ListedRun, OutputStream, Phase, RecordNotRead, Removal, RemovalCame, RunEnding, RunErrorKind,
+    RunName, Sequenced, ToldBy, Unapproved, fold_owed,
 };
 use lusid_plan::{PlanPath, SelectionName};
 use lusid_render::{DiffOptions, Render, render_change};
@@ -43,7 +43,7 @@ use crate::tui::{PassedTo, count_tree_leaves, kind_word};
 
 /// One run of a machine, as the history tool lists it: what `lusid runs
 /// <machine> --json` holds of the run, flat, with how it ended in words of
-/// a fixed length. The message of a failed run and the differences of one
+/// a bounded length. The message of a failed run and the differences of one
 /// that stopped are the events tool's to give.
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub(super) struct Row {
@@ -85,7 +85,7 @@ pub(super) struct Row {
     shortened: Vec<Shortened>,
 }
 
-/// How a run ended, in words of a fixed length.
+/// How a run ended, in words of a bounded length.
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub(super) struct HowEnded {
     /// When the final event was written.
@@ -103,6 +103,15 @@ pub(super) struct HowEnded {
     /// The epoch a run stopped at, counted from 1: one that was aborted,
     /// needs approval or is not as approved.
     epoch: Option<usize>,
+
+    /// Where an aborted run stood, in the words of `AbortedAt::words`, as
+    /// `before its probes`. Every form has a longest length: an
+    /// operation's index is two numbers, and the other forms are fixed.
+    stood: Option<String>,
+
+    /// What stopped an aborted run: `no`, `not-an-answer`, `cancel` or
+    /// `signal`.
+    by: Option<&'static str>,
 }
 
 /// A time as a line of the stream holds one, to the millisecond.
@@ -115,7 +124,8 @@ fn time(at: impl std::fmt::Display) -> String {
 /// run out of the list with it, each text of any length is held to
 /// [`bound::MAX_TEXT_BYTES`], and the row says so: a long plan name and a
 /// long `unread` are cut, and a selection of a great many names is left
-/// out. Three such texts and the words of a fixed length are under 13 KiB.
+/// out. Three such texts and the words of a bounded length are under 13
+/// KiB.
 pub(super) fn row(listed: &ListedRun) -> Result<Row, serde_json::Error> {
     let mut shortened = Vec::new();
     let unread = listed.unread.as_deref();
@@ -158,17 +168,29 @@ pub(super) fn ended_of(listed: &ListedRun) -> Option<HowEnded> {
 
 /// How the run whose final event was written at `at` ended.
 fn how_ended(at: String, ending: &RunEnding) -> HowEnded {
-    let (had_changes, kind, epoch) = match ending {
-        RunEnding::Succeeded { had_changes } => (Some(*had_changes), None, None),
+    let (had_changes, kind, epoch, stood, by) = match ending {
+        RunEnding::Succeeded { had_changes } => (Some(*had_changes), None, None, None, None),
         RunEnding::Failed { error } => {
             let epoch = match &error.kind {
                 RunErrorKind::NotAsApproved { resource_epoch, .. } => Some(resource_epoch + 1),
                 _ => None,
             };
-            (None, Some(kind_word(&error.kind)), epoch)
+            (None, Some(kind_word(&error.kind)), epoch, None, None)
         }
-        RunEnding::Aborted { resource_epoch, .. }
-        | RunEnding::NeedsApproval { resource_epoch, .. } => (None, None, Some(resource_epoch + 1)),
+        RunEnding::Aborted {
+            resource_epoch,
+            at: place,
+            by,
+        } => (
+            None,
+            None,
+            Some(resource_epoch + 1),
+            Some(place.words()),
+            Some(aborted_word(*by)),
+        ),
+        RunEnding::NeedsApproval { resource_epoch, .. } => {
+            (None, None, Some(resource_epoch + 1), None, None)
+        }
     };
     HowEnded {
         at,
@@ -176,6 +198,18 @@ fn how_ended(at: String, ending: &RunEnding) -> HowEnded {
         had_changes,
         kind,
         epoch,
+        stood,
+        by,
+    }
+}
+
+/// What stopped an aborted run, in a word a caller can branch on.
+fn aborted_word(by: AbortedBy) -> &'static str {
+    match by {
+        AbortedBy::No => "no",
+        AbortedBy::NotAnAnswer => "not-an-answer",
+        AbortedBy::Cancel => "cancel",
+        AbortedBy::Signal => "signal",
     }
 }
 
@@ -1305,7 +1339,7 @@ impl<Fold: PartFold> AsyncWrite for Written<'_, Fold> {
 #[cfg(test)]
 mod tests {
     use lusid_apply_stdio::{
-        AbortedAt, AbortedBy, Ended as ListedEnded, RunError, RunStart, says_how_a_run_ended,
+        AbortedAt, Ended as ListedEnded, RunError, RunStart, says_how_a_run_ended,
     };
 
     use super::*;
@@ -2288,6 +2322,8 @@ mod tests {
                 "had_changes": null,
                 "kind": "not-as-approved",
                 "epoch": 1,
+                "stood": null,
+                "by": null,
                 "message": "resource epoch 1 of 2 is not as its change set approved",
                 "ask": null,
                 "differences": [
@@ -2312,6 +2348,8 @@ mod tests {
                 "had_changes": had_changes,
                 "kind": null,
                 "epoch": epoch,
+                "stood": null,
+                "by": null,
                 "message": null,
                 "ask": ask,
                 "differences": found,
@@ -2342,10 +2380,10 @@ mod tests {
                 json!([])
             )
         );
-        assert_eq!(
-            aborted,
-            ending("aborted", Value::Null, json!(3), Value::Null, json!([]))
-        );
+        let mut aborted_as = ending("aborted", Value::Null, json!(3), Value::Null, json!([]));
+        aborted_as["stood"] = json!("at its ask");
+        aborted_as["by"] = json!("no");
+        assert_eq!(aborted, aborted_as);
         assert_eq!(
             succeeded,
             ending(
@@ -2356,6 +2394,67 @@ mod tests {
                 json!([])
             )
         );
+    }
+
+    #[test]
+    fn an_aborted_run_says_where_it_stood_and_what_stopped_it_and_a_run_that_ended_another_way_says_neither()
+     {
+        let places = [
+            (AbortedAt::Probes, "before its probes"),
+            (AbortedAt::Ask, "at its ask"),
+            (
+                AbortedAt::Operation { index: (2, 1) },
+                "before its operation 2.1",
+            ),
+            (
+                AbortedAt::SudoAsk,
+                "before its probes, at the ask for the sudo password",
+            ),
+            (
+                AbortedAt::Removals,
+                "before its probes, in the removals of what the description stopped naming",
+            ),
+        ];
+        let causes = [
+            (AbortedBy::No, "no"),
+            (AbortedBy::NotAnAnswer, "not-an-answer"),
+            (AbortedBy::Cancel, "cancel"),
+            (AbortedBy::Signal, "signal"),
+        ];
+        for (at, stood) in places {
+            for (by, word) in causes {
+                let ending = RunEnding::Aborted {
+                    resource_epoch: 1,
+                    at,
+                    by,
+                };
+                let how = how_ended(AT_SHOWN.to_owned(), &ending);
+                // The place is in the words `AbortedAt::words` gives it.
+                assert_eq!(how.stood.as_deref(), Some(at.words().as_str()));
+                assert_eq!(how.stood.as_deref(), Some(stood), "{at:?}");
+                assert_eq!(how.by, Some(word), "{by:?}");
+                assert_eq!(how.epoch, Some(2));
+            }
+        }
+
+        let others = [
+            RunEnding::Succeeded { had_changes: true },
+            RunEnding::Failed {
+                error: RunError {
+                    kind: RunErrorKind::Probe { atom: key("/a") },
+                    message: "no such program".to_owned(),
+                },
+            },
+            RunEnding::NeedsApproval {
+                resource_epoch: 0,
+                ask: EpochAsk::Epoch,
+                differences: Vec::new(),
+            },
+        ];
+        for ending in others {
+            let how = how_ended(AT_SHOWN.to_owned(), &ending);
+            assert_eq!((how.stood, how.by), (None, None), "{ending:?}");
+        }
     }
 
     #[test]
@@ -2630,6 +2729,8 @@ mod tests {
                     "had_changes": null,
                     "kind": "not-as-approved",
                     "epoch": 1,
+                    "stood": null,
+                    "by": null,
                 },
                 "in_flight": false,
                 "unread": null,
@@ -2660,26 +2761,45 @@ mod tests {
         let names: Vec<SelectionName> = (0..2000)
             .map(|at| format!("web/item-{at:05}").parse().expect("a path"))
             .collect();
-        let listed = ListedRun {
-            run: run(),
-            began: Some(AT.parse().expect("the test's time is one")),
-            started: Some(RunStart::new(run(), long.clone(), names)),
-            ended: None,
-            in_flight: false,
-            unread: Some(long.clone()),
+        // The longest places an aborted run can stand at: before an
+        // operation of the largest index, and in the removals, whose words
+        // are longer still.
+        let largest = AbortedAt::Operation {
+            index: (usize::MAX, usize::MAX),
         };
+        for at in [largest, AbortedAt::Removals] {
+            let listed = ListedRun {
+                run: run(),
+                began: Some(AT.parse().expect("the test's time is one")),
+                started: Some(RunStart::new(run(), long.clone(), names.clone())),
+                ended: Some(ListedEnded {
+                    at: AT.parse().expect("the test's time is one"),
+                    ending: RunEnding::Aborted {
+                        resource_epoch: usize::MAX - 1,
+                        at,
+                        by: AbortedBy::NotAnAnswer,
+                    },
+                }),
+                in_flight: false,
+                unread: Some(long.clone()),
+            };
 
-        let row = serde_json::to_value(row(&listed).expect("a row")).expect("encode");
+            let row = serde_json::to_value(row(&listed).expect("a row")).expect("encode");
 
-        let bytes = row.to_string().len();
-        assert!(bytes < bound::MAX_LIST_BYTES - 2, "{bytes} bytes");
-        assert_eq!(row["plan"], long[..bound::MAX_TEXT_BYTES]);
-        let fields: Vec<&Value> = row["shortened"]
-            .as_array()
-            .expect("an array")
-            .iter()
-            .map(|shortened| &shortened["field"])
-            .collect();
-        assert_eq!(fields, ["selection", "plan", "unread"]);
+            let bytes = row.to_string().len();
+            assert!(bytes < bound::MAX_LIST_BYTES - 2, "{at:?}: {bytes} bytes");
+            // The doc of `row` counts a row as under 13 KiB.
+            assert!(bytes < 13 * 1024, "{at:?}: {bytes} bytes");
+            assert_eq!(row["ended"]["stood"], at.words(), "{at:?}");
+            assert_eq!(row["ended"]["by"], "not-an-answer", "{at:?}");
+            assert_eq!(row["plan"], long[..bound::MAX_TEXT_BYTES]);
+            let fields: Vec<&Value> = row["shortened"]
+                .as_array()
+                .expect("an array")
+                .iter()
+                .map(|shortened| &shortened["field"])
+                .collect();
+            assert_eq!(fields, ["selection", "plan", "unread"]);
+        }
     }
 }

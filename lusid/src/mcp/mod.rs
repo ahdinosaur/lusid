@@ -2625,7 +2625,7 @@ macro_rules! canceling {
         The tool returns once the cancel is written and does not wait for the run to end. \
         `ended` is null where the run has not ended as the tool returns, \
         and else says how it ended, as a row of `runs_list` says it: \
-        `at`, `how`, `had_changes`, `kind` and `epoch`. \
+        `at`, `how`, `had_changes`, `kind`, `epoch`, `stood` and `by`. \
         `in_flight` is whether the run is in flight still: \
         read it with `run_events` until its `ended` is set. \
         `owed` is null where the run has not ended, and else names each item whose `on_change` \
@@ -3272,7 +3272,16 @@ impl<V: DevVms> Server<V> {
             A run that failed has the `kind` of its error, as `plan`, `probe`, `operation` \
             or `not-as-approved`. \
             A run that was aborted, needs approval or is not as approved has the `epoch` \
-            it stopped at, counted from 1. Each of the three is null where it does not apply. \
+            it stopped at, counted from 1. \
+            A run that was aborted has `stood`, where it stood: \
+            `before its probes`, `at its ask` or `before its operation 1.0` of its epoch, \
+            the operation named as an entry of `run_events` names one, \
+            or, for a run stopped before its first epoch, a longer form that begins \
+            `before its probes, ` and says it stood at the password's ask or in its removals. \
+            It has `by` too, what stopped it: `no`, a front end said no to its ask, \
+            `not-an-answer`, a front end wrote a line that is no answer to its ask, \
+            `cancel`, a cancel named it, or `signal`, a signal to its worker. \
+            Each of these is null where it does not apply. \
             A row holds no message and no difference: `run_events` returns both for one run, \
             in its `ended`. \
             `in_flight` is true for a run that has not ended and whose worker still holds \
@@ -3375,6 +3384,8 @@ impl<V: DevVms> Server<V> {
             with a plan error's place in the plan file or a failed probe's atom before it. \
             A run that was aborted, needs approval or is not as approved has the `epoch` \
             it stopped at, counted from 1. \
+            A run that was aborted has `stood` and `by`, as a row of `runs_list` has them: \
+            where it stood, and what stopped it. \
             A run that needs approval has its `ask`: `epoch`, an epoch's own ask that nobody \
             answered, or `unknown`, a change the preview could not know. \
             `differences` holds what a run held to a change set found other than was approved, \

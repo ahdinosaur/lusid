@@ -191,11 +191,11 @@ fn after_an_apply_of_a_scratch_plan_the_runs_tool_lists_the_run_with_how_it_ende
             "runs": [
                 of(
                     0,
-                    json!({ "how": "failed", "had_changes": null, "kind": "probe", "epoch": null })
+                    json!({ "how": "failed", "had_changes": null, "kind": "probe", "epoch": null, "stood": null, "by": null })
                 ),
                 of(
                     1,
-                    json!({ "how": "succeeded", "had_changes": true, "kind": null, "epoch": null })
+                    json!({ "how": "succeeded", "had_changes": true, "kind": null, "epoch": null, "stood": null, "by": null })
                 ),
             ],
             "cut": null,
@@ -747,6 +747,8 @@ fn the_events_tool_asked_from_0_and_then_from_each_cursor_gives_the_record_s_eve
             "had_changes": true,
             "kind": null,
             "epoch": null,
+            "stood": null,
+            "by": null,
             "message": null,
             "ask": null,
             "differences": [],

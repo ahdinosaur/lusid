@@ -133,6 +133,10 @@ fn a_held_run_the_apply_tool_started_is_canceled_by_its_handle_with_the_ask_answ
     let ended = &results.last().expect("a result")["ended"];
     assert_eq!(ended["how"], "aborted", "{ended}: {server}");
     assert_eq!(ended["epoch"], 2, "{ended}: {server}");
+    // It says where in that epoch the run stood, and that a cancel
+    // stopped it, as the final event does.
+    assert_eq!(ended["stood"], "before its probes", "{ended}: {server}");
+    assert_eq!(ended["by"], "cancel", "{ended}: {server}");
     assert_eq!(
         final_event(&project.record_file(&run)),
         json!({ "RunEnded": { "Aborted": {
