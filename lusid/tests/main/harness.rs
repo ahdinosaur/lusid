@@ -114,6 +114,7 @@ hostname = "{hostname}"
 arch = "{arch}"
 os = {os}
 plan = "./plan.lusid"
+set = "lusid-test"
 "#,
             arch = Arch::get(),
             os = this_os_toml(),
@@ -187,6 +188,7 @@ hostname = "{hostname}"
 arch = "{arch}"
 os = {os}
 plan = "./{PLAN_NAME}"
+set = "lusid-test"
 {keys}
 "#,
             arch = Arch::get(),

@@ -48,6 +48,7 @@ pub(crate) fn check_options(
     let MachineConfig {
         machine,
         plan,
+        set: _,
         params,
     } = entry;
     Ok(CheckOptions {

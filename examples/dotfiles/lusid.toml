@@ -10,6 +10,7 @@ hostname = "localhost"
 arch = "x86-64"
 os = { type = "linux", linux = "debian", debian = 13 }
 plan = "./dotfiles.lusid"
+set = "dotfiles"
 # The plan reads `system.user.home`, which is the home of the user declared
 # here: a check, a preview and an apply all read it, and none reads `$HOME`.
 # Put your own user in, so the symlinks land under your home.

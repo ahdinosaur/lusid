@@ -12,6 +12,7 @@ use thiserror::Error;
 use tokio::fs::read_to_string;
 use toml::Value;
 
+use lusid_apply::{SetName, SetNameError};
 use lusid_machine::Machine;
 use lusid_params::{DotDotAfterSymlink, resolve_by_text};
 use lusid_plan::{PlanId, PlanNameError};
@@ -59,6 +60,24 @@ pub enum ConfigError {
         machine_id: String,
         hostname: Hostname,
         this_hostname: Hostname,
+    },
+
+    /// An entry that names no managed set. The name is the one thing that
+    /// tells one description's set from another's on a machine, so
+    /// nothing stands in for it.
+    #[error(
+        "machine {machine_id:?} names no set: give its entry `set = \"<name>\"`, the name of \
+         the managed set its runs keep on the machine, as the project's own name, with a word \
+         after it where one project keeps two descriptions on one machine"
+    )]
+    NoSet { machine_id: String },
+
+    /// An entry whose `set` is not one word of an id's alphabet.
+    #[error("machine {machine_id:?}: {source}")]
+    SetNotAName {
+        machine_id: String,
+        #[source]
+        source: SetNameError,
     },
 
     #[error("failed to get hostname: {0}")]
@@ -160,16 +179,22 @@ struct MachineConfigToml {
     #[serde(flatten)]
     pub machine: Machine,
     pub plan: PathBuf,
+    /// Read as a string, so that an entry with none, or with a name that
+    /// is not one, is refused with the entry's id.
+    pub set: Option<String>,
     pub params: Option<Value>,
 }
 
 /// Per-machine entry. `plan` is the plan file's name in the project (see
-/// [`Config::plan_name`]); `params` is a raw TOML value that will be
-/// converted to JSON and handed to `lusid-apply --params`.
+/// [`Config::plan_name`]); `set` is the name of the managed set its runs
+/// keep on the machine, handed to `lusid-apply --set`; `params` is a raw
+/// TOML value that will be converted to JSON and handed to
+/// `lusid-apply --params`.
 #[derive(Debug, Clone)]
 pub struct MachineConfig {
     pub machine: Machine,
     pub plan: PlanId,
+    pub set: SetName,
     pub params: Option<Value>,
 }
 
@@ -243,6 +268,7 @@ impl Config {
                 let MachineConfig {
                     machine,
                     plan,
+                    set: _,
                     params: _,
                 } = config;
                 let Machine {
@@ -320,8 +346,18 @@ impl Config {
                 let MachineConfigToml {
                     machine,
                     plan,
+                    set,
                     params,
                 } = config;
+                let set = set
+                    .ok_or_else(|| ConfigError::NoSet {
+                        machine_id: name.clone(),
+                    })?
+                    .parse()
+                    .map_err(|source| ConfigError::SetNotAName {
+                        machine_id: name.clone(),
+                        source,
+                    })?;
                 let plan = Self::plan_name(config_path, &plan).map_err(|source| {
                     ConfigError::PlanNotInProject {
                         machine_id: name.clone(),
@@ -333,6 +369,7 @@ impl Config {
                 let config = MachineConfig {
                     machine,
                     plan,
+                    set,
                     params,
                 };
                 Ok((name, config))
@@ -426,6 +463,13 @@ mod tests {
     /// Load a `lusid.toml` that holds one machine under the key `key`,
     /// spelled as TOML spells a key, from a scratch directory.
     async fn load_with_key(key: &str) -> Result<Config, ConfigError> {
+        load_entry(key, r#"set = "web""#).await
+    }
+
+    /// Load a `lusid.toml` that holds one machine under the key `key`,
+    /// whose entry holds the lines `lines` beside its facts and its plan,
+    /// from a scratch directory.
+    async fn load_entry(key: &str, lines: &str) -> Result<Config, ConfigError> {
         let dir = tempfile::tempdir().expect("make a scratch directory");
         let toml = format!(
             r#"
@@ -434,11 +478,64 @@ hostname = "web-a"
 arch = "x86-64"
 os = {{ type = "linux", linux = "debian", debian = 13 }}
 plan = "./plan.lusid"
+{lines}
 "#
         );
         std::fs::write(dir.path().join("lusid.toml"), toml).expect("write lusid.toml");
         let cli = Cli::try_parse_from(["lusid", "machines", "list"]).expect("the command reads");
         Config::load(dir.path(), &cli).await
+    }
+
+    #[tokio::test]
+    async fn an_entry_that_names_no_set_does_not_load_and_the_error_names_the_entry() {
+        // The name is the one thing that tells two descriptions' sets
+        // apart on a machine, so no default stands in for it.
+        let error = load_entry("web", "")
+            .await
+            .expect_err("an entry with no set is refused");
+        let ConfigError::NoSet { machine_id } = &error else {
+            panic!("the entry is refused for its missing set, not: {error}");
+        };
+        assert_eq!(machine_id, "web");
+        assert!(
+            error.to_string().contains(r#"machine "web" names no set"#),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_set_off_an_id_s_alphabet_does_not_load_and_the_error_names_the_entry_and_the_name() {
+        for name in [
+            "",
+            "Wormfarm",
+            "worm.farm",
+            "../etc",
+            "-wormfarm",
+            "worm farm",
+        ] {
+            let error = load_entry("web", &format!("set = {name:?}"))
+                .await
+                .expect_err(&format!("the set {name:?} is refused"));
+            let ConfigError::SetNotAName { machine_id, source } = &error else {
+                panic!("the set {name:?} is refused for its form, not: {error}");
+            };
+            assert_eq!((machine_id.as_str(), source.name.as_str()), ("web", name));
+            let message = error.to_string();
+            assert!(
+                message.contains(r#"machine "web""#) && message.contains(&format!("{name:?}")),
+                "the refusal names the entry and {name:?}: {message}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_entry_s_set_is_its_name() {
+        for name in ["wormfarm", "wormfarm-nas", "worm-screen", "2"] {
+            let config = load_entry("web", &format!("set = {name:?}"))
+                .await
+                .unwrap_or_else(|error| panic!("the set {name:?} loads: {error}"));
+            assert_eq!(config.machines["web"].set.as_str(), name);
+        }
     }
 
     #[tokio::test]
@@ -495,6 +592,7 @@ plan = "./plan.lusid"
         let machine = |toml: &str| MachineConfig {
             machine: toml::from_str(toml).unwrap(),
             plan: PlanId::Path(PathBuf::from("plan.lusid")),
+            set: "web".parse().expect("the test's set is a name"),
             params: Some(toml::from_str("secret = \"not listed\"").unwrap()),
         };
         let config = Config {

@@ -1668,6 +1668,7 @@ where
     let MachineConfig {
         plan,
         machine,
+        set,
         params,
     } = config.get_machine(&machine_id)?;
     let job = Job {
@@ -1679,6 +1680,7 @@ where
         secrets_place: None,
         log: &config.log,
         system: check::declared_system(&machine),
+        set,
         params: params.as_ref(),
         mode,
     };
@@ -2455,6 +2457,7 @@ where
     let MachineConfig {
         plan,
         machine,
+        set,
         params,
     } = entry;
     let remote = machine
@@ -2475,6 +2478,7 @@ where
         secrets_place,
         log: &config.log,
         system: check::declared_system(&machine),
+        set,
         params: params.as_ref(),
         mode,
     };
@@ -3246,6 +3250,7 @@ where
     let MachineConfig {
         plan,
         machine,
+        set,
         params,
     } = entry;
     let DevVm {
@@ -3263,6 +3268,7 @@ where
         secrets_place,
         log: &config.log,
         system: check::declared_system(&machine),
+        set,
         params: params.as_ref(),
         mode,
     };
@@ -3521,6 +3527,7 @@ async fn ssh_dev(config: Config, machine_id: String) -> Result<(), AppError> {
     let MachineConfig {
         plan: _,
         machine,
+        set: _,
         params: _,
     } = config.get_machine(&machine_id)?;
 
@@ -3940,6 +3947,7 @@ mod tests {
             secrets_place: None,
             log: "info",
             system: check::declared_system(&web_entry(None).machine),
+            set: web_entry(None).set,
             params: None,
             mode: Mode::Apply {
                 approval: Approval::Yes {
@@ -4456,7 +4464,7 @@ mod tests {
                 format!("put the directory /project/plans at {DEPLOYS_RUN}/project/plans"),
                 format!("put {json:?} at {DEPLOYS_RUN}/change-set.json, mode 600"),
                 format!(
-                    r#"start sudo -n /var/lib/lusid/lusid-apply --root {DEPLOYS_RUN}/project --plan {DEPLOYS_RUN}/project/plans/web.lusid --log info {SYSTEM} --guest-mode --identity /etc/ssh/ssh_host_ed25519_key --secrets-dir {DEPLOYS_RUN}/secrets --change-set {DEPLOYS_RUN}/change-set.json --change-set-name preview.jsonl --params '{{"greeting":"it'\''s on"}}' --stage-of deploy --staged t --carry-on"#
+                    r#"start sudo -n /var/lib/lusid/lusid-apply --root {DEPLOYS_RUN}/project --plan {DEPLOYS_RUN}/project/plans/web.lusid --log info {SYSTEM} --set web --guest-mode --identity /etc/ssh/ssh_host_ed25519_key --secrets-dir {DEPLOYS_RUN}/secrets --change-set {DEPLOYS_RUN}/change-set.json --change-set-name preview.jsonl --params '{{"greeting":"it'\''s on"}}' --stage-of deploy --staged t --carry-on"#
                 ),
                 "the worker ended".to_owned(),
                 "close".to_owned(),
@@ -4487,7 +4495,7 @@ mod tests {
                 format!("put the directory /project/plans at {ROOTS_RUN}/project/plans"),
                 format!(
                     "start /var/lib/lusid/lusid-apply --root {ROOTS_RUN}/project \
-                     --plan {ROOTS_RUN}/project/plans/web.lusid --log info {SYSTEM} --parse-only \
+                     --plan {ROOTS_RUN}/project/plans/web.lusid --log info {SYSTEM} --set web --parse-only \
                      --stage-of root --staged t --carry-on"
                 ),
                 "the worker ended".to_owned(),
@@ -4521,7 +4529,7 @@ mod tests {
                 format!(r#"put "sealed" at {DEV_RUN}/secrets/api_token.age"#),
                 format!(
                     "start /home/debian/lusid-apply --root {DEV_RUN}/project \
-                     --plan {DEV_RUN}/project/plans/web.lusid --log info {SYSTEM} --guest-mode \
+                     --plan {DEV_RUN}/project/plans/web.lusid --log info {SYSTEM} --set web --guest-mode \
                      --identity {DEV_RUN}/identity --secrets-dir {DEV_RUN}/secrets --yes \
                      --stage-of debian --staged t --carry-on"
                 ),
@@ -4599,7 +4607,7 @@ mod tests {
                 format!("put the directory /project/plans at {DEBIANS_RUN}/project/plans"),
                 format!(
                     "start sudo -n /var/lib/lusid/lusid-apply --root {DEBIANS_RUN}/project \
-                     --plan {DEBIANS_RUN}/project/plans/web.lusid --log info {system} --yes \
+                     --plan {DEBIANS_RUN}/project/plans/web.lusid --log info {system} --set web --yes \
                      --stage-of debian --staged t --carry-on"
                 ),
                 "the worker ended".to_owned(),
@@ -4640,7 +4648,7 @@ mod tests {
                 format!("put the directory /project/plans at {DEV_RUN}/project/plans"),
                 format!(
                     "start /home/debian/lusid-apply --root {DEV_RUN}/project \
-                     --plan {DEV_RUN}/project/plans/web.lusid --log info {SYSTEM} --yes \
+                     --plan {DEV_RUN}/project/plans/web.lusid --log info {SYSTEM} --set web --yes \
                      --stage-of debian --staged t --carry-on"
                 ),
                 "the worker ended".to_owned(),
@@ -4681,7 +4689,7 @@ mod tests {
                 format!("put the directory /project/plans at {RUN}/project/plans"),
                 format!(
                     "start /srv/deploy/lusid-apply --root {RUN}/project \
-                     --plan {RUN}/project/plans/web.lusid --log info {system} --yes \
+                     --plan {RUN}/project/plans/web.lusid --log info {system} --set web --yes \
                      --stage-of deploy --staged t --carry-on"
                 ),
                 "the worker ended".to_owned(),
@@ -4756,7 +4764,7 @@ mod tests {
                 &format!(r#"put "sealed" at {DEBIANS_RUN}/secrets/api_token.age"#),
                 &format!(
                     "start sudo -n /var/lib/lusid/lusid-apply --root {DEBIANS_RUN}/project \
-                     --plan {DEBIANS_RUN}/project/plans/web.lusid --log info {SYSTEM} --guest-mode \
+                     --plan {DEBIANS_RUN}/project/plans/web.lusid --log info {SYSTEM} --set web --guest-mode \
                      --identity {DEBIANS_RUN}/identity --secrets-dir {DEBIANS_RUN}/secrets --yes \
                      --stage-of debian --staged t --carry-on"
                 ),
@@ -4879,6 +4887,7 @@ remote = { host = "web-a.invalid" }
         MachineConfig {
             machine,
             plan: PlanId::Path(PathBuf::from("plans/web.lusid")),
+            set: "web".parse().expect("the test's set is a name"),
             params,
         }
     }
@@ -5401,7 +5410,7 @@ setup: (params, system) =>
         assert_eq!(
             local.shell_line(),
             format!(
-                "lusid-apply --root /project --plan /project/plans/web.lusid --log info {SYSTEM} \
+                "lusid-apply --root /project --plan /project/plans/web.lusid --log info {SYSTEM} --set web \
                  --preview"
             )
         );
@@ -5420,7 +5429,7 @@ setup: (params, system) =>
                 "preview web --dev",
                 format!(
                     "start /home/debian/lusid-apply --root {DEV_RUN}/project \
-                     --plan {DEV_RUN}/project/plans/web.lusid --log info {SYSTEM} --preview \
+                     --plan {DEV_RUN}/project/plans/web.lusid --log info {SYSTEM} --set web --preview \
                      --stage-of debian --staged t --carry-on"
                 ),
             ),
@@ -5428,7 +5437,7 @@ setup: (params, system) =>
                 "preview web",
                 format!(
                     "start /var/lib/lusid/lusid-apply --root {ROOTS_RUN}/project \
-                     --plan {ROOTS_RUN}/project/plans/web.lusid --log info {SYSTEM} --preview \
+                     --plan {ROOTS_RUN}/project/plans/web.lusid --log info {SYSTEM} --set web --preview \
                      --stage-of root --staged t --carry-on"
                 ),
             ),
@@ -5649,7 +5658,7 @@ setup: (params, system) =>
             assert_eq!(
                 command.shell_line(),
                 format!(
-                    "lusid-apply --root /project --plan /project/plans/web.lusid --log info {SYSTEM}{flag}"
+                    "lusid-apply --root /project --plan /project/plans/web.lusid --log info {SYSTEM} --set web{flag}"
                 ),
                 "{:?}",
                 job.mode
@@ -5664,6 +5673,93 @@ setup: (params, system) =>
             // A run held to no change set has no file for a way to stage.
             assert_eq!(job.change_set_file().unwrap(), None, "{:?}", job.mode);
         }
+    }
+
+    #[tokio::test]
+    async fn the_line_each_way_in_builds_for_a_run_carries_the_set_its_entry_names() {
+        // A name of the entry's own, so the line is seen to carry what the
+        // entry wrote, and no name a way or a test job holds.
+        let project = scratch_project(&[("plans/web.lusid", TOOLS_PLAN)]);
+        let project = project.path();
+        let mut entry = web_entry(None);
+        entry.set = "wormfarm-nas".parse().expect("the test's set is a name");
+        let job = |mode| Job {
+            root: project,
+            set: entry.set.clone(),
+            mode,
+            ..job()
+        };
+        // The word after `--set` on `line`, which holds it once.
+        let set_of = |line: &str| {
+            let words = shell_words::split(line).expect("the line splits into words");
+            let at: Vec<usize> = (0..words.len())
+                .filter(|&at| words[at] == "--set")
+                .collect();
+            assert_eq!(at.len(), 1, "--set is in {line:?} once");
+            words[at[0] + 1].clone()
+        };
+        let started = |steps: Vec<String>| {
+            let mut started = steps.into_iter().filter(|step| step.starts_with("start "));
+            started.next().expect("the way started its worker")
+        };
+
+        // The local way hands `Job::command` the project where it is, for
+        // a run of each mode.
+        let approve = |approval| Mode::Apply { approval };
+        let modes = [
+            approve(Approval::Asked {
+                selection: Vec::new(),
+            }),
+            approve(Approval::Yes {
+                selection: Vec::new(),
+            }),
+            Mode::Preview {
+                selection: Vec::new(),
+            },
+            Mode::Parse,
+        ];
+        for mode in modes {
+            let line = job(mode)
+                .command(
+                    "lusid-apply",
+                    &project.to_string_lossy(),
+                    Vec::new(),
+                    None,
+                    None,
+                )
+                .unwrap()
+                .shell_line();
+            assert_eq!(set_of(&line), "wormfarm-nas", "the local way: {line}");
+        }
+
+        // The dev way builds its job from the entry in the config.
+        let session = clean_session(Some(0));
+        let steps = session.steps();
+        parse_in_the_dev_vm(config_of(project, entry.clone()), session)
+            .await
+            .expect("the run in the dev VM went on");
+        let dev = started(steps.taken());
+        assert_eq!(set_of(&dev), "wormfarm-nas", "the dev way: {dev}");
+
+        // The remote way.
+        let session = clean_session(Some(0));
+        let steps = session.steps();
+        let remote = remote_as("root");
+        run_within_budget(
+            remote_way(session, job(Mode::Parse), &remote, Vec::new()),
+            "parse web",
+        )
+        .await
+        .expect("the run over SSH went on");
+        let remote = started(steps.taken());
+        assert_eq!(set_of(&remote), "wormfarm-nas", "the remote way: {remote}");
+
+        // A read of the records is no run, and is told no set.
+        let read = job(Mode::Runs(Read::List))
+            .command("lusid-apply", "", Vec::new(), None, None)
+            .unwrap()
+            .shell_line();
+        assert!(!read.contains("--set"), "{read}");
     }
 
     /// A run's name, as a `runs` is given one.
@@ -6450,7 +6546,7 @@ setup: (params, system) =>
             assert_eq!(
                 command.shell_line(),
                 format!(
-                    "lusid-apply --root /project --plan /project/plans/web.lusid --log info {SYSTEM}{flags}"
+                    "lusid-apply --root /project --plan /project/plans/web.lusid --log info {SYSTEM} --set web{flags}"
                 ),
                 "answers: {answers}"
             );
@@ -6482,7 +6578,7 @@ setup: (params, system) =>
             assert_eq!(
                 command.shell_line(),
                 format!(
-                    "lusid-apply --root /project --plan /project/plans/web.lusid --log info {SYSTEM}{flag} \
+                    "lusid-apply --root /project --plan /project/plans/web.lusid --log info {SYSTEM} --set web{flag} \
                      --select web/nginx --select 'file:/etc/my motd'"
                 ),
                 "{:?}",
@@ -6534,7 +6630,7 @@ setup: (params, system) =>
         assert_eq!(
             local.shell_line(),
             format!(
-                "lusid-apply --root /project --plan /project/plans/web.lusid --log info {SYSTEM} \
+                "lusid-apply --root /project --plan /project/plans/web.lusid --log info {SYSTEM} --set web \
                  --change-set /cache/7.change-set.json --change-set-name preview.jsonl"
             )
         );
@@ -6560,7 +6656,7 @@ setup: (params, system) =>
                 format!("put {json:?} at {DEV_RUN}/change-set.json, mode 600"),
                 format!(
                     "start /home/debian/lusid-apply --root {DEV_RUN}/project \
-                     --plan {DEV_RUN}/project/plans/web.lusid --log info {SYSTEM} \
+                     --plan {DEV_RUN}/project/plans/web.lusid --log info {SYSTEM} --set web \
                      --change-set {DEV_RUN}/change-set.json --change-set-name preview.jsonl \
                      --stage-of debian --staged t --carry-on"
                 ),
@@ -6598,7 +6694,7 @@ setup: (params, system) =>
                 format!("put {json:?} at {ROOTS_RUN}/change-set.json, mode 600"),
                 format!(
                     "start /var/lib/lusid/lusid-apply --root {ROOTS_RUN}/project \
-                     --plan {ROOTS_RUN}/project/plans/web.lusid --log info {SYSTEM} \
+                     --plan {ROOTS_RUN}/project/plans/web.lusid --log info {SYSTEM} --set web \
                      --change-set {ROOTS_RUN}/change-set.json --change-set-name preview.jsonl \
                      --stage-of root --staged t --carry-on"
                 ),
@@ -6647,7 +6743,7 @@ setup: (params, system) =>
                 format!("put the directory /my project at {DEV_RUN}/project"),
                 format!(
                     "start /home/debian/lusid-apply --root {DEV_RUN}/project \
-                     --plan '{DEV_RUN}/project/web plan.lusid' --log info {SYSTEM} --yes \
+                     --plan '{DEV_RUN}/project/web plan.lusid' --log info {SYSTEM} --set web --yes \
                      --stage-of debian --staged t --carry-on"
                 ),
                 "the worker ended".to_owned(),

@@ -710,6 +710,7 @@ arch = "x86-64"
 os = { type = "linux", linux = "debian", debian = 13 }
 remote = { host = "web-a.lan" }
 plan = "./plans/web.lusid"
+set = "web"
 
 [machines.db]
 hostname = "db-a"
@@ -717,6 +718,7 @@ arch = "x86-64"
 os = { type = "linux", linux = "debian", debian = 13 }
 remote = { host = "db-a.lan" }
 plan = "./plans/web.lusid"
+set = "web"
 "#;
         let plan = r#"name: "web"
 version: "0.1.0"

@@ -169,7 +169,7 @@ impl Scratch {
             .arg(&root)
             .arg("--plan")
             .arg(&plan_path)
-            .args(["--system", &declared()])
+            .args(["--system", &declared(), "--set", SET])
             .args(args);
         read_run(wait_on(command, &[]))
     }
@@ -281,7 +281,7 @@ fn worker_command(
         .arg(root)
         .arg("--plan")
         .arg(plan_path)
-        .args(["--system", &declared()])
+        .args(["--system", &declared(), "--set", SET])
         .args(args);
     command
 }
@@ -308,6 +308,10 @@ pub(crate) fn this_os() -> Value {
         .clone()
 }
 
+/// The name of the managed set every run here is handed as `--set`
+/// unless its test hands it another.
+pub(crate) const SET: &str = "lusid-test";
+
 /// What every worker here is handed as `--system` unless its test hands
 /// it another: a hostname and a user that are not the test machine's,
 /// and the test machine's OS.
@@ -326,13 +330,15 @@ pub(crate) fn declared() -> String {
 }
 
 /// Run the built worker over `plan` in `dir` as [`run_worker`] does,
-/// handed `system` as its `--system`, and no `--system` with none, with
-/// `args` after it. Its exit code, its stdout and its stderr: a worker a
-/// test hands no facts writes no stream.
+/// handed `system` as its `--system` and `set` as its `--set`, and neither
+/// argument where it is given none, with `args` after them. Its exit code,
+/// its stdout and its stderr: a worker a test hands no facts, or no set,
+/// writes no stream.
 pub(crate) fn run_handed(
     dir: &Path,
     plan: &str,
     system: Option<&Value>,
+    set: Option<&str>,
     args: &[&str],
 ) -> (Option<i32>, String, String) {
     let root = dir.join("project");
@@ -347,6 +353,9 @@ pub(crate) fn run_handed(
         .arg(&plan_path);
     if let Some(system) = system {
         command.arg("--system").arg(system.to_string());
+    }
+    if let Some(set) = set {
+        command.args(["--set", set]);
     }
     command.args(args);
     let output = wait_on(command, &[]);
@@ -405,6 +414,8 @@ pub(crate) fn run_on_a_terminal(dir: &Path, plan: &str, args: &[&str]) -> (Optio
         &plan_path.to_string_lossy(),
         "--system",
         &declared(),
+        "--set",
+        SET,
     ]
     .into_iter()
     .chain(args.iter().copied())
@@ -542,7 +553,7 @@ impl Machine {
             .arg(staged.join("project"))
             .arg("--plan")
             .arg(staged.join("project").join("plan.lusid"))
-            .args(["--system", &declared()]);
+            .args(["--system", &declared(), "--set", SET]);
         command
     }
 
@@ -1046,7 +1057,7 @@ pub(crate) fn start_worker_under(
         .arg(&root)
         .arg("--plan")
         .arg(&plan_path)
-        .args(["--system", &declared()])
+        .args(["--system", &declared(), "--set", SET])
         .args(args);
     let mut command = command.into_std();
     command.envs(env.iter().map(|(name, value)| (name, value)));

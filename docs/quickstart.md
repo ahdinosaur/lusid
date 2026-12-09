@@ -22,9 +22,10 @@ hostname = "dev"       # this machine's, as `hostname` prints it
 arch = "x86-64"
 os = { type = "linux", linux = "debian", debian = 13 }
 plan = "./dev.lusid"
+set = "my-machine"     # the project's own name
 ```
 
-Set `hostname` to whatever `hostname` prints on this machine, and `os` to its OS. This entry has no `remote`, so it is the machine lusid runs on: you name it by its id (`workstation` here), and lusid refuses it where its `hostname` is not this machine's. A run ends before it probes anything where the `os` is not the machine's. A plan reads all of the entry's facts as [`system`](./reference/system.md). One `lusid.toml` can describe many machines.
+Set `hostname` to whatever `hostname` prints on this machine, and `os` to its OS. This entry has no `remote`, so it is the machine lusid runs on: you name it by its id (`workstation` here), and lusid refuses it where its `hostname` is not this machine's. A run ends before it probes anything where the `os` is not the machine's. A plan reads all of the entry's facts as [`system`](./reference/system.md). Every entry names its [`set`](./reference/lusid-toml.md#set), the name of what lusid keeps on the machine: write the project's own name. One `lusid.toml` can describe many machines.
 
 ## 3. Write the plan
 

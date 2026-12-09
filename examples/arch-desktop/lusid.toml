@@ -13,4 +13,5 @@ hostname = "desktop"
 arch = "x86-64"
 os = { type = "linux", linux = "arch" }
 plan = "./desktop.lusid"
+set = "arch-desktop"
 params = { username = "me", password = "me" }

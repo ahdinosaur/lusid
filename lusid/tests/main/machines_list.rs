@@ -21,6 +21,7 @@ hostname = "web-a"
 arch = "aarch64"
 os = { type = "linux", linux = "arch" }
 plan = "./plans/web.lusid"
+set = "lusid-test"
 remote = { host = "web-a.lan", port = 2222 }
 "#,
     );

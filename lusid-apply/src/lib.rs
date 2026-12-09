@@ -92,6 +92,7 @@ use crate::record::{Held, Record};
 pub use crate::record::{RECORDS_KEPT, RecordError, make_private_dir};
 use crate::run::{Effect, Ending, Input, Probe, Run, Writes};
 pub use crate::session::{OwnSessionError, never_wait_on, own_session};
+pub use crate::set::{SetName, SetNameError};
 pub use crate::staged::{Holder, Staged, StagedError, held_line, staged_for};
 
 mod answers;
@@ -105,6 +106,7 @@ mod read;
 mod record;
 mod run;
 mod session;
+mod set;
 mod staged;
 
 /// Inputs for [`apply`]. `root_path` is the project's directory as this
@@ -167,6 +169,10 @@ pub struct ApplyOptions {
     pub offline: bool,
     /// Whether the run applies, previews or only parses.
     pub mode: Mode,
+    /// The managed set the run keeps on this machine, by the name its
+    /// entry in `lusid.toml` writes, which every way in hands the worker
+    /// as `--set`.
+    pub set: SetName,
     /// Whether the run is the worker's own: stdout takes its stream only
     /// as far as the line that names the run, [`AppUpdate::RunStarted`],
     /// and the record alone holds every line after it. A stdout that fails
@@ -1275,6 +1281,7 @@ async fn run(
         system,
         offline,
         mode,
+        set: _,
         carry_on: _,
         answers,
         hold: _,

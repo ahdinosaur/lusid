@@ -5,7 +5,7 @@
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use crate::harness::{Run, Scratch, read_with, run_handed, this_os};
+use crate::harness::{Run, SET, Scratch, read_with, run_handed, this_os};
 
 /// A plan whose one directory is named for every fact a plan reads.
 const FACTS_PLAN: &str = r#"name: "scratch"
@@ -80,7 +80,7 @@ fn system(arch: &str, os: &Value) -> Value {
 
 /// The run of a worker over `plan`, handed `system`.
 fn run(dir: &TempDir, plan: &str, system: &Value, args: &[&str]) -> Run {
-    let (code, stdout, stderr) = run_handed(dir.path(), plan, Some(system), args);
+    let (code, stdout, stderr) = run_handed(dir.path(), plan, Some(system), Some(SET), args);
     Run::of(code, stdout, stderr)
 }
 
@@ -188,7 +188,7 @@ fn a_worker_handed_no_declared_facts_refuses_by_name() {
     let dir = scratch.dir.path();
 
     for args in [&["--parse-only"][..], &["--preview"][..], &["--yes"][..]] {
-        let (code, stdout, stderr) = run_handed(dir, &plan, None, args);
+        let (code, stdout, stderr) = run_handed(dir, &plan, None, Some(SET), args);
 
         assert_eq!(code, Some(2), "{args:?}: {stderr}");
         assert_eq!(stdout, "", "{args:?}");
@@ -207,7 +207,8 @@ fn a_worker_handed_no_declared_facts_refuses_by_name() {
         .as_object_mut()
         .and_then(|facts| facts.remove("user"));
     misspelled["usr"] = user.expect("the system holds a user");
-    let (code, stdout, stderr) = run_handed(dir, &plan, Some(&misspelled), &["--preview"]);
+    let (code, stdout, stderr) =
+        run_handed(dir, &plan, Some(&misspelled), Some(SET), &["--preview"]);
     assert_eq!(code, Some(2), "{stderr}");
     assert_eq!(stdout, "", "{stderr}");
     assert!(stderr.contains("unknown field `usr`"), "{stderr}");

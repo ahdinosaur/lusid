@@ -19,9 +19,10 @@
 //!   the plan, as on a command line that does not read. A `--plan` that
 //!   lies outside the project at `--root` is such a command line, and
 //!   writes no stream. So is a run with no `--system`: the worker reads
-//!   no fact off its machine in its place. A run whose `--system` declares
-//!   another OS than the machine's exits `2` too, by its final event,
-//!   before any probe.
+//!   no fact off its machine in its place. So is a run with no `--set`, or
+//!   one whose `--set` is no set's name. A run whose
+//!   `--system` declares another OS than the machine's exits `2` too, by
+//!   its final event, before any probe.
 //! - `3` where the change set of `--change-set` was not applied in full:
 //!   it was refused before any probe, or the run stopped at an epoch that
 //!   is not as it approved: the machine or the plan has changed since the
@@ -100,8 +101,8 @@ use tracing::{debug, error, warn};
 use tracing_subscriber::{EnvFilter, fmt};
 
 use lusid_apply::{
-    ApplyOptions, Approval, Hold, Holder, Mode, Read, ReadError, RunNotSucceeded, Staged, apply,
-    never_wait_on, own_session, plan_in_project, read_records,
+    ApplyOptions, Approval, Hold, Holder, Mode, Read, ReadError, RunNotSucceeded, SetName, Staged,
+    apply, never_wait_on, own_session, plan_in_project, read_records,
 };
 use lusid_apply_stdio::RunName;
 use lusid_ctx::{Paths, PathsError};
@@ -111,10 +112,11 @@ use lusid_system::System;
 /// a read of the records takes none of. `stage_of` is not here, since what
 /// holds a run's directory takes it and none of these: it names what it
 /// conflicts with itself.
-const OF_A_RUN: [&str; 17] = [
+const OF_A_RUN: [&str; 18] = [
     "root_path",
     "plan_path",
     "system",
+    "set",
     "offline",
     "params_json",
     "identity_path",
@@ -164,6 +166,15 @@ struct Cli {
     /// operation runs as the user this worker runs as.
     #[arg(long = "system", value_name = "JSON", value_parser = parse_system)]
     system: Option<System>,
+
+    /// The name of the managed set the run keeps on this machine: the
+    /// `set` of the machine's entry in `lusid.toml`, as `wormfarm`. Every
+    /// way in hands it on. Every run takes it, and one with none is
+    /// refused, as is one with a name that is not one or more of the
+    /// letters `a` to `z`, digits and `-`, the first a letter or a digit.
+    /// A read of the records, a cancel and `--hold-staged` take none.
+    #[arg(long = "set", value_name = "NAME")]
+    set: Option<SetName>,
 
     /// This machine is not booted: the worker was started inside a root,
     /// a directory that holds a root file system, as root. The worker is
@@ -633,6 +644,16 @@ async fn run(cli: Cli, paths: Result<Paths, PathsError>) -> i32 {
         return 2;
     };
 
+    // A run's set is told apart from another description's by the entry's
+    // name alone: nothing stands in for it.
+    let Some(set) = cli.set else {
+        error!(
+            "--set is not given, and every run takes it: the name of the managed set the run \
+             keeps on this machine, which the machine's entry in lusid.toml gives"
+        );
+        return 2;
+    };
+
     // `--change-set-name` names a change set, and says nothing of a run
     // held to none. Without `--change-set` it is a command line the worker
     // cannot use, so it ends as one that does not read: with no stream.
@@ -679,6 +700,7 @@ async fn run(cli: Cli, paths: Result<Paths, PathsError>) -> i32 {
         guest_mode: cli.guest_mode,
         system,
         offline: cli.offline,
+        set,
         mode: if cli.parse_only {
             Mode::ParseOnly
         } else if cli.preview {

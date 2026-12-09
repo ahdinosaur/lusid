@@ -22,7 +22,7 @@ use std::{
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 
-use lusid_apply::Read;
+use lusid_apply::{Read, SetName};
 use lusid_apply_stdio::{ChangeSet, RunName};
 use lusid_cmd::Command;
 use lusid_machine::Machine;
@@ -299,6 +299,11 @@ pub(crate) struct Job<'a> {
     /// runs, and what a check of it reads.
     pub system: System,
 
+    /// The name of the managed set the machine's entry names, handed to
+    /// the worker as `--set` by every way in, so a run of one entry is told
+    /// one name whichever way reached its machine.
+    pub set: SetName,
+
     /// The machine's `params` in `lusid.toml`, handed to the worker as
     /// JSON.
     pub params: Option<&'a toml::Value>,
@@ -407,7 +412,8 @@ impl Job<'_> {
     /// `--change-set-name`.
     ///
     /// The worker is told what the plan reads as `system`, the entry's
-    /// declared facts, as `--system`: it reads none off its machine.
+    /// declared facts, as `--system`: it reads none off its machine. And
+    /// it is told the name of the set the entry names, as `--set`.
     ///
     /// Each name of the run's selection is handed on as `--select <name>`.
     ///
@@ -474,6 +480,8 @@ impl Job<'_> {
             self.log.to_owned(),
             "--system".to_owned(),
             serde_json::to_string(&self.system).map_err(AppError::SystemToJson)?,
+            "--set".to_owned(),
+            self.set.to_string(),
         ];
         args.extend(secrets);
         if let Some(place) = &self.secrets_place {

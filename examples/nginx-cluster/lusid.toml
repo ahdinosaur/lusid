@@ -10,6 +10,7 @@ arch = "x86-64"
 os = { type = "linux", linux = "debian", debian = 13 }
 vm = { graphics = false }
 plan = "./web-server.lusid"
+set = "nginx-cluster"
 params = { greeting = "Hello from web-a!" }
 
 [machines.web-b]
@@ -18,4 +19,5 @@ arch = "x86-64"
 os = { type = "linux", linux = "debian", debian = 13 }
 vm = { graphics = false }
 plan = "./web-server.lusid"
+set = "nginx-cluster"
 params = { greeting = "Hello from web-b!" }

@@ -73,6 +73,7 @@ hostname = "{ANOTHER_HOSTNAME}"
 arch = "{arch}"
 os = {os}
 plan = "./{plan}"
+set = "lusid-test"
 remote = {{ host = "{NO_SUCH_HOST}", user = "{LOGIN}" }}
 {keys}
 "#,
@@ -489,6 +490,7 @@ hostname = "{hostname}"
 arch = "{arch}"
 os = {os}
 plan = "./{PLAN_NAME}"
+set = "lusid-test"
 {keys}
 "#,
         arch = Arch::get(),

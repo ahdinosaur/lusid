@@ -53,6 +53,7 @@ hostname = "my-server"
 arch = "x86-64"
 os = { type = "linux", linux = "debian", debian = 13 }
 plan = "./server.lusid"
+set = "my-project"
 remote = { host = "my-server.example.com" }
 ```
 

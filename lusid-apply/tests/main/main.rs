@@ -14,6 +14,7 @@ mod podman;
 mod preview;
 mod read;
 mod record;
+mod set;
 mod sources;
 mod staged;
 mod sudo;

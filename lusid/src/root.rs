@@ -1049,6 +1049,7 @@ where
     let MachineConfig {
         plan,
         machine,
+        set,
         params,
     } = entry;
     let worker = embedded::embedded_lusid_apply(machine.arch)?;
@@ -1059,6 +1060,7 @@ where
         secrets_place,
         log: &config.log,
         system: check::declared_system(&machine),
+        set,
         params: params.as_ref(),
         mode,
     };
@@ -1298,6 +1300,7 @@ os = { type = "linux", linux = "debian", debian = 13 }
             secrets_place: None,
             log: "info",
             system: check::declared_system(&entry),
+            set: "web".parse().expect("the test's set is a name"),
             params: None,
             mode,
         }
@@ -1345,7 +1348,7 @@ os = { type = "linux", linux = "debian", debian = 13 }
                 // on, and is handed no secrets.
                 format!(
                     "start /run/lusid/lusid-apply --root /run/lusid/project --plan \
-                     /run/lusid/project/plans/web.lusid --log info --system {system} --yes \
+                     /run/lusid/project/plans/web.lusid --log info --system {system} --set web --yes \
                      --offline"
                 ),
                 "the worker ended".to_owned(),

@@ -204,6 +204,7 @@ hostname = "web-{index:04}"
 arch = "aarch64"
 os = {{ type = "linux", linux = "arch" }}
 plan = "./plans/web.lusid"
+set = "lusid-test"
 remote = {{ host = "web-{index:04}.lan" }}
 "#
         ));
@@ -1089,6 +1090,7 @@ hostname = "lusid-test-no-such-host"
 arch = "aarch64"
 os = { type = "linux", linux = "arch" }
 plan = "./plan.lusid"
+set = "lusid-test"
 "#,
     );
     fs::write(project.config_file(), config).expect("write lusid.toml");

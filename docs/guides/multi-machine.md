@@ -12,6 +12,7 @@ hostname = "web-a"
 arch = "x86-64"
 os = { type = "linux", linux = "debian", debian = 13 }
 plan = "./web-server.lusid"
+set = "nginx-cluster"
 params = { greeting = "Hello from web-a!" }
 
 [machines.web-b]
@@ -19,10 +20,11 @@ hostname = "web-b"
 arch = "x86-64"
 os = { type = "linux", linux = "debian", debian = 13 }
 plan = "./web-server.lusid"
+set = "nginx-cluster"
 params = { greeting = "Hello from web-b!" }
 ```
 
-The shared plan reads `params.greeting`; each machine gets a different value through `lusid.toml`. See [`examples/nginx-cluster/web-server.lusid`](../../examples/nginx-cluster/web-server.lusid) for the complete plan.
+The shared plan reads `params.greeting`; each machine gets a different value through `lusid.toml`. Both entries name one [`set`](../reference/lusid-toml.md#set), the project's own name: each machine keeps its own set under that name. See [`examples/nginx-cluster/web-server.lusid`](../../examples/nginx-cluster/web-server.lusid) for the complete plan.
 
 Apply to each, here in its dev VM:
 
@@ -43,10 +45,12 @@ Just point each machine entry at its own plan file:
 [machines.web]
 hostname = "web"
 plan = "./plans/web.lusid"
+set = "my-project"
 
 [machines.db]
 hostname = "db"
 plan = "./plans/db.lusid"
+set = "my-project"
 ```
 
 You can still share components - `web.lusid` and `db.lusid` can both `module: "./shared/common.lusid"` to pull in monitoring, base packages, whatever's common.

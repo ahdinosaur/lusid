@@ -10,6 +10,7 @@ hostname = "laptop"
 arch = "x86-64"
 os = { type = "linux", linux = "debian", debian = 13 }
 plan = "./plans/laptop.lusid"
+set = "my-project"
 ```
 
 ## Full example
@@ -22,6 +23,7 @@ hostname = "web-a"
 arch = "x86-64"
 os = { type = "linux", linux = "debian", debian = 13 }
 plan = "./web-server.lusid"
+set = "my-project"
 params = { greeting = "Hello from web-a!" }
 remote = { host = "web-a.example.com", user = "deploy", port = 22 }
 
@@ -31,6 +33,7 @@ arch = "x86-64"
 os = { type = "linux", linux = "arch" }
 user = { name = "me", home = "/home/me", primary_group = "me" }
 plan = "./workstation.lusid"
+set = "my-project"
 vm = { cpu_count = 4, memory_size = 4294967296, graphics = true }
 ```
 
@@ -50,6 +53,7 @@ vm = { cpu_count = 4, memory_size = 4294967296, graphics = true }
 | `os` | table | yes | The machine's OS, which a plan reads as `system.os`. A preview or an apply ends before any probe where it is not the OS of the machine its worker runs on. See [`os`](#os) below. |
 | `user` | table | optional | The user a plan reads as `system.user`. See [`user`](#user) below. |
 | `plan` | string (path) | yes | Path to the `.lusid` plan file, relative to `lusid.toml`. The file lies in the project, the directory that holds `lusid.toml`: see [below](#where-a-plan-file-lies). |
+| `set` | string | yes | The name of the managed set the machine's runs keep on it. See [`set`](#set) below. |
 | `params` | table | optional | Params forwarded to the plan's `setup` function. Schema validated against the plan's `params:`. |
 | `remote` | table | optional | SSH connection details. With one, the machine is reached over SSH: see [How a machine is reached](#how-a-machine-is-reached) and [`remote`](#remote). |
 | `vm` | table | optional | QEMU options for the machine's dev VM, which `--dev` uses. See [`vm`](#vm). |
@@ -78,6 +82,20 @@ A plan file is named by its place in the project: its location relative to the d
 - A `..` that follows a symlink is refused, since the text and the disk lead to different files there.
 - A plan file may be a symlink, or lie below one, with no `..` after it: it is named by its text, and a run in a dev VM or over SSH is staged the file at that name.
 - A nested plan is held to the same rules: see [module forms](./plan-syntax.md#module-forms).
+
+### `set`
+
+```toml
+set = "wormfarm"
+```
+
+The name of the managed set a run of the entry keeps on its machine: what lusid manages there. Every entry names one, and a file with an entry that names none does not load, naming the entry. Nothing stands in for the name.
+
+- **Write the project's own name**, as `wormfarm`. Where one project keeps two descriptions on one machine, put a word after it, as `wormfarm-nas`.
+- Entries that write one name are one description, whatever plan file or `params` each gives, and whichever way reaches the machine: an entry with a `remote` and one with none for the same machine, or the entry an image is built from and the entry of a box made from it, share a set by writing one name. Entries that write two names keep two sets.
+- **A name is the machine's to keep unique**, as a package's name is. Two projects that reach one machine write two names. Lusid cannot tell two descriptions that were given one name apart, and refuses neither.
+- The name is one or more of the letters `a` to `z`, digits and `-`, starting with a letter or a digit, as an item's `id` is. A file with any other name does not load, naming the entry and the name.
+- Every way in hands it to the worker, as [`lusid-apply --set`](../../lusid-apply/README.md#cli). As yet the worker keeps nothing under it.
 
 ### `os`
 

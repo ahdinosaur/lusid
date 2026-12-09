@@ -389,13 +389,13 @@ A record is not synced to the disk as it is written.
 ## CLI
 
 ```
-lusid-apply --root <path> --plan <path.lusid> --system '<json>' [--params '{"k":"v"}'] [--log info]
+lusid-apply --root <path> --plan <path.lusid> --system '<json>' --set <name> [--params '{"k":"v"}'] [--log info]
              [--carry-on] [--stage-of <user> --staged <name>] [--offline] [--yes | --answers] [--select <name>]...
-lusid-apply --root <path> --plan <path.lusid> --system '<json>' [--params '{"k":"v"}'] [--log info]
+lusid-apply --root <path> --plan <path.lusid> --system '<json>' --set <name> [--params '{"k":"v"}'] [--log info]
              [--carry-on] [--stage-of <user> --staged <name>] --parse-only
-lusid-apply --root <path> --plan <path.lusid> --system '<json>' [--params '{"k":"v"}'] [--log info]
+lusid-apply --root <path> --plan <path.lusid> --system '<json>' --set <name> [--params '{"k":"v"}'] [--log info]
              [--carry-on] [--stage-of <user> --staged <name>] [--offline] --preview [--select <name>]...
-lusid-apply --root <path> --plan <path.lusid> --system '<json>' [--params '{"k":"v"}'] [--log info]
+lusid-apply --root <path> --plan <path.lusid> --system '<json>' --set <name> [--params '{"k":"v"}'] [--log info]
              [--carry-on] [--stage-of <user> --staged <name>] [--offline] --change-set <file> [--change-set-name <name>]
              [--answers]
 lusid-apply [--log info] --list-runs
@@ -419,6 +419,11 @@ An apply asks before each epoch that has something to do, and `--yes` answers ea
 - **The OS is held against the machine.** An apply or a preview reads the machine's OS from `/etc/os-release` before it reads the plan, and one handed another ends as failed with the kind `Environment` and exit 2, by a message that names both: nothing is probed. `--parse-only` probes nothing and holds the OS against nothing.
 - **The hostname is held against nothing.** An entry may stand for many machines made from one image. `lusid` holds it against its own machine for an entry with no `remote`, before any worker starts.
 - **The user is read, never acted as.** An operation runs as the user the worker runs as.
+
+`--set` is the name of the managed set the run keeps on this machine: the `set` of the machine's entry in `lusid.toml`, as `wormfarm`, which `lusid` hands the worker by every way in ([`lusid.toml`](../docs/reference/lusid-toml.md#set)). Nothing is kept under it yet.
+
+- **Every run takes it.** One with none is refused by name, with exit 2 and no stream: nothing stands in for the name. A read of the records, a cancel and `--hold-staged` keep no set, and are refused it.
+- **The name is one word.** One or more of the letters `a` to `z`, digits and `-`, starting with a letter or a digit, as an item's `id` is. Any other is refused with the name, with exit 2 and no stream.
 
 `--offline` tells the worker that its machine is not booted: it was started inside a root, a directory that holds a root file system, as root. The worker is told, and detects nothing. `lusid` passes it by its way into a root, `--root`, and by no other ([`lusid`](../lusid/README.md#reaching-a-machine)). Inside a root the worker reads the root's `/etc/os-release`, so the declared OS is held against the root.
 

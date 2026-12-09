@@ -44,6 +44,7 @@ hostname = "my-server"
 arch = "x86-64"
 os = { type = "linux", linux = "debian", debian = 13 }
 plan = "./server.lusid"
+set = "my-project"   # the name of what lusid keeps on the machine
 ```
 
 ```yaml
