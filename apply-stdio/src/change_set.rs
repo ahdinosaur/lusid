@@ -1236,6 +1236,37 @@ mod tests {
         assert_eq!(diff.handlers, vec![handler_diff("b", Differs::Changed)]);
     }
 
+    /// Two change sets that differ in their atoms alone, their handlers
+    /// alone or their removals alone differ: none of the three is left
+    /// out of whether a diff is empty.
+    #[test]
+    fn two_change_sets_that_differ_in_one_list_alone_differ() {
+        let found = || ChangeSet::new(vec![stands("/etc/a", "a")], vec![]);
+        let atoms = ChangeSet::new(vec![changes("/etc/a", "a", b"new")], vec![]);
+        let handlers = ChangeSet::new(
+            vec![stands("/etc/a", "a")],
+            vec![reload("a", &["file:/etc/a"])],
+        );
+        let removals = found().with_removals(vec![removes("/etc/old", "old", false)]);
+
+        for (list, other) in [
+            ("atoms", atoms),
+            ("handlers", handlers),
+            ("removals", removals),
+        ] {
+            let diff = ChangeSetDiff::between(&found(), &other);
+            let lists = [
+                ("atoms", diff.atoms.len()),
+                ("handlers", diff.handlers.len()),
+                ("removals", diff.removals.len()),
+            ];
+            for (name, len) in lists {
+                assert_eq!(len, usize::from(name == list), "{list}: {name}");
+            }
+            assert!(!diff.is_empty(), "{list}");
+        }
+    }
+
     /// What an apply would leave is a part of what a preview found: two
     /// change sets that differ in it alone have two digests and differ.
     #[test]

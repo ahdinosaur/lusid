@@ -6739,13 +6739,17 @@ mod tests {
             app.epochs.selected,
             Some(EpochsCursor::EpochHeader { epoch: 0 })
         ));
-        // No way for the last row to be a PendingPreview in this view, but
-        // verify the rfind path returns a normal cursor anyway.
-        app.epochs_jump_last();
-        assert!(!matches!(
+        // `G` lands on the last row, which in this view is no
+        // PendingPreview.
+        let last = app.epochs_rows().last().expect("the view has rows").cursor;
+        assert!(!matches!(last, EpochsCursor::PendingPreview { .. }));
+        assert_ne!(
             app.epochs.selected,
-            Some(EpochsCursor::PendingPreview { .. })
-        ));
+            Some(last),
+            "the last row is not the first"
+        );
+        app.handle_event_epochs(KeyCode::Char('G'));
+        assert_eq!(app.epochs.selected, Some(last));
     }
 
     /// Op rows must derive their badge from the live `OperationView` so the
@@ -7667,6 +7671,39 @@ mod tests {
             "follow must not re-arm after operator disabled it",
         );
         assert!(app.auto_follow_armed, "stays armed after the second probe");
+    }
+
+    /// The change set that ends a preview takes the selection back to the
+    /// top where follow still holds it, and leaves a selection the
+    /// operator took where it is.
+    #[test]
+    fn the_change_set_takes_a_followed_selection_to_the_top_and_leaves_one_the_operator_took() {
+        let b = AtomAnswer::new(&atom_of("/b"), true, None);
+        let lines = web_preview(&web_change_set(Some(write_of("/a")), b));
+        let (probes, rest) = lines.split_at(lines.len() - 2);
+        assert!(rest[0].contains("ChangeSet"), "{}", rest[0]);
+
+        let mut followed = Screen::new();
+        read(&mut followed, "preview web", probes);
+        draw_screen(&mut followed.app);
+        assert!(followed.app.follow, "the first probe armed follow");
+        assert!(
+            followed.app.tree.selected.is_some(),
+            "follow selected the atom"
+        );
+        read(&mut followed, "preview web", rest);
+        assert!(!followed.app.follow);
+        assert_eq!(followed.app.tree.selected, None);
+
+        let mut taken = Screen::new();
+        read(&mut taken, "preview web", probes);
+        draw_screen(&mut taken.app);
+        press(&mut taken, KeyCode::Char('k'));
+        assert!(!taken.app.follow, "a move takes the selection");
+        let selected = taken.app.tree.selected;
+        assert!(selected.is_some());
+        read(&mut taken, "preview web", rest);
+        assert_eq!(taken.app.tree.selected, selected);
     }
 
     /// A probe, and the changes the worker reports, move follow-mode to
@@ -8834,6 +8871,28 @@ mod tests {
 
         assert_eq!(parse, "plan read");
         assert_eq!(apply, "no changes");
+    }
+
+    /// Once its tree has come and before its first epoch's work, the
+    /// header says "previewing" of a preview and "planning" of any other
+    /// run. Before the tree, neither.
+    #[test]
+    fn status_says_previewing_of_a_preview_and_planning_of_another_run_once_the_tree_has_come() {
+        for (kind, word) in [
+            (RunKind::Preview, "previewing"),
+            (RunKind::Apply, "planning"),
+        ] {
+            let mut events = run_begins(kind, web_selection(), web_tree(), WEB_EPOCHS).into_iter();
+            let mut app = TuiApp::new("test".into());
+            let started = events.next().expect("the run's start");
+            assert!(matches!(started, AppUpdate::RunStarted(_)), "{started:?}");
+            app.apply_update(started).unwrap();
+            assert_eq!(status_summary(&app, None).0, "waiting for plan", "{kind:?}");
+            for event in events {
+                app.apply_update(event).unwrap();
+            }
+            assert_eq!(status_summary(&app, None).0, word, "{kind:?}");
+        }
     }
 
     #[test]
@@ -10523,6 +10582,48 @@ mod tests {
             shown.contains("Epoch 2/2 · 1 atoms, 0 handlers · ↵/y apply  Esc abort"),
             "the ask:\n{shown}"
         );
+    }
+
+    /// Only the preview that `lusid apply` shows first asks to apply its
+    /// change set, and only once that preview succeeded. The screen of
+    /// `lusid preview` asks nothing, and neither does the screen of a
+    /// preview whose stream ended with no final event after its change
+    /// set.
+    #[test]
+    fn only_the_preview_of_lusid_apply_that_succeeded_asks_to_apply_its_change_set() {
+        const ASK: &str = "Apply this change set?";
+        let b = AtomAnswer::new(&atom_of("/b"), true, None);
+        let change_set = web_change_set(Some(write_of("/a")), b);
+        let lines = web_preview(&change_set);
+
+        let mut asks = Screen::new();
+        asks.app.asks_to_apply = true;
+        read(&mut asks, "preview web", &lines);
+        worker_ends(&mut asks);
+        assert!(asks.app.asked().is_some());
+        let shown = draw_screen(&mut asks.app);
+        assert!(shown.contains(ASK), "lusid apply:\n{shown}");
+
+        let mut preview = Screen::new();
+        read(&mut preview, "preview web", &lines);
+        worker_ends(&mut preview);
+        assert!(preview.app.asked().is_none());
+        let shown = draw_screen(&mut preview.app);
+        assert!(shown.contains("preview ended"), "lusid preview:\n{shown}");
+        assert!(!shown.contains(ASK), "lusid preview:\n{shown}");
+
+        let mut cut = Screen::new();
+        cut.app.asks_to_apply = true;
+        let (change_set_line, ended) = (&lines[lines.len() - 2], &lines[lines.len() - 1]);
+        assert!(change_set_line.contains("ChangeSet"), "{change_set_line}");
+        assert!(ended.contains("RunEnded"), "{ended}");
+        read(&mut cut, "preview web", &lines[..lines.len() - 1]);
+        let _ = cut.app.end_stream();
+        cut.app.child_exited = true;
+        assert!(cut.app.asked().is_none());
+        let shown = draw_screen(&mut cut.app);
+        assert!(shown.contains("failed: "), "no final event:\n{shown}");
+        assert!(!shown.contains(ASK), "no final event:\n{shown}");
     }
 
     /// A key typed into the filter's prompt is the filter's: it answers
@@ -12530,6 +12631,39 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 2, "one cancel to each yes");
     }
 
+    /// The pane that says a cancel was not sent stands only while the
+    /// cancel key is offered. Once the run is told to stop by another, or
+    /// ends, a cancel would change nothing, and the pane goes.
+    #[test]
+    fn the_pane_of_a_cancel_that_was_not_sent_goes_once_no_cancel_is_offered() {
+        let endings = [
+            AppUpdate::RunToldToStop { by: ToldBy::Signal },
+            AppUpdate::RunEnded(RunEnding::Succeeded { had_changes: true }),
+        ];
+        for last in endings {
+            let case = format!("{last:?}");
+            let mut events = web_apply_begins();
+            events.extend(probed("/b", None));
+            events.push(last);
+            let lines = stream_of(events);
+            let (in_flight, rest) = lines.split_at(lines.len() - 1);
+            let mut back = came_back();
+            read(&mut back, "runs web", in_flight);
+
+            press(&mut back, KeyCode::Char(CANCEL_KEY));
+            press(&mut back, KeyCode::Char('y'));
+            assert!(back.app.take_cancel(), "{case}");
+            back.app.cancel_came_to(Err(AppError::NotApproved));
+            let shown = draw_screen(&mut back.app);
+            assert!(shown.contains(CANCEL_NOT_SENT), "{case}:\n{shown}");
+
+            read(&mut back, "runs web", rest);
+            assert!(!back.app.offers_cancel(), "{case}");
+            let shown = draw_screen(&mut back.app);
+            assert!(!shown.contains(CANCEL_NOT_SENT), "{case}:\n{shown}");
+        }
+    }
+
     #[tokio::test]
     async fn a_screen_left_while_a_cancel_is_on_its_way_returns_only_once_the_cancel_has_come_back()
     {
@@ -13407,6 +13541,49 @@ mod tests {
                 Err(TuiError::Stream(StreamError::NoFinalEvent)) => assert!(!did_not_end),
                 Err(error) => panic!("{error:?}"),
             }
+        }
+    }
+
+    /// A page whose content has not come waits for it while the run goes
+    /// on. Once the stream ended with no final event and the worker was
+    /// seen to end, the page says why it will not come: a run `lusid` came
+    /// back to did not end, and one it started failed.
+    #[test]
+    fn a_page_whose_content_has_not_come_waits_while_the_run_goes_on_and_then_says_why_it_will_not()
+    {
+        const WAITING: &str = "Waiting for resources tree...";
+        let failed = StreamError::NoFinalEvent.to_string();
+        let lines = stream_of(Vec::new());
+
+        for mut screen in [Screen::new(), came_back()] {
+            read(&mut screen, "apply web", &lines);
+            let shown = draw_screen(&mut screen.app);
+            assert!(shown.contains(WAITING), "in flight:\n{shown}");
+            assert!(!shown.contains(&failed), "in flight:\n{shown}");
+        }
+
+        for (mut screen, title, says, never) in [
+            (
+                Screen::new(),
+                "┌failed",
+                failed.as_str(),
+                plain::NOT_ENDED_LINE,
+            ),
+            (
+                came_back(),
+                "┌did not end",
+                plain::NOT_ENDED_LINE,
+                failed.as_str(),
+            ),
+        ] {
+            read(&mut screen, "apply web", &lines);
+            let _ = screen.app.end_stream();
+            screen.app.child_exited = true;
+            let shown = draw_screen(&mut screen.app);
+            assert!(!shown.contains(WAITING), "{title}:\n{shown}");
+            assert!(shown.contains(title), "{title}:\n{shown}");
+            assert!(shown.contains(says), "{title}:\n{shown}");
+            assert!(!shown.contains(never), "{title}:\n{shown}");
         }
     }
 
