@@ -31,7 +31,7 @@ With `--json`, stdout is one JSON array and nothing else, an object per machine,
 [
   {
     "id": "web",
-    "plan": "/home/me/infra/web.lusid",
+    "plan": "plans/web.lusid",
     "hostname": "web-a",
     "arch": "x86-64",
     "os": { "type": "linux", "linux": "debian", "debian": 13 },
@@ -41,11 +41,11 @@ With `--json`, stdout is one JSON array and nothing else, an object per machine,
 ```
 
 - `id` is the machine's `[machines.<id>]` in `lusid.toml`.
-- `plan` is the plan file's absolute path.
+- `plan` is the plan file's name, its place in the project, as a plan error and a run's `RunStarted` give it. It is the same however `--config` names the project, and on every machine.
 - `os` is in the shape `lusid.toml` gives it.
 - `remote` is `null` for a machine with no `remote` block. Otherwise its `user` and `port` are what lusid reaches it over SSH with, the defaults `root` and `22` where `lusid.toml` gives none.
 
-The array is printed on one line. A config that does not load exits `1`, with the error on stderr and nothing on stdout. So does a plan path that is not valid UTF-8, which JSON cannot hold, though the table prints it.
+The array is printed on one line. A config that does not load exits `1`, with the error on stderr and nothing on stdout.
 
 ## `check`
 
@@ -956,7 +956,7 @@ A result is one JSON object, as the call's `structuredContent`, and the same JSO
       "hostname": "web-a",
       "id": "web",
       "os": { "debian": 13, "linux": "debian", "type": "linux" },
-      "plan": "/home/me/infra/web.lusid",
+      "plan": "plans/web.lusid",
       "remote": { "host": "web-a.lan", "port": 22, "user": "root" }
     }
   ]

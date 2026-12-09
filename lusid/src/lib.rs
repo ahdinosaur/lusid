@@ -726,11 +726,6 @@ pub enum AppError {
     #[error("what the worker wrote is no listing of the machine's runs: {0}")]
     RunsListing(#[source] serde_json::Error),
 
-    /// `machines list --json` could not encode the machines, as when a
-    /// plan path is not valid UTF-8, which JSON cannot hold.
-    #[error("failed to encode the machines as JSON: {0}")]
-    MachinesJson(#[source] serde_json::Error),
-
     /// A line could not be written to stdout, as when its reader has gone.
     #[error("failed to write to stdout: {0}")]
     WriteStdout(#[source] std::io::Error),
@@ -1369,7 +1364,8 @@ fn write_stdout_line(line: &str) -> Result<(), AppError> {
 async fn cmd_machines_list(config: Config, json: bool) -> Result<(), AppError> {
     let machines = config.machines_list();
     let out = if json {
-        serde_json::to_string(&machines).map_err(AppError::MachinesJson)?
+        // No field is a path and every key is text, so JSON holds each.
+        serde_json::to_string(&machines).expect("the machines encode as JSON")
     } else {
         machines_table(&machines).to_string()
     };
@@ -1406,7 +1402,7 @@ fn machines_table(machines: &[ListedMachine]) -> Table {
         };
         table.add_row(vec![
             id.clone(),
-            plan.to_string_lossy().into_owned(),
+            plan.clone(),
             hostname.to_string(),
             arch.to_string(),
             os.to_string(),

@@ -328,7 +328,7 @@ fn a_client_that_asks_for_nothing_ends_the_server_cleanly() {
 }
 
 #[test]
-fn the_machines_tool_returns_what_machines_list_json_prints() {
+fn the_machines_tool_returns_what_machines_list_json_prints_each_plan_by_its_name() {
     let project = ScratchProject::new();
     add_machines(&project, 2);
     let listed = machines_list_json(&project);
@@ -340,6 +340,21 @@ fn the_machines_tool_returns_what_machines_list_json_prints() {
     assert_eq!(
         value(&result),
         &json!({ "machines": listed, "cut": null }),
+        "{run}"
+    );
+    let plans: Vec<&Value> = value(&result)["machines"]
+        .as_array()
+        .expect("machines is an array")
+        .iter()
+        .map(|machine| &machine["plan"])
+        .collect();
+    assert_eq!(
+        plans,
+        [
+            &json!(PLAN_NAME),
+            &json!("plans/web.lusid"),
+            &json!("plans/web.lusid")
+        ],
         "{run}"
     );
 }

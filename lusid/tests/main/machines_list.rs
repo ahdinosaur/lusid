@@ -1,18 +1,19 @@
 //! `machines list --json` prints the project's machines as one JSON array
 //! on stdout, and nothing else there. A `lusid.toml` with a machine id that
-//! is not one name lists none.
+//! is not one name lists none. A machine's plan file is shown by its name,
+//! its place in the project, however the project is named.
 
-use std::fs;
+use std::{fs, os::unix::fs::symlink, path::Path};
 
 use serde_json::{Value, json};
 
 use lusid_system::{Arch, Hostname};
 
-use crate::harness::{ScratchProject, directory_plan, this_os};
+use crate::harness::{PLAN_NAME, ScratchProject, directory_plan, this_os};
 
-#[test]
-fn machines_list_json_prints_the_machines_as_one_array_and_nothing_else() {
-    let project = ScratchProject::new();
+/// Give `project` a second machine, `web`, whose plan file is
+/// `plans/web.lusid`.
+fn add_web(project: &ScratchProject) {
     let mut config = fs::read_to_string(project.config_file()).expect("read lusid.toml");
     config.push_str(
         r#"
@@ -26,6 +27,12 @@ remote = { host = "web-a.lan", port = 2222 }
 "#,
     );
     fs::write(project.config_file(), config).expect("write lusid.toml");
+}
+
+#[test]
+fn machines_list_json_prints_the_machines_as_one_array_and_nothing_else() {
+    let project = ScratchProject::new();
+    add_web(&project);
 
     let run = project.lusid(&["machines", "list", "--json"]);
 
@@ -35,7 +42,7 @@ remote = { host = "web-a.lan", port = 2222 }
     let expected = json!([
         {
             "id": "scratch",
-            "plan": project.plan_file(),
+            "plan": PLAN_NAME,
             "hostname": Hostname::get().expect("read this machine's hostname"),
             "arch": Arch::get(),
             "os": this_os(),
@@ -43,7 +50,7 @@ remote = { host = "web-a.lan", port = 2222 }
         },
         {
             "id": "web",
-            "plan": project.project_dir().join("plans/web.lusid"),
+            "plan": "plans/web.lusid",
             "hostname": "web-a",
             "arch": "aarch64",
             "os": { "type": "linux", "linux": "arch" },
@@ -51,6 +58,44 @@ remote = { host = "web-a.lan", port = 2222 }
         },
     ]);
     assert_eq!(machines, expected, "{run}");
+}
+
+#[test]
+fn machines_list_json_gives_each_plan_by_its_name_whether_config_is_relative_absolute_or_a_symlink()
+{
+    let project = ScratchProject::new();
+    add_web(&project);
+    let project_dir = project.project_dir();
+    let scratch = project_dir
+        .parent()
+        .expect("the project is in the temp dir");
+    let link = scratch.join("linked-project");
+    symlink(&project_dir, &link).expect("link to the project");
+
+    let relative = Path::new(project_dir.file_name().expect("the project has a name"));
+    for (dir, config) in [
+        (scratch, relative),
+        (scratch, project_dir.as_path()),
+        (scratch, link.as_path()),
+        (project_dir.as_path(), Path::new("lusid.toml")),
+    ] {
+        let run = project.lusid_naming_the_project(dir, config, &["machines", "list", "--json"]);
+
+        assert_eq!(run.code, Some(0), "{config:?} in {dir:?}: {run}");
+        let machines: Value = serde_json::from_str(&run.stdout)
+            .unwrap_or_else(|error| panic!("stdout is not one JSON value ({error}): {run}"));
+        let plans: Vec<&Value> = machines
+            .as_array()
+            .expect("the machines are an array")
+            .iter()
+            .map(|machine| &machine["plan"])
+            .collect();
+        assert_eq!(
+            plans,
+            [&json!(PLAN_NAME), &json!("plans/web.lusid")],
+            "{config:?} in {dir:?}: {run}"
+        );
+    }
 }
 
 #[test]
@@ -112,5 +157,37 @@ fn machines_list_without_json_still_prints_the_table() {
     assert!(
         run.stdout.contains("scratch"),
         "the table has the machine: {run}"
+    );
+}
+
+#[test]
+fn the_machines_table_shows_each_plan_by_its_name() {
+    let project = ScratchProject::new();
+    add_web(&project);
+
+    let run = project.lusid(&["machines", "list"]);
+
+    assert_eq!(run.code, Some(0), "{run}");
+    let rows: Vec<Vec<&str>> = run
+        .stdout
+        .lines()
+        .filter(|line| line.starts_with('│'))
+        .map(|line| {
+            line.split(['│', '┆'])
+                .map(str::trim)
+                .filter(|cell| !cell.is_empty())
+                .collect()
+        })
+        .collect();
+    let plans: Vec<(&str, &str)> = rows.iter().skip(1).map(|row| (row[0], row[1])).collect();
+    assert_eq!(
+        plans,
+        [("scratch", PLAN_NAME), ("web", "plans/web.lusid")],
+        "{run}"
+    );
+    let project_dir = project.project_dir();
+    assert!(
+        !run.stdout.contains(&*project_dir.to_string_lossy()),
+        "the table holds no location: {run}"
     );
 }

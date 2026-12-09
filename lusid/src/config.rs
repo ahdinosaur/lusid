@@ -217,8 +217,10 @@ pub struct MachineConfig {
 pub struct ListedMachine {
     /// The machine's name in `lusid.toml`, its `[machines.<id>]`.
     pub id: String,
-    /// Where the plan file is on this machine.
-    pub plan: PathBuf,
+    /// The plan file's name, its place in the project, as
+    /// `plans/web.lusid`: the same on every machine and however the
+    /// project was named.
+    pub plan: String,
     pub hostname: Hostname,
     pub arch: Arch,
     /// In the shape `lusid.toml` gives it, `{ type = "linux", ... }`.
@@ -294,7 +296,7 @@ impl Config {
                 } = machine;
                 ListedMachine {
                     id: id.clone(),
-                    plan: plan.location(self.root()),
+                    plan: plan.name(),
                     hostname: hostname.clone(),
                     arch: *arch,
                     os: os.clone(),
@@ -701,13 +703,13 @@ vm = { cpu_count = 2 }
             log: DEFAULT_LOG.to_owned(),
         };
 
-        // In the order of their ids. The plan is where the file is, the
+        // In the order of their ids. The plan is the file's name, the
         // remote's port is the default it falls back to, and neither
         // `params`, `vm` nor the SSH key is a field.
         let expected = serde_json::json!([
             {
                 "id": "laptop",
-                "plan": "/project/plan.lusid",
+                "plan": "plan.lusid",
                 "hostname": "laptop",
                 "arch": "x86-64",
                 "os": { "type": "linux", "linux": "debian", "debian": 13 },
@@ -715,7 +717,7 @@ vm = { cpu_count = 2 }
             },
             {
                 "id": "web",
-                "plan": "/project/plan.lusid",
+                "plan": "plan.lusid",
                 "hostname": "web-a",
                 "arch": "aarch64",
                 "os": { "type": "linux", "linux": "ubuntu", "ubuntu": "24.04" },

@@ -401,6 +401,15 @@ set = "lusid-test"
         self.run_to_its_end(command, args)
     }
 
+    /// As [`lusid`](Self::lusid), started in `dir` with `config` as its
+    /// `--config`: for what must not change with how a person names the
+    /// project.
+    pub fn lusid_naming_the_project(&self, dir: &Path, config: &Path, args: &[&str]) -> Run {
+        let mut command = self.command_naming(&[], config, args);
+        command.current_dir(dir);
+        self.run_to_its_end(command, args)
+    }
+
     /// Run `command`, a `lusid` over this project with `args`, to its
     /// end, with its stdin closed.
     fn run_to_its_end(&self, mut command: Command, args: &[&str]) -> Run {
@@ -707,18 +716,25 @@ set = "lusid-test"
     /// words of `wrapper`, a program and its arguments, where it holds
     /// any.
     fn command_under(&self, wrapper: &[&str], args: &[&str]) -> Command {
-        let lusid = env!("CARGO_BIN_EXE_lusid");
+        self.command_naming(wrapper, &self.root(), args)
+    }
+
+    /// As [`command_under`](Self::command_under), with `config` as its
+    /// `--config`.
+    fn command_naming(&self, wrapper: &[&str], config: &Path, args: &[&str]) -> Command {
+        let lusid = std::env::var_os("CARGO_BIN_EXE_lusid")
+            .expect("CARGO_BIN_EXE_lusid is set: cargo and nextest name the binary to a test");
         let mut command = match wrapper.split_first() {
             Some((program, words)) => {
                 let mut command = Command::new(program);
-                command.args(words).arg(lusid);
+                command.args(words).arg(&lusid);
                 command
             }
             None => Command::new(lusid),
         };
         command
             .arg("--config")
-            .arg(self.root())
+            .arg(config)
             .args(args)
             .env_clear()
             .env("HOME", self.dir.path().join("home"))
