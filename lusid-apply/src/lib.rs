@@ -78,7 +78,7 @@ use tokio::sync::{Mutex, watch};
 use tracing::{debug, info, warn};
 
 pub use crate::answers::AnswersError;
-use crate::answers::{Answered, Answers, Asked, Listener, Road, ask_token};
+use crate::answers::{Answered, Answers, Asked, Listener, Monotonic, Road, ask_token};
 use crate::approval::Approved;
 pub use crate::approval::OtherPlan;
 pub use crate::check::{CheckOptions, Reads, Sound, Unread, check, reads};
@@ -1310,7 +1310,7 @@ async fn run(
     let road = || Road::open(records, &name);
     let heard = match &mode {
         Mode::ParseOnly => None,
-        Mode::Preview { .. } => Some(Answers::of(None, Some(road()?))),
+        Mode::Preview { .. } => Some(Answers::of(None, Some(road()?), Monotonic::start())),
         Mode::Apply {
             approval: Approval::Yes { .. },
         } => Some(Answers::yes(Some(road()?))),
@@ -1321,7 +1321,7 @@ async fn run(
                 true => Some(Answers::stdin()?),
                 false => None,
             };
-            Some(Answers::of(stdin, Some(road()?)))
+            Some(Answers::of(stdin, Some(road()?), Monotonic::start()))
         }
     };
     let listener = heard
@@ -1990,7 +1990,9 @@ async fn drive(
                     Some(Asked::Answered(Answered::NotAnAnswer)) => Input::Canceled {
                         by: AbortedBy::NotAnAnswer,
                     },
-                    Some(Asked::Answered(Answered::Nobody)) => Input::Unanswered,
+                    // An ask whose front ends went quiet ends as one
+                    // nobody was there for: the listener's log says which.
+                    Some(Asked::Answered(Answered::Nobody | Answered::Quiet)) => Input::Unanswered,
                 };
                 effects.extend(run.step(input));
             }

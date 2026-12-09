@@ -1580,8 +1580,27 @@ fn a_cancel_of_a_run_that_has_ended_is_refused_by_the_run_s_name_and_changes_not
     assert!(stderr.contains("20200101-000000-000-apply"), "{stderr}");
 }
 
-/// A cancel is the way out of an ask that waits for good: the starter is
-/// there, its stdin open, and says nothing. The run takes the cancel at
+/// Read the stream `worker` writes on its stdout as far as its first ask:
+/// the rest of the stream, what was read, and the ask's token.
+fn read_to_its_ask(worker: &Worker) -> (BufReader<Reading>, String, Value) {
+    let stream = BufReader::new(worker.stdout());
+    within_budget("the run to ask", move || {
+        let mut stream = stream;
+        let mut read = String::new();
+        loop {
+            let mut line = String::new();
+            let got = stream.read_line(&mut line).expect("read the stream");
+            assert_ne!(got, 0, "the run ended before it asked");
+            read.push_str(&line);
+            if let Some(ask) = events_of(&line)[0].get(AT_THE_ASK) {
+                return (stream, read, ask["token"].clone());
+            }
+        }
+    })
+}
+
+/// A cancel is the way out of an ask that waits: the starter holds its
+/// stdin open, and says nothing. The run takes the cancel at
 /// the ask, and ends as aborted there, with nothing of the epoch applied.
 /// A signal to the worker ends the wait the same way. Each is said on the
 /// stream ahead of the final event.
@@ -1592,20 +1611,7 @@ fn a_cancel_and_a_signal_each_end_a_run_that_stands_at_an_ask_its_front_end_neve
         let plan = one_directory_plan(&scratch.target());
 
         let mut worker = start_worker(scratch.dir.path(), &plan, &["--answers"], &[]);
-        let stream = BufReader::new(worker.stdout());
-        let (mut stream, mut read) = within_budget("the run to ask", move || {
-            let mut stream = stream;
-            let mut read = String::new();
-            loop {
-                let mut line = String::new();
-                let got = stream.read_line(&mut line).expect("read the stream");
-                assert_ne!(got, 0, "the run ended before it asked");
-                read.push_str(&line);
-                if events_of(&line)[0].get(AT_THE_ASK).is_some() {
-                    return (stream, read);
-                }
-            }
-        });
+        let (mut stream, mut read, _token) = read_to_its_ask(&worker);
 
         if by == "Cancel" {
             cancel(&scratch, &only_run(&scratch));
@@ -1639,6 +1645,40 @@ fn a_cancel_and_a_signal_each_end_a_run_that_stands_at_an_ask_its_front_end_neve
         );
         assert!(scratch.target_holds().is_empty(), "nothing was made");
     }
+}
+
+/// One beat as a front end writes it: the line that holds `token`, as an
+/// ask's `EpochReady` gave it, and says that its writer is still there.
+fn beat_line(token: &Value) -> String {
+    format!("{}\n", json!({ "token": token, "action": "here" }))
+}
+
+/// The worker reads a beat as one: it is no answer, so no no, and the ask
+/// stands for the yes that follows. By both doors: on the stdin of the
+/// run's own worker, as whoever started the run writes it, and on the
+/// stdin of a reading worker, which passes it on into the run's road as it
+/// passes any line.
+#[test]
+fn a_beat_on_the_worker_s_stdin_and_one_a_reading_worker_passed_on_leave_the_ask_standing_and_a_yes_after_them_counts()
+ {
+    let scratch = Scratch::new();
+    let plan = one_directory_plan(&scratch.target());
+    let mut starter = start_worker(scratch.dir.path(), &plan, &["--answers"], &[]);
+    let (stream, _, token) = read_to_its_ask(&starter);
+    let (mut front_end, _followed, read) =
+        attached_at_the_ask(&scratch, &only_run(&scratch), &["--answers"]);
+    assert_eq!(read, token, "both read the one ask");
+
+    answer(&mut starter, &beat_line(&token));
+    answer(&mut front_end, &beat_line(&token));
+    answer(&mut front_end, &answer_line(&token, "apply"));
+
+    let rest = the_rest(stream);
+    let succeeded = json!({ "RunEnded": { "Succeeded": { "had_changes": true } } });
+    assert_eq!(events_of(&rest).pop(), Some(succeeded), "{rest}");
+    let (code, _, stderr) = wait_for(starter);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(scratch.target_holds(), ["made"], "{stderr}");
 }
 
 /// A preview takes a cancel too: it has a road, though it asks nothing.

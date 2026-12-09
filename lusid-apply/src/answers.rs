@@ -1,5 +1,6 @@
-//! The road an answer travels, and a cancel: how a yes, a no or a cancel
-//! gets from a front end to the run. See the crate README, "Who answers an
+//! The road an answer travels, and a beat and a cancel: how a yes, a no,
+//! a word that a front end is still there or a cancel gets from a front
+//! end to the run. See the crate README, "Who answers an
 //! ask" and "Canceling a run".
 //!
 //! A run asks by writing [`AppUpdate::EpochReady`](lusid_apply_stdio::AppUpdate::EpochReady),
@@ -38,9 +39,19 @@
 //! of the run's user that writes the road by hand can write a part of a
 //! line, and that part joins what is written next.
 //!
+//! An open door says that a process holds it, and nothing of whether the
+//! front end behind it still lives: over SSH the holder is the server's
+//! session. So a front end that shows an ask says that it is there, with
+//! a [`Beat`] that names the ask, as it shows the ask and at each
+//! [`BEAT_INTERVAL`](lusid_apply_stdio::BEAT_INTERVAL) after. At an ask,
+//! someone is there while a door is open and the ask was written, or a
+//! beat that names it was read, within the last [`QUIET_LIMIT`]. A beat
+//! approves nothing. One that names another ask, or is read while no ask
+//! stands, is dropped.
+//!
 //! Where nobody is there when the run looks, or everyone who was has left
-//! before an answer came, the ask is unanswered, and the run ends as one
-//! that needs approval.
+//! or gone quiet before an answer came, the ask is unanswered, and the run
+//! ends as one that needs approval.
 //!
 //! Whoever can write on the road can approve a change to this machine, and
 //! can stop a run. The road is a FIFO of mode `0600` in the records'
@@ -64,6 +75,7 @@ use std::{
     path::PathBuf,
     sync::mpsc,
     thread::JoinHandle,
+    time::{Duration, Instant},
 };
 
 use nix::{
@@ -78,7 +90,7 @@ use thiserror::Error;
 use tokio::sync::{oneshot, watch};
 use tracing::{debug, info, warn};
 
-use lusid_apply_stdio::{AckAction, AskAnswer, AskToken, CancelRun, RunName};
+use lusid_apply_stdio::{AckAction, AskAnswer, AskToken, Beat, CancelRun, QUIET_LIMIT, RunName};
 
 use crate::record::Held;
 
@@ -189,6 +201,48 @@ pub(crate) enum Answered {
     /// Nobody was there to answer when the run looked, or everyone who
     /// was has left with no answer.
     Nobody,
+
+    /// A door is open, and nothing has named the ask for [`QUIET_LIMIT`]:
+    /// whoever holds the door is taken as gone. The run ends as where
+    /// nobody was there.
+    Quiet,
+}
+
+/// A clock that only goes forward, which the time an ask has stood quiet
+/// is read off. The worker's is [`Monotonic`], and a test steps one of its
+/// own.
+pub(crate) trait Clock: Send {
+    /// How long the clock has run.
+    fn now(&self) -> Duration;
+}
+
+/// The worker's clock: [`Instant`], from when the run began to listen.
+///
+/// On Linux it does not count the time a machine is suspended
+/// (`CLOCK_MONOTONIC`, clock_gettime(2)), so a run on a laptop that sleeps
+/// at its ask keeps the ask.
+pub(crate) struct Monotonic(Instant);
+
+impl Monotonic {
+    /// A clock that starts now.
+    pub(crate) fn start() -> Self {
+        Self(Instant::now())
+    }
+}
+
+impl Clock for Monotonic {
+    fn now(&self) -> Duration {
+        self.0.elapsed()
+    }
+}
+
+/// How much is left of the time an ask stands with nothing said, by a
+/// clock that reads `now`, where the ask was last named as it read
+/// `named`. `None` once the time has run out.
+fn left_of_the_quiet(named: Duration, now: Duration) -> Option<Duration> {
+    QUIET_LIMIT
+        .checked_sub(now.saturating_sub(named))
+        .filter(|left| !left.is_zero())
 }
 
 /// What ended one wait on the front ends ([`Answers::attend`]).
@@ -216,6 +270,9 @@ pub(crate) struct Answers {
 
     /// The run's road, where it has one.
     road: Option<Road>,
+
+    /// What the time an ask has stood quiet is read off.
+    clock: Box<dyn Clock>,
 }
 
 impl Answers {
@@ -226,17 +283,23 @@ impl Answers {
             yes: true,
             stdin: None,
             road,
+            // Under `--yes` no ask waits, so the clock times nothing.
+            clock: Box::new(Monotonic::start()),
         }
     }
 
     /// What a run that answers nothing itself hears: on `stdin`, where
     /// whoever started the worker answers there, and on `road`. A run that
     /// asks nothing, as a preview, hears a cancel on its road.
-    pub(crate) fn of(stdin: Option<File>, road: Option<Road>) -> Self {
+    ///
+    /// `clock` is what the time an ask has stood quiet is read off, and
+    /// whether that time has run out is worked out from its reading alone.
+    pub(crate) fn of(stdin: Option<File>, road: Option<Road>, clock: impl Clock + 'static) -> Self {
         Self {
             yes: false,
             stdin: stdin.map(Front::waited_for),
             road,
+            clock: Box::new(clock),
         }
     }
 
@@ -252,12 +315,15 @@ impl Answers {
     ///
     /// - A cancel ends it, with or without an ask.
     /// - With an ask: an answer that holds its token, a line that is no
-    ///   answer, or nobody there to answer.
+    ///   answer, or nobody there to answer: every door closed, or the ask
+    ///   named by nothing for [`QUIET_LIMIT`], counted from this call,
+    ///   which the run makes as it has written the ask, and from each
+    ///   beat read that holds the token.
     /// - `wake` becoming readable, or closing, ends it too.
     ///
     /// With no ask, every line that is no cancel is dropped, and kept for
-    /// no later ask. The wait blocks, so it is made off the runtime's own
-    /// threads.
+    /// no later ask, and the wait has no limit. The wait blocks, so it is
+    /// made off the runtime's own threads.
     pub(crate) fn attend(&mut self, asked: Option<&AskToken>, wake: &PipeReader) -> Heard {
         if self.yes && asked.is_some() {
             return match self.hear(None) {
@@ -265,14 +331,28 @@ impl Answers {
                 _ => Heard::Answered(Answered::Yes),
             };
         }
+        let written = self.clock.now();
+        self.attend_since(asked, written, wake)
+    }
+
+    /// As [`Answers::attend`], for an ask that was written as the clock
+    /// read `named`.
+    fn attend_since(
+        &mut self,
+        asked: Option<&AskToken>,
+        mut named: Duration,
+        wake: &PipeReader,
+    ) -> Heard {
         loop {
-            match self.hear(asked) {
-                Took::Answer(answer) => return Heard::Answered(answer),
-                Took::Cancel => return Heard::Cancel,
-                Took::Closed if asked.is_some() => return Heard::Answered(Answered::Nobody),
-                Took::Open | Took::Closed => {}
+            if let Some(heard) = self.look(asked, &mut named) {
+                return heard;
             }
-            match self.wait(wake.as_fd()) {
+            // The clock may read past the time by now, though the look
+            // found some left: the wait then ends at once, and the next
+            // look ends the ask. An ask never waits with no limit.
+            let left = left_of_the_quiet(named, self.clock.now()).unwrap_or(Duration::ZERO);
+            let limit = asked.map(|_| left);
+            match self.wait(wake.as_fd(), limit) {
                 Ok(true) => return Heard::Woken,
                 Ok(false) => {}
                 Err(error) if asked.is_some() => {
@@ -287,6 +367,38 @@ impl Answers {
                     warn!(%error, "the wait on the run's front ends failed, so nothing is read from them until the run next looks");
                     return Heard::Woken;
                 }
+            }
+        }
+    }
+
+    /// One look at the front ends, with no wait: what ends the wait at
+    /// the ask whose token is `asked`, or with no ask standing, and `None`
+    /// where the wait goes on. `named` is what the clock read as the ask
+    /// was last named, which a beat read here moves to now.
+    ///
+    /// What was written is read before the clock is, so an answer or a
+    /// beat that is in counts, however late the run comes to read it.
+    fn look(&mut self, asked: Option<&AskToken>, named: &mut Duration) -> Option<Heard> {
+        loop {
+            match self.hear(asked) {
+                Took::Answer(answer) => return Some(Heard::Answered(answer)),
+                Took::Cancel => return Some(Heard::Cancel),
+                // The line after it may say more, and so may the other
+                // door.
+                Took::Beat => *named = self.clock.now(),
+                Took::Closed if asked.is_some() => {
+                    return Some(Heard::Answered(Answered::Nobody));
+                }
+                Took::Open
+                    if asked.is_some() && left_of_the_quiet(*named, self.clock.now()).is_none() =>
+                {
+                    info!(
+                        limit = ?QUIET_LIMIT,
+                        "the time ran out: no front end has said it is there at this ask for that long, so the ask has nobody to answer it"
+                    );
+                    return Some(Heard::Answered(Answered::Quiet));
+                }
+                Took::Open | Took::Closed => return None,
             }
         }
     }
@@ -323,8 +435,10 @@ impl Answers {
     }
 
     /// Wait until a front end that is there has written something, or has
-    /// left, or `wake` is readable or closed, which `true` says.
-    fn wait(&self, wake: BorrowedFd<'_>) -> io::Result<bool> {
+    /// left, or `wake` is readable or closed, which `true` says, or
+    /// `limit` has passed, where there is one. This is the one wait of the
+    /// run on its front ends.
+    fn wait(&self, wake: BorrowedFd<'_>, limit: Option<Duration>) -> io::Result<bool> {
         let fronts = [
             self.stdin.as_ref(),
             self.road.as_ref().map(|road| &road.front),
@@ -336,12 +450,26 @@ impl Answers {
                 .flatten()
                 .map(|front| PollFd::new(front.file.as_fd(), PollFlags::POLLIN)),
         );
-        match poll(&mut waited, PollTimeout::NONE) {
+        match poll(&mut waited, poll_timeout(limit)) {
             Ok(_) => Ok(waited[0].revents().is_some_and(|woken| !woken.is_empty())),
             Err(Errno::EINTR) => Ok(false),
             Err(error) => Err(error.into()),
         }
     }
+}
+
+/// What `poll` is given to wait `limit` at most, and with no limit where
+/// there is none. It is rounded up to the next millisecond, so a wait
+/// that ends by it ends past the limit, and the run does not spin through
+/// the limit's last millisecond.
+fn poll_timeout(limit: Option<Duration>) -> PollTimeout {
+    let Some(limit) = limit else {
+        return PollTimeout::NONE;
+    };
+    let millis = limit.as_millis().saturating_add(1);
+    // A longer limit than `poll` takes is waited in parts: the wait ends
+    // early, and the run looks at its clock and waits again.
+    PollTimeout::try_from(millis).unwrap_or(PollTimeout::MAX)
 }
 
 /// What one look at a front end's lines gave.
@@ -352,6 +480,10 @@ enum Took {
 
     /// A cancel.
     Cancel,
+
+    /// A beat that holds the token of the ask that stands: its writer
+    /// shows that ask, and has said nothing to it.
+    Beat,
 
     /// Nothing said, and someone holds it open.
     Open,
@@ -454,6 +586,8 @@ impl Front {
 /// - A cancel is one whether or not an ask stands.
 /// - An answer that holds another token than `asked` is dropped, and so is
 ///   every answer while no ask stands: none is kept for a later ask.
+/// - A beat is told the same way: [`Took::Beat`] where it holds `asked`,
+///   and dropped where it holds another token or no ask stands.
 /// - A line that is neither is a no where an ask stands: consent is
 ///   explicit, and anything else is not consent. With no ask it is
 ///   dropped, since outside an ask only a cancel stops a run.
@@ -496,6 +630,17 @@ fn said_in(buffered: &mut Vec<u8>, overlong: &mut bool, asked: Option<&AskToken>
         };
         if serde_json::from_slice::<CancelRun>(&line).is_ok() {
             return Some(Took::Cancel);
+        }
+        if let Ok(beat) = serde_json::from_slice::<Beat>(&line) {
+            if asked == Some(&beat.token) {
+                return Some(Took::Beat);
+            }
+            debug!(
+                holds = ?beat.token,
+                ?asked,
+                "dropped a beat that does not hold the token of the ask the run stands at, or that came while none stands"
+            );
+            continue;
         }
         match (serde_json::from_slice::<AskAnswer>(&line), asked) {
             (Ok(answer), Some(asked)) if answer.token == *asked => {
@@ -855,8 +1000,9 @@ impl Listener {
     }
 
     /// What becomes of the ask that holds `token`, which is written. It
-    /// waits for as long as someone is there and has not answered. With no
-    /// listener the ask has nobody to answer it, and never a yes.
+    /// waits for as long as someone is there and has not answered: a door
+    /// is open, and the ask was named within the last [`QUIET_LIMIT`].
+    /// With no listener the ask has nobody to answer it, and never a yes.
     pub(crate) async fn ask(&self, token: AskToken) -> Asked {
         let nobody = Asked::Answered(Answered::Nobody);
         let (reply, answered) = oneshot::channel();
@@ -1073,7 +1219,13 @@ mod tests {
         }
 
         fn of(stdin: Option<File>, road: Option<Road>) -> Self {
-            Self::over(Answers::of(stdin, road))
+            Self::over(Answers::of(stdin, road, Monotonic::start()))
+        }
+
+        /// As [`Bounded::of`], with the time an ask has stood quiet read
+        /// off `clock`.
+        fn timed_by(stdin: Option<File>, road: Option<Road>, clock: Driven) -> Self {
+            Self::over(Answers::of(stdin, road, clock))
         }
 
         fn over(answers: Answers) -> Self {
@@ -1086,6 +1238,12 @@ mod tests {
         /// What ends the wait at the ask a test calls `ask`, which holds
         /// [`token`] of that number.
         fn heard_at(&mut self, ask: u8) -> Heard {
+            self.heard(ask, None)
+        }
+
+        /// As [`Bounded::heard_at`], for an ask written as the clock read
+        /// `written`, where the test says when that was.
+        fn heard(&mut self, ask: u8, written: Option<Duration>) -> Heard {
             let mut answers = self
                 .answers
                 .take()
@@ -1093,7 +1251,11 @@ mod tests {
             let wake = self.wake.take().expect("the last ask handed the pipe back");
             let (done, waited) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
-                let heard = answers.attend(Some(&token(ask)), &wake.0);
+                let asked = token(ask);
+                let heard = match written {
+                    Some(written) => answers.attend_since(Some(&asked), written, &wake.0),
+                    None => answers.attend(Some(&asked), &wake.0),
+                };
                 let _ = done.send((answers, wake, heard));
             });
             let (answers, wake, heard) = waited
@@ -1133,6 +1295,18 @@ mod tests {
             answers.hear(Some(&token(ask)))
         }
 
+        /// One look at the ask `ask`, as the run makes each time its wait
+        /// there ends: what ends the wait, and `None` where the ask still
+        /// stands. `named` is what the clock read as the ask was last
+        /// named.
+        fn stands_at(&mut self, ask: u8, named: &mut Duration) -> Option<Heard> {
+            let answers = self
+                .answers
+                .as_mut()
+                .expect("the last ask handed the answers back");
+            answers.look(Some(&token(ask)), named)
+        }
+
         /// Whether the run still reads its road.
         fn reads_its_road(&self) -> bool {
             let answers = self
@@ -1142,6 +1316,41 @@ mod tests {
             answers.road.is_some()
         }
     }
+
+    /// What a run that has a road and no starter hears.
+    fn of_a_road(road: Road) -> Answers {
+        Answers::of(None, Some(road), Monotonic::start())
+    }
+
+    /// A clock a test drives: it reads what the test last set it to.
+    #[derive(Clone, Default)]
+    struct Driven(std::sync::Arc<std::sync::Mutex<Duration>>);
+
+    impl Driven {
+        /// Set the clock to `at`, which is no earlier than it reads.
+        fn advance_to(&self, at: Duration) {
+            let mut reads = self.0.lock().unwrap();
+            assert!(at >= *reads, "a clock only goes forward");
+            *reads = at;
+        }
+    }
+
+    impl Clock for Driven {
+        fn now(&self) -> Duration {
+            *self.0.lock().unwrap()
+        }
+    }
+
+    /// A beat of a front end that shows the ask `ask`.
+    fn beat(ask: u8) -> String {
+        format!(
+            "{}\n",
+            serde_json::to_string(&Beat::of(token(ask))).unwrap()
+        )
+    }
+
+    /// The least a clock goes forward by that a test can tell.
+    const TICK: Duration = Duration::from_millis(1);
 
     /// The token of the ask a test calls `ask`: each of its bytes is that
     /// number. A run's own is random, and a test names the asks it stands
@@ -1972,6 +2181,190 @@ mod tests {
         );
     }
 
+    /// The answers of a run whose starter answers and that has no road,
+    /// timed by a clock the test steps, with the starter's end and the
+    /// clock.
+    fn timed() -> (Bounded, PipeWriter, Driven) {
+        let (stdin, starter) = starter();
+        let clock = Driven::default();
+        let answers = Bounded::timed_by(Some(stdin), None, clock.clone());
+        (answers, starter, clock)
+    }
+
+    /// The starter is there by its door all along, and says nothing: the
+    /// ask stands until the limit, and not past it. A beat that names the
+    /// ask starts the time again, from when the run reads it.
+    #[test]
+    fn an_ask_whose_starter_holds_its_stdin_open_and_writes_nothing_has_nobody_there_once_the_time_has_run_out_and_a_beat_that_names_it_starts_the_time_again()
+     {
+        let (mut answers, mut starter, clock) = timed();
+        let mut named = clock.now();
+        assert_eq!(answers.stands_at(1, &mut named), None);
+        let read_at = QUIET_LIMIT - TICK;
+        clock.advance_to(read_at);
+        assert_eq!(answers.stands_at(1, &mut named), None);
+
+        starter.write_all(beat(1).as_bytes()).unwrap();
+        assert_eq!(answers.stands_at(1, &mut named), None);
+        // Past the limit from when the ask was written, and within it
+        // from the beat.
+        clock.advance_to(read_at + QUIET_LIMIT - TICK);
+        assert_eq!(answers.stands_at(1, &mut named), None);
+
+        clock.advance_to(read_at + QUIET_LIMIT);
+        assert_eq!(
+            answers.stands_at(1, &mut named),
+            Some(Heard::Answered(Answered::Quiet))
+        );
+    }
+
+    /// A line that is in counts, however late the run comes to read it: a
+    /// beat written before the limit and read past it keeps the ask, and
+    /// so a yes read past it is a yes.
+    #[test]
+    fn a_beat_approves_nothing_and_a_yes_after_beats_counts() {
+        let (mut answers, mut starter, clock) = timed();
+        let mut named = clock.now();
+        let apart = QUIET_LIMIT - TICK;
+        for nth in 0..3 {
+            clock.advance_to(apart * nth);
+            starter.write_all(beat(1).as_bytes()).unwrap();
+            assert_eq!(
+                answers.stands_at(1, &mut named),
+                None,
+                "beats alone leave the ask unanswered"
+            );
+        }
+        starter.write_all(beat(1).as_bytes()).unwrap();
+        starter.write_all(yes(1).as_bytes()).unwrap();
+        clock.advance_to(apart * 2 + QUIET_LIMIT * 2);
+        assert_eq!(
+            answers.stands_at(1, &mut named),
+            Some(Heard::Answered(Answered::Yes))
+        );
+    }
+
+    /// The wait itself, as the listener makes it, for an ask written as
+    /// the clock read nothing: the clock reads the limit as the wait
+    /// begins, so the wait ends at its first look, with no sleep. What it
+    /// returns says which of the two it was, and the worker's log line is
+    /// written from that.
+    #[test]
+    fn an_ask_whose_time_ran_out_is_told_from_one_whose_doors_closed_by_what_the_wait_returns() {
+        let (stdin, starter) = starter();
+        let clock = Driven::default();
+        let mut answers = Bounded::timed_by(Some(stdin), None, clock.clone());
+        clock.advance_to(QUIET_LIMIT);
+        let written = Some(Duration::ZERO);
+        assert_eq!(answers.heard(1, written), Heard::Answered(Answered::Quiet));
+        // The door is still open: the next ask finds it so.
+        let mut named = clock.now();
+        assert_eq!(answers.stands_at(2, &mut named), None);
+
+        drop(starter);
+        assert_eq!(answers.heard(3, written), Heard::Answered(Answered::Nobody));
+    }
+
+    /// A beat names one ask. One that names another, and one read between
+    /// asks, moves no time: the ask it did not name runs out as if nothing
+    /// had been written.
+    #[test]
+    fn a_beat_with_another_token_and_one_read_while_no_ask_stands_change_nothing() {
+        let (mut answers, mut starter, clock) = timed();
+        // Between asks: dropped, and kept for no later ask.
+        starter.write_all(beat(1).as_bytes()).unwrap();
+        assert!(!answers.canceled_between_asks());
+
+        // The ask is written now. Its first look comes a tick short of
+        // the limit, so a beat kept from before it would start the time
+        // again there.
+        let mut named = clock.now();
+        clock.advance_to(QUIET_LIMIT - TICK);
+        starter.write_all(beat(2).as_bytes()).unwrap();
+        assert_eq!(answers.stands_at(1, &mut named), None);
+        clock.advance_to(QUIET_LIMIT);
+        assert_eq!(
+            answers.stands_at(1, &mut named),
+            Some(Heard::Answered(Answered::Quiet))
+        );
+    }
+
+    /// Under `--yes` no ask waits and nothing is read for one, so a beat
+    /// that comes by the road is dropped: each ask is a yes, and the beat
+    /// is no cancel.
+    #[test]
+    fn a_beat_by_the_road_is_dropped_by_a_run_under_yes() {
+        let (dir, run, road) = a_road();
+        let mut answers = Bounded::over(Answers::yes(Some(road)));
+        let mut front_end = attach_at(dir.path(), &run)
+            .unwrap()
+            .expect("a road to attach to");
+        front_end.write_all(beat(1).as_bytes()).unwrap();
+        assert_eq!(answers.next(1), Answered::Yes);
+        front_end.write_all(beat(2).as_bytes()).unwrap();
+        assert!(!answers.canceled_between_asks());
+        assert_eq!(answers.next(2), Answered::Yes);
+    }
+
+    /// The starter has gone, and a front end that came later is there by
+    /// the road, through a reading worker. Its beat is passed on as any
+    /// line, and keeps the ask past the limit the ask alone had.
+    #[test]
+    fn a_beat_a_reading_worker_passed_on_keeps_an_ask_standing_whose_starter_has_gone() {
+        let (dir, run, road) = a_road();
+        let (stdin, starter) = starter();
+        let clock = Driven::default();
+        let mut answers = Bounded::timed_by(Some(stdin), Some(road), clock.clone());
+        drop(starter);
+        // The reading worker holds the road for as long as its front
+        // end's stdin is open.
+        let _reading_worker = attach_at(dir.path(), &run)
+            .unwrap()
+            .expect("a road to attach to");
+        let passes_on = |line: String| {
+            let road = attach_at(dir.path(), &run)
+                .unwrap()
+                .expect("a road to attach to");
+            pass_on(line.as_bytes(), road);
+        };
+
+        let mut named = clock.now();
+        assert_eq!(answers.stands_at(1, &mut named), None);
+        let read_at = QUIET_LIMIT - TICK;
+        clock.advance_to(read_at);
+        passes_on(beat(1));
+        assert_eq!(answers.stands_at(1, &mut named), None);
+        clock.advance_to(read_at + QUIET_LIMIT - TICK);
+        assert_eq!(answers.stands_at(1, &mut named), None);
+        clock.advance_to(read_at + QUIET_LIMIT);
+        assert_eq!(
+            answers.stands_at(1, &mut named),
+            Some(Heard::Answered(Answered::Quiet))
+        );
+    }
+
+    /// The limit of the run's wait is what is left of the time, by the
+    /// clock's two readings alone. Once it has run out the wait is given
+    /// no time, and ends at once for the next look to end the ask.
+    #[test]
+    fn what_is_left_of_the_time_is_read_off_the_clock_and_the_wait_is_never_shorter_than_it() {
+        let named = Duration::from_secs(7);
+        assert_eq!(left_of_the_quiet(named, named), Some(QUIET_LIMIT));
+        assert_eq!(
+            left_of_the_quiet(named, named + QUIET_LIMIT - TICK),
+            Some(TICK)
+        );
+        assert_eq!(left_of_the_quiet(named, named + QUIET_LIMIT), None);
+        assert_eq!(left_of_the_quiet(named, named + QUIET_LIMIT * 3), None);
+
+        assert_eq!(poll_timeout(None), PollTimeout::NONE);
+        let waited = |limit: Duration| poll_timeout(Some(limit)).as_millis().map(u128::from);
+        assert_eq!(waited(Duration::ZERO), Some(1));
+        assert_eq!(waited(TICK), Some(2));
+        assert_eq!(waited(Duration::from_micros(1)), Some(1));
+        assert_eq!(waited(QUIET_LIMIT), Some(QUIET_LIMIT.as_millis() + 1));
+    }
+
     /// What a test asks of a [`Listener`], bounded: a look or an ask that
     /// hangs fails its test within [`BUDGET`], and does not hang the suite.
     async fn within_budget(asked: impl Future<Output = ()>) {
@@ -1986,8 +2379,7 @@ mod tests {
     #[tokio::test]
     async fn a_cancel_written_before_the_run_looks_is_seen_by_that_look() {
         let (dir, run, road) = a_road();
-        let listener =
-            Listener::start(Answers::of(None, Some(road)), watch::channel(false).0).unwrap();
+        let listener = Listener::start(of_a_road(road), watch::channel(false).0).unwrap();
         let looks = async {
             assert!(!listener.canceled().await);
 
@@ -2014,8 +2406,7 @@ mod tests {
     #[tokio::test]
     async fn an_answer_written_once_the_ask_stands_counts_and_one_read_before_it_is_dropped() {
         let (dir, run, road) = a_road();
-        let listener =
-            Listener::start(Answers::of(None, Some(road)), watch::channel(false).0).unwrap();
+        let listener = Listener::start(of_a_road(road), watch::channel(false).0).unwrap();
         let mut front_end = attach_at(dir.path(), &run)
             .unwrap()
             .expect("a road to attach to");
@@ -2051,7 +2442,7 @@ mod tests {
         let (dir, run, road) = a_road();
         let (stdin, mut starter) = starter();
         let listener = Listener::start(
-            Answers::of(Some(stdin), Some(road)),
+            Answers::of(Some(stdin), Some(road), Monotonic::start()),
             watch::channel(false).0,
         )
         .unwrap();
@@ -2102,8 +2493,7 @@ mod tests {
     #[tokio::test]
     async fn a_listener_at_an_ask_nobody_answers_ends_with_its_run() {
         let (dir, run, road) = a_road();
-        let listener =
-            Listener::start(Answers::of(None, Some(road)), watch::channel(false).0).unwrap();
+        let listener = Listener::start(of_a_road(road), watch::channel(false).0).unwrap();
         let _silent = attach_at(dir.path(), &run)
             .unwrap()
             .expect("a road to attach to");

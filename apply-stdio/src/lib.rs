@@ -87,6 +87,7 @@
 //! apply derived from one leaf walk.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD_NO_PAD;
@@ -128,9 +129,15 @@ pub use unapproved::{Difference, Unapproved};
 /// reader that skips the field works out another digest for the change set
 /// than the one it states, and refuses it.
 ///
+/// Raise it too with a line back to the worker that a worker of the version
+/// before would misread, as it reads a [`Beat`] as a no. The version is the
+/// one word the two ends exchange before a front end writes anything: a
+/// front end refuses a stream of another version at its first line, and so
+/// writes no line its run cannot read.
+///
 /// The version says what a record holds of a secret file's content too:
 /// from 35 on, its length and nothing worked out from its bytes.
-pub const STREAM_VERSION: u32 = 38;
+pub const STREAM_VERSION: u32 = 39;
 
 /// One line of the stream: an event, its place in the run's stream, and
 /// when it was written.
@@ -829,6 +836,66 @@ pub struct AskAnswer {
     /// Yes or no to that ask.
     pub action: AckAction,
 }
+
+/// The line by which a front end that shows an ask says that it is still
+/// there: a beat. On the wire:
+/// `{"token":"9f86d081884c7d659a2feaa0c55ad015","action":"here"}`.
+///
+/// It travels the way an answer does, and names its ask by the ask's token
+/// as an answer does, so only what has read the ask writes one. It
+/// approves nothing and refuses nothing: the ask stands as it stood. A
+/// front end writes one as it shows the ask and then every
+/// [`BEAT_INTERVAL`], until it answers or the run's stream ends, and the
+/// run gives up an ask no beat has named for [`QUIET_LIMIT`]
+/// ([`RunEnding::NeedsApproval`]). The worker drops a beat that holds
+/// another token than that of the ask it stands at, and one read while no
+/// ask stands.
+///
+/// A line with a key more than `token` and `action` is no beat, as it is
+/// no answer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Beat {
+    /// The `token` of the `EpochReady` its writer shows.
+    pub token: AskToken,
+    /// That its writer is here.
+    pub action: BeatAction,
+}
+
+/// The one thing a [`Beat`] says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BeatAction {
+    /// The front end shows the ask, and has said nothing to it.
+    Here,
+}
+
+impl Beat {
+    /// The beat of a front end that shows the ask that holds `token`.
+    pub fn of(token: AskToken) -> Self {
+        Self {
+            token,
+            action: BeatAction::Here,
+        }
+    }
+}
+
+/// How long a front end that shows an ask lets pass between two beats.
+/// It is the interval of `lusid-ssh`'s keepalive.
+pub const BEAT_INTERVAL: Duration = Duration::from_secs(15);
+
+/// How long a run stands at an ask that no line has named: from when the
+/// ask was written, and from each [`Beat`] read that holds its token. Past
+/// it the ask has nobody to answer it, though a door is still open.
+///
+/// Ten minutes is a chosen number, and no sum sets it. It is far
+/// past the minute after which `lusid-ssh` gives a quiet session up, so a
+/// `lusid` that still holds its session and shows the ask is never one
+/// its run has given up, and a front end that stops for a moment, as a
+/// laptop with its lid closed for a walk to another room, keeps its ask.
+/// It is short beside the hours a server's own settings hold a connection
+/// that was cut.
+pub const QUIET_LIMIT: Duration = Duration::from_secs(600);
 
 /// The line that asks a run to stop: a cancel. On the wire:
 /// `{"action":"cancel"}`.
@@ -4331,6 +4398,35 @@ mod tests {
                 serde_json::from_str::<CancelRun>(no_cancel).is_err(),
                 "{no_cancel}"
             );
+        }
+    }
+
+    /// A beat's line holds the token of the ask its writer shows and the
+    /// word `here`, each once, and no key more. It reads as no answer and
+    /// as no cancel, and neither reads as a beat: the worker tells the
+    /// three apart by their text.
+    #[test]
+    fn a_beat_s_line_holds_the_token_of_the_ask_it_names_and_is_no_answer_and_no_cancel() {
+        let token = AskToken::of([0x3c; AskToken::BYTES]);
+        let beat = Beat::of(token);
+        let line = serde_json::to_string(&beat).unwrap();
+        assert_eq!(
+            line,
+            r#"{"token":"3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c","action":"here"}"#
+        );
+        assert_eq!(serde_json::from_str::<Beat>(&line).unwrap(), beat);
+        assert!(serde_json::from_str::<AskAnswer>(&line).is_err());
+        assert!(serde_json::from_str::<CancelRun>(&line).is_err());
+        for no_beat in [
+            r#"{"action":"here"}"#,
+            r#"{"token":"3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c"}"#,
+            r#"{"token":"3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c","action":"apply"}"#,
+            r#"{"token":"3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c","action":"cancel"}"#,
+            r#"{"token":"3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c","action":"here","x":1}"#,
+            r#"{"token":"3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c","action":"here","action":"here"}"#,
+            CancelRun::LINE,
+        ] {
+            assert!(serde_json::from_str::<Beat>(no_beat).is_err(), "{no_beat}");
         }
     }
 

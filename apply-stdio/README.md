@@ -56,7 +56,12 @@ length alone, where 34 held the SHA-256 of its bytes too. An event or a kind
 of error removed raises it, so that a record that holds one is refused by
 its version and not misread: version 38 has no `OperationApplyOutputWithheld`,
 which said that the stream held nothing of what an operation printed, and no
-`ResourcePrepare`. The stream may still
+`ResourcePrepare`. A line back to the producer that a producer of the
+version before would misread raises it too, though no event changes: version
+39 has the beat, which a producer of 38 reads as a no. The version is the one
+word the two ends exchange before a front end writes anything, so a front end
+that refuses a stream by it writes no line its producer cannot read. The
+stream may still
 change between versions of lusid: the number says which stream this is,
 and promises nothing about the next.
 
@@ -342,7 +347,7 @@ Outline:
       change set holds one: the item's path under `item`, the keys of the
       atoms that fire it under `atoms`, and its `operations`.
 
-      The event is an ask, and the producer runs no op of the epoch until it is answered. Its `token` is the ask's own name, an `AskToken`: a string the producer makes up at random as it asks, which nothing held before and no other ask holds. A front end that is attached as one that answers writes one line of `AskAnswer` JSON, which holds that token as the event gave it, and no epoch: `{"token":"9f86d081884c7d659a2feaa0c55ad015","action":"apply"}`, or `"abort"`. So an answer is written only by what has read the ask. A yes approves what the event showed. A no, or a line that is no answer, ends the run as `Aborted`. A line that holds no token is no answer, and nor is one with a key more than `token` and `action`. An answer that holds another token is dropped, and so is one the producer reads while no ask stands: an ask stands from just before this event is written. Where no such front end is attached once the event is written, or each that was leaves with no answer, the run ends as `NeedsApproval` (5). Under `--yes` the event is still written, and the producer answers it itself. [`lusid-apply`](../lusid-apply/README.md#who-answers-an-ask) says who is attached, and what an answer travels on.
+      The event is an ask, and the producer runs no op of the epoch until it is answered. Its `token` is the ask's own name, an `AskToken`: a string the producer makes up at random as it asks, which nothing held before and no other ask holds. A front end that is attached as one that answers writes one line of `AskAnswer` JSON, which holds that token as the event gave it, and no epoch: `{"token":"9f86d081884c7d659a2feaa0c55ad015","action":"apply"}`, or `"abort"`. So an answer is written only by what has read the ask. A yes approves what the event showed. A no, or a line that is no answer, ends the run as `Aborted`. A line that holds no token is no answer, and nor is one with a key more than `token` and `action`. An answer that holds another token is dropped, and so is one the producer reads while no ask stands: an ask stands from just before this event is written. A front end that shows the ask says that it is still there with a beat, one line of `Beat` JSON that holds the ask's token: `{"token":"9f86d081884c7d659a2feaa0c55ad015","action":"here"}`, written as it shows the ask and every `BEAT_INTERVAL`, 15 seconds, after, until it answers or the stream ends. A beat approves nothing, and one that holds another token or is read while no ask stands is dropped. Where no such front end is attached once the event is written, or each that was leaves with no answer, or no line has named the ask for `QUIET_LIMIT`, ten minutes, the run ends as `NeedsApproval` (5). Under `--yes` the event is still written, and the producer answers it itself. [`lusid-apply`](../lusid-apply/README.md#who-answers-an-ask) says who is attached, and what an answer travels on.
 
       A run that applies a change set (`--change-set`) sends no `EpochReady` for an epoch that is as approved, and reads no answer for one: the change set approved its epochs before it began. An epoch found as the change set holds it goes straight on to (e). One that is not ends the run as failed, with the kind `NotAsApproved`, before any of its ops.
 

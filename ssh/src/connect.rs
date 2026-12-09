@@ -29,11 +29,11 @@ where
 
 /// How long the client hears nothing from the server before it asks
 /// whether the server is still there.
-const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+pub const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 
 /// How many of those asks go unanswered before the client gives the
 /// session up.
-const KEEPALIVE_MAX: usize = 3;
+pub const KEEPALIVE_MAX: usize = 3;
 
 /// The client's settings for every session: russh's own, with a keepalive.
 ///
