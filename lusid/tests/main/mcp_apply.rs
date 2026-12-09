@@ -392,7 +392,7 @@ fn the_preview_tool_returns_a_handler_left_owed_and_the_apply_tool_shows_it_in_i
     let preview = value(&preview);
     assert_eq!(
         preview["counts"],
-        json!({ "atoms": 1, "would_change": 0, "unknown": 0, "handlers": 1 }),
+        json!({ "atoms": 1, "would_change": 0, "unknown": 0, "handlers": 1, "removals": 0 }),
         "{run}"
     );
     let target = project.target().display().to_string();

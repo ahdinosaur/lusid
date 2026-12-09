@@ -777,18 +777,6 @@ pub enum AppError {
     #[error("the terminal UI was left with no yes to the preview, so no apply of it was started")]
     NotApproved,
 
-    /// The terminal UI showed an apply's preview, and the preview listed
-    /// `keys` as things an apply removes: what lusid made on the machine
-    /// and the description stopped naming. The apply after a preview is
-    /// held to that preview's change set, and a change set holds no
-    /// removal yet, so no apply was started and nothing was asked.
-    #[error(
-        "the preview lists {} thing(s) lusid made that the description stopped naming, which an apply removes: {}. An apply after a preview is held to the preview's change set, and a change set holds no removal yet, so no apply was started and nothing was changed or removed. Run `lusid apply <machine> --step`, which asks about the removal before it makes it, or `lusid apply <machine> --yes`, which approves it unseen",
-        keys.len(),
-        keys.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")
-    )]
-    RemovalNotHeld { keys: Vec<lusid_resource::AtomKey> },
-
     /// `lusid` left a run before the run had ended: a signal ended
     /// `lusid`, the terminal UI was left, the program that read `--json`
     /// went away, or the session to the run's machine closed. The run is
@@ -914,7 +902,6 @@ impl AppError {
                 ..
             } => EXIT_CHANGE_SET_NOT_APPLIED,
             AppError::NotApproved => EXIT_NOT_APPROVED,
-            AppError::RemovalNotHeld { .. } => EXIT_CHANGE_SET_NOT_APPLIED,
             AppError::LeftRun(_) => EXIT_LEFT_RUN,
             AppError::RunDidNotSucceed { code, .. } => *code,
             _ => 1,

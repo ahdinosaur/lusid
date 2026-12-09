@@ -275,7 +275,8 @@ impl Closed {
 /// run, `reached`, a sentence. The digest, how many atoms would change and
 /// how many items' handlers would fire, as the plain log counts them, the
 /// names of the change set's selection where it covers a part of the plan,
-/// then the key of each atom that would change, with the kind of its
+/// then the key of each thing the apply would remove, then the key of
+/// each atom that would change, with the kind of its
 /// change, then the path of each item whose handlers the apply before
 /// left owed and this one would fire, with the run that left them.
 ///
@@ -326,6 +327,16 @@ pub fn asking(
                 .to_owned(),
         );
     }
+    // A removal deletes, and is made first: it is listed first.
+    let removals: Vec<String> = change_set
+        .removals()
+        .iter()
+        .map(|removed| format!("{} {}", kind_of_change(removed.kind), removed.key))
+        .collect();
+    lines.extend(listed(
+        "The things lusid made that it would remove first, which the plan stopped naming:",
+        &removals,
+    )?);
     lines.extend(listed("The atoms that would change:", &changes)?);
     // A handler left owed fires whether or not an atom changes, so no
     // key above names it.
@@ -483,6 +494,38 @@ mod tests {
         assert!(
             in_the_vm.starts_with("lusid: apply a change set to the dev VM of machine \"web\"?\n"),
             "{in_the_vm}"
+        );
+    }
+
+    /// A removal deletes, so the ask a yes is given to names each thing
+    /// the change set removes, ahead of the atoms that would change, and
+    /// its counts count it.
+    #[test]
+    fn the_ask_names_each_thing_the_change_set_removes_before_the_atoms_that_would_change() {
+        let change = ResourceChange::File(FileChange::Remove {
+            path: FilePath::new("/srv/old"),
+            sudo: false,
+        });
+        let removed = lusid_apply_stdio::RemovedChange::new(
+            AtomKey::new("file", "/srv/old"),
+            vec!["www/old".parse().expect("a path")],
+            change,
+        );
+        let change_set = removing(&["/srv/b".to_owned()]).with_removals(vec![removed]);
+
+        let ask = asking("web", false, HERE, &change_set).expect("the ask encodes");
+
+        assert!(
+            ask.contains(
+                "1 of 1 atom(s) would change, 0 handler(s) would fire, 1 thing(s) lusid made \
+                 would be removed.\n\
+                 The things lusid made that it would remove first, which the plan stopped \
+                 naming:\n\
+                 removed file:/srv/old\n\
+                 The atoms that would change:\n\
+                 removed file:/srv/b\n"
+            ),
+            "{ask}"
         );
     }
 

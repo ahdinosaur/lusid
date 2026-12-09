@@ -8,6 +8,11 @@
 //! approved, and the item's handlers then fire for the atoms that did
 //! change. Every other way to differ stops the run.
 //!
+//! The run's removals are held against it too ([`Approved::removal_difference`]),
+//! ahead of the first epoch: a removal the change set does not hold, or
+//! holds another way, stops the run, and so does one it holds that the
+//! run would not make.
+//!
 //! A change set of a selection approves the part of the plan its names
 //! cover in the plan as it is now, and the run covers that part alone.
 //!
@@ -22,7 +27,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use thiserror::Error;
 
-use lusid_apply_stdio::{Answer, AtomAnswer, ChangeSet, Difference, FiredHandler, written_alike};
+use lusid_apply_stdio::{
+    Answer, AtomAnswer, ChangeSet, Difference, FiredHandler, RemovedChange, written_alike,
+};
 use lusid_operation::Operation;
 use lusid_plan::{Atom, NothingNamed, PlanPath, PlanTree, Selected, item_leaves};
 use lusid_resource::{AtomKey, ResourceChange};
@@ -31,11 +38,13 @@ use lusid_tree::Tree;
 /// A change set that is of the run's plan: it answers for each atom of the
 /// plan that it covers and for no other, and each handler it holds is one
 /// the plan declares. It covers the whole plan, or the part its selection
-/// covers.
+/// covers. Its removals are held to nothing here: the run holds them
+/// against what its managed set gives, which names no key of the plan.
 #[derive(Debug)]
 pub(crate) struct Approved {
     answers: BTreeMap<AtomKey, AtomAnswer>,
     handlers: BTreeMap<PlanPath, FiredHandler>,
+    removals: BTreeMap<AtomKey, RemovedChange>,
 }
 
 /// Why a change set is not of the plan a run was given: the plan was
@@ -147,7 +156,45 @@ impl Approved {
                 return Err(OtherPlan::OtherHandlers { item: item.clone() });
             }
         }
-        Ok(Self { answers, handlers })
+        let removals: BTreeMap<AtomKey, RemovedChange> = change_set
+            .removals()
+            .iter()
+            .map(|removed| (removed.key.clone(), removed.clone()))
+            .collect();
+        Ok(Self {
+            answers,
+            handlers,
+            removals,
+        })
+    }
+
+    /// The keys of the things the change set removes, in their order.
+    pub(crate) fn removals(&self) -> impl Iterator<Item = &AtomKey> {
+        self.removals.keys()
+    }
+
+    /// How what an apply would do to the thing of `key` differs from the
+    /// removal that was approved for it. `found` is the change by which
+    /// the apply would remove the thing, and `None` where it would not
+    /// remove it: it only drops the entry, or holds none. Returns `None`
+    /// where that is what was approved: the approved removal, or no
+    /// removal where none was approved.
+    ///
+    /// A removal is made before the run's first change, and its preview
+    /// probed the thing, so none is a prediction: any difference is a
+    /// machine, a set or a plan that changed since the preview.
+    pub(crate) fn removal_difference(
+        &self,
+        key: &AtomKey,
+        found: Option<&ResourceChange>,
+    ) -> Option<Difference> {
+        match (self.removals.get(key), found) {
+            (None, None) => None,
+            (Some(approved), Some(found)) if written_alike(&approved.change, found) => None,
+            (None, Some(_)) => Some(Difference::Removal {}),
+            (Some(_), None) => Some(Difference::NoRemoval {}),
+            (Some(_), Some(_)) => Some(Difference::OtherRemoval {}),
+        }
     }
 
     /// How `found`, the change an apply found for the atom of `key`,

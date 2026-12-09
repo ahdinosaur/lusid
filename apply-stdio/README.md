@@ -39,7 +39,7 @@ The examples below show the `event` alone.
 The first line of every stream is the version:
 
 ```json
-{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":48}}}
+{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":49}}}
 ```
 
 `version` is [`STREAM_VERSION`](src/lib.rs), a whole number. It goes up by
@@ -58,7 +58,7 @@ its version and not misread: version 38 has no `OperationApplyOutputWithheld`,
 which said that the stream held nothing of what an operation printed, and no
 `ResourcePrepare`. A line back to the producer that a producer of the
 version before would misread raises it too, though no event changes: version
-39 has the beat, which a producer of 38 reads as a no. Version 40 has the password's ask, `SudoAsks`, with the line that answers it and the two words an ending holds for it, `SudoAsk` and `Sudo`: a reader of 39 refuses the event, and a producer of 39 reads a password's line as a no. Version 41 has that ask sent again after a wrong password, with `after_wrong_password` in each `SudoAsks`: a reader of 40 holds that a run asks once, and would show the second ask as the first. Version 42 has what an apply carries in, `HandlersCarriedIn` and `HandlersDropped`: a reader of 41 refuses both, and would not count what a run carried in as owed. Version 43 has a change set that holds a handler as owed: a reader of 42 would take the `atoms` of such a handler as atoms that would change, and a producer of 42 held to such a change set would not fire it. Version 44 has a state changed: the state of a link that is not as wanted, `NotLinked` of a file and of a directory, says whether the path held nothing, and a reader of 43 refuses it. Version 45 has the word that a run's managed set names another plan file than the run's own, `SetNamesAnotherPlan`: a reader of 44 refuses the event. Version 46 has what a run's managed set holds that the plan stopped naming, `SetHoldsUnnamed`: a reader of 45 refuses the event. Version 47 has, in that event, the keys another set of the machine holds, `held_by_others`: a reader of 46 would show a run that dropped such a key as one that said nothing of it. Version 48 has a removal: `removing` in that event, the event `Removal`, the ask `Removals`, the phase `Removal` and the error kind `Removal`. A reader of 47 refuses the event, the phase and the kind, and would show the removals' ask as an epoch's. The version is the one
+39 has the beat, which a producer of 38 reads as a no. Version 40 has the password's ask, `SudoAsks`, with the line that answers it and the two words an ending holds for it, `SudoAsk` and `Sudo`: a reader of 39 refuses the event, and a producer of 39 reads a password's line as a no. Version 41 has that ask sent again after a wrong password, with `after_wrong_password` in each `SudoAsks`: a reader of 40 holds that a run asks once, and would show the second ask as the first. Version 42 has what an apply carries in, `HandlersCarriedIn` and `HandlersDropped`: a reader of 41 refuses both, and would not count what a run carried in as owed. Version 43 has a change set that holds a handler as owed: a reader of 42 would take the `atoms` of such a handler as atoms that would change, and a producer of 42 held to such a change set would not fire it. Version 44 has a state changed: the state of a link that is not as wanted, `NotLinked` of a file and of a directory, says whether the path held nothing, and a reader of 43 refuses it. Version 45 has the word that a run's managed set names another plan file than the run's own, `SetNamesAnotherPlan`: a reader of 44 refuses the event. Version 46 has what a run's managed set holds that the plan stopped naming, `SetHoldsUnnamed`: a reader of 45 refuses the event. Version 47 has, in that event, the keys another set of the machine holds, `held_by_others`: a reader of 46 would show a run that dropped such a key as one that said nothing of it. Version 48 has a removal: `removing` in that event, the event `Removal`, the ask `Removals`, the phase `Removal` and the error kind `Removal`. A reader of 47 refuses the event, the phase and the kind, and would show the removals' ask as an epoch's. Version 49 has a change set that holds a removal, under `removals`, which its digest covers, and the three differences of a removal in a `NotAsApproved`: a reader of 48 skips the field, works out another digest than the one the change set states and refuses it, and refuses the differences. The version is the one
 word the two ends exchange before a front end writes anything, so a front end
 that refuses a stream by it writes no line its producer cannot read. The
 stream may still
@@ -111,7 +111,7 @@ record's first line, the version, and then the line whose `seq` is the
 point and every line after it:
 
 ```json
-{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":48}}}
+{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":49}}}
 {"seq":7,"at":"2026-12-06T02:36:43.151Z","event":{"ResourceStatesNodeStart":{"atom":"apt:curl"}}}
 {"seq":8,"at":"2026-12-06T02:36:43.160Z","event":{"ResourceStatesNodeComplete":{"atom":"apt:curl","state":"..."}}}
 ```
@@ -340,7 +340,7 @@ Outline:
    `SetHoldsUnnamed { no_set, forgotten, waiting, held_by_others, removing }` - what the run's managed set holds that no part of the plan names any more (`Unnamed`). A preview and an apply send it once, after `RunCovers` and `HandlersDropped` and before the first probe: a run on a machine with no set of its name, with `no_set` as `true` and every list empty, and a run whose set holds such a key that it reads, which for a run of a part is one recorded under its selection. A run that reads no such key sends nothing.
    - `forgotten` lists the things lusid found or changed, in the set's order. An apply has dropped each from the set by the time it sends the event, and what is on the machine stays as lusid last left it. A preview lists what an apply would forget, and writes nothing.
    - `waiting` lists the things lusid made whose type has no undo. Each stays in the set and on the machine, and waits on its type's undo.
-   - `removing` lists the things lusid made that an apply removes, in the order it removes them: each is of a type that has an undo, as a file is, and no other set of the machine holds it. An apply with no change set removes each behind one ask, below. A preview lists what such an apply would remove, and its change set holds none of it.
+   - `removing` lists the things lusid made that an apply removes, in the order it removes them: each is of a type that has an undo, as a file is, and no other set of the machine holds it. An apply with no change set removes each behind one ask, below. An apply held to a change set asks nothing and removes each its change set holds. A preview lists what the set gives as it begins, then reads what is at each: its change set holds those whose thing is there, under `removals` ([The change set](#the-change-set)), so one already gone is in this list and not in that one.
    - `held_by_others` lists the things another set of the machine still holds, whatever lusid did first to each, and none of them is in another list. An apply has dropped each from the run's set by the time it sends the event, and the thing is never removed: it is the other description's still. A preview lists what an apply would drop. Each is a `HeldByOthers`: `key` and `paths` as below, and `sets`, the name of each other set that holds the key, one or more, in the names' order.
    - Each key of `forgotten`, `waiting` and `removing` is an `UnnamedKey`: `key`, an `AtomKey`, and `paths`, the path of each plan item that declared it, as the set's entry recorded them. The field is `key` and not `atom`: the key is of no atom of the run's tree.
    - A run of a part lists only the keys recorded at a path under its selection.
@@ -497,7 +497,7 @@ Outline:
    | `Probe` | An atom's state could not be probed. `atom` beside `kind` holds the key of that atom, as in `{"kind":"Probe","atom":"command:web/migrate","message":"..."}`. It was sent `ResourceStatesNodeStart`, and no event after. |
    | `Operation` | An operation failed. `atoms` beside `kind` holds the keys of the atoms it ran for, in the tree's order: the ones sent `ResourceApplyFailed`, and each atom that a handler the run carried in ran for with no change of its own. |
    | `Removal` | The removal of a thing lusid made failed: the read of what is there, or an operation that removes it. `key` beside `kind` holds the thing's key, which is of no atom of the tree, as in `{"kind":"Removal","key":"file:/etc/motd","message":"..."}`. Its entry stays in the run's set, removals that ended before it stay done, and no epoch was probed. |
-   | `ChangeSet` | The change set the run was to apply cannot be applied: its file cannot be read, it does not read as a change set whose digest is its content's, or it is of another plan. Nothing was probed. The message says which. An apply held to a change set whose managed set gives a removal ends so too, until a change set holds a removal: nothing was probed or removed, the set is as it was, and the message names `--yes` and `--step` as the way through. |
+   | `ChangeSet` | The change set the run was to apply cannot be applied: its file cannot be read, it does not read as a change set whose digest is its content's, or it is of another plan. Nothing was probed. The message says which. |
    | `NotAsApproved` | What the run found at an epoch is not what its change set approved, so it stopped before that epoch's first op. The kind names no cause, since the worker cannot always tell one: see below. `resource_epoch` beside `kind` holds the epoch, zero-based, and `differences` each atom that is not as approved, with how it differs, as in `{"kind":"NotAsApproved","resource_epoch":1,"differences":[{"atom":"file:/etc/motd","difference":{"OtherChange":{"predicted":true}}}],"message":"..."}`. Epochs before it stay applied. |
    | `Selection` | A name of the run's selection names no atom of the plan. `names` beside `kind` holds each such name as it is written, a key or a path, the keys before the paths, as in `{"kind":"Selection","names":["web/ngnix"],"message":"..."}`. Nothing was probed. |
    | `Environment` | The worker's own environment is wrong: its directories, the system, its parameters, or its pipes. |
@@ -579,6 +579,7 @@ Outline:
      done other to the atom than the preview predicted. Where it is
      `false`, the run made no change before it probed the atom, so the
      machine or the plan has changed since the preview.
+   - `{"Removal":{}}`, `{"NoRemoval":{}}` and `{"OtherRemoval":{}}` are of a removal, and `atom` then holds the thing's key, which is of no atom of the tree. The run's managed set gives the removal of a thing that is there and the change set holds none of it; the change set holds one the run would not make, since the set holds it no longer, another set came to hold it or nothing is there; or the run would remove the thing another way. None has a mark: a removal is made before the run's first change, so it is never a prediction. A run that stops on these stops before any removal and any operation, with `resource_epoch` as `0`, the epoch it had not begun, and every difference of a removal.
    - `{"WasUnknown":{}}`: the atom would change, and the preview could not probe it, so nothing approved the change. It has no mark. It is here only beside another difference: alone in its epoch it is asked about, or ends the run as `NeedsApproval`, and on a machine that is not booted it is applied with nothing asked (`UnknownsAppliedOffline`).
    - `{"Handlers":{"item":"web/conf"}}`: the atom's change fires the
      `on_change` of that item, and no approval covers that: the change set
@@ -607,7 +608,7 @@ final event: what the plan would change on the machine, or what the part
 of it that the run's selection covers would.
 
 ```json
-{"ChangeSet":{"digest":"sha256:8101967993583f7a...","selection":[...],"answers":[...],"handlers":[...]}}
+{"ChangeSet":{"digest":"sha256:8101967993583f7a...","selection":[...],"answers":[...],"handlers":[...],"removals":[...]}}
 ```
 
 `selection` holds the names of the run's selection, each as it is written,
@@ -669,21 +670,35 @@ An atom that is unknown fires nothing here: whether its item's handlers fire is 
   - An apply held to the change set fires them where it carried them in, though no atom changed, and the mark approves them for whichever atoms fire them. Where a run in between settled them, the apply fires nothing for the mark.
   - A preview beside an apply in flight reads that apply's record as far as it is written, so its change set may hold less than the apply leaves.
 
+`removals` holds one entry for each thing lusid made that an apply would remove, in the order of the keys: the machine's managed set records the thing as made, no part of the plan names it, no other set of the machine holds it, its type has an undo, and the preview found it there. It is empty where there is none.
+
+```json
+{"key":"file:/etc/old.conf","paths":["web/old"],"resource_type":"file","kind":"Removed","change":{"File":{"Remove":{"path":"/etc/old.conf"}}}}
+```
+
+- `key` is the thing's key, which is of no atom of the tree, so a reader keeps a removal beside the tree and looks none up in it. A change set that answers for a key and removes it too does not read.
+- `paths` are where the plan declared the thing, as the apply that last applied it read the plan and the set recorded them. `resource_type` is the type of the key.
+- `kind` and `change` are those of the type's undo, the atom that wants the thing gone, read against what the preview found: for a file, `Removed` and the file's removal.
+- A thing the set gives that is already gone has no entry: an apply only drops its key from the set, which no approval covers. `removing` in `SetHoldsUnnamed` lists it all the same.
+- A preview of a selection holds only the removals of keys the set recorded under the selection.
+- An apply makes its removals before it probes the first atom of the plan. So where a change set holds a removal, every answer has `follows_a_change` as `true`.
+- An apply held to the change set makes exactly these, with nothing asked, in the order its set gives, a thing before what it required. It compares each `change` as it compares an atom's, and stops before any removal where they differ: see `NotAsApproved` under [Events](#events).
+
 `digest` names the change set, as `sha256:` and 64 hex digits. It is a
-function of `selection`, `answers` and `handlers` and of nothing else: two
+function of `selection`, `answers`, `handlers` and `removals` and of nothing else: two
 previews of one selection that found the same give one digest, and it
-differs where a name differs, the answer of any atom, or any handler. A
+differs where a name differs, the answer of any atom, any handler, or any removal. A
 change and a handler's operation hold a source by its name ([Events](#events)),
 so the digest holds nothing of where the project stood on the worker's
 machine: two previews of one project give one digest from two
 directories, as two starts in a dev VM or over SSH read it. It
 is the SHA-256 of the JSON object
-`{"selection":[...],"answers":[...],"handlers":[...]}`, written with no
+`{"selection":[...],"answers":[...],"handlers":[...],"removals":[...]}`, written with no
 space between its parts, as [`ChangeSet`](src/change_set.rs) writes it.
 
 A `ChangeSet` is checked as it is read: one whose digest is not that of
 what it holds does not read, and nor does one that answers twice for an
-atom or holds an item's handlers twice. The `StreamReader` refuses its
+atom, holds an item's handlers twice, removes a thing twice, or removes a thing it answers for. The `StreamReader` refuses its
 line as `NotAnEvent`.
 
 `ChangeSetDiff::between` says what differs between two change sets, the
@@ -691,8 +706,9 @@ first and the second. It is no event: a front end that previews again after
 an apply stopped calls it, to show the fresh change set as what changed
 since the one that was approved.
 
-- `atoms` holds each atom that differs, in the order of the keys, and
-  `handlers` each item whose handlers differ, in the order of the paths.
+- `atoms` holds each atom that differs, in the order of the keys,
+  `handlers` each item whose handlers differ, in the order of the paths,
+  and `removals` each thing whose removal differs, in the order of the keys.
   Each says how, as a `Differs`: `Changed` where both change sets hold it
   and say otherwise of it, `OnlyFirst` and `OnlySecond` where one of them
   alone does.
@@ -700,7 +716,8 @@ since the one that was approved.
   wire (`written_alike`), which is what an apply held to a change set
   compares, and where their `left_offline` is the same too, which such an
   apply does not compare: what is left of an atom makes no operation. Two
-  entries of `handlers` are the same where the whole entry is.
+  entries of `handlers` are the same where the whole entry is. Two
+  removals are the same where their `change` is written the same.
 - `follows_a_change`, `pulled_in`, `paths` and `selection` are not
   compared: they say how an answer was come by, and not what an apply
   would do. So two change sets of different digests may differ in nothing.

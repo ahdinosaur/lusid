@@ -648,6 +648,10 @@ fn left_owed_line(app: &AppView) -> Option<String> {
 /// names, which is covered because a selected atom requires it, and such
 /// an atom that would not change has a `[pulled in]` line, at its key's
 /// place.
+///
+/// Last, each thing lusid made that an apply would remove has a
+/// `[would remove]` line: its key, where the plan last declared it, the
+/// kind of the change and the change. Its key is of no atom of the plan.
 fn change_set_lines(change_set: &ChangeSet, app: &AppView) -> String {
     let mut lines = vec![format!(
         "[change set] {}: {}",
@@ -708,20 +712,41 @@ fn change_set_lines(change_set: &ChangeSet, app: &AppView) -> String {
             left_offline_of(handler)
         ));
     }
+    for removed in change_set.removals() {
+        lines.push(format!(
+            "[would remove] {} ({}): {}: {}",
+            removed.key,
+            paths_of(&removed.paths),
+            kind_of_change(removed.kind),
+            removed.change.render().to_plain_string()
+        ));
+    }
     lines.join("\n")
+}
+
+/// The paths of the plan items that declared a thing, as a line lists
+/// them.
+pub(super) fn paths_of(paths: &[PlanPath]) -> String {
+    let paths: Vec<String> = paths.iter().map(PlanPath::to_string).collect();
+    paths.join(", ")
 }
 
 /// What a change set found, as its `[change set]` line counts it after the
 /// digest, and as the terminal UI and the ask of the MCP server's apply
 /// tool do: how many of the atoms it covers would change, how many are
-/// unknown where one is, and how many plan items would run their handlers.
+/// unknown where one is, how many plan items would run their handlers,
+/// and how many things lusid made would be removed where one would.
 pub(crate) fn counts(change_set: &ChangeSet) -> String {
     let unknown = match change_set.count_unknown() {
         0 => String::new(),
         n => format!(" {n} unknown,"),
     };
+    let removed = match change_set.removals().len() {
+        0 => String::new(),
+        n => format!(", {n} thing(s) lusid made would be removed"),
+    };
     format!(
-        "{} of {} atom(s) would change,{unknown} {} handler(s) would fire",
+        "{} of {} atom(s) would change,{unknown} {} handler(s) would fire{removed}",
         change_set.count_changes(),
         change_set.answers().len(),
         change_set.handlers().len(),
@@ -905,7 +930,8 @@ fn failed_probe_line(ending: &RunEnding, app: &AppView) -> Option<String> {
 /// run changed nothing, which is all its final event says. Where an atom
 /// is unknown, the line counts those too. Where no atom would change and
 /// a handler is left owed, an apply has something to do, and the line
-/// says so.
+/// says so. Where an apply would remove a thing lusid made, the line
+/// counts those after the rest.
 ///
 /// A failed operation names its atoms as a `[failed]` line does, by key
 /// and label, and so does a failed probe its one atom. A plan error says
@@ -914,18 +940,25 @@ fn failed_probe_line(ending: &RunEnding, app: &AppView) -> Option<String> {
 fn ending_line(ending: &RunEnding, app: &AppView) -> String {
     match ending {
         RunEnding::Succeeded { had_changes } => match &app.change_set {
-            Some(change_set) => match (change_set.count_changes(), change_set.count_unknown()) {
-                (0, 0) => match owed_handlers(change_set) {
-                    0 => "run succeeded: nothing would change".to_string(),
-                    owed => format!(
-                        "run succeeded: no atom would change, {owed} handler(s) left owed would fire"
-                    ),
-                },
-                (n, 0) => format!("run succeeded: {n} atom(s) would change"),
-                (n, unknown) => {
-                    format!("run succeeded: {n} atom(s) would change, {unknown} unknown")
+            Some(change_set) => {
+                let atoms = (change_set.count_changes(), change_set.count_unknown());
+                let removed = change_set.removals().len();
+                let found = match atoms {
+                    (0, 0) => match owed_handlers(change_set) {
+                        0 if removed == 0 => "nothing would change".to_string(),
+                        0 => "no atom would change".to_string(),
+                        owed => {
+                            format!("no atom would change, {owed} handler(s) left owed would fire")
+                        }
+                    },
+                    (n, 0) => format!("{n} atom(s) would change"),
+                    (n, unknown) => format!("{n} atom(s) would change, {unknown} unknown"),
+                };
+                match removed {
+                    0 => format!("run succeeded: {found}"),
+                    n => format!("run succeeded: {found}, {n} thing(s) would be removed"),
                 }
-            },
+            }
             None => {
                 let n = count_changed_leaves(app);
                 // Producer is authoritative on the boolean; the count is a
@@ -1841,6 +1874,50 @@ mod tests {
         );
     }
 
+    /// A thing lusid made that an apply would remove has a
+    /// `[would remove]` line, after every atom's and every handler's: its
+    /// key, where the plan last declared it, the kind and the change.
+    /// The `[change set]` line counts it, and so does the preview's last
+    /// line, where the removal is all an apply has to do too.
+    #[test]
+    fn digest_change_set_shows_a_removed_change_and_the_counts_and_the_last_line_count_it() {
+        let change = ResourceChange::File(lusid_resource::file::FileChange::Remove {
+            path: lusid_operation::operations::file::FilePath::new("/etc/old"),
+            sudo: false,
+        });
+        let paths = vec!["web/old".parse().expect("a path")];
+        let removed = lusid_apply_stdio::RemovedChange::new(
+            "file:/etc/old".parse().expect("a key"),
+            paths,
+            change,
+        );
+        let change_set =
+            ChangeSet::new(vec![answer("/a", true, None)], vec![]).with_removals(vec![removed]);
+        let digest_of_set = change_set.digest().to_string();
+        let view = three_leaf_view();
+
+        let lines = digest(&AppUpdate::ChangeSet(change_set.clone()), &view).unwrap();
+
+        assert_eq!(
+            lines.lines().collect::<Vec<_>>(),
+            [
+                format!(
+                    "[change set] {digest_of_set}: 0 of 1 atom(s) would change, 0 handler(s) \
+                     would fire, 1 thing(s) lusid made would be removed"
+                )
+                .as_str(),
+                "[would remove] file:/etc/old (web/old): removed: File::Remove(path = /etc/old)",
+            ]
+        );
+
+        let view = view.update(AppUpdate::ChangeSet(change_set)).unwrap();
+        let ended = RunEnding::Succeeded { had_changes: false };
+        assert_eq!(
+            ending_line(&ended, &view),
+            "run succeeded: no atom would change, 1 thing(s) would be removed"
+        );
+    }
+
     /// Handlers that an apply before left owed have a `[would fire]` line
     /// that says so, with the run that left them and the atoms they would
     /// run for. Where no atom would change, the preview's last line says
@@ -2464,7 +2541,7 @@ mod tests {
         assert_eq!(
             said(removing),
             "[set] the description stopped naming 1 thing(s) lusid made, which an apply \
-             removes once its ask is answered with a yes, in this order: file:/etc/motd \
+             removes once that is approved, in this order: file:/etc/motd \
              (web/motd)"
         );
         let ready = AppUpdate::EpochReady {

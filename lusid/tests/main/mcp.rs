@@ -1241,7 +1241,7 @@ fn the_preview_tool_returns_the_change_set_of_a_plan_of_two_epochs_and_leaves_th
     assert_eq!(value["cut"], Value::Null, "{run}");
     assert_eq!(
         value["counts"],
-        json!({ "atoms": 2, "would_change": 2, "unknown": 0, "handlers": 1 }),
+        json!({ "atoms": 2, "would_change": 2, "unknown": 0, "handlers": 1, "removals": 0 }),
         "{run}"
     );
     let digest = value["digest"].as_str().expect("the digest is a string");
@@ -1324,7 +1324,7 @@ fn an_atom_the_change_set_marks_unknown_comes_back_from_the_preview_tool_as_unkn
     );
     assert_eq!(
         value["counts"],
-        json!({ "atoms": 4, "would_change": 3, "unknown": 1, "handlers": 0 }),
+        json!({ "atoms": 4, "would_change": 3, "unknown": 1, "handlers": 0, "removals": 0 }),
         "{run}"
     );
     assert_eq!(
@@ -1377,7 +1377,7 @@ fn the_preview_tool_lists_an_atom_that_would_not_change_after_those_that_would()
     assert_eq!(entries[2]["change"], Value::Null, "{run}");
     assert_eq!(
         value["counts"],
-        json!({ "atoms": 2, "would_change": 1, "unknown": 0, "handlers": 1 }),
+        json!({ "atoms": 2, "would_change": 1, "unknown": 0, "handlers": 1, "removals": 0 }),
         "{run}"
     );
     assert!(
@@ -1484,7 +1484,7 @@ fn the_preview_tool_says_nothing_would_change_on_a_plan_already_applied() {
     );
     assert_eq!(
         value["counts"],
-        json!({ "atoms": 1, "would_change": 0, "unknown": 0, "handlers": 0 }),
+        json!({ "atoms": 1, "would_change": 0, "unknown": 0, "handlers": 0, "removals": 0 }),
         "{run}"
     );
     // The plan's one atom is listed all the same, with its answer.
@@ -1662,7 +1662,7 @@ fn a_preview_cut_to_its_bound_says_so_and_still_carries_the_digest_of_the_whole_
     assert_eq!(value["digest"], whole.digest(), "{run}");
     assert_eq!(
         value["counts"],
-        json!({ "atoms": items, "would_change": items, "unknown": 0, "handlers": 0 }),
+        json!({ "atoms": items, "would_change": items, "unknown": 0, "handlers": 0, "removals": 0 }),
         "{run}"
     );
     assert!(!project.target().exists(), "nothing was made: {run}");
@@ -1732,7 +1732,7 @@ fn the_preview_tool_with_a_selection_returns_the_change_set_of_that_part_with_wh
     assert_eq!(part["selection"], json!(["conf"]), "{run}");
     assert_eq!(
         part["counts"],
-        json!({ "atoms": 2, "would_change": 2, "unknown": 0, "handlers": 0 }),
+        json!({ "atoms": 2, "would_change": 2, "unknown": 0, "handlers": 0, "removals": 0 }),
         "{run}"
     );
     assert_eq!(

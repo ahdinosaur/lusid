@@ -1,9 +1,10 @@
 //! A description that stops naming a file lusid made has the file removed
 //! by an apply that asks: the ask shows the removal, a yes or `--yes`
 //! approves it, and the apply deletes the file and drops its entry,
-//! before it probes anything of the plan. A preview lists the removal and
-//! removes nothing, and an apply held to a change set stops by name where
-//! its set gives one, since a change set holds none.
+//! before it probes anything of the plan. A preview probes the removal
+//! and removes nothing: its change set holds it as a `removed` change,
+//! and an apply held to that change set makes it with nothing asked, or
+//! stops where its removals are not those the change set holds.
 //!
 //! Every file here is under a test's scratch target.
 
@@ -245,12 +246,21 @@ fn a_run_of_a_part_removes_no_key_recorded_outside_the_selection() {
     assert!(!scratch.target().join("made").exists(), "{whole}");
 }
 
-/// A preview reports the removal and removes nothing, and its change set
-/// holds no answer for the removed key. An apply held to that change set
-/// stops by name: before any probe, with the file in place and the set
-/// byte for byte as it was, and its message names the way through.
+/// Write the change set `preview` sent to a file of `scratch`, and
+/// return the file's path, for `--change-set`.
+fn written_change_set(scratch: &Scratch, preview: &Run) -> String {
+    let path = scratch.dir.path().join("change-set.json");
+    fs::write(&path, change_set(preview).to_string()).expect("write the change set");
+    path.to_str().expect("a scratch path is UTF-8").to_owned()
+}
+
+/// A preview probes the removal and removes nothing: its change set
+/// holds a `removed` change for the dropped file's key, beside the
+/// answers, and each answer follows a change, since an apply removes
+/// first. The apply held to that change set asks nothing: it deletes the
+/// file and drops the entry, before it probes anything of the plan.
 #[test]
-fn a_preview_reports_the_removal_and_an_apply_held_to_its_change_set_stops_by_name_before_any_operation_with_the_file_in_place_and_the_set_byte_for_byte_as_it_was()
+fn after_an_item_of_a_file_lusid_made_is_dropped_the_preview_s_change_set_holds_a_removed_change_for_its_key_and_the_apply_held_to_it_deletes_the_file_and_drops_the_entry()
  {
     let (scratch, less) = made_and_dropped();
     let sets = sets_dir(scratch.dir.path());
@@ -259,38 +269,104 @@ fn a_preview_reports_the_removal_and_an_apply_held_to_its_change_set_stops_by_na
 
     let preview = scratch.preview(&less);
 
+    assert_eq!(preview.code, Some(0), "{preview}");
     assert_eq!(*unnamed(&preview), removing_made(&scratch), "{preview}");
     assert!(preview.events_named(REMOVAL).is_empty(), "{preview}");
     assert!(preview.events_named("EpochReady").is_empty(), "{preview}");
-    let answers = change_set(&preview)["answers"].as_array().expect("answers");
+    let found = change_set(&preview);
+    let answers = found["answers"].as_array().expect("answers");
     assert_eq!(answers.len(), 3, "{preview}");
     assert!(answers.iter().all(|answer| answer["atom"] != key.as_str()));
+    assert!(
+        answers
+            .iter()
+            .all(|answer| answer["follows_a_change"] == true)
+    );
+    let removals = found["removals"].as_array().expect("removals");
+    assert_eq!(removals.len(), 1, "{preview}");
+    let mut removed = listed(&scratch, "made");
+    removed["resource_type"] = json!("file");
+    removed["kind"] = json!("Removed");
+    let path = scratch.target().join("made");
+    removed["change"] = json!({ "File": { "Remove": { "path": path } } });
+    assert_eq!(removals[0], removed, "{preview}");
     assert!(scratch.target().join("made").is_file(), "{preview}");
     assert_eq!(files_in(&sets), before, "a preview writes nothing");
 
-    let approved = scratch.dir.path().join("change-set.json");
-    fs::write(&approved, change_set(&preview).to_string()).expect("write the change set");
-    let approved = approved.to_str().expect("a scratch path is UTF-8");
-    let apply = scratch.run(&less, &["--change-set", approved]);
+    let approved = written_change_set(&scratch, &preview);
+    let apply = scratch.run(&less, &["--change-set", &approved]);
 
-    assert_eq!(apply.code, Some(3), "{apply}");
-    for event in [A_PROBE_STARTS, "OperationApplyStart", UNNAMED, REMOVAL] {
-        assert!(apply.events_named(event).is_empty(), "{event}: {apply}");
-    }
-    let error = &apply.events_named("RunEnded")[0]["Failed"]["error"];
-    assert_eq!(error["kind"], "ChangeSet", "{apply}");
-    let message = error["message"].as_str().expect("a message");
-    for named in [
-        key.as_str(),
-        "a change set holds no removal",
-        "`lusid apply --yes`",
-        "`lusid apply --step`",
-        "the set is as it was",
-    ] {
-        assert!(message.contains(named), "{named:?} is named: {message}");
-    }
-    assert!(scratch.target().join("made").is_file(), "{apply}");
-    assert_eq!(files_in(&sets), before, "{apply}");
+    assert_eq!(apply.code, Some(0), "{apply}");
+    assert!(apply.events_named("EpochReady").is_empty(), "{apply}");
+    assert_eq!(
+        apply.events_named(REMOVAL),
+        [&came(&scratch, json!({ "Removed": {} }))],
+        "{apply}"
+    );
+    assert_eq!(scratch.target_holds(), ["changed", "found", "stays"]);
+    let held = readings(&sets);
+    assert!(!held.contains(&file(&scratch, "made", "made")), "{apply}");
+    let order = ["OperationApplyStart", REMOVAL, A_PROBE_STARTS];
+    let places = order.map(|name| place_of(&apply, name));
+    assert!(places.is_sorted(), "{places:?}: {apply}");
+    assert_eq!(
+        apply.events.last(),
+        Some(&json!({ "RunEnded": { "Succeeded": { "had_changes": true } } })),
+        "{apply}"
+    );
+}
+
+/// An apply held to a change set stops as not as approved, before any
+/// removal, any probe of the plan and any operation, where its removals
+/// are not those the change set holds. The set gives one the change set
+/// does not hold: the preview found nothing at the path, and the file is
+/// there at the apply. And the change set holds one the run would not
+/// make: the file was there at the preview, and is gone at the apply.
+/// Each leaves the file as it was and the entry in the set.
+#[test]
+fn an_apply_held_to_a_change_set_stops_before_any_operation_where_the_set_gives_a_removal_the_change_set_does_not_hold()
+ {
+    let (scratch, less) = made_and_dropped();
+    let made = scratch.target().join("made");
+    let key = file(&scratch, "made", "").0;
+    let written = fs::read(&made).expect("read the made file");
+
+    // What an apply held to `change_set` ends on, and that it did nothing.
+    let stopped = |change_set: &str| {
+        let apply = scratch.run(&less, &["--change-set", change_set]);
+        assert_eq!(apply.code, Some(3), "{apply}");
+        for event in [A_PROBE_STARTS, "OperationApplyStart", REMOVAL, "EpochReady"] {
+            assert!(apply.events_named(event).is_empty(), "{event}: {apply}");
+        }
+        assert_made_is_held(&scratch, &apply);
+        let error = apply.events_named("RunEnded")[0]["Failed"]["error"].clone();
+        assert_eq!(error["kind"], "NotAsApproved", "{apply}");
+        assert_eq!(error["resource_epoch"], 0, "{apply}");
+        let message = error["message"].as_str().expect("a message");
+        assert!(message.contains("Nothing was removed"), "{message}");
+        assert!(message.contains(key.as_str()), "{message}");
+        error["differences"].clone()
+    };
+
+    fs::remove_file(&made).expect("take the file away");
+    let found_nothing = scratch.preview(&less);
+    assert_eq!(change_set(&found_nothing)["removals"], json!([]));
+    let holds_none = written_change_set(&scratch, &found_nothing);
+    fs::write(&made, &written).expect("put the file back");
+    assert_eq!(
+        stopped(&holds_none),
+        json!([{ "atom": key, "difference": { "Removal": {} } }]),
+    );
+    assert_eq!(fs::read(&made).expect("read the made file"), written);
+
+    let found_it = scratch.preview(&less);
+    let holds_it = written_change_set(&scratch, &found_it);
+    fs::remove_file(&made).expect("take the file away");
+    assert_eq!(
+        stopped(&holds_it),
+        json!([{ "atom": key, "difference": { "NoRemoval": {} } }]),
+    );
+    assert!(!made.exists());
 }
 
 /// A plan of two files under `target`, `kept` and `dropped`, the second

@@ -249,6 +249,9 @@ fn difference_entry(unapproved: &Unapproved) -> DifferenceEntry<'_> {
         Difference::OtherChange { .. } => ("OtherChange", None),
         Difference::WasUnknown {} => ("WasUnknown", None),
         Difference::Handlers { item } => ("Handlers", Some(item)),
+        Difference::Removal {} => ("Removal", None),
+        Difference::NoRemoval {} => ("NoRemoval", None),
+        Difference::OtherRemoval {} => ("OtherRemoval", None),
     };
     DifferenceEntry {
         atom: &unapproved.atom,

@@ -82,8 +82,8 @@ use tokio_util::sync::CancellationToken;
 
 use lusid_apply::Read;
 use lusid_apply_stdio::{
-    Answer, AppUpdate, AtomAnswer, ChangeSet, FiredHandler, ListedRun, RunEnding, RunError,
-    RunErrorKind, RunName, RunNameError, RunStart, Runs, StreamReader, Unnamed,
+    Answer, AppUpdate, AtomAnswer, ChangeSet, FiredHandler, ListedRun, RemovedChange, RunEnding,
+    RunError, RunErrorKind, RunName, RunNameError, RunStart, Runs, StreamReader, Unnamed,
 };
 use lusid_machine::Remote;
 use lusid_plan::{
@@ -555,6 +555,29 @@ enum PreviewEntry {
         /// [`bound::MAX_TEXT_BYTES`].
         shortened: Vec<Shortened>,
     },
+
+    /// A thing lusid made that the plan stopped naming, which an apply of
+    /// the change set removes before anything else.
+    Removed {
+        /// The thing's key, which is of no atom of the plan tree.
+        key: AtomKey,
+
+        /// The path of each plan item that declared it, as the machine's
+        /// managed set recorded them.
+        paths: Vec<PlanPath>,
+
+        /// The thing's resource type.
+        resource_type: String,
+
+        /// The kind of the change that removes it.
+        kind: ChangeKind,
+
+        /// The change, as lusid shows it to a person.
+        change: String,
+
+        /// The `change`, where it was cut to fit [`bound::MAX_TEXT_BYTES`].
+        shortened: Vec<Shortened>,
+    },
 }
 
 /// Which of its three answers a change set gives for an atom, by the name
@@ -614,9 +637,9 @@ struct UnnamedShown {
     /// What was cut from `held_by_others`.
     held_by_others_cut: Option<bound::Cut>,
 
-    /// The things lusid made that an apply removes, behind its ask, in
-    /// the order it removes them. A preview lists what such an apply
-    /// would remove.
+    /// The things lusid made that an apply removes, behind its ask or as
+    /// its change set holds them, in the order it removes them. A preview
+    /// lists what the set gives, before it probes any.
     removing: Vec<serde_json::Value>,
 
     /// What was cut from `removing`.
@@ -662,6 +685,9 @@ struct Counts {
 
     /// How many plan items would run their `on_change` handlers.
     handlers: usize,
+
+    /// How many things lusid made an apply would remove.
+    removals: usize,
 }
 
 impl<V: DevVms> Server<V> {
@@ -2138,25 +2164,46 @@ fn counts(change_set: &ChangeSet) -> Counts {
         would_change: change_set.count_changes(),
         unknown: change_set.count_unknown(),
         handlers: change_set.handlers().len(),
+        removals: change_set.removals().len(),
     }
 }
 
 /// The entries of `change_set` in the order the preview tool lists them:
+/// each thing an apply would remove, in the order of the keys, then
 /// each atom that would change or is unknown, in the order of the keys,
 /// then each handler that would fire, in the order of the items' paths,
 /// then each atom that would not change, in the order of the keys.
 ///
 /// So a list cut to its bound loses first what a reader needs least: the
-/// atoms that are as the plan wants them.
+/// atoms that are as the plan wants them. A removal deletes, so it is
+/// lost last.
 fn preview_entries(change_set: &ChangeSet) -> Vec<PreviewEntry> {
     let (settled, open): (Vec<&AtomAnswer>, Vec<&AtomAnswer>) = change_set
         .answers()
         .iter()
         .partition(|answer| is_as_wanted(answer));
+    let removed = change_set.removals().iter().map(removed_entry);
     let handlers = change_set.handlers().iter().map(handler_entry);
     let open = open.into_iter().map(atom_entry);
     let settled = settled.into_iter().map(atom_entry);
-    open.chain(handlers).chain(settled).collect()
+    removed.chain(open).chain(handlers).chain(settled).collect()
+}
+
+/// A removal a change set holds, as the preview tool lists it: the
+/// thing's key and its paths whole, and the change cut to
+/// [`bound::MAX_TEXT_BYTES`].
+fn removed_entry(removed: &RemovedChange) -> PreviewEntry {
+    let text = render_change(&removed.change, DiffOptions::default()).to_plain_string();
+    let mut shortened = Vec::new();
+    let change = shorten("change", &text, &mut shortened);
+    PreviewEntry::Removed {
+        key: removed.key.clone(),
+        paths: removed.paths.clone(),
+        resource_type: removed.resource_type.clone(),
+        kind: removed.kind,
+        change,
+        shortened,
+    }
 }
 
 /// Whether the atom is as the plan wants it: it would not change, and an
@@ -2246,6 +2293,16 @@ fn covers(change_set: &ChangeSet) -> String {
         }
         (changes, 0, _) => format!("{changes} atom(s) would change."),
         (changes, unknown, _) => format!("{changes} atom(s) would change, {unknown} unknown."),
+    };
+    let nothing_else =
+        counts.would_change == 0 && counts.unknown == 0 && owed_handlers(change_set) == 0;
+    let found = match counts.removals {
+        0 => found,
+        // A removal is something to change, whatever the atoms say.
+        removals if nothing_else => format!(
+            "No atom would change, and an apply would remove {removals} thing(s) lusid made."
+        ),
+        removals => format!("{found} An apply would remove {removals} thing(s) lusid made."),
     };
     let names: Vec<String> = change_set
         .selection()
@@ -2722,7 +2779,13 @@ impl<V: DevVms> Server<V> {
             an apply of the change set fires an owed handler whether or not an atom changes, \
             and where no atom of its item would change, its `atoms` are those of its item \
             that the preview covers. \
-            The list holds each atom that would change or is unknown, in the order of the keys, \
+            An entry whose `entry` is `removed` is a thing lusid made that the plan stopped naming, \
+            which is there, and which an apply of the change set removes before anything else: \
+            its `key`, which is of no atom of `plan_tree`, the `paths` that declared it, \
+            its `resource_type`, the `kind` of the change and the `change` as lusid shows it. \
+            Where the change set holds one, every atom's `follows_a_change` is true. \
+            The list holds each such removal, in the order of the keys, \
+            then each atom that would change or is unknown, in the order of the keys, \
             then each handler, in the order of the items' paths, \
             then each atom that would not change. \
             `digest` names the change set, as `sha256:` and 64 hex digits: \
@@ -2730,7 +2793,8 @@ impl<V: DevVms> Server<V> {
             with `--dev` where `dev` is true. \
             `selection` holds the names the change set covers, and is empty for the whole plan. \
             `counts` holds how many `atoms` the change set answers for, how many `would_change`, \
-            how many are `unknown`, and how many `handlers` would fire. \
+            how many are `unknown`, how many `handlers` would fire, \
+            and how many `removals` an apply would make. \
             The digest and the counts are of the whole change set, whatever was cut \
             from the list, and `covers` says so in a sentence, with what the change set covers. \
             `set_names_another_plan` is null, but where the machine's managed set, \
@@ -2752,9 +2816,10 @@ impl<V: DevVms> Server<V> {
             and `removing`, the things lusid made whose type has an undo, as a file has, \
             in the order an apply removes them: an apply with no change set asks about them once, \
             before its first epoch, and a yes or `--yes` deletes each. \
-            This preview removes nothing, and its change set holds no removal: \
-            `change_set_apply` stops by name, before anything is probed or removed, while `removing` holds a key, \
-            and `lusid apply --yes` or `lusid apply --step` on a terminal is the way through. \
+            This preview removes nothing. It probes each such thing, and its change set holds \
+            the removal of each that is there, as a `removed` entry: `change_set_apply` then deletes \
+            those, on the yes to its ask, which lists them. One that is gone already is in `removing` \
+            and in no entry, and an apply only drops its key. \
             Each list is cut at a whole key to 1.5 KiB, and `forgotten_cut`, `waiting_cut`, \
             `held_by_others_cut` or `removing_cut` then says how many of how many it holds. A preview of a part lists only keys recorded under its selection. \
             The run is a preview: it probes every atom of every epoch and runs no operation. \
@@ -2909,10 +2974,11 @@ impl<V: DevVms> Server<V> {
             Nobody watches the run, so an atom the preview called `Unknown` \
             that turns out to change ends it as `needs-approval`, with nothing of that atom applied. \
             After either, preview again and apply that change set. \
-            Where the preview's `set_holds_unnamed` lists a key under `removing`, the run stops by name \
-            before it probes or removes anything, as `failed` with the kind `change-set`: \
-            a change set holds no removal yet, no preview mends that and no tool approves a removal on the machine itself. \
-            A person then runs `lusid apply <machine> --step` on a terminal, or `--yes`. \
+            Where the change set holds a removal, a `removed` entry of `plan_preview`, the ask lists it, \
+            and the run deletes that thing before anything else, with no ask of its own. \
+            Where what the run would remove is not what the change set holds, it stops before it removes \
+            or changes anything, as `not-as-approved` at epoch 1, each difference a `Removal`, \
+            a `NoRemoval` or an `OtherRemoval` of the thing's key. \
             One apply runs on a machine at a time: a second is a tool error \
             that names the run in flight. \
             A call that brings a yes waits its turn behind another call's worker, with no bound of time. \
@@ -3333,11 +3399,14 @@ impl<V: DevVms> Server<V> {
             the keys `waiting`, things lusid made, which stay in the set until their type has an undo, \
             the keys `held_by_others`, things another managed set of the machine still holds, \
             each with the `sets` that hold it by name, which an apply has dropped from this set and never removes, \
-            and the keys `removing`, things lusid made that an apply with no change set removes, in that order. \
+            and the keys `removing`, things lusid made that an apply removes, in that order. \
             Each key is with the `paths` that declared it, and each list is cut at a whole key to 1.5 KiB, \
             with `forgotten_cut`, `waiting_cut`, `held_by_others_cut` or `removing_cut` saying how many of how many it holds. \
-            An apply asks about its removals once, before its first epoch: an `EpochReady` whose `ask` is `removals`, \
+            An apply with no change set asks about its removals once, before its first epoch: \
+            an `EpochReady` whose `ask` is `removals`, \
             with `atoms_total` the removals it read and `atoms_changed` those that delete something. \
+            An apply held to a change set asks nothing and makes the removals its change set holds. \
+            A preview's `ChangeSet` entry counts them under `removals`. \
             Their operations are an `OperationsApplyEpochAdded` of the `phase` `removal`. \
             `Removal` says what came of one, with its `key`, its `paths` and `came`: `removed`, \
             `nothing-there`, where the set named a thing that was not there and only dropped the key, \
@@ -3958,8 +4027,39 @@ mod tests {
                 atoms: 4,
                 would_change: 1,
                 unknown: 1,
-                handlers: 1
+                handlers: 1,
+                removals: 0,
             }
+        );
+
+        // A thing lusid made that an apply would remove is listed first,
+        // counted, and said in the sentence of what the change set covers.
+        let change = ResourceChange::File(FileChange::Remove {
+            path: FilePath::new("/srv/old"),
+            sudo: false,
+        });
+        let removed = RemovedChange::new(
+            AtomKey::new("file", "/srv/old"),
+            vec!["web/old".parse().expect("a path")],
+            change,
+        );
+        let change_set = change_set.with_removals(vec![removed]);
+        assert_eq!(
+            preview_entries(&change_set)[0],
+            PreviewEntry::Removed {
+                key: AtomKey::new("file", "/srv/old"),
+                paths: vec!["web/old".parse().expect("a path")],
+                resource_type: "file".to_owned(),
+                kind: ChangeKind::Removed,
+                change: "File::Remove(path = /srv/old)".to_owned(),
+                shortened: Vec::new(),
+            }
+        );
+        assert_eq!(counts(&change_set).removals, 1);
+        let covers = covers(&change_set);
+        assert!(
+            covers.contains("An apply would remove 1 thing(s) lusid made."),
+            "{covers}"
         );
     }
 
@@ -3995,6 +4095,7 @@ mod tests {
                     left_offline,
                     ..
                 } => (format!("{item} fires [{operations}]"), left_offline.clone()),
+                PreviewEntry::Removed { key, .. } => panic!("the change set removes no {key}"),
             })
             .collect();
         let pair = |one: &str, other: &str| (one.to_owned(), other.to_owned());

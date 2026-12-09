@@ -14,8 +14,9 @@ use lusid_resource::{AtomKey, ChangeKind, ResourceChange, ResourceChangeTrait};
 use crate::RunName;
 
 /// What a plan would change on a machine: for every atom it covers whether
-/// the atom would change, or that the preview could not know, and every
-/// `on_change` handler that would fire. A preview ends by sending one, as
+/// the atom would change, or that the preview could not know, every
+/// `on_change` handler that would fire, and every thing lusid made that an
+/// apply would remove. A preview ends by sending one, as
 /// [`AppUpdate::ChangeSet`](crate::AppUpdate).
 ///
 /// A change set covers the whole plan, or the part of it a selection
@@ -26,14 +27,14 @@ use crate::RunName;
 /// A change set is a value with a digest. The digest is a pure function of
 /// what the change set holds: two previews that found the same give one
 /// digest, and it differs where the selection differs, the answer of any
-/// atom, or a handler. So a digest names one change set, and an approval
-/// can name the digest.
+/// atom, a handler, or a removal. So a digest names one change set, and an
+/// approval can name the digest.
 ///
-/// The digest is the SHA-256 of the change set's `selection`, `answers`
-/// and `handlers`, written as one JSON object with no space in it, the
-/// names in their order, every key before every path, the answers in the
-/// order of their keys and
-/// the handlers in the order of their items' paths. It is written
+/// The digest is the SHA-256 of the change set's `selection`, `answers`,
+/// `handlers` and `removals`, written as one JSON object with no space in
+/// it, the names in their order, every key before every path, the answers
+/// in the order of their keys, the handlers in the order of their items'
+/// paths and the removals in the order of their keys. It is written
 /// `sha256:` and 64 hex digits.
 ///
 /// A change set that is read has its digest checked: one whose digest is
@@ -44,7 +45,7 @@ use crate::RunName;
 /// On the wire:
 ///
 /// ```json
-/// {"digest":"sha256:9f2c...","selection":[],"answers":[...],"handlers":[...]}
+/// {"digest":"sha256:9f2c...","selection":[],"answers":[...],"handlers":[...],"removals":[...]}
 /// ```
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(try_from = "Stated")]
@@ -53,6 +54,56 @@ pub struct ChangeSet {
     selection: Vec<SelectionName>,
     answers: Vec<AtomAnswer>,
     handlers: Vec<FiredHandler>,
+    removals: Vec<RemovedChange>,
+}
+
+/// The removal of one thing lusid made that the plan stopped naming, as a
+/// preview found it: the thing is there, and an apply would remove it.
+///
+/// Its key is of no atom of the plan, so it is an entry of its own and no
+/// answer. A preview reads it off the machine's managed set and probes
+/// the thing. One it finds already gone is no entry here: an apply only
+/// drops that key from the set. A removal is made before the plan's first
+/// probe, so it is never a prediction, and every answer of a change set
+/// that holds one follows a change.
+///
+/// On the wire:
+///
+/// ```json
+/// {"key":"file:/etc/old.conf","paths":["web/old"],"resource_type":"file","kind":"Removed","change":{"File":{"Remove":{"path":"/etc/old.conf"}}}}
+/// ```
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemovedChange {
+    /// What the thing is on the machine.
+    pub key: AtomKey,
+
+    /// The path of each plan item that declared it, as the apply that
+    /// last applied it read the plan and the set recorded them.
+    pub paths: Vec<PlanPath>,
+
+    /// The thing's resource type, the type of the key, given apart as an
+    /// answer's is.
+    pub resource_type: String,
+
+    /// The headline of the change that removes the thing.
+    pub kind: ChangeKind,
+
+    /// The change itself: that of the type's undo, the atom that wants
+    /// the thing gone, read against what the preview found there.
+    pub change: ResourceChange,
+}
+
+impl RemovedChange {
+    /// The removal of the thing of `key`, declared at `paths`, by `change`.
+    pub fn new(key: AtomKey, paths: Vec<PlanPath>, change: ResourceChange) -> Self {
+        Self {
+            resource_type: key.resource_type().to_string(),
+            key,
+            paths,
+            kind: change.kind(),
+            change,
+        }
+    }
 }
 
 /// What a preview found for one atom.
@@ -214,6 +265,17 @@ pub enum ChangeSetError {
     /// again from a preview.
     #[error("the change set holds the handlers of the item {item} twice")]
     RepeatedItem { item: PlanPath },
+
+    /// The change set removes one thing twice. A key names one thing, so
+    /// no preview makes such a change set. Take it again from a preview.
+    #[error("the change set removes {key} twice")]
+    RepeatedRemoval { key: AtomKey },
+
+    /// The change set answers for an atom and removes the thing of the
+    /// same key. A removed thing is one the plan stopped naming, so no
+    /// preview makes such a change set. Take it again from a preview.
+    #[error("the change set answers for the atom {key} and removes it too")]
+    AnsweredAndRemoved { key: AtomKey },
 }
 
 /// A change set as it is written, before its digest is checked.
@@ -223,6 +285,7 @@ struct Stated {
     selection: Vec<SelectionName>,
     answers: Vec<AtomAnswer>,
     handlers: Vec<FiredHandler>,
+    removals: Vec<RemovedChange>,
 }
 
 impl TryFrom<Stated> for ChangeSet {
@@ -231,16 +294,18 @@ impl TryFrom<Stated> for ChangeSet {
     fn try_from(stated: Stated) -> Result<Self, Self::Error> {
         let (selection, answers, handlers) =
             in_order(stated.selection, stated.answers, stated.handlers);
-        if let Some(error) = repeated(&answers, &handlers) {
+        let removals = removals_in_order(stated.removals);
+        if let Some(error) = repeated(&answers, &handlers, &removals) {
             return Err(error);
         }
-        let digest = digest_of(&selection, &answers, &handlers);
+        let digest = digest_of(&selection, &answers, &handlers, &removals);
         if digest == stated.digest {
             Ok(Self {
                 digest,
                 selection,
                 answers,
                 handlers,
+                removals,
             })
         } else {
             Err(ChangeSetError::DigestMismatch {
@@ -260,7 +325,8 @@ impl ChangeSet {
 
     /// The change set of the part of a plan that `selection` covers, of
     /// these answers and handlers, in whatever order each is given. With
-    /// no name it is the change set of the whole plan.
+    /// no name it is the change set of the whole plan. It holds no
+    /// removal: [`ChangeSet::with_removals`] gives it those.
     pub fn of_selection(
         selection: Vec<SelectionName>,
         answers: Vec<AtomAnswer>,
@@ -268,7 +334,7 @@ impl ChangeSet {
     ) -> Self {
         let (selection, answers, handlers) = in_order(selection, answers, handlers);
         debug_assert_eq!(
-            repeated(&answers, &handlers),
+            repeated(&answers, &handlers, &[]),
             None,
             "a key names one atom and a path one item, so a preview holds each once",
         );
@@ -277,10 +343,29 @@ impl ChangeSet {
             "a change set of the whole plan pulls no atom in",
         );
         Self {
-            digest: digest_of(&selection, &answers, &handlers),
+            digest: digest_of(&selection, &answers, &handlers, &[]),
             selection,
             answers,
             handlers,
+            removals: Vec::new(),
+        }
+    }
+
+    /// This change set with `removals` as the things an apply of it
+    /// would remove, in whatever order they are given, and the digest of
+    /// the whole. With a selection, a caller gives only the removals of
+    /// keys the set recorded under it.
+    pub fn with_removals(self, removals: Vec<RemovedChange>) -> Self {
+        let removals = removals_in_order(removals);
+        debug_assert_eq!(
+            repeated(&self.answers, &self.handlers, &removals),
+            None,
+            "a key names one thing, which a preview removes once and answers for never",
+        );
+        Self {
+            digest: digest_of(&self.selection, &self.answers, &self.handlers, &removals),
+            removals,
+            ..self
         }
     }
 
@@ -315,6 +400,13 @@ impl ChangeSet {
     /// The handlers that would fire, in the order of their items' paths.
     pub fn handlers(&self) -> &[FiredHandler] {
         &self.handlers
+    }
+
+    /// The things lusid made that an apply would remove, in the order of
+    /// their keys. An apply makes them in another order, a thing before
+    /// what it required, which its managed set gives.
+    pub fn removals(&self) -> &[RemovedChange] {
+        &self.removals
     }
 
     /// How many atoms the change set says would change.
@@ -373,8 +465,8 @@ impl AtomAnswer {
 
 /// What differs between two change sets, the first and the second: each
 /// atom the two answer differently for or that only one of them covers,
-/// and the same for the handlers. Two change sets that say the same differ
-/// in nothing.
+/// and the same for the handlers and for the removals. Two change sets
+/// that say the same differ in nothing.
 ///
 /// It is what a front end shows of a preview made after an apply stopped:
 /// the fresh change set, read against the one that was approved.
@@ -387,6 +479,9 @@ impl AtomAnswer {
 /// - Two entries of handlers are the same where they are written alike:
 ///   the same operations, run or left offline, for the changes of the
 ///   same atoms.
+/// - Two removals are the same where their `change` is written alike,
+///   as such an apply compares them. Where the set recorded the thing is
+///   not compared.
 /// - What stands beside an answer is not compared: its marks,
 ///   `follows_a_change` and `pulled_in`, and the atom's paths. Nor are the
 ///   names of the two selections. Those say how an answer was come by,
@@ -399,6 +494,19 @@ pub struct ChangeSetDiff {
 
     /// The items whose handlers differ, in the order of their paths.
     pub handlers: Vec<HandlerDiff>,
+
+    /// The things whose removal differs, in the order of their keys.
+    pub removals: Vec<RemovalDiff>,
+}
+
+/// A thing two change sets differ in the removal of.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemovalDiff {
+    /// The thing's key, which is of no atom of either plan.
+    pub key: AtomKey,
+
+    /// How the two differ in it.
+    pub differs: Differs,
 }
 
 /// An atom two change sets differ in.
@@ -429,8 +537,9 @@ pub enum Differs {
     /// operations.
     Changed,
 
-    /// Only the first holds it: the second has no answer for the atom, or
-    /// the item's handlers would not fire in it.
+    /// Only the first holds it: the second has no answer for the atom,
+    /// the item's handlers would not fire in it, or it removes no such
+    /// thing.
     OnlyFirst,
 
     /// Only the second holds it.
@@ -454,7 +563,17 @@ impl ChangeSetDiff {
             |fired| &fired.item,
             written_alike,
         );
+        let removals = differing(
+            first.removals(),
+            second.removals(),
+            |removed| &removed.key,
+            |one, other| written_alike(&one.change, &other.change),
+        );
         Self {
+            removals: removals
+                .into_iter()
+                .map(|(key, differs)| RemovalDiff { key, differs })
+                .collect(),
             atoms: atoms
                 .into_iter()
                 .map(|(atom, differs)| AtomDiff { atom, differs })
@@ -468,7 +587,7 @@ impl ChangeSetDiff {
 
     /// Whether the two change sets differ in nothing.
     pub fn is_empty(&self) -> bool {
-        self.atoms.is_empty() && self.handlers.is_empty()
+        self.atoms.is_empty() && self.handlers.is_empty() && self.removals.is_empty()
     }
 }
 
@@ -544,34 +663,61 @@ fn in_order(
     (selection, answers, handlers)
 }
 
-/// The first atom with two answers, or the first item with two entries,
-/// in lists that are in order.
-fn repeated(answers: &[AtomAnswer], handlers: &[FiredHandler]) -> Option<ChangeSetError> {
+/// The removals in the order of their keys.
+fn removals_in_order(mut removals: Vec<RemovedChange>) -> Vec<RemovedChange> {
+    removals.sort_by(|a, b| a.key.cmp(&b.key));
+    removals
+}
+
+/// The first atom with two answers, the first item with two entries, the
+/// first thing removed twice, or the first key that is answered for and
+/// removed, in lists that are in order.
+fn repeated(
+    answers: &[AtomAnswer],
+    handlers: &[FiredHandler],
+    removals: &[RemovedChange],
+) -> Option<ChangeSetError> {
     if let Some(pair) = answers.windows(2).find(|pair| pair[0].atom == pair[1].atom) {
         return Some(ChangeSetError::RepeatedAtom {
             atom: pair[0].atom.clone(),
         });
     }
-    let pair = handlers
-        .windows(2)
-        .find(|pair| pair[0].item == pair[1].item)?;
-    Some(ChangeSetError::RepeatedItem {
-        item: pair[0].item.clone(),
+    let mut items = handlers.windows(2);
+    if let Some(pair) = items.find(|pair| pair[0].item == pair[1].item) {
+        return Some(ChangeSetError::RepeatedItem {
+            item: pair[0].item.clone(),
+        });
+    }
+    let mut keys = removals.windows(2);
+    if let Some(pair) = keys.find(|pair| pair[0].key == pair[1].key) {
+        return Some(ChangeSetError::RepeatedRemoval {
+            key: pair[0].key.clone(),
+        });
+    }
+    let answered = |key: &AtomKey| {
+        let at = answers.binary_search_by(|answer| answer.atom.cmp(key));
+        at.is_ok()
+    };
+    let both = removals.iter().find(|removed| answered(&removed.key))?;
+    Some(ChangeSetError::AnsweredAndRemoved {
+        key: both.key.clone(),
     })
 }
 
-/// The digest of a change set that holds `selection`, `answers` and
-/// `handlers`, each in its order.
+/// The digest of a change set that holds `selection`, `answers`,
+/// `handlers` and `removals`, each in its order.
 fn digest_of(
     selection: &[SelectionName],
     answers: &[AtomAnswer],
     handlers: &[FiredHandler],
+    removals: &[RemovedChange],
 ) -> String {
     #[derive(Serialize)]
     struct Content<'a> {
         selection: &'a [SelectionName],
         answers: &'a [AtomAnswer],
         handlers: &'a [FiredHandler],
+        removals: &'a [RemovedChange],
     }
 
     // Every type in a change set goes on the wire in an event of its own
@@ -580,6 +726,7 @@ fn digest_of(
         selection,
         answers,
         handlers,
+        removals,
     })
     .expect("what a change set holds is written as JSON");
     let hex: String = Sha256::digest(&content)
@@ -638,6 +785,17 @@ mod tests {
             pulled_in: true,
             ..stands(path, item)
         }
+    }
+
+    /// The removal of the file at `path`, which `item` declared, as a
+    /// preview found it. `sudo` is a field of the change, to edit.
+    fn removes(path: &str, item: &str, sudo: bool) -> RemovedChange {
+        let change = ResourceChange::File(FileChange::Remove {
+            path: FilePath::new(path),
+            sudo,
+        });
+        let paths = vec![item.parse().expect("the test's path is one")];
+        RemovedChange::new(AtomKey::new("file", path), paths, change)
     }
 
     fn names(names: &[&str]) -> Vec<SelectionName> {
@@ -709,6 +867,8 @@ mod tests {
             }])
         );
 
+        assert_eq!(wire["removals"], json!([]));
+
         let read: ChangeSet = serde_json::from_value(wire).expect("a change set decodes");
         assert_eq!(read.digest(), change_set.digest());
     }
@@ -716,22 +876,30 @@ mod tests {
     /// Each digest here was computed apart, by `sha256sum` over the text
     /// beside it.
     #[test]
-    fn the_digest_is_the_sha_256_of_the_selection_the_answers_and_the_handlers_as_json() {
-        // {"selection":[],"answers":[],"handlers":[]}
+    fn the_digest_is_the_sha_256_of_the_selection_the_answers_the_handlers_and_the_removals_as_json()
+     {
+        // {"selection":[],"answers":[],"handlers":[],"removals":[]}
         assert_eq!(
             ChangeSet::new(vec![], vec![]).digest(),
-            "sha256:8b948c19d85ce0c91884ab8aa76d3d6ada1b4b99118529340522c17b932da70a"
+            "sha256:69b80d527cd64680a18dca6bc187dd92f236758a2acd6d99cf896f72818a8b79"
         );
-        // {"selection":[],"answers":[{"atom":"file:/etc/a","paths":["a"],"resource_type":"file","follows_a_change":false,"pulled_in":false,"answer":{"NoChange":{}},"left_offline":null}],"handlers":[]}
+        // {"selection":[],"answers":[{"atom":"file:/etc/a","paths":["a"],"resource_type":"file","follows_a_change":false,"pulled_in":false,"answer":{"NoChange":{}},"left_offline":null}],"handlers":[],"removals":[]}
         assert_eq!(
             ChangeSet::new(vec![stands("/etc/a", "a")], vec![]).digest(),
-            "sha256:d3cfd1eac1df0fdc121665316892f3aa5062e50ee686ebcb8edbab6dce131e6e"
+            "sha256:47e0fa389309b4e5d0c129f1a7be1de1111fa627bb61bfe7089965b0a635c04d"
         );
-        // {"selection":["web"],"answers":[{"atom":"file:/etc/a","paths":["a"],"resource_type":"file","follows_a_change":false,"pulled_in":true,"answer":{"NoChange":{}},"left_offline":null}],"handlers":[]}
+        // {"selection":["web"],"answers":[{"atom":"file:/etc/a","paths":["a"],"resource_type":"file","follows_a_change":false,"pulled_in":true,"answer":{"NoChange":{}},"left_offline":null}],"handlers":[],"removals":[]}
         assert_eq!(
             ChangeSet::of_selection(names(&["web"]), vec![pulled_in("/etc/a", "a")], vec![])
                 .digest(),
-            "sha256:f52f5bcd16e8da3d480cf842c8141d3ebba1b78ce181512ced30df2af1b9aeca"
+            "sha256:38e0ac4087e920a6568a3e6b366d4b47f0dc6735f9ca6a4f70cffa9b0ba5de16"
+        );
+        // {"selection":[],"answers":[],"handlers":[],"removals":[{"key":"file:/etc/old","paths":["old"],"resource_type":"file","kind":"Removed","change":{"File":{"Remove":{"path":"/etc/old"}}}}]}
+        assert_eq!(
+            ChangeSet::new(vec![], vec![])
+                .with_removals(vec![removes("/etc/old", "old", false)])
+                .digest(),
+            "sha256:5655ec10fd640da9e3c2f366e9e1ea68f54f85d73825052aae70e6e2cdf75f7b"
         );
     }
 
@@ -1094,6 +1262,7 @@ mod tests {
             ChangeSetDiff {
                 atoms: vec![atom_diff("/etc/a", Differs::Changed)],
                 handlers: vec![handler_diff("a", Differs::Changed)],
+                removals: vec![],
             }
         );
         let read: ChangeSet =
@@ -1153,5 +1322,105 @@ mod tests {
         let wire: Value = serde_json::from_str(&wire).expect("the wire is JSON");
         let after = &wire["answers"][0]["answer"]["Change"]["change"]["File"]["Write"]["after"];
         assert_eq!(after, &serde_json::json!({ "Redacted": { "len": 24 } }));
+    }
+
+    /// A change set holds each removal as an entry of its own, in the
+    /// order of the keys, and its digest covers it: two change sets that
+    /// differ in one removal have two digests, and one whose removal was
+    /// edited after it was made does not read.
+    #[test]
+    fn two_change_sets_that_differ_in_one_removal_have_two_digests_and_one_whose_removal_was_edited_does_not_read()
+     {
+        let found = |removals: Vec<RemovedChange>| {
+            ChangeSet::new(vec![stands("/etc/a", "a")], vec![]).with_removals(removals)
+        };
+        let none = found(vec![]);
+        let one = found(vec![removes("/etc/old", "old", false)]);
+        let two = found(vec![
+            removes("/etc/older", "older", false),
+            removes("/etc/old", "old", false),
+        ]);
+        let under_sudo = found(vec![removes("/etc/old", "old", true)]);
+        let digests = [&none, &one, &two, &under_sudo].map(ChangeSet::digest);
+        for (at, digest) in digests.iter().enumerate() {
+            assert!(!digests[..at].contains(digest), "{digests:?}");
+        }
+
+        // In the order of the keys, whatever order they were found in.
+        let keys: Vec<String> = two.removals().iter().map(|r| r.key.to_string()).collect();
+        assert_eq!(keys, ["file:/etc/old", "file:/etc/older"]);
+        assert_eq!(one.removals()[0].kind, ChangeKind::Removed);
+        assert_eq!(one.removals()[0].resource_type, "file");
+
+        // What is written reads back as the same change set.
+        let wire = serde_json::to_value(&two).expect("a change set encodes");
+        let read: ChangeSet = serde_json::from_value(wire.clone()).expect("it reads");
+        assert_eq!(read.digest(), two.digest());
+        assert_eq!(read.removals().len(), 2);
+
+        // A removal is edited, and the digest left as it was.
+        let mut edited = wire.clone();
+        edited["removals"][0]["key"] = json!("file:/etc/passwd");
+        let error = serde_json::from_value::<ChangeSet>(edited).expect_err("the digest is stale");
+        assert!(error.to_string().contains(two.digest()), "{error}");
+
+        // So is one that was taken out, or put in twice.
+        let mut cut = wire.clone();
+        cut["removals"].as_array_mut().expect("a list").pop();
+        serde_json::from_value::<ChangeSet>(cut).expect_err("the digest is stale");
+        let mut twice = wire.clone();
+        let removal = twice["removals"][0].clone();
+        twice["removals"]
+            .as_array_mut()
+            .expect("a list")
+            .push(removal);
+        let error = serde_json::from_value::<ChangeSet>(twice).expect_err("removed twice");
+        assert!(
+            error.to_string().contains("removes file:/etc/old twice"),
+            "{error}"
+        );
+
+        // A key the change set answers for is of the plan, and no removal.
+        let mut both = wire;
+        both["removals"][0]["key"] = json!("file:/etc/a");
+        let error = serde_json::from_value::<ChangeSet>(both).expect_err("answered and removed");
+        assert!(error.to_string().contains("and removes it too"), "{error}");
+    }
+
+    /// The diff of two change sets holds each thing the two remove
+    /// another way, and each only one of them removes. Where the set
+    /// recorded a thing is not compared.
+    #[test]
+    fn the_diff_of_two_change_sets_holds_each_removal_the_two_differ_in() {
+        let found =
+            |removals: Vec<RemovedChange>| ChangeSet::new(vec![], vec![]).with_removals(removals);
+        let first = found(vec![
+            removes("/etc/first", "a", false),
+            removes("/etc/other", "a", false),
+            removes("/etc/same", "a", false),
+        ]);
+        let second = found(vec![
+            removes("/etc/other", "a", true),
+            removes("/etc/same", "moved", false),
+            removes("/etc/second", "a", false),
+        ]);
+        let removal = |path: &str, differs| RemovalDiff {
+            key: AtomKey::new("file", path),
+            differs,
+        };
+
+        let diff = ChangeSetDiff::between(&first, &second);
+
+        assert!(diff.atoms.is_empty() && diff.handlers.is_empty());
+        assert_eq!(
+            diff.removals,
+            vec![
+                removal("/etc/first", Differs::OnlyFirst),
+                removal("/etc/other", Differs::Changed),
+                removal("/etc/second", Differs::OnlySecond),
+            ]
+        );
+        assert!(!diff.is_empty());
+        assert!(ChangeSetDiff::between(&first, &first).is_empty());
     }
 }

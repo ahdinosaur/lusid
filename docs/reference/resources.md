@@ -203,7 +203,7 @@ The table has, for each type, the probed state that counts as nothing there. An 
 
 ## A type's undo
 
-A description that stops naming a thing lusid [made](#what-lusid-did-first) has the thing removed, where its type has an undo. An apply makes each removal before anything else it does, behind an ask that shows it: see [What the description stopped naming](./cli.md#what-the-description-stopped-naming).
+A description that stops naming a thing lusid [made](#what-lusid-did-first) has the thing removed, where its type has an undo. An apply makes each removal before anything else it does, behind an ask that shows it or as the change set of a preview holds it: see [What the description stopped naming](./cli.md#what-the-description-stopped-naming).
 
 A type's undo is the atom that wants the thing gone, read from the machine's [managed set](./lusid-toml.md#set) alone: the thing's key, whether its item reached it under `sudo`, and what lusid did first. So a removal does to a thing what an item that wants it gone does.
 

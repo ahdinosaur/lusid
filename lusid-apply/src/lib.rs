@@ -553,13 +553,14 @@ pub enum ApplyError {
     #[error("{}", format_every_made_dropped(dropped))]
     EveryMadeDropped { dropped: Vec<DroppedMade> },
 
-    /// The apply is held to a change set, and its managed set gives
-    /// removals: `removals`, never empty. A change set holds no removal,
-    /// so nothing approves one. Raised where [`Self::EveryMadeDropped`]
-    /// is, and after it: nothing is probed, forgotten or removed, and the
-    /// set is as it was.
-    #[error("{}", format_removals_not_held(removals))]
-    RemovalsNotHeld { removals: Vec<DroppedMade> },
+    /// The apply is held to a change set, and its removals are not as
+    /// that approved: `differences`, never empty, each of a removal. It
+    /// stopped before any removal and any operation. Where the change
+    /// set holds a removal the run's set does not give, it is raised
+    /// where [`Self::EveryMadeDropped`] is, and after it: nothing is
+    /// probed or forgotten, and the set is as it was.
+    #[error("{}", format_removals_not_as_approved(differences))]
+    RemovalsNotAsApproved { differences: Vec<Unapproved> },
 
     /// What is at a thing the run was to remove could not be read: the
     /// thing of `key`, which lusid made and the plan stopped naming.
@@ -587,10 +588,11 @@ pub enum ApplyError {
 
     /// The run's one step that needs root is a removal, and `sudo` did
     /// not grant it: `keys` are the things it was to remove under
-    /// `sudo`, as its set records that each item reached its thing.
-    /// Nothing was probed, removed or changed.
+    /// `sudo`, or as a preview to read there, as its set records that
+    /// each item reached its thing. Nothing was probed, removed or
+    /// changed.
     #[error(
-        "nothing the plan names needs root, and the run was to remove under sudo what its managed set records as made under `sudo: true`: {}. {error}", keys.iter().map(AtomKey::to_string).collect::<Vec<_>>().join(", ")
+        "nothing the plan names needs root, and the run was to remove under sudo, or as a preview to read there, what its managed set records as made under `sudo: true`: {}. {error}", keys.iter().map(AtomKey::to_string).collect::<Vec<_>>().join(", ")
     )]
     RemovalNotGrantedRoot {
         keys: Vec<AtomKey>,
@@ -1300,9 +1302,12 @@ fn error_ending(
             file: plan_id.name(),
             span: None,
         },
-        // The change set's: it holds no removal, so it cannot be applied
-        // to a set that gives one.
-        ApplyError::RemovalsNotHeld { .. } => RunErrorKind::ChangeSet,
+        // Of no epoch: the removals are ahead of the first, which the
+        // run had not begun, and each difference says it is a removal's.
+        ApplyError::RemovalsNotAsApproved { differences } => RunErrorKind::NotAsApproved {
+            resource_epoch: 0,
+            differences: differences.clone(),
+        },
         ApplyError::RemovalState { key, .. } | ApplyError::RemovalApply { key, .. } => {
             RunErrorKind::Removal { key: key.clone() }
         }
@@ -1379,25 +1384,17 @@ fn format_every_made_dropped(dropped: &[DroppedMade]) -> String {
     )
 }
 
-/// The message of an apply held to a change set whose managed set gives
-/// `removals`: each key with where the plan last declared it, what the
-/// stop left as it was, and the way through.
-fn format_removals_not_held(removals: &[DroppedMade]) -> String {
-    let keys: Vec<String> = removals
-        .iter()
-        .map(|removal| {
-            let paths: Vec<String> = removal.paths.iter().map(PlanPath::to_string).collect();
-            format!("{} ({})", removal.key, paths.join(", "))
-        })
-        .collect();
+/// The message of an apply held to a change set whose removals are not
+/// as that approved: the differences as [`Unapproved::named`] names them,
+/// what can have caused them, what the stop left undone, and the way
+/// through.
+fn format_removals_not_as_approved(differences: &[Unapproved]) -> String {
     format!(
-        "the plan stopped naming {} thing(s) lusid made, which an apply removes: {}. This apply \
-         is held to a change set, and a change set holds no removal yet, so nothing approves \
-         one: nothing was probed, nothing is forgotten or removed, and the set is as it was. \
-         The way through is an apply that asks about the removal: `lusid apply --yes`, which \
-         approves it unasked, or `lusid apply --step` on a terminal, which asks before it",
-        removals.len(),
-        keys.join("; ")
+        "what the run would remove is not as its change set approved: {}. A removal is made \
+         before the run's first change, so the machine, its managed set or the plan has changed \
+         since the preview. Nothing was removed, and no operation was run. Preview again, and \
+         apply that change set.",
+        Unapproved::named(differences)
     )
 }
 
@@ -1785,13 +1782,13 @@ async fn run(
     // A run the core ended on what its set holds was refused, and leaves
     // the set as it was: to become its writer is to write it. Two
     // endings of `Run::begin` are read so: a plan that names nothing its
-    // set records as made, and an apply held to a change set whose set
-    // gives a removal. No other is: a run of no epochs ends there too,
-    // and keeps its set.
+    // set records as made, and an apply held to a change set that holds
+    // a removal its set does not give. No other is: a run of no epochs
+    // ends there too, and keeps its set.
     let refused_by_its_set = opening.iter().any(|effect| {
         matches!(
             effect,
-            Effect::End(Ending::EveryMadeDropped { .. } | Ending::RemovalsNotHeld { .. })
+            Effect::End(Ending::EveryMadeDropped { .. } | Ending::RemovalsNotAsApproved { .. })
         )
     });
     if refused_by_its_set {
@@ -1918,12 +1915,12 @@ async fn run(
             );
             Err(ApplyError::EveryMadeDropped { dropped })
         }
-        Ending::RemovalsNotHeld { removals } => {
+        Ending::RemovalsNotAsApproved { differences } => {
             info!(
-                keys = removals.len(),
-                "stopped: the set gives removals, and the change set holds none"
+                differences = differences.len(),
+                "stopped: the run's removals are not as its change set approved"
             );
-            Err(ApplyError::RemovalsNotHeld { removals })
+            Err(ApplyError::RemovalsNotAsApproved { differences })
         }
         Ending::RemovalProbeFailed { key, error } => Err(ApplyError::RemovalState { key, error }),
         Ending::RemovalFailed { key, failure } => Err(match failure {

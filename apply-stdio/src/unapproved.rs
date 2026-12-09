@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 use lusid_plan::PlanPath;
 use lusid_resource::AtomKey;
 
-/// An atom that an apply found other than its change set approved.
+/// An atom that an apply found other than its change set approved, or a
+/// thing lusid made whose removal is not as approved.
 ///
 /// On the wire:
 ///
@@ -17,7 +18,8 @@ use lusid_resource::AtomKey;
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Unapproved {
-    /// The atom's key.
+    /// The atom's key. For a difference of a removal, the key of the
+    /// thing, which is of no atom of the tree.
     pub atom: AtomKey,
 
     /// How what was found for it differs from what was approved.
@@ -66,6 +68,23 @@ pub enum Difference {
         /// The path of the item whose `on_change` would fire.
         item: PlanPath,
     },
+
+    /// The run's managed set gives the removal of the thing, which is
+    /// there, and the change set holds no removal of it. It has no mark,
+    /// as no difference of a removal has: a removal is made before the
+    /// run's first change, so it is never a prediction.
+    Removal {},
+
+    /// The change set holds the removal of the thing, and the run would
+    /// not make it: the set holds it no longer or not as made, another
+    /// set of the machine came to hold it, or nothing is there to
+    /// remove. A plan that names the thing again is so too where the
+    /// change set's selection leaves that atom out, and else the change
+    /// set is refused first, as one that does not answer for the atom.
+    NoRemoval {},
+
+    /// The run would remove the thing another way than was approved.
+    OtherRemoval {},
 }
 
 impl Difference {
@@ -78,7 +97,24 @@ impl Difference {
                 Some(*predicted)
             }
             Difference::NoChange {} => Some(false),
-            Difference::WasUnknown {} | Difference::Handlers { .. } => None,
+            Difference::WasUnknown {}
+            | Difference::Handlers { .. }
+            | Difference::Removal {}
+            | Difference::NoRemoval {}
+            | Difference::OtherRemoval {} => None,
+        }
+    }
+
+    /// Whether the difference is of a removal, and so of no atom of the
+    /// tree and of no epoch.
+    pub fn of_a_removal(&self) -> bool {
+        match self {
+            Difference::Removal {} | Difference::NoRemoval {} | Difference::OtherRemoval {} => true,
+            Difference::Change { .. }
+            | Difference::NoChange {}
+            | Difference::OtherChange { .. }
+            | Difference::WasUnknown {}
+            | Difference::Handlers { .. } => false,
         }
     }
 }
@@ -125,6 +161,16 @@ impl fmt::Display for Unapproved {
                 f,
                 "{atom} would fire the `on_change` of {item}, which was not approved as it would fire"
             )?,
+            Difference::Removal {} => {
+                write!(f, "{atom} would be removed, where no removal was approved")?
+            }
+            Difference::NoRemoval {} => write!(
+                f,
+                "{atom} would not be removed, where its removal was approved"
+            )?,
+            Difference::OtherRemoval {} => {
+                write!(f, "{atom} would be removed another way than was approved")?
+            }
         }
         if self.difference.predicted() == Some(true) {
             write!(f, " (a prediction, made ahead of an earlier change)")?;

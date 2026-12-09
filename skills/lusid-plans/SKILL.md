@@ -49,7 +49,7 @@ lusid apply web --change-set preview.jsonl
 - **`--yes` approves every epoch unseen.** Give it only beside `--dev`, or beside `--root` in [a build](#a-build-into-a-root).
 - **Step 4.** `preview.jsonl` holds the preview's events, a JSON object a line. The line before the last is the `ChangeSet` event: each atom's answer, the handlers that would fire, and the digest. Tell the operator each change, and wait for their yes. Or have them run `lusid apply web` at their own terminal, which previews, shows the whole preview and asks once.
 - **Exit `3`**: the change set was not applied in full, as where the machine or the plan is not as it holds them. **Exit `4`**: a change the preview could not know needs approval. After either, preview again, show the operator what is new, and apply that change set.
-- **A removal is the operator's to apply, for now.** Where the plan stopped naming a file lusid made, the preview says so in a `[set]` line that holds `which an apply removes once its ask is answered with a yes` and then lists each file, and its change set holds no removal. An apply held to that change set then stops with exit `3`, before it probes or removes anything, by a message that names the file. No fresh preview mends that. Tell the operator each file that would be deleted: it is deleted whatever it holds now. They run `lusid apply web --step` at their own terminal and answer the removals' prompt, or `lusid apply web --yes`. Never give `--yes` to a real machine yourself.
+- **A removal is a change the operator approves.** Where the plan stopped naming a file lusid made, the preview shows a `[would remove]` line for each such file that is there, and its `ChangeSet` event holds each under `removals`. The apply held to that change set deletes those files first, with nothing asked. Tell the operator each file that would be deleted, with the changes: it is deleted whatever it holds now. Never give `--yes` to a real machine yourself.
 - Every flag and exit code: [docs/reference/cli.md](https://github.com/ahdinosaur/lusid/blob/main/docs/reference/cli.md).
 
 ### A build into a root
@@ -78,7 +78,7 @@ lusid apply web --root /mnt/image --yes
 5. **Apply.** Call `change_set_apply` with `machine` and `change_set`, the digest. It returns the run's name, and `run_events` reads the run.
    - The server asks a person on every call, with a form. The answer is the operator's, never yours.
    - A run whose `ended` has `how` as `failed` with `kind` as `not-as-approved`, or `how` as `needs-approval`, applied no change the operator did not see. Go back to step 3.
-   - **A removal, for now.** Where the result of `plan_preview` lists a key under `removing`, in what it says of the machine's set, the plan stopped naming a file lusid made, and `change_set_apply` stops with `kind` as `change-set` before it probes or removes anything: a change set holds no removal yet, and no tool approves one. Tell the operator each such key, and that the file is deleted whatever it holds now. They apply at their own terminal, with `lusid apply web --step` or `lusid apply web --yes`.
+   - **A removal.** An entry of `plan_preview` whose `entry` is `removed` is a file lusid made that the plan stopped naming, and `change_set_apply` deletes it first. Tell the operator each such key in step 4, and that the file is deleted whatever it holds now. The server's ask lists them too.
 
 Beside the loop:
 

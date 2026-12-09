@@ -80,9 +80,9 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use lusid_apply_stdio::{
     AbortedAt, AckAction, Answer, AppUpdate, AppView, AppViewError, AskAnswer, AskToken,
     AtomAnswer, BEAT_INTERVAL, Beat, ChangeSet, ChangeSetDiff, Differs, EpochAsk, EpochSummary,
-    FiredHandler, LINE_MAX, LeafState, OperationView, OutputStream, Phase, ResourcesNode,
-    RunEnding, RunError, RunErrorKind, RunKind, StreamError, StreamReader, SudoPassword,
-    Unapproved,
+    FiredHandler, LINE_MAX, LeafState, OperationView, OutputStream, Phase, RemovedChange,
+    ResourcesNode, RunEnding, RunError, RunErrorKind, RunKind, StreamError, StreamReader,
+    SudoPassword, Unapproved,
 };
 use lusid_cmd::CommandError;
 use lusid_plan::{PlanMeta, PlanNodeId, PlanPath, SelectionName};
@@ -309,11 +309,6 @@ impl Screen {
     }
 }
 
-/// What the footer of a preview says where `lusid apply` showed it first
-/// and it lists a thing an apply removes: nothing is asked, and why.
-const REMOVAL_NOT_HELD: &str = "An apply would remove what the set pane lists, and no change set holds a removal yet: \
-     leave with q, then run apply --step, or apply --yes";
-
 /// What a refusal calls the change set of [`preview_then_apply`]: no file
 /// holds it, so the worker is told what the operator knows it as. The
 /// worker's message reads `the change set at <this> cannot be applied`.
@@ -333,11 +328,10 @@ pub(crate) const SHOWN_CHANGE_SET: &str = "the preview shown before this apply";
 ///
 /// - A preview that finds nothing to change asks nothing, and ends the
 ///   command with no apply of it and no error.
-/// - A preview whose set gives a removal asks nothing either, and ends
-///   the command by name, with no apply ([`AppError::RemovalNotHeld`]): a
-///   change set holds no removal yet, so the apply held to this one
-///   would stop before it did anything, and a fresh preview would mend
-///   nothing. Its screen says so in the footer.
+/// - A preview whose change set holds a removal lists each in the change
+///   set's pane, which holds what the yes approves, and the apply held
+///   to it makes them before anything else. A removal alone is something
+///   to change.
 /// - A no, or a screen the operator leaves before a yes, ends it as
 ///   [`AppError::NotApproved`]. But where `run` says the screen was left
 ///   with its run in flight, as the local way does of a preview that still
@@ -391,7 +385,6 @@ where
             Previewed::Approved(change_set) => change_set,
             Previewed::NothingToChange => return Ok(()),
             Previewed::NotApproved => return Err(AppError::NotApproved),
-            Previewed::Removes(keys) => return Err(AppError::RemovalNotHeld { keys }),
         };
         let approval = Approval::ChangeSet {
             change_set: change_set.clone(),
@@ -1362,19 +1355,7 @@ impl TuiApp {
         let exited = self.child_exited && !self.child_failed;
         let asks = exited && self.answer.is_none();
         let change_set = self.previewed_change_set();
-        let removes = self.previewed_removals().is_some();
-        change_set.filter(|change_set| asks && !removes && !nothing_to_change(change_set))
-    }
-
-    /// The things an apply would remove, as the preview `lusid apply`
-    /// shows first listed them, once that preview has ended as succeeded
-    /// and where it lists one. The screen then asks nothing and no apply
-    /// follows: the apply would be held to the preview's change set,
-    /// which holds no removal.
-    fn previewed_removals(&self) -> Option<&[lusid_apply_stdio::UnnamedKey]> {
-        self.previewed_change_set()?;
-        let unnamed = self.app_view.set_holds_unnamed.as_ref()?;
-        (!unnamed.removing.is_empty()).then_some(unnamed.removing.as_slice())
+        change_set.filter(|change_set| asks && !nothing_to_change(change_set))
     }
 
     /// Whether this screen offers a fresh preview, while it does: it is of
@@ -1406,10 +1387,6 @@ impl TuiApp {
             self.answer.is_none() || !self.nothing_to_apply(),
             "an answer was taken to a preview that asked nothing"
         );
-        if let Some(removing) = self.previewed_removals() {
-            let keys = removing.iter().map(|removing| removing.key.clone());
-            return Previewed::Removes(keys.collect());
-        }
         if self.nothing_to_apply() {
             return Previewed::NothingToChange;
         }
@@ -2702,6 +2679,12 @@ fn change_set_text(
     if let Some(covers) = plain::change_set_covers(change_set, view) {
         lines.push(field_line("selection", &covers));
     }
+    // A removed thing is of no row of the Tree page, so the pane that
+    // holds what a yes approves names each.
+    lines.extend(change_set.removals().iter().map(|removed| {
+        let thing = format!("{} ({})", removed.key, plain::paths_of(&removed.paths));
+        field_line(&thing, &Found::Removed(removed).words())
+    }));
     if let Some((differs, whole)) = since {
         let since = since_approved(differs, whole);
         lines.extend(
@@ -2723,12 +2706,19 @@ fn change_set_text(
 /// - The atoms the approved change set alone answers for, and the items
 ///   whose handlers fire in it alone. The fresh preview's tree may not
 ///   hold them, so they are named here: the first eight, then a count.
+/// - The things whose removal differs, which no tree holds: those the
+///   approved change set alone removes, and those this one removes that
+///   were not approved so.
 fn since_approved(differs: &ChangeSetDiff, whole: bool) -> Vec<(&'static str, String)> {
     let found = if differs.is_empty() {
-        "no answer and no handler differs".to_string()
+        "no answer, no handler and no removal differs".to_string()
     } else {
+        let removals = match differs.removals.len() {
+            0 => String::new(),
+            n => format!(", and so do {n} removal(s)"),
+        };
         format!(
-            "{} atom(s) and the handlers of {} item(s) differ",
+            "{} atom(s) and the handlers of {} item(s) differ{removals}",
             differs.atoms.len(),
             differs.handlers.len()
         )
@@ -2753,6 +2743,17 @@ fn since_approved(differs: &ChangeSetDiff, whole: bool) -> Vec<(&'static str, St
     let handlers = handlers.filter(|handler| only_approved(handler.differs));
     if let Some(named) = named(handlers.map(|handler| handler.item.to_string())) {
         lines.push(("approved to fire, and would not now", named));
+    }
+    let removals = |only_approved: bool| {
+        let removals = differs.removals.iter();
+        let removals = removals.filter(move |r| (r.differs == Differs::OnlyFirst) == only_approved);
+        named(removals.map(|removal| removal.key.to_string()))
+    };
+    if let Some(named) = removals(true) {
+        lines.push(("approved to be removed, and would not be now", named));
+    }
+    if let Some(named) = removals(false) {
+        lines.push(("would be removed, and not approved so", named));
     }
     lines
 }
@@ -2833,10 +2834,7 @@ fn differing_rows(view: &AppView, approved: &ChangeSet, differs: ChangeSetDiff) 
 }
 
 /// Why an apply held to a change set stopped short of it, as its final
-/// event says: the three endings a fresh preview mends. A change set
-/// refused for a removal it cannot hold is among them only so far: the
-/// fresh preview lists the removal, and the command then ends by name
-/// ([`AppError::RemovalNotHeld`]).
+/// event says: the three endings a fresh preview mends.
 #[derive(Debug, Clone, Copy)]
 enum Stop<'a> {
     /// The worker refused the change set before any probe, for the reason
@@ -2844,7 +2842,9 @@ enum Stop<'a> {
     /// previewed, or the change set does not read.
     Refused { reason: &'a str },
 
-    /// The epoch is not as approved, in each of `differences`.
+    /// The epoch is not as approved, in each of `differences`. Where
+    /// each is of a removal, it is the run's removals that are not, ahead
+    /// of the first epoch.
     NotAsApproved {
         resource_epoch: usize,
         differences: &'a [Unapproved],
@@ -2913,7 +2913,8 @@ impl<'a> Stop<'a> {
     /// A refusal is the worker's reason, whole. The other two name the
     /// epoch, then each difference, with its mark where it has one. Where
     /// they do not all fit the pane, it names as many as fit and counts
-    /// the rest, so that it never drops one unsaid.
+    /// the rest, so that it never drops one unsaid. A stop at the run's
+    /// removals names no epoch: they are ahead of the first.
     ///
     /// A difference on an answer that was no prediction says what that
     /// means: the run made no change before it probed the atom, so the
@@ -2933,11 +2934,16 @@ impl<'a> Stop<'a> {
                 differences,
             } => (resource_epoch, "needs approval", differences),
         };
-        let head = Line::from(format!(
-            "epoch {} of {} {what}, and no operation of it was run:",
-            resource_epoch + 1,
-            of_total(total),
-        ));
+        let of_removals =
+            !differences.is_empty() && differences.iter().all(|d| d.difference.of_a_removal());
+        let head = Line::from(match of_removals {
+            true => format!("what the run would remove {what}, and nothing was removed:"),
+            false => format!(
+                "epoch {} of {} {what}, and no operation of it was run:",
+                resource_epoch + 1,
+                of_total(total),
+            ),
+        });
         let named = differences.iter().map(|unapproved| {
             let mut named = vec![bullet_line(&unapproved.to_string())];
             if unapproved.difference.predicted() == Some(false) {
@@ -3103,13 +3109,15 @@ fn ask_text(
 }
 
 /// Whether `change_set` holds nothing to change: no atom would change,
-/// none is unknown, which may turn out to be a change, and no handler
-/// would fire. With no change, a handler that would fire is one the apply
-/// before left owed, and an apply of the change set fires it.
+/// none is unknown, which may turn out to be a change, no handler would
+/// fire and nothing would be removed. With no change, a handler that
+/// would fire is one the apply before left owed, and an apply of the
+/// change set fires it.
 fn nothing_to_change(change_set: &ChangeSet) -> bool {
     change_set.count_changes() == 0
         && change_set.count_unknown() == 0
         && change_set.handlers().is_empty()
+        && change_set.removals().is_empty()
 }
 
 /// What became of the preview `lusid apply` shows before it applies.
@@ -3121,21 +3129,23 @@ enum Previewed {
     /// The preview found nothing to change, so the screen asked nothing.
     NothingToChange,
 
-    /// The preview listed these things as ones an apply removes, so the
-    /// screen asked nothing: no change set holds a removal.
-    Removes(Vec<AtomKey>),
-
     /// The operator said no, or left the screen before a yes: while the
     /// preview ran, at the ask, or after a preview that did not succeed.
     NotApproved,
 }
 
 /// What a run says of one atom beside how far it has taken it: what a
-/// preview found for it, or that the run leaves it out.
+/// preview found for it, or that the run leaves it out. Or what a preview
+/// found for a thing the plan stopped naming, which is of no atom.
 #[derive(Debug, Clone, Copy)]
 enum Found<'a> {
     /// A preview's change set holds an answer for the atom.
     Answered(&'a AtomAnswer),
+
+    /// A preview's change set holds the removal of the thing: lusid made
+    /// it, the plan stopped naming it, and it is there. It has no row of
+    /// the Tree page, and stands in the change set's pane.
+    Removed(&'a RemovedChange),
 
     /// The run covers a part of the plan that does not hold the atom, so
     /// the atom is not probed. A preview and an apply both say so as they
@@ -3162,8 +3172,13 @@ impl<'a> Found<'a> {
     /// prediction. An atom of which an apply would leave something says
     /// so, whatever its answer.
     fn words(self) -> String {
-        let Found::Answered(answer) = self else {
-            return "left out".to_string();
+        let answer = match self {
+            Found::Answered(answer) => answer,
+            Found::Removed(removed) => {
+                let kind = plain::kind_of_change(removed.kind);
+                return format!("would be removed, as lusid made it: {kind}");
+            }
+            Found::LeftOut => return "left out".to_string(),
         };
         let mut words = match &answer.answer {
             Answer::NoChange {} => "would not change".to_string(),
@@ -3424,6 +3439,10 @@ fn status_summary(app: &TuiApp, outcome: Option<&Result<(), TuiError>>) -> (Stri
                 0 => String::new(),
                 n => format!(", {n} handler(s) owed"),
             };
+            let removed = match change_set.removals().len() {
+                0 => String::new(),
+                n => format!(", {n} to remove"),
+            };
             let color = if nothing_to_change(change_set) {
                 Color::Green
             } else {
@@ -3431,7 +3450,7 @@ fn status_summary(app: &TuiApp, outcome: Option<&Result<(), TuiError>>) -> (Stri
             };
             (
                 format!(
-                    "preview ended: {changes} of {} atom(s) would change{unknown}{owed}",
+                    "preview ended: {changes} of {} atom(s) would change{unknown}{owed}{removed}",
                     change_set.answers().len()
                 ),
                 Style::default().fg(color),
@@ -3582,15 +3601,9 @@ fn draw_footer(frame: &mut ratatui::Frame, area: Rect, app: &TuiApp) {
     } else if app.asks_to_cancel() {
         // The pane above the page says what a cancel leaves behind.
         ask_line("Tell this run to stop?", "stop it", "let it run")
-    } else if app.previewed_removals().is_some() {
-        // The `set` pane, above the page, names what would be removed.
-        Line::from(Span::styled(
-            REMOVAL_NOT_HELD,
-            Style::default().fg(Color::Yellow),
-        ))
     } else if app.asked().is_some() {
         // The change set's pane, above the page, holds what the yes
-        // approves: the digest and the counts.
+        // approves: the digest, the counts and each removal.
         ask_line("Apply this change set?", "apply", "abort")
     } else if app.offered() {
         // The pane above the page says why the run stopped.
@@ -11094,8 +11107,52 @@ mod tests {
             since_approved(&same, true),
             vec![(
                 "since the approved one",
-                "no answer and no handler differs · d shows what differs alone".to_string()
+                "no answer, no handler and no removal differs · d shows what differs alone"
+                    .to_string()
             )]
+        );
+
+        // A removed thing is in no tree, so the pane names each that
+        // differs: what was approved and would not be removed now, and
+        // what would be removed and was not approved so.
+        let other_way = RemovedChange {
+            key: "file:/etc/other".parse().expect("a key"),
+            ..removed_old()
+        };
+        let newly = RemovedChange {
+            key: "file:/etc/new".parse().expect("a key"),
+            ..removed_old()
+        };
+        let under_sudo =
+            lusid_resource::ResourceChange::File(lusid_resource::file::FileChange::Remove {
+                path: FilePath::new("/etc/old"),
+                sudo: true,
+            });
+        let another_way = RemovedChange {
+            change: under_sudo,
+            ..other_way.clone()
+        };
+        let approved = approved.with_removals(vec![removed_old(), other_way]);
+        let fresh = approved.clone().with_removals(vec![newly, another_way]);
+        let differs = ChangeSetDiff::between(&approved, &fresh);
+        assert_eq!(
+            since_approved(&differs, false),
+            vec![
+                (
+                    "since the approved one",
+                    "0 atom(s) and the handlers of 0 item(s) differ, and so do 3 removal(s) · d shows \
+                     the whole preview"
+                        .to_string()
+                ),
+                (
+                    "approved to be removed, and would not be now",
+                    "file:/etc/old".to_string()
+                ),
+                (
+                    "would be removed, and not approved so",
+                    "file:/etc/new, file:/etc/other".to_string()
+                ),
+            ]
         );
 
         let many = (0..11).map(|n| n.to_string());
@@ -11403,7 +11460,7 @@ mod tests {
         let shown = draw_screen(&mut app);
         let asked = flat(&shown);
         assert!(
-            asked.contains("which an apply removes once its ask is answered with a yes"),
+            asked.contains("which an apply removes once that is approved"),
             "{shown}"
         );
         assert!(
@@ -12664,68 +12721,98 @@ mod tests {
         assert!(shown.contains(&most), "{shown}");
     }
 
-    /// `lusid apply` on a terminal, where the preview lists a thing an
-    /// apply removes: the screen asks nothing and says why in its footer,
-    /// no apply is started, and the command ends by name, with the key
-    /// and the way through, and exits as a change set that was not
-    /// applied does. So it is where the preview finds a change, and
-    /// where the removal is all there is to do, which a preview that
-    /// found nothing to change would else end with no error and no word.
+    /// The removal of the file `/etc/old`, which `web/old` declared, as a
+    /// preview's change set holds it.
+    fn removed_old() -> RemovedChange {
+        let change =
+            lusid_resource::ResourceChange::File(lusid_resource::file::FileChange::Remove {
+                path: FilePath::new("/etc/old"),
+                sudo: false,
+            });
+        let paths = vec!["web/old".parse().expect("a path")];
+        RemovedChange::new("file:/etc/old".parse().expect("a key"), paths, change)
+    }
+
+    /// `lusid apply` on a terminal, where the preview's change set holds
+    /// a `removed` change: the change set's pane names the thing, in the
+    /// words of [`Found::words`], the header and the counts count it, and
+    /// the screen asks. A yes starts the apply held to that change set.
+    /// So it is where the removal is all there is to do, which a preview
+    /// that found no atom to change would else end with no ask.
     #[tokio::test]
-    async fn an_apply_on_a_terminal_whose_preview_lists_a_removal_asks_nothing_starts_no_apply_and_ends_by_name()
+    async fn an_apply_on_a_terminal_whose_preview_holds_a_removed_change_shows_it_and_a_yes_starts_the_apply_held_to_it()
      {
+        assert_eq!(
+            Found::Removed(&removed_old()).words(),
+            "would be removed, as lusid made it: removed"
+        );
         for change in [None, Some(write_of("/a"))] {
             let follows = change.is_some();
             let b = AtomAnswer::new(&atom_of("/b"), follows, None);
-            let change_set = web_change_set(change, b);
-            let removing = AppUpdate::SetHoldsUnnamed(lusid_apply_stdio::Unnamed {
-                removing: vec![lusid_apply_stdio::UnnamedKey {
-                    key: "file:/etc/old".parse().expect("a key"),
-                    paths: vec!["web/old".parse().expect("a path")],
-                }],
-                ..Default::default()
-            });
-            let mut runs = 0;
+            let change_set = web_change_set(change, b).with_removals(vec![removed_old()]);
+            let digest = change_set.digest().to_string();
+            let mut started = Vec::new();
+            let mut screens = Vec::new();
             let run = async |mode: Mode, screen: &mut Screen| {
-                screen.keys = None;
-                runs += 1;
-                assert!(matches!(mode, Mode::Preview { .. }), "no apply is started");
-                let mut events =
-                    run_begins(RunKind::Preview, web_selection(), web_tree(), WEB_EPOCHS);
-                events.push(removing.clone());
-                events.push(AppUpdate::ResourceStatesNodeStart { atom: key("/a") });
-                events.push(AppUpdate::ResourceStatesNodeStart { atom: key("/b") });
-                events.extend(preview_ends(change_set.clone()));
-                let lines = stream_of(events);
-                let (left, _) = shown(screen, async |hands| {
-                    hands.writes(&lines).await;
-                    hands.stream_ends();
-                    hands.worker_ends(Ok(()));
-                    hands.sees("no change set holds a removal yet").await;
-                    hands.sees_no_more("Apply this change set?").await;
-                    // A yes is taken by no ask.
-                    hands.press(KeyCode::Char('y'));
-                    hands.press(KeyCode::Char('q'));
-                })
-                .await;
-                left.map_err(AppError::Tui)
+                if let Mode::Preview { .. } = mode {
+                    read(screen, "preview web", &web_preview(&change_set));
+                    worker_ends(screen);
+                    screens.push(draw_screen(&mut screen.app));
+                    assert!(press(screen, KeyCode::Char('y')), "a yes leaves the screen");
+                } else {
+                    let mut events =
+                        run_begins(RunKind::Apply, web_selection(), web_tree(), WEB_EPOCHS);
+                    events.push(AppUpdate::RunEnded(RunEnding::Succeeded {
+                        had_changes: true,
+                    }));
+                    read(screen, "apply web", &stream_of(events));
+                    worker_ends(screen);
+                }
+                started.push(mode);
+                Ok(())
             };
 
-            let ended = preview_then_apply(web_selection(), run)
+            preview_then_apply(web_selection(), run)
                 .await
-                .expect_err("no apply follows");
+                .expect("the apply succeeded");
 
-            assert_eq!(runs, 1, "the preview alone ran");
-            assert!(
-                matches!(&ended, AppError::RemovalNotHeld { keys } if keys.len() == 1),
-                "{ended}"
-            );
-            assert_eq!(ended.exit_code(), 3, "{ended}");
-            let said = ended.to_string();
-            for named in ["file:/etc/old", "--step", "--yes", "no apply was started"] {
-                assert!(said.contains(named), "{named:?} is named: {said}");
+            let [_, apply] = &started[..] else {
+                panic!("a preview, then an apply: {started:?}");
+            };
+            assert!(is_held_to(apply, &digest), "{apply:?}");
+            let shown = &screens[0];
+            for said in [
+                "file:/etc/old (web/old): would be removed, as lusid made it: removed",
+                "1 thing(s) lusid made would be removed",
+                "would change, 1 to remove",
+                "Apply this change set? · ↵/y apply  Esc abort",
+            ] {
+                assert!(shown.contains(said), "{said:?}:\n{shown}");
             }
         }
+    }
+
+    /// An apply held to a change set that stopped at its removals says
+    /// so, and names no epoch: the removals are ahead of the first.
+    #[test]
+    fn a_stop_at_the_removals_names_each_difference_and_no_epoch() {
+        let differences = [
+            unapproved("/etc/old", Difference::Removal {}),
+            unapproved("/etc/older", Difference::NoRemoval {}),
+        ];
+        let stop = Stop::NotAsApproved {
+            resource_epoch: 0,
+            differences: &differences,
+        };
+        let text = stop.text(Some(2), 200, 10).to_string();
+        for said in [
+            "what the run would remove is not as approved, and nothing was removed:",
+            "file:/etc/old would be removed, where no removal was approved",
+            "file:/etc/older would not be removed, where its removal was approved",
+        ] {
+            assert!(text.contains(said), "{said:?}:\n{text}");
+        }
+        assert!(!text.contains("epoch"), "{text}");
     }
 
     /// A stand-in for the two workers of [`preview_then_apply`], each

@@ -440,3 +440,69 @@ fn a_file_lusid_can_take_no_change_set_from_is_refused_before_any_worker_starts(
         assert_eq!(holds(&project.target()), NOTHING, "{file}: {run}");
     }
 }
+
+/// A plan of one file for each of `names`, under `target`, each an item
+/// of that name.
+fn named_files(target: &Path, names: &[&str]) -> String {
+    let mut plan =
+        "name: \"scratch\"\nversion: \"0.1.0\"\n\nsetup: (params, system) =>\n".to_owned();
+    for name in names {
+        plan.push_str(&format!(
+            "  - module: \"@resource/file\"\n    id: \"{name}\"\n    params:\n      state: \"present\"\n      path: \"{}/{name}\"\n",
+            target.display()
+        ));
+    }
+    plan
+}
+
+/// The plan stopped naming a file lusid made. A preview's plain log shows
+/// the `removed` change, on a `[would remove]` line, and counts it on its
+/// `[change set]` line and its last, with the file in place. An apply
+/// handed that preview's change set deletes the file, with no `--yes`
+/// and no terminal, before it probes anything of the plan.
+#[test]
+fn a_preview_s_plain_log_shows_the_removed_change_of_a_dropped_file_lusid_made_and_an_apply_handed_its_change_set_deletes_the_file()
+ {
+    let project = ScratchProject::new();
+    let target = project.target();
+    fs::create_dir(&target).expect("make the scratch target");
+    project.write_plan(&named_files(&target, &["kept", "old"]));
+    let applied = project.lusid(&["--no-tui", "apply", MACHINE, "--yes"]);
+    assert_eq!(applied.code, Some(0), "{applied}");
+    project.write_plan(&named_files(&target, &["kept"]));
+    let old = target.join("old");
+
+    let preview = project.lusid(&["--no-tui", "preview", MACHINE]);
+
+    assert_eq!(preview.code, Some(0), "{preview}");
+    let log = &preview.stderr;
+    let would_remove = format!(
+        "[would remove] file:{old} (old): removed: File::Remove(path = {old})",
+        old = old.display()
+    );
+    assert!(log.contains(&would_remove), "{preview}");
+    let counted = "0 of 1 atom(s) would change, 0 handler(s) would fire, \
+                   1 thing(s) lusid made would be removed";
+    assert!(log.contains(counted), "{preview}");
+    assert_eq!(
+        final_line(&preview),
+        "run succeeded: no atom would change, 1 thing(s) would be removed",
+        "{preview}"
+    );
+    assert_eq!(holds(&target), ["kept", "old"], "a preview removes nothing");
+
+    let change_set = previewed(&project);
+    let run = project.lusid(&["apply", MACHINE, "--change-set", &change_set]);
+
+    assert_eq!(run.code, Some(0), "{run}");
+    assert_eq!(holds(&target), ["kept"], "{run}");
+    let log = &run.stderr;
+    let at = |said: &str| log.find(said).unwrap_or_else(|| panic!("{said}: {run}"));
+    let removed = format!("removed file:{} (old)", old.display());
+    assert!(at(&removed) < at("[probe]"), "{run}");
+    assert!(!log.contains("ready]"), "nothing is asked: {run}");
+
+    // Removed once: the next preview holds no removal.
+    let again = project.lusid(&["--no-tui", "preview", MACHINE]);
+    assert_eq!(final_line(&again), "run succeeded: nothing would change");
+}

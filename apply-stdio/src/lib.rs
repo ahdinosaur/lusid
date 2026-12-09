@@ -116,7 +116,7 @@ mod unapproved;
 
 pub use change_set::{
     Answer, AtomAnswer, AtomDiff, ChangeSet, ChangeSetDiff, ChangeSetError, Differs, FiredHandler,
-    HandlerDiff, written_alike,
+    HandlerDiff, RemovalDiff, RemovedChange, written_alike,
 };
 pub use reader::{StreamError, StreamReader};
 pub use runs::{Ended, ListedRun, Runs};
@@ -147,7 +147,7 @@ pub use unapproved::{Difference, Unapproved};
 ///
 /// The version says what a record holds of a secret file's content too:
 /// from 35 on, its length and nothing worked out from its bytes.
-pub const STREAM_VERSION: u32 = 48;
+pub const STREAM_VERSION: u32 = 49;
 
 /// One line of the stream: an event, its place in the run's stream, and
 /// when it was written.
@@ -618,8 +618,9 @@ pub enum AppUpdate {
 
     /// What the plan would change, as a preview found it: the answer for
     /// every atom the preview covers, the handlers that would fire, the
-    /// names of the selection where the preview was given one, and the
-    /// digest of the three. A preview sends it once, after its last epoch
+    /// things lusid made that an apply would remove, the names of the
+    /// selection where the preview was given one, and the digest of the
+    /// four. A preview sends it once, after its last epoch
     /// is probed and before the final event, and no other run sends one.
     /// A preview that fails sends none.
     ChangeSet(ChangeSet),
@@ -827,10 +828,6 @@ pub enum RunErrorKind {
     /// cannot be read, it does not read as a change set whose digest is
     /// its content's, or it is of another plan than the run's. Nothing was
     /// probed. The message says which.
-    ///
-    /// An apply held to a change set whose managed set gives a removal
-    /// ends so too, until a change set holds a removal: nothing was
-    /// probed or removed, and the set is as it was.
     ChangeSet,
 
     /// What the run found at `resource_epoch`, zero-based, is not what its
@@ -851,6 +848,13 @@ pub enum RunErrorKind {
     /// may be there twice, for its own change and for a handler it fires.
     /// The message names the first eight and says what can have caused
     /// them. Epochs applied before it stay applied.
+    ///
+    /// The run's removals are held to the change set too, ahead of the
+    /// first epoch, and one that is not as approved ends the run so,
+    /// before any removal and any operation. `resource_epoch` is then 0,
+    /// the epoch the run had not begun, and every difference is of a
+    /// removal ([`Difference::of_a_removal`]): the thing's key, which is
+    /// of no atom of the tree.
     NotAsApproved {
         resource_epoch: usize,
         differences: Vec<Unapproved>,
@@ -1341,8 +1345,12 @@ pub struct Unnamed {
     /// removes them: each is of a type that has an undo, and no other
     /// set of the machine holds it. An apply asks before it removes any
     /// ([`EpochAsk::Removals`]), and says what came of each
-    /// ([`AppUpdate::Removal`]). A preview lists what such an apply would
-    /// remove, and its change set holds none of it.
+    /// ([`AppUpdate::Removal`]). An apply held to a change set asks
+    /// nothing and removes each its change set holds. A preview lists
+    /// them as it begins, read off the set alone, then probes each: its
+    /// change set holds those whose thing is there
+    /// ([`ChangeSet::removals`]), and one already gone is here and not
+    /// there.
     pub removing: Vec<UnnamedKey>,
 }
 
@@ -1365,7 +1373,8 @@ pub struct Removal {
 /// What a removal did to its thing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RemovalCame {
-    /// The thing was removed, behind an ask that showed its removal.
+    /// The thing was removed, behind an approval that showed its
+    /// removal: a yes to the removals' ask, or the run's change set.
     Removed {},
 
     /// Nothing was there to remove: the set named a thing that was never
@@ -1491,7 +1500,7 @@ impl Unnamed {
         if !removing.is_empty() {
             words.push(format!(
                 "the description stopped naming {} thing(s) lusid made, which an apply \
-                 removes once its ask is answered with a yes, in this order: {}",
+                 removes once that is approved, in this order: {}",
                 removing.len(),
                 listed(removing)
             ));
@@ -2527,6 +2536,9 @@ impl AppView {
                         other => Err(other.name()),
                     })?;
                 }
+                // Its removals are of things the plan stopped naming, so
+                // none is looked up in the tree: the view keeps them in
+                // the change set, beside the tree.
                 self.change_set = Some(change_set);
             }
 
@@ -4051,7 +4063,7 @@ mod tests {
             unnamed.words(),
             [
                 "the description stopped naming 1 thing(s) lusid made, which an apply removes \
-              once its ask is answered with a yes, in this order: file:/etc/motd (web/motd)"
+              once that is approved, in this order: file:/etc/motd (web/motd)"
             ]
         );
 
@@ -5053,6 +5065,32 @@ mod tests {
             ),
             "got {err:?}"
         );
+    }
+
+    /// A removed thing's key is of no atom of the tree: the fold looks
+    /// none up, and keeps each removal in the change set it holds. The
+    /// version rose with the entry, which a reader of the version before
+    /// would skip, and so refuse the change set by its digest.
+    #[test]
+    fn the_fold_keeps_a_change_set_s_removed_changes_beside_the_tree_and_the_version_rose() {
+        let change = ResourceChange::File(lusid_resource::file::FileChange::Remove {
+            path: FilePath::new("/nowhere"),
+            sudo: false,
+        });
+        let paths = vec!["old".parse().expect("the test's path is one")];
+        let removed = RemovedChange::new(key("/nowhere"), paths, change);
+        let change_set =
+            ChangeSet::new(vec![stands("/a"), stands("/b")], vec![]).with_removals(vec![removed]);
+
+        let v = app_view_with_two_leaves()
+            .update(AppUpdate::ChangeSet(change_set))
+            .unwrap();
+
+        let kept = v.change_set.expect("the view keeps the change set");
+        assert_eq!(kept.removals().len(), 1);
+        assert_eq!(kept.removals()[0].key, key("/nowhere"));
+        assert_eq!(kept.removals()[0].kind, ChangeKind::Removed);
+        assert_eq!(STREAM_VERSION, 49);
     }
 
     #[test]
