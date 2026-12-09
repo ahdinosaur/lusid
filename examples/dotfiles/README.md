@@ -30,7 +30,7 @@ First set `hostname`, `os` and `user` in `lusid.toml` to your machine's own and 
 lusid --config examples/dotfiles/lusid.toml apply localhost
 ```
 
-The apply needs `sudo`, though nothing in the plan does: lusid keeps the machine's managed set, `/var/lib/lusid/sets/dotfiles.json`, as root. So the run authenticates to `sudo` as it starts, and asks for your password where `sudo` wants one: see [`set`](../../docs/reference/lusid-toml.md#set). lusid's own screen cannot take a password yet, so where your `sudo` asks, the apply ends with nothing changed: [A step that needs root](../../docs/reference/cli.md#a-step-that-needs-root) says what can give it. A user who may not use `sudo` is refused before anything is probed. A preview needs none.
+The apply needs `sudo`, though nothing in the plan does: lusid keeps the machine's managed set, `/var/lib/lusid/sets/dotfiles.json`, as root. So the run authenticates to `sudo` as it starts, and asks for your password where `sudo` wants one: see [`set`](../../docs/reference/lusid-toml.md#set). On a terminal lusid's screen asks for it in a box, once: [A step that needs root](../../docs/reference/cli.md#a-step-that-needs-root) has the rest. A user who may not use `sudo` is refused before anything is probed. A preview needs none.
 
 The plan reads `system.user.home`, the home of the `user` the entry declares, so the symlinks land under that home. Nothing reads `$HOME`.
 

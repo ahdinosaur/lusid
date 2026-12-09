@@ -258,7 +258,13 @@ A preview keeps no set, and runs.
   run needs approval at epoch 1: sudo asked for a password, and nobody was there to give it
   ```
 
-- **The TUI cannot take a password yet.** Its screen answers the ask with a no as it reads it, says why on its stderr page, and the run ends as aborted, with nothing changed. So on a machine whose `sudo` asks, a run with a step under `sudo` is given its password only by a front end that writes the line itself.
+- **On a terminal, the TUI asks for it in a box.** A pane `sudo asks for a password` comes up above the pages, with `sudo`'s own prompt, and the header reads `awaiting the sudo password`.
+  - What you type is not shown: the box draws a `•` for each character.
+  - Enter gives the password to the run. Esc refuses, and the run ends as aborted, with nothing changed, and lusid exits `130`.
+  - A letter is typed while the box is up, whatever it does elsewhere: `q` there is a letter of the password, and leaves nothing. Backspace takes the last one back. Ctrl-C still leaves the screen, and any other key does nothing.
+  - After a wrong password the box comes back empty and says `that password was wrong, and sudo asks again`.
+  - [`apply` on a terminal](#on-a-terminal) asks once for its two runs.
+  - The screen of [a run lusid came back to](#a-run-on-a-terminal) shows the box too, where the run stands at that ask.
 - **A wrong password is asked again.** `sudo` asks again after a wrong password, and the run asks again with it: a second `SudoAsks`, with a token of its own, that says it follows a wrong password, and in the plain log the line `[sudo asks] again, the password it was given was wrong: [sudo] password for me:`. The right password then lets the run go on. A wrong password is kept out of every event, record and log as the right one is.
 - **`sudo` says how often**, and lusid holds no number for it: three times unless the machine's sudoers sets another `passwd_tries`. Once `sudo` has had enough, the run ends as failed, before anything is probed or changed, and lusid exits `2`. The error says how many passwords `sudo` was given, and what `sudo` said:
 
@@ -501,7 +507,7 @@ On a terminal, with neither `--no-tui` nor `--json`, `runs <machine> <run>` draw
 
 - **A run that has ended** has how it ended in the header, as a live run's screen does, and then when: `ended 2026-12-06T02:36:44Z`, the time its final event was written, in UTC. The footer offers `q quit`, and the key that cancels is offered no more.
 - **A run in flight** has `q leave, the run goes on` in the footer. `q` and Ctrl-C leave it and cancel nothing: lusid says which run it stopped following, and exits `6`.
-- **An ask that stands is answered there**, as on the run's own screen: Enter or `y` is a yes, and Esc is a no, which ends the run as aborted. An ask stands only while a front end that answers is attached, so a run whose last one left at an ask has ended as one that needs approval by the time this screen comes to it.
+- **An ask that stands is answered there**, as on the run's own screen: Enter or `y` is a yes, and Esc is a no, which ends the run as aborted. Where the run asks for [the password `sudo` wants](#a-step-that-needs-root), the box comes up there as on the run's own screen. An ask stands only while a front end that answers is attached, so a run whose last one left at an ask has ended as one that needs approval by the time this screen comes to it.
 - **`x` cancels the run, once it has asked.** The key is offered while the run is in flight. Pressing it sends nothing: the footer asks `Tell this run to stop?`, and the pane above the pages says what a cancel leaves behind. Enter or `y` there sends the cancel `--cancel` sends, and Esc sends none. `q` at that ask leaves and sends none.
   - What the pane says: what the run has out runs to its end, it starts nothing more, and it ends as aborted. What it changed stays changed. A handler that a change already made would have fired may be left owed: an apply under `--yes` or `--step` fires it.
   - While the cancel is on its way the footer reads `sending the cancel`, and once it is written `told to stop, and stops once what it has out has ended`. The key is offered no more: [a second cancel would change nothing](#canceling-a-run). The screen follows the run to its final event.
@@ -737,6 +743,11 @@ With no flag that approves it, an apply on a terminal is two runs, one after the
 - A preview that failed is shown as any failed run is, and lusid exits as for that run.
 - Each run reaches the machine anew. Between two of them the TUI gives the terminal back for a moment.
 - [A change the preview could not know](#a-change-the-preview-could-not-know) is asked about on the apply's screen.
+- **Where `sudo` wants a password, you type it once** for the two runs, in [the TUI's box](#a-step-that-needs-root).
+  - A preview that needs root for a probe asks as it starts, so before you approve anything: a probe under `sudo` cannot run until `sudo` is answered. lusid keeps what you typed, answers the apply's ask with it, and then forgets it.
+  - A preview that needs root for nothing asks nothing. The box then comes up as the apply starts, after your yes and before the apply's first probe.
+  - Where the password that served the preview is wrong for the apply, the box comes up and says so.
+  - A fresh preview [after a stop](#after-a-stop) is a new run, and asks again.
 - A letter typed into the filter's prompt, opened with `/`, is the filter's, and answers nothing.
 
 #### After a stop

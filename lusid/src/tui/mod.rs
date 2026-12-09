@@ -27,6 +27,10 @@
 //! an ask that stands, and tells the run to stop on a key, once it has
 //! asked.
 //!
+//! Where a run asks for the password `sudo` wants, every one of these
+//! screens shows a box that takes it ([`SudoBox`]): what is typed there is
+//! drawn as a mark for each character, and goes to the run alone.
+//!
 //! Input: crossterm events are read on a dedicated OS thread (blocking read)
 //! and forwarded into a tokio mpsc channel so the main select loop stays
 //! responsive. Terminal raw-mode is acquired via `ratatui::init` and
@@ -75,8 +79,9 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use lusid_apply_stdio::{
     AbortedAt, AckAction, Answer, AppUpdate, AppView, AppViewError, AskAnswer, AskToken,
     AtomAnswer, BEAT_INTERVAL, Beat, ChangeSet, ChangeSetDiff, Differs, EpochAsk, EpochSummary,
-    FiredHandler, LeafState, OperationView, OutputStream, Phase, ResourcesNode, RunEnding,
-    RunError, RunErrorKind, RunKind, StreamError, StreamReader, Unapproved,
+    FiredHandler, LINE_MAX, LeafState, OperationView, OutputStream, Phase, ResourcesNode,
+    RunEnding, RunError, RunErrorKind, RunKind, StreamError, StreamReader, SudoPassword,
+    Unapproved,
 };
 use lusid_cmd::CommandError;
 use lusid_plan::{PlanMeta, PlanNodeId, PlanPath, SelectionName};
@@ -90,6 +95,7 @@ use ratatui::{
     text::{Line, Span, Text},
     widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap},
 };
+use secrecy::zeroize::{Zeroize, Zeroizing};
 use serde_json::Error as SerdeJsonError;
 use thiserror::Error;
 use tokio::{
@@ -231,11 +237,14 @@ pub struct Screen {
     /// keys to the first.
     ///
     /// Note(cc): the thread reads the terminal between two runs too, when
-    /// no screen is up, and [`tui`] drops what it read there. Nothing
-    /// `lusid` does between two runs asks on the terminal today: every
-    /// `sudo` is `sudo -n` or `sudo -A`, and a key with a passphrase is
-    /// refused. A step that does ask there would lose its answer to this
-    /// thread.
+    /// no screen is up, and [`tui`] drops what it read there. Nothing asks
+    /// on the terminal: a run that wants the password `sudo` asks for
+    /// asks through this screen, which shows a box for it ([`SudoBox`]),
+    /// `lusid`'s own `sudo`, before a worker is there, is `sudo -n`, or
+    /// in a dev VM `sudo -S`, which reads its SSH channel, and a key with
+    /// a passphrase is refused. A step that did ask on the
+    /// terminal would lose its answer to this thread. Trigger: the first
+    /// step of `lusid` that reads the terminal itself.
     keys: Option<UnboundedReceiver<Event>>,
 
     /// How the screen of a run `lusid` came back to tells that run to
@@ -328,6 +337,13 @@ pub(crate) const SHOWN_CHANGE_SET: &str = "the preview shown before this apply";
 ///   set the apply was held to. A yes there approves the new change set,
 ///   whole. On a no the command ends as that apply ended.
 /// - Any other apply ends the command as it ended.
+///
+/// Each of the two is a run of its own, and asks for itself where `sudo`
+/// wants a password. The operator types it once: the preview's screen
+/// keeps what was typed in its box, and the apply's screen answers the
+/// apply's ask with it and drops it ([`TuiApp::kept_password`]). A preview
+/// that asked nothing keeps nothing, so the box comes up at the apply's
+/// ask, and each fresh preview after a stop asks again.
 pub(crate) async fn preview_then_apply<Run>(
     selection: Vec<SelectionName>,
     mut run: Run,
@@ -353,8 +369,12 @@ where
         run(preview, &mut screen).await?;
 
         let Screen {
-            app, keys: read, ..
+            mut app,
+            keys: read,
+            ..
         } = screen;
+        // Dropped, and so zeroed, where no apply follows.
+        let typed = app.kept_password.take();
         let change_set = match app.previewed() {
             Previewed::Approved(change_set) => change_set,
             Previewed::NothingToChange => return Ok(()),
@@ -370,6 +390,7 @@ where
             ..Screen::new()
         };
         screen.app.offers_preview = true;
+        screen.app.kept_password = typed;
         let ended = run(Mode::Apply { approval }, &mut screen).await;
         match ended {
             // The worker's own exit over the stop its final event told of.
@@ -570,6 +591,9 @@ where
         if let Some(answer) = app.pending_answer.take() {
             write_answer(&mut stdin, answer).await?;
         }
+        if let Some(line) = app.pending_password.take() {
+            write_line(&mut stdin, line.as_bytes()).await?;
+        }
         if app.take_cancel()
             && let Some(cancel) = cancel.as_mut()
         {
@@ -615,10 +639,6 @@ fn left_as(
     }
 }
 
-/// What this screen says, on its stderr page, as it refuses the
-/// password's ask.
-const SUDO_ASK_REFUSED: &str = "lusid: sudo asked for a password, which this screen cannot take yet, so it answered no and the run ends as aborted. Nothing was changed. Until the screen can, give the password to a worker started with --answers, on its stdin, or run where sudo asks this user for none.";
-
 /// Write `answer` as one JSON line on `stdin`, the stdin of a worker that
 /// was started with `--answers`, and flush: how a front end that answers
 /// sends its answer, to the run it started or to one it follows. Called at
@@ -630,7 +650,17 @@ where
 {
     let mut bytes = serde_json::to_vec(&answer).map_err(TuiError::SerializeAck)?;
     bytes.push(b'\n');
-    stdin.write_all(&bytes).await.map_err(TuiError::WriteAck)?;
+    write_line(stdin, &bytes).await
+}
+
+/// Write `line`, which ends in its newline, on `stdin`, and flush. The
+/// line may be a password's ([`SudoPassword::line`]): a failure holds the
+/// system's error alone, and nothing here logs the line.
+async fn write_line<W>(stdin: &mut W, line: &[u8]) -> Result<(), TuiError>
+where
+    W: AsyncWrite + Unpin,
+{
+    stdin.write_all(line).await.map_err(TuiError::WriteAck)?;
     stdin.flush().await.map_err(TuiError::WriteAck)?;
     Ok(())
 }
@@ -961,6 +991,117 @@ enum Cancel {
     NotSent(String),
 }
 
+/// A password, or the line that gives one to a run, as a screen holds it:
+/// zeroed as it is dropped, and with no `Debug`, which `Zeroizing` has
+/// and which prints what it holds. So no type that holds one can derive a
+/// `Debug` that prints it.
+struct Hidden(Zeroizing<String>);
+
+impl Hidden {
+    /// An empty one that holds as much as a line to a run, and is never
+    /// made to grow: a string that grows leaves what it held behind.
+    fn empty() -> Self {
+        Self(Zeroizing::new(String::with_capacity(LINE_MAX)))
+    }
+}
+
+impl Deref for Hidden {
+    type Target = String;
+
+    fn deref(&self) -> &String {
+        &self.0
+    }
+}
+
+impl DerefMut for Hidden {
+    fn deref_mut(&mut self) -> &mut String {
+        &mut self.0
+    }
+}
+
+/// The box a screen shows while its run asks for the password `sudo`
+/// wants: the ask, as the stream gave it, and what the operator has typed
+/// so far.
+///
+/// SECURITY: what is typed is drawn nowhere, logged nowhere and put into
+/// no error: the screen draws a mark for each character and no more. It
+/// is held as a [`Hidden`], so no assertion's or panic's message holds it.
+struct SudoBox {
+    /// The token of the ask on screen, which the answer holds.
+    token: AskToken,
+
+    /// What `sudo` asked with, as `[sudo] password for me:`.
+    prompt: String,
+
+    /// The password given at the ask before this one was wrong.
+    after_wrong_password: bool,
+
+    /// What was typed, which never grows ([`Hidden::empty`]).
+    typed: Hidden,
+
+    /// Why the last Enter sent nothing, where it did not.
+    not_sent: Option<String>,
+}
+
+/// The mark the box draws for each character typed into it.
+const TYPED_MARK: &str = "•";
+
+impl SudoBox {
+    fn of(token: &AskToken, prompt: &str, after_wrong_password: bool) -> Self {
+        Self {
+            token: token.clone(),
+            prompt: prompt.to_owned(),
+            after_wrong_password,
+            typed: Hidden::empty(),
+            not_sent: None,
+        }
+    }
+
+    /// Take `typed` as the next character of the password. A control
+    /// character is no part of one: the run reads a password that holds a
+    /// line end, a carriage return or a NUL as no answer. Neither is a
+    /// character past what a line to a run can hold.
+    fn type_in(&mut self, typed: char) {
+        let fits = self.typed.len() + typed.len_utf8() <= LINE_MAX;
+        if !typed.is_control() && fits {
+            self.typed.push(typed);
+        }
+    }
+
+    /// What the pane above the pages holds while the box is up. `kept`
+    /// says that `lusid` keeps what is typed for the apply that follows.
+    fn text(&self, kept: bool) -> Text<'static> {
+        let said = Style::default().fg(Color::Red);
+        let mut lines = Vec::new();
+        if self.after_wrong_password {
+            lines.push(Line::styled(WRONG_PASSWORD, said));
+        }
+        if let Some(why) = &self.not_sent {
+            lines.push(Line::styled(why.clone(), said));
+        }
+        let marks = TYPED_MARK.repeat(self.typed.chars().count());
+        lines.push(Line::from(vec![
+            Span::raw(format!("{} ", self.prompt.trim_end())),
+            Span::styled(marks, Style::default().fg(Color::Yellow)),
+            Span::styled("▏", Style::default().fg(Color::DarkGray)),
+        ]));
+        let goes = if kept {
+            "what you type is not shown. It goes to sudo, for this preview and once more for \
+             the apply you approve after it, and lusid then forgets it"
+        } else {
+            "what you type is not shown. It goes to sudo, and lusid then forgets it"
+        };
+        lines.push(Line::styled(goes, Style::default().fg(Color::DarkGray)));
+        Text::from(lines)
+    }
+}
+
+/// The title of the pane that holds the box.
+const SUDO_BOX_TITLE: &str = "sudo asks for a password";
+
+/// What the box says where its ask follows a wrong password.
+const WRONG_PASSWORD: &str = "that password was wrong, and sudo asks again";
+
 /// The key that tells a run `lusid` came back to to stop. Not `c`: Ctrl-C
 /// leaves the run, and the two would then differ by one held key.
 const CANCEL_KEY: char = 'x';
@@ -1062,6 +1203,28 @@ struct TuiApp {
     /// and the wire write stay in lockstep.
     pending_answer: Option<AskAnswer>,
 
+    /// The box, while the run asks for the password `sudo` wants. Set on
+    /// each `SudoAsks` this screen does not answer itself, and cleared
+    /// when the operator answers, at the next event of the stream, which
+    /// says the run has left that ask, and when the stream ends.
+    sudo_box: Option<SudoBox>,
+
+    /// The password's line the main loop writes on the worker's stdin
+    /// next ([`SudoPassword::line`]).
+    pending_password: Option<Hidden>,
+
+    /// The password one typing serves two runs with
+    /// ([`preview_then_apply`]).
+    /// - On the preview `lusid apply` shows first: what was last typed in
+    ///   this screen's box, which the flow takes as the screen is left.
+    ///   An ask that says it was wrong drops it.
+    /// - On the apply of that preview: what the flow took. The screen
+    ///   answers the apply's first ask with it, with no box, and holds it
+    ///   no longer. An apply that asks nothing holds it until its screen
+    ///   is dropped.
+    /// - `None` on every other screen.
+    kept_password: Option<Hidden>,
+
     /// The ask this screen last wrote a beat for, by its token, and what
     /// its clock read then. `None` until it has written one.
     last_beat: Option<(AskToken, Duration)>,
@@ -1144,6 +1307,9 @@ impl TuiApp {
             side_by_side: false,
             last_detail_width: 0,
             pending_answer: None,
+            sudo_box: None,
+            pending_password: None,
+            kept_password: None,
             last_beat: None,
             show_help: false,
             follow: false,
@@ -1289,19 +1455,26 @@ impl TuiApp {
     /// between asks, to a run it has answered or once the stream has
     /// ended.
     fn beat_due(&mut self, now: Duration) -> Option<Beat> {
-        let (_, token, _) = self.pending_epoch.as_ref()?;
+        let token = self.shown_ask()?.clone();
         if self.next_beat().is_some_and(|next| now < next) {
             return None;
         }
         self.last_beat = Some((token.clone(), now));
-        Some(Beat::of(token.clone()))
+        Some(Beat::of(token))
+    }
+
+    /// The token of the ask of its run this screen shows: the password's,
+    /// in its box, or an epoch's. A run stands at one ask at a time.
+    fn shown_ask(&self) -> Option<&AskToken> {
+        let password = self.sudo_box.as_ref().map(|sudo_box| &sudo_box.token);
+        password.or(self.pending_epoch.as_ref().map(|(_, token, _)| token))
     }
 
     /// What the clock reads when this screen next owes a beat for the ask
     /// it shows. `None` where it shows no ask, or has written no beat for
     /// the one it shows, which [`TuiApp::beat_due`] then owes at once.
     fn next_beat(&self) -> Option<Duration> {
-        let (_, token, _) = self.pending_epoch.as_ref()?;
+        let token = self.shown_ask()?;
         let (of, at) = self.last_beat.as_ref()?;
         (of == token).then(|| *at + BEAT_INTERVAL)
     }
@@ -1336,6 +1509,7 @@ impl TuiApp {
     fn end_stream(&mut self) -> Result<(), StreamError> {
         self.stream_ended = true;
         self.pending_epoch = None;
+        self.sudo_box = None;
         self.reader.end()
     }
 
@@ -1349,6 +1523,12 @@ impl TuiApp {
         if let Some(epoch) = self.epoch_named(&update) {
             self.last_named_epoch = Some(epoch);
         }
+        // A run that stands at the password's ask writes no event until it
+        // is answered or given up, but the one that says it was told to
+        // stop, which ends that ask too. So any event after the ask says
+        // the run has left it, in a record read long after as in a live
+        // run.
+        self.sudo_box = None;
         match &update {
             AppUpdate::OperationApplyStart { index } => {
                 // A repeated `Start` for the same `(e, o)` resets the op
@@ -1415,16 +1595,33 @@ impl TuiApp {
                 );
                 self.pending_epoch = Some((*resource_epoch, token.clone(), summary.clone()));
             }
-            AppUpdate::SudoAsks { token, .. } => {
-                // Note(cc): this screen has no box to type a password in,
-                // so it refuses the ask and says why. Left with no word,
-                // the run would stand at the ask until it gave this screen
-                // up as quiet. Trigger: the screen's masked box.
-                self.pending_answer = Some(AskAnswer {
-                    token: token.clone(),
-                    action: AckAction::Abort,
-                });
-                self.push_stderr(SUDO_ASK_REFUSED.to_owned());
+            AppUpdate::SudoAsks {
+                token,
+                prompt,
+                after_wrong_password,
+            } => {
+                // What this screen was handed answers the first ask, and
+                // no later one: an ask after a wrong password is the
+                // operator's, and what was kept was that wrong password.
+                let kept = self.kept_password.take();
+                let kept = kept.filter(|_| !after_wrong_password);
+                // A line that cannot be built leaves the ask to the box.
+                // None is known: what was kept made a line for the
+                // preview's ask, and every token is as long.
+                let line = kept.map(|kept| SudoPassword::line(token, &kept));
+                debug_assert!(
+                    !matches!(line, Some(Err(_))),
+                    "what made a line for the preview's ask makes none for the apply's"
+                );
+                let line = line.and_then(Result::ok);
+                match line {
+                    Some(line) => self.pending_password = Some(Hidden(line)),
+                    None => {
+                        // The keys go to the box, so the help gives way.
+                        self.show_help = false;
+                        self.sudo_box = Some(SudoBox::of(token, prompt, *after_wrong_password));
+                    }
+                }
             }
             AppUpdate::OperationsApplyEpochAdded { resource_epoch, .. } => {
                 // The epoch asked about is running, so the footer goes back
@@ -1630,6 +1827,13 @@ impl TuiApp {
             return Ok(false);
         }
 
+        // The box takes every key while it is up: a letter that is a key
+        // elsewhere, as `q`, is a letter of the password there.
+        if self.sudo_box.is_some() {
+            self.handle_event_sudo_box(code);
+            return Ok(false);
+        }
+
         // The ask before a cancel: a yes has the main loop send it, and a
         // no puts the key back. Any other key is taken as below, so the
         // run can be looked at before the answer, and `q` still leaves.
@@ -1733,6 +1937,44 @@ impl TuiApp {
             UiPage::Epochs => Ok(self.handle_event_epochs(code)),
             UiPage::Stderr => Ok(self.handle_event_stderr(code)),
         }
+    }
+
+    /// A key pressed while the box is up. Enter gives what was typed to
+    /// the run, as the line the main loop writes next, and Esc refuses
+    /// the ask, which ends the run as aborted. Either takes the box down.
+    fn handle_event_sudo_box(&mut self, code: KeyCode) {
+        let Some(mut sudo_box) = self.sudo_box.take() else {
+            return;
+        };
+        match code {
+            KeyCode::Enter => match SudoPassword::line(&sudo_box.token, &sudo_box.typed) {
+                Ok(line) => {
+                    self.pending_password = Some(Hidden(line));
+                    // The preview `lusid apply` shows first keeps it for
+                    // the apply that follows.
+                    self.kept_password = self.asks_to_apply.then_some(sudo_box.typed);
+                    return;
+                }
+                // The error holds the line's length, and nothing of it.
+                Err(too_long) => {
+                    sudo_box.typed.zeroize();
+                    sudo_box.not_sent = Some(too_long.to_string());
+                }
+            },
+            KeyCode::Esc => {
+                self.pending_answer = Some(AskAnswer {
+                    token: sudo_box.token,
+                    action: AckAction::Abort,
+                });
+                return;
+            }
+            KeyCode::Backspace => {
+                sudo_box.typed.pop();
+            }
+            KeyCode::Char(typed) => sudo_box.type_in(typed),
+            _ => {}
+        }
+        self.sudo_box = Some(sudo_box);
     }
 
     fn handle_event_tree(&mut self, code: KeyCode) -> bool {
@@ -2267,8 +2509,9 @@ fn is_disabling_nav_key(code: KeyCode) -> bool {
 // --------------------------------------------------------------------------
 
 fn draw_ui(frame: &mut ratatui::Frame, app: &mut TuiApp, outcome: Option<&Result<(), TuiError>>) {
-    // The pane above every page: what a cancel does, while the screen
-    // asks before it sends one. Else why an apply held to a change set
+    // The pane above every page: the box, while the run asks for the
+    // password `sudo` wants, since the keys go to it. Else what a cancel
+    // does, while the screen asks before it sends one. Else why an apply held to a change set
     // stopped, what the run asks about, why a cancel was not sent, or what
     // a preview found, once its change set is in. All but the last may
     // take half of the screen, since the run ended or waits on them, and
@@ -2283,7 +2526,10 @@ fn draw_ui(frame: &mut ratatui::Frame, app: &mut TuiApp, outcome: Option<&Result
         _ => None,
     };
     let stop = Stop::of(view.ending.as_ref());
+    let sudo_box = app.sudo_box.as_ref();
+    let sudo_box = sudo_box.map(|sudo_box| sudo_box.text(app.asks_to_apply));
     let pane = match (stop, app.pending_epoch.as_ref(), not_sent) {
+        _ if sudo_box.is_some() => sudo_box.map(|text| (SUDO_BOX_TITLE, text, half)),
         _ if app.asks_to_cancel() => Some(("tell this run to stop?", cancel_text(), half)),
         (Some(stop), _, _) => {
             let text = stop.text(total, inner_width, half.saturating_sub(2));
@@ -3116,6 +3362,11 @@ fn status_summary(app: &TuiApp, outcome: Option<&Result<(), TuiError>>) -> (Stri
             format!("stopping: told to stop by {}", by.words()),
             Style::default().fg(Color::Yellow),
         )
+    } else if app.sudo_box.is_some() {
+        (
+            "awaiting the sudo password".to_string(),
+            Style::default().fg(Color::Yellow),
+        )
     } else if let Some((_, _, summary)) = &app.pending_epoch {
         let status = match summary.ask {
             EpochAsk::Epoch | EpochAsk::Sudo => "awaiting confirm",
@@ -3182,6 +3433,26 @@ fn draw_footer(frame: &mut ratatui::Frame, area: Rect, app: &TuiApp) {
             Span::raw(app.tree.filter.clone()),
             Span::styled(
                 "  (Enter to apply, Esc to clear)",
+                Style::default().fg(Color::DarkGray),
+            ),
+        ])
+    } else if app.sudo_box.is_some() {
+        // The pane above the page holds the box.
+        Line::from(vec![
+            Span::styled("The sudo password · ", Style::default().fg(Color::Yellow)),
+            Span::styled(
+                "↵ give it",
+                Style::default()
+                    .fg(Color::Green)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("  ", Style::default()),
+            Span::styled(
+                "Esc abort the run",
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "  Ctrl-C leave · a letter is typed",
                 Style::default().fg(Color::DarkGray),
             ),
         ])
@@ -11172,6 +11443,13 @@ mod tests {
             self.keys.send(event).expect("the screen reads its keys");
         }
 
+        /// The operator types `text`, a key for each character.
+        fn type_in(&self, text: &str) {
+            for typed in text.chars() {
+                self.press(KeyCode::Char(typed));
+            }
+        }
+
         /// The worker writes `lines` on its stdout.
         async fn writes(&mut self, lines: &[String]) {
             let stdout = self.stdout.as_mut().expect("the stream has not ended");
@@ -11198,6 +11476,15 @@ mod tests {
             match seen {
                 Ok(seen) => seen.clone(),
                 Err(_) => panic!("the screen was left before it showed {text:?}"),
+            }
+        }
+
+        /// Wait until the screen is drawn with no `text` on it.
+        async fn sees_no_more(&mut self, text: &str) -> Seen {
+            let seen = self.seen.wait_for(|seen| !seen.text.contains(text)).await;
+            match seen {
+                Ok(seen) => seen.clone(),
+                Err(_) => panic!("the screen was left while it showed {text:?}"),
             }
         }
 
@@ -11484,47 +11771,393 @@ mod tests {
         }
     }
 
-    /// Until the screen has a box to type a password in, it refuses the
-    /// password's ask at once, so that the run ends and does not stand at
-    /// an ask nobody can answer, and its stderr page says why.
-    #[tokio::test]
-    async fn a_screen_refuses_the_password_s_ask_with_a_no_that_holds_its_token_and_says_why() {
-        let mut screen = Screen::new();
-        let mut events = run_begins(RunKind::Apply, web_selection(), web_tree(), WEB_EPOCHS);
-        events.push(AppUpdate::SudoAsks {
-            token: token_of(7),
+    /// The password's ask that holds [`token_of`] `byte`.
+    fn sudo_asks(byte: u8, after_wrong_password: bool) -> AppUpdate {
+        AppUpdate::SudoAsks {
+            token: token_of(byte),
             prompt: "[sudo] password for me:".into(),
-            after_wrong_password: false,
-        });
-        events.push(AppUpdate::RunEnded(RunEnding::Aborted {
-            resource_epoch: 0,
-            at: AbortedAt::SudoAsk,
-            by: AbortedBy::No,
-        }));
+            after_wrong_password,
+        }
+    }
+
+    /// The line that gives `password` to the ask [`token_of`] `byte`, as
+    /// it is written.
+    fn password_line(byte: u8, password: &str) -> String {
+        let line = SudoPassword::line(&token_of(byte), password).unwrap();
+        line.as_str().to_owned()
+    }
+
+    /// A password none of whose characters a screen draws for any other
+    /// reason.
+    const TYPED: &str = "Ωλ§жΩλ§ж";
+
+    /// The stream of an apply of the web plan that asks for the password
+    /// as it starts, in the ask [`token_of`] `byte`, as far as that ask.
+    fn web_apply_asks_for_the_password(byte: u8) -> Vec<String> {
+        let mut events = run_begins(RunKind::Apply, web_selection(), web_tree(), WEB_EPOCHS);
+        events.push(sudo_asks(byte, false));
+        stream_of(events)
+    }
+
+    /// On `screen`: the box comes up at the password's ask, draws no
+    /// character typed into it, and Enter writes one line that holds the
+    /// ask's token and the password.
+    async fn shows_the_box_and_writes_the_password(mut screen: Screen) {
         let (left, stdin) = shown(&mut screen, async |hands| {
-            hands.writes(&stream_of(events)).await;
-            hands.sees("aborted at the ask for the sudo password").await;
+            hands.writes(&web_apply_asks_for_the_password(7)).await;
+            let seen = hands.sees(SUDO_BOX_TITLE).await;
+            assert!(
+                seen.text.contains("[sudo] password for me:"),
+                "the prompt:\n{}",
+                seen.text
+            );
+            assert!(
+                seen.text.contains("awaiting the sudo password"),
+                "the header:\n{}",
+                seen.text
+            );
+            assert!(!seen.text.contains(TYPED_MARK), "no mark:\n{}", seen.text);
+            assert!(!seen.text.contains(WRONG_PASSWORD), "{}", seen.text);
+
+            hands.type_in(TYPED);
+            let marks = TYPED_MARK.repeat(TYPED.chars().count());
+            let seen = hands.sees(&marks).await;
+            for typed in TYPED.chars() {
+                assert!(
+                    !seen.text.contains(typed),
+                    "a character that was typed is drawn:\n{}",
+                    seen.text
+                );
+            }
+
+            hands.press(KeyCode::Enter);
+            let seen = hands.sees_no_more(SUDO_BOX_TITLE).await;
+            assert!(!seen.text.contains(TYPED_MARK), "no mark:\n{}", seen.text);
+            // With the box down, `q` is the key that leaves again.
             hands.press(KeyCode::Char('q'));
         })
         .await;
-        assert!(
-            left.is_ok() || matches!(left, Err(TuiError::Left)),
-            "{left:?}"
+        assert!(matches!(left, Err(TuiError::Left)), "{left:?}");
+        // The beat the screen wrote as it showed the ask, then one line.
+        assert_eq!(
+            stdin,
+            format!("{}{}", beat_line(7), password_line(7, TYPED))
         );
+        assert!(screen.app.kept_password.is_none(), "this screen keeps none");
+        for typed in TYPED.chars() {
+            assert!(!screen.app.stderr_buffer.contains(typed), "the stderr page");
+        }
+    }
 
-        let refusal = AskAnswer {
-            token: token_of(7),
-            action: AckAction::Abort,
+    /// The screen of a run `lusid` started shows a box where the stream
+    /// holds the password's ask. What is typed is drawn as marks alone,
+    /// and Enter writes one line that holds the ask's token and the
+    /// password.
+    #[tokio::test]
+    async fn a_screen_shows_a_box_at_the_password_s_ask_draws_no_character_typed_into_it_and_enter_writes_one_line_with_the_ask_s_token_and_the_password()
+     {
+        shows_the_box_and_writes_the_password(Screen::new()).await;
+    }
+
+    /// The screen of a run `lusid` came back to reads the ask from the
+    /// run's record, and writes on the worker that follows the run, which
+    /// passes the line on into the run's road.
+    #[tokio::test]
+    async fn the_screen_of_a_run_lusid_came_back_to_shows_the_box_and_writes_the_password_s_line() {
+        shows_the_box_and_writes_the_password(came_back()).await;
+    }
+
+    /// While the box is up no key of a password does what it does
+    /// elsewhere: `q` does not leave, `x` asks about no cancel, `?` opens
+    /// no help, `y` answers nothing and `e` turns no page.
+    #[tokio::test]
+    async fn escape_in_the_box_writes_the_refusal_and_a_letter_that_is_a_key_elsewhere_is_typed_into_it()
+     {
+        for mut screen in [Screen::new(), came_back()] {
+            let elsewhere = ['q', CANCEL_KEY, '?', 'y', 'e', '2', '/', 'f'];
+            let (left, stdin) = shown(&mut screen, async |hands| {
+                hands.writes(&web_apply_asks_for_the_password(7)).await;
+                hands.sees(SUDO_BOX_TITLE).await;
+                for key in elsewhere {
+                    hands.press(KeyCode::Char(key));
+                }
+                let seen = hands.sees(&TYPED_MARK.repeat(elsewhere.len())).await;
+                assert!(seen.text.contains(SUDO_BOX_TITLE), "{}", seen.text);
+                assert!(!seen.text.contains("Help"), "no help:\n{}", seen.text);
+                assert!(!seen.text.contains("Tell this run to stop?"), "no cancel");
+                assert!(
+                    !hands.returned.load(Ordering::SeqCst),
+                    "a q typed in the box left the screen"
+                );
+
+                hands.press(KeyCode::Esc);
+                hands.sees_no_more(SUDO_BOX_TITLE).await;
+                hands.press(KeyCode::Char('q'));
+            })
+            .await;
+            assert!(matches!(left, Err(TuiError::Left)), "{left:?}");
+            assert!(screen.app.page == UiPage::Tree, "no page was turned");
+            assert!(!screen.app.tree.filter_editing, "no filter was opened");
+
+            let refusal = AskAnswer {
+                token: token_of(7),
+                action: AckAction::Abort,
+            };
+            let line = serde_json::to_string(&refusal).unwrap();
+            assert_eq!(stdin, format!("{}{line}\n", beat_line(7)));
+        }
+    }
+
+    /// `sudo` asks again after a wrong password, in an ask of its own
+    /// token: the box comes back empty, says that the last one was wrong,
+    /// and its answer holds the new token.
+    #[tokio::test]
+    async fn an_ask_that_follows_a_wrong_password_shows_the_box_again_with_a_line_that_says_so() {
+        let mut screen = Screen::new();
+        let mut events = run_begins(RunKind::Apply, web_selection(), web_tree(), WEB_EPOCHS);
+        events.push(sudo_asks(7, false));
+        events.push(sudo_asks(8, true));
+        let lines = stream_of(events);
+        let (first, again) = lines.split_at(lines.len() - 1);
+        let (left, stdin) = shown(&mut screen, async |hands| {
+            hands.writes(first).await;
+            let seen = hands.sees(SUDO_BOX_TITLE).await;
+            assert!(!seen.text.contains(WRONG_PASSWORD), "{}", seen.text);
+            hands.type_in("wrong");
+            hands.press(KeyCode::Enter);
+            hands.sees_no_more(SUDO_BOX_TITLE).await;
+
+            hands.writes(again).await;
+            let seen = hands.sees(WRONG_PASSWORD).await;
+            assert!(seen.text.contains(SUDO_BOX_TITLE), "{}", seen.text);
+            assert!(!seen.text.contains(TYPED_MARK), "empty:\n{}", seen.text);
+            hands.type_in(TYPED);
+            hands.press(KeyCode::Enter);
+            hands.sees_no_more(SUDO_BOX_TITLE).await;
+            hands.press(KeyCode::Char('q'));
+        })
+        .await;
+        assert!(matches!(left, Err(TuiError::Left)), "{left:?}");
+        assert_eq!(
+            stdin,
+            [
+                beat_line(7),
+                password_line(7, "wrong"),
+                beat_line(8),
+                password_line(8, TYPED)
+            ]
+            .concat()
+        );
+    }
+
+    /// The box holds no character the run would read as no answer, and
+    /// sends no line longer than a run reads: it says why, and starts
+    /// empty again.
+    #[test]
+    fn the_box_takes_no_control_character_and_sends_no_password_too_long_for_a_line() {
+        let mut screen = Screen::new();
+        read(
+            &mut screen,
+            "apply web",
+            &web_apply_asks_for_the_password(7),
+        );
+        for typed in ['a', '\n', '\r', '\0', '\t', 'b'] {
+            assert!(!press(&mut screen, KeyCode::Char(typed)));
+        }
+        assert!(!press(&mut screen, KeyCode::Char('c')));
+        assert!(!press(&mut screen, KeyCode::Backspace));
+        assert!(!press(&mut screen, KeyCode::Enter));
+        let line = screen.app.pending_password.take().expect("a line to write");
+        assert_eq!(line.as_str(), password_line(7, "ab"));
+        assert!(screen.app.sudo_box.is_none(), "the box is down");
+
+        // Ctrl-C leaves while the box is up, and the help gives way to it.
+        let mut screen = Screen::new();
+        assert!(!press(&mut screen, KeyCode::Char('?')));
+        assert!(screen.app.show_help, "the help is open");
+        let asks = web_apply_asks_for_the_password(7);
+        read(&mut screen, "apply web", &asks);
+        assert!(!screen.app.show_help, "the keys are the box's");
+        let ctrl_c = Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        // Any other key held with Ctrl is dropped, and types nothing.
+        let ctrl_a = Event::Key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        assert!(!screen.app.handle_event(ctrl_a).unwrap());
+        assert!(screen.app.sudo_box.as_ref().unwrap().typed.is_empty());
+        assert!(screen.app.handle_event(ctrl_c).unwrap(), "Ctrl-C leaves");
+
+        let mut screen = Screen::new();
+        read(&mut screen, "apply web", &asks);
+        for _ in 0..LINE_MAX + 1 {
+            assert!(!press(&mut screen, KeyCode::Char('a')));
+        }
+        let typed = |screen: &Screen| screen.app.sudo_box.as_ref().unwrap().typed.len();
+        assert_eq!(typed(&screen), LINE_MAX, "no more than a line holds");
+        assert!(!press(&mut screen, KeyCode::Enter));
+        assert!(screen.app.pending_password.is_none(), "nothing is sent");
+        assert_eq!(typed(&screen), 0, "the box is empty again");
+        let shown = draw_screen(&mut screen.app);
+        let most = format!("a line to a run holds {LINE_MAX} at most");
+        assert!(shown.contains(&most), "{shown}");
+    }
+
+    /// A stand-in for the two workers of [`preview_then_apply`], each
+    /// shown by [`show_on`]: a preview of the web plan that finds one
+    /// change, then its apply. Each asks for the password as it starts
+    /// where its entry of `asks` holds a token's byte, and the apply asks
+    /// again after a wrong one where `apply_asks_again` holds one.
+    /// `script` plays the operator at one run's password, and is called
+    /// with whether the run is the preview and with the lines the worker
+    /// has still to write once the operator has answered. Returns what
+    /// each screen wrote on its worker's stdin.
+    async fn previewed_then_applied<Script>(
+        asks: [Option<u8>; 2],
+        apply_asks_again: Option<u8>,
+        script: Script,
+    ) -> Vec<String>
+    where
+        Script: AsyncFn(&mut Hands, bool),
+    {
+        let b = AtomAnswer::new(&atom_of("/b"), true, None);
+        let change_set = web_change_set(Some(write_of("/a")), b);
+        let mut written = Vec::new();
+        let run = async |mode: Mode, screen: &mut Screen| {
+            // Each run's stand-in terminal has keys of its own.
+            screen.keys = None;
+            let previews = matches!(mode, Mode::Preview { .. });
+            let (kind, ask) = match previews {
+                true => (RunKind::Preview, asks[0]),
+                false => (RunKind::Apply, asks[1]),
+            };
+            let mut events = run_begins(kind, web_selection(), web_tree(), WEB_EPOCHS);
+            events.extend(ask.map(|byte| sudo_asks(byte, false)));
+            if !previews {
+                events.extend(apply_asks_again.map(|byte| sudo_asks(byte, true)));
+            }
+            let asked = events.len() + 1;
+            if previews {
+                events.push(AppUpdate::ResourceStatesNodeStart { atom: key("/a") });
+                events.push(AppUpdate::ResourceStatesNodeStart { atom: key("/b") });
+                events.extend(preview_ends(change_set.clone()));
+            } else {
+                events.extend(probed("/a", None));
+                events.extend(probed("/b", None));
+                events.push(AppUpdate::RunEnded(RunEnding::Succeeded {
+                    had_changes: false,
+                }));
+            }
+            let lines = stream_of(events);
+            let (asking, rest) = lines.split_at(asked);
+            let (left, stdin) = shown(screen, async |hands| {
+                hands.writes(asking).await;
+                script(hands, previews).await;
+                // A run goes on only once its ask is answered.
+                hands.sees_no_more(SUDO_BOX_TITLE).await;
+                hands.writes(rest).await;
+                hands.stream_ends();
+                hands.worker_ends(Ok(()));
+                if previews {
+                    hands.sees("Apply this change set?").await;
+                    hands.press(KeyCode::Char('y'));
+                } else {
+                    hands.sees("no changes").await;
+                    hands.press(KeyCode::Char('q'));
+                }
+            })
+            .await;
+            written.push(stdin);
+            left.map_err(AppError::Tui)
         };
-        let line = serde_json::to_string(&refusal).unwrap();
-        assert_eq!(stdin, format!("{line}\n"));
-        assert!(
-            screen
-                .app
-                .stderr_buffer
-                .contains("sudo asked for a password, which this screen cannot take yet"),
-            "{}",
-            screen.app.stderr_buffer
+        preview_then_apply(web_selection(), run)
+            .await
+            .expect("the apply succeeded");
+        written
+    }
+
+    /// One typing serves a preview and its apply: the apply's screen
+    /// answers the apply's ask itself, with what was typed in the
+    /// preview's box. A box writes a beat as it is shown, and the apply's
+    /// stdin holds none: no second box was up.
+    #[tokio::test]
+    async fn apply_on_a_terminal_answers_the_apply_s_ask_for_the_password_with_what_was_typed_at_the_preview_s_and_shows_no_second_box()
+     {
+        let written = previewed_then_applied([Some(7), Some(9)], None, async |hands, previews| {
+            if previews {
+                let seen = hands.sees(SUDO_BOX_TITLE).await;
+                assert!(
+                    seen.text.contains("once more for the apply"),
+                    "the box says what is kept:\n{}",
+                    seen.text
+                );
+                hands.type_in(TYPED);
+                hands.press(KeyCode::Enter);
+            }
+        })
+        .await;
+        assert_eq!(
+            written,
+            [
+                format!("{}{}", beat_line(7), password_line(7, TYPED)),
+                password_line(9, TYPED),
+            ]
+        );
+    }
+
+    /// A preview with no privileged probe asks nothing, so nothing is
+    /// kept, and the box comes up at the apply's ask, after the yes.
+    #[tokio::test]
+    async fn apply_on_a_terminal_shows_the_box_at_the_apply_s_ask_where_the_preview_asked_nothing()
+    {
+        let written = previewed_then_applied([None, Some(9)], None, async |hands, previews| {
+            if !previews {
+                let seen = hands.sees(SUDO_BOX_TITLE).await;
+                assert!(
+                    !seen.text.contains("once more for the apply"),
+                    "nothing is kept past this run:\n{}",
+                    seen.text
+                );
+                hands.type_in(TYPED);
+                hands.press(KeyCode::Enter);
+            }
+        })
+        .await;
+        assert_eq!(
+            written,
+            [
+                String::new(),
+                format!("{}{}", beat_line(9), password_line(9, TYPED)),
+            ]
+        );
+    }
+
+    /// Where what was typed at the preview is wrong for the apply, the
+    /// apply's next ask is the operator's: the box comes up and says so,
+    /// and the kept password answers no second ask.
+    #[tokio::test]
+    async fn apply_on_a_terminal_shows_the_box_where_the_password_kept_from_the_preview_is_wrong_for_the_apply()
+     {
+        let asks = [Some(7), Some(9)];
+        let written = previewed_then_applied(asks, Some(10), async |hands, previews| {
+            if previews {
+                hands.sees(SUDO_BOX_TITLE).await;
+                hands.type_in("stale");
+            } else {
+                hands.sees(WRONG_PASSWORD).await;
+                hands.type_in(TYPED);
+            }
+            hands.press(KeyCode::Enter);
+        })
+        .await;
+        assert_eq!(
+            written,
+            [
+                format!("{}{}", beat_line(7), password_line(7, "stale")),
+                [
+                    password_line(9, "stale"),
+                    beat_line(10),
+                    password_line(10, TYPED)
+                ]
+                .concat(),
+            ]
         );
     }
 

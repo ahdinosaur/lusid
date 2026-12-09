@@ -62,7 +62,7 @@ lusid --config ./lusid.toml check
 
 ## 5. Apply
 
-An apply as yourself needs `sudo`, whatever the plan holds: lusid keeps the machine's managed set as root, so the run authenticates to `sudo` as it starts. Where your `sudo` asks nothing, the apply runs. Where it wants your password the run asks for it, and lusid's own screen cannot take one yet: the apply ends with nothing changed, so until it can, run this step as root. See [`set`](./reference/lusid-toml.md#set) and [A step that needs root](./reference/cli.md#a-step-that-needs-root). A preview needs none.
+An apply as yourself needs `sudo`, whatever the plan holds: lusid keeps the machine's managed set as root, so the run authenticates to `sudo` as it starts. Where your `sudo` asks nothing, the apply runs. Where it wants your password, lusid's screen asks for it in a box, once. See [`set`](./reference/lusid-toml.md#set) and [A step that needs root](./reference/cli.md#a-step-that-needs-root). A preview needs none.
 
 ```sh
 lusid --config ./lusid.toml apply workstation

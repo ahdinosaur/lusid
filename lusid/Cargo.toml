@@ -33,6 +33,8 @@ ratatui = { version = "0.30", features = ["unstable-rendered-line-info"] }
 rimu.workspace = true
 rimu-interop = { path = "../rimu-interop", version = "0.2" }
 rmcp = { version = "3.12.1", default-features = false, features = ["macros", "server", "transport-io"] }
+# For `zeroize`, which zeroes the sudo password the terminal UI holds.
+secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 shell-words = "1.1.1"

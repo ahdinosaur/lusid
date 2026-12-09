@@ -182,7 +182,7 @@ A run that has a privileged step authenticates to `sudo` once, before its first 
   - **A wrong password is kept as the right one is.** It is in no event, no record and no log, and it joins the redactor for the rest of the run: a mistyped password is often a letter from the real one.
   - Whoever leaves after a wrong password leaves the next ask with nobody there, and a no to it is a no: the run ends as one that needs approval, or as aborted, as at the first.
   - A machine whose `sudo` asks for a second thing, as a PAM stack that wants a code after the password, runs the helper a second time too, and the run cannot tell that from a wrong password: its second ask says it follows one. Read from how `sudo` runs its helper, and not run.
-- **Until the terminal UI has a box for it**, `lusid`'s screen refuses the ask as it reads it, with a no, and says why on its stderr page: left alone, the run would stand at the ask until it gave the screen up as quiet, ten minutes on, with no word on the screen of why. A screen that attaches to a run another front end is about to give the password to refuses for it too. So a run is given a password only by a front end that writes the line itself, on the stdin of a worker it started with `--answers`.
+- **`lusid`'s terminal UI answers it from a box**, on the screen of a run it started and of one it came back to: it writes a beat while the box is up, the password's line on Enter and a refusal on Esc. [`lusid`'s README](../lusid/README.md#a-runs-screen) has the box, and how one typing serves the preview and the apply of `lusid apply` on a terminal.
 
 ## Canceling a run
 

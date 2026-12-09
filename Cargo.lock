@@ -2665,6 +2665,7 @@ dependencies = [
  "rimu",
  "rimu-interop",
  "rmcp",
+ "secrecy",
  "serde",
  "serde_json",
  "shell-words",
