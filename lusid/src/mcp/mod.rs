@@ -39,13 +39,15 @@
 //! A tool that reads what a machine has run starts the worker in its
 //! reading mode, through [`Server::read`]: the listing of the machine's
 //! runs, or one run's record from a cursor. Such a start is no run. What
-//! those two tools return of a record is in [`runs`], which holds none of
-//! what an operation printed.
+//! `runs_list` and `run_events` return of a record is in [`runs`], which
+//! holds none of what an operation printed. `operation_output` returns
+//! that, for one operation, as the record holds it ([`output`]).
 
 mod apply;
 mod ask;
 mod bound;
 mod cancel;
+mod output;
 mod rehearse;
 mod runs;
 
@@ -414,6 +416,42 @@ struct RunEventsArgs {
     /// the `next` of a result of this tool for the same run.
     #[serde(default)]
     from: u64,
+}
+
+/// What the output tool takes: the machine and `dev`, as [`MachineArgs`]
+/// has them, the run and its operation, the place to read from, and the
+/// text to match chunks by.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+#[serde(deny_unknown_fields)]
+struct OperationOutputArgs {
+    /// The machine's id in `lusid.toml`, as `machines_list` gives it.
+    machine: String,
+
+    /// Read the records of the machine's dev VM, in place of the
+    /// machine's. False where it is not given.
+    #[serde(default)]
+    dev: bool,
+
+    /// The run's name, as `runs_list` gives it: as
+    /// `20261206-023643-123-apply`.
+    run: String,
+
+    /// The operation, as an entry of `run_events` names it: as `0.1`.
+    operation: String,
+
+    /// The place to read from: a sequence number of the run's record. The
+    /// `seq` of an `OperationOutput` entry of `run_events`, or the `next`
+    /// of a result of this tool for the same operation. 0 where it is not
+    /// given, which is the record's start.
+    #[serde(default)]
+    from: u64,
+
+    /// A text: only the chunks of output that hold it are returned, with
+    /// the case of an ASCII letter ignored. Not given, or null, for every
+    /// chunk.
+    #[serde(default)]
+    matching: Option<String>,
 }
 
 /// One node of a plan's tree, as the plan tree tool lists it. Nothing
@@ -1417,23 +1455,23 @@ impl<V: DevVms> Server<V> {
         run: &RunName,
     ) -> Result<Vec<PlanPath>, OwedNotRead> {
         let mut events = runs::Events::of_what_is_owed(run.clone());
-        self.read_events(config, machine, dev, &mut events).await?;
+        self.read_part(config, machine, dev, &mut events).await?;
         Ok(events.left_owed()?)
     }
 
-    /// Read the part of the record that `events` asks for, of the run it
+    /// Read the part of the record that `fold` asks for, of the run it
     /// folds, of the machine `machine` names or of its dev VM, with no
     /// follow, into the fold. A run the machine keeps no record of is
     /// [`AppError::NoRecord`].
-    async fn read_events(
+    async fn read_part<Fold: runs::PartFold>(
         &self,
         config: &Config,
         machine: &str,
         dev: bool,
-        events: &mut runs::Events,
+        fold: &mut Fold,
     ) -> Result<(), AppError> {
-        let run = events.run().clone();
-        let (from, within) = events.part();
+        let run = fold.run().clone();
+        let (from, within) = fold.part();
         let read = Read::Show {
             run: run.clone(),
             from,
@@ -1442,10 +1480,10 @@ impl<V: DevVms> Server<V> {
             follow: false,
             answers: false,
         };
-        // How the run ended is read by the fold, from the line itself.
+        // A fold reads what it keeps from the lines themselves.
         let mut shown = None;
         let renderer = Renderer::JsonOfRecord {
-            out: events,
+            out: runs::Written(fold),
             reader: StreamReader::of_a_part(),
             ended: &mut shown,
         };
@@ -2183,6 +2221,9 @@ const LIST_KEYS: &[&str] = &["runs", "cut", "next"];
 
 /// What `run_events` returns, by its keys.
 const EVENTS_KEYS: &[&str] = &["events", "cut", "next", "ended"];
+
+/// What `operation_output` returns, by its keys.
+const OUTPUT_KEYS: &[&str] = &["output", "cut", "next", "done"];
 
 /// What `plan_preview` returns, by its keys.
 const PREVIEW_KEYS: &[&str] = &["entries", "cut", "digest", "selection", "counts", "covers"];
@@ -3010,10 +3051,11 @@ impl<V: DevVms> Server<V> {
             whose record it could not read for them, with `why`, or null. \
             `HandlersDropped` holds the `items` it carried in and drops, each with `why`: \
             `ItemGone`, `NoOnChange` or `NoAtom`. \
-            No result holds what an operation printed: an `OperationOutput` entry stands for \
-            each chunk of output from its `seq` through its `through`, and holds how many \
+            No result of this tool holds what an operation printed: an `OperationOutput` entry \
+            stands for each chunk of output from its `seq` through its `through`, and holds how many \
             `chunks` and `bytes` the operation wrote on `stdout` and on `stderr`, and none of them. \
-            `lusid runs <machine> <run>` shows a person the output. \
+            `operation_output` returns the output itself: call it with the entry's `operation`, \
+            and with its `seq` as `from`. \
             An event that holds a tree is an entry that counts it: `ResourceParams` its \
             `items_total`, `ResourcesNode` its `atoms_total`, and `plan_tree` returns a plan's tree. \
             A count's key ends in `_total`, or says what it counts of them, as `atoms_changed`. \
@@ -3071,7 +3113,7 @@ impl<V: DevVms> Server<V> {
             (None, error) => tool_error("run_events", not_read(&machine, &error)),
         };
         let mut events = runs::Events::from_cursor(run.clone(), from);
-        if let Err(error) = self.read_events(&config, &machine, dev, &mut events).await {
+        if let Err(error) = self.read_part(&config, &machine, dev, &mut events).await {
             return Ok(refused(error));
         }
         Ok(match events.result() {
@@ -3080,6 +3122,114 @@ impl<V: DevVms> Server<V> {
                 CallToolResult::structured(with_vm(result, dev))
             }
             Err(error) => tool_error("run_events", error),
+        })
+    }
+
+    #[tool(
+        name = "operation_output",
+        description = concat!(
+            "Read what one operation of a run printed, on its stdout and on its stderr, \
+            from the run's record: for any operation, failed or not, of a run that is over \
+            or in flight. \
+            Takes `machine`, the machine's id in `lusid.toml`, `dev`, \
+            true to read the records of the machine's dev VM in place of the machine's, \
+            false where it is not given, `run`, the run's name as `runs_list` gives it, \
+            `operation`, the operation as an entry of `run_events` names it, as `0.1`, \
+            `from`, the place to read from, a sequence number of the record, \
+            0 where it is not given, and `matching`, a text to match the output by. \
+            Read an output from the `seq` of its `OperationOutput` entry of `run_events`: \
+            a read from 0 passes over every line of the record before it. \
+            Returns `output`, what the record holds of the operation's two outputs from that \
+            place on, in the order written, and `next`, the place to ask from next. \
+            An entry of `output` has its `part`. \
+            A `text` entry holds under `text` what the operation wrote on its `stream`, \
+            `stdout` or `stderr`, from the record's line `seq` through its line `through`, \
+            with nothing of its other output between them. \
+            A byte that is no UTF-8 reads as U+FFFD, and a terminal's escape sequences are kept. \
+            With `matching`, the list holds only the chunks of output that hold that text, \
+            each as an entry of its own: a chunk is a line with its line end, a `\\n` or a bare `\\r`, \
+            or 8 KiB of a line that has none. The text is matched as it is written, \
+            but for the case of an ASCII letter: it is no pattern of any other kind. \
+            An output over what a record holds of one is its start and its end: \
+            a `cut` entry says where the record stopped taking the output as it came, \
+            and a `left_out` entry stands where the record left a part out, \
+            with how many `chunks` and `bytes` that was. Both are in the list with `matching` too. \
+            `done` is true once the result has reached the operation's end, \
+            and its `next` is then one past it. \
+            While `done` is false and `cut` is null, the record holds no more of the output now: \
+            the run is in flight, or it did not end, and a later call from `next` returns \
+            what the operation wrote meanwhile. \
+            An operation the record does not hold has an empty `output` to the record's end. \
+            The text is the record's own, as the run wrote it: a secret the run decrypted \
+            reads as `<redacted>` there where a command printed it in its own form, \
+            and this tool redacts nothing more. \
+            So it holds a credential lusid does not manage where a command printed one, \
+            a secret a command printed in another form than its own, as base64, \
+            or half on each of its two outputs, \
+            and a file kept as it is under the secrets directory. \
+            The tool never waits on the run. \
+            The server starts one worker at a time, so a call does wait while another call \
+            of this session has a run or a read going. \
+            A run with no record is a tool error, and so is a text that is no run's name \
+            or no operation's, before any machine is reached, a record another version of \
+            lusid wrote, and a `from` past what the record holds. ",
+            reaching_to_read!(),
+            waiting_on_a_dev_vm!(),
+            a_dev_vm_that_is_not_up!(),
+            "The `output` is at most 24 KiB, and a call reads no more of the record than 96 KiB \
+            of its lines from `from`, whatever they hold: with `matching` too. \
+            So a list ends where it is full or where those lines end. \
+            `cut` is then `returned`, how many entries the list holds, and `lines_left`, \
+            how many lines the record holds from `next` on, of every kind: \
+            ask again from `next`, until `done` is true or `cut` is null. \
+            One chunk that is over 12 KiB as a JSON string is cut to its first 12 KiB, \
+            and its entry's `shortened` is then the chunk's whole length, and else null. ",
+            a_tool_error!()
+        ),
+        annotations(read_only_hint = false),
+        meta = reading()
+    )]
+    async fn operation_output(
+        &self,
+        Parameters(OperationOutputArgs {
+            machine,
+            dev,
+            run,
+            operation,
+            from,
+            matching,
+        }): Parameters<OperationOutputArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        // Both names are read before any machine is reached.
+        let run: RunName = match run.parse() {
+            Ok(run) => run,
+            Err(error) => return Ok(tool_error("operation_output", error)),
+        };
+        let Some(index) = output::operation_named(&operation) else {
+            let error = format!(
+                "{operation:?} is no operation's name: a name is an epoch of operations and \
+                 a place in it, as 0.1"
+            );
+            return Ok(tool_error("operation_output", error));
+        };
+        let config = match self.project().await {
+            Ok(config) => config,
+            Err(error) => return Ok(tool_error("operation_output", error)),
+        };
+        let mut output = output::Output::of(run, index, from, matching.as_deref());
+        if let Err(error) = self.read_part(&config, &machine, dev, &mut output).await {
+            return Ok(match (not_up(&error), error) {
+                (Some(vm), _) => not_up_result(vm, OUTPUT_KEYS),
+                (None, error @ AppError::NoRecord { .. }) => tool_error("operation_output", error),
+                (None, error) => tool_error("operation_output", not_read(&machine, &error)),
+            });
+        }
+        Ok(match output.result() {
+            Ok(result) => {
+                debug_assert!(holds_each(&result, OUTPUT_KEYS));
+                CallToolResult::structured(with_vm(result, dev))
+            }
+            Err(error) => tool_error("operation_output", error),
         })
     }
 

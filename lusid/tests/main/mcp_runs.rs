@@ -1,6 +1,7 @@
-//! The two tools of `lusid mcp` that read what a machine has run:
-//! `runs_list`, the history of its runs, and `run_events`, one run's events
-//! from a cursor. Each test leaves a run's record on the scratch machine
+//! The three tools of `lusid mcp` that read what a machine has run:
+//! `runs_list`, the history of its runs, `run_events`, one run's events
+//! from a cursor, and `operation_output`, what one operation of a run
+//! printed. Each test leaves a run's record on the scratch machine
 //! with the `lusid` binary, then starts the server and reads it with a
 //! client.
 //!
@@ -785,4 +786,242 @@ fn the_events_tool_refuses_a_run_with_no_record_a_text_that_is_no_run_s_name_and
     );
     // No read kept a record of its own.
     assert_eq!(project.records().len(), 1, "{server}");
+}
+
+/// Call the output tool for the operation `operation` of the run `run` of
+/// the project's machine, from the place `from`, for the chunks that hold
+/// `matching` where it is given.
+async fn operation_output(
+    client: &McpClient,
+    run: &str,
+    operation: &str,
+    from: u64,
+    matching: Option<&str>,
+) -> CallToolResult {
+    let arguments = json!({
+        "machine": MACHINE, "run": run, "operation": operation, "from": from, "matching": matching,
+    });
+    call_with(client, "operation_output", arguments).await
+}
+
+/// The one `OperationOutput` entry `run_events` gives of the run `run`,
+/// then every result of the output tool for that entry's operation: asked
+/// from the entry's `seq`, and then from each `next`, until a result is
+/// `done`.
+async fn output_of_the_one_operation_that_printed(
+    client: &McpClient,
+    run: &str,
+    matching: Option<&str>,
+) -> (Value, Vec<Value>) {
+    let (mut from, mut entry) = (0, None);
+    while entry.is_none() {
+        let events = value(&run_events(client, MACHINE, run, from).await).clone();
+        let entries = events["events"].as_array().expect("events is an array");
+        let printed = |entry: &&Value| entry["event"] == "OperationOutput";
+        entry = entries.iter().find(printed).cloned();
+        assert!(entry.is_some() || !events["cut"].is_null(), "{events}");
+        from = events["next"].as_u64().expect("a cursor");
+    }
+    let entry = entry.expect("an operation printed");
+    let operation = entry["operation"].as_str().expect("an operation's name");
+    let mut from = entry["seq"].as_u64().expect("the entry's place");
+    let mut results = Vec::new();
+    loop {
+        let result = operation_output(client, run, operation, from, matching).await;
+        let result = value(&result).clone();
+        let within = result["output"].to_string().len();
+        assert!(within <= MAX_LIST_BYTES, "{within} bytes");
+        let next = result["next"].as_u64().expect("a result has its place");
+        let done = result["done"] == true;
+        assert!(done || next > from, "the place moves on: {result}");
+        assert_eq!(result["cut"].is_null(), done, "{result}");
+        from = next;
+        results.push(result);
+        if done {
+            return (entry, results);
+        }
+    }
+}
+
+/// What `results` hold of the output `stream`, as one text.
+fn text_on(results: &[Value], stream: &str) -> String {
+    let parts = results
+        .iter()
+        .flat_map(|result| result["output"].as_array().expect("output is an array"));
+    parts
+        .filter(|part| part["part"] == "text" && part["stream"] == stream)
+        .map(|part| part["text"].as_str().expect("a text"))
+        .collect()
+}
+
+#[test]
+fn the_output_tool_returns_a_failed_operation_s_stderr_from_the_record_and_a_later_part_of_it_by_its_place()
+ {
+    let project = ScratchProject::new();
+    let install = "echo starting; seq 1 3000 >&2; echo 'E: no such package' >&2; exit 1";
+    project.write_plan(&printing_plan(3000).replace("seq 1 3000", install));
+    let failed = project.lusid(&["--no-tui", "apply", MACHINE, "--yes"]);
+    assert_eq!(failed.code, Some(1), "{failed}");
+    let (run, lines) = only_record(&project);
+
+    let ((entry, results), server) = project.mcp(&["mcp"], async |client| {
+        output_of_the_one_operation_that_printed(client, &run, None).await
+    });
+
+    assert_eq!(server.code, Some(0), "{server}");
+    let numbers: String = (1..=3000).map(|number| format!("{number}\n")).collect();
+    assert_eq!(
+        text_on(&results, "stderr"),
+        format!("{numbers}E: no such package\n")
+    );
+    assert_eq!(text_on(&results, "stdout"), "starting\n");
+    // The record's lines of the output are over one call's window, so the
+    // later parts were each read by the place the result before gave.
+    assert!(results.len() > 2, "{} results", results.len());
+    for pair in results.windows(2) {
+        assert_eq!(pair[1]["output"][0]["seq"], pair[0]["next"]);
+    }
+    // The last result ends one past the operation's end.
+    let last = results.last().expect("a result");
+    let complete = &lines[last["next"].as_u64().expect("a place") as usize - 1];
+    assert_eq!(event_name(complete), "OperationApplyComplete", "{entry}");
+    assert!(
+        complete.to_string().contains("command failed"),
+        "{complete}"
+    );
+}
+
+#[test]
+fn the_output_tool_returns_the_lines_of_an_operation_that_succeeded_that_match_a_pattern_and_none_where_none_matches()
+ {
+    let project = ScratchProject::new();
+    project.write_plan(&printing_plan(3000));
+    let applied = project.lusid(&["--no-tui", "apply", MACHINE, "--yes"]);
+    assert_eq!(applied.code, Some(0), "{applied}");
+    let (run, _) = only_record(&project);
+
+    let (((_, matched), (_, none)), server) = project.mcp(&["mcp"], async |client| {
+        (
+            output_of_the_one_operation_that_printed(client, &run, Some("299")).await,
+            output_of_the_one_operation_that_printed(client, &run, Some("no such line")).await,
+        )
+    });
+
+    assert_eq!(server.code, Some(0), "{server}");
+    let texts: Vec<&str> = matched
+        .iter()
+        .flat_map(|result| result["output"].as_array().expect("output is an array"))
+        .map(|part| part["text"].as_str().expect("a text"))
+        .collect();
+    let holding: Vec<String> = (1..=3000)
+        .map(|number| format!("{number}\n"))
+        .filter(|line| line.contains("299"))
+        .collect();
+    assert_eq!(texts, holding);
+    assert!(texts.contains(&"1299\n") && texts.contains(&"2995\n"));
+    // A read with a pattern goes through the record a window at a time
+    // too, and a result with no match still says where the next starts.
+    assert!(none.len() > 2, "{} results", none.len());
+    for result in &none {
+        assert_eq!(result["output"], json!([]), "{result}");
+    }
+}
+
+/// The output tool returns the record's bytes, so what it holds of a
+/// secret the run decrypted is what the stream wrote in its place. The
+/// server's log holds each result again at debug, and no secret either.
+#[test]
+fn the_output_tool_returns_redacted_and_never_the_bytes_of_a_secret_the_stream_redacted_and_the_server_s_log_under_log_debug_holds_none()
+ {
+    let (project, identity) = secrets_printed();
+    let applied = project.lusid(&[
+        "--identity",
+        &identity,
+        "--no-tui",
+        "apply",
+        MACHINE,
+        "--yes",
+    ]);
+    assert_eq!(applied.code, Some(0), "{applied}");
+    let (run, _) = only_record(&project);
+
+    let ((_, results), server) = project.mcp(&["--log", "debug", "mcp"], async |client| {
+        output_of_the_one_operation_that_printed(client, &run, None).await
+    });
+
+    assert_eq!(server.code, Some(0), "{server}");
+    assert_eq!(
+        text_on(&results, "stdout"),
+        "<redacted><redacted>token=<redacted>;\n"
+    );
+    assert!(server.stderr.contains("DEBUG"), "{server}");
+    for secret in [SHORT_SECRET, CUT_SECRET.0, CUT_SECRET.1, ENDED_SECRET] {
+        assert!(!server.stdout.contains(secret), "{secret:?}: {server}");
+        assert!(!server.stderr.contains(secret), "{secret:?}: {server}");
+    }
+}
+
+/// A record of a stream of another version is refused by its version,
+/// before any line of it is read: one from before the stream redacted
+/// every secret whole among them, which may hold a secret in the clear.
+#[test]
+fn the_output_tool_refuses_a_record_another_version_of_lusid_wrote_a_text_that_is_no_operation_s_name_and_a_place_past_the_record()
+ {
+    let project = ScratchProject::new();
+    project.write_plan(&printing_plan(3));
+    let applied = project.lusid(&["--no-tui", "apply", MACHINE, "--yes"]);
+    assert_eq!(applied.code, Some(0), "{applied}");
+    let (run, lines) = only_record(&project);
+    let past = lines.len() as u64 + 5;
+
+    let ((no_name, no_place, no_operation), server) = project.mcp(&["mcp"], async |client| {
+        (
+            operation_output(client, &run, "0", 0, None).await,
+            operation_output(client, &run, "0.0", past, None).await,
+            operation_output(client, &run, "9.9", 0, None).await,
+        )
+    });
+    // The record as a worker of version 29 opened one.
+    let file = project.only_record_file();
+    let record = fs::read_to_string(&file).expect("read the record");
+    let (version, rest) = record.split_once('\n').expect("a first line");
+    let known = lines[0]["event"]["StreamVersion"]["version"].to_string();
+    let older = version.replace(&format!("\"version\":{known}"), "\"version\":29");
+    assert_ne!(older, version, "{version}");
+    fs::write(&file, format!("{older}\n{rest}")).expect("write the record");
+    let (another_version, again) = project.mcp(&["mcp"], async |client| {
+        operation_output(client, &run, "0.0", 0, None).await
+    });
+
+    assert_eq!(server.code, Some(0), "{server}");
+    assert_eq!(again.code, Some(0), "{again}");
+    let refusal = |result: &CallToolResult| {
+        assert_eq!(result.is_error, Some(true), "{result:?}");
+        assert_eq!(result.structured_content, None, "{result:?}");
+        text(result).to_owned()
+    };
+    assert_eq!(
+        refusal(&no_name),
+        "\"0\" is no operation's name: a name is an epoch of operations and a place in it, as 0.1"
+    );
+    assert_eq!(
+        refusal(&no_place),
+        format!(
+            "the record of the run {run} holds no line {}, so {past} is no cursor of it: \
+             ask from 0, or from the `next` of a result",
+            past - 1
+        )
+    );
+    // An operation the record does not hold printed nothing it holds.
+    assert_eq!(
+        value(&no_operation),
+        &json!({ "output": [], "cut": null, "next": lines.len(), "done": false })
+    );
+    let another_version = refusal(&another_version);
+    assert!(
+        another_version.contains(&format!(
+            "the worker's stream is version 29, and this lusid reads version {known}"
+        )),
+        "{another_version}"
+    );
 }

@@ -625,12 +625,12 @@ mod tests {
     use lusid_ssh::SshKeypair;
 
     use super::super::{
-        ApplyArgs, CancelArgs, MachineArgs, NoRun, PreviewArgs, RehearseArgs, RunEventsArgs,
-        RunsListArgs, apply,
+        ApplyArgs, CancelArgs, MachineArgs, NoRun, OperationOutputArgs, PreviewArgs, RehearseArgs,
+        RunEventsArgs, RunsListArgs, apply,
     };
     use super::*;
     use crate::reach::stand_in::{StandIn, Steps};
-    use crate::test_stream::{clean_stream, preview_stream, version_line};
+    use crate::test_stream::{clean_stream, preview_stream, succeeded_line, version_line};
     use crate::tests::STAND_IN_BUDGET;
     use crate::worker::WorkerEnd;
 
@@ -927,6 +927,7 @@ setup: (params, system) =>
             "dev_run_cancel",
             "runs_list",
             "run_events",
+            "operation_output",
         ];
 
         for name in reach_a_dev_vm {
@@ -1269,6 +1270,33 @@ setup: (params, system) =>
         let line = started(&steps).expect("a worker was started");
         assert!(line.contains(&format!(" --show-run {RUN}")), "{line}");
 
+        // `operation_output`: what an operation of a run in the VM printed.
+        let printed = format!(
+            "{}\n\
+             {{\"seq\":1,\"at\":\"2026-12-06T02:36:43Z\",\"event\":{{\"OperationApplyStderr\":{{\"index\":[0,0],\"stderr\":\"RTogbm8K\"}}}}}}\n\
+             {{\"seq\":2,\"at\":\"2026-12-06T02:36:43Z\",\"event\":{{\"OperationApplyComplete\":{{\"index\":[0,0],\"error\":null}}}}}}\n\
+             {}\n",
+            version_line(STREAM_VERSION),
+            succeeded_line(3)
+        );
+        let steps = rehearsed.next_session(&printed);
+        let call = OperationOutputArgs {
+            machine: machine(),
+            dev: true,
+            run: RUN.to_owned(),
+            operation: "0.0".to_owned(),
+            from: 0,
+            matching: None,
+        };
+        let result = answer(server.operation_output(Parameters(call))).await;
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        let result = result.structured_content.expect("a result");
+        assert_eq!(result["vm"], "up");
+        assert_eq!(result["output"][0]["text"], "E: no\n");
+        assert_eq!(result["done"], true);
+        let line = started(&steps).expect("a worker was started");
+        assert!(line.contains(&format!(" --show-run {RUN}")), "{line}");
+
         // `dev_run_cancel`: the cancel is written in the VM, and the read
         // of the VM's listing after it finds no such run there.
         let cancel = rehearsed.next_session("");
@@ -1286,7 +1314,7 @@ setup: (params, system) =>
         let line = started(&cancel).expect("a worker was started");
         assert!(line.contains(&format!(" --cancel-run {RUN}")), "{line}");
         assert!(started(&listing).is_some(), "{:?}", listing.taken());
-        assert_eq!(boots(), 6, "each call's worker waited on a boot of its own");
+        assert_eq!(boots(), 7, "each call's worker waited on a boot of its own");
 
         // `change_set_apply`: the ask waits on the VM and keeps it, and
         // the yes starts the run in that VM, with no boot more.
@@ -1295,7 +1323,7 @@ setup: (params, system) =>
         let (revision, capabilities) = asked_client();
         let asked = server.ask(&call, Some(&revision), Some(&capabilities));
         let asked = asked.await.expect("a person is asked");
-        assert_eq!(boots(), 7);
+        assert_eq!(boots(), 8);
         assert_eq!(steps.taken(), [""; 0], "an ask starts nothing");
         let state = asked.request_state.expect("the ask's state");
         let yes = json!({ "action": "accept", "content": { "apply": true } });
@@ -1305,7 +1333,7 @@ setup: (params, system) =>
         let result = answered.await.expect("the apply started");
         let result = result.structured_content.expect("a result");
         assert_eq!(result["run"], RUN);
-        assert_eq!(boots(), 7, "the VM the ask waited on is the run's");
+        assert_eq!(boots(), 8, "the VM the ask waited on is the run's");
         let line = started(&steps).expect("a worker was started");
         assert!(line.contains(" --change-set "), "{line}");
     }

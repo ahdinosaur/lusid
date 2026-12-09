@@ -155,6 +155,7 @@ fn the_tools_list_keeps_the_reading_tools_apart_from_the_writing_ones_by_a_mark_
         reading,
         [
             "machines_list",
+            "operation_output",
             "plan_preview",
             "plan_tree",
             "resource_types",

@@ -244,6 +244,7 @@ fn a_client_lists_the_tools_and_each_that_returns_a_list_says_what_the_list_is_b
             "change_set_apply",
             "dev_run_cancel",
             "machines_list",
+            "operation_output",
             "plan_preview",
             "plan_rehearse",
             "plan_tree",
@@ -307,7 +308,7 @@ fn a_client_that_opens_with_initialize_is_served_too() {
     );
 
     assert_eq!(run.code, Some(0), "{run}");
-    assert_eq!(tools.len(), 10, "{run}");
+    assert_eq!(tools.len(), 11, "{run}");
     assert_eq!(value(&result)["machines"][0]["id"], "scratch", "{run}");
 }
 
@@ -821,9 +822,9 @@ fn each_tool_that_reaches_a_machine_says_what_that_does_each_way() {
              the command the plan gives it as `is_installed`.",
         ),
     ];
-    // The two tools that read a machine's records start no run, and each
+    // The three tools that read a machine's records start no run, and each
     // says what its read stages: the worker, and nothing else.
-    for name in ["runs_list", "run_events"] {
+    for name in ["runs_list", "run_events", "operation_output"] {
         let tool = tools
             .iter()
             .find(|tool| tool.name == name)
@@ -915,7 +916,7 @@ fn each_tool_that_reaches_a_machine_takes_the_machine_and_dev_and_refuses_via() 
     // must be handed of that.
     // Then what it says it takes, where it is handed `via`.
     let two = "`machine` or `dev`";
-    let reaching: [(&'static str, &[&str], Value, &str); 4] = [
+    let reaching: [(&'static str, &[&str], Value, &str); 5] = [
         ("plan_tree", &[], json!({}), two),
         (
             "plan_preview",
@@ -934,6 +935,12 @@ fn each_tool_that_reaches_a_machine_takes_the_machine_and_dev_and_refuses_via() 
             &["from", "run"],
             json!({ "run": NO_SUCH_RUN }),
             "one of `machine`, `dev`, `run`, `from`",
+        ),
+        (
+            "operation_output",
+            &["from", "matching", "operation", "run"],
+            json!({ "run": NO_SUCH_RUN, "operation": "0.0" }),
+            "one of `machine`, `dev`, `run`, `operation`, `from`, `matching`",
         ),
     ];
     let with = |own: &Value, more: Value| {
@@ -989,11 +996,21 @@ fn each_tool_that_reaches_a_machine_takes_the_machine_and_dev_and_refuses_via() 
             .map(String::as_str)
             .collect();
         required.insert(0, "machine");
-        assert_eq!(schema["required"], json!(required), "{name}: {schema}");
+        // In any order: the schema lists them as the tool's arguments are
+        // declared.
+        required.sort_unstable();
+        let mut schema_requires: Vec<&str> = schema["required"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{name}: {schema}"))
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        schema_requires.sort_unstable();
+        assert_eq!(schema_requires, required, "{name}: {schema}");
         assert_eq!(schema["additionalProperties"], false, "{name}: {schema}");
     }
     for (tool, expected, dev_false, dev_true, via) in calls {
-        if tool == "run_events" {
+        if matches!(tool, "run_events" | "operation_output") {
             // The machine was reached, and keeps no record of the run.
             assert!(
                 text(&dev_false).ends_with(&format!("keeps no record of the run {NO_SUCH_RUN}")),
@@ -1032,17 +1049,28 @@ fn dev_takes_the_way_of_the_dev_vm_in_place_of_the_machine() {
     // Neither variable says where lusid's data directory is.
     let (calls, run) = project.mcp_without(&["HOME", "XDG_DATA_HOME"], &["mcp"], async |client| {
         let mut calls = Vec::new();
-        for tool in ["plan_tree", "plan_preview", "runs_list", "run_events"] {
-            let dev = json!({ "machine": MACHINE, "dev": true, "run": NO_SUCH_RUN });
-            let here = json!({ "machine": MACHINE, "run": NO_SUCH_RUN });
-            let without_a_run = |mut arguments: Value| {
-                if tool != "run_events" {
-                    arguments.as_object_mut().expect("an object").remove("run");
-                }
+        let reaching = [
+            "plan_tree",
+            "plan_preview",
+            "runs_list",
+            "run_events",
+            "operation_output",
+        ];
+        for tool in reaching {
+            let own = match tool {
+                "run_events" => json!({ "run": NO_SUCH_RUN }),
+                "operation_output" => json!({ "run": NO_SUCH_RUN, "operation": "0.0" }),
+                _ => json!({}),
+            };
+            let with_its_own = |mut arguments: Value| {
+                let own = own.as_object().expect("an object").clone();
+                arguments.as_object_mut().expect("an object").extend(own);
                 arguments
             };
-            let dev = call_with(client, tool, without_a_run(dev)).await;
-            let here = call_with(client, tool, without_a_run(here)).await;
+            let dev = json!({ "machine": MACHINE, "dev": true });
+            let here = json!({ "machine": MACHINE });
+            let dev = call_with(client, tool, with_its_own(dev)).await;
+            let here = call_with(client, tool, with_its_own(here)).await;
             calls.push((tool, dev, here));
         }
         calls

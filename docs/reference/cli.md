@@ -897,6 +897,7 @@ The protocol's `readOnlyHint` does not tell the kinds apart. It is a hint, and i
 | `plan_preview` | The same two, and `select`, the names of a part of the plan, none for the whole plan. | The change set of the machine's plan, or of that part, with nothing applied: for each atom whether it would change, each handler that would fire, and the digest. |
 | `runs_list` | `machine` and `dev`, as above. `before`, a cursor: a run's name, not given for the list from the newest run. | The runs the machine keeps a record of that began before the cursor's run, newest first, each with how it ended, and the cursor to ask for the rest with. |
 | `run_events` | `machine` and `dev`, as above. `run`, a run's name. `from`, a cursor, `0` where it is not given. | The run's events from the cursor on, the cursor to ask from next, and how the run ended. |
+| `operation_output` | `machine` and `dev`, as above. `run`, a run's name. `operation`, an operation's name, as `0.1`. `from`, a place in the record, `0` where it is not given. `matching`, a text, not given for every chunk. | What the operation printed, as the run's record holds it, from that place on, and the place to ask from next. See [`operation_output`](#operation_output). |
 | `resource_types` | None. | The resource types a plan can declare, each with the params it takes. |
 | `change_set_apply` | `machine` and `dev`, as above. `change_set`, the `digest` a `plan_preview` of this session returned for the machine. | The name of the run that started, once a person has said yes. See [`change_set_apply`](#change_set_apply). |
 | `plan_rehearse` | `machine`, a machine's id, and `select`, as `plan_preview` takes it. No `dev`: it runs in the machine's dev VM and nowhere else. | The name of the run that started in the dev VM, with nobody asked, or that the VM is not up yet. See [`plan_rehearse`](#plan_rehearse). |
@@ -1243,7 +1244,7 @@ It sets `readOnlyHint` to `false` and leaves `destructiveHint` unset, as `plan_t
   - A count's key ends in `_total`, or says what it counts of them, as `atoms_changed`.
   - An operation is named under `operation` as the [plain log](#output) names it, `0.1`: its epoch of operations, then its place in it.
   - `shortened` says which text of the entry was cut: see [A bounded result](#a-bounded-result).
-- **No result holds what an operation printed.** A record holds an operation's output with the run's secrets redacted, and that redaction is not whole: [the secrets guide](../guides/secrets.md#where-plaintext-lives) says what it misses, as a secret printed encoded. A credential lusid does not manage is never redacted. So the tool returns none of the output. An `OperationOutput` entry stands for each chunk an operation printed from its `seq` through its `through`, and counts them: how many `chunks` and how many `bytes` on `stdout`, and on `stderr`. A result that opens in the middle of an operation's output counts from its cursor, and one that ends there counts as far as its last line: an output longer than a call's window is an entry in each of several results, and each of its chunks is counted in one. `runs <machine> <run>` shows a person the output.
+- **No result of `run_events` holds what an operation printed.** [`operation_output`](#operation_output) returns it, for one operation. An `OperationOutput` entry stands for each chunk an operation printed from its `seq` through its `through`, and counts them: how many `chunks` and how many `bytes` on `stdout`, and on `stderr`. A result that opens in the middle of an operation's output counts from its cursor, and one that ends there counts as far as its last line: an output longer than a call's window is an entry in each of several results, and each of its chunks is counted in one. The entry's `operation` and its `seq` are what `operation_output` takes to return that output from there.
   - The entry stands for the stream's two words of [what it left out of an output](#the-record-of-a-run) too, `OperationApplyOutputCut` and `OperationApplyOutputLeftOut`, which have no entry of their own. `cut` is `true` where the stream said, among the entry's lines, that it takes no more of that output until the operation ends. `left_out` is `null`, or how many `chunks` and `bytes` the stream said it left out. The `chunks` and `bytes` beside them count what the record holds.
 - **What a result may still hold of a secret** is what the rest of the stream holds: a file's diff, a command's text and an error's message. A message can hold what a command lusid itself ran wrote on its stderr, and the worker redacts it as it redacts an operation's output, before it is on the stream. So a message holds what that redaction misses, which [the secrets guide](../guides/secrets.md#where-plaintext-lives) lists. A record that an older lusid wrote is of an older version of the stream, and is refused by it. A file whose contents are a secret is shown by its length alone, as in `plan_preview`, so no result holds anything a guess at the secret can be checked against.
 
@@ -1254,9 +1255,9 @@ The tool reads a part of the record that [`runs <machine> <run> --json --from`](
 - a record another version of lusid wrote;
 - a `from` past what the record holds, which no result gave as its `next`.
 
-Any other read that fails, of either tool, is a tool error that opens with what was being read, as `the records of machine "web" were not read:`, then the failure: a machine that cannot be reached, or a worker that exited with its reason on its own stderr, which is in the server's log.
+Any other read that fails, of any of the three tools that read the records, is a tool error that opens with what was being read, as `the records of machine "web" were not read:`, then the failure: a machine that cannot be reached, or a worker that exited with its reason on its own stderr, which is in the server's log.
 
-Both tools reach the machine as its entry says, as [`runs <machine>`](#runs-machine) does, and `dev` reads the records of its dev VM. Each starts the worker there to read the records, and starts no run: nothing is probed, no plan is read, the read keeps no record of its own and takes nothing from a run in flight. What reaching the machine stages there is the worker, and nothing else: no plan and no secrets. Each tool's description says so, by the way in:
+The three tools that read the records, `runs_list`, `run_events` and `operation_output`, reach the machine as its entry says, as [`runs <machine>`](#runs-machine) does, and `dev` reads the records of its dev VM. Each starts the worker there to read the records, and starts no run: nothing is probed, no plan is read, the read keeps no record of its own and takes nothing from a run in flight. What reaching the machine stages there is the worker, and nothing else: no plan and no secrets. Each tool's description says so, by the way in:
 
 | Way in | What it does |
 | --- | --- |
@@ -1318,9 +1319,39 @@ The whole catalog is under the list's bound today. The tool takes no argument, s
 
 It sets `readOnlyHint`, as `machines_list` does.
 
+### `operation_output`
+
+`operation_output` returns what one operation of a run printed, on its stdout and on its stderr, as the run's record holds it. It reads any operation, one that failed or one that succeeded, of a run that is over or in flight, on any machine. An agent reads why a step failed here: `run_events` says that it failed, and with what exit status.
+
+It takes the `operation` as an `OperationOutput` entry of `run_events` names it, and reads from `from`, a sequence number of the record. Start from that entry's `seq`. A read from `0` is right too, and passes over every line of the record before the output. Here the end of a failed command's output, asked from `41`:
+
+```json
+{
+  "output": [
+    { "part": "text", "seq": 41, "through": 42, "stream": "stdout", "text": "Reading package lists...\nBuilding dependency tree...\n", "shortened": null },
+    { "part": "text", "seq": 43, "through": 43, "stream": "stderr", "text": "E: Unable to locate package ngnix\n", "shortened": null }
+  ],
+  "cut": null,
+  "next": 45,
+  "done": true
+}
+```
+
+- **`output`** holds the two outputs as one list, in the order the record holds them. A `text` entry is what the operation wrote on its `stream`, `stdout` or `stderr`, from the record's line `seq` through its line `through`, with nothing of its other output between them. A byte that is no UTF-8 reads as U+FFFD, and a terminal's escape sequences are kept.
+- **`matching`** is a text, and with it the list holds only the chunks of output that hold that text, each as an entry of its own. A chunk is a line with its line end, a `\n` or a bare `\r`, or 8 KiB of a line that has none. The text is matched as it is written, but for the case of an ASCII letter: `error` finds `Error`. It is no pattern of any other kind. A result with no match is an empty list, and still says where the next starts.
+- **A record holds [a bounded part of an output](#the-record-of-a-run)**, its start and its end. A `cut` entry says where the record stopped taking that output as it came, and a `left_out` entry stands where the record left a part out, with how many `chunks` and `bytes` that was. Both are in the list under `matching` too, so a search says what it could not read.
+- **`next`** is the place to ask from next, and **`done`** is `true` once the result has reached the operation's end: `next` is then one past it. `cut` is as [`run_events` has it](#a-bounded-result): `null`, or how many entries the list holds and how many lines the record holds from `next` on. Ask again from `next` until `done` is `true` or `cut` is `null`. Where `done` is `false` and `cut` is `null`, the record holds no more of the output now: the run is in flight, or it did not end.
+- **An operation the record does not hold** has an empty `output` to the record's end, and no tool error: a read from a place cannot tell it from an operation that has not started yet.
+
+**What it returns is the record's own text, and the tool redacts nothing more.** The worker replaces each secret its run decrypted with `<redacted>` before the output is on the stream, wherever a command printed the secret in its own form, so a result holds `<redacted>` there too. [The secrets guide](../guides/secrets.md#where-plaintext-lives) says what that redaction does not replace: a credential lusid does not manage, a secret printed in another form than its own, as base64, or half on each output, and a file kept as it is under the secrets directory. A command that prints one of those puts it in the record, and so in a result of this tool, and in the context of the agent that called it. Keeping it out of what a command prints is the plan author's.
+
+A record another version of lusid wrote is refused by its version, as `run_events` refuses it, before any of its output is read. So the tool returns nothing of a record from before the stream replaced every secret whole.
+
+The tool refuses what `run_events` refuses, each as a tool error, and an `operation` that is no operation's name, before any machine is reached. It reaches the machine as `run_events` does, starts no run, and never waits on one.
+
 ### A call that reaches a dev VM
 
-Five tools take `dev`: `plan_tree`, `plan_preview`, `runs_list`, `run_events` and `change_set_apply`. A call of one with `dev` set to `true` reaches the machine's dev VM, and so does every call of `plan_rehearse` and of `dev_run_cancel`. A VM that is not running is booted first, and one that does not exist yet is made, from a cloud image lusid downloads. That can take minutes, and one client limits a call to 240 seconds. So the boot is the server's, and no call's:
+Six tools take `dev`: `plan_tree`, `plan_preview`, `runs_list`, `run_events`, `operation_output` and `change_set_apply`. A call of one with `dev` set to `true` reaches the machine's dev VM, and so does every call of `plan_rehearse` and of `dev_run_cancel`. A VM that is not running is booted first, and one that does not exist yet is made, from a cloud image lusid downloads. That can take minutes, and one client limits a call to 240 seconds. So the boot is the server's, and no call's:
 
 - A call waits up to 180 seconds for the VM to be ready: booted, reached over SSH, and past the first-boot check of its image. It starts nothing meanwhile, and waits its turn to start a worker only once its VM is up.
 - Where the VM is ready by then, the call goes on in it. The result of a reading tool and of `plan_rehearse` then holds `vm` as `up`.
@@ -1402,7 +1433,7 @@ A client that is handed the form and never answers gets no run either.
 ```
 
 - The tool does not wait for the run. The run is its worker's own, and goes on when the call, the session and the server have gone: see [A run goes on without lusid](#a-run-goes-on-without-lusid). A server that ends at its client's going prints that section's line for the run, and exits `0`.
-- Read the run with `run_events`, from `0` until its `ended` is set and its `cut` is `null`. A result holds none of what an operation printed.
+- Read the run with `run_events`, from `0` until its `ended` is set and its `cut` is `null`. A result holds none of what an operation printed, and `operation_output` returns that.
 - Nobody watches the run. It stops before any change the change set does not hold, as `failed` with the kind `not-as-approved`, and `ended` lists each difference. An atom the preview called `Unknown` that turns out to change ends it as `needs-approval`. After either, preview again and apply that change set.
 - One apply runs on a machine at a time. A second is a tool error that names the run in flight.
 
@@ -1556,6 +1587,12 @@ A row of `runs_list` whose `selection` is over 4 KiB holds no name of it: a name
   - `{ "returned": 15, "lines_left": 8986 }`: the list holds 15 entries, and the record holds 8,986 lines from `next` on, which is where to ask for the rest. A run in flight writes more.
 - No entry keeps the cursor from moving on. An entry over 8 KiB, 8,192 bytes, by itself is returned as a `TooLong` entry, which holds the event's name and the length its entry would have.
 - The `differences` and the `owed` of `ended` are at most 8 KiB together, the differences first. Each is cut at a whole item, and `differences_cut` or `owed_cut` then holds `returned` and `total`, as the `cut` of every other tool does, and is `null` for all of them. [`runs <machine> <run> --json`](#runs-machine) holds every one.
+
+`operation_output` is read from a place in the record, as `run_events` is from its cursor:
+
+- The `output` is at most 24 KiB.
+- A call reads no more of the record than the same window of 96 KiB of its lines, whatever they hold, with `matching` too. A line of the record is longer than the text it holds, so a result of short lines ends where the window does, with room left in its list. `cut` is as for `run_events`, and its `lines_left` counts the record's lines of every kind.
+- No chunk keeps the place from moving on. One chunk that is over 12 KiB, 12,288 bytes, as the JSON string it makes, is cut to its first 12 KiB, and its entry's `shortened` is then the chunk's whole length. It is `null` for every other entry. A chunk of plain text is under that bound: one over it is mostly bytes JSON escapes, bytes that are no UTF-8, or a short secret the stream replaced.
 
 A tool error is one text, and it is at most 4 KiB, 4,096 bytes, counted as the JSON string it makes. A longer one holds its first and its last part, the last being at most 1 KiB, with a line of its own between them that says what was left out there:
 

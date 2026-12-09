@@ -5,10 +5,9 @@
 //! A record holds its run's stream, and a tool returns only what is worth
 //! an agent's reading of it:
 //!
-//! - **None of what an operation printed.** The stream's redaction of an
-//!   operation's output is not whole, and a credential lusid does not
-//!   manage is never redacted. So an entry counts the chunks and the bytes
-//!   an operation printed, and holds no byte of them.
+//! - **None of what an operation printed.** An entry counts the chunks and
+//!   the bytes an operation printed, and holds no byte of them: the output
+//!   tool returns them, for the operation an entry names ([`super::output`]).
 //! - **No tree.** A tree is larger than the list's bound, so an entry
 //!   counts what it holds.
 //! - **An epoch counted from 1**, as the plain log's line for the final
@@ -647,7 +646,7 @@ fn said_of_output(event: &AppUpdate) -> Option<((usize, usize), OutputStream, Sa
 }
 
 /// The name of the operation at `index`, as the plain log gives it.
-fn operation_name((epoch, place): (usize, usize)) -> String {
+pub(super) fn operation_name((epoch, place): (usize, usize)) -> String {
     format!("{epoch}.{place}")
 }
 
@@ -960,27 +959,6 @@ impl Events {
         }
     }
 
-    /// The run whose record the fold reads.
-    pub(super) fn run(&self) -> &RunName {
-        &self.run
-    }
-
-    /// The part of the record to write the fold: the point its window
-    /// starts at, which is the cursor, and the bound on the window's
-    /// lines. The version, line 0, is ahead of every part.
-    pub(super) fn part(&self) -> (u64, u64) {
-        (self.from, self.within)
-    }
-
-    /// Take the next bytes of the part, and fold each line they end.
-    fn take(&mut self, bytes: &[u8]) {
-        self.pending.extend_from_slice(bytes);
-        while let Some(newline) = self.pending.iter().position(|byte| *byte == b'\n') {
-            let line: Vec<u8> = self.pending.drain(..=newline).collect();
-            self.fold_line(&line);
-        }
-    }
-
     fn fold_line(&mut self, line: &[u8]) {
         if line.iter().all(u8::is_ascii_whitespace) {
             return;
@@ -1130,13 +1108,13 @@ impl Events {
 /// can hold, so it counts the lines that are left, and not their entries:
 /// an operation's output is many lines and one entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-struct More {
+pub(super) struct More {
     /// How many entries the list holds.
-    returned: usize,
+    pub(super) returned: usize,
 
     /// How many lines the record holds from `next` on, as the read found
     /// it. A run in flight writes more.
-    lines_left: u64,
+    pub(super) lines_left: u64,
 }
 
 /// How many bytes of JSON `entry` takes, once an entry that is over
@@ -1162,20 +1140,63 @@ fn stub_where_too_long(entry: &mut Entry) -> Result<usize, serde_json::Error> {
     Ok(serde_json::to_string(entry)?.len())
 }
 
-/// The fold is the tool's own, inside `lusid`: it has no reader that goes.
-impl PassedTo for Events {
+impl PartFold for Events {
+    fn run(&self) -> &RunName {
+        &self.run
+    }
+
+    fn part(&self) -> (u64, u64) {
+        (self.from, self.within)
+    }
+
+    fn take(&mut self, bytes: &[u8]) {
+        self.pending.extend_from_slice(bytes);
+        while let Some(line) = next_line(&mut self.pending) {
+            self.fold_line(&line);
+        }
+    }
+}
+
+/// A fold of a part of one run's record, as the worker's reading mode
+/// writes one within a bound ([`lusid_apply::Read::Show`], `within`):
+/// what a tool keeps of the part's lines as they arrive.
+pub(super) trait PartFold: Send {
+    /// The run whose record the fold reads.
+    fn run(&self) -> &RunName;
+
+    /// The part of the record to write the fold: the point its window
+    /// starts at, which is the cursor, and the bound on the window's
+    /// lines. The version, line 0, is ahead of every part.
+    fn part(&self) -> (u64, u64);
+
+    /// Take the next bytes of the part, and fold each line they end.
+    fn take(&mut self, bytes: &[u8]);
+}
+
+/// The first line of `pending` with its newline, taken off it, where
+/// `pending` holds a line's end.
+pub(super) fn next_line(pending: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let newline = pending.iter().position(|byte| *byte == b'\n')?;
+    Some(pending.drain(..=newline).collect())
+}
+
+/// What a part of a record is written to: each write goes to `Fold`. The
+/// fold is the tool's own, inside `lusid`, so it has no reader that goes.
+pub(super) struct Written<'fold, Fold>(pub(super) &'fold mut Fold);
+
+impl<Fold: PartFold> PassedTo for Written<'_, Fold> {
     fn reader_gone(&self) -> Gone {
         Gone::never()
     }
 }
 
-impl AsyncWrite for Events {
+impl<Fold: PartFold> AsyncWrite for Written<'_, Fold> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         _: &mut Context<'_>,
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
-        self.take(bytes);
+        self.0.take(bytes);
         Poll::Ready(Ok(bytes.len()))
     }
 

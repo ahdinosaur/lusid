@@ -70,6 +70,7 @@ lusid apply web --root /mnt/image --yes
 2. **Rehearse.** Call `plan_rehearse` with `machine`. It returns `run`, the name of the run it started.
    - **`run` is null**: no run started. Call again, until `run` is a name. A boot that failed is a tool error: tell the operator, and stop. A tool error that says to call again is none: call again.
    - Read the run with `run_events`, with `dev` set to true, from `0` and then from each `next`, until `ended` is set and `cut` is null.
+   - An operation failed: read what it printed with `operation_output`, with `dev` set to true, and with the `operation` and the `seq` of its `OperationOutput` entry as `operation` and `from`. Give it `matching`, a text, for the lines that hold that text alone.
    - `vm` says how the VM stands: `booting`, or `waiting` where another VM's boot has the turn. Any call with `dev` set to true waits on the VM so, for up to 180 seconds. A reading tool then returns `vm` with null under each other key: call again until `vm` is `up`.
 3. **Preview.** Call `plan_preview` with `machine`. It returns the change set and its `digest`.
 4. **The operator approves.** Tell them each change, and wait for their yes.

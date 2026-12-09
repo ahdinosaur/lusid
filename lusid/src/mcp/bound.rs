@@ -56,9 +56,24 @@ pub const MAX_TEXT_BYTES: usize = 4 * 1024;
 /// `docs/reference/cli.md`, "A bounded result".
 pub const MAX_ITEM_BYTES: usize = MAX_LIST_BYTES / 3;
 
-/// The most bytes of a run's record that one call of the events tool has
-/// the worker write as the window it makes entries of: the bound of a part
-/// (`lusid_apply::Read::Show`, `within`). A part holds one line more where
+/// The most bytes of JSON the output tool returns of one chunk of an
+/// operation's output, which is a line, or 8 KiB of one with no line end.
+///
+/// Half of [`MAX_LIST_BYTES`], so a list always has room for one chunk,
+/// and a cursor always moves on. A chunk of plain text is under it. One
+/// that is cut is mostly bytes JSON escapes, which take up to six bytes
+/// each there, bytes that are no UTF-8, which are three bytes each as
+/// U+FFFD, or a short secret the stream replaced, whose placeholder is
+/// longer than it.
+///
+/// The output tool's description states the number, and so does
+/// `docs/reference/cli.md`, "A bounded result".
+pub const MAX_CHUNK_BYTES: usize = MAX_LIST_BYTES / 2;
+
+/// The most bytes of a run's record that one call of the events tool, or
+/// of the output tool, has the worker write as the window it makes entries
+/// of: the bound of a part (`lusid_apply::Read::Show`, `within`). A part
+/// holds one line more where
 /// the window's first line is longer, the version, each line that says how
 /// the run ended and the record's last line.
 ///
