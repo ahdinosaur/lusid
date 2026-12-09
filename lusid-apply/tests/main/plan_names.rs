@@ -219,6 +219,7 @@ fn a_relative_host_path_among_a_machine_s_params_that_leads_outside_the_project_
     fs::write(root.join("plans/web.lusid"), SOURCING_FROM_A_PARAM).expect("write the plan file");
     let options = lusid_apply::CheckOptions {
         root_path: root,
+        project: lusid_apply::Project::Stays,
         plan_id: lusid_plan::PlanId::Path("plans/web.lusid".into()),
         params_json: Some(params.to_owned()),
         secrets_dir: None,

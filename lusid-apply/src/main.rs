@@ -117,8 +117,8 @@ use tracing::{debug, error, warn};
 use tracing_subscriber::{EnvFilter, fmt};
 
 use lusid_apply::{
-    ApplyOptions, Approval, Hold, Holder, Mode, Read, ReadError, RunNotSucceeded, SetName, Staged,
-    apply, keep_until_let_go, never_wait_on, own_session, plan_in_project, read_records,
+    ApplyOptions, Approval, Hold, Holder, Mode, Project, Read, ReadError, RunNotSucceeded, SetName,
+    Staged, apply, keep_until_let_go, never_wait_on, own_session, plan_in_project, read_records,
     starts_what_keeps_a_set,
 };
 use lusid_apply_stdio::RunName;
@@ -661,7 +661,15 @@ async fn start(cli: Cli, paths: Result<Paths, PathsError>) {
         }
         None => None,
     };
-    let code = run(cli, paths).await;
+    // A run was staged a copy of the project exactly where its root lies
+    // in the directory it took. A run told of nothing staged, and one
+    // whose root is a mount outside that directory, read a project that
+    // stays.
+    let project = match (&staged, &cli.root_path) {
+        (Some(staged), Some(root)) => staged.project_at(root),
+        _ => Project::Stays,
+    };
+    let code = run(cli, paths, project).await;
     if let Some(staged) = staged {
         staged.give_back();
     }
@@ -710,7 +718,7 @@ fn hold_staged(user: &str, name: &str) -> i32 {
 /// Run the plan as `cli` says, to the run's end, and return the code the
 /// worker exits with. A command line the worker cannot use returns `2`,
 /// with no stream.
-async fn run(cli: Cli, paths: Result<Paths, PathsError>) -> i32 {
+async fn run(cli: Cli, paths: Result<Paths, PathsError>, project: Project) -> i32 {
     // Before the plan is read: every `sudo` of the run is named this
     // binary as its helper.
     if let Err(err) = lusid_apply::askpass::name_helper() {
@@ -781,6 +789,7 @@ async fn run(cli: Cli, paths: Result<Paths, PathsError>) -> i32 {
         hold,
         paths,
         root_path,
+        project,
         plan_id,
         params_json: cli.params_json,
         identity_path: cli.identity_path,

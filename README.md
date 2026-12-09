@@ -91,7 +91,7 @@ lusid --config ./lusid.toml apply my-server
 
 **This machine** - an entry with no `remote` is the machine lusid runs on. lusid refuses it where its `hostname` is not this machine's hostname.
 
-**Dev VM** - with `--dev`, boot a local QEMU VM matching the machine's spec (OS, arch) and apply inside it. Great for iterating on a plan without touching your real machine. The VM of a machine lusid runs on, an entry with no `remote`, mounts the project read-only at the path it has here, so a `linked` dotfile holds there as on the machine. The VM of a machine reached over SSH is handed a copy, as the server is:
+**Dev VM** - with `--dev`, boot a local QEMU VM matching the machine's spec (OS, arch) and apply inside it. Great for iterating on a plan without touching your real machine. The VM of a machine lusid runs on, an entry with no `remote`, mounts the project read-only at the path it has here, so a `linked` dotfile holds there as on the machine. The VM of a machine reached over SSH is handed a copy, as the server is, and a run there refuses a `linked` item as a run on the server does:
 
 ```sh
 lusid --config ./lusid.toml apply my-server --dev

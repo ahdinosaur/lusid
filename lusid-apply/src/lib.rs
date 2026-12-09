@@ -103,7 +103,7 @@ pub use crate::set::{
     Entry, Keeper, Kept, KeptAsRoot, Others, SET_VERSION, SETS_DIR, Set, SetError, SetName,
     SetNameError, Sets, keep_until_let_go, starts_what_keeps_a_set,
 };
-pub use crate::staged::{Holder, Staged, StagedError, held_line, staged_for};
+pub use crate::staged::{Holder, Project, Staged, StagedError, held_line, staged_for};
 
 mod answers;
 mod approval;
@@ -159,6 +159,13 @@ pub struct ApplyOptions {
     /// offline does.
     pub paths: Result<Paths, PathsError>,
     pub root_path: PathBuf,
+    /// Whether the project at `root_path` stays once the run has ended,
+    /// or is a copy staged for this run alone. The binary reads it off
+    /// what was staged for the run ([`Staged::project_at`]). A run of
+    /// any mode over such a copy ends at a `linked` item once the plan is
+    /// read, before any probe
+    /// ([`HostPathValidationError::LinkedFromAStagedCopy`]).
+    pub project: Project,
     pub plan_id: PlanId,
     pub params_json: Option<String>,
     pub identity_path: Option<PathBuf>,
@@ -1578,6 +1585,7 @@ async fn run(
     let ApplyOptions {
         paths: _,
         root_path,
+        project,
         plan_id,
         params_json,
         identity_path,
@@ -1676,6 +1684,7 @@ async fn run(
         requires,
         atom_epochs,
         sources: _,
+        linked,
         forget,
     } = read_plan(
         PlanSource {
@@ -1689,6 +1698,9 @@ async fn run(
         emit,
     )
     .await?;
+    // Before any probe, and for a parse too: a link into a project this
+    // run removes as it ends would lead to nothing.
+    holds_in(project, linked)?;
     let epochs_count = atom_epochs.len();
     let atom_epochs: Vec<Vec<(usize, Resource)>> = atom_epochs
         .into_iter()
@@ -2032,8 +2044,28 @@ struct PlanRead {
     /// items, once for each that names it.
     sources: Vec<HostSource>,
 
+    /// What a run that was staged a copy of the project refuses the plan
+    /// for: its first `linked` item, in the order of the items. Reading a
+    /// plan takes no word of how its worker was reached, so the read
+    /// holds it for whoever knows ([`holds_in`]).
+    linked: Option<HostPathValidationError>,
+
     /// The keys the plan names to forget, none of them an atom's.
     forget: BTreeSet<AtomKey>,
+}
+
+/// Hold a plan that was read to what becomes of its project: one read in
+/// a copy that was staged for one run alone ends at `linked`, its first
+/// `linked` item ([`PlanRead::linked`]), and one read in a project that
+/// stays takes every item. A run and a check both ask here.
+fn holds_in(
+    project: Project,
+    linked: Option<HostPathValidationError>,
+) -> Result<(), HostPathValidationError> {
+    match (project, linked) {
+        (Project::StagedForOneRun, Some(linked)) => Err(linked),
+        (Project::StagedForOneRun, None) | (Project::Stays, _) => Ok(()),
+    }
 }
 
 /// Read a plan as far as a parse goes: load and evaluate it, validate its
@@ -2116,6 +2148,9 @@ async fn read_plan(
         .iter()
         .flat_map(|params| params.host_sources(root_path))
         .collect();
+    let linked = items
+        .iter()
+        .find_map(|params| params.linked_from_a_staged_copy());
 
     // Expand each ResourceParams into a tree of Resource atoms. Hand the
     // resolved secrets dir down so file sources rooted under it are tagged
@@ -2193,6 +2228,7 @@ async fn read_plan(
         requires,
         atom_epochs,
         sources,
+        linked,
         forget,
     })
 }

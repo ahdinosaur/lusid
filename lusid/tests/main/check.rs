@@ -623,3 +623,53 @@ fn check_of_a_project_with_no_machine_is_refused_since_it_would_read_no_plan() {
         );
     }
 }
+
+/// A run of an entry with a `remote` is staged a copy of the project,
+/// which it removes as it ends, so a `linked` item's link would lead to
+/// nothing: a check knows that from the entry alone, and calls the item a
+/// mistake, as that run's worker would. An entry with none is run where
+/// the project stands, or in a dev VM that mounts it, and takes the item.
+#[test]
+fn check_calls_a_linked_item_a_mistake_for_a_machine_whose_entry_has_a_remote_and_sound_for_one_whose_entry_has_none()
+ {
+    let with_a_remote = entry("reached", PLAN_NAME, "");
+    let with_none = entry("stands", PLAN_NAME, "")
+        .lines()
+        .filter(|line| !line.starts_with("remote = "))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let project = ScratchProject::with_config(&(with_a_remote + &with_none));
+    let link = project.target().join("motd");
+    project.write_at("files/motd", "hello\n");
+    project.write_plan(&format!(
+        r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/file"
+    id: "motd"
+    params:
+      state: "linked"
+      source: "./files/motd"
+      path: "{}"
+"#,
+        link.display()
+    ));
+
+    let run = project.lusid(&["check"]);
+
+    assert_eq!(run.code, Some(1), "{run}");
+    let lines: Vec<&str> = run.stdout.lines().collect();
+    assert_eq!(lines.len(), 2, "{run}");
+    // Placed where the plan writes the source.
+    let place = format!("[mistake] reached (host-path): {PLAN_NAME}:9:15: ");
+    assert!(lines[0].starts_with(&place), "{run}");
+    assert!(lines[0].contains(&link.display().to_string()), "{run}");
+    assert!(lines[0].contains(r#"state: "sourced""#), "{run}");
+    assert_eq!(
+        lines[1],
+        format!("[sound] stands: {PLAN_NAME}: 1 atom(s) in 1 epoch(s)"),
+        "{run}"
+    );
+    assert_no_worker_was_started(&project, &run);
+}

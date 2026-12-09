@@ -19,6 +19,7 @@ use lusid_system::System;
 
 use crate::AppError;
 use crate::config::{Config, MachineConfig};
+use crate::reach::project_of_a_run;
 use crate::tui::{kind_word, placed};
 
 /// What a plan of `machine` reads as `system`, in a check and in a run by
@@ -38,8 +39,10 @@ pub(crate) fn declared_system(machine: &Machine) -> System {
 
 /// What a read of the plan of `entry` is handed, in the project at `root`
 /// whose secrets are in `secrets_dir`: the entry's plan file and params,
-/// and as `system` what the entry declares. A check reads the plan with
-/// it, and so does the read of what a run stages (`stage::read_beside`).
+/// as `system` what the entry declares, and as `project` whether a run of
+/// the entry is staged a copy of the project (`project_of_a_run`). A
+/// check reads the plan with it, and so does the read of what a run
+/// stages (`stage::read_beside`), which holds nothing to `project`.
 pub(crate) fn check_options(
     root: &Path,
     entry: &MachineConfig,
@@ -53,6 +56,7 @@ pub(crate) fn check_options(
     } = entry;
     Ok(CheckOptions {
         root_path: root.to_path_buf(),
+        project: project_of_a_run(machine),
         plan_id: plan.clone(),
         params_json: params.as_ref().map(serde_json::to_string).transpose()?,
         secrets_dir: Some(secrets_dir.to_path_buf()),

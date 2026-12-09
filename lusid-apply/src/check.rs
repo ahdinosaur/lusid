@@ -15,8 +15,8 @@ use lusid_store::Store;
 use lusid_system::System;
 
 use crate::{
-    ApplyError, HostSource, PlanRead, PlanSource, error_ending, read_plan, read_plan_source,
-    secrets_dir_for_mark,
+    ApplyError, HostSource, PlanRead, PlanSource, Project, error_ending, holds_in, read_plan,
+    read_plan_source, secrets_dir_for_mark,
 };
 
 /// Inputs for [`check`]. `root_path` is the project's directory, absolute
@@ -29,8 +29,16 @@ use crate::{
 ///
 /// `system` is what the plan is given as `system`. Nothing of it is read
 /// off this machine.
+///
+/// `project` is what becomes of the project on the machine the plan is
+/// checked for, once a run there has ended, which the caller knows from
+/// how that machine is reached. [`check`] holds the plan to it: a
+/// `linked` item is a mistake where a run is staged a copy. [`reads`]
+/// does not: it says what such a copy has to hold, and the run's worker
+/// refuses the item itself, with a record.
 pub struct CheckOptions {
     pub root_path: PathBuf,
+    pub project: Project,
     pub plan_id: PlanId,
     pub params_json: Option<String>,
     pub secrets_dir: Option<PathBuf>,
@@ -68,7 +76,8 @@ pub struct Reads {
 
 /// Say whether a plan is sound: it loads, its params and its `host-path`
 /// sources validate, its items expand to atoms, atoms of one key agree,
-/// and the epochs order. Nothing is probed.
+/// the epochs order, and it holds no `linked` item where its run is staged
+/// a copy of the project. Nothing is probed.
 ///
 /// A mistake is returned as a failed run's error is sent: its kind, which
 /// for a plan error holds the plan file by its name and the place in it,
@@ -76,9 +85,16 @@ pub struct Reads {
 pub async fn check(options: CheckOptions) -> Result<Sound, RunError> {
     let root_path = options.root_path.clone();
     let plan_id = options.plan_id.clone();
-    let (read, _) = read(options)
-        .await
-        .map_err(|error| mistake(&error, &root_path, &plan_id))?;
+    let project = options.project;
+    // A match, and no `and_then`: a closure that returns an `ApplyError`
+    // is one clippy refuses for the error's size.
+    let read = match read(options).await {
+        Ok((mut read, _)) => holds_in(project, read.linked.take())
+            .map(|()| read)
+            .map_err(ApplyError::from),
+        Err(error) => Err(error),
+    }
+    .map_err(|error| mistake(&error, &root_path, &plan_id))?;
     Ok(Sound {
         atoms: read.atom_epochs.iter().map(Vec::len).sum(),
         epochs: read.atom_epochs.len(),
@@ -101,7 +117,9 @@ pub struct Unread {
 
 /// Say what a sound plan reads on this machine: [`Reads`]. The plan is
 /// read as [`check`] reads it, and a plan with a mistake gives the mistake
-/// a check gives. It is boxed, so that it does not size the result.
+/// a check gives, but for one: a `linked` item is none here, whatever
+/// [`CheckOptions::project`] says. It is boxed, so that it does not size
+/// the result.
 pub async fn reads(options: CheckOptions) -> Result<Reads, Box<Unread>> {
     let root_path = options.root_path.clone();
     let plan_id = options.plan_id.clone();
@@ -121,6 +139,7 @@ pub async fn reads(options: CheckOptions) -> Result<Reads, Box<Unread>> {
 async fn read(options: CheckOptions) -> Result<(PlanRead, Reads), ApplyError> {
     let CheckOptions {
         root_path,
+        project: _,
         plan_id,
         params_json,
         secrets_dir,
@@ -184,6 +203,7 @@ mod tests {
     fn options(dir: &std::path::Path) -> CheckOptions {
         CheckOptions {
             root_path: dir.to_path_buf(),
+            project: Project::Stays,
             plan_id: PlanId::Path(PathBuf::from("plan.lusid")),
             params_json: None,
             secrets_dir: None,

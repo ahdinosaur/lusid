@@ -903,7 +903,9 @@ impl Resource {
 }
 
 /// A `host-path` source that is not there, or is not what its field takes:
-/// the errors of [`ResourceParams::validate_host_paths`]. Each names the
+/// the errors of [`ResourceParams::validate_host_paths`]. Or one that a
+/// run cannot link to, which
+/// [`ResourceParams::linked_from_a_staged_copy`] gives. Each names the
 /// source as the stream does, by its [`SourceName`], and never by where
 /// this machine looked for it.
 ///
@@ -928,6 +930,20 @@ pub enum HostPathValidationError {
     #[error("source host-path {path} for @resource/directory resource is not a directory")]
     DirectorySourceNotDirectory { path: SourceName, span: Span },
 
+    /// A `linked` item, in a plan whose run reads a copy of the project
+    /// that was staged for that run alone: the link would lead into the
+    /// copy, which the run removes as it ends. `resource` is `file` or
+    /// `directory`, `link` the item's `path` and `to` its source.
+    #[error(
+        "@resource/{resource} resource at {link} has state: \"linked\", and its link to {to} would lead to nothing: a run of this plan reads a copy of the project, staged for that run alone and removed as it ends. Use state: \"sourced\", which copies the source"
+    )]
+    LinkedFromAStagedCopy {
+        resource: &'static str,
+        link: String,
+        to: SourceName,
+        span: Span,
+    },
+
     #[error(transparent)]
     Fs(#[from] FsError),
 }
@@ -941,7 +957,8 @@ impl HostPathValidationError {
             Self::FileSourceMissing { span, .. }
             | Self::FileSourceNotFile { span, .. }
             | Self::DirectorySourceMissing { span, .. }
-            | Self::DirectorySourceNotDirectory { span, .. } => span,
+            | Self::DirectorySourceNotDirectory { span, .. }
+            | Self::LinkedFromAStagedCopy { span, .. } => span,
             Self::Fs(_) => return None,
         };
         in_a_file(span.clone())
@@ -1036,6 +1053,39 @@ impl ResourceParams {
             }) => check_source_is_directory(root, source, source_span).await,
             _ => Ok(()),
         }
+    }
+
+    /// What a run that was staged a copy of the project refuses these
+    /// params for: a `linked` file or directory, whose link would lead
+    /// into the copy, which such a run removes as it ends. `None` for
+    /// every other item, and the caller's to ask only where the project
+    /// was staged: a link into a project that stays is what `linked` is
+    /// for.
+    ///
+    /// The error is placed where the plan writes the source, as a source
+    /// that is missing is.
+    pub fn linked_from_a_staged_copy(&self) -> Option<HostPathValidationError> {
+        let (resource, link, to, span) = match self {
+            ResourceParams::File(FileParams::Linked {
+                source,
+                source_span,
+                path,
+                ..
+            }) => ("file", path.to_string(), source, source_span),
+            ResourceParams::Directory(DirectoryParams::Linked {
+                source,
+                source_span,
+                path,
+                ..
+            }) => ("directory", path.to_string(), source, source_span),
+            _ => return None,
+        };
+        Some(HostPathValidationError::LinkedFromAStagedCopy {
+            resource,
+            link,
+            to: to.clone(),
+            span: span.clone(),
+        })
     }
 }
 
@@ -1197,6 +1247,35 @@ mod tests {
             path: FilePath::new("/tmp/lusid-validate-test-target"),
             sudo: false,
         })
+    }
+
+    #[test]
+    fn a_linked_file_and_a_linked_directory_are_what_a_staged_copy_refuses_and_a_sourced_one_is_not()
+     {
+        let source = || SourceName::within(root(), &root().join("files/motd"));
+
+        for (linked, resource) in [
+            (file_linked(source()), "file"),
+            (directory_linked(source()), "directory"),
+        ] {
+            let refused = linked
+                .linked_from_a_staged_copy()
+                .expect("a linked item is refused");
+            let message = refused.to_string();
+            assert!(
+                message.contains(&format!("@resource/{resource} resource")),
+                "{message}"
+            );
+            assert!(
+                message.contains("/tmp/lusid-validate-test-target"),
+                "{message}"
+            );
+            assert!(message.contains("files/motd"), "{message}");
+            assert!(message.contains(r#"state: "sourced""#), "{message}");
+        }
+        for sourced in [file_sourced(source()), directory_sourced(source())] {
+            assert!(sourced.linked_from_a_staged_copy().is_none());
+        }
     }
 
     #[tokio::test]

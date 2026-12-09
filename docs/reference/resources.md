@@ -422,7 +422,7 @@ Create / source / link / remove a directory.
 | --- | --- |
 | `"present"` | `path` (target-path, required), `mode`/`user`/`group` (optional), `keep_only` (optional list of strings), `sudo` (optional bool, default `false`). |
 | `"sourced"` | `source` (host-path, required), `path` (target-path, required), `mode`/`user`/`group` (optional), `sudo` (optional bool, default `false`). |
-| `"linked"` | `source` (host-path, required), `path` (target-path, required), `sudo` (optional bool, default `false`). No `mode`/`user`/`group`. |
+| `"linked"` | `source` (host-path, required), `path` (target-path, required), `sudo` (optional bool, default `false`). No `mode`/`user`/`group`. Refused by a run that is [staged a copy of the project](./cli.md#what-a-run-in-a-dev-vm-or-over-ssh-is-staged). |
 | `"absent"` | `path` (target-path, required), `sudo` (optional bool, default `false`). |
 
 `sudo: true` runs the create/copy/symlink/remove and any follow-up chmod/chown
@@ -482,7 +482,7 @@ Create / source / link / remove a file. Same state vocabulary as `@resource/dire
 | --- | --- |
 | `"present"` | `path` (target-path, required), `mode`/`user`/`group` (optional), `sudo` (optional bool, default `false`). |
 | `"sourced"` | `source` (host-path, required, must be a regular file), `path`, `mode`/`user`/`group` (optional), `sudo` (optional bool, default `false`). |
-| `"linked"` | `source` (host-path, required, must be a regular file), `path`, `sudo` (optional bool, default `false`). No `mode`/`user`/`group`. |
+| `"linked"` | `source` (host-path, required, must be a regular file), `path`, `sudo` (optional bool, default `false`). No `mode`/`user`/`group`. Refused by a run that is [staged a copy of the project](./cli.md#what-a-run-in-a-dev-vm-or-over-ssh-is-staged). |
 | `"absent"` | `path` (target-path, required), `sudo` (optional bool, default `false`). |
 
 `sudo: true` semantics match `@resource/directory`: writes via stage-and-`sudo install`, at the item's `mode` and with none at `0644`, symlinks via stage-temp-then-atomic-`mv`, removes via `sudo rm -f`. Probes run under `sudo -A` too.

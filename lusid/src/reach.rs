@@ -25,7 +25,7 @@ use std::{
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 
-use lusid_apply::{Read, SetName};
+use lusid_apply::{Project, Read, SetName};
 use lusid_apply_stdio::{ChangeSet, RunName};
 use lusid_cmd::Command;
 use lusid_machine::Machine;
@@ -149,7 +149,37 @@ pub(crate) fn dev_worker(machine: &Machine) -> DevWorker<'_> {
 /// `share_of_the_dev_vm` in `lusid/src/lib.rs`, which refuses an identity
 /// that lies in the share.
 pub(crate) fn dev_share<'a>(machine: &Machine, project: &'a Path) -> Option<&'a Path> {
-    machine.remote.is_none().then_some(project)
+    match project_of_a_run(machine) {
+        Project::Stays => Some(project),
+        Project::StagedForOneRun => None,
+    }
+}
+
+/// What becomes of the project a run of `machine` reads, once the run
+/// has ended: a pure function of the machine's entry, which is why a
+/// check can say it with no machine reached.
+///
+/// - An entry with a `remote` is reached over SSH from every machine, and
+///   its dev VM mounts nothing ([`dev_share`], which asks here): each run
+///   is staged a copy of the project, which the run removes as it ends.
+/// - An entry with no `remote` is run on this machine, where the project
+///   stands, or in a dev VM that mounts it.
+///
+/// A check holds a plan to it (`check_options`), and the worker of a run
+/// reads the same off where its `--root` lies.
+///
+/// Note(cc): a build into a root is held to neither. `RootWay` brings a
+/// copy of the project that goes with the run's `/run`, whatever the
+/// entry holds, and tells the worker of no staged directory, so a
+/// `linked` item there makes a link that leads to nothing in the root.
+/// Whether such a build refuses the item, or links to where the machine
+/// made from the root will hold the project, is a design nobody has
+/// made.
+pub(crate) fn project_of_a_run(machine: &Machine) -> Project {
+    match machine.remote {
+        Some(_) => Project::StagedForOneRun,
+        None => Project::Stays,
+    }
 }
 
 /// The id `lusid-vm` keeps the dev VM of the machine `machine_id` names
@@ -1375,6 +1405,17 @@ os = {{ type = "linux", linux = "debian", debian = 13 }}
 
         assert_eq!(dev_share(&entry("desk", false), project), Some(project));
         assert_eq!(dev_share(&entry("web-a", true), project), None);
+    }
+
+    /// The same line as the mount's: a run reads a copy of the project
+    /// exactly where its dev VM mounts nothing.
+    #[test]
+    fn a_run_of_an_entry_with_a_remote_is_staged_a_copy_of_the_project_and_one_with_none_reads_a_project_that_stays()
+     {
+        let project = |remote: bool| project_of_a_run(&entry("web-a", remote));
+
+        assert_eq!(project(true), Project::StagedForOneRun);
+        assert_eq!(project(false), Project::Stays);
     }
 
     /// `None` is the image's own login, of which the VM's seed says

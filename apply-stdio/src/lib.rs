@@ -799,7 +799,9 @@ pub enum RunErrorKind {
     Secrets,
 
     /// A host-path source is missing or is not what its resource or its
-    /// operation takes. `file` and `span` place the source where the plan
+    /// operation takes, or is one the run cannot link to: the source of
+    /// a `linked` item, in a run that was staged a copy of the project.
+    /// The message says which. `file` and `span` place the source where the plan
     /// writes it, as [`Self::Plan`] places a plan error: `file` is the
     /// plan file, by its name, and `span` where in it, `None` where the
     /// file cannot be read again. Both are `None` for a source written in

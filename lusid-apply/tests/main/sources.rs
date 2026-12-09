@@ -15,8 +15,9 @@ use crate::preview::change_set;
 
 /// A plan whose every item reads a source of the project and manages a
 /// thing under `target`: a `sourced` file whose change fires a handler,
-/// which makes the file `fired`, a `sourced` directory, and a `linked`
-/// file and directory.
+/// which makes the file `fired`, and a `sourced` directory. It holds no
+/// `linked` item: a run from a staged copy refuses one, and the tests of
+/// that are in `staged.rs`.
 fn sources_plan(target: &Path) -> String {
     let target = target.display();
     format!(
@@ -40,18 +41,6 @@ setup: (params, system) =>
       state: "sourced"
       source: "./files/site"
       path: "{target}/site"
-  - module: "@resource/file"
-    id: "motd-link"
-    params:
-      state: "linked"
-      source: "./files/motd"
-      path: "{target}/motd-link"
-  - module: "@resource/directory"
-    id: "site-link"
-    params:
-      state: "linked"
-      source: "./files/site"
-      path: "{target}/site-link"
 "#
     )
 }
@@ -127,7 +116,7 @@ fn an_apply_from_a_second_copy_of_a_project_applies_the_change_set_a_preview_of_
 }
 
 #[test]
-fn an_apply_from_a_second_copy_applies_the_approved_change_set_for_a_sourced_directory_for_linked_items_and_for_an_item_whose_on_change_fires()
+fn an_apply_from_a_second_copy_applies_the_approved_change_set_for_a_sourced_directory_and_for_an_item_whose_on_change_fires()
  {
     let scratch = Scratch::where_a_program_runs();
     let machine = Machine::in_dir(scratch.dir.path());
@@ -141,11 +130,7 @@ fn an_apply_from_a_second_copy_applies_the_approved_change_set_for_a_sourced_dir
     let run = machine.apply_from("second", &plan, approved);
 
     assert_eq!(run.code, Some(0), "{run}");
-    assert_eq!(
-        scratch.target_holds(),
-        ["fired", "motd", "motd-link", "site", "site-link"],
-        "{run}"
-    );
+    assert_eq!(scratch.target_holds(), ["fired", "motd", "site"], "{run}");
     assert_eq!(
         fs::read_to_string(target.join("site").join("index.html"))
             .expect("read a file of the directory written"),
@@ -201,7 +186,7 @@ fn no_event_of_an_apply_s_stream_holds_the_directory_its_project_stood_in() {
 
     assert_eq!(run.code, Some(0), "{run}");
     // The ask of the epoch shows each change in a line, and the apply's
-    // events hold each operation it ran, the copies and the links.
+    // events hold each operation it ran.
     assert_eq!(run.events_named("EpochReady").len(), 1, "{run}");
     assert!(run.stdout.contains("files/motd"), "{run}");
     let stage = scratch.dir.path().join("stage");

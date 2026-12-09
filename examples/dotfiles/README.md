@@ -22,6 +22,8 @@ targets - no re-apply needed.
 | `state: "sourced"` | Copies bytes (file) or the tree (directory) into `path`. Accepts `mode`/`user`/`group`. | The bytes need to live on the target independently - system configs, deployable artifacts, runs over SSH, or in the dev VM of an entry with a `remote`. |
 | `state: "linked"` | Symlinks `path` to `source`. No `mode`/`user`/`group`. | Editing config files in place - changes take effect without re-applying. The dotfiles ergonomic this example uses. |
 
+This plan is for a machine lusid runs on: its entry has no `remote`. A run over SSH, or in the dev VM of an entry with a `remote`, reads a copy of the project that it removes at its end, and refuses a `linked` item by name.
+
 ## Running
 
 First set `hostname`, `os` and `user` in `lusid.toml` to your machine's own and your own. The entry has no `remote`, so lusid refuses it where its `hostname` is not this machine's, and a run ends before it probes anything where its `os` is not.

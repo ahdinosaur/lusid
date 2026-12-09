@@ -2556,7 +2556,8 @@ macro_rules! reaching_for_a_run {
         the plan's secrets where it has any. \
         The secrets go with the VM's own key, which reads them. \
         For an entry with a `remote` it copies into that directory the plan directory \
-        and what the plan reads of the project outside it too. \
+        and what the plan reads of the project outside it too, \
+        and the run refuses a `linked` item, whose link would lead into that copy. \
         The VM of an entry with no `remote` mounts the project read-only, \
         at the path it has on this machine, and the run reads it there: \
         a `linked` item holds, and a plan that reads a file \
@@ -2568,6 +2569,7 @@ macro_rules! reaching_for_a_run {
         the worker, and in a directory of the run's own the plan directory, \
         what the plan reads of the project outside that directory, \
         and the plan's secrets where it has any. \
+        The run refuses a `linked` item there too. \
         The run removes its directory at its end, and the worker stays. \
         A host key seen for the first time is added to ~/.ssh/known_hosts here. "
     };
@@ -3106,7 +3108,8 @@ impl<V: DevVms> Server<V> {
             the plan's secrets where it has any. \
             The secrets go with the VM's own key, which reads them. \
             For an entry with a `remote` it copies into that directory the plan directory \
-            and what the plan reads of the project outside it too. \
+            and what the plan reads of the project outside it too, \
+            and the run refuses a `linked` item, whose link would lead into that copy. \
             The VM of an entry with no `remote` mounts the project read-only, \
             at the path it has on this machine, and the run reads it there: \
             a `linked` item holds, and a plan that reads a file \

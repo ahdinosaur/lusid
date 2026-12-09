@@ -43,6 +43,8 @@ The same applies to `@resource/directory` with `state: "linked"`.
 
 A link needs its source to stay where it is, so `linked` is for a machine lusid runs on: an entry with no `remote`. Its [dev VM](./apply-modes.md#dev-vm) mounts the project at the same path, so the link holds in a rehearsal too. The mount is read-only, so a program in the VM that writes through the link fails there, where on the machine itself it writes.
 
+A run over SSH, and a run in the dev VM of an entry with a `remote`, reads a copy of the project that it removes at its end, so a link into it would lead to nothing. Such a run refuses a `linked` item: it ends as failed before it probes or changes anything, with an error that names the item's `path`, points at its `source` in the plan file and says to use `sourced`. [`lusid check`](../reference/cli.md#check) calls the item a mistake for an entry with a `remote`, with no machine reached.
+
 ## Source validation
 
 Both `sourced` and `linked` validate at plan-load time (before any resource probes the target) that:
@@ -78,7 +80,7 @@ A `present` directory can also be held to a list of entries with `keep_only`: ev
 | Dotfile you edit daily | `linked` |
 | System config you commit to a repo | `sourced` |
 | Dotfile rehearsed in the dev VM of an entry with no `remote` | `linked` |
-| Anything applied over SSH, or in the dev VM of an entry with a `remote` | `sourced` |
+| Anything applied over SSH, or in the dev VM of an entry with a `remote` | `sourced`: `linked` is refused there |
 | Config for a binary running with stricter perms than your editor | `sourced` |
 
 If you're not sure, `sourced` is the safer default - it works in every apply mode and the file on the target is a regular file with whatever mode you set.

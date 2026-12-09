@@ -111,6 +111,41 @@ fn files_under(dir: &Path) -> Vec<(String, Vec<u8>)> {
     found
 }
 
+/// A plan with one `linked` item for each of `modules`, `"file"` or
+/// `"directory"`: its link is `target/<module>`, and its source the file
+/// or the directory of the project that [`write_project`] writes. The
+/// first item's `source` is on line 9.
+fn linked_plan(modules: &[&str], target: &Path) -> String {
+    let mut plan =
+        String::from("name: \"scratch\"\nversion: \"0.1.0\"\n\nsetup: (params, system) =>\n");
+    for module in modules {
+        let source = match *module {
+            "file" => "./files/motd",
+            _ => "./files/nvim",
+        };
+        plan.push_str(&format!(
+            r#"  - module: "@resource/{module}"
+    id: "{module}"
+    params:
+      state: "linked"
+      source: "{source}"
+      path: "{target}/{module}"
+"#,
+            target = target.display()
+        ));
+    }
+    plan
+}
+
+/// Write a project at `project`: `plan` as its plan file, and the file
+/// and the directory a [`linked_plan`] reads.
+fn write_project(project: &Path, plan: &str) {
+    fs::create_dir_all(project.join("files/nvim")).expect("make the project");
+    fs::write(project.join("files/motd"), "hello\n").expect("write a source");
+    fs::write(project.join("files/nvim/init.lua"), "-- init\n").expect("write a source");
+    fs::write(project.join("plan.lusid"), plan).expect("write the plan file");
+}
+
 /// A run in a dev VM that mounts the project is told the project where
 /// it stands, as `--root`, and the directory that was staged for the run
 /// alone, which holds its secrets and its change set and nothing of the
@@ -123,31 +158,8 @@ fn a_worker_told_a_root_outside_its_run_s_directory_removes_that_directory_at_th
     let scratch = Scratch::where_a_program_runs();
     let machine = Machine::in_dir(scratch.dir.path());
     let mount = scratch.dir.path().join("mount");
-    fs::create_dir_all(mount.join("files/nvim")).expect("make the project");
-    fs::write(mount.join("files/motd"), "hello\n").expect("write a source");
-    fs::write(mount.join("files/nvim/init.lua"), "-- init\n").expect("write a source");
     let target = scratch.target();
-    let plan = format!(
-        r#"name: "scratch"
-version: "0.1.0"
-
-setup: (params, system) =>
-  - module: "@resource/file"
-    id: "motd"
-    params:
-      state: "linked"
-      source: "./files/motd"
-      path: "{target}/motd"
-  - module: "@resource/directory"
-    id: "nvim"
-    params:
-      state: "linked"
-      source: "./files/nvim"
-      path: "{target}/nvim"
-"#,
-        target = target.display()
-    );
-    fs::write(mount.join("plan.lusid"), plan).expect("write the plan file");
+    write_project(&mount, &linked_plan(&["file", "directory"], &target));
     let before = files_under(&mount);
 
     let staged = machine.stage_beside_a_mount("first");
@@ -161,11 +173,11 @@ setup: (params, system) =>
     assert_eq!(files_under(&mount), before, "{run}");
     // Each link leads into the root, which is there after the run.
     let link = |name: &str| fs::read_link(target.join(name)).expect("read the link");
-    assert_eq!(link("motd"), mount.join("files/motd"), "{run}");
-    assert_eq!(link("nvim"), mount.join("files/nvim"), "{run}");
+    assert_eq!(link("file"), mount.join("files/motd"), "{run}");
+    assert_eq!(link("directory"), mount.join("files/nvim"), "{run}");
     let through = |place: &str| fs::read_to_string(target.join(place)).ok();
-    assert_eq!(through("motd").as_deref(), Some("hello\n"), "{run}");
-    assert_eq!(through("nvim/init.lua").as_deref(), Some("-- init\n"));
+    assert_eq!(through("file").as_deref(), Some("hello\n"), "{run}");
+    assert_eq!(through("directory/init.lua").as_deref(), Some("-- init\n"));
 
     let staged = machine.stage_beside_a_mount("second");
     let run = machine.run_over_a_mount("second", &mount, &["--yes"]);
@@ -174,6 +186,103 @@ setup: (params, system) =>
     assert_eq!(run.events_named("RunEnded"), [&succeeded(false)], "{run}");
     assert!(!staged.exists(), "{run}");
     assert_eq!(files_under(&mount), before, "{run}");
+}
+
+/// A run that was staged a copy of the project removes the copy at its
+/// end, so a link into it would lead to nothing. Such a run ends at a
+/// `linked` item as a mistake in the plan, before it probes or changes
+/// anything, and its directory is given back as after any run.
+#[test]
+fn a_staged_apply_of_a_plan_with_a_linked_file_ends_as_failed_with_an_error_that_names_the_item_s_path_and_sourced_and_makes_no_link()
+ {
+    let scratch = Scratch::where_a_program_runs();
+    let machine = Machine::in_dir(scratch.dir.path());
+    let target = scratch.target();
+    let staged = machine.stage("run", "");
+    write_project(&staged.join("project"), &linked_plan(&["file"], &target));
+
+    let run = machine.run("run", &["--yes"]);
+
+    assert_eq!(run.code, Some(1), "{run}");
+    let ended = run.events_named("RunEnded");
+    let error = &ended[0]["Failed"]["error"];
+    // Placed where the plan writes the source: line 9 of the plan file.
+    assert_eq!(error["kind"], "HostPath", "{run}");
+    assert_eq!(error["file"], "plan.lusid", "{run}");
+    assert_eq!(error["span"]["start"]["line"], 9, "{run}");
+    let message = error["message"].as_str().expect("the error has a message");
+    let link = target.join("file");
+    assert!(message.contains(&link.display().to_string()), "{run}");
+    assert!(message.contains(r#"state: "sourced""#), "{run}");
+    assert!(scratch.target_holds().is_empty(), "{run}");
+    assert_eq!(
+        run.events_named("ResourceStatesNodeStart"),
+        [""; 0],
+        "{run}"
+    );
+    assert!(!staged.exists(), "{run}");
+}
+
+#[test]
+fn a_staged_run_of_a_plan_with_a_linked_item_ends_as_failed_for_a_directory_as_for_a_file_and_in_a_preview_and_a_parse_as_in_an_apply()
+ {
+    let scratch = Scratch::where_a_program_runs();
+    let machine = Machine::in_dir(scratch.dir.path());
+    let target = scratch.target();
+
+    for module in ["file", "directory"] {
+        for mode in ["--yes", "--preview", "--parse-only"] {
+            let start = format!("{module}{mode}");
+            let staged = machine.stage(&start, "");
+            write_project(&staged.join("project"), &linked_plan(&[module], &target));
+
+            let run = machine.run(&start, &[mode]);
+
+            assert_eq!(run.code, Some(1), "{start}: {run}");
+            let ended = run.events_named("RunEnded");
+            let error = &ended[0]["Failed"]["error"];
+            assert_eq!(error["kind"], "HostPath", "{start}: {run}");
+            let message = error["message"].as_str().expect("the error has a message");
+            let link = target.join(module).display().to_string();
+            assert!(message.contains(&link), "{start}: {run}");
+            assert!(
+                message.contains(&format!("@resource/{module}")),
+                "{start}: {run}"
+            );
+            assert!(message.contains(r#"state: "sourced""#), "{start}: {run}");
+            assert!(scratch.target_holds().is_empty(), "{start}: {run}");
+            assert_eq!(run.events_named("ChangeSet"), [""; 0], "{start}: {run}");
+            assert_eq!(
+                run.events_named("ResourceStatesNodeStart"),
+                [""; 0],
+                "{start}: {run}"
+            );
+            assert!(!staged.exists(), "{start}: {run}");
+        }
+    }
+}
+
+/// The same plan on the machine `lusid` runs on: the worker is told of
+/// nothing staged, the project stays, and each link is made.
+#[test]
+fn a_run_of_a_plan_with_a_linked_file_and_a_linked_directory_that_is_told_of_nothing_staged_makes_each_link()
+ {
+    let scratch = Scratch::where_a_program_runs();
+    let project = scratch.dir.path().join("project");
+    let target = scratch.target();
+    write_project(&project, &linked_plan(&["file", "directory"], &target));
+
+    let run = crate::harness::run_worker_at(
+        scratch.dir.path(),
+        &project,
+        &project.join("plan.lusid"),
+        &["--yes"],
+    );
+
+    assert_eq!(run.code, Some(0), "{run}");
+    let link = |name: &str| fs::read_link(target.join(name)).expect("read the link");
+    assert_eq!(link("file"), project.join("files/motd"), "{run}");
+    assert_eq!(link("directory"), project.join("files/nvim"), "{run}");
 }
 
 #[test]

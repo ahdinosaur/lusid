@@ -45,7 +45,7 @@ What a run in the VM reads of the project goes by the machine's entry, so that t
   - An edit you make here shows through the link at once, with no run between. An edit made while a run goes on is read by that run.
   - The mount is read-only: a rehearsal never writes the project it rehearses. So a program in the VM that writes through a link fails there with `Read-only file system`, where on the machine itself it writes. An editor that saves a lock file into a linked directory is one.
   - The mount holds the project and nothing else of this machine. A plan file or a source that a symlink of the project leads to outside the project is not there in the VM, so lusid refuses the run by name before it boots the VM. Keep the file in the project.
-- **An entry with a `remote`** is reached over SSH, so a run in its dev VM is staged a copy of the project, as the server is, and removes that copy at its end. A `linked` file or directory there points at nothing once the run has ended: use `sourced` in such a plan.
+- **An entry with a `remote`** is reached over SSH, so a run in its dev VM is staged a copy of the project, as the server is, and removes that copy at its end. A link into that copy would lead to nothing once the run has ended, so a run there refuses a `linked` file or directory by name, as a run on the server does: use `sourced` in such a plan.
 
 [The reference](../reference/cli.md#--dev) says what the guest reads of the mount and what is refused. A run in the VM goes to its end whatever becomes of lusid, as a run on this machine does. What lusid stages for it, the secrets sealed for the VM and an approved change set among it, the run removes at its end.
 

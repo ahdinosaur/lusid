@@ -84,6 +84,22 @@ pub fn staged_for(worker: &Path, user: &str, start: &str) -> PathBuf {
         .join(start)
 }
 
+/// What becomes of the project a plan is read in, once a run of the plan
+/// has ended. A `linked` item's link leads into the project, so it holds
+/// only where the project stays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Project {
+    /// The project stays where it is: a checkout on the machine `lusid`
+    /// runs on, or the mount of a dev VM.
+    Stays,
+
+    /// The project is a copy that was staged for one run alone, which
+    /// that run removes as it ends: a run over SSH, and one in a dev VM
+    /// that mounts nothing. A plan read for such a run ends at a `linked`
+    /// item, as a mistake in the plan.
+    StagedForOneRun,
+}
+
 /// Why a run's directory is not made, or not taken. Nothing was removed.
 #[derive(Error, Debug)]
 pub enum StagedError {
@@ -415,6 +431,23 @@ impl Staged {
         }
     }
 
+    /// What becomes of the project at `root`, this run's `--root`, once
+    /// the run has ended: a copy staged for this run alone exactly where
+    /// it lies in the run's directory, which [`give_back`](Self::give_back)
+    /// removes. A run in a dev VM that mounts the project took a
+    /// directory too, for its secrets and its change set, and its root is
+    /// the mount, outside it.
+    ///
+    /// `root` is read as the disk has it, with every link followed, as
+    /// the run's directory was. A root that is not there holds no plan
+    /// file, so its run ends at the read of one whatever this says.
+    pub fn project_at(&self, root: &Path) -> Project {
+        match fs::canonicalize(root) {
+            Ok(root) if root.starts_with(&self.dir) => Project::StagedForOneRun,
+            _ => Project::Stays,
+        }
+    }
+
     /// Remove each directory of the stage that nobody holds, in every
     /// user's part of it that this worker can read: a killed run gives
     /// nothing back, and neither does a start that was ended before its
@@ -567,6 +600,29 @@ mod tests {
             staged_for(Path::new("/var/lib/lusid/lusid-apply"), "deploy", "7-1"),
             Path::new("/var/lib/lusid/stage/deploy/runs/7-1")
         );
+    }
+
+    /// A way hands the worker its root as it built the path, which a link
+    /// may lead through, and the run's directory is held as the disk has
+    /// it: the two are compared as the disk has them.
+    #[test]
+    fn a_run_s_project_is_a_staged_copy_exactly_where_its_root_lies_in_the_run_s_directory_through_a_link_too()
+     {
+        let (dir, worker, runs) = machine();
+        let staged_dir = staged(&runs, "a");
+        fs::create_dir(staged_dir.join("project")).expect("stage a project");
+        let mount = dir.path().join("mount");
+        fs::create_dir(&mount).expect("make a project that stays");
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&runs, &link).expect("make a link to the stage");
+        let taken = Staged::take_beside(U, "a", &worker).expect("the directory is taken");
+
+        let staged = Project::StagedForOneRun;
+        assert_eq!(taken.project_at(&staged_dir.join("project")), staged);
+        assert_eq!(taken.project_at(&link.join("a/project")), staged);
+        assert_eq!(taken.project_at(&mount), Project::Stays);
+        // A root that is not there holds no plan file to read.
+        assert_eq!(taken.project_at(&runs.join("a/no-such")), Project::Stays);
     }
 
     #[test]
