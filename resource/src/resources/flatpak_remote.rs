@@ -10,7 +10,9 @@ use rimu::Spanned;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::{AtomKey, ChangeKind, First, Made, Offline, ResourceChangeTrait, ResourceType, Scope};
+use crate::{
+    AtomKey, ChangeKind, First, Made, Offline, ResourceChangeTrait, ResourceType, Scope, Undo,
+};
 
 /// Plan-level parameters for the `@core/flatpak-remote` resource.
 ///
@@ -248,8 +250,8 @@ impl ResourceType for FlatpakRemote {
 
     /// No undo is built for the type: a thing of it that lusid made stays,
     /// and its entry waits.
-    fn undo(_made: &Made<'_>) -> Option<Self::Resource> {
-        None
+    fn undo(_made: &Made<'_>) -> Undo<Self::Resource> {
+        Undo::Wait
     }
 
     fn key(resource: &Self::Resource, _path: &impl Display) -> AtomKey {

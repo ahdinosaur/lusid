@@ -9,7 +9,7 @@ use rimu::Spanned;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::{AtomKey, ChangeKind, First, Made, Offline, ResourceChangeTrait, ResourceType};
+use crate::{AtomKey, ChangeKind, First, Made, Offline, ResourceChangeTrait, ResourceType, Undo};
 
 /// Plan-level parameters for the `@resource/group` resource.
 ///
@@ -228,10 +228,11 @@ impl ResourceType for Group {
         First::thing(Self::change(resource, state).is_none(), nothing_there)
     }
 
-    /// No undo is built for the type: a thing of it that lusid made stays,
-    /// and its entry waits.
-    fn undo(_made: &Made<'_>) -> Option<Self::Resource> {
-        None
+    /// A group lusid made is left: files and users of the machine may
+    /// be its own by now. The entry is dropped and the run says so. An
+    /// item with `state: "absent"` is the word that removes one.
+    fn undo(_made: &Made<'_>) -> Undo<Self::Resource> {
+        Undo::Leave
     }
 
     fn key(resource: &Self::Resource, _path: &impl Display) -> AtomKey {

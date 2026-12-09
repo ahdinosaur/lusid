@@ -600,10 +600,10 @@ struct Shortened {
 }
 
 /// The most bytes of JSON a tool gives of each list of the keys a run's
-/// set holds that the plan stopped naming. Four such lists and the words
+/// set holds that the plan stopped naming. Five such lists and the words
 /// beside them are then under [`bound::MAX_ITEM_BYTES`], so the event is
 /// an entry of `run_events` whatever its set holds.
-const UNNAMED_LIST_BYTES: usize = bound::MAX_TEXT_BYTES * 3 / 8;
+const UNNAMED_LIST_BYTES: usize = bound::MAX_TEXT_BYTES * 5 / 16;
 
 /// What a tool gives of the keys a run's managed set holds that the plan
 /// stopped naming ([`Unnamed`]): each list from its first key, cut at a
@@ -628,6 +628,14 @@ struct UnnamedShown {
 
     /// What was cut from `waiting`.
     waiting_cut: Option<bound::Cut>,
+
+    /// The things lusid made of a type lusid never removes, as a user:
+    /// each stays on the machine as it is, and an apply drops it from
+    /// the set, so lusid tracks it no longer.
+    left: Vec<serde_json::Value>,
+
+    /// What was cut from `left`.
+    left_cut: Option<bound::Cut>,
 
     /// The things another set of the machine still holds, which an apply
     /// drops from the run's set and never removes: each by its `key`,
@@ -654,6 +662,7 @@ impl UnnamedShown {
         }
         let (forgotten, forgotten_cut) = fit(&unnamed.forgotten);
         let (waiting, waiting_cut) = fit(&unnamed.waiting);
+        let (left, left_cut) = fit(&unnamed.left);
         let (held_by_others, held_by_others_cut) = fit(&unnamed.held_by_others);
         let (removing, removing_cut) = fit(&unnamed.removing);
         Self {
@@ -662,6 +671,8 @@ impl UnnamedShown {
             forgotten_cut,
             waiting,
             waiting_cut,
+            left,
+            left_cut,
             held_by_others,
             held_by_others_cut,
             removing,
@@ -2805,23 +2816,26 @@ impl<V: DevVms> Server<V> {
             Nothing is refused for it, and an apply writes its own plan file's name over the other. \
             `set_holds_unnamed` is null, but where the machine has no set of that name yet, \
             or its set holds keys that no part of the plan names any more, under the selection where `select` was given. \
-            It then holds `no_set`, and four lists of such keys, each with the `paths` that declared it: \
+            It then holds `no_set`, and five lists of such keys, each with the `paths` that declared it: \
             `forgotten`, the things lusid found or changed, which an apply drops from the set \
             and leaves on the machine as lusid last left them, \
             `waiting`, the things lusid made, which stay on the machine and in the set \
             until their type has an undo, \
+            `left`, the things lusid made of a type lusid never removes, \
+            a user, a group, a git checkout and a command: each is still on the machine as it is, \
+            and an apply drops it from the set, so lusid tracks it no longer, \
             `held_by_others`, the things another managed set of the machine still holds, \
             whatever lusid did first to them, each with the `sets` that hold it by name: \
             an apply drops such a key from this set and never removes the thing, \
-            and `removing`, the things lusid made whose type has an undo, as a file has, \
+            and `removing`, the things lusid made whose type's undo removes them, as a file's does, \
             in the order an apply removes them: an apply with no change set asks about them once, \
             before its first epoch, and a yes or `--yes` deletes each. \
             This preview removes nothing. It probes each such thing, and its change set holds \
             the removal of each that is there, as a `removed` entry: `change_set_apply` then deletes \
             those, on the yes to its ask, which lists them. One that is gone already is in `removing` \
             and in no entry, and an apply only drops its key. \
-            Each list is cut at a whole key to 1.5 KiB, and `forgotten_cut`, `waiting_cut`, \
-            `held_by_others_cut` or `removing_cut` then says how many of how many it holds. A preview of a part lists only keys recorded under its selection. \
+            Each list is cut at a whole key to 1.25 KiB, and `forgotten_cut`, `waiting_cut`, \
+            `left_cut`, `held_by_others_cut` or `removing_cut` then says how many of how many it holds. A preview of a part lists only keys recorded under its selection. \
             The run is a preview: it probes every atom of every epoch and runs no operation. \
             A probe reads the machine, and the probe of a `@resource/command` atom runs \
             the command the plan gives it as `is_installed`. \
@@ -3397,11 +3411,13 @@ impl<V: DevVms> Server<V> {
             the keys `forgotten`, things lusid found or changed, which an apply has dropped from \
             the set and left on the machine and a preview only lists, \
             the keys `waiting`, things lusid made, which stay in the set until their type has an undo, \
+            the keys `left`, things lusid made of a type lusid never removes, as a user, \
+            which are still on the machine and which an apply has dropped from the set, so lusid tracks them no longer, \
             the keys `held_by_others`, things another managed set of the machine still holds, \
             each with the `sets` that hold it by name, which an apply has dropped from this set and never removes, \
             and the keys `removing`, things lusid made that an apply removes, in that order. \
-            Each key is with the `paths` that declared it, and each list is cut at a whole key to 1.5 KiB, \
-            with `forgotten_cut`, `waiting_cut`, `held_by_others_cut` or `removing_cut` saying how many of how many it holds. \
+            Each key is with the `paths` that declared it, and each list is cut at a whole key to 1.25 KiB, \
+            with `forgotten_cut`, `waiting_cut`, `left_cut`, `held_by_others_cut` or `removing_cut` saying how many of how many it holds. \
             An apply with no change set asks about its removals once, before its first epoch: \
             an `EpochReady` whose `ask` is `removals`, \
             with `atoms_total` the removals it read and `atoms_changed` those that delete something. \

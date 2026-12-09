@@ -13,7 +13,7 @@ use rimu::Spanned;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::{AtomKey, ChangeKind, First, Made, Offline, ResourceChangeTrait, ResourceType};
+use crate::{AtomKey, ChangeKind, First, Made, Offline, ResourceChangeTrait, ResourceType, Undo};
 
 /// Plan-level parameters for the `@resource/user` resource.
 ///
@@ -342,10 +342,11 @@ impl ResourceType for User {
         First::thing(Self::change(resource, state).is_none(), nothing_there)
     }
 
-    /// No undo is built for the type: a thing of it that lusid made stays,
-    /// and its entry waits.
-    fn undo(_made: &Made<'_>) -> Option<Self::Resource> {
-        None
+    /// A user lusid made is left: its home and its files are data lusid
+    /// did not write. The entry is dropped and the run says so. An item
+    /// with `state: "absent"` is the word that removes one.
+    fn undo(_made: &Made<'_>) -> Undo<Self::Resource> {
+        Undo::Leave
     }
 
     fn key(resource: &Self::Resource, _path: &impl Display) -> AtomKey {

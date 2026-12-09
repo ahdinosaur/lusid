@@ -17,3 +17,34 @@ pub struct Made<'a> {
     /// made where an atom manages two.
     pub first: First,
 }
+
+/// A type's answer of what undoes a thing of it that lusid made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Undo<R> {
+    /// The thing is removed: the atom that wants it gone, which a
+    /// removal probes and whose change it makes.
+    Remove(R),
+
+    /// The thing is left: lusid never takes a thing of this type back,
+    /// since it may hold what lusid did not write. With no probe and no
+    /// operation the thing stays as it is, the run says so, and an
+    /// apply drops the entry, so lusid tracks the thing no longer.
+    Leave,
+
+    /// The entry waits: the type's undo is not built, or the key is of
+    /// what is never made, as an aspect of a thing. The thing stays on
+    /// the machine and its entry in the set.
+    Wait,
+}
+
+impl<R> Undo<R> {
+    /// The same answer, with the atom of a removal turned into what
+    /// `into` makes of it.
+    pub fn map<T>(self, into: impl FnOnce(R) -> T) -> Undo<T> {
+        match self {
+            Undo::Remove(resource) => Undo::Remove(into(resource)),
+            Undo::Leave => Undo::Leave,
+            Undo::Wait => Undo::Wait,
+        }
+    }
+}

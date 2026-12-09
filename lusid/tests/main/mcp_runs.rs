@@ -362,6 +362,8 @@ fn the_events_tool_and_the_preview_tool_each_give_a_forgotten_key_and_a_waiting_
         "forgotten_cut": null,
         "waiting": [key("made")],
         "waiting_cut": null,
+        "left": [],
+        "left_cut": null,
         "held_by_others": [],
         "held_by_others_cut": null,
         "removing": [],
@@ -432,6 +434,8 @@ fn the_events_tool_and_the_preview_tool_each_give_a_forgotten_key_and_a_waiting_
             "forgotten_cut": null,
             "waiting": [key("made")],
             "waiting_cut": null,
+            "left": [],
+            "left_cut": null,
             "held_by_others": [],
             "held_by_others_cut": null,
             "removing": [],
@@ -439,6 +443,87 @@ fn the_events_tool_and_the_preview_tool_each_give_a_forgotten_key_and_a_waiting_
         }),
         "{server}"
     );
+}
+
+/// A machine whose set holds a command lusid made, under a plan that
+/// names it no more. The preview tool's result lists it as left, apart
+/// from what waits, and writes nothing. An apply then drops its entry,
+/// says in its plain log before its first probe that the thing is still
+/// on the machine and that lusid tracks it no longer, and the events
+/// tool gives its event as an entry with the key. What the command
+/// installed stands, and the next preview says nothing of the set.
+#[test]
+fn the_events_tool_and_the_preview_tool_each_give_a_thing_that_is_left() {
+    let project = ScratchProject::new();
+    let target = project.target();
+    let kept = named_directories(&project, &["kept"]);
+    let with_a_command = format!(
+        "{kept}  - module: \"@resource/command\"\n    id: \"tool\"\n    params:\n      \
+         status: \"install\"\n      is_installed: \"test -e {0}/installed\"\n      \
+         install: \"touch {0}/installed\"\n",
+        target.display()
+    );
+    project.write_plan(&with_a_command);
+    let applied = project.lusid(&["--no-tui", "apply", MACHINE, "--yes"]);
+    assert_eq!(applied.code, Some(0), "{applied}");
+    project.write_plan(&kept);
+    let unnamed = json!({
+        "no_set": false,
+        "forgotten": [],
+        "forgotten_cut": null,
+        "waiting": [],
+        "waiting_cut": null,
+        "left": [{ "key": "command:tool", "paths": ["tool"] }],
+        "left_cut": null,
+        "held_by_others": [],
+        "held_by_others_cut": null,
+        "removing": [],
+        "removing_cut": null,
+    });
+
+    for _ in 0..2 {
+        // A preview drops nothing: the next one lists the same.
+        let (previewed, server) = project.mcp(&["mcp"], async |client| {
+            crate::mcp::plan_preview(client, MACHINE).await
+        });
+        assert_eq!(server.code, Some(0), "{server}");
+        assert_eq!(value(&previewed)["set_holds_unnamed"], unnamed, "{server}");
+    }
+
+    let applied = project.lusid(&["--no-tui", "apply", MACHINE, "--yes"]);
+    assert_eq!(applied.code, Some(0), "{applied}");
+    let log = &applied.stderr;
+    let left = "[set] the description stopped naming 1 thing(s) lusid made and leaves, \
+                which stay on the machine as they are, and which an apply drops from \
+                the set, so lusid tracks them no longer: command:tool (tool)";
+    let at = |said: &str| {
+        log.find(said)
+            .unwrap_or_else(|| panic!("{said}: {applied}"))
+    };
+    assert!(at(left) < at("[probe]"), "{applied}");
+    assert!(target.join("installed").is_file(), "{applied}");
+
+    let (run, _) = project.records().pop().expect("the last record");
+    assert!(run.ends_with("-apply"), "{run}");
+    let results = every_result(&project, &run);
+    let said: Vec<&Value> = entries(&results)
+        .into_iter()
+        .filter(|entry| entry["event"] == "SetHoldsUnnamed")
+        .collect();
+    assert_eq!(said.len(), 1, "{results:?}");
+    let mut entry = said[0].clone();
+    let fields = entry.as_object_mut().expect("an entry is an object");
+    assert!(fields.remove("seq").is_some() && fields.remove("at").is_some());
+    let mut wanted = unnamed.clone();
+    wanted["event"] = json!("SetHoldsUnnamed");
+    wanted["shortened"] = json!([]);
+    assert_eq!(entry, wanted);
+
+    // The apply dropped the entry: the next preview has nothing to say.
+    let (after, server) = project.mcp(&["mcp"], async |client| {
+        crate::mcp::plan_preview(client, MACHINE).await
+    });
+    assert_eq!(value(&after)["set_holds_unnamed"], Value::Null, "{server}");
 }
 
 /// A machine with two sets: the run's own, which holds a directory
@@ -482,6 +567,8 @@ fn the_events_tool_and_the_preview_tool_each_give_a_key_another_set_holds_with_t
         "forgotten_cut": null,
         "waiting": [],
         "waiting_cut": null,
+        "left": [],
+        "left_cut": null,
         "held_by_others": [{ "key": made, "paths": ["made"], "sets": ["wormfarm-nas"] }],
         "held_by_others_cut": null,
         "removing": [],

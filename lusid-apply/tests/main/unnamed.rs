@@ -92,6 +92,7 @@ fn a_dropped_file_lusid_found_is_left_reported_and_forgotten_and_one_lusid_chang
             "no_set": false,
             "forgotten": [listed(&scratch, "changed"), listed(&scratch, "found")],
             "waiting": [],
+            "left": [],
             "held_by_others": [],
             "removing": [],
         }),
@@ -121,6 +122,7 @@ fn a_machine_with_no_set_has_no_candidate_and_the_run_says_so_and_an_apply_makes
         "no_set": true,
         "forgotten": [],
         "waiting": [],
+        "left": [],
         "held_by_others": [],
         "removing": [],
     });
@@ -195,6 +197,7 @@ fn a_preview_reports_what_an_apply_would_forget_and_leaves_the_set_byte_for_byte
         "no_set": false,
         "forgotten": [listed(&scratch, "found")],
         "waiting": [],
+        "left": [],
         "held_by_others": [],
         "removing": [],
     });
@@ -308,4 +311,91 @@ fn a_worker_that_is_not_root_forgets_an_entry_through_the_start_that_keeps_its_s
             "{name}: {second}"
         );
     }
+}
+
+/// A plan of a file lusid makes, `stays`, and, with `tool`, a command
+/// whose `install` writes `installed` under the target of `scratch`.
+fn stays_and_a_command(scratch: &Scratch, tool: bool) -> String {
+    let target = scratch.target();
+    let target = target.display();
+    let stays = format!(
+        r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/file"
+    id: "stays"
+    params:
+      state: "present"
+      path: "{target}/stays"
+"#
+    );
+    let command = format!(
+        r#"  - module: "@resource/command"
+    id: "tool"
+    params:
+      status: "install"
+      is_installed: "test -e {target}/installed"
+      install: "touch {target}/installed"
+"#
+    );
+    match tool {
+        true => format!("{stays}{command}"),
+        false => stays,
+    }
+}
+
+/// A command lusid made, which the plan stops naming, is left: a preview
+/// says so and leaves the set byte for byte as it was, an apply says so,
+/// starts no probe and no operation for it and drops its entry, and
+/// what the command installed stands. The next run says nothing of it.
+#[test]
+fn a_dropped_command_lusid_made_is_left_on_the_machine_said_as_left_and_dropped_from_the_set_by_an_apply_and_a_preview_drops_nothing()
+ {
+    let scratch = Scratch::new();
+    let sets = sets_dir(scratch.dir.path());
+    scratch.apply(&stays_and_a_command(&scratch, true));
+    let made = json!({ "thing": "made" });
+    let stays = file(&scratch, "stays", "made");
+    assert_eq!(
+        readings(&sets),
+        [stays.clone(), ("command:tool".to_owned(), made)]
+    );
+    let before = fs::read(set_file(&sets)).expect("read the set");
+    let dropped = stays_and_a_command(&scratch, false);
+    let left = json!({
+        "no_set": false,
+        "forgotten": [],
+        "waiting": [],
+        "left": [{ "key": "command:tool", "paths": ["tool"] }],
+        "held_by_others": [],
+        "removing": [],
+    });
+
+    let preview = scratch.preview(&dropped);
+    assert_eq!(*unnamed(&preview), left, "{preview}");
+    assert_eq!(change_set(&preview)["removals"], json!([]), "{preview}");
+    assert_eq!(
+        fs::read(set_file(&sets)).expect("read the set"),
+        before,
+        "a preview drops nothing"
+    );
+
+    let run = scratch.run(&dropped, &["--yes"]);
+    assert_eq!(run.code, Some(0), "{run}");
+    assert_eq!(*unnamed(&run), left, "{run}");
+    assert_eq!(readings(&sets), [stays], "{run}");
+    assert!(run.events_named("OperationApplyStart").is_empty(), "{run}");
+    assert!(run.events_named("Removal").is_empty(), "{run}");
+    let names_the_tool = |event: &&Value| event.to_string().contains("command:tool");
+    assert_eq!(
+        run.events.iter().filter(names_the_tool).count(),
+        1,
+        "the one event that says it is left names it: {run}"
+    );
+    assert_eq!(scratch.target_holds(), ["installed", "stays"]);
+
+    let again = scratch.run(&dropped, &["--yes"]);
+    assert_eq!(again.code, Some(0), "{again}");
+    assert!(again.events_named(UNNAMED).is_empty(), "{again}");
 }

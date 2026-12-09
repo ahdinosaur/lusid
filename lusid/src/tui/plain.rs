@@ -2473,6 +2473,7 @@ mod tests {
             no_set: false,
             forgotten: vec![key("file:/etc/motd", "web/motd")],
             waiting: vec![key("apt:curl", "web/tools")],
+            left: Vec::new(),
             held_by_others: Vec::new(),
             removing: Vec::new(),
         });
@@ -2496,6 +2497,36 @@ mod tests {
                 "[set] the machine holds no set of this run's name, so nothing the \
                  description stopped naming is known: nothing is forgotten, and nothing \
                  waits on an undo"
+            )
+        );
+    }
+
+    /// The plain log says in a line of its own which things lusid made
+    /// are left: that each is still on the machine, and that lusid
+    /// tracks it no longer.
+    #[test]
+    fn the_plain_log_says_in_a_line_of_its_own_a_thing_that_is_left() {
+        let key = |key: &str, path: &str| lusid_apply_stdio::UnnamedKey {
+            key: key.parse().expect("a key"),
+            paths: vec![path.parse().expect("a path")],
+        };
+        let left = AppUpdate::SetHoldsUnnamed(lusid_apply_stdio::Unnamed {
+            waiting: vec![key("apt:curl", "web/tools")],
+            left: vec![
+                key("user:deploy", "web/deploy"),
+                key("command:web/tool", "web/tool"),
+            ],
+            ..Default::default()
+        });
+        assert_eq!(
+            digest(&left, &AppView::default()).as_deref(),
+            Some(
+                "[set] the description stopped naming 1 thing(s) lusid made, which stay on \
+                 the machine and in the set, and wait on their type's undo: apt:curl (web/tools)\n\
+                 [set] the description stopped naming 2 thing(s) lusid made and \
+                 leaves, which stay on the machine as they are, and which an apply \
+                 drops from the set, so lusid tracks them no longer: user:deploy (web/deploy), \
+                 command:web/tool (web/tool)"
             )
         );
     }

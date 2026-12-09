@@ -15,7 +15,7 @@ use rimu::{Spanned, Value};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::{AtomKey, ChangeKind, First, Made, Offline, ResourceChangeTrait, ResourceType};
+use crate::{AtomKey, ChangeKind, First, Made, Offline, ResourceChangeTrait, ResourceType, Undo};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum CommandParams {
@@ -331,10 +331,11 @@ impl ResourceType for Command {
         First::thing(Self::change(resource, state).is_none(), nothing_there)
     }
 
-    /// No undo is built for the type: a thing of it that lusid made stays,
-    /// and its entry waits.
-    fn undo(_made: &Made<'_>) -> Option<Self::Resource> {
-        None
+    /// A command has no undo: what its `install` did is not lusid's to
+    /// take back, so it is left behind. The entry is dropped and the
+    /// run says so.
+    fn undo(_made: &Made<'_>) -> Undo<Self::Resource> {
+        Undo::Leave
     }
 
     /// Nothing on the machine names what a command does, so the atom is

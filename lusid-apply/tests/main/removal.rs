@@ -46,6 +46,7 @@ fn removing_made(scratch: &Scratch) -> Value {
         "no_set": false,
         "forgotten": [],
         "waiting": [],
+        "left": [],
         "held_by_others": [],
         "removing": [listed(scratch, "made")],
     })

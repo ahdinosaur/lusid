@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::probe::{self, ProbeError};
-use crate::{AtomKey, ChangeKind, First, Made, Offline, ResourceChangeTrait, ResourceType};
+use crate::{AtomKey, ChangeKind, First, Made, Offline, ResourceChangeTrait, ResourceType, Undo};
 
 /// Byte payload of a file as it appears in [`FileState`] / [`FileChange`].
 ///
@@ -836,8 +836,11 @@ impl ResourceType for File {
     /// tell a file as lusid wrote it from one a person edited since, or
     /// put there by hand: whatever file or link is at the path is what
     /// the remove takes.
-    fn undo(made: &Made<'_>) -> Option<Self::Resource> {
-        (made.key.aspect().is_none() && made.first.made()).then(|| FileResource::Absent {
+    fn undo(made: &Made<'_>) -> Undo<Self::Resource> {
+        if made.key.aspect().is_some() || !made.first.made() {
+            return Undo::Wait;
+        }
+        Undo::Remove(FileResource::Absent {
             path: FilePath::new(made.key.name()),
             sudo: made.sudo,
         })
@@ -2176,18 +2179,20 @@ mod first_tests {
             File::undo(&Made { key, sudo, first })
         };
         for sudo in [false, true] {
-            let undo = made(&key, sudo, Did::Made).expect("a made file has an undo");
+            let Undo::Remove(undo) = made(&key, sudo, Did::Made) else {
+                panic!("a made file is removed");
+            };
             assert_eq!(undo, FileResource::Absent { path: path(), sudo });
             assert_eq!(File::key(&undo, &"dropped"), key, "the undo is of the key");
             let change = File::change(&undo, &FileState::Present).expect("a file there is removed");
             assert_eq!(change.kind(), ChangeKind::Removed);
             assert!(File::change(&undo, &FileState::Absent).is_none());
         }
-        assert_eq!(made(&key, false, Did::Changed), None);
-        assert_eq!(made(&key, false, Did::Found), None);
+        assert_eq!(made(&key, false, Did::Changed), Undo::Wait);
+        assert_eq!(made(&key, false, Did::Found), Undo::Wait);
         for aspect in ["mode", "user", "group"] {
             let key = key.clone().with_aspect(aspect);
-            assert_eq!(made(&key, false, Did::Made), None, "{aspect}");
+            assert_eq!(made(&key, false, Did::Made), Undo::Wait, "{aspect}");
         }
         // By the key's type, for any atom.
         let first = First::Thing(Did::Made);
@@ -2198,8 +2203,12 @@ mod first_tests {
                 first,
             })
         };
-        assert!(matches!(made(&key), Some(crate::Resource::File(_))));
-        assert_eq!(made(&AtomKey::new("apt", "curl")), None, "no undo is built");
+        assert!(matches!(made(&key), Undo::Remove(crate::Resource::File(_))));
+        assert_eq!(
+            made(&AtomKey::new("apt", "curl")),
+            Undo::Wait,
+            "no undo is built"
+        );
     }
 
     /// The probe of a file wanted gone reads the path itself: a link is

@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::probe::{self, ProbeError};
-use crate::{AtomKey, ChangeKind, First, Made, Offline, ResourceChangeTrait, ResourceType};
+use crate::{AtomKey, ChangeKind, First, Made, Offline, ResourceChangeTrait, ResourceType, Undo};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum DirectoryParams {
@@ -646,8 +646,8 @@ impl ResourceType for Directory {
 
     /// No undo is built for the type: a thing of it that lusid made stays,
     /// and its entry waits.
-    fn undo(_made: &Made<'_>) -> Option<Self::Resource> {
-        None
+    fn undo(_made: &Made<'_>) -> Undo<Self::Resource> {
+        Undo::Wait
     }
 
     /// The directory itself, however it is asked to be, has no aspect.

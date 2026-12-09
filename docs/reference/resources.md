@@ -203,16 +203,24 @@ The table has, for each type, the probed state that counts as nothing there. An 
 
 ## A type's undo
 
-A description that stops naming a thing lusid [made](#what-lusid-did-first) has the thing removed, where its type has an undo. An apply makes each removal before anything else it does, behind an ask that shows it or as the change set of a preview holds it: see [What the description stopped naming](./cli.md#what-the-description-stopped-naming).
+A description that stops naming a thing lusid [made](#what-lusid-did-first) has the thing removed, where its type's undo removes it. An apply makes each removal before anything else it does, behind an ask that shows it or as the change set of a preview holds it: see [What the description stopped naming](./cli.md#what-the-description-stopped-naming).
 
-A type's undo is the atom that wants the thing gone, read from the machine's [managed set](./lusid-toml.md#set) alone: the thing's key, whether its item reached it under `sudo`, and what lusid did first. So a removal does to a thing what an item that wants it gone does.
+A type's undo is one of three answers, read from the machine's [managed set](./lusid-toml.md#set) alone: the thing's key, whether its item reached it under `sudo`, and what lusid did first.
+
+- **The thing is removed.** The answer is the atom that wants the thing gone, so a removal does to a thing what an item that wants it gone does.
+- **The thing is left.** lusid never takes a thing of the type back, since it may hold what lusid did not write. The thing stays on the machine as it is, with no probe and no operation. The run says so, and an apply drops the thing from the set, so lusid tracks it no longer.
+- **The thing waits.** The type's undo is not built yet. The thing stays on the machine and in the set, and each run says that it waits.
 
 | Resource | Undo of a thing lusid made |
 | --- | --- |
 | `file`, `secret` | The file is deleted, as `state: "absent"` at its path does, under `sudo` where the item had `sudo: true`. |
-| Every other type | None yet. The thing stays on the machine and in the set, and each run says that it waits. |
+| `user`, `group` | Left. The user or the group stays as it is, and its entry is dropped. An item with `state: "absent"` is what removes one. |
+| `git` | Left. The checkout stays as it is, and its entry is dropped. |
+| `command` | Left. What its `install` did stays, and its entry is dropped. |
+| `apt`, `apt-repo`, `aur`, `directory`, `flatpak`, `flatpak-remote`, `pacman`, `podman`, `systemd` | None yet. The thing stays on the machine and in the set, and each run says that it waits. |
 
 - **Only a thing lusid made has an undo.** A thing lusid found or changed is left as lusid last left it and forgotten. A file's `mode`, `user` and `group` are never made, so they have none.
+- **A thing that is left is still counted** by the refusal of a run that would remove [every thing lusid made](./cli.md#what-the-description-stopped-naming): a description that drops its last made thing is refused, whatever the thing's type.
 - **A file is deleted whatever it holds now.** The set holds nothing of a file's content. So a file a person has edited since lusid wrote it is deleted as any made file is, and so is one a person put by hand at a path the set names as made. The ask shows each removal before it is made.
 - **A link at the path is removed, and never what it leads to.** The removal reads the path itself and follows no link, so a link whose target is missing is removed too.
 - **Nothing at the path is nothing to do.** The run says so and drops the thing from the set, with nothing asked.
@@ -358,6 +366,8 @@ Run a shell command idempotently - gated by an `is_installed` probe.
 An item with no `is_installed`, or a blank one, is refused as a plan error at the item, before anything is probed: lusid knows whether the thing is installed only by that command, and runs neither `install` nor `uninstall` on a guess. For an `install` that runs on every apply, say so with `is_installed: "false"`, and for an `uninstall` that does, with `is_installed: "true"`. Such an item changes on every apply, so a preview of its plan never answers that nothing would change.
 
 `is_installed` is the item's probe, so lusid runs it whenever it probes the item: in an apply, and in a preview, which changes nothing else. Write one that only reads.
+
+A command has no undo. Where the description stops naming one that lusid ran, lusid runs nothing, not its `uninstall` either: what the command did is left behind, the run says so, and an apply drops it from the set. See [A type's undo](#a-types-undo). To take it back, keep the item with `status: "uninstall"` for one more apply.
 
 ---
 
@@ -561,6 +571,8 @@ Clone or update a git working tree.
 | `update` | boolean | optional | Default `true`. Pulls a checkout that is on a branch on every apply, fast-forward only, and fetches before a checkout of `version`. |
 | `force` | boolean | optional | Default `false`. `true` goes on where the working tree has local changes, and a checkout of `version` then discards them. A pull stays fast-forward only. |
 
+A checkout has no undo. Where the description stops naming one that lusid cloned, the working tree is left behind as it is, the run says so, and an apply drops it from the set. See [A type's undo](#a-types-undo).
+
 ---
 
 ## `@resource/group`
@@ -582,6 +594,8 @@ Manage a Unix group.
 | --- | --- |
 | `"present"` | `name` (required), `gid` (optional), `system` (bool, optional), `append_users` (list of string, optional). |
 | `"absent"` | `name` (required). |
+
+A group lusid made that the description stops naming is left in place: the run says so, and an apply drops it from the set. See [A type's undo](#a-types-undo). `state: "absent"` is what removes a group.
 
 ---
 
@@ -736,5 +750,7 @@ Manage a Unix user.
 | `"absent"` | `name` (required), `remove_home` (bool, optional). |
 
 `append_groups` is append-only: missing groups are added, existing memberships are left alone, and groups not listed here are **not** removed.
+
+A user lusid made that the description stops naming is left in place, with its home: the run says so, and an apply drops it from the set. See [A type's undo](#a-types-undo). `state: "absent"` is what removes a user.
 
 The plan does not set passwords. Combine with `@resource/command` shelling out to `chpasswd` for that - see the [arch-desktop example](../../examples/arch-desktop/).

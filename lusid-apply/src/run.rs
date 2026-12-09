@@ -45,20 +45,22 @@
 //!   keys recorded at a path under its selection. One lusid found or
 //!   changed is forgotten: an apply asks for its entry to be dropped
 //!   ([`Effect::Forget`]), and a preview only says so. One lusid made
-//!   is removed where its type has an undo, below, and else stays in
-//!   the set and waits on its type's undo. A candidate that
-//!   another set of the machine holds ([`Others`]) is dropped from the
-//!   run's set the same way, whatever lusid did first to it, and never
-//!   waits: the thing is that description's still. The run says all
-//!   three ([`AppUpdate::SetHoldsUnnamed`]), the last with each such
-//!   set's name, and says where the machine has no set, which leaves
-//!   nothing to read. No operation is asked for a key that is forgotten
-//!   or dropped: its thing stays as lusid last left it.
-//! - **The removals.** A candidate lusid made whose type has an undo
-//!   ([`Resource::undo`]) is removed by an apply, before the first
-//!   epoch's probes, so before every addition. The undo is the atom that
-//!   wants the thing gone, and a removal is that atom's probe and its
-//!   change.
+//!   goes by its type's undo ([`Undo`]): it is removed, below; or it is
+//!   left, where the type says lusid never takes such a thing back, and
+//!   its entry is dropped by the same effect, with no probe; or it
+//!   stays in the set and waits, where the type's undo is not built. A
+//!   candidate that another set of the machine holds ([`Others`]) is
+//!   dropped from the run's set the same way, whatever lusid did first
+//!   to it, and never waits: the thing is that description's still. The
+//!   run says each ([`AppUpdate::SetHoldsUnnamed`]), the last with each
+//!   such set's name, and says where the machine has no set, which
+//!   leaves nothing to read. No operation is asked for a key that is
+//!   forgotten, left or dropped: its thing stays as it is.
+//! - **The removals.** A candidate lusid made whose type's undo is an
+//!   atom ([`Resource::undo`], [`Undo::Remove`]) is removed by an apply,
+//!   before the first epoch's probes, so before every addition. The undo
+//!   is the atom that wants the thing gone, and a removal is that atom's
+//!   probe and its change.
 //!   - An apply reads the sets again once it is their writer
 //!     ([`Effect::Reread`]): the candidates came of a read that held no
 //!     lock. A key another set has come to hold is dropped and left.
@@ -86,7 +88,8 @@
 //!   a description emptied by mistake would read so. It is the one
 //!   effect of that call, so nothing is forgotten, no key is dropped as
 //!   another set's and nothing is probed. A candidate another set holds
-//!   counts, and so does one whose type has no undo.
+//!   counts, and so does one whose type leaves the thing or has no
+//!   undo built.
 //! - **The change phase** ([`Phase::Change`]). The operations of the
 //!   epoch's changes are ordered into operation epochs, merged by family
 //!   within each, and run one at a time.
@@ -207,7 +210,7 @@ use lusid_plan::{
 };
 use lusid_resource::{
     AtomKey, Left, Made, Offline, Resource, ResourceChange, ResourceChangeTrait, ResourceState,
-    ResourceStateError,
+    ResourceStateError, Undo,
 };
 use lusid_secrets::Redactor;
 use lusid_tree::Tree;
@@ -870,11 +873,13 @@ impl Run {
                     held_by_others,
                 } = candidates;
                 let mut waiting = Vec::new();
+                let mut left = Vec::new();
                 let mut to_remove = Vec::new();
                 for (entry, undo) in made {
                     match undo {
-                        Some(undo) => to_remove.push(Removing { entry, undo }),
-                        None => waiting.push(entry),
+                        Undo::Remove(undo) => to_remove.push(Removing { entry, undo }),
+                        Undo::Leave => left.push(entry),
+                        Undo::Wait => waiting.push(entry),
                     }
                 }
                 removing = removal_order(to_remove);
@@ -891,6 +896,7 @@ impl Run {
                     no_set: false,
                     forgotten: said(&forgotten),
                     waiting: said(&waiting),
+                    left: said(&left),
                     held_by_others: held_by_others
                         .iter()
                         .map(|(entry, sets)| HeldByOthers {
@@ -904,8 +910,11 @@ impl Run {
                         .map(|Removing { entry, .. }| key_of(entry))
                         .collect(),
                 };
-                // One write of the set drops both kinds.
+                // One write of the set drops all three kinds. A thing
+                // that is left is dropped as a forgotten one is: with no
+                // probe, no operation and nobody asked.
                 let mut entries = forgotten;
+                entries.extend(left);
                 entries.extend(held_by_others.into_iter().map(|(entry, _)| entry));
                 if !entries.is_empty() && !matches!(self.writes, Writes::Off) {
                     effects.push(Effect::Forget { entries });
@@ -2541,10 +2550,11 @@ pub(crate) struct Candidates {
     /// last left it.
     pub(crate) forgotten: Vec<Entry>,
     /// Those lusid made, which no other set holds, each with its type's
-    /// undo ([`Resource::undo`]). An apply removes one that has an
-    /// undo, and one that has none stays in the set and waits on its
-    /// type's undo.
-    pub(crate) made: Vec<(Entry, Option<Resource>)>,
+    /// undo ([`Resource::undo`]). An apply removes one whose undo is an
+    /// atom, leaves and forgets one whose type says the thing is left,
+    /// and one whose type's undo is not built stays in the set and
+    /// waits on it.
+    pub(crate) made: Vec<(Entry, Undo<Resource>)>,
     /// Those another set of the machine holds, whatever lusid did first
     /// to each, with the names of the sets that hold it. An apply drops
     /// each entry, and the thing is never removed: it is another
@@ -2609,7 +2619,8 @@ impl Candidates {
 /// of what lusid did first: no removal is to read it as its own. Of the
 /// rest, one lusid made ([`First::made`](lusid_resource::First::made))
 /// is listed with its type's undo ([`Resource::undo`]), by which it is
-/// to be removed, or with none, where it waits. Any other is forgotten.
+/// to be removed, to be left and dropped, or to wait. Any other is
+/// forgotten.
 pub(crate) fn candidates(
     held: Vec<Entry>,
     tree: &PlanFlatTree<Atom>,
@@ -3416,6 +3427,11 @@ mod tests {
                     true => String::new(),
                     false => format!(", held by others [{}]", held_by_others.join(", ")),
                 };
+                // Said only where a thing is left.
+                let left = match unnamed.left.is_empty() {
+                    true => String::new(),
+                    false => format!(", left [{}]", listed(&unnamed.left)),
+                };
                 // Said only where the run is to remove a thing.
                 let removing = match unnamed.removing.is_empty() {
                     true => String::new(),
@@ -3424,7 +3440,8 @@ mod tests {
                 match unnamed.no_set {
                     true => "SetHoldsUnnamed: no set".to_string(),
                     false => format!(
-                        "SetHoldsUnnamed: forgotten [{}], waiting [{}]{held_by_others}{removing}",
+                        "SetHoldsUnnamed: forgotten [{}], waiting \
+                         [{}]{left}{held_by_others}{removing}",
                         listed(&unnamed.forgotten),
                         listed(&unnamed.waiting)
                     ),
@@ -3599,6 +3616,192 @@ mod tests {
         assert_eq!(operated_for(&effects), Vec::<Vec<String>>::new());
         let forgets = |effect: &Effect<Failure>| matches!(effect, Effect::Forget { .. });
         assert_eq!(effects.iter().filter(|effect| forgets(effect)).count(), 1);
+    }
+
+    /// A dropped user, group, git checkout and command that lusid made
+    /// are each left: the run asks for no probe and no operation of any,
+    /// says each apart from what is forgotten and what waits, and an
+    /// apply asks for each entry to be dropped, whole, by its one
+    /// forget, so none is left in the set. Nobody is asked, and no
+    /// removal is made or said.
+    #[test]
+    fn a_dropped_user_group_git_checkout_and_command_lusid_made_each_give_no_probe_and_no_operation_a_report_and_no_entry_left_in_the_set_after_an_apply()
+     {
+        let set = left_and_kept();
+        let mut run = two_epochs_started(asks(), &[]);
+
+        let begun: Vec<Effect<Failure>> = run.begin(Some(set.clone()), &Others::default());
+
+        assert_eq!(
+            told(&begun),
+            [
+                "-> forget: file:/found-gone, user:deploy, group:www, git:/srv/site, \
+                 command:web/tool",
+                LEFT_SAID,
+                FIRST_PROBES,
+            ],
+        );
+        let Some(Effect::Forget { entries }) = begun.first() else {
+            panic!("the first effect forgets");
+        };
+        assert_eq!(*entries, set[1..=5], "each entry is named whole");
+        let effects = stepped_to_its_end((run, begun), |atom| probed(atom, present()));
+        assert_eq!(operated_for(&effects), Vec::<Vec<String>>::new());
+        let said = told(&effects);
+        let of_a_thing_left = |line: &&String| {
+            ["user:", "group:", "git:", "command:"]
+                .iter()
+                .any(|key| line.contains(key))
+        };
+        assert_eq!(
+            said.iter().filter(of_a_thing_left).collect::<Vec<_>>(),
+            [&said[0], &said[1]],
+            "nothing but the forget and the report names a thing that is left: no probe, \
+             no ask, no removal",
+        );
+        let reads_again = |effect: &Effect<Failure>| matches!(effect, Effect::Reread { .. });
+        assert!(!effects.iter().any(reads_again), "nothing is removed");
+    }
+
+    /// A preview says the same of each thing that is left, and asks for
+    /// no entry to be dropped: it writes nothing. Its change set holds
+    /// no removal of one.
+    #[test]
+    fn a_preview_says_each_dropped_user_group_git_checkout_and_command_lusid_made_as_left_and_asks_for_no_entry_to_be_dropped()
+     {
+        let mut preview = two_epochs_started(Writes::Off, &[]);
+
+        let begun: Vec<Effect<Failure>> = preview.begin(Some(left_and_kept()), &Others::default());
+
+        assert_eq!(told(&begun), [LEFT_SAID, FIRST_PROBES]);
+        let effects = stepped_to_its_end((preview, begun), |atom| probed(atom, present()));
+        let forgets = |effect: &Effect<Failure>| matches!(effect, Effect::Forget { .. });
+        assert!(!effects.iter().any(forgets), "a preview drops nothing");
+        let change_set = effects.iter().find_map(|effect| match effect {
+            Effect::Emit(AppUpdate::ChangeSet(change_set)) => Some(change_set),
+            _ => None,
+        });
+        let change_set = change_set.expect("a preview ends with its change set");
+        assert!(change_set.removals().is_empty(), "no change set holds one");
+    }
+
+    /// An apply held to a change set leaves and forgets the same keys,
+    /// though its change set holds none of them: no approval covers a
+    /// thing that is left, as none covers a forgotten key.
+    #[test]
+    fn an_apply_held_to_a_change_set_leaves_and_forgets_a_dropped_user_though_its_change_set_holds_no_such_key()
+     {
+        let mut preview = two_epochs_started(Writes::Off, &[]);
+        let begun: Vec<Effect<Failure>> = preview.begin(Some(left_and_kept()), &Others::default());
+        let previewed = stepped_to_its_end((preview, begun), |atom| probed(atom, present()));
+        let change_set = previewed.iter().find_map(|effect| match effect {
+            Effect::Emit(AppUpdate::ChangeSet(change_set)) => Some(change_set),
+            _ => None,
+        });
+        let change_set = change_set.expect("a preview ends with its change set");
+        let mut run = two_epochs_started_held_to(change_set);
+
+        let begun: Vec<Effect<Failure>> = run.begin(Some(left_and_kept()), &Others::default());
+
+        assert_eq!(
+            told(&begun)[..2],
+            [
+                "-> forget: file:/found-gone, user:deploy, group:www, git:/srv/site, \
+                 command:web/tool",
+                LEFT_SAID,
+            ],
+        );
+    }
+
+    /// A set of one made thing the plan still names, one found file it
+    /// dropped, and a made user, group, git checkout and command it
+    /// dropped: each of the four is of a type lusid never removes.
+    fn left_and_kept() -> Vec<Entry> {
+        vec![
+            // The plan names one thing lusid made still, so the run is
+            // not refused.
+            held("file:/a", "a", MADE),
+            held("file:/found-gone", "web/found-gone", FOUND),
+            held("user:deploy", "web/deploy", MADE),
+            held("group:www", "web/www", MADE),
+            held("git:/srv/site", "web/site", MADE),
+            held("command:web/tool", "web/tool", MADE),
+        ]
+    }
+
+    const LEFT_SAID: &str = "SetHoldsUnnamed: forgotten [file:/found-gone (web/found-gone)], \
+                             waiting [], left [user:deploy (web/deploy), group:www (web/www), \
+                             git:/srv/site (web/site), command:web/tool (web/tool)]";
+
+    const FIRST_PROBES: &str = "-> probe, of epoch 0: 2 (ResourceStatesNodeStart file:/a), \
+                                4 (ResourceStatesNodeStart file:/b)";
+
+    /// A dropped thing lusid made of a type whose undo is not built
+    /// still stays in the set and is reported as waiting, beside a
+    /// thing that is left: a package, an apt repository, a unit, a
+    /// flatpak with its remote, a container and a directory each wait,
+    /// and no forget names one.
+    #[test]
+    fn a_dropped_thing_lusid_made_of_a_type_whose_undo_is_not_built_still_stays_in_the_set_and_is_reported_as_waiting_beside_a_thing_that_is_left()
+     {
+        let unit = First::Unit {
+            enabling: Did::Made,
+            starting: Some(Did::Made),
+        };
+        let waits = [
+            "apt:curl",
+            "pacman:curl",
+            "aur:paru",
+            "apt-repo:docker",
+            "flatpak:org.gnome.Maps",
+            "flatpak-remote:flathub",
+            "podman:web",
+            "directory:/srv/site",
+        ];
+        let mut set = vec![
+            held("file:/a", "a", MADE),
+            held("user:deploy", "web/deploy", MADE),
+            held("systemd:web.service", "web/unit", unit),
+        ];
+        set.extend(waits.iter().map(|key| held(key, "web/waits", MADE)));
+        let mut run = two_epochs_started(asks(), &[]);
+
+        let begun: Vec<Effect<Failure>> = run.begin(Some(set), &Others::default());
+
+        let waiting: Vec<String> = std::iter::once("systemd:web.service (web/unit)".to_owned())
+            .chain(waits.iter().map(|key| format!("{key} (web/waits)")))
+            .collect();
+        assert_eq!(
+            told(&begun),
+            [
+                "-> forget: user:deploy".to_owned(),
+                format!(
+                    "SetHoldsUnnamed: forgotten [], waiting [{}], left [user:deploy (web/deploy)]",
+                    waiting.join(", ")
+                ),
+                FIRST_PROBES.to_owned(),
+            ],
+        );
+        let effects = stepped_to_its_end((run, begun), |atom| probed(atom, present()));
+        assert_eq!(operated_for(&effects), Vec::<Vec<String>>::new());
+    }
+
+    /// The refusal of a run that would remove every key lusid made
+    /// counts a thing that is left: a plan that stops naming a made
+    /// user and a made command, and names nothing else lusid made, is
+    /// refused, a preview and an apply alike. Nothing is forgotten and
+    /// nothing is said as left.
+    #[test]
+    fn a_run_that_drops_every_made_key_is_refused_though_each_is_of_a_type_whose_thing_is_left() {
+        let set = [
+            held("file:/b", "b", FOUND),
+            held("user:deploy", "web/deploy", MADE),
+            held("command:web/tool", "web/tool", MADE),
+        ];
+        assert_eq!(
+            begun_on(&set, &Others::default(), &[]),
+            ["-> end: every made key dropped: user:deploy, command:web/tool"],
+        );
     }
 
     /// [`held`], with the keys its atom required and whether its item
@@ -3974,7 +4177,7 @@ mod tests {
             .collect()
     }
 
-    /// A made candidate whose type has an undo is a `removed` change of
+    /// A made candidate whose type's undo removes it is a `removed` change of
     /// a preview's change set, where its thing is there: the preview
     /// probes each removal, with no second read of the sets, and forgets
     /// and removes nothing. One whose thing is gone already is no entry.

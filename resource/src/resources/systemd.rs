@@ -16,6 +16,7 @@ use thiserror::Error;
 
 use crate::{
     AtomKey, ChangeKind, Did, First, Left, Made, Offline, ResourceChangeTrait, ResourceType, Scope,
+    Undo,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -255,8 +256,8 @@ impl ResourceType for Systemd {
 
     /// No undo is built for the type: a thing of it that lusid made stays,
     /// and its entry waits.
-    fn undo(_made: &Made<'_>) -> Option<Self::Resource> {
-        None
+    fn undo(_made: &Made<'_>) -> Undo<Self::Resource> {
+        Undo::Wait
     }
 
     fn key(resource: &Self::Resource, _path: &impl Display) -> AtomKey {

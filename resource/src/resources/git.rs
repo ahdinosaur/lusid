@@ -14,7 +14,7 @@ use rimu::Spanned;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::{AtomKey, ChangeKind, First, Made, Offline, ResourceChangeTrait, ResourceType};
+use crate::{AtomKey, ChangeKind, First, Made, Offline, ResourceChangeTrait, ResourceType, Undo};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GitParams {
@@ -234,10 +234,11 @@ impl ResourceType for Git {
         First::thing(Self::change(resource, state).is_none(), nothing_there)
     }
 
-    /// No undo is built for the type: a thing of it that lusid made stays,
-    /// and its entry waits.
-    fn undo(_made: &Made<'_>) -> Option<Self::Resource> {
-        None
+    /// A checkout has no undo: it is left behind, since a working tree
+    /// may hold work lusid did not write. The entry is dropped and the
+    /// run says so.
+    fn undo(_made: &Made<'_>) -> Undo<Self::Resource> {
+        Undo::Leave
     }
 
     fn key(resource: &Self::Resource, _path: &impl Display) -> AtomKey {

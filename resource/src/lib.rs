@@ -8,7 +8,7 @@ pub use crate::catalog::{CatalogEntry, catalog};
 pub use crate::first::{Did, First};
 pub use crate::key::{AtomKey, AtomKeyError, Scope};
 pub use crate::resources::*;
-pub use crate::undo::Made;
+pub use crate::undo::{Made, Undo};
 
 use async_trait::async_trait;
 use lusid_causality::CausalityTree;
@@ -160,15 +160,21 @@ pub trait ResourceType {
     fn first(resource: &Self::Resource, state: &Self::State) -> First;
 
     /// The undo of a thing of this type that lusid made, as `made`, what
-    /// a managed set's entry says of it: the atom that wants the thing
-    /// gone. A removal probes that atom and makes its change, so what a
-    /// removal does to a thing is what a plan that wants it gone does.
-    /// A pure function of `made`.
+    /// a managed set's entry says of it. A pure function of `made`, and
+    /// one of three answers.
     ///
-    /// `None` where the type has no undo, and for a key of the type that
-    /// is never made, as an aspect of a thing: a removal leaves the
-    /// thing, and its entry waits.
-    fn undo(made: &Made<'_>) -> Option<Self::Resource>;
+    /// [`Undo::Remove`] holds the atom that wants the thing gone. A
+    /// removal probes that atom and makes its change, so what a removal
+    /// does to a thing is what a plan that wants it gone does.
+    ///
+    /// [`Undo::Leave`] is of a type whose things lusid never takes
+    /// back: the thing stays, with no probe and no operation, the run
+    /// says so and an apply drops its entry.
+    ///
+    /// [`Undo::Wait`] is of a type whose undo is not built, and of a
+    /// key of the type that is never made, as an aspect of a thing: the
+    /// thing stays, and its entry waits in the set.
+    fn undo(made: &Made<'_>) -> Undo<Self::Resource>;
 
     /// What `resource` is on the machine: this type, what names the thing
     /// there and, where one item makes several atoms, which aspect of the
@@ -808,10 +814,10 @@ impl Resource {
         }
     }
 
-    /// The undo of the thing `made` names, a thing lusid made: the atom
-    /// that wants it gone, by [`ResourceType::undo`] of the key's type.
-    /// `None` where that type has no undo, and for a key of no type.
-    pub fn undo(made: &Made<'_>) -> Option<Resource> {
+    /// The undo of the thing `made` names, a thing lusid made, by
+    /// [`ResourceType::undo`] of the key's type. A key of no type
+    /// waits, as one whose type has no undo built.
+    pub fn undo(made: &Made<'_>) -> Undo<Resource> {
         match made.key.resource_type() {
             Apt::ID => Apt::undo(made).map(Resource::Apt),
             AptRepo::ID => AptRepo::undo(made).map(Resource::AptRepo),
@@ -827,7 +833,7 @@ impl Resource {
             Systemd::ID => Systemd::undo(made).map(Resource::Systemd),
             User::ID => User::undo(made).map(Resource::User),
             Group::ID => Group::undo(made).map(Resource::Group),
-            _ => None,
+            _ => Undo::Wait,
         }
     }
 
@@ -1502,6 +1508,55 @@ mod tests {
         });
 
         assert_eq!(present.host_sources(root()), []);
+    }
+
+    fn undo_of(key: &AtomKey, sudo: bool, first: First) -> Undo<Resource> {
+        Resource::undo(&Made { key, sudo, first })
+    }
+
+    /// A user, a group, a git checkout and a command that lusid made are
+    /// each left: the type's undo says so, whether or not the item
+    /// reached the thing under `sudo`, and gives no atom to probe.
+    #[test]
+    fn the_undo_of_a_user_a_group_a_git_checkout_and_a_command_lusid_made_each_answers_that_the_thing_is_left()
+     {
+        let made = First::Thing(Did::Made);
+        for key in [
+            AtomKey::new("user", "deploy"),
+            AtomKey::new("group", "www"),
+            AtomKey::new("git", "/srv/site"),
+            AtomKey::new("command", "web/tool"),
+        ] {
+            for sudo in [false, true] {
+                assert_eq!(undo_of(&key, sudo, made), Undo::Leave, "{key}, sudo {sudo}");
+            }
+        }
+    }
+
+    /// A type whose undo is not built answers that its key waits, and so
+    /// does a key of no type.
+    #[test]
+    fn the_undo_of_a_type_whose_undo_is_not_built_answers_that_its_key_waits() {
+        let made = First::Thing(Did::Made);
+        let unit = First::Unit {
+            enabling: Did::Made,
+            starting: Some(Did::Made),
+        };
+        for key in [
+            AtomKey::new("apt", "curl"),
+            AtomKey::new("pacman", "curl"),
+            AtomKey::new("aur", "paru"),
+            AtomKey::new("apt-repo", "docker"),
+            AtomKey::new("flatpak", "org.gnome.Maps"),
+            AtomKey::new("flatpak-remote", "flathub"),
+            AtomKey::new("podman", "web"),
+            AtomKey::new("directory", "/srv/site"),
+            AtomKey::new("no-such-type", "thing"),
+        ] {
+            assert_eq!(undo_of(&key, false, made), Undo::Wait, "{key}");
+        }
+        let key = AtomKey::new("systemd", "nginx.service");
+        assert_eq!(undo_of(&key, false, unit), Undo::Wait);
     }
 }
 

@@ -16,7 +16,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-use crate::{AtomKey, ChangeKind, First, Made, Offline, ResourceChangeTrait, ResourceType, Scope};
+use crate::{
+    AtomKey, ChangeKind, First, Made, Offline, ResourceChangeTrait, ResourceType, Scope, Undo,
+};
 
 /// Plan-level parameters for the `@resource/podman` resource.
 ///
@@ -523,8 +525,8 @@ impl ResourceType for Podman {
 
     /// No undo is built for the type: a thing of it that lusid made stays,
     /// and its entry waits.
-    fn undo(_made: &Made<'_>) -> Option<Self::Resource> {
-        None
+    fn undo(_made: &Made<'_>) -> Undo<Self::Resource> {
+        Undo::Wait
     }
 
     /// `sudo` picks root's containers, and without it the name is one of

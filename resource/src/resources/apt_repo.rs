@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::warn;
 
-use crate::{AtomKey, ChangeKind, First, Made, Offline, ResourceChangeTrait, ResourceType};
+use crate::{AtomKey, ChangeKind, First, Made, Offline, ResourceChangeTrait, ResourceType, Undo};
 
 const KEYRINGS_DIR: &str = "/etc/apt/keyrings";
 const SOURCES_LIST_DIR: &str = "/etc/apt/sources.list.d";
@@ -439,8 +439,8 @@ impl ResourceType for AptRepo {
 
     /// No undo is built for the type: a thing of it that lusid made stays,
     /// and its entry waits.
-    fn undo(_made: &Made<'_>) -> Option<Self::Resource> {
-        None
+    fn undo(_made: &Made<'_>) -> Undo<Self::Resource> {
+        Undo::Wait
     }
 
     fn key(resource: &Self::Resource, _path: &impl Display) -> AtomKey {
