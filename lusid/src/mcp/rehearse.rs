@@ -1090,6 +1090,7 @@ setup: (params, system) =>
                 "selection": null,
                 "counts": null,
                 "covers": null,
+                "set_names_another_plan": null,
                 "vm": "booting",
             }))
         );

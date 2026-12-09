@@ -542,6 +542,7 @@ On a terminal, with neither `--no-tui` nor `--json`, `runs <machine> <run>` draw
   - A yes is kept by a screen that is left before the cancel is written: lusid gives the terminal back and waits for it, unless a signal ends lusid first. Where it then fails, lusid says so on stderr.
 - **A run that did not end** reads `run did not end: its record holds no final event` in the header, and lusid exits `1` as with the plain log.
 - **A run that leaves a handler owed** has a pane `left owed` below the one of a stop, once the run is over: it ended, or it did not end. The pane names each item whose `on_change` the run leaves owed, by its path, as the plain log's `[left owed]` line does, and a screen too short for them all counts the rest. The screen of a live run that ended so has it too.
+- **A run whose set names another plan file** has a pane `set` above the pages, from before its first probe on: the plain log's `[set]` line, in its words.
 - **A run the machine keeps no record of** leaves no screen up: the refusal is printed as with no terminal.
 - **A run that was told to stop by anyone** says so on every screen of it, since the run's record does: the header reads `stopping: told to stop by a cancel`, or `by a signal to its worker`, the footer reads `told to stop, and stops once what it has out has ended`, and `x` is offered no more. An ask to cancel that stands then goes.
 - `runs <machine> <run> --cancel` tells the run to stop before the screen is drawn. Its line that the run was told is on stderr, so it shows once the screen is left.
@@ -1067,7 +1068,8 @@ It sets `readOnlyHint` to `false`, since reaching a machine writes lusid's own f
       "shortened": []
     }
   ],
-  "selection": []
+  "selection": [],
+  "set_names_another_plan": null
 }
 ```
 
@@ -1086,6 +1088,7 @@ It sets `readOnlyHint` to `false`, since reaching a machine writes lusid's own f
 - `selection` holds the names the change set covers, as the change set holds them, and is empty for the whole plan.
 - `counts` holds how many `atoms` the change set answers for, how many of them `would_change`, how many are `unknown`, and how many plan items' `handlers` would fire.
 - The digest and the counts are of the whole change set, whatever `cut` says of the list. `covers` says so in a sentence, with what the change set covers and what the preview found. For a selection it opens `The part of the plan that web/nginx selects`, and counts the atoms that were pulled in.
+- `set_names_another_plan` is `null`, but where the machine's [managed set](./lusid-toml.md#set) was last written by another plan file than the preview's: it then holds the `set`, the plan file it `named` and the preview's own `plan`, as the plain log's [`[set]` line](#output) says them. Two descriptions were given one set's name, or the plan file moved. Nothing is refused for it.
 
 Where nothing would change, every atom's `answer` is `NoChange`, `counts` holds `0` for `would_change`, `unknown` and `handlers`, and `covers` says `Nothing would change.` Where no atom would change and a handler left owed would fire, `covers` says `No atom would change, and 1 handler(s) left owed would fire.`, and the change set is one to apply.
 
@@ -1272,6 +1275,7 @@ It sets `readOnlyHint` to `false` and leaves `destructiveHint` unset, as `plan_t
   | `HandlersOwed`, `HandlersSettled` | The `items`, each by its path: for the first, those whose `on_change` handlers came to be owed, and for the second, those settled. |
   | `HandlersCarriedIn` | What an apply carried in from the apply before it: the `items` of its own plan file that were left owed, each with its `item` and the `run` that left it, those `of_other_plans`, each with its `plan` too, and `not_read`, the `run` whose record could not be read for them with `why`, or `null`. |
   | `HandlersDropped` | The `items` a run carried in and drops, each with its `item` and `why`: `ItemGone`, `NoOnChange` or `NoAtom`. |
+  | `SetNamesAnotherPlan` | The machine's managed set, `set`, was last written by the plan file `named`, another than the run's own, `plan`. It comes before the run's first probe, and the run is refused nothing. |
   | `RunToldToStop` | What told the run to stop, under `by`: `cancel` or `signal`. It comes as the run is told, while what it has out still runs. |
   | `OperationsApplyEpochAdded` | The resource `epoch` (counted from `1`, as the plain log's `[epoch]` line gives it), the `phase`, `change` or `on-change`, and the `operations` it runs, a line for each: its name, then the operation as lusid shows it to a person. |
   | `OperationApplyStart`, `OperationApplyComplete` | The `operation`, and for the second its `error`, `null` where it succeeded. |
@@ -1708,7 +1712,7 @@ An apply of a plan whose item has lost its `on_change` drops what it carried in 
 An apply that cannot read the record before it carries nothing in, and says so in the `[carried in]` line's place:
 
 ```
-[not read] the record of the run 20261206-023643-123-apply, for what it left owed: it is of stream version 43, and this worker reads version 44. Nothing is carried in from it, and what it left owed is forgotten
+[not read] the record of the run 20261206-023643-123-apply, for what it left owed: it is of stream version 44, and this worker reads version 45. Nothing is carried in from it, and what it left owed is forgotten
 ```
 
 - `[carried in]` names each item whose handlers are owed, with the run that left it, and the plan file of one that another plan file's run left. An apply that carried nothing in has no such line.
@@ -1723,6 +1727,16 @@ An operation's output is a line for each chunk, `[op 0.1]` for its stdout and `[
 [op 0.1 cut] stdout past here is left out, but for its end, which comes when the operation ends
 [op 0.1 left out] 538805 byte(s) of stdout were left out, in 90152 chunk(s), and its end follows
 ```
+
+A preview or an apply whose plan file is another than the one that last wrote the machine's [managed set](./lusid-toml.md#set) says so in a line, with the set and both plan files, before its first probe:
+
+```
+[set] the set wormfarm was last written by the plan file plans/web.lusid, and this run's plan file is plans/db.lusid: two descriptions were given one set's name, or the plan file moved
+```
+
+- The run is refused nothing. A preview leaves the set as it was. An apply goes on and writes its own plan file's name into the set, so its next run has no such line.
+- Where the plan file moved or was renamed, the line is all there is to it. Where two entries that are meant as two descriptions write one `set`, give one of them another name before an apply.
+- A run on a machine with no set, and one whose set names its own plan file, has no such line.
 
 A run that is told to stop says so in a line, as it is told, and by what, a cancel or a signal to its worker:
 
@@ -1796,7 +1810,7 @@ Stdout is then the stream of the `lusid-apply` worker: one JSON object per line,
 Four lines of one run's sixteen:
 
 ```json
-{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":44}}}
+{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":45}}}
 {"seq":1,"at":"2026-12-06T02:36:43.123Z","event":{"RunStarted":{"run":"20261206-023643-123-apply","kind":"Apply","plan":"plans/web.lusid","selection":[],"change_set":null}}}
 {"seq":3,"at":"2026-12-06T02:36:43.151Z","event":{"ResourcesStart":{}}}
 {"seq":15,"at":"2026-12-06T02:36:44.902Z","event":{"RunEnded":{"Succeeded":{"had_changes":true}}}}

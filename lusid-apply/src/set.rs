@@ -53,6 +53,7 @@ use tokio::{
 };
 use tracing::{debug, info};
 
+use lusid_apply_stdio::AnotherPlan;
 use lusid_cmd::{Command, CommandError, CommandOutput};
 use lusid_plan::{ItemId, ItemIdError};
 
@@ -136,6 +137,19 @@ pub struct Set {
     /// The plan file that last wrote the set, by its name in the project.
     /// A fact a person reads, and no part of what tells sets apart.
     pub plan: String,
+}
+
+impl Set {
+    /// What a run of the plan file `plan` says of this set where the set
+    /// names another plan file as the last that wrote it, and `None`
+    /// where it names `plan`.
+    pub fn names_another(self, plan: &str) -> Option<AnotherPlan> {
+        (self.plan != plan).then(|| AnotherPlan {
+            set: self.name,
+            named: self.plan,
+            plan: plan.to_owned(),
+        })
+    }
 }
 
 /// Whose a sets' directory and the sets in it have to be.

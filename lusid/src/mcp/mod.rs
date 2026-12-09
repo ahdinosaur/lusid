@@ -2343,7 +2343,15 @@ const EVENTS_KEYS: &[&str] = &["events", "cut", "next", "ended", "waits"];
 const OUTPUT_KEYS: &[&str] = &["output", "cut", "next", "done"];
 
 /// What `plan_preview` returns, by its keys.
-const PREVIEW_KEYS: &[&str] = &["entries", "cut", "digest", "selection", "counts", "covers"];
+const PREVIEW_KEYS: &[&str] = &[
+    "entries",
+    "cut",
+    "digest",
+    "selection",
+    "counts",
+    "covers",
+    "set_names_another_plan",
+];
 
 /// What every tool's description says of a tool error's bound.
 macro_rules! a_tool_error {
@@ -2653,6 +2661,12 @@ impl<V: DevVms> Server<V> {
             how many are `unknown`, and how many `handlers` would fire. \
             The digest and the counts are of the whole change set, whatever was cut \
             from the list, and `covers` says so in a sentence, with what the change set covers. \
+            `set_names_another_plan` is null, but where the machine's managed set, \
+            the one the entry's `set` names, was last written by another plan file than this run's: \
+            it then holds the `set`, the plan file it `named` and the run's own `plan`, \
+            each plan file by its name in its project. \
+            Two descriptions were then given one set's name, or the plan file moved. \
+            Nothing is refused for it, and an apply writes its own plan file's name over the other. \
             The run is a preview: it probes every atom of every epoch and runs no operation. \
             A probe reads the machine, and the probe of a `@resource/command` atom runs \
             the command the plan gives it as `is_installed`. \
@@ -2712,6 +2726,10 @@ impl<V: DevVms> Server<V> {
         if let Err(ending) = succeeded(&events, result) {
             return Ok(tool_error("plan_preview", ending));
         }
+        let another = events.iter().find_map(|event| match event {
+            AppUpdate::SetNamesAnotherPlan(another) => Some(another.clone()),
+            _ => None,
+        });
         let change_set = match previewed(events) {
             Ok(change_set) => change_set,
             Err(error) => return Ok(tool_error("plan_preview", error)),
@@ -2729,6 +2747,7 @@ impl<V: DevVms> Server<V> {
                     "selection": change_set.selection(),
                     "counts": counts,
                     "covers": covers(&change_set),
+                    "set_names_another_plan": another,
                 });
                 debug_assert!(holds_each(&result, PREVIEW_KEYS));
                 CallToolResult::structured(with_vm(result, dev))
@@ -3191,6 +3210,10 @@ impl<V: DevVms> Server<V> {
             whose record it could not read for them, with `why`, or null. \
             `HandlersDropped` holds the `items` it carried in and drops, each with `why`: \
             `ItemGone`, `NoOnChange` or `NoAtom`. \
+            `SetNamesAnotherPlan` says that the machine's managed set `set` was last written \
+            by the plan file `named`, another than the run's own `plan`: \
+            two descriptions were given one set's name, or the plan file moved. \
+            A run sends it once, before its first probe, and is refused nothing for it. \
             No result of this tool holds what an operation printed: an `OperationOutput` entry \
             stands for each chunk of output from its `seq` through its `through`, and holds how many \
             `chunks` and `bytes` the operation wrote on `stdout` and on `stderr`, and none of them. \

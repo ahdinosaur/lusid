@@ -141,7 +141,7 @@ pub use unapproved::{Difference, Unapproved};
 ///
 /// The version says what a record holds of a secret file's content too:
 /// from 35 on, its length and nothing worked out from its bytes.
-pub const STREAM_VERSION: u32 = 44;
+pub const STREAM_VERSION: u32 = 45;
 
 /// One line of the stream: an event, its place in the run's stream, and
 /// when it was written.
@@ -416,6 +416,14 @@ pub enum AppUpdate {
         of_other_plans: Vec<CarriedOn>,
         not_read: Option<RecordNotRead>,
     },
+
+    /// The run's managed set names another plan file than the run's own
+    /// as the last that wrote it. Sent once, by a preview and by an
+    /// apply, once the plan is read and before the run's first probe. A
+    /// run with no set, and one whose set names its own plan file, sends
+    /// none. It refuses nothing: an apply goes on, and its set names the
+    /// run's plan file from then on.
+    SetNamesAnotherPlan(AnotherPlan),
 
     /// The plan items a run carried in whose `on_change` handlers it
     /// drops, each with why: the plan, read whole, gives the item's path
@@ -1212,6 +1220,34 @@ pub struct CarriedOn {
     pub run: RunName,
 }
 
+/// A managed set that names another plan file than its run's own: what
+/// [`AppUpdate::SetNamesAnotherPlan`] holds. It is the one tell of a
+/// set's name that two descriptions were given alike, and of a plan file
+/// that moved.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnotherPlan {
+    /// The set's name.
+    pub set: String,
+
+    /// The plan file the set names: the last that wrote it, by its name
+    /// in its project.
+    pub named: String,
+
+    /// The run's own plan file, by its name in the project.
+    pub plan: String,
+}
+
+impl AnotherPlan {
+    /// What a reader shows a person of it, in one line.
+    pub fn words(&self) -> String {
+        let Self { set, named, plan } = self;
+        format!(
+            "the set {set} was last written by the plan file {named}, and this run's plan \
+             file is {plan}: two descriptions were given one set's name, or the plan file moved"
+        )
+    }
+}
+
 /// A record an apply could not read for what its run left owed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecordNotRead {
@@ -1814,6 +1850,10 @@ pub struct AppView {
     /// not ended is stopping: it starts nothing more once what it has out
     /// has ended. It stays `Some` however the run then ends.
     pub told_to_stop: Option<ToldBy>,
+    /// The plan file the run's managed set names, where it is another
+    /// than the run's own: `Some` once
+    /// [`AppUpdate::SetNamesAnotherPlan`] is folded.
+    pub set_names_another_plan: Option<AnotherPlan>,
     /// How the run ended, with the error of a failed run: `Some` once
     /// [`AppUpdate::RunEnded`] is folded. The view cannot see its stream
     /// end, so `None` is a run still going or one that ended with no final
@@ -2191,6 +2231,8 @@ impl AppView {
                 }
                 self.change_set = Some(change_set);
             }
+
+            SetNamesAnotherPlan(another) => self.set_names_another_plan = Some(another),
 
             // The first word counts: the worker writes one.
             RunToldToStop { by } => {
@@ -3587,6 +3629,40 @@ mod tests {
                 other => panic!("expected RunToldToStop, got {other:?}"),
             }
         }
+    }
+
+    /// The fold keeps the plan file a run's set names where it is another
+    /// than the run's own, from the event to the run's end, and holds
+    /// none for a run that sent no such event. The event reads back from
+    /// its line on the wire.
+    #[test]
+    fn a_view_fed_the_event_holds_the_plan_file_the_set_names_and_the_run_s_own() {
+        let another = AnotherPlan {
+            set: "wormfarm".to_owned(),
+            named: "plans/web.lusid".to_owned(),
+            plan: "plans/db.lusid".to_owned(),
+        };
+        let line = r#"{"SetNamesAnotherPlan":{"set":"wormfarm","named":"plans/web.lusid","plan":"plans/db.lusid"}}"#;
+        let event = AppUpdate::SetNamesAnotherPlan(another.clone());
+        assert_eq!(serde_json::to_string(&event).unwrap(), line);
+        let read: AppUpdate = serde_json::from_str(line).unwrap();
+
+        let v = AppView::default();
+        assert_eq!(v.set_names_another_plan, None, "no event, no such plan");
+        let v = v.update(read).unwrap();
+        assert_eq!(v.set_names_another_plan, Some(another.clone()));
+        let v = v
+            .update(AppUpdate::RunEnded(RunEnding::Succeeded {
+                had_changes: false,
+            }))
+            .unwrap();
+        assert_eq!(v.set_names_another_plan, Some(another.clone()));
+        assert_eq!(
+            another.words(),
+            "the set wormfarm was last written by the plan file plans/web.lusid, and this \
+             run's plan file is plans/db.lusid: two descriptions were given one set's name, \
+             or the plan file moved"
+        );
     }
 
     #[test]

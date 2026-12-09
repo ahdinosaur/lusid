@@ -1508,6 +1508,48 @@ fn the_preview_tool_says_nothing_would_change_on_a_plan_already_applied() {
     assert_eq!(value["cut"], Value::Null, "{run}");
     let digest = value["digest"].as_str().expect("the digest is a string");
     assert!(is_a_digest(digest), "{digest:?}: {run}");
+    // The set the apply left names this plan file.
+    assert_eq!(value["set_names_another_plan"], Value::Null, "{run}");
+}
+
+/// A machine whose set was last written by another plan file than the
+/// entry's: the preview tool's result says so, with the set and both
+/// files, and so does the plain log of `lusid preview`, in a line of its
+/// own before its first probe. Neither is refused anything.
+#[test]
+fn the_preview_tool_and_the_plain_log_each_say_that_the_set_names_another_plan_file() {
+    let project = ScratchProject::new();
+    let plan = directory_plan(&project.target());
+    project.write_plan(&plan);
+    let applied = project.lusid(&["--no-tui", "apply", MACHINE, "-y"]);
+    assert_eq!(applied.code, Some(0), "{applied}");
+    // The entry takes another plan file, under the same set's name.
+    project.write_at("other.lusid", &plan);
+    project.plan_at("./other.lusid");
+
+    let (result, run) = project.mcp(&["mcp"], async |client| {
+        plan_preview(client, "scratch").await
+    });
+
+    assert_eq!(run.code, Some(0), "{run}");
+    assert_eq!(
+        value(&result)["set_names_another_plan"],
+        json!({ "set": "lusid-test", "named": "plan.lusid", "plan": "other.lusid" }),
+        "{run}"
+    );
+
+    let previewed = project.lusid(&["--no-tui", "preview", MACHINE]);
+    assert_eq!(previewed.code, Some(0), "{previewed}");
+    let said = "[set] the set lusid-test was last written by the plan file plan.lusid, \
+                and this run's plan file is other.lusid: \
+                two descriptions were given one set's name, or the plan file moved";
+    let log = &previewed.stderr;
+    let at = log.find(said).unwrap_or_else(|| panic!("{previewed}"));
+    let probe = log.find("[probe]").unwrap_or_else(|| panic!("{previewed}"));
+    assert!(
+        at < probe,
+        "the line is before the first probe: {previewed}"
+    );
 }
 
 #[test]

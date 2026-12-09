@@ -1654,22 +1654,25 @@ async fn run(
     }
     // The run's set, once every refusal that comes before a probe has
     // passed, and before the first probe: a run that was refused leaves
-    // the machine, and a root, as it was. A preview reads the set and
-    // makes nothing. An apply is the one writer of the machine's sets from
-    // here to the end of the run: itself, or the start of itself as root
-    // that it holds, once it has read the set itself.
+    // the machine, and a root, as it was. Every run reads the set itself,
+    // and a preview makes nothing.
+    let found = match refused_as_it_started {
+        true => None,
+        false => sets.read(&set)?,
+    };
+    // Before the apply writes its own plan file's name over it: the one
+    // tell of a name two descriptions were given alike. It refuses
+    // nothing.
+    if let Some(another) = found.and_then(|found| found.names_another(&plan_name)) {
+        emit(AppUpdate::SetNamesAnotherPlan(another)).await?;
+    }
+    // An apply is the one writer of the machine's sets from here to the
+    // end of the run: itself, or the start of itself as root that it
+    // holds.
     let (kept, kept_as_root) = match (keeps, as_root) {
-        (false, _) => {
-            if !refused_as_it_started {
-                sets.read(&set)?;
-            }
-            (None, None)
-        }
+        (false, _) => (None, None),
         (true, false) => (Some(sets.keep(&set, &plan_name)?), None),
-        (true, true) => {
-            sets.read(&set)?;
-            (None, Some(sets.keep_as_root(&set, &plan_name).await?))
-        }
+        (true, true) => (None, Some(sets.keep_as_root(&set, &plan_name).await?)),
     };
     let ending = drive(run, opening, epochs_count, &mut ctx, redactor, stops).await;
     // Whatever ended the run, its set takes a writer again before the

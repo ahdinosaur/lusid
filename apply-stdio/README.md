@@ -39,7 +39,7 @@ The examples below show the `event` alone.
 The first line of every stream is the version:
 
 ```json
-{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":44}}}
+{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":45}}}
 ```
 
 `version` is [`STREAM_VERSION`](src/lib.rs), a whole number. It goes up by
@@ -58,7 +58,7 @@ its version and not misread: version 38 has no `OperationApplyOutputWithheld`,
 which said that the stream held nothing of what an operation printed, and no
 `ResourcePrepare`. A line back to the producer that a producer of the
 version before would misread raises it too, though no event changes: version
-39 has the beat, which a producer of 38 reads as a no. Version 40 has the password's ask, `SudoAsks`, with the line that answers it and the two words an ending holds for it, `SudoAsk` and `Sudo`: a reader of 39 refuses the event, and a producer of 39 reads a password's line as a no. Version 41 has that ask sent again after a wrong password, with `after_wrong_password` in each `SudoAsks`: a reader of 40 holds that a run asks once, and would show the second ask as the first. Version 42 has what an apply carries in, `HandlersCarriedIn` and `HandlersDropped`: a reader of 41 refuses both, and would not count what a run carried in as owed. Version 43 has a change set that holds a handler as owed: a reader of 42 would take the `atoms` of such a handler as atoms that would change, and a producer of 42 held to such a change set would not fire it. Version 44 has a state changed: the state of a link that is not as wanted, `NotLinked` of a file and of a directory, says whether the path held nothing, and a reader of 43 refuses it. The version is the one
+39 has the beat, which a producer of 38 reads as a no. Version 40 has the password's ask, `SudoAsks`, with the line that answers it and the two words an ending holds for it, `SudoAsk` and `Sudo`: a reader of 39 refuses the event, and a producer of 39 reads a password's line as a no. Version 41 has that ask sent again after a wrong password, with `after_wrong_password` in each `SudoAsks`: a reader of 40 holds that a run asks once, and would show the second ask as the first. Version 42 has what an apply carries in, `HandlersCarriedIn` and `HandlersDropped`: a reader of 41 refuses both, and would not count what a run carried in as owed. Version 43 has a change set that holds a handler as owed: a reader of 42 would take the `atoms` of such a handler as atoms that would change, and a producer of 42 held to such a change set would not fire it. Version 44 has a state changed: the state of a link that is not as wanted, `NotLinked` of a file and of a directory, says whether the path held nothing, and a reader of 43 refuses it. Version 45 has the word that a run's managed set names another plan file than the run's own, `SetNamesAnotherPlan`: a reader of 44 refuses the event. The version is the one
 word the two ends exchange before a front end writes anything, so a front end
 that refuses a stream by it writes no line its producer cannot read. The
 stream may still
@@ -111,7 +111,7 @@ record's first line, the version, and then the line whose `seq` is the
 point and every line after it:
 
 ```json
-{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":44}}}
+{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":45}}}
 {"seq":7,"at":"2026-12-06T02:36:43.151Z","event":{"ResourceStatesNodeStart":{"atom":"apt:curl"}}}
 {"seq":8,"at":"2026-12-06T02:36:43.160Z","event":{"ResourceStatesNodeComplete":{"atom":"apt:curl","state":"..."}}}
 ```
@@ -334,6 +334,8 @@ Outline:
    - **It is sent again where the password was wrong**, as often as the machine's `sudo` asks, three times unless its sudoers says otherwise. Each is an ask of its own, with a `token` of its own, and `after_wrong_password` is `true` in each but a run's first: the password given at the ask before it was wrong. A front end shows that, and answers with a line that holds the new token.
    - With nobody there to answer, the run waits for a person to attach as a front end that answers, for `QUIET_LIMIT` from the ask and from each beat that names it, and writes no event meanwhile: the ask is the stream's last line for as long as the run stands at it. Then it ends as `NeedsApproval`, with `ask` as `"Sudo"` (5), before any probe. Once `sudo` has asked as often as it will and taken no password, the run ends as `Failed`, with the kind `Environment`, before any probe: the message says how many passwords `sudo` was given, and what `sudo` said.
    - The producer hands the password to `sudo` and keeps it out of every event, its record and its log. From then on its redactor holds it, so the output of an op and an error's message hold `<redacted>` in its place. A wrong password is kept the same way.
+
+   `SetNamesAnotherPlan { set, named, plan }` - the run's managed set `set` names the plan file `named` as the last that wrote it, and the run's own is `plan`, each by its name in its project (`AnotherPlan`). A preview and an apply send it once, after `PipelineInfo` and any `SudoAsks`, and before `RunCovers`, `HandlersDropped` and the first probe, and a run with no set, or whose set names its own plan file, sends none. It is the one tell of a set's name that two descriptions were given alike, and of a plan file that moved, and it refuses nothing. `AppView::set_names_another_plan` keeps it, and `AnotherPlan::words` is the line every reader shows a person.
 
 4. Per resource epoch, in strict order:
 

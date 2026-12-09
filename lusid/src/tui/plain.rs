@@ -340,6 +340,7 @@ pub(crate) fn digest(update: &AppUpdate, app: &AppView) -> Option<String> {
             of_other_plans,
             not_read,
         } => carried_in_lines(items, of_other_plans, not_read.as_ref()),
+        AppUpdate::SetNamesAnotherPlan(another) => Some(format!("[set] {}", another.words())),
         AppUpdate::HandlersDropped { items } => {
             let items: Vec<String> = items
                 .iter()
@@ -2305,6 +2306,25 @@ mod tests {
             said(ToldBy::Signal).as_deref(),
             Some(
                 "[told to stop] by a signal to its worker: the run starts nothing more once what it has out has ended"
+            )
+        );
+    }
+
+    /// The plain log says in a line of its own that the run's set names
+    /// another plan file than the run's own, with the set and both files.
+    #[test]
+    fn the_plain_log_says_in_a_line_that_the_run_s_set_names_another_plan_file_with_both_names() {
+        let another = AppUpdate::SetNamesAnotherPlan(lusid_apply_stdio::AnotherPlan {
+            set: "wormfarm".to_owned(),
+            named: "plans/web.lusid".to_owned(),
+            plan: "plans/db.lusid".to_owned(),
+        });
+        assert_eq!(
+            digest(&another, &AppView::default()).as_deref(),
+            Some(
+                "[set] the set wormfarm was last written by the plan file plans/web.lusid, \
+                 and this run's plan file is plans/db.lusid: \
+                 two descriptions were given one set's name, or the plan file moved"
             )
         );
     }

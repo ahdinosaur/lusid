@@ -227,6 +227,115 @@ fn a_preview_writes_no_set_and_makes_no_directory() {
     assert_eq!(names_in(&sets), [format!("{SET}.json")]);
 }
 
+/// The event by which a run says that its set names another plan file
+/// than its own.
+const ANOTHER_PLAN: &str = "SetNamesAnotherPlan";
+
+/// Where the first event of `name` stands among the events of `run`.
+fn place_of(run: &Run, name: &str) -> usize {
+    let found = run
+        .events
+        .iter()
+        .position(|event| event.get(name).is_some());
+    found.unwrap_or_else(|| panic!("the run wrote the event {name}: {run}"))
+}
+
+/// A preview of a second plan file under the first one's set name says
+/// so, with both names, before its first probe: the one tell of a name
+/// that two descriptions were given alike, and of a plan file that moved.
+/// It refuses nothing and changes nothing in the set, and the run ends as
+/// a preview does, with its change set after the event.
+#[test]
+fn a_preview_of_a_second_plan_file_under_the_first_one_s_set_name_says_so_with_both_names_before_its_first_probe()
+ {
+    let scratch = Scratch::new();
+    let dir = scratch.dir.path();
+    let sets = sets_dir(dir);
+    let plan = probing_plan(&scratch.target());
+    scratch.apply(&plan);
+    let before = fs::read_to_string(set_file(&sets)).expect("read the set");
+    fs::remove_dir(scratch.target().join("made")).expect("remove what the apply made");
+
+    let run = run_keeping_sets_in(dir, &sets, "other.lusid", &plan, &["--preview"]);
+
+    assert_eq!(run.code, Some(0), "{run}");
+    assert_eq!(
+        run.events_named(ANOTHER_PLAN),
+        [&json!({"set": SET, "named": "plan.lusid", "plan": "other.lusid"})],
+        "{run}"
+    );
+    let said = place_of(&run, ANOTHER_PLAN);
+    assert!(said < place_of(&run, A_PROBE_STARTS), "{run}");
+    assert!(said < place_of(&run, "ChangeSet"), "{run}");
+    assert_eq!(
+        run.events.last(),
+        Some(&json!({"RunEnded": {"Succeeded": {"had_changes": false}}})),
+        "{run}"
+    );
+    assert_eq!(
+        fs::read_to_string(set_file(&sets)).expect("read the set"),
+        before
+    );
+    assert_eq!(names_in(&sets), [format!("{SET}.json")]);
+    assert_eq!(scratch.target_holds(), [] as [&str; 0]);
+}
+
+/// An apply of a second plan file under the first one's set name says so
+/// too, before its first probe, and goes on: the set names its plan file
+/// from then on, so the next run of that file says nothing.
+#[test]
+fn an_apply_of_a_second_plan_file_under_the_first_one_s_set_name_says_so_and_goes_on() {
+    let scratch = Scratch::new();
+    let dir = scratch.dir.path();
+    let sets = sets_dir(dir);
+    let plan = probing_plan(&scratch.target());
+    scratch.apply(&plan);
+
+    let run = run_keeping_sets_in(dir, &sets, "other.lusid", &plan, &["--yes"]);
+
+    assert_eq!(run.code, Some(0), "{run}");
+    assert_eq!(
+        run.events_named(ANOTHER_PLAN),
+        [&json!({"set": SET, "named": "plan.lusid", "plan": "other.lusid"})],
+        "{run}"
+    );
+    assert!(
+        place_of(&run, ANOTHER_PLAN) < place_of(&run, A_PROBE_STARTS),
+        "{run}"
+    );
+    assert_eq!(set_in(&sets)["plan"], "other.lusid");
+
+    let again = run_keeping_sets_in(dir, &sets, "other.lusid", &plan, &["--yes"]);
+    assert_eq!(again.code, Some(0), "{again}");
+    assert!(again.events_named(ANOTHER_PLAN).is_empty(), "{again}");
+}
+
+/// A run with no set has no plan file's name to differ from, and a run
+/// whose set names its own plan file has none that differs: neither a
+/// preview nor an apply of either says anything of another plan file.
+#[test]
+fn a_run_with_no_set_and_a_run_whose_set_names_its_own_plan_file_each_say_nothing_of_another() {
+    let scratch = Scratch::new();
+    let sets = sets_dir(scratch.dir.path());
+    let plan = probing_plan(&scratch.target());
+
+    // No set: the preview makes none, so the apply after it has none too.
+    assert!(!sets.exists());
+    for args in [&["--preview"][..], &["--yes"][..]] {
+        let run = scratch.run(&plan, args);
+        assert_eq!(run.code, Some(0), "{args:?}: {run}");
+        assert!(run.events_named(ANOTHER_PLAN).is_empty(), "{args:?}: {run}");
+    }
+
+    // The set that apply left names this plan file.
+    assert_eq!(set_in(&sets)["plan"], "plan.lusid");
+    for args in [&["--preview"][..], &["--yes"][..]] {
+        let run = scratch.run(&plan, args);
+        assert_eq!(run.code, Some(0), "{args:?}: {run}");
+        assert!(run.events_named(ANOTHER_PLAN).is_empty(), "{args:?}: {run}");
+    }
+}
+
 /// A set that does not read, one of a version this worker does not know
 /// and one that says another name are each refused by name, by an apply
 /// and by a preview, and never read as no set: nothing is probed, and the

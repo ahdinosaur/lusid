@@ -29,8 +29,9 @@ use tokio::io::AsyncWrite;
 
 use lusid_apply::Gone;
 use lusid_apply_stdio::{
-    AppUpdate, Carried, CarriedOn, Difference, Dropped, EpochAsk, ListedRun, OutputStream, Phase,
-    RecordNotRead, RunEnding, RunErrorKind, RunName, Sequenced, ToldBy, Unapproved, fold_owed,
+    AnotherPlan, AppUpdate, Carried, CarriedOn, Difference, Dropped, EpochAsk, ListedRun,
+    OutputStream, Phase, RecordNotRead, RunEnding, RunErrorKind, RunName, Sequenced, ToldBy,
+    Unapproved, fold_owed,
 };
 use lusid_plan::{PlanPath, SelectionName};
 use lusid_render::{DiffOptions, Render, render_change};
@@ -453,6 +454,15 @@ enum EventEntry {
         items: Vec<Dropped>,
     },
 
+    /// The run's managed set names another plan file than the run's own
+    /// as the last that wrote it: the set's name, the plan file it
+    /// `named` and the run's own `plan`.
+    SetNamesAnotherPlan {
+        set: String,
+        named: String,
+        plan: String,
+    },
+
     /// The run was told to stop, and by what: `cancel` or `signal`.
     RunToldToStop {
         by: &'static str,
@@ -720,6 +730,9 @@ fn event_entry(seq: u64, event: AppUpdate, shortened: &mut Vec<Shortened>) -> Ev
             not_read,
         },
         AppUpdate::HandlersDropped { items } => EventEntry::HandlersDropped { items },
+        AppUpdate::SetNamesAnotherPlan(AnotherPlan { set, named, plan }) => {
+            EventEntry::SetNamesAnotherPlan { set, named, plan }
+        }
         AppUpdate::RunToldToStop { by } => EventEntry::RunToldToStop { by: told_word(by) },
         AppUpdate::OperationsLeftOffline {
             resource_epoch,
@@ -1734,6 +1747,37 @@ mod tests {
 
         let untold = &read(&record(None, succeeded), 0).expect("a result")["ended"];
         assert_eq!(untold["told_to_stop"], Value::Null, "{untold}");
+    }
+
+    /// The events tool returns the word that a run's set names another
+    /// plan file than the run's own as an entry, with the set and both
+    /// files.
+    #[test]
+    fn the_entry_of_a_set_that_names_another_plan_file_holds_the_set_and_both_names() {
+        let record = [
+            AppUpdate::StreamVersion { version: 45 },
+            AppUpdate::SetNamesAnotherPlan(AnotherPlan {
+                set: "wormfarm".to_owned(),
+                named: "plans/web.lusid".to_owned(),
+                plan: "plans/db.lusid".to_owned(),
+            }),
+            AppUpdate::RunEnded(RunEnding::Succeeded { had_changes: false }),
+        ];
+
+        let whole = read(&record, 0).expect("a result");
+
+        assert_eq!(
+            whole["events"][1],
+            json!({
+                "seq": 1,
+                "at": AT_SHOWN,
+                "event": "SetNamesAnotherPlan",
+                "set": "wormfarm",
+                "named": "plans/web.lusid",
+                "plan": "plans/db.lusid",
+                "shortened": [],
+            })
+        );
     }
 
     #[test]

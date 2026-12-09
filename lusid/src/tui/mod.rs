@@ -1742,6 +1742,7 @@ impl TuiApp {
             | AppUpdate::HandlersSettled { .. }
             | AppUpdate::HandlersCarriedIn { .. }
             | AppUpdate::HandlersDropped { .. }
+            | AppUpdate::SetNamesAnotherPlan(_)
             | AppUpdate::EpochReady { .. }
             | AppUpdate::SudoAsks { .. }
             | AppUpdate::RunToldToStop { .. }
@@ -2568,10 +2569,15 @@ fn draw_ui(frame: &mut ratatui::Frame, app: &mut TuiApp, outcome: Option<&Result
         let text = owed_text(owed, inner_width, quarter.saturating_sub(2));
         (LEFT_OWED, text, quarter)
     });
+    // Above both, from the run's word of it to its end and after: the
+    // plan file its set names, where that is another than its own.
+    let another = view.set_names_another_plan.as_ref();
+    let another = another.map(|another| (SET_PANE, Text::from(another.words()), quarter));
     let sized = |(title, text, most): (&'static str, Text<'static>, usize)| {
         let height = wrapped_rows(&text, inner_width) + 2;
         (title, text, height.min(most) as u16)
     };
+    let another = another.map(sized);
     let pane = pane.map(sized);
     let owed = owed.map(sized);
     let height_of = |pane: &Option<(_, _, u16)>| pane.as_ref().map_or(0, |(_, _, height)| *height);
@@ -2579,8 +2585,9 @@ fn draw_ui(frame: &mut ratatui::Frame, app: &mut TuiApp, outcome: Option<&Result
         .direction(Direction::Vertical)
         .constraints(
             [
-                Constraint::Length(1),                // header strip
-                Constraint::Length(1),                // tab strip
+                Constraint::Length(1),                   // header strip
+                Constraint::Length(1),                   // tab strip
+                Constraint::Length(height_of(&another)), // the plan file the set names
                 Constraint::Length(height_of(&pane)), // a stop, an ask, or a preview's change set
                 Constraint::Length(height_of(&owed)), // what the run leaves owed
                 Constraint::Min(3),                   // body
@@ -2592,7 +2599,7 @@ fn draw_ui(frame: &mut ratatui::Frame, app: &mut TuiApp, outcome: Option<&Result
 
     draw_header(frame, layout[0], app, outcome);
     draw_tab_strip(frame, layout[1], app);
-    for (pane, area) in [(pane, layout[2]), (owed, layout[3])] {
+    for (pane, area) in [(another, layout[2]), (pane, layout[3]), (owed, layout[4])] {
         if let Some((title, text, _)) = pane {
             let widget = Paragraph::new(text)
                 .block(Block::default().borders(Borders::ALL).title(title))
@@ -2600,13 +2607,13 @@ fn draw_ui(frame: &mut ratatui::Frame, app: &mut TuiApp, outcome: Option<&Result
             frame.render_widget(widget, area);
         }
     }
-    let body = layout[4];
+    let body = layout[5];
     match app.page {
         UiPage::Tree => draw_tree_page(frame, body, app),
         UiPage::Epochs => draw_epochs_page(frame, body, app),
         UiPage::Stderr => draw_stderr_page(frame, body, app),
     }
-    draw_footer(frame, layout[5], app);
+    draw_footer(frame, layout[6], app);
     if app.show_help {
         draw_help_overlay(frame, body, app);
     }
@@ -3424,6 +3431,10 @@ const SESSION_CLOSED_PAGE: &str = "The session to the run's machine closed with 
 /// What the header says once the worker's stream has ended, until the
 /// worker is seen to end or its session to close.
 const STREAM_ENDED: &str = "stream ended: waiting for the worker's end";
+
+/// The title of the pane that says a run's set names another plan file
+/// than the run's own, as the plain log's `[set]` line does.
+const SET_PANE: &str = "set";
 
 /// The title of the pane that names what a run leaves owed, as the plain
 /// log's `[left owed]` line does.
@@ -11082,6 +11093,50 @@ mod tests {
         }));
         let mut app = app_after_run("apply web", settled);
         assert!(!draw_screen(&mut app).contains(LEFT_OWED));
+    }
+
+    /// A run whose set names another plan file than its own says so in a
+    /// pane above the pages, from the event on: while the run goes, which
+    /// is before its first probe, and once it is over. A run that sent no
+    /// such event has no such pane.
+    #[test]
+    fn a_run_whose_set_names_another_plan_file_has_a_pane_that_says_so_with_both_names() {
+        let pane = "the set wormfarm was last written by the plan file plans/web.lusid, and this";
+        let another = AppUpdate::SetNamesAnotherPlan(lusid_apply_stdio::AnotherPlan {
+            set: "wormfarm".to_owned(),
+            named: "plans/web.lusid".to_owned(),
+            plan: "plans/db.lusid".to_owned(),
+        });
+        let mut events = web_apply_begins();
+        let first_probe = events
+            .iter()
+            .position(|event| matches!(event, AppUpdate::ResourceStatesNodeStart { .. }))
+            .expect("the first probe");
+        events.insert(first_probe, another);
+
+        let mut app = TuiApp::new("apply web".into());
+        for line in &stream_of(events.clone())[..=first_probe + 1] {
+            app.read_line(line).expect("the line is folded");
+        }
+        let shown = draw_screen(&mut app);
+        assert!(shown.contains(pane), "before the first probe:\n{shown}");
+        assert!(
+            shown.contains("│plans/db.lusid: two descriptions"),
+            "{shown}"
+        );
+
+        events.push(AppUpdate::RunEnded(RunEnding::Succeeded {
+            had_changes: true,
+        }));
+        let shown = draw_screen(&mut app_after_run("apply web", events));
+        assert!(shown.contains(pane), "once the run is over:\n{shown}");
+
+        let mut none = web_apply_begins();
+        none.push(AppUpdate::RunEnded(RunEnding::Succeeded {
+            had_changes: true,
+        }));
+        let shown = draw_screen(&mut app_after_run("apply web", none));
+        assert!(!shown.contains("was last written by"), "{shown}");
     }
 
     #[test]
