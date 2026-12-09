@@ -94,8 +94,8 @@ impl OperationType for Aur {
                 //
                 // Preconditions for non-interactive operation:
                 //   - the operator has a primed sudo timestamp (the rest
-                //     of lusid relies on `sudo -n` already, so this is
-                //     consistent), or NOPASSWD sudoers for pacman;
+                //     of lusid relies on a `sudo` that asks nothing already,
+                //     so this is consistent), or NOPASSWD sudoers for pacman;
                 //   - `--sudoloop` (below) keeps that timestamp warm for
                 //     the duration of long AUR builds, otherwise paru's
                 //     end-of-build sudo handoff would block on a closed

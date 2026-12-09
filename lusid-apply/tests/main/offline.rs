@@ -10,8 +10,8 @@ use crate::{
     preview::{answer, change_set},
 };
 
-/// A `sudo` that refuses: it starts nothing and exits 1, as `sudo -n` does
-/// where a password is required.
+/// A `sudo` that refuses: it starts nothing and exits 1, as `sudo` does
+/// where it wants a password and is given none.
 const REFUSES: &str = "#!/bin/sh\necho 'sudo: a password is required' >&2\nexit 1\n";
 
 /// A `podman` on a machine that holds nothing: `exists` answers 1.
@@ -252,7 +252,7 @@ exit 0
     )
 }
 
-/// A `sudo` that grants: it drops its `-n` and runs the command.
+/// A `sudo` that grants: it drops its `-A` and runs the command.
 const GRANTS: &str = "#!/bin/sh\nshift\nexec \"$@\"\n";
 
 /// Run the worker over [`RESTARTS_AND_A_UNIT`] with `args`, and give the

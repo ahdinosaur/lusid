@@ -23,7 +23,7 @@ pub enum CommandExecutor {
 pub struct CommandOperation {
     pub command: String,
     pub executor: CommandExecutor,
-    /// When set, the shell-out runs under `sudo -n`. Mirrors the
+    /// When set, the shell-out runs under `sudo -A`. Mirrors the
     /// `sudo: true` opt-in on `@resource/file` / `@resource/directory`:
     /// lets a worker that runs as a non-root user, as in an apply on this
     /// machine, shell out as root for commands that touch root-owned

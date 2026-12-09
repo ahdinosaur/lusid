@@ -137,7 +137,7 @@ pub enum FileParams {
         user: Option<FileUser>,
         group: Option<FileGroup>,
         /// When set, the write and any follow-up `chmod`/`chown` run via
-        /// `sudo -n`. Lets an apply on this machine (which runs as the
+        /// `sudo -A`. Lets an apply on this machine (which runs as the
         /// calling user) land target paths under `/etc/`, `/var/`, etc.
         /// without an external stage-and-install workaround. State probe
         /// stays as the calling user, so `path` must still be readable to
@@ -212,7 +212,7 @@ impl DeclaredParams for FileParams {
         const SUDO: Param = Param::new(
             "sudo",
             Kind::Boolean,
-            "True to read and write the file under `sudo -n`. False where it is left out.",
+            "True to read and write the file under `sudo -A`. False where it is left out.",
         );
         &[
             Shape::when(
@@ -334,7 +334,7 @@ pub enum FileResource {
         owner: FileOwner,
         /// See [`FileParams::Sourced::sudo`]. Propagated into the emitted
         /// `FileChange`/`FileOperation` so the write happens under
-        /// `sudo -n`.
+        /// `sudo -A`.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         sudo: bool,
     },

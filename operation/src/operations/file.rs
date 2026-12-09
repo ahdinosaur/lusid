@@ -213,7 +213,7 @@ pub enum FileOperation {
         #[serde(default, skip_serializing_if = "FileOwner::is_empty")]
         owner: FileOwner,
         /// When set, the write happens via a user-cache stage file followed by
-        /// `sudo -n install`, so target paths under `/etc/`, `/var/`, etc.
+        /// `sudo -A install`, so target paths under `/etc/`, `/var/`, etc.
         /// land correctly in an apply on this machine (which runs as the
         /// calling user). When false, [`fs::write_file_atomic`] /
         /// [`fs::copy_file_atomic`] write directly as the current user.
@@ -604,7 +604,7 @@ async fn apply_create_symlink_sudo(
     // Atomic replace: stage a sibling temp symlink and `mv -Tf` it over the
     // destination. `mv -T` (no-target-directory) refuses to rename into a
     // directory, matching `rename(2)` semantics on Linux. Both steps run as
-    // root via a single `sudo -n sh -c`, since the sibling lives in the
+    // root via a single `sudo -A sh -c`, since the sibling lives in the
     // root-owned target directory.
     //
     // Note(cc): `mv -T` is GNU coreutils-specific (no `-T` on BSD `mv`).

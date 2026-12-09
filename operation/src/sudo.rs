@@ -2,7 +2,7 @@
 //! [`crate::operations::file`] and [`crate::operations::directory`].
 //!
 //! Both modules need the same shape: stage into a user-writable cache (for
-//! byte-writes), invoke a `sudo -n`-wrapped command, stream its stdio, and
+//! byte-writes), invoke a `sudo -A`-wrapped command, stream its stdio, and
 //! best-effort clean up the stage afterwards. This module centralises the
 //! pieces that don't vary across the file/dir split.
 
@@ -113,7 +113,7 @@ pub fn chown_spec(user: Option<&FileUser>, group: Option<&FileGroup>) -> String 
     }
 }
 
-/// Drive a `sudo -n`-wrapped command to completion, streaming its stdio. The
+/// Drive a `sudo -A`-wrapped command to completion, streaming its stdio. The
 /// returned future awaits the child, best-effort removes `cleanup_path` if
 /// any, and surfaces an unsuccessful exit as [`CommandError::Status`], by
 /// [`spawn_checked`].

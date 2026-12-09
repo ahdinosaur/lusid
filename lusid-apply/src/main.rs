@@ -452,6 +452,13 @@ const OFFLINE_ENVIRONMENT: [(&str, &str); 2] =
 const OWN_DIRECTORIES: [&str; 2] = ["XDG_STATE_HOME", "XDG_CACHE_HOME"];
 
 fn main() {
+    // Before a single argument is read: where `sudo` started this as its
+    // helper, its one argument is a prompt and no flag.
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let mark = std::env::var_os(lusid_cmd::ASKPASS_MARK);
+    if let Some(code) = lusid_apply::askpass::asked_by_sudo(mark, &args) {
+        std::process::exit(code);
+    }
     let cli = Cli::parse();
     // Read here, and never in the runtime: what a run reads its
     // directories from is taken out of the environment below.
@@ -628,6 +635,12 @@ fn hold_staged(user: &str, name: &str) -> i32 {
 /// worker exits with. A command line the worker cannot use returns `2`,
 /// with no stream.
 async fn run(cli: Cli, paths: Result<Paths, PathsError>) -> i32 {
+    // Before the plan is read: every `sudo` of the run is named this
+    // binary as its helper.
+    if let Err(err) = lusid_apply::askpass::name_helper() {
+        error!("{err}");
+        return 2;
+    }
     let (Some(root_path), Some(plan_path)) = (cli.root_path, cli.plan_path) else {
         error!("--root and --plan are not given, and every run takes both");
         return 2;

@@ -299,7 +299,7 @@ fn scope_arg(cmd: &mut Command, user: bool) {
     cmd.arg(if user { "--user" } else { "--system" });
 }
 
-/// Wrap in `sudo -n` for `--system` operations. `--user` operations run as
+/// Wrap in `sudo -A` for `--system` operations. `--user` operations run as
 /// the invoking operator and writing under `~/.local/share/flatpak` doesn't
 /// need privilege escalation.
 async fn run(

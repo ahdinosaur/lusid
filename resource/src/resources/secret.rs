@@ -20,7 +20,7 @@
 //! and off persistent disk.
 //!
 //! `sudo: true` opts the underlying write, chmod/chown, and state probe
-//! into `sudo -n` - same shape as `@resource/file`. Use when the
+//! into `sudo -A` - same shape as `@resource/file`. Use when the
 //! consuming service expects the plaintext under a root-owned path
 //! (`/etc/grafana/admin_password`, `/root/.config/certbot/credentials.ini`,
 //! etc.). Default `false`; the secret stays a user-side write.
@@ -54,7 +54,7 @@ pub struct SecretParams {
     pub user: Option<FileUser>,
     pub group: Option<FileGroup>,
     /// See module docs. When true, the write + chmod/chown + state
-    /// probe shell out under `sudo -n`.
+    /// probe shell out under `sudo -A`.
     pub sudo: bool,
 }
 
@@ -86,7 +86,7 @@ impl DeclaredParams for SecretParams {
             Param::new(
                 "sudo",
                 Kind::Boolean,
-                "True to read and write the file under `sudo -n`. False where it is left out.",
+                "True to read and write the file under `sudo -A`. False where it is left out.",
             ),
         ],
     )];

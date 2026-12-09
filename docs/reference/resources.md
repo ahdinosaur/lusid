@@ -123,7 +123,7 @@ So give the item its order: an item whose probe runs a program that another item
 - An atom whose probe can answer is never unknown. Its change is predicted from what is on the machine now, and marked `follows_a_change`.
 - Where nothing the atom requires is still to be applied, nothing in the plan can put the missing thing there. The probe has failed, and the preview fails as an apply does.
 - A probe that fails any other way has failed, whatever its atom requires. A program that started and then failed is never read for why: its message is never read, and its exit is an answer only where the table below says so.
-- Under `sudo: true` the program that starts is `sudo`, which exits 1 where it refused and where the program it was to run is not there, and 1 is a program's own exit too. So a probe that reads its answer from an exit asks through `sh`: `sudo -n sh -c <script> <program> <arguments>`. The script looks for the program, runs it, and exits with a code of its own for each ending, none of them 1. The probe then answers only where the program ran:
+- Under `sudo: true` the program that starts is `sudo`, which exits 1 where it refused and where the program it was to run is not there, and 1 is a program's own exit too. So a probe that reads its answer from an exit asks through `sh`: `sudo -A sh -c <script> <program> <arguments>`. The script looks for the program, runs it, and exits with a code of its own for each ending, none of them 1. The probe then answers only where the program ran:
   - A `sudo` that ran nothing has failed the probe, whatever the reason: it asked for a password, its policy said no, or it may not run `sh`. Its message is in the error and is never read.
   - A program that is not there, as the user `sudo` runs it as finds it, is a program that is not on the machine: the atom is unknown or its probe has failed, as above.
   - So `sudo` must grant the user `sh`, and not the program alone.
@@ -300,7 +300,7 @@ Run a shell command idempotently - gated by an `is_installed` probe.
 | `install` | string | when `status = "install"` | Shell command to run when not installed. |
 | `is_installed` | string | yes | Command, run with no shell; exit 0 means installed, and any other exit not installed. Never blank. |
 | `uninstall` | string | when `status = "uninstall"` | Shell command to run when installed. |
-| `sudo` | boolean | optional | Default `false`. `true` runs `is_installed`, `install` and `uninstall` under `sudo -n`, each through `sh`. For `is_installed` see [Probes a preview cannot make yet](#probes-a-preview-cannot-make-yet): a name the shell has built in, such as `test`, is then the shell's. |
+| `sudo` | boolean | optional | Default `false`. `true` runs `is_installed`, `install` and `uninstall` under `sudo -A`, each through `sh`. For `is_installed` see [Probes a preview cannot make yet](#probes-a-preview-cannot-make-yet): a name the shell has built in, such as `test`, is then the shell's. |
 
 An item with no `is_installed`, or a blank one, is refused as a plan error at the item, before anything is probed: lusid knows whether the thing is installed only by that command, and runs neither `install` nor `uninstall` on a guess. For an `install` that runs on every apply, say so with `is_installed: "false"`, and for an `uninstall` that does, with `is_installed: "true"`. Such an item changes on every apply, so a preview of its plan never answers that nothing would change.
 
@@ -363,9 +363,9 @@ Create / source / link / remove a directory.
 | `"absent"` | `path` (target-path, required), `sudo` (optional bool, default `false`). |
 
 `sudo: true` runs the create/copy/symlink/remove and any follow-up chmod/chown
-under `sudo -n` so an apply on this machine (which runs as the calling user)
+under `sudo -A` so an apply on this machine (which runs as the calling user)
 can land target paths under `/etc/`, `/var/`, etc. Requires passwordless sudo.
-The state probes run under `sudo -n` too, so a path under a parent you cannot
+The state probes run under `sudo -A` too, so a path under a parent you cannot
 read (e.g. `/root/`) is still observed.
 
 A `sourced` directory whose item names no `user` and no `group` is owned by the user the worker runs as, with all it holds, whoever owns the source: see [The user is read, not acted as](./system.md#the-user-is-read-not-acted-as). Under `sudo: true` it is root's.
@@ -420,7 +420,7 @@ Create / source / link / remove a file. Same state vocabulary as `@resource/dire
 | `"linked"` | `source` (host-path, required, must be a regular file), `path`, `sudo` (optional bool, default `false`). No `mode`/`user`/`group`. |
 | `"absent"` | `path` (target-path, required), `sudo` (optional bool, default `false`). |
 
-`sudo: true` semantics match `@resource/directory`: writes via stage-and-`sudo install`, at the item's `mode` and with none at `0644`, symlinks via stage-temp-then-atomic-`mv`, removes via `sudo rm -f`. Probes run under `sudo -n` too.
+`sudo: true` semantics match `@resource/directory`: writes via stage-and-`sudo install`, at the item's `mode` and with none at `0644`, symlinks via stage-temp-then-atomic-`mv`, removes via `sudo rm -f`. Probes run under `sudo -A` too.
 
 What a `sourced` file is where its item leaves a field out:
 
@@ -592,7 +592,7 @@ Materialise an age-encrypted secret as a file on the target.
 | `mode` | number | optional | Default `0o600`. The secret is written at it, new or edited, as a [`file`](#resourcefile) is at its `mode`. |
 | `user` | string | optional | Target file owner. The write of the secret, new or edited, gives the file this user, as a [`file`](#resourcefile)'s write gives its `user`. |
 | `group` | string | optional | Target file group. The write gives the file this group, as for `user`. |
-| `sudo` | boolean | optional | Default `false`. `true` reads and writes the file under `sudo -n`, as for [`@resource/file`](#resourcefile). |
+| `sudo` | boolean | optional | Default `false`. `true` reads and writes the file under `sudo -A`, as for [`@resource/file`](#resourcefile). |
 
 See the [secrets guide](../guides/secrets.md) for the full flow.
 

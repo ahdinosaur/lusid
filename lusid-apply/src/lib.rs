@@ -97,6 +97,7 @@ pub use crate::staged::{Holder, Staged, StagedError, held_line, staged_for};
 
 mod answers;
 mod approval;
+pub mod askpass;
 mod check;
 mod gone;
 mod message;
@@ -2700,7 +2701,7 @@ mod tests {
         use lusid_resource::file::FileStateError;
 
         let failure = lusid_cmd::CommandError::Failure {
-            command: "sudo -n stat /etc/motd".to_owned(),
+            command: "sudo -A stat /etc/motd".to_owned(),
             stderr: "sudo: unable to read /run/hunter2hunter2\n".to_owned(),
         };
         let atom = AtomKey::new("file", "/etc/motd");
@@ -2717,7 +2718,7 @@ mod tests {
             &redactor_of(&["hunter2hunter2"]),
         );
 
-        let message = "file state error: command failed: sudo -n stat /etc/motd\n\
+        let message = "file state error: command failed: sudo -A stat /etc/motd\n\
                        sudo: unable to read /run/<redacted>\n";
         assert_eq!(
             ending,

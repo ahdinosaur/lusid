@@ -48,7 +48,7 @@ pub enum PodmanParams {
         running: Option<bool>,
         /// When set, the state probe (`podman container exists`, then
         /// `inspect`) and every emitted [`PodmanOperation`] run under
-        /// `sudo -n`. Selects rootful
+        /// `sudo -A`. Selects rootful
         /// podman: containers live in root's podman runtime and can
         /// bind-mount root-owned host paths or bind privileged ports.
         sudo: bool,
@@ -68,7 +68,7 @@ impl DeclaredParams for PodmanParams {
         const SUDO: Param = Param::new(
             "sudo",
             Kind::Boolean,
-            "True for root's containers, reached under `sudo -n`, false for the user's own. False where it is left out.",
+            "True for root's containers, reached under `sudo -A`, false for the user's own. False where it is left out.",
         );
         &[
             Shape::when(

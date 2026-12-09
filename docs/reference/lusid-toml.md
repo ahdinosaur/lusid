@@ -185,7 +185,7 @@ A dev VM is made with a login whose `sudo` asks nothing, so that a run there ask
 - **Whose password it is.** The login of the VM, who is the worker there: the entry's [`user`](#user), or the user of the cloud image where the entry declares none. The login is still reached over SSH by the VM's own key alone.
 - **Refused where the worker in the VM is root**: an entry with a [`remote`](#remote), and one that declares the user root. The VM's login starts that worker under `sudo -n`, which a `sudo` that asks refuses. The file does not load, and the error names the machine and the key.
 - **Read when the VM is made.** A VM that is there, made with no password where the entry now gives one, with one where it gives none, or with another, is refused before it is started or reached, as a VM made with another login is. The error says how the VM is removed: see [`--dev`](./cli.md#--dev).
-- **A run does not answer it yet.** Every privileged step of a run is `sudo -n`, so in such a VM a step that needs root fails by `sudo`'s own words, `sudo: a password is required`.
+- **A run does not answer it yet.** Every privileged step of a run is `sudo -A`, and the helper `sudo` then asks answers nothing, so in such a VM a step that needs root fails by `sudo`'s own words, `sudo: no password was provided` and `sudo: a password is required`. See [A step that needs root](./cli.md#a-step-that-needs-root).
 
 ## ⚠️ Don't put secrets in `params`
 

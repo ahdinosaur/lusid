@@ -2207,7 +2207,7 @@ mod tests {
     /// cannot be probed yet.
     fn cannot_probe_yet(atom: usize) -> Input<Failure> {
         let spawn = lusid_cmd::CommandError::Spawn {
-            command: "sudo -n sh".into(),
+            command: "sudo -A sh".into(),
             error: std::io::ErrorKind::NotFound.into(),
         };
         let error = ResourceStateError::File(FileStateError::Probe(spawn.into()));

@@ -304,7 +304,7 @@ mod tests {
                 "optional": [{
                     "name": "sudo",
                     "type": "boolean",
-                    "means": "True to read and write the file under `sudo -n`. \
+                    "means": "True to read and write the file under `sudo -A`. \
                               False where it is left out.",
                 }],
             })

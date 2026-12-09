@@ -233,8 +233,9 @@ pub struct Screen {
     /// Note(cc): the thread reads the terminal between two runs too, when
     /// no screen is up, and [`tui`] drops what it read there. Nothing
     /// `lusid` does between two runs asks on the terminal today: every
-    /// `sudo` is `sudo -n`, and a key with a passphrase is refused. A
-    /// step that does ask there would lose its answer to this thread.
+    /// `sudo` is `sudo -n` or `sudo -A`, and a key with a passphrase is
+    /// refused. A step that does ask there would lose its answer to this
+    /// thread.
     keys: Option<UnboundedReceiver<Event>>,
 
     /// How the screen of a run `lusid` came back to tells that run to

@@ -225,12 +225,26 @@ A run belongs to its worker, on this machine, in a dev VM and over SSH, and lusi
 - **One apply at a time.** An `apply` started while an apply is in flight on the machine, as the same user, is refused before it reads the plan: it exits `2`, and its error has the kind `ApplyInFlight` and names the run in flight. A `preview` runs beside an apply. In a dev VM and over SSH each run reads [files staged for it alone](#what-a-run-in-a-dev-vm-or-over-ssh-is-staged), so a run that starts takes nothing from one in flight.
 - **In a script.** A shell goes on to its next command after a lusid that Ctrl-C ended, since lusid exits `6` and is not ended by the signal. Check the exit code.
 - **Ctrl-Z and `Ctrl-\`, outside the TUI.** Ctrl-Z stops lusid and not the run, which goes to its end: lusid reads a run through its record, and the run waits on nothing lusid reads. Once `fg` lets lusid go on, it shows the run from where it stopped reading. A run that asks ends as one that needs approval, as with any lusid that draws no TUI: nobody is there to answer. In the TUI Ctrl-Z is a key and stops nothing. A lusid that draws the TUI and is stopped from outside at an ask keeps its run waiting for ten minutes and no longer: see "A connection that goes quiet". What the worker logged while lusid was stopped, past what a pipe holds, is lost. `Ctrl-\` ends lusid with no line, and the run goes on.
-- **`sudo`.** The run has no terminal, whoever watches it, so a `sudo -n` in it does not find the time stamp a `sudo -v` made on a terminal. A `sudo: true` item needs passwordless sudo, as [its page](./resources.md) says.
+- **`sudo`.** The run has no terminal, whoever watches it, so a `sudo` in it does not find the time stamp a `sudo -v` made on a terminal. A `sudo: true` item needs passwordless sudo, as [its page](./resources.md) says.
 - **The worker's log.** What the worker logs after lusid has gone is lost. Its events are in the record.
 
 #### A command that asks on the terminal
 
-A run has no terminal. A command in it that opens one fails at once, by its own error, as `cat: /dev/tty: No such device or address`, and the run ends as failed, with a final event. So does a `sudo` that wants a password, with its own words for it. So give every command what it needs with no prompt, as `sudo -n` and `--noconfirm` do.
+A run has no terminal. A command in it that opens one fails at once, by its own error, as `cat: /dev/tty: No such device or address`, and the run ends as failed, with a final event. So does a `sudo` that wants a password, with its own words for it: see [A step that needs root](#a-step-that-needs-root). So give every command what it needs with no prompt, as `sudo -n` and `--noconfirm` do.
+
+#### A step that needs root
+
+Every step of a run that lusid itself raises to root is `sudo -A`: a probe or a change of an item with `sudo: true`, and each change of a package, a user, a group or a system unit. An AUR build is the exception: `paru` calls `sudo` itself. With `-A`, `sudo` reads no terminal. Where it wants a password it runs a helper, which is the worker's own binary, named as `/proc/<the worker's pid>/exe`, with its prompt, and where it wants none it runs no helper and the step runs.
+
+The helper answers nothing yet. So on a machine whose `sudo` wants a password the step fails with what the helper and `sudo` wrote, and nothing waits:
+
+```text
+lusid-apply: sudo asked for a password, and a run of lusid has none to give (sudo's prompt: `[sudo] password for me:`)
+sudo: no password was provided
+sudo: a password is required
+```
+
+A probe that fails so ends the run as failed in that atom's probe, and a change at its operation, whose error names the command and whose output holds those lines. The worker is the helper only where `LUSID_ASKPASS` is in its environment, which the worker sets for `sudo` alone: a worker started with that variable set and anything but one argument refuses by name, with exit code `2`.
 
 #### What a run in a dev VM or over SSH is staged
 
@@ -268,7 +282,7 @@ The worker in the VM is who the entry's own way would have it be, so that what p
 - **Where the worker is the declared user**, the VM is made with that user as its login: the name, the home and the primary group as the entry writes them, the VM's own key, and a `sudo` that asks nothing, or one that asks for the login's password where the entry gives one. The image's own user is not made. lusid logs in as the declared user, puts the worker in the declared home and stages there. What a run makes with no owner named is that user's, as on the machine.
 - **A VM's login is fixed when the VM is made.** Where a machine's VM was made with another login than its entry gives now, by the name, the home or the primary group, lusid refuses it before it reaches it, and opens no session as the old login. The error names the VM, both users and the VM's directory. No command of lusid stops or removes a VM: end its QEMU process where it runs, with the `kill` the error gives, then remove the directory, and the next `--dev` makes the VM again. What its disk holds goes with it.
   - A VM that an earlier lusid made has the image's user as its login. So it is refused once where its entry has no `remote` and declares a user who is not root. One entry keeps such a VM: the one that declares the image's own user as it is, by its name, the home `/home/<name>` and the primary group `<name>`.
-- **A login with a password.** An entry whose worker in the VM is not root may give the VM's login a password, [`vm.login_password`](./lusid-toml.md#login_password): the declared user's, or the image's own user's where the entry declares none. The login's `sudo` then asks for it: `sudo -n true` there exits `1` with `sudo: a password is required`. lusid's own steps in such a VM call no `sudo`, so the worker is put, staged for and started as in any other. A step of the run that needs root is `sudo -n`, and fails by those words. The password is fixed when the VM is made, as the login is: a VM made with none where its entry now gives one, with one where it gives none, or with another, is refused before it is started or reached, and the error says how the VM is removed, as above.
+- **A login with a password.** An entry whose worker in the VM is not root may give the VM's login a password, [`vm.login_password`](./lusid-toml.md#login_password): the declared user's, or the image's own user's where the entry declares none. The login's `sudo` then asks for it: `sudo -n true` there exits `1` with `sudo: a password is required`. lusid's own steps in such a VM call no `sudo`, so the worker is put, staged for and started as in any other. A step of the run that needs root is `sudo -A`, and fails by `sudo`'s words for a password it was not given: see [A step that needs root](#a-step-that-needs-root). The password is fixed when the VM is made, as the login is: a VM made with none where its entry now gives one, with one where it gives none, or with another, is refused before it is started or reached, and the error says how the VM is removed, as above.
 - [`runs <machine> --dev`](#runs-machine), with `--cancel` and without, starts its worker as the run's was, so it reads the records that run kept.
 - An item with no `sudo` that writes where only root can passes in such a rehearsal as it passes over SSH.
 - A VM that an earlier lusid ran such an entry in keeps those runs' records in the home of its login, where `runs <machine> --dev` no longer reads. Nothing removes them, and a person may.
@@ -506,7 +520,7 @@ lusid --config ./lusid.toml preview my-server --dev
 A preview reaches its machine as an `apply` of it does, and starts the worker there in its preview mode, `lusid-apply --preview`. The worker probes every atom of every epoch and computes each change, or with [`--select`](#selecting-a-part-of-a-plan) every atom of a part of the plan. It asks nothing and runs no operation, so a preview takes no `--yes` and needs no terminal. Its last word is the change set: for every atom whether it would change, or that the preview could not know, each `on_change` handler that would fire, and a digest of what it holds. See [Epochs](../concepts/dependencies.md#epochs) for what a preview predicts.
 
 - Reaching the machine writes lusid's own files, as for an apply. With `--dev` it boots the machine's VM where it is not running. Over SSH it stages the plan directory, what the plan reads of the project outside it and the plan's secrets in a directory of the run's own under `/var/lib/lusid/stage/<user>`, and puts the worker at `/var/lib/lusid/lusid-apply`. The run removes its directory at its end. The table under [Tools](#tools) has each way in full.
-- A probe reads the machine, with one exception a preview cannot rule out: the probe of a `@resource/command` atom runs the command its plan gives as `is_installed`. The probe of an atom with `sudo: true` runs under `sudo -n`.
+- A probe reads the machine, with one exception a preview cannot rule out: the probe of a `@resource/command` atom runs the command its plan gives as `is_installed`. The probe of an atom with `sudo: true` runs under `sudo -A`.
 
 For a person on a terminal, a preview draws the terminal UI. Once the change set is in, the screen holds the whole preview:
 
@@ -979,7 +993,7 @@ The result is the change set for a reader, and not the one an apply takes. It gi
 
 A name that names nothing fails the run before any probe, as it does [under `--select`](#selecting-a-part-of-a-plan), and is a tool error that names it. A text that is no name, as a path with an empty part, is a tool error before any run.
 
-A probe reads the machine, with one exception a preview cannot rule out: the probe of a `@resource/command` atom runs the command its plan gives as `is_installed`. The probe of an atom with `sudo: true` runs under `sudo -n`.
+A probe reads the machine, with one exception a preview cannot rule out: the probe of a `@resource/command` atom runs the command its plan gives as `is_installed`. The probe of an atom with `sudo: true` runs under `sudo -A`.
 
 Reaching the machine does what the table above says for each way in, and the tool's description says it too.
 

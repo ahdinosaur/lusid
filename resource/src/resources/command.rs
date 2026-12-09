@@ -26,7 +26,7 @@ pub enum CommandParams {
         install: String,
         uninstall: Option<String>,
         /// When set, both the `is_installed` probe and the `install` /
-        /// `uninstall` shell-outs run under `sudo -n`. Mirrors the
+        /// `uninstall` shell-outs run under `sudo -A`. Mirrors the
         /// `sudo: true` opt-in on `@resource/file` /
         /// `@resource/directory` for plans that need to `sed -i` a
         /// root-owned config or `timedatectl set-timezone` without
@@ -39,7 +39,7 @@ pub enum CommandParams {
         /// shell has built in, such as `test`, is the shell's. Plan
         /// authors who want shell features in the probe (`&&`, pipes,
         /// globs) must write `sh -c "..."` themselves. The install/uninstall side runs
-        /// through `Shell` and gets `sudo -n sh -c "..."`.
+        /// through `Shell` and gets `sudo -A sh -c "..."`.
         sudo: bool,
     },
     Uninstall {
@@ -73,7 +73,7 @@ impl DeclaredParams for CommandParams {
         const SUDO: Param = Param::new(
             "sudo",
             Kind::Boolean,
-            "True to run each command under `sudo -n`. False where it is left out.",
+            "True to run each command under `sudo -A`. False where it is left out.",
         );
         &[
             Shape::when(
@@ -189,7 +189,7 @@ pub struct CommandResource {
     /// See [`CommandParams::Install::sudo`]. Propagated into the probe
     /// command in `state()` and into the emitted [`CommandOperation`] so
     /// both the `is_installed` check and the install/uninstall shell-out
-    /// run under `sudo -n`.
+    /// run under `sudo -A`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sudo: bool,
 }

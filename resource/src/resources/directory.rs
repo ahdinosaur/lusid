@@ -45,7 +45,7 @@ pub enum DirectoryParams {
         user: Option<FileUser>,
         group: Option<FileGroup>,
         /// See [`super::file::FileParams::Sourced::sudo`]. Wraps the
-        /// recursive copy in `sudo -n` (and the follow-up chmod/chown).
+        /// recursive copy in `sudo -A` (and the follow-up chmod/chown).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         sudo: bool,
     },
@@ -127,7 +127,7 @@ impl DeclaredParams for DirectoryParams {
         const SUDO: Param = Param::new(
             "sudo",
             Kind::Boolean,
-            "True to read and write the directory under `sudo -n`. False where it is left out.",
+            "True to read and write the directory under `sudo -A`. False where it is left out.",
         );
         &[
             Shape::when(

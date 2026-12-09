@@ -4,10 +4,12 @@
 //! Why wrap it at all:
 //! - Boolean `stdout` / `stderr` knobs that toggle between piped (captured) and
 //!   inherited (streamed directly to the parent's stdio).
-//! - A [`Command::sudo`] helper that rewraps the command under `sudo -n`, preserving
+//! - A [`Command::sudo`] helper that rewraps the command under `sudo -A`, preserving
 //!   explicitly-set env vars and the working directory. It is the one place a
 //!   command is wrapped, and wraps nothing once the process is
-//!   [told it is offline](told_offline).
+//!   [told it is offline](told_offline). `sudo` is named the process's
+//!   [askpass helper](sudo_asks_through), which it runs only where it wants a
+//!   password.
 //! - Uniform `CommandError` variants for the common failure modes.
 //! - [`Command::handle`] for commands where success and failure both produce the
 //!   same value type (e.g. apt's `dpkg-query` check classifying a package as
@@ -30,10 +32,11 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fmt::Display;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::{ExitStatus, Stdio};
 use std::str::FromStr;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::io::AsyncReadExt;
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command as BaseCommand};
@@ -60,6 +63,37 @@ pub fn is_told_offline() -> bool {
     OFFLINE.load(Ordering::Relaxed)
 }
 
+/// The program `sudo` runs for a password, where this process named one.
+static ASKPASS: OnceLock<PathBuf> = OnceLock::new();
+
+/// The variable [`Command::sudo`] sets beside `SUDO_ASKPASS`, for the
+/// helper to find: `sudo` starts its helper with the environment it was
+/// started with, and gives it no argument but the prompt. So a program
+/// that is the helper in one mode knows by this that `sudo` started it.
+///
+/// `sudo` hands it on to no command it runs, unless the machine's sudoers
+/// keeps the environment (`env_reset` off, or the name under `env_keep`).
+pub const ASKPASS_MARK: &str = "LUSID_ASKPASS";
+
+/// Name the program `sudo` runs where it wants a password: every command
+/// this process wraps with [`Command::sudo`] from here on names it to
+/// `sudo` as `SUDO_ASKPASS`, with [`ASKPASS_MARK`] set. `sudo` runs it with
+/// the prompt as its one argument and reads the password from its stdout,
+/// and runs it only where it wants a password (`sudo(8)`, `-A`).
+///
+/// The worker calls it once, as it starts, with its own binary. The first
+/// call names the helper, and a later one changes nothing.
+///
+/// A process that names none still wraps with `sudo -A`, with no
+/// `SUDO_ASKPASS` in the environment, so `sudo` runs no helper the
+/// person's own environment names. Where `sudo` wants a password it then
+/// refuses by name, unless the machine's `sudo.conf` names a helper of its
+/// own (`Path askpass`, `sudo.conf(5)`), which `SUDO_ASKPASS` alone
+/// overrides.
+pub fn sudo_asks_through(helper: impl Into<PathBuf>) {
+    let _ = ASKPASS.set(helper.into());
+}
+
 #[derive(Error, Debug)]
 pub enum CommandError {
     #[error("failed to spawn command: {command}: {error}")]
@@ -84,10 +118,10 @@ pub enum CommandError {
     #[error("command failed: {command} ({status})")]
     Status { command: String, status: ExitStatus },
 
-    /// `sudo` started and ran nothing: it refused, its policy or its
-    /// configuration is at fault, or it could not run `sh`. `stderr` holds
-    /// which, for a person. The fix is on the machine: `sudo` grants the
-    /// user `sh` with no password.
+    /// `sudo` started and ran nothing: it refused, it wanted a password
+    /// and was given none, its policy or its configuration is at fault, or
+    /// it could not run `sh`. `stderr` holds which, for a person. The fix
+    /// is on the machine: `sudo` grants the user `sh` with no password.
     #[error("sudo did not run the command: {command}\n{stderr}")]
     SudoRanNothing { command: String, stderr: String },
 
@@ -232,16 +266,22 @@ impl Command {
         self.stderr
     }
 
-    /// Rewrap this command as `sudo -n <program> <args>`, preserving explicitly-set
+    /// Rewrap this command as `sudo -A <program> <args>`, preserving explicitly-set
     /// env vars (passed as `KEY=VALUE` args so sudo forwards them) and the working
-    /// directory. The `-n` flag makes sudo fail fast rather than block for a password
-    /// prompt - lusid operations must be non-interactive.
+    /// directory. With `-A` sudo reads no terminal: where it wants a password it
+    /// runs the helper this process [named](sudo_asks_through), and where it
+    /// wants none it runs no helper. A lusid operation asks nothing on a terminal.
     ///
     /// In a process that was [told it is offline](told_offline) the
     /// command is returned as it is: the process is root in a root, where
     /// `sudo` has nothing to raise and may not be installed.
     pub fn sudo(self) -> Self {
-        if is_told_offline() {
+        self.wrapped_in_sudo(is_told_offline(), ASKPASS.get().map(PathBuf::as_path))
+    }
+
+    /// [`sudo`](Self::sudo), with what it reads of the process handed in.
+    fn wrapped_in_sudo(self, offline: bool, askpass: Option<&Path>) -> Self {
+        if offline {
             return self;
         }
 
@@ -249,7 +289,20 @@ impl Command {
 
         let cmd = self.cmd.as_std();
 
-        privileged_cmd.arg("-n"); // non-interactive
+        privileged_cmd.arg("-A"); // a password is asked of the helper, never of a terminal
+        match askpass {
+            Some(helper) => {
+                privileged_cmd
+                    .cmd
+                    .env("SUDO_ASKPASS", helper)
+                    .env(ASKPASS_MARK, "1");
+            }
+            // Never a helper the environment names and this process did
+            // not, as one a desktop exports that opens a window and waits.
+            None => {
+                privileged_cmd.cmd.env_remove("SUDO_ASKPASS");
+            }
+        }
 
         for env in cmd.get_envs() {
             if let (key, Some(value)) = env {
@@ -338,7 +391,7 @@ pub struct AskedUnderSudo {
     pub stderr: Vec<u8>,
 }
 
-/// What [`ASKED_UNDER_SUDO`] under `sudo -n` came to, read from its exit
+/// What [`ASKED_UNDER_SUDO`] under `sudo -A` came to, read from its exit
 /// status alone. `command` is the command that was asked, for the error.
 fn read_asked_under_sudo(
     command: &str,
@@ -450,7 +503,7 @@ impl Command {
         })
     }
 
-    /// Run the command to completion under `sudo -n`, for a caller that reads
+    /// Run the command to completion under `sudo -A`, for a caller that reads
     /// an answer from how the program exited, as a probe does. A plain
     /// [`Self::sudo`] cannot give one: `sudo` exits 1 where it refused and
     /// where the program is not there, and 1 is a program's own code too.
@@ -649,6 +702,59 @@ mod tests {
 
         let failed = Command::new("false").run().await.expect_err("it exits 1");
         assert!(!failed.program_not_found(), "{failed}");
+    }
+
+    /// What `command` is started with: its program, its arguments, and each
+    /// variable set or taken out of its environment.
+    type Started = (String, Vec<String>, Vec<(String, Option<String>)>);
+
+    fn started(command: &Command) -> Started {
+        let cmd = command.cmd.as_std();
+        let text = |word: &OsStr| word.to_str().expect("UTF-8").to_owned();
+        (
+            text(cmd.get_program()),
+            cmd.get_args().map(text).collect(),
+            cmd.get_envs()
+                .map(|(key, value)| (text(key), value.map(text)))
+                .collect(),
+        )
+    }
+
+    fn asked_to_run() -> Command {
+        let mut cmd = Command::new("install");
+        cmd.arg("-m").arg("0644").env("LC_ALL", "C");
+        cmd
+    }
+
+    const SUDO_A: &str = "sudo -A 'LC_ALL=C' install -m 0644";
+
+    #[test]
+    fn a_command_under_sudo_is_sudo_a_with_the_helper_named_and_is_itself_in_a_process_told_it_is_offline()
+     {
+        let helper = Path::new("/var/lib/lusid/lusid-apply");
+        let wrapped = asked_to_run().wrapped_in_sudo(false, Some(helper));
+        assert_eq!(wrapped.to_string(), SUDO_A);
+        assert_eq!(
+            started(&wrapped).2,
+            [
+                (ASKPASS_MARK.to_owned(), Some("1".to_owned())),
+                (
+                    "SUDO_ASKPASS".to_owned(),
+                    Some("/var/lib/lusid/lusid-apply".to_owned())
+                ),
+            ]
+        );
+
+        // A process that named no helper hands `sudo` none, its own
+        // environment's included.
+        let wrapped = asked_to_run().wrapped_in_sudo(false, None);
+        assert_eq!(wrapped.to_string(), SUDO_A);
+        assert_eq!(started(&wrapped).2, [("SUDO_ASKPASS".to_owned(), None)]);
+
+        for askpass in [Some(helper), None] {
+            let left = asked_to_run().wrapped_in_sudo(true, askpass);
+            assert_eq!(started(&left), started(&asked_to_run()));
+        }
     }
 
     const ASKED: &str = "podman container exists redis";

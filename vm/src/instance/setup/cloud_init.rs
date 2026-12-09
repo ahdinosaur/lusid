@@ -80,7 +80,7 @@ struct CloudInitUser {
 }
 
 /// The `sudo` rule of a login with no password: every command, as any user,
-/// with nothing asked. Each `sudo -n` of a run needs it.
+/// with nothing asked. Each `sudo` of a run needs it.
 const SUDO_ASKS_NOTHING: &str = "ALL=(ALL) NOPASSWD:ALL";
 
 /// The `sudo` rule of a login with a password: every command, as any user,

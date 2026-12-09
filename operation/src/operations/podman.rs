@@ -41,7 +41,7 @@ pub enum PodmanOperation {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         network: Option<String>,
         config_hash: String,
-        /// When set, the `podman create` shell-out runs under `sudo -n` so
+        /// When set, the `podman create` shell-out runs under `sudo -A` so
         /// the container lives in the root podman runtime (rootful podman).
         /// Required when the container needs to bind-mount root-owned host
         /// paths or bind privileged ports. See module docs on

@@ -3,7 +3,7 @@
 //! Every probe takes a `sudo: bool`. When `false`, delegates straight to
 //! the equivalent [`lusid_fs`] helper (the same call the file/directory
 //! resources used before sudo-aware probes existed). When `true`, shells
-//! out under `sudo -n` so the probe succeeds against paths whose parent
+//! out under `sudo -A` so the probe succeeds against paths whose parent
 //! directories the calling user cannot traverse - the canonical case is
 //! `/etc/sudoers.d/`, which on Arch Linux is mode `0750 root:root` and so
 //! cannot even be `stat(2)`d by a non-`wheel` operator running
@@ -18,7 +18,7 @@
 //! run once per epoch and never on a hot path.
 //!
 //! Sudo state probes assume the operator can run those tools
-//! passwordlessly under `sudo -n`. The existing `sudo: true` apply path
+//! passwordlessly under `sudo -A`. The existing `sudo: true` apply path
 //! makes the same assumption for `install`/`chmod`/`chown`, so this
 //! does not raise the bar for operators who already use `sudo: true`.
 
@@ -98,7 +98,7 @@ pub(crate) async fn cannot_probe_yet_without_its_program(says: impl Fn(CommandEr
 
 /// Does `path` exist?
 ///
-/// Sudo path uses `sudo -n sh -c 'if test -e "$0"; then printf Y; else
+/// Sudo path uses `sudo -A sh -c 'if test -e "$0"; then printf Y; else
 /// printf N; fi' <path>`. The explicit `Y`/`N` verdict on stdout lets
 /// us distinguish "file does not exist" from "sudo itself failed":
 /// `test -e` exits 1 in both cases, but a sudo-policy failure aborts
@@ -119,7 +119,7 @@ pub async fn path_exists(path: &Path, sudo: bool) -> Result<bool, ProbeError> {
 
 /// Read the file at `path` into a `Vec<u8>`.
 ///
-/// Sudo path uses `sudo -n cat -- <path>`. Stdout is captured verbatim,
+/// Sudo path uses `sudo -A cat -- <path>`. Stdout is captured verbatim,
 /// so the read is binary-safe and matches [`fs::read_file_to_bytes`].
 pub async fn read_file_to_bytes(path: &Path, sudo: bool) -> Result<Vec<u8>, ProbeError> {
     if !sudo {
@@ -132,7 +132,7 @@ pub async fn read_file_to_bytes(path: &Path, sudo: bool) -> Result<Vec<u8>, Prob
 
 /// Stat `path` and return its raw `st_mode`.
 ///
-/// Sudo path uses `sudo -n stat -L -c %f -- <path>`. `%f` is the raw
+/// Sudo path uses `sudo -A stat -L -c %f -- <path>`. `%f` is the raw
 /// mode (file-type bits + perms) in hex; `-L` follows symlinks to match
 /// [`fs::get_mode`] (which uses `stat(2)`, not `lstat(2)`). Callers
 /// typically mask with `& 0o7777` to compare against a declared mode.
@@ -148,7 +148,7 @@ pub async fn get_mode(path: &Path, sudo: bool) -> Result<u32, ProbeError> {
 
 /// Look up the owning user of `path`, following symlinks.
 ///
-/// Sudo path uses `sudo -n stat -L -c %u -- <path>` to get the numeric
+/// Sudo path uses `sudo -A stat -L -c %u -- <path>` to get the numeric
 /// uid, then resolves it with [`User::from_uid`] - matching
 /// [`fs::get_owner_user`]'s shape. Returns `Ok(None)` when the uid has
 /// no matching entry in the passwd database (orphaned ownership).
@@ -223,7 +223,7 @@ pub async fn probe_symlink(path: &Path, sudo: bool) -> Result<SymlinkTarget, Pro
 /// symlink to a directory is followed, a name starting with `.` is an
 /// entry like any other, and a `path` that is not a directory is an error.
 ///
-/// Sudo path uses `sudo -n find <path>/ -mindepth 1 -maxdepth 1 -print0`.
+/// Sudo path uses `sudo -A find <path>/ -mindepth 1 -maxdepth 1 -print0`.
 /// NUL-separated output keeps a name with a newline in it whole. The
 /// trailing slash makes the kernel resolve `path` as a directory, so a
 /// symlink to one is followed and a regular file fails with `ENOTDIR`,
@@ -248,7 +248,7 @@ pub async fn list_dir(path: &Path, sudo: bool) -> Result<Vec<String>, ProbeError
 }
 
 /// The listing behind [`list_dir`]'s sudo path, before it is wrapped in
-/// `sudo -n`. Split out so a test can run it as the calling user.
+/// `sudo -A`. Split out so a test can run it as the calling user.
 fn list_dir_command(path: &Path) -> Command {
     let mut cmd = Command::new("find");
     // Joining the empty component appends the trailing slash.
@@ -588,7 +588,7 @@ mod tests {
     const LISTED: [&str; 4] = [".hidden", "dangling", "nested", "zeta"];
 
     /// The sudo path's own listing, run here as the calling user: the same
-    /// `find` and the same parser, without the `sudo -n` in front.
+    /// `find` and the same parser, without the `sudo -A` in front.
     async fn list_dir_by_command(path: &Path) -> Result<Vec<String>, ProbeError> {
         let out = list_dir_command(path).run().await?;
         let mut names = parse_find_entries(path, &out)?;
