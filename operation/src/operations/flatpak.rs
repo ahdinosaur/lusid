@@ -49,8 +49,10 @@ pub enum FlatpakOperation {
         delete_data: bool,
     },
 
-    /// Add a remote with the given name and URL. No `--if-not-exists` - the
-    /// resource layer only emits `Add` when state is `Absent`.
+    /// Add a remote with the given name and URL, unless a remote of the name
+    /// is there by the time `flatpak` looks (`--if-not-exists`): the probe
+    /// cannot see a remote a package ships, as `FlatpakRemote::state` in
+    /// `lusid-resource` says.
     AddRemote {
         name: String,
         url: String,
@@ -282,7 +284,11 @@ impl OperationType for Flatpak {
                 info!(user, name = %name, url = %url, "[flatpak] add remote");
                 let mut cmd = Command::new("flatpak");
                 scope_arg(&mut cmd, *user);
-                cmd.arg("remote-add").arg("--").arg(name).arg(url);
+                cmd.arg("remote-add")
+                    .arg("--if-not-exists")
+                    .arg("--")
+                    .arg(name)
+                    .arg(url);
                 run(cmd, *user).await
             }
             FlatpakOperation::ModifyRemote { name, url, user } => {

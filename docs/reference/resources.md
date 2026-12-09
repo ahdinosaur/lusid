@@ -139,7 +139,7 @@ What each type's probe does where what it rests on is not there:
 | `command` | Runs `is_installed`. A non-zero exit is an answer: not installed. Under `sudo: true` it runs under `sudo`, and a `sudo` that ran nothing fails the probe. | The program `is_installed` names is not on the machine, or `sudo` under `sudo: true`. |
 | `directory`, `file`, `secret` | Reads the file system. A path that is not there is an answer, for the thing and for its mode and its owners. Under `sudo: true` each read runs under `sudo`. | Under `sudo: true`, `sudo` is not on the machine. Otherwise never. |
 | `flatpak` | Runs `flatpak`. An application that is not installed is an answer. | `flatpak` is not on the machine. |
-| `flatpak-remote` | Runs `flatpak`. An installation that is not set up is an answer: the remote is absent. | `flatpak` is not on the machine. |
+| `flatpak-remote` | Runs `flatpak`. An installation that is not set up is an answer: the remote is absent, though a package may ship it: see `@resource/flatpak-remote`. | `flatpak` is not on the machine. |
 | `git` | Where the checkout's directory is not there, answers absent and runs nothing. Otherwise runs `git`. | The directory is there, and `git` is not on the machine. |
 | `group` | Asks the C library for the group, and starts no program. A group that is not there is an answer. A lookup that failed is not, and fails the probe. The C library reports a failure only of the last service `nsswitch.conf` lists for the database: where an earlier one fails and the last says no such group, the answer is still absent. | Never. |
 | `podman` | Runs `podman container exists`, and inspects what is there. An exit of 1 is an answer: absent. Any other failure of `podman` fails the probe. Under `sudo: true` it runs under `sudo`, and a `sudo` that ran nothing fails the probe. | `podman` is not on the machine, or `sudo` under `sudo: true`. |
@@ -187,7 +187,7 @@ The table has, for each type, the probed state that counts as nothing there. An 
 | `directory` | Nothing is at the path, for `state: "present"`, `state: "sourced"` and `state: "linked"`. | The directory is `state: "linked"` and the path holds something that is not the wanted link: see below. Its `keep_only`, `mode`, `user` and `group`, each an atom of its own, differ. |
 | `file`, `secret` | Nothing is at the path, for a file with a `source`, a secret, `state: "present"` and `state: "linked"`. | The file differs from its source or its secret. The file is `state: "linked"` and the path holds something that is not the wanted link: see below. Its `mode`, `user` and `group`, each an atom of its own, differ. |
 | `flatpak` | The application is not installed. | The item has `state: "absent"`, and the application is installed. |
-| `flatpak-remote` | No remote has the name. | The remote has another URL. |
+| `flatpak-remote` | No remote has the name. A system remote a package ships reads so before the installation is set up, so made does not say that lusid made it: see `@resource/flatpak-remote`. | The remote has another URL. |
 | `git` | Nothing is at the path. | The checkout is at another version. Or it is on a branch and the item has `update: true`, the default: the probe does not ask whether a pull would bring anything, so such a checkout always has a pull to make, and never reads as found. |
 | `group` | No group has the name. | The group has another gid, or lacks a member. |
 | `podman` | No container has the name. | The container has another configuration, or is not running as wanted. |
@@ -534,6 +534,8 @@ Manage a Flatpak remote.
 | --- | --- |
 | `"present"` | `name` (string, required), `url` (string, required), `user` (bool, optional). |
 | `"absent"` | `name` (string, required), `user` (bool, optional). |
+
+A package may ship a system remote as a file under `/usr/share/flatpak/remotes.d/` or `/etc/flatpak/remotes.d/`, as Arch's `flatpak` ships `flathub`. flatpak adds it only as it sets the system installation up, as the first `remote-add` there does, so a probe before then finds no remote of the name, and the apply records the remote as made by lusid. The add is `flatpak remote-add --if-not-exists`, so it goes on where it meets the shipped remote, which keeps the package's URL. The next apply holds that URL to the item's as for any remote: a different URL is changed to the item's, unless the item names a `.flatpakrepo` file.
 
 ---
 

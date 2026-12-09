@@ -280,15 +280,24 @@ impl ResourceType for FlatpakRemote {
     /// We deliberately do not call `flatpak remote-info`: that contacts the
     /// remote over the network, which is slow and irrelevant to local state.
     ///
-    /// Fresh-install corner case: `flatpak remotes` opens the OSTree repo
-    /// backing this scope (`/var/lib/flatpak/repo` for `--system`,
-    /// `$XDG_DATA_HOME/flatpak/repo` for `--user`). On a clean machine the
-    /// repo isn't created until the first write (e.g. `remote-add`), and
-    /// the probe exits non-zero. We detect that specific stderr and report
-    /// Absent; other non-zero exits surface as probe failures. We do not
-    /// fall back to "any non-zero exit = Absent" because flatpak's other
-    /// failure modes - GPG trust problems, bad scope flags, broken sudo -
-    /// carry information operators need.
+    /// Fresh-install corner case: the OSTree repo backing this scope
+    /// (`/var/lib/flatpak/repo` for `--system`, `$XDG_DATA_HOME/flatpak/repo`
+    /// for `--user`) isn't created until the first write (e.g.
+    /// `remote-add`). Before then flatpak 1.18.6 on Arch lists nothing and
+    /// exits 0. A flatpak that fails there instead, with libostree's
+    /// open-repo error, is read as Absent too ([`is_uninitialized_install_error`]);
+    /// other non-zero exits surface as probe failures. We do not fall back
+    /// to "any non-zero exit = Absent" because flatpak's other failure
+    /// modes - GPG trust problems, bad scope flags, broken sudo - carry
+    /// information operators need.
+    ///
+    /// Either way the probe cannot see a remote a package ships under
+    /// `remotes.d` (`/usr/share/flatpak/remotes.d/flathub.flatpakrepo` in
+    /// Arch's `flatpak`), which flatpak applies only as it sets the
+    /// installation up. So the add the probe leads to is `--if-not-exists`,
+    /// a shipped remote keeps the package's URL, which the next apply holds
+    /// to the item's as for any remote (never, where the item names a
+    /// `.flatpakrepo`), and its first reading is made.
     ///
     /// Note(cc): an alternative signal would be `tokio::fs::metadata` on
     /// the repo path. That's a more durable check than libostree's error
