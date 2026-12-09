@@ -91,6 +91,7 @@ use crate::message::message_for_stream;
 use crate::offline::{Machine, format_refused_offline};
 pub use crate::offline::{RefusedOffline, RefusedPart};
 use crate::output::{OUTPUT_BOUND, Written, read_output};
+use crate::owed::{Before, left_by_the_apply_before};
 pub use crate::read::{Read, ReadError, read_records};
 use crate::record::{Held, Record};
 pub use crate::record::{RECORDS_KEPT, RecordError, make_private_dir};
@@ -107,6 +108,7 @@ mod gone;
 mod message;
 mod offline;
 mod output;
+mod owed;
 mod read;
 mod record;
 mod run;
@@ -907,6 +909,7 @@ pub async fn apply(options: ApplyOptions) -> Result<(), RunNotSucceeded> {
                         records: begun.records,
                         name,
                         change_set: begun.change_set,
+                        before: begun.before,
                     };
                     let (cancel_read, canceled) = watch::channel(false);
                     let told = ToldToStop {
@@ -979,6 +982,11 @@ struct Begun {
 
     /// The change set of an apply held to one, as it read.
     change_set: Option<Result<ChangeSet, ChangeSetRefusal>>,
+
+    /// What the apply before left owed, as an apply on a machine that is
+    /// booted read it while it began, and `None` for every other run,
+    /// which reads no record.
+    before: Option<Before>,
 }
 
 /// What a run that has said what it is goes on with: what [`begin`] found,
@@ -995,10 +1003,19 @@ struct Began {
 
     /// The change set of an apply held to one, as it read.
     change_set: Option<Result<ChangeSet, ChangeSetRefusal>>,
+
+    /// What the apply before left owed, as [`Begun::before`] has it.
+    before: Option<Before>,
 }
 
 /// Begin the run: begin its record, under the name the run then has, and
 /// work out what the run says of itself. Nothing of the plan is read.
+///
+/// An apply reads what the apply before it left owed, under the lock it
+/// begins under ([`left_by_the_apply_before`]). One told its machine is
+/// not booted reads no record, and neither does a preview or a parse: a
+/// build's records name no root, so what one root is owed could fire in
+/// another.
 ///
 /// An apply held to a change set covers the selection of that change set,
 /// and names the change set by its digest, so its file is read here. One
@@ -1008,11 +1025,13 @@ async fn begin(options: &ApplyOptions) -> Result<Begun, ApplyError> {
     // The run's one open of its records' directory: nothing of it is
     // opened by its path after.
     let records = Held::make(&record::records_dir(&paths))?;
-    let (name, record) = Record::begin(
+    let carries_in = matches!(options.mode, Mode::Apply { .. }) && !options.offline;
+    let (name, record, before) = Record::begin(
         &records,
         options.mode.kind(),
         Timestamp::now(),
         RECORDS_KEPT,
+        |applies| carries_in.then(|| left_by_the_apply_before(&records, applies)),
     )
     .await?;
     STREAM.lock().await.record = Some(record);
@@ -1040,6 +1059,7 @@ async fn begin(options: &ApplyOptions) -> Result<Begun, ApplyError> {
         records,
         start,
         change_set,
+        before,
     })
 }
 
@@ -1334,6 +1354,7 @@ async fn run(
         records,
         name,
         change_set,
+        before,
     } = began;
     info!("starting");
     let ApplyOptions {
@@ -1354,6 +1375,23 @@ async fn run(
         answers,
         hold: _,
     } = options;
+
+    // What a set says of the plan file that last wrote it, and what a
+    // handler that is owed is matched to its plan by.
+    let plan_name = plan_id.name();
+    // What the run carries in, ahead of anything it reads of the plan: so
+    // the record of an apply that stops anywhere after this line holds
+    // everything owed on the machine. An apply that asks hands the core
+    // the items of its own plan file. One held to a change set fires none
+    // of them, and its record carries each on.
+    let carried = match before {
+        Some(before) => {
+            let (event, carried) = before.carried_into(&plan_name);
+            emit(event).await?;
+            carried
+        }
+        None => Vec::new(),
+    };
 
     // Before anything of the plan is read: a plan read for another OS
     // than this machine's is probed nowhere. A run that only parses
@@ -1412,8 +1450,6 @@ async fn run(
     *redactor = secrets.redactor();
     ctx.set_secrets(secrets);
 
-    // What a set says of the plan file that last wrote it.
-    let plan_name = plan_id.name();
     let PlanRead {
         atoms,
         requires,
@@ -1451,7 +1487,10 @@ async fn run(
         }
         Mode::Apply {
             approval: Approval::Asked { selection } | Approval::Yes { selection },
-        } => (Writes::Asked, covered(&atoms, &requires, &selection)?),
+        } => (
+            Writes::Asked { carried },
+            covered(&atoms, &requires, &selection)?,
+        ),
         Mode::Apply {
             approval: Approval::ChangeSet { path, name },
         } => {

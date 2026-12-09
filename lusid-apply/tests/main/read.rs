@@ -263,10 +263,11 @@ setup: (params, system) =>
 
 /// The bytes a reader is handed of a record do not grow with the record:
 /// `--within` writes the version, the lines from the point that are within
-/// the bound, and the final event, which no line of this run's comes
-/// between. So a record read a part at a time is moved once.
+/// the bound, and each line that says how the run ended: of this run's,
+/// the line of what it carried in and the final event. So a record read a
+/// part at a time is moved once.
 #[test]
-fn the_worker_within_a_bound_writes_no_more_of_a_record_of_many_times_the_bound_than_the_bound_and_two_lines_and_every_line_once()
+fn the_worker_within_a_bound_writes_no_more_of_a_record_of_many_times_the_bound_than_the_bound_and_the_lines_that_say_how_it_ended_and_every_line_once()
  {
     const WITHIN: usize = 16 * 1024;
     let scratch = Scratch::new();
@@ -276,11 +277,18 @@ fn the_worker_within_a_bound_writes_no_more_of_a_record_of_many_times_the_bound_
     let (name, record) = records(dir).remove(0);
     let lines: Vec<&str> = record.split_inclusive('\n').collect();
     let last = lines.len() - 1;
+    // What the run carried in is said ahead of anything it reads of the
+    // plan, and a part holds the line whatever its window.
+    let carried = lines
+        .iter()
+        .position(|line| line.contains("HandlersCarriedIn"))
+        .expect("an apply says what it carried in");
+    assert_eq!(carried, 2, "{}", lines[carried]);
     assert!(record.len() > 32 * WITHIN, "{} bytes", record.len());
-    let most = lines[0].len() + WITHIN + lines[last].len();
+    let most = lines[0].len() + WITHIN + lines[carried].len() + lines[last].len();
 
     let within = WITHIN.to_string();
-    let (mut from, mut written, mut parts) = (1, 0, 0);
+    let (mut from, mut written, mut parts, mut past_carried) = (1, 0, 0, 0);
     while from <= last {
         let point = from.to_string();
         let args = ["--show-run", &name, "--from", &point, "--within", &within];
@@ -290,9 +298,17 @@ fn the_worker_within_a_bound_writes_no_more_of_a_record_of_many_times_the_bound_
         let read: Vec<&str> = stdout.split_inclusive('\n').collect();
         assert_eq!(read[0], lines[0], "the version is ahead of every part");
         assert_eq!(read[read.len() - 1], lines[last], "the final event");
+        // A part from past the line of what the run carried in holds it
+        // ahead of its window.
+        let after_the_version = if from > carried {
+            assert_eq!(read[1], lines[carried], "from {from}");
+            past_carried += 1;
+            &read[2..]
+        } else {
+            &read[1..]
+        };
         // What is between them is the window. The part whose window
         // comes to the record's end holds the final event once.
-        let after_the_version = &read[1..];
         let window = if from + after_the_version.len() == last + 1 {
             after_the_version
         } else {
@@ -308,7 +324,10 @@ fn the_worker_within_a_bound_writes_no_more_of_a_record_of_many_times_the_bound_
     assert_eq!(from, last + 1, "every line was in one window");
     assert!(parts > 32, "{parts} parts");
     // The whole record, and for each part the version and the final
-    // event once more.
-    let overhead = (parts - 1) * (lines[0].len() + lines[last].len()) + lines[0].len();
+    // event once more, and the line of what the run carried in for each
+    // part past it.
+    let overhead = (parts - 1) * (lines[0].len() + lines[last].len())
+        + lines[0].len()
+        + past_carried * lines[carried].len();
     assert_eq!(written, record.len() - lines[0].len() + overhead);
 }

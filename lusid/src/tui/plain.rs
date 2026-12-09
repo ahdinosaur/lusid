@@ -13,9 +13,9 @@ use std::pin::Pin;
 
 use lusid_apply::{Gone, reader_gone};
 use lusid_apply_stdio::{
-    Answer, AppUpdate, AppView, AtomAnswer, ChangeKind, ChangeSet, Covered, EpochSummary,
-    FiredHandler, LeafState, ListedRun, OutputStream, Phase, RunEnding, RunErrorKind, RunKind,
-    StreamError, StreamReader, ToldBy,
+    Answer, AppUpdate, AppView, AtomAnswer, Carried, CarriedOn, ChangeKind, ChangeSet, Covered,
+    EpochSummary, FiredHandler, LeafState, ListedRun, OutputStream, Phase, RecordNotRead,
+    RunEnding, RunErrorKind, RunKind, RunName, StreamError, StreamReader, ToldBy,
 };
 use lusid_plan::{PlanPath, SelectionName};
 use lusid_render::Render;
@@ -319,6 +319,21 @@ pub(crate) fn digest(update: &AppUpdate, app: &AppView) -> Option<String> {
         )),
         AppUpdate::HandlersOwed { items } => Some(format!("[owed] {}", on_change_of(items))),
         AppUpdate::HandlersSettled { items } => Some(format!("[settled] {}", on_change_of(items))),
+        AppUpdate::HandlersCarriedIn {
+            items,
+            of_other_plans,
+            not_read,
+        } => carried_in_lines(items, of_other_plans, not_read.as_ref()),
+        AppUpdate::HandlersDropped { items } => {
+            let items: Vec<String> = items
+                .iter()
+                .map(|dropped| format!("{} ({})", dropped.item, dropped.why.words()))
+                .collect();
+            Some(format!(
+                "[dropped] the on_change of {}: owed no longer",
+                items.join(", ")
+            ))
+        }
         AppUpdate::OperationsNode { atom, operations } => {
             let n = count_tree_leaves(operations);
             Some(format!("[ops] {}: {n} operation(s)", atom_name(app, atom)))
@@ -383,11 +398,12 @@ pub(crate) fn digest(update: &AppUpdate, app: &AppView) -> Option<String> {
             summary,
             ..
         } => Some(format!(
-            "[epoch {} ready] {} atom(s), {} changed, {} handler(s) pending",
+            "[epoch {} ready] {} atom(s), {} changed, {} handler(s) pending{}",
             resource_epoch + 1,
             summary.atoms_total,
             summary.atoms_changed,
             summary.handlers.len(),
+            owed_of(&summary.handlers),
         )),
         // As an epoch's ask: this log gives no password, so the run ends
         // at the ask as one that needs approval, unless a front end that
@@ -446,10 +462,66 @@ fn on_change_of(items: &[PlanPath]) -> String {
     format!("the on_change of {}", items.join(", "))
 }
 
+/// What ends the line of an ask that shows handlers the run carried in,
+/// and nothing for any other ask: each such item, with the run that left
+/// its handlers owed.
+fn owed_of(handlers: &[FiredHandler]) -> String {
+    let owed: Vec<String> = handlers
+        .iter()
+        .filter_map(|handler| Some(left_by(&handler.item, handler.owed.as_ref()?)))
+        .collect();
+    if owed.is_empty() {
+        return String::new();
+    }
+    format!(", owed: the on_change of {}", owed.join(", "))
+}
+
+/// An item whose handlers the run `run` left owed, as a line names it.
+fn left_by(item: &PlanPath, run: &RunName) -> String {
+    format!("{item} (left owed by the run {run})")
+}
+
+/// The lines for what an apply carried in: one that names each item of
+/// its own plan file and each it carries on for another, with the run
+/// that left it owed, and one for a record it could not read. An apply
+/// that carried nothing in, and read what it looked for, has no line.
+fn carried_in_lines(
+    items: &[Carried],
+    of_other_plans: &[CarriedOn],
+    not_read: Option<&RecordNotRead>,
+) -> Option<String> {
+    let mut lines = Vec::new();
+    if let Some(RecordNotRead { run, why }) = not_read {
+        lines.push(format!(
+            "[not read] the record of the run {run}, for what it left owed: {why}. \
+             Nothing is carried in from it, and what it left owed is forgotten"
+        ));
+    }
+    let own = items
+        .iter()
+        .map(|carried| left_by(&carried.item, &carried.run));
+    let others = of_other_plans.iter().map(|carried| {
+        format!(
+            "{} of the plan file {}",
+            left_by(&carried.item, &carried.run),
+            carried.plan
+        )
+    });
+    let carried: Vec<String> = own.chain(others).collect();
+    if !carried.is_empty() {
+        lines.push(format!(
+            "[carried in] the on_change of {}",
+            carried.join(", ")
+        ));
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
 /// The line that says which handlers a run leaves owed, as `app` holds
-/// them once the run's last event is folded: a change of each item was
-/// approved, and the run ended before every operation of the item's
-/// `on_change` had ended well. `None` for a run that leaves none.
+/// them once the run's last event is folded: the run carried each item
+/// in, or was to make a change of it, and ended before every operation
+/// of the item's `on_change` had ended well. `None` for a run that leaves
+/// none.
 ///
 /// It is the log's last line of the run, after the final event's or the
 /// line that says the stream holds none, and starts with no `run `: the
@@ -976,8 +1048,8 @@ mod tests {
     use super::*;
     use lusid_apply_stdio::{
         AbortedAt, AbortedBy, AppUpdate, AskToken, AtomAnswer, ChangeLabel, ChangeSet, Covered,
-        Difference, Ended, EpochAsk, FiredHandler, RunError, RunKind, RunName, RunStart,
-        SourcePosition, SourceSpan, Unapproved,
+        Difference, Dropped, DroppedWhy, Ended, EpochAsk, FiredHandler, RunError, RunKind, RunName,
+        RunStart, SourcePosition, SourceSpan, Unapproved,
     };
     use lusid_operation::Operation;
     use lusid_operation::operations::file::FilePath;
@@ -1403,6 +1475,105 @@ mod tests {
         );
     }
 
+    /// What an apply carried in has a line that names each item with the
+    /// run that left it owed, and the plan file of one it carries on. A
+    /// record it could not read has a line of its own, which is the one
+    /// word that something owed may be forgotten. An apply that carried
+    /// nothing in says nothing.
+    #[test]
+    fn digest_names_what_an_apply_carried_in_what_it_dropped_and_a_record_it_could_not_read() {
+        let run: RunName = "20261206-023643-123-apply".parse().expect("a run's name");
+        let carried = AppUpdate::HandlersCarriedIn {
+            items: vec![Carried {
+                item: "web/conf".parse().expect("a path"),
+                run: run.clone(),
+            }],
+            of_other_plans: vec![CarriedOn {
+                plan: "plans/db.lusid".to_owned(),
+                item: "db".parse().expect("a path"),
+                run: run.clone(),
+            }],
+            not_read: None,
+        };
+        assert_eq!(
+            digest(&carried, &AppView::default()).as_deref(),
+            Some(
+                "[carried in] the on_change of \
+                 web/conf (left owed by the run 20261206-023643-123-apply), \
+                 db (left owed by the run 20261206-023643-123-apply) of the plan file plans/db.lusid"
+            )
+        );
+
+        let nothing = AppUpdate::HandlersCarriedIn {
+            items: Vec::new(),
+            of_other_plans: Vec::new(),
+            not_read: None,
+        };
+        assert_eq!(digest(&nothing, &AppView::default()), None);
+
+        let not_read = AppUpdate::HandlersCarriedIn {
+            items: Vec::new(),
+            of_other_plans: Vec::new(),
+            not_read: Some(RecordNotRead {
+                run,
+                why: "it is of stream version 41, and this worker reads version 42".into(),
+            }),
+        };
+        assert_eq!(
+            digest(&not_read, &AppView::default()).as_deref(),
+            Some(
+                "[not read] the record of the run 20261206-023643-123-apply, for what it left owed: \
+                 it is of stream version 41, and this worker reads version 42. \
+                 Nothing is carried in from it, and what it left owed is forgotten"
+            )
+        );
+
+        let dropped = AppUpdate::HandlersDropped {
+            items: vec![Dropped {
+                item: "web/conf".parse().expect("a path"),
+                why: DroppedWhy::ItemGone,
+            }],
+        };
+        assert_eq!(
+            digest(&dropped, &AppView::default()).as_deref(),
+            Some(
+                "[dropped] the on_change of web/conf (the plan holds no such item now): \
+                 owed no longer"
+            )
+        );
+    }
+
+    /// An ask that shows a handler the run carried in says so on its
+    /// line, with the run that left it owed.
+    #[test]
+    fn digest_epoch_ready_names_each_handler_that_is_owed_with_the_run_that_left_it() {
+        let ready = AppUpdate::EpochReady {
+            resource_epoch: 0,
+            token: AskToken::of([0; AskToken::BYTES]),
+            summary: EpochSummary {
+                ask: EpochAsk::Epoch,
+                atoms_total: 1,
+                atoms_changed: 0,
+                handlers: vec![FiredHandler {
+                    item: "web/conf".parse().expect("a path"),
+                    atoms: vec!["file:/etc/nginx.conf".parse().expect("a key")],
+                    operations: vec![restart_nginx()],
+                    left_offline: Vec::new(),
+                    owed: Some("20261206-023643-123-apply".parse().expect("a run's name")),
+                }],
+                change_labels: Vec::new(),
+                truncated_count: 0,
+            },
+        };
+        assert_eq!(
+            digest(&ready, &AppView::default()).as_deref(),
+            Some(
+                "[epoch 1 ready] 1 atom(s), 0 changed, 1 handler(s) pending, owed: the on_change \
+                 of web/conf (left owed by the run 20261206-023643-123-apply)"
+            )
+        );
+    }
+
     /// A preview of a machine that is not booted: `/a` would not change
     /// and is left not started, `/b` would change and is left too, and a
     /// handler would run nothing.
@@ -1422,6 +1593,7 @@ mod tests {
                 atoms: vec![key("/b")],
                 operations: vec![restart_nginx()],
                 left_offline: vec![restart_nginx()],
+                owed: None,
             }],
         );
         let lines = digest(&AppUpdate::ChangeSet(change_set), &three_leaf_view()).unwrap();
@@ -1514,6 +1686,7 @@ mod tests {
                 atoms: vec![key("/a"), key("/c")],
                 operations: vec![reload],
                 left_offline: vec![],
+                owed: None,
             }],
         );
         let digest_of_set = change_set.digest().to_string();
@@ -1868,6 +2041,7 @@ mod tests {
                     atoms: vec!["command:check".parse().expect("a key")],
                     operations: vec![restart_nginx()],
                     left_offline: Vec::new(),
+                    owed: None,
                 }],
                 change_labels: vec![ChangeLabel {
                     atom: "command:check".parse().expect("a key"),

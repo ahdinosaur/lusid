@@ -138,7 +138,7 @@ pub use unapproved::{Difference, Unapproved};
 ///
 /// The version says what a record holds of a secret file's content too:
 /// from 35 on, its length and nothing worked out from its bytes.
-pub const STREAM_VERSION: u32 = 41;
+pub const STREAM_VERSION: u32 = 42;
 
 /// One line of the stream: an event, its place in the run's stream, and
 /// when it was written.
@@ -383,11 +383,41 @@ pub enum AppUpdate {
     /// operation merged across items counts for each of them, so one
     /// operation's end may settle several.
     ///
-    /// An item that [`HandlersOwed`](Self::HandlersOwed) named and that
-    /// this event never names is what the run leaves owed
-    /// ([`AppView::owed`]).
+    /// An item that [`HandlersOwed`](Self::HandlersOwed) or
+    /// [`HandlersCarriedIn`](Self::HandlersCarriedIn) named, and that
+    /// neither this event nor [`HandlersDropped`](Self::HandlersDropped)
+    /// ever names, is what the run leaves owed ([`AppView::owed`]).
     HandlersSettled {
         items: Vec<PlanPath>,
+    },
+
+    /// What an apply carries in: every handler the apply before it left
+    /// owed on this machine, by this worker's user. Sent once, by an
+    /// apply on a machine that is booted, ahead of anything it reads of
+    /// the plan, and by it alone: a preview, a parse and an apply told
+    /// its machine is not booted read no record and send none.
+    ///
+    /// `items` are those of the run's own plan file, and
+    /// `of_other_plans` those another plan file's run left, which this
+    /// run carries on as they are. Each names the run that left it.
+    /// What a run carried in is owed until the run says otherwise, so an
+    /// apply that stops before its plan is read leaves each owed still.
+    ///
+    /// `not_read` names the record the apply could not read for what it
+    /// left owed, as one of another stream version, and why. Nothing was
+    /// carried in from it, and what it left owed is forgotten.
+    HandlersCarriedIn {
+        items: Vec<Carried>,
+        of_other_plans: Vec<CarriedOn>,
+        not_read: Option<RecordNotRead>,
+    },
+
+    /// The plan items a run carried in whose `on_change` handlers it
+    /// drops, each with why: the plan, read whole, gives the item's path
+    /// no handlers to fire. Sent once the plan is read, before the run's
+    /// first probe. A dropped item is owed no longer.
+    HandlersDropped {
+        items: Vec<Dropped>,
     },
 
     /// Per-operation lifecycle during apply. `index = (op_epoch_index, op_index)`,
@@ -452,6 +482,8 @@ pub enum AppUpdate {
     /// `OperationApplyComplete { error: Some(..) }` and before the
     /// producer halts. Transition is
     /// `Changed { ops: Some } -> Failed`; any other prior state is rejected.
+    /// So an atom that a handler the run carried in ran for, and that did
+    /// not change, gets none: the final event alone names it.
     ///
     /// Per-atom rather than per-op because op merging coalesces a family
     /// across atoms (one merged apt-install can cover N atoms' installs).
@@ -1131,6 +1163,84 @@ impl AbortedBy {
     }
 }
 
+/// A plan item whose handlers an apply carried in, of the apply's own
+/// plan file.
+///
+/// On the wire:
+///
+/// ```json
+/// {"item":"web/conf","run":"20261206-023643-123-apply"}
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Carried {
+    /// The item, by its path.
+    pub item: PlanPath,
+
+    /// The run that left the item's handlers owed: the one whose change
+    /// came to fire them.
+    pub run: RunName,
+}
+
+/// A plan item of another plan file whose handlers an apply carries on,
+/// as it read them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CarriedOn {
+    /// The plan file the item is of, by its name.
+    pub plan: String,
+
+    /// The item, by its path in that plan.
+    pub item: PlanPath,
+
+    /// The run that left the item's handlers owed.
+    pub run: RunName,
+}
+
+/// A record an apply could not read for what its run left owed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordNotRead {
+    /// The run whose record it is.
+    pub run: RunName,
+
+    /// Why it was not read, in words.
+    pub why: String,
+}
+
+/// A plan item whose handlers a run carried in and drops.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Dropped {
+    /// The item, by its path.
+    pub item: PlanPath,
+
+    /// Why the plan gives the item no handlers to fire.
+    pub why: DroppedWhy,
+}
+
+/// Why a run drops the handlers it carried in for an item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DroppedWhy {
+    /// The plan holds no item of that path: it was removed, or its `id`
+    /// or that of a plan call above it was renamed.
+    ItemGone,
+
+    /// The plan's item has no `on_change` now.
+    NoOnChange,
+
+    /// The plan's item has an `on_change` and no atom, so nothing can
+    /// fire it.
+    NoAtom,
+}
+
+impl DroppedWhy {
+    /// Why, in the words a reader puts after the item's path.
+    pub fn words(self) -> &'static str {
+        match self {
+            DroppedWhy::ItemGone => "the plan holds no such item now",
+            DroppedWhy::NoOnChange => "the item has no on_change now",
+            DroppedWhy::NoAtom => "the item has no atom now",
+        }
+    }
+}
+
 /// One row in [`EpochSummary::change_labels`]: a per-atom one-liner so the
 /// consumer can list "what's about to apply" without re-rendering the full
 /// `ResourceChange` tree itself. `atom` is the key of the atom that changes.
@@ -1670,11 +1780,15 @@ pub struct AppView {
     /// [`AppUpdate::UnknownsAppliedOffline`] folded.
     pub unknowns_applied_offline: Vec<(usize, EpochSummary)>,
     /// The plan items whose `on_change` handlers the run leaves owed, each
-    /// by its path, in the order they came to be owed: each item a
+    /// by its path, in the order they came to be owed: each item of the
+    /// run's plan file that it carried in
+    /// ([`AppUpdate::HandlersCarriedIn`]) or that a
     /// [`AppUpdate::HandlersOwed`] named, less each a later
-    /// [`AppUpdate::HandlersSettled`] named. It holds whether or not a
-    /// final event is folded, so for a stream that a killed worker left
-    /// with none.
+    /// [`AppUpdate::HandlersSettled`] or [`AppUpdate::HandlersDropped`]
+    /// named. It holds whether or not a final event is folded, so for a
+    /// stream that a killed worker left with none. An item of another
+    /// plan file that the run carries on is none of these: the event
+    /// that carried it in names it.
     pub owed: Vec<PlanPath>,
     /// What told the run to stop: `Some` once
     /// [`AppUpdate::RunToldToStop`] is folded. A run that was told and has
@@ -1739,28 +1853,34 @@ pub enum AppViewError {
     KeyNamesTwoAtoms { atom: AtomKey },
 }
 
-/// Fold `update` into `owed`, the items whose handlers a run leaves owed so
-/// far, in the order they came to be owed: an item
+/// Fold `update` into `owed`, the items of a run's own plan file whose
+/// handlers the run leaves owed so far, in the order they came to be owed:
+/// an item the run carried in ([`AppUpdate::HandlersCarriedIn`]) or that
 /// [`AppUpdate::HandlersOwed`] names is added once, and one
-/// [`AppUpdate::HandlersSettled`] names is taken out. Every other event
-/// leaves it as it is. [`AppView::owed`] is folded by it, and so is a
-/// reader that keeps nothing else of a run.
+/// [`AppUpdate::HandlersSettled`] or [`AppUpdate::HandlersDropped`] names
+/// is taken out. Every other event leaves it as it is. [`AppView::owed`]
+/// is folded by it, and so is a reader that keeps nothing else of a run.
 pub fn fold_owed(owed: &mut Vec<PlanPath>, update: &AppUpdate) {
-    match update {
-        AppUpdate::HandlersOwed { items } => {
-            for item in items {
-                if !owed.contains(item) {
-                    owed.push(item.clone());
-                }
-            }
+    let mut add = |item: &PlanPath| {
+        if !owed.contains(item) {
+            owed.push(item.clone());
         }
+    };
+    match update {
+        AppUpdate::HandlersCarriedIn { items, .. } => {
+            items.iter().for_each(|carried| add(&carried.item));
+        }
+        AppUpdate::HandlersOwed { items } => items.iter().for_each(add),
         AppUpdate::HandlersSettled { items } => owed.retain(|item| !items.contains(item)),
+        AppUpdate::HandlersDropped { items } => {
+            owed.retain(|item| !items.iter().any(|dropped| dropped.item == *item));
+        }
         _ => {}
     }
 }
 
 /// Whether `line`, one line of a stream, holds an event that how a run
-/// ended is folded from: the two [`fold_owed`] reads,
+/// ended is folded from: the four [`fold_owed`] reads,
 /// [`AppUpdate::RunToldToStop`] and the final event,
 /// [`AppUpdate::RunEnded`]. The line is read for its event's name alone,
 /// so a line of any length costs no more than its reading, and a line that
@@ -1779,8 +1899,10 @@ pub fn says_how_a_run_ended(line: &[u8]) -> bool {
 
     #[derive(Deserialize)]
     enum Event {
+        HandlersCarriedIn(IgnoredAny),
         HandlersOwed(IgnoredAny),
         HandlersSettled(IgnoredAny),
+        HandlersDropped(IgnoredAny),
         RunToldToStop(IgnoredAny),
         RunEnded(IgnoredAny),
     }
@@ -1965,7 +2087,10 @@ impl AppView {
                 self.unknowns_applied_offline
                     .push((resource_epoch, summary));
             }
-            HandlersOwed { .. } | HandlersSettled { .. } => fold_owed(&mut self.owed, &update),
+            HandlersCarriedIn { .. }
+            | HandlersOwed { .. }
+            | HandlersSettled { .. }
+            | HandlersDropped { .. } => fold_owed(&mut self.owed, &update),
             OperationApplyStart { index: (e, o) } => {
                 let op = self.op_mut(e, o)?;
                 op.is_complete = false;
@@ -2801,9 +2926,75 @@ mod tests {
         assert!(v.owed.is_empty());
     }
 
+    fn carried_in() -> AppUpdate {
+        let run: RunName = "20261206-023643-123-apply".parse().expect("a run's name");
+        AppUpdate::HandlersCarriedIn {
+            items: vec![Carried {
+                item: "web/conf".parse().expect("a path"),
+                run: run.clone(),
+            }],
+            of_other_plans: vec![CarriedOn {
+                plan: "plans/db.lusid".to_owned(),
+                item: "db".parse().expect("a path"),
+                run,
+            }],
+            not_read: None,
+        }
+    }
+
+    /// What a run carried in of its own plan file is owed from that line
+    /// on, with no word of the plan read, and is owed no longer once the
+    /// run says it is settled or dropped. An item of another plan file is
+    /// carried on in the event alone, and is none of the run's own.
+    #[test]
+    fn what_a_run_carried_in_is_owed_until_it_is_settled_or_dropped() {
+        let v = AppView::default().update(carried_in()).unwrap();
+        assert_eq!(v.owed, items(&["web/conf"]));
+
+        // Named again as owed, by a run that did not fire it as carried
+        // in: it is owed once.
+        let v = v
+            .update(AppUpdate::HandlersOwed {
+                items: items(&["web/conf", "cache"]),
+            })
+            .unwrap();
+        assert_eq!(v.owed, items(&["web/conf", "cache"]));
+
+        let dropped = v
+            .clone()
+            .update(AppUpdate::HandlersDropped {
+                items: vec![Dropped {
+                    item: "web/conf".parse().expect("a path"),
+                    why: DroppedWhy::ItemGone,
+                }],
+            })
+            .unwrap();
+        assert_eq!(dropped.owed, items(&["cache"]));
+
+        let settled = v
+            .update(AppUpdate::HandlersSettled {
+                items: items(&["web/conf"]),
+            })
+            .unwrap();
+        assert_eq!(settled.owed, items(&["cache"]));
+    }
+
     #[test]
     fn the_events_of_what_is_owed_name_each_item_by_its_path_on_the_wire() {
         let cases = [
+            (
+                carried_in(),
+                r#"{"HandlersCarriedIn":{"items":[{"item":"web/conf","run":"20261206-023643-123-apply"}],"of_other_plans":[{"plan":"plans/db.lusid","item":"db","run":"20261206-023643-123-apply"}],"not_read":null}}"#,
+            ),
+            (
+                AppUpdate::HandlersDropped {
+                    items: vec![Dropped {
+                        item: "db".parse().expect("a path"),
+                        why: DroppedWhy::NoOnChange,
+                    }],
+                },
+                r#"{"HandlersDropped":{"items":[{"item":"db","why":"NoOnChange"}]}}"#,
+            ),
             (
                 AppUpdate::HandlersOwed {
                     items: items(&["web/conf", "db"]),
@@ -2848,7 +3039,7 @@ mod tests {
     }
 
     /// Each event that how a run ended is folded from is told by its
-    /// line, and no other is: [`fold_owed`]'s two, the word that a run was
+    /// line, and no other is: [`fold_owed`]'s four, the word that a run was
     /// told to stop, and the final event.
     #[test]
     fn a_line_says_how_a_run_ended_where_its_event_is_one_the_ending_is_folded_from() {
@@ -2867,6 +3058,8 @@ mod tests {
             AppUpdate::HandlersSettled {
                 items: items(&["web/conf"]),
             },
+            carried_in(),
+            AppUpdate::HandlersDropped { items: Vec::new() },
             AppUpdate::RunToldToStop { by: ToldBy::Cancel },
             AppUpdate::RunEnded(RunEnding::Succeeded { had_changes: true }),
         ] {
@@ -3888,6 +4081,7 @@ mod tests {
                 atoms: vec![key("/b")],
                 operations: vec![command_op("reload")],
                 left_offline: vec![],
+                owed: None,
             }],
         );
         for of_b in [answers_for_b, fired_by_b] {
@@ -4282,6 +4476,7 @@ mod tests {
                 atoms: vec![key("/nowhere")],
                 operations: vec![command_op("reload")],
                 left_offline: vec![],
+                owed: None,
             }],
         );
         for change_set in [answered, fired] {

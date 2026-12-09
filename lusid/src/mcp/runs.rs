@@ -30,8 +30,8 @@ use tokio::io::AsyncWrite;
 
 use lusid_apply::Gone;
 use lusid_apply_stdio::{
-    AppUpdate, Difference, EpochAsk, ListedRun, OutputStream, Phase, RunEnding, RunErrorKind,
-    RunName, Sequenced, ToldBy, Unapproved, fold_owed,
+    AppUpdate, Carried, CarriedOn, Difference, Dropped, EpochAsk, ListedRun, OutputStream, Phase,
+    RecordNotRead, RunEnding, RunErrorKind, RunName, Sequenced, ToldBy, Unapproved, fold_owed,
 };
 use lusid_plan::{PlanPath, SelectionName};
 use lusid_render::{DiffOptions, Render, render_change};
@@ -438,6 +438,22 @@ enum EventEntry {
         items: Vec<PlanPath>,
     },
 
+    /// What an apply carried in: the items of its own plan file and
+    /// those of other plan files whose handlers the apply before left
+    /// owed, each with the run that left it, and the record it could not
+    /// read for them.
+    HandlersCarriedIn {
+        items: Vec<Carried>,
+        of_other_plans: Vec<CarriedOn>,
+        not_read: Option<RecordNotRead>,
+    },
+
+    /// The items a run carried in whose handlers it drops, each by its
+    /// path with why.
+    HandlersDropped {
+        items: Vec<Dropped>,
+    },
+
     /// The run was told to stop, and by what: `cancel` or `signal`.
     RunToldToStop {
         by: &'static str,
@@ -695,6 +711,16 @@ fn event_entry(seq: u64, event: AppUpdate, shortened: &mut Vec<Shortened>) -> Ev
         },
         AppUpdate::HandlersOwed { items } => EventEntry::HandlersOwed { items },
         AppUpdate::HandlersSettled { items } => EventEntry::HandlersSettled { items },
+        AppUpdate::HandlersCarriedIn {
+            items,
+            of_other_plans,
+            not_read,
+        } => EventEntry::HandlersCarriedIn {
+            items,
+            of_other_plans,
+            not_read,
+        },
+        AppUpdate::HandlersDropped { items } => EventEntry::HandlersDropped { items },
         AppUpdate::RunToldToStop { by } => EventEntry::RunToldToStop { by: told_word(by) },
         AppUpdate::OperationsLeftOffline {
             resource_epoch,

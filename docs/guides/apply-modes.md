@@ -137,9 +137,9 @@ The change set in that file is the approval, so this apply needs neither a termi
 An apply is approved in one of four ways, and the [CLI reference](../reference/cli.md#approving-an-apply) says what each approves:
 
 - **One answer to the preview**, on a terminal: a yes approves the whole change set the screen showed, and nothing else.
-- **`--yes`**: every epoch is approved unseen, whatever it turns out to hold.
+- **`--yes`**: every epoch is approved unseen, whatever it turns out to hold, and so is each handler [the apply before left owed](../reference/cli.md#canceling-a-run).
 - **`--change-set <file>`**: the whole change set a preview gave is approved, and nothing else.
-- **`--step`**, on a terminal: no preview, and a prompt before each epoch. A yes approves the changes that prompt showed.
+- **`--step`**, on a terminal: no preview, and a prompt before each epoch. A yes approves the changes that prompt showed, and a handler it showed as left owed.
 
 ## Into a root
 

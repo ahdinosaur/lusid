@@ -191,7 +191,7 @@ A `requires: [resource-id]` waits for both the resource's own operations *and* i
 - **Inline operations can't declare `id`, `requires`, or `required_by`** - they inherit ordering from the resource that owns them.
 - **Triggered on any change** - no add/modify/remove distinction.
 - **Cross-epoch coalescing isn't handled.** If resource `a` reloads nginx, `b` also reloads nginx, and `b` `requires: ["a"]` (so they're in different epochs), nginx reloads twice. Workaround: pull the reload into a single downstream `@resource/command`, or accept the duplicate (most reloads are idempotent).
-- **Hook failure leaves you stuck.** If a hook fails, apply aborts. The resource is now in its target state, so a plain re-apply won't re-trigger the hook. Recovery: run the operation manually (`sudo systemctl reload nginx`), or briefly toggle a field on the resource (e.g. change `mode`) and re-apply, then revert.
+- **A hook that fails is owed.** If a hook fails, apply aborts. The resource is now in its target state, and the hook is left owed: the next apply under `--yes` or `--step` fires it again. See [the hooks guide](../guides/hooks.md#gotchas).
 
 ## Causality IDs must be unique
 

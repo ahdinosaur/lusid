@@ -35,9 +35,9 @@ use lusid_apply_stdio::{AppView, Sequenced};
 
 use crate::approved::{FIRES, ProgramThenCommand};
 use crate::harness::{
-    Gate, Machine, Reading, Run, Scratch, Worker, answer_line, guessed_yes, read_with, records,
-    records_dir, run_on_a_terminal, start_read, start_worker, start_worker_under, wait_for,
-    wait_until_over, within_budget,
+    Gate, Machine, Reading, Run, Say, Scratch, Worker, answer_line, guessed_yes, read_with,
+    records, records_dir, run_on_a_terminal, start_read, start_worker, start_worker_under,
+    wait_for, wait_until_over, within_budget,
 };
 use crate::staged::{holds, one_directory_plan};
 
@@ -2018,4 +2018,474 @@ fn a_set_has_one_writer_at_a_time_and_a_second_run_that_would_write_it_is_refuse
         args,
     );
     assert_eq!(run.code, Some(0), "{run}");
+}
+
+/// An apply of `plan` under `--yes` and whatever `args` add, canceled
+/// once its first operation has ended: for [`three_operations_plan`],
+/// between its change and the handlers the change fires. The file is
+/// made, and the item `made` is left owed. Returns the run's name.
+fn stopped_after_its_first_operation(scratch: &Scratch, plan: &str, args: &[&str]) -> String {
+    let gate = Gate::new(scratch.dir.path());
+    let args = [&["--yes"], args].concat();
+    let worker = start_worker(
+        scratch.dir.path(),
+        plan,
+        &args,
+        &[gate.hold_at(AFTER_AN_OPERATION)],
+    );
+    let held = gate.held(&worker);
+    let (run, _) = records(scratch.dir.path()).pop().expect("the run's record");
+    cancel(scratch, &run);
+    drop(held);
+    let (code, stdout, stderr) = wait_for(worker);
+    assert_eq!(code, Some(130), "{stdout}\n{stderr}");
+    assert_eq!(scratch.target_holds(), ["made"], "no handler ran: {stderr}");
+    run
+}
+
+/// [`stopped_after_its_first_operation`], of [`three_operations_plan`]
+/// whole.
+fn stopped_between_a_change_and_its_handlers(scratch: &Scratch) -> String {
+    let plan = three_operations_plan(&scratch.target(), "true");
+    stopped_after_its_first_operation(scratch, &plan, &[])
+}
+
+/// The record of the newest run in `scratch`.
+fn newest_record(scratch: &Scratch) -> String {
+    let (_, record) = records(scratch.dir.path()).pop().expect("a record");
+    record
+}
+
+/// How many operations `run` started.
+fn operations_started(run: &Run) -> usize {
+    run.events_named("OperationApplyStart").len()
+}
+
+/// The final event of a run that succeeded, which says whether it had
+/// changes.
+fn succeeded(had_changes: bool) -> Value {
+    json!({ "RunEnded": { "Succeeded": { "had_changes": had_changes } } })
+}
+
+/// An apply fires what the apply before it left owed, once, and says the
+/// item is settled, though it finds nothing to change. The fault this
+/// holds off: a handler that a stopped run never fired is never fired.
+#[test]
+fn an_apply_under_yes_fires_the_handler_a_stopped_apply_left_owed_once_and_leaves_nothing_owed() {
+    let scratch = Scratch::new();
+    stopped_between_a_change_and_its_handlers(&scratch);
+    let plan = three_operations_plan(&scratch.target(), "true");
+
+    let second = scratch.run(&plan, &["--yes"]);
+
+    assert_eq!(second.code, Some(0), "{second}");
+    assert_eq!(scratch.target_holds(), ["made", "one", "two"], "{second}");
+    // The two handlers, each once, and no operation of a change.
+    assert_eq!(operations_started(&second), 2, "{second}");
+    assert_eq!(second.events.last(), Some(&succeeded(true)), "{second}");
+    let record = newest_record(&scratch);
+    assert_eq!(left_owed(&record), [] as [&str; 0], "{record}");
+}
+
+/// What the one event that says what `run` carried in holds.
+fn carried_in(run: &Run) -> Value {
+    let said = run.events_named("HandlersCarriedIn");
+    assert_eq!(said.len(), 1, "{run}");
+    said[0].clone()
+}
+
+/// What an apply carried in of its own plan file: the item `made`, as the
+/// run `left_by` left it.
+fn made_left_by(left_by: &str) -> Value {
+    json!([{ "item": "made", "run": left_by }])
+}
+
+/// Once the handler is fired and settled, nothing is owed: the apply
+/// after carries nothing in, starts no operation and has no change.
+#[test]
+fn a_third_apply_after_the_one_that_fired_what_was_owed_carries_nothing_in_and_runs_nothing() {
+    let scratch = Scratch::new();
+    stopped_between_a_change_and_its_handlers(&scratch);
+    let plan = three_operations_plan(&scratch.target(), "true");
+    scratch.apply(&plan);
+
+    let third = scratch.run(&plan, &["--yes"]);
+
+    assert_eq!(third.code, Some(0), "{third}");
+    assert_eq!(operations_started(&third), 0, "{third}");
+    assert_eq!(third.events.last(), Some(&succeeded(false)), "{third}");
+    assert_eq!(
+        carried_in(&third),
+        json!({ "items": [], "of_other_plans": [], "not_read": null }),
+        "{third}"
+    );
+}
+
+/// What a run carried in counts as owed in its own record from that line
+/// on. So an apply that carried the handler in and was killed before it
+/// read its plan leaves it owed still, as left by the first run, and the
+/// apply after it fires it.
+#[test]
+fn an_apply_that_carried_the_handler_in_and_was_stopped_before_it_leaves_it_owed_and_the_apply_after_fires_it()
+ {
+    let scratch = Scratch::new();
+    let first = stopped_between_a_change_and_its_handlers(&scratch);
+    let plan = three_operations_plan(&scratch.target(), "true");
+
+    let gate = Gate::new(scratch.dir.path());
+    let mut second = start_worker(
+        scratch.dir.path(),
+        &plan,
+        &["--yes"],
+        &[gate.hold_at("HandlersCarriedIn")],
+    );
+    let held = gate.held(&second);
+    second.kill().expect("kill the worker");
+    second.wait().expect("wait on the worker");
+    drop(held);
+    let record = newest_record(&scratch);
+    assert!(
+        !events_of(&record)
+            .iter()
+            .any(|event| event.get("RunEnded").is_some() || event.get("ResourcesNode").is_some()),
+        "killed before its plan was read: {record}"
+    );
+    assert_eq!(left_owed(&record), ["made"], "{record}");
+    assert_eq!(scratch.target_holds(), ["made"]);
+
+    let third = scratch.run(&plan, &["--yes"]);
+
+    assert_eq!(third.code, Some(0), "{third}");
+    assert_eq!(carried_in(&third)["items"], made_left_by(&first), "{third}");
+    assert_eq!(scratch.target_holds(), ["made", "one", "two"], "{third}");
+    assert_eq!(left_owed(&newest_record(&scratch)), [] as [&str; 0]);
+}
+
+/// [`three_operations_plan`]'s item with no `on_change`.
+fn made_with_no_handler_plan(target: &Path) -> String {
+    let target = target.display();
+    format!(
+        r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/file"
+    id: "made"
+    params:
+      state: "present"
+      path: "{target}/made"
+"#
+    )
+}
+
+/// The plan gives the item no handlers to fire now: its `on_change` was
+/// taken out, or the item was. What was owed is dropped, and the stream
+/// says so with why. Nothing runs, and nothing is owed after.
+#[test]
+fn what_is_owed_for_an_item_the_plan_has_dropped_or_given_no_on_change_is_dropped_and_said() {
+    let cases = [
+        (
+            made_with_no_handler_plan as fn(&Path) -> String,
+            "NoOnChange",
+        ),
+        (one_directory_plan as fn(&Path) -> String, "ItemGone"),
+    ];
+    for (plan, why) in cases {
+        let scratch = Scratch::new();
+        stopped_between_a_change_and_its_handlers(&scratch);
+        // The other plan's directory is one more name in the target.
+        let before = scratch.target_holds().len();
+
+        let second = scratch.run(&plan(&scratch.target()), &["--yes"]);
+
+        assert_eq!(second.code, Some(0), "{second}");
+        assert_eq!(
+            items_named(&second.events, "HandlersDropped"),
+            [json!([{ "item": "made", "why": why }])],
+            "{second}"
+        );
+        let holds = scratch.target_holds();
+        assert!(
+            !holds.contains(&"one".to_owned()) && holds.len() <= before + 1,
+            "no handler ran: {holds:?}"
+        );
+        assert_eq!(left_owed(&newest_record(&scratch)), [] as [&str; 0]);
+    }
+}
+
+/// What is owed is matched to a plan by the plan file's name. A run of
+/// another plan file carries it on as it is, in the list of what other
+/// plan files are owed, and fires nothing of it. The next run of the
+/// first plan file carries it in from that run's record, and fires it.
+#[test]
+fn a_run_of_another_plan_file_carries_what_is_owed_on_and_the_next_run_of_the_first_fires_it() {
+    let scratch = Scratch::new();
+    let first = stopped_between_a_change_and_its_handlers(&scratch);
+    let dir = scratch.dir.path();
+    let sets = crate::harness::sets_dir(dir);
+
+    let other = made_with_no_handler_plan(&scratch.target());
+    let other = crate::harness::run_keeping_sets_in(dir, &sets, "other.lusid", &other, &["--yes"]);
+
+    assert_eq!(other.code, Some(0), "{other}");
+    assert_eq!(
+        carried_in(&other),
+        json!({
+            "items": [],
+            "of_other_plans": [{ "plan": "plan.lusid", "item": "made", "run": first }],
+            "not_read": null,
+        }),
+        "{other}"
+    );
+    assert!(other.events_named("HandlersDropped").is_empty(), "{other}");
+    assert_eq!(operations_started(&other), 0, "{other}");
+    assert_eq!(scratch.target_holds(), ["made"], "{other}");
+
+    let plan = three_operations_plan(&scratch.target(), "true");
+    let again = scratch.run(&plan, &["--yes"]);
+
+    assert_eq!(again.code, Some(0), "{again}");
+    assert_eq!(carried_in(&again)["items"], made_left_by(&first), "{again}");
+    assert_eq!(scratch.target_holds(), ["made", "one", "two"], "{again}");
+}
+
+/// [`three_operations_plan`] with a second item beside it, the file
+/// `other`, which requires nothing.
+fn with_another_item_plan(target: &Path) -> String {
+    format!(
+        r#"{}  - module: "@resource/file"
+    id: "other"
+    params:
+      state: "present"
+      path: "{}/other"
+"#,
+        three_operations_plan(target, "true"),
+        target.display()
+    )
+}
+
+/// A run whose selection leaves every atom of the item out carries its
+/// handler on: it fires nothing of it and leaves it owed. A run that
+/// covers the item fires it.
+#[test]
+fn a_selection_that_leaves_the_item_out_carries_what_is_owed_on_and_a_run_that_covers_it_fires_it()
+{
+    let scratch = Scratch::new();
+    let plan = with_another_item_plan(&scratch.target());
+    let first = stopped_after_its_first_operation(&scratch, &plan, &["--select", "made"]);
+
+    let part = scratch.run(&plan, &["--yes", "--select", "other"]);
+
+    assert_eq!(part.code, Some(0), "{part}");
+    assert_eq!(carried_in(&part)["items"], made_left_by(&first), "{part}");
+    assert!(part.events_named("HandlersDropped").is_empty(), "{part}");
+    assert_eq!(scratch.target_holds(), ["made", "other"], "{part}");
+    assert_eq!(left_owed(&newest_record(&scratch)), ["made"]);
+
+    let whole = scratch.run(&plan, &["--yes"]);
+
+    assert_eq!(whole.code, Some(0), "{whole}");
+    assert_eq!(
+        scratch.target_holds(),
+        ["made", "one", "other", "two"],
+        "{whole}"
+    );
+    assert_eq!(left_owed(&newest_record(&scratch)), [] as [&str; 0]);
+}
+
+/// A handler that is fired because it is owed, and fails again, stays
+/// owed: the run ends as failed, names the atoms the handler ran for, and
+/// never says the item is settled.
+#[test]
+fn a_handler_that_is_owed_and_fails_again_stays_owed() {
+    let scratch = Scratch::new();
+    stopped_between_a_change_and_its_handlers(&scratch);
+
+    let failing = three_operations_plan(&scratch.target(), "false");
+    let second = scratch.run(&failing, &["--yes"]);
+
+    assert_eq!(second.code, Some(1), "{second}");
+    assert_eq!(scratch.target_holds(), ["made"], "{second}");
+    let ending = &second.events.last().expect("a final event")["RunEnded"]["Failed"]["error"];
+    assert_eq!(ending["kind"], "Operation", "{second}");
+    assert_eq!(ending["atoms"], json!([made_key(&scratch)]), "{second}");
+    assert!(
+        second.events_named("HandlersSettled").is_empty(),
+        "{second}"
+    );
+    assert_eq!(left_owed(&newest_record(&scratch)), ["made"]);
+}
+
+/// A record of another stream version cannot be read for what its run
+/// left owed. The apply names it in its stream as not read, with why,
+/// carries nothing in and goes on: the handler is forgotten, and that
+/// line is the one word of it.
+#[test]
+fn a_record_of_another_stream_version_is_named_in_the_stream_as_not_read_and_nothing_is_carried_in()
+{
+    let scratch = Scratch::new();
+    let first = stopped_between_a_change_and_its_handlers(&scratch);
+    let version = lusid_apply_stdio::STREAM_VERSION;
+    let record = only_record_file(&scratch);
+    let written = fs::read_to_string(&record).expect("read the record");
+    let this = format!(r#""StreamVersion":{{"version":{version}}}"#);
+    assert!(written.contains(&this), "{written}");
+    let before = format!(r#""StreamVersion":{{"version":{}}}"#, version - 1);
+    fs::write(&record, written.replacen(&this, &before, 1)).expect("write the record");
+
+    let plan = three_operations_plan(&scratch.target(), "true");
+    let second = scratch.run(&plan, &["--yes"]);
+
+    assert_eq!(second.code, Some(0), "{second}");
+    assert_eq!(
+        carried_in(&second),
+        json!({
+            "items": [],
+            "of_other_plans": [],
+            "not_read": {
+                "run": first,
+                "why": format!(
+                    "it is of stream version {}, and this worker reads version {version}",
+                    version - 1
+                ),
+            },
+        }),
+        "{second}"
+    );
+    assert_eq!(operations_started(&second), 0, "{second}");
+    assert_eq!(scratch.target_holds(), ["made"], "{second}");
+    assert_eq!(second.events.last(), Some(&succeeded(false)), "{second}");
+}
+
+/// An apply told its machine is not booted reads no record: it writes no
+/// line of what it carried in and fires nothing owed. The apply after it
+/// reads past its record, and carries in what the apply before the
+/// offline one left.
+#[test]
+fn an_apply_told_offline_fires_no_owed_handler_and_the_apply_after_it_carries_in_what_the_one_before_left()
+ {
+    let scratch = Scratch::new();
+    let first = stopped_between_a_change_and_its_handlers(&scratch);
+    let plan = three_operations_plan(&scratch.target(), "true");
+
+    let offline = scratch.run(&plan, &["--offline", "--yes"]);
+
+    assert_eq!(offline.code, Some(0), "{offline}");
+    assert!(
+        offline.events_named("HandlersCarriedIn").is_empty(),
+        "{offline}"
+    );
+    assert_eq!(operations_started(&offline), 0, "{offline}");
+    assert_eq!(scratch.target_holds(), ["made"], "{offline}");
+
+    let after = scratch.run(&plan, &["--yes"]);
+
+    assert_eq!(after.code, Some(0), "{after}");
+    assert_eq!(carried_in(&after)["items"], made_left_by(&first), "{after}");
+    assert_eq!(scratch.target_holds(), ["made", "one", "two"], "{after}");
+}
+
+/// An apply with no `--yes` asks before it fires an owed handler, though
+/// no atom changes: the ask shows the handler as owed, with the run that
+/// left it. A no ends the run as aborted with nothing fired, and leaves
+/// the handler owed. A yes fires it.
+#[test]
+fn an_apply_with_no_yes_asks_before_it_fires_an_owed_handler_and_a_no_leaves_it_owed() {
+    let scratch = Scratch::new();
+    let first = stopped_between_a_change_and_its_handlers(&scratch);
+    let plan = three_operations_plan(&scratch.target(), "true");
+
+    let refused = scratch.run_answering(&plan, &["--answers"], &[Say::No]);
+
+    assert_eq!(refused.code, Some(130), "{refused}");
+    let asks = refused.events_named(AT_THE_ASK);
+    assert_eq!(asks.len(), 1, "{refused}");
+    let summary = &asks[0]["summary"];
+    assert_eq!(summary["atoms_changed"], 0, "{refused}");
+    assert_eq!(summary["handlers"][0]["item"], "made", "{refused}");
+    assert_eq!(summary["handlers"][0]["owed"], first.as_str(), "{refused}");
+    assert_eq!(
+        summary["handlers"][0]["atoms"],
+        json!([made_key(&scratch)]),
+        "{refused}"
+    );
+    assert_eq!(operations_started(&refused), 0, "{refused}");
+    assert_eq!(scratch.target_holds(), ["made"], "{refused}");
+    assert_eq!(left_owed(&newest_record(&scratch)), ["made"]);
+
+    let approved = scratch.run_answering(&plan, &["--answers"], &[Say::Yes]);
+
+    assert_eq!(approved.code, Some(0), "{approved}");
+    assert_eq!(scratch.target_holds(), ["made", "one", "two"], "{approved}");
+    assert_eq!(approved.events.last(), Some(&succeeded(true)), "{approved}");
+}
+
+/// An apply held to a change set fires no handler the apply before left
+/// owed: no preview showed it, so the change set does not hold it. It
+/// says what it carried in, runs nothing for it and leaves it owed, and
+/// the next apply under `--yes` carries it in from that run's record and
+/// fires it.
+#[test]
+fn an_apply_held_to_a_change_set_carries_what_is_owed_on_and_the_apply_under_yes_after_it_fires_it()
+{
+    let scratch = Scratch::new();
+    let first = stopped_between_a_change_and_its_handlers(&scratch);
+    let plan = three_operations_plan(&scratch.target(), "true");
+    let preview = scratch.preview(&plan);
+    // A preview and a parse read no record, and say nothing of it.
+    let parse = scratch.run(&plan, &["--parse-only"]);
+    assert_eq!(parse.code, Some(0), "{parse}");
+    for reads_nothing in [&preview, &parse] {
+        let said = reads_nothing.events_named("HandlersCarriedIn");
+        assert!(said.is_empty(), "{reads_nothing}");
+    }
+    let change_set = scratch.dir.path().join("change-set.json");
+    let found = preview.events_named("ChangeSet")[0].to_string();
+    fs::write(&change_set, found).expect("write the change set");
+
+    let path = change_set.to_str().expect("a scratch path is UTF-8");
+    let held = scratch.run(&plan, &["--change-set", path]);
+
+    assert_eq!(held.code, Some(0), "{held}");
+    assert_eq!(carried_in(&held)["items"], made_left_by(&first), "{held}");
+    assert_eq!(operations_started(&held), 0, "{held}");
+    assert_eq!(held.events.last(), Some(&succeeded(false)), "{held}");
+    assert_eq!(scratch.target_holds(), ["made"], "{held}");
+    assert_eq!(left_owed(&newest_record(&scratch)), ["made"]);
+
+    let after = scratch.run(&plan, &["--yes"]);
+
+    assert_eq!(after.code, Some(0), "{after}");
+    assert_eq!(carried_in(&after)["items"], made_left_by(&first), "{after}");
+    assert_eq!(scratch.target_holds(), ["made", "one", "two"], "{after}");
+}
+
+/// Where an approved change of an apply held to a change set fires the
+/// handlers of an item that was owed, they run as approved, and the item
+/// is settled: nothing is owed after.
+#[test]
+fn an_apply_held_to_a_change_set_whose_own_change_fires_an_owed_handler_settles_it() {
+    let scratch = Scratch::new();
+    let first = stopped_between_a_change_and_its_handlers(&scratch);
+    // The file is gone again, so a preview finds its change, which fires
+    // the item's handlers.
+    fs::remove_file(scratch.target().join("made")).expect("remove the file");
+    let plan = three_operations_plan(&scratch.target(), "true");
+    let preview = scratch.preview(&plan);
+    let change_set = scratch.dir.path().join("change-set.json");
+    let found = preview.events_named("ChangeSet")[0].to_string();
+    fs::write(&change_set, found).expect("write the change set");
+
+    let path = change_set.to_str().expect("a scratch path is UTF-8");
+    let held = scratch.run(&plan, &["--change-set", path]);
+
+    assert_eq!(held.code, Some(0), "{held}");
+    assert_eq!(carried_in(&held)["items"], made_left_by(&first), "{held}");
+    assert_eq!(
+        items_named(&held.events, "HandlersSettled"),
+        [json!(["made"])],
+        "{held}"
+    );
+    assert_eq!(scratch.target_holds(), ["made", "one", "two"], "{held}");
+    assert_eq!(left_owed(&newest_record(&scratch)), [] as [&str; 0]);
 }

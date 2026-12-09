@@ -165,7 +165,7 @@ pub fn asking(machine: &str, run: &str, reached: &str) -> String {
         "A yes tells the run to stop. It cuts nothing in the middle: what the run has out \
          runs to its own end, the run starts nothing more, and it ends as aborted.",
         "What the run has changed stays changed, and a handler that its last change fires \
-         may be left unfired.",
+         may be left owed: an apply under `--yes` or `--step` fires it.",
     ]
     .join("\n")
 }
@@ -231,7 +231,7 @@ mod tests {
                  A yes tells the run to stop. It cuts nothing in the middle: what the run has \
                  out runs to its own end, the run starts nothing more, and it ends as aborted.\n\
                  What the run has changed stays changed, and a handler that its last change \
-                 fires may be left unfired."
+                 fires may be left owed: an apply under `--yes` or `--step` fires it."
             )
         );
     }

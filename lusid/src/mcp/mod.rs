@@ -2272,7 +2272,8 @@ macro_rules! canceling {
         What the run changed stays changed: the epochs before the cancel stay applied, \
         and so do the operations that ran. \
         A cancel that comes while a change is out lets the change end \
-        and starts no handler that the change fires, and no later apply fires that handler. \
+        and starts no handler that the change fires: that handler is left owed, \
+        and an apply under `--yes` or `--step` fires it, as `plan_rehearse` does in the dev VM. \
         Once the run has ended, `run_events` names that handler's item in its `ended`, under `owed`. \
         A run that ends before it takes the cancel ends as it would have, as `succeeded` among it. \
         A preview takes a cancel too, and then gives no change set. \
@@ -2954,11 +2955,12 @@ impl<V: DevVms> Server<V> {
             changed since the preview. A `Handlers` difference has the `item` whose \
             `on_change` the atom fires where no approval covers it: the change set does not \
             hold it for that atom as it would fire, and no yes to an ask covered the atom's change. \
-            `owed` names each item whose `on_change` handlers the run leaves owed, by its path: \
-            each item a `HandlersOwed` entry names, less each a later `HandlersSettled` entry names, \
+            `owed` names each item of the run's plan file whose `on_change` handlers the run \
+            leaves owed, by its path: each item a `HandlersCarriedIn` or a `HandlersOwed` entry \
+            names, less each a later `HandlersSettled` or `HandlersDropped` entry names, \
             of the whole record, whatever the cursor. \
             A record with no final event has no `ended`: what a run that did not end leaves owed \
-            is read from those two entries, from the record's start. \
+            is read from those four entries, from the record's start. \
             Each key of `ended` is null, or an empty list, where it does not apply. \
             The run has no more events once `ended` is set and `cut` is null. \
             An entry of `events` holds its `seq`, its sequence number, `at`, when it was written, \
@@ -2978,6 +2980,12 @@ impl<V: DevVms> Server<V> {
             `OperationApplyComplete` holds the `error` of an operation that failed, or null. \
             `HandlersOwed` holds the `items` whose `on_change` handlers came to be owed, \
             and `HandlersSettled` the `items` that are settled, each by its path. \
+            `HandlersCarriedIn` holds what an apply carried in from the apply before it: \
+            the `items` of its own plan file that were left owed, each with the `run` that left it, \
+            those `of_other_plans`, each with its `plan` file, and under `not_read` the `run` \
+            whose record it could not read for them, with `why`, or null. \
+            `HandlersDropped` holds the `items` it carried in and drops, each with `why`: \
+            `ItemGone`, `NoOnChange` or `NoAtom`. \
             No result holds what an operation printed: an `OperationOutput` entry stands for \
             each chunk of output from its `seq` through its `through`, and holds how many \
             `chunks` and `bytes` the operation wrote on `stdout` and on `stderr`, and none of them. \
@@ -3412,6 +3420,7 @@ mod tests {
                 atoms: vec![AtomKey::new("file", "/srv/b")],
                 operations: vec![reload("nginx"), reload("php-fpm")],
                 left_offline: vec![],
+                owed: None,
             }],
         );
 
@@ -3482,6 +3491,7 @@ mod tests {
                 atoms: vec![AtomKey::new("file", "/srv/b")],
                 operations: vec![reload("nginx")],
                 left_offline: vec![reload("nginx")],
+                owed: None,
             }],
         );
         let entries = preview_entries(&change_set);
@@ -3523,6 +3533,7 @@ mod tests {
             atoms: vec![atom.key.clone()],
             operations: vec![reload(&path), reload("nginx")],
             left_offline: vec![],
+            owed: None,
         };
 
         let PreviewEntry::Atom {

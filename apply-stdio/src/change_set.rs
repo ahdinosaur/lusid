@@ -11,6 +11,8 @@ use lusid_operation::{Left, Operation};
 use lusid_plan::{Atom, PlanPath, SelectionName};
 use lusid_resource::{AtomKey, ChangeKind, ResourceChange, ResourceChangeTrait};
 
+use crate::RunName;
+
 /// What a plan would change on a machine: for every atom it covers whether
 /// the atom would change, or that the preview could not know, and every
 /// `on_change` handler that would fire. A preview ends by sending one, as
@@ -161,6 +163,15 @@ pub struct FiredHandler {
     /// unit's restart does, and nothing runs there. An apply starts none
     /// of them. Empty on a machine that is booted.
     pub left_offline: Vec<Operation>,
+
+    /// The run that left these handlers owed, where the run that shows
+    /// them carried them in: they fire whether or not an atom of the item
+    /// changes now, and `atoms` are then those the handlers run for, the
+    /// item's atoms that changed, or each the run covers where none did.
+    /// `None` for handlers that a change of this run fires alone, and a
+    /// line with no such field names none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owed: Option<RunName>,
 }
 
 impl FiredHandler {
@@ -641,6 +652,7 @@ mod tests {
                 sudo: false,
             })],
             left_offline: vec![],
+            owed: None,
         }
     }
 
@@ -1058,6 +1070,7 @@ mod tests {
         };
         let handler = |left_offline| FiredHandler {
             left_offline,
+            owed: None,
             ..reload("a", &["file:/etc/a"])
         };
         // The handler's one operation, which the second leaves.

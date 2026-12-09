@@ -18,7 +18,7 @@ When a resource changes, you often want something else to happen - reload a serv
 
 Read it as: "ensure the config file matches my source; when the config actually changes, reload nginx."
 
-If you re-apply and the file already matches, the hook doesn't fire. Hooks run on real diffs, not on every apply.
+If you re-apply and the file already matches, the hook doesn't fire. Hooks run on real diffs, not on every apply. The one exception is a hook that a run left owed: it changed the file and stopped before the hook ran to a good end. [Gotchas](#gotchas) says which apply fires that one.
 
 ## What fires a hook
 
@@ -93,9 +93,11 @@ Two file edits, one reload.
 ## Gotchas
 
 - **Cross-epoch coalescing isn't handled.** If resource `a` reloads nginx, `b` also reloads nginx, and `b` `requires: ["a"]` (different epoch), nginx reloads **twice**. Workaround: pull the reload into a single downstream `@resource/command`, or accept the duplicate (most reloads are idempotent).
-- **Hook failure leaves you stuck.** If a hook fails, apply aborts. The resource is now in its target state, so a re-apply won't re-trigger the hook. Recovery:
-  - Run the operation manually (`sudo systemctl reload nginx`), then re-apply, or
-  - Briefly toggle a field on the resource (e.g. change `mode`) and re-apply, then revert.
+- **A hook that fails is owed.** If a hook fails, apply aborts, and the run's log ends with a `[left owed]` line for the item. The resource is now in its target state, and the hook still runs on the next apply:
+  - `lusid apply <machine> --yes` and `--step` fire it again, as the plan has it now. So mend the hook in the plan, and apply.
+  - `lusid apply <machine>` with neither flag applies a preview's change set, and leaves the hook owed. Apply with `--yes`, or run the operation by hand (`sudo systemctl reload nginx`).
+  - Taking the `on_change` out of the plan forgives it: the next such apply drops what was owed.
+  - [The CLI reference](../reference/cli.md#canceling-a-run) has the rest, which holds for a run that was canceled or killed before its hook too.
 
 ## See also
 

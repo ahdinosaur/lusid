@@ -475,11 +475,13 @@ fn bytes_each_worker_wrote(server: &Run) -> Vec<usize> {
 }
 
 /// A read of a run's events moves no more of the record than its window:
-/// each call has the worker write the version, the window and the final
-/// event, whatever the record's length. So this record, read a result at
-/// a time, is moved once, and each line of it still stands in one entry.
+/// each call has the worker write the version, the window and each line
+/// that says how the run ended, whatever the record's length. Of this
+/// run's lines those are what it carried in and the final event. So this
+/// record, read a result at a time, is moved once, and each line of it
+/// still stands in one entry.
 #[test]
-fn a_call_of_the_events_tool_over_a_record_of_many_times_one_result_s_bound_has_the_worker_write_no_more_than_its_window_and_two_lines()
+fn a_call_of_the_events_tool_over_a_record_of_many_times_one_result_s_bound_has_the_worker_write_no_more_than_its_window_and_the_lines_that_say_how_the_run_ended()
  {
     let project = ScratchProject::new();
     project.write_plan(&printing_plan(100_000));
@@ -494,12 +496,21 @@ fn a_call_of_the_events_tool_over_a_record_of_many_times_one_result_s_bound_has_
     );
     let line_bytes = |at: usize| record.split_inclusive('\n').nth(at).expect("a line").len();
     let (version, final_event) = (line_bytes(0), line_bytes(lines.len() - 1));
+    // What the run carried in is its third line, ahead of anything of the
+    // plan, and a part holds it whatever its window.
+    let carried_in = record
+        .split_inclusive('\n')
+        .nth(2)
+        .filter(|line| line.contains("HandlersCarriedIn"))
+        .expect("an apply says what it carried in")
+        .len();
 
     let (results, server) = every_result_and_the_server(&project, &run, &["--log", "info", "mcp"]);
 
     // What the worker of one call wrote is bounded by the window: no line
-    // of this run says how it ended but the final event.
-    let most = version + MAX_READ_BYTES + final_event;
+    // of this run says how it ended but what it carried in and the final
+    // event.
+    let most = version + MAX_READ_BYTES + carried_in + final_event;
     let written = bytes_each_worker_wrote(&server);
     assert_eq!(
         written.len(),
@@ -509,12 +520,13 @@ fn a_call_of_the_events_tool_over_a_record_of_many_times_one_result_s_bound_has_
     for (at, bytes) in written.iter().enumerate() {
         assert!(*bytes <= most, "call {at}: the worker wrote {bytes} bytes");
     }
-    // Read to its end, the record was moved once, with the version and
-    // the final event once more for each call: a list of this run's
-    // entries is never full, so each result ends where its window does.
+    // Read to its end, the record was moved once, with the version, what
+    // the run carried in and the final event once more for each call: a
+    // list of this run's entries is never full, so each result ends
+    // where its window does.
     let whole: usize = written.iter().sum();
     assert!(
-        whole <= record.len() + results.len() * (version + final_event),
+        whole <= record.len() + results.len() * (version + carried_in + final_event),
         "{whole} bytes for a record of {}",
         record.len()
     );

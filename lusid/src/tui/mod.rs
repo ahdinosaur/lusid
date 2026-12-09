@@ -1530,6 +1530,8 @@ impl TuiApp {
             | AppUpdate::RunCovers { .. }
             | AppUpdate::HandlersOwed { .. }
             | AppUpdate::HandlersSettled { .. }
+            | AppUpdate::HandlersCarriedIn { .. }
+            | AppUpdate::HandlersDropped { .. }
             | AppUpdate::EpochReady { .. }
             | AppUpdate::SudoAsks { .. }
             | AppUpdate::RunToldToStop { .. }
@@ -2681,10 +2683,11 @@ fn owed_text(owed: &[PlanPath], width: u16, most: usize) -> Text<'static> {
 /// holds it: a cancel is not undone, so the screen says first what it
 /// leaves behind.
 ///
-/// Note(cc): the last line holds while no later apply fires a handler
-/// that a stopped run left unfired. Trigger to drop its last words, here
-/// and in `docs/reference/cli.md`, "A run on a terminal": a later apply
-/// that does.
+/// Note(cc): the last line names what fires a handler that a stopped run
+/// left owed, and does not say that nothing else does. Trigger to add to
+/// its words, here and in `docs/reference/cli.md`, "A run on a terminal":
+/// an apply held to a change set that fires what is owed, which
+/// `lusid apply` with no flag and the MCP tool `change_set_apply` are.
 fn cancel_text() -> Text<'static> {
     Text::from(vec![
         Line::from(
@@ -2693,8 +2696,8 @@ fn cancel_text() -> Text<'static> {
         ),
         bullet_line("what it changed stays changed: epochs applied stay applied"),
         bullet_line(
-            "a handler that a change already made would have fired may be left unfired, which \
-             no later apply mends",
+            "a handler that a change already made would have fired may be left owed: an apply \
+             under --yes or --step fires it",
         ),
     ])
 }
@@ -2742,10 +2745,13 @@ fn ask_text(
     });
     let handlers = summary.handlers.iter().map(|handler| {
         let atoms: Vec<String> = handler.atoms.iter().map(ToString::to_string).collect();
-        let on = if atoms.is_empty() {
-            String::new()
-        } else {
-            format!(", on a change of {}", atoms.join(", "))
+        // A handler the run carried in fires whether or not an atom of
+        // its item changes now, so its line names the run that left it
+        // owed, and no change.
+        let on = match (&handler.owed, atoms.is_empty()) {
+            (Some(run), _) => format!(", left owed by the run {run}"),
+            (None, true) => String::new(),
+            (None, false) => format!(", on a change of {}", atoms.join(", ")),
         };
         vec![bullet_line(&format!(
             "{} fires: {}{on}{}",
@@ -6173,6 +6179,7 @@ mod tests {
             atoms: vec![],
             operations: vec![],
             left_offline: vec![],
+            owed: None,
         };
         lusid_apply_stdio::EpochSummary {
             ask: lusid_apply_stdio::EpochAsk::Epoch,
@@ -9040,6 +9047,7 @@ mod tests {
                 atoms: vec![key("/a")],
                 operations: vec![command_op("reload")],
                 left_offline: vec![],
+                owed: None,
             }],
         );
         let digest = change_set.digest().to_string();
@@ -9141,6 +9149,7 @@ mod tests {
                     atoms: vec![key("/c")],
                     operations: vec![command_op("reload")],
                     left_offline: vec![],
+                    owed: None,
                 }],
                 change_labels: vec![lusid_apply_stdio::ChangeLabel {
                     atom: key("/c"),
@@ -9199,6 +9208,52 @@ mod tests {
             !screen.contains("change set"),
             "an epoch's ask is held to no change set:\n{screen}"
         );
+    }
+
+    /// An ask that shows a handler the run carried in names the run that
+    /// left it owed, and no change: it fires whether or not an atom of its
+    /// item changes.
+    #[test]
+    fn the_ask_shows_a_handler_the_run_carried_in_as_left_owed_by_its_run() {
+        let tree = PlanTree::Branch {
+            meta: PlanMeta::default(),
+            children: vec![item_branch(
+                "web",
+                vec![command_op("reload")],
+                vec![resource_leaf("/a")],
+            )],
+        };
+        let mut events = run_begins(RunKind::Apply, Vec::new(), tree, [("/a", 0)]);
+        events.extend(probed("/a", None));
+        events.push(AppUpdate::EpochReady {
+            resource_epoch: 0,
+            token: token_of(1),
+            summary: lusid_apply_stdio::EpochSummary {
+                ask: lusid_apply_stdio::EpochAsk::Epoch,
+                atoms_total: 1,
+                atoms_changed: 0,
+                handlers: vec![FiredHandler {
+                    item: "web".parse().expect("a path"),
+                    atoms: vec![key("/a")],
+                    operations: vec![command_op("reload")],
+                    left_offline: vec![],
+                    owed: Some("20261206-023643-123-apply".parse().expect("a run's name")),
+                }],
+                change_labels: Vec::new(),
+                truncated_count: 0,
+            },
+        });
+        let mut app = app_asked(events);
+
+        let screen = draw_screen(&mut app);
+
+        assert!(
+            screen.contains(
+                "web fires: Command(reload), left owed by the run 20261206-023643-123-apply"
+            ),
+            "the handler, as owed:\n{screen}"
+        );
+        assert!(!screen.contains("on a change of"), "no change:\n{screen}");
     }
 
     /// While a preview probes, the header says that it previews, where an
@@ -10271,6 +10326,7 @@ mod tests {
             atoms: vec![key(fires)],
             operations: vec![command_op("reload")],
             left_offline: vec![],
+            owed: None,
         };
         ChangeSet::of_selection(web_selection(), vec![a, b, c], vec![handler])
     }
@@ -10767,7 +10823,8 @@ mod tests {
         );
         assert!(shown.contains("↵/y stop it"), "the ask:\n{shown}");
         assert!(shown.contains("stay applied"), "the ask:\n{shown}");
-        assert!(shown.contains("left unfired"), "the ask:\n{shown}");
+        assert!(shown.contains("left owed"), "the ask:\n{shown}");
+        assert!(shown.contains("--step fires it"), "the ask:\n{shown}");
 
         // A no sends none, and the key is offered again.
         assert!(!press(&mut back, KeyCode::Esc), "a no leaves no screen");

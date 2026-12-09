@@ -253,12 +253,21 @@ impl Record {
     ///   Where one cannot be dropped the run does not begin, and its own
     ///   file is taken away again: a run that reads nothing of the plan
     ///   leaves no empty record.
-    pub(crate) async fn begin(
+    /// - `read` is handed the records of `kind` that were there before
+    ///   this run's own, oldest first, and what it returns comes back
+    ///   with the run's name and record. It is called under the lock the
+    ///   run begins under, once an apply has found no apply in flight and
+    ///   before any record is dropped. So for an apply every record it is
+    ///   handed is over, and none is written while it reads: what an
+    ///   apply carries in is read here
+    ///   ([`left_by_the_apply_before`](crate::owed::left_by_the_apply_before)).
+    pub(crate) async fn begin<T>(
         dir: &Held,
         kind: RunKind,
         now: Timestamp,
         keep: usize,
-    ) -> Result<(RunName, Record), RecordError> {
+        read: impl FnOnce(&[&RunName]) -> T,
+    ) -> Result<(RunName, Record, T), RecordError> {
         let _beginning = dir.begin_lock().await?;
         let kept = dir.kept()?;
         let of_kind: Vec<&RunName> = kept.iter().filter(|kept| kept.kind() == kind).collect();
@@ -278,6 +287,8 @@ impl Record {
                 }
             }
         }
+
+        let found = read(&of_kind);
 
         let no_name = |no_later: NoLaterName| RecordError::NoName {
             path: dir.record_path(&no_later.newest),
@@ -350,6 +361,7 @@ impl Record {
                 file,
                 failed: false,
             },
+            found,
         ))
     }
 
@@ -645,7 +657,8 @@ mod tests {
         now: Timestamp,
         keep: usize,
     ) -> Result<(RunName, Record), RecordError> {
-        Record::begin(&Held::make(dir)?, kind, now, keep).await
+        let (name, record, ()) = Record::begin(&Held::make(dir)?, kind, now, keep, |_| ()).await?;
+        Ok((name, record))
     }
 
     /// Where the record of the run `name` stands in `dir`, for a test to
@@ -767,7 +780,7 @@ mod tests {
 
         let held = Held::make(&dir).unwrap();
         let moved = swapped(&scratch, &dir);
-        let refusal = Record::begin(&held, RunKind::Apply, now, 10)
+        let refusal = Record::begin(&held, RunKind::Apply, now, 10, |_| ())
             .await
             .unwrap_err();
 
@@ -798,7 +811,9 @@ mod tests {
         // A record under the oldest's name at the path is not the run's
         // to drop.
         std::fs::write(record_path(&dir, &oldest), "theirs").unwrap();
-        let (name, _record) = Record::begin(&held, RunKind::Parse, now, 2).await.unwrap();
+        let (name, _record, ()) = Record::begin(&held, RunKind::Parse, now, 2, |_| ())
+            .await
+            .unwrap();
 
         assert_eq!(
             files_in(&moved),
@@ -830,9 +845,10 @@ mod tests {
         // A begin is a few system calls, so only one that waits on their
         // lock meets this.
         let waits = std::time::Duration::from_secs(60);
-        let begun = tokio::time::timeout(waits, Record::begin(&held, RunKind::Apply, now, 10))
-            .await
-            .expect("the run began, and did not wait on their lock");
+        let begun =
+            tokio::time::timeout(waits, Record::begin(&held, RunKind::Apply, now, 10, |_| ()))
+                .await
+                .expect("the run began, and did not wait on their lock");
         assert!(begun.is_ok(), "{begun:?}");
     }
 

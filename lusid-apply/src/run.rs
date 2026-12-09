@@ -46,6 +46,20 @@
 //!   of a run that stops at any point between the two says what the run
 //!   leaves owed. On a machine that is not booted, an item whose every
 //!   handler is nothing to do there is never owed.
+//! - **What is carried in.** An apply that asks, or runs under `--yes`,
+//!   is handed ([`Writes::Asked`]) the items of its plan file whose handlers the apply before
+//!   left owed, each by its path. The core matches each to the plan as it
+//!   is now. An item the plan gives handlers, of which the run covers an
+//!   atom, has them due in the on-change phase of its last epoch the run
+//!   covers, as a change would have them: once, with what this run's own
+//!   changes fire, behind that epoch's ask, which shows them as owed.
+//!   Where no atom of the item changed, their operations run for the
+//!   atoms of the item the run covers. An item the plan gives no handlers
+//!   to fire is dropped, and the run says so
+//!   ([`AppUpdate::HandlersDropped`]). One of which the run covers no
+//!   atom is carried on, with nothing said. A run held to a change set
+//!   fires none of them and drops none: each is carried on, and settled
+//!   where one of the run's own approved changes fires it.
 //! - **A failure.** The first probe or operation that fails ends the run.
 //!   The text of an operation's failure goes into its events through the
 //!   run's redactor ([`message_for_stream`]).
@@ -117,8 +131,9 @@ use std::fmt::Display;
 use std::mem::Discriminant;
 
 use lusid_apply_stdio::{
-    AbortedAt, AbortedBy, AppUpdate, AtomAnswer, ChangeLabel, ChangeSet, Covered, Difference,
-    EpochAsk, EpochSummary, FiredHandler, Phase, Unapproved, written_alike,
+    AbortedAt, AbortedBy, AppUpdate, AtomAnswer, Carried, ChangeLabel, ChangeSet, Covered,
+    Difference, Dropped, DroppedWhy, EpochAsk, EpochSummary, FiredHandler, Phase, RunName,
+    Unapproved, written_alike,
 };
 use lusid_causality::{EpochError, compute_epochs};
 use lusid_operation::Operation;
@@ -142,7 +157,12 @@ pub(crate) enum Writes {
     /// An apply with no change set: the changes of each epoch are asked
     /// about, and made before the next epoch is probed. A yes to an ask
     /// approves what that ask showed.
-    Asked,
+    ///
+    /// `carried` are the items of the run's plan file whose handlers the
+    /// apply before left owed, which an apply on a machine that is booted
+    /// read as it began, and none on any other machine. The run matches
+    /// each to the plan as it starts, and holds none after.
+    Asked { carried: Vec<Carried> },
 
     /// An apply held to a change set, which approved its changes before
     /// it began: an epoch found as the change set holds it is applied with
@@ -272,7 +292,8 @@ pub(crate) struct Probe {
 #[derive(Debug)]
 pub(crate) enum Ending<F> {
     /// Every epoch was processed. `had_changes` says whether the run
-    /// changed an atom, which a preview never does.
+    /// changed an atom or fired a handler it carried in, which a preview
+    /// never does.
     Succeeded { had_changes: bool },
 
     /// The run was canceled in this epoch. `at` is where it stood, read
@@ -393,6 +414,19 @@ pub(crate) struct Run {
     /// The branches whose handlers the run has said are owed and has not
     /// said are settled.
     owed: BTreeSet<usize>,
+    /// The branches whose handlers the run carried in and has due, each
+    /// with the run that left them owed: those of the plan's items that
+    /// have handlers and an atom the run covers. An apply that asks is
+    /// handed them, and every other run holds none.
+    carried_in: BTreeMap<usize, RunName>,
+    /// Whether the run has asked for an operation of a handler it carried
+    /// in, or has one queued. It is read at the run's good end alone, by
+    /// when each has run.
+    fired_owed: bool,
+    /// The atoms a handler the run carried in runs for though none of
+    /// them changed: no change of theirs was applied, so none is said to
+    /// have failed where the handler does.
+    fired_unchanged: BTreeSet<usize>,
     /// Whether an atom was found to change, in an epoch already diffed.
     found_changes: bool,
     /// The atoms whose change an ask approved in a run held to a change
@@ -477,9 +511,11 @@ impl Run {
     /// apply or a preview. `redactor` is the run's, which the text of an
     /// operation's failure goes through before it is in an event.
     /// `machine` is whether the machine is booted, as the worker was told.
+    /// An apply that asks matches what it carried in to the plan
+    /// ([`Writes::Asked`]).
     /// Returns the run at its start and the effects that open it: what the
-    /// run covers, where that is a part of the plan, then the first
-    /// epoch's probes.
+    /// run covers, where that is a part of the plan, the items it carried
+    /// in and drops, then the first epoch's probes.
     ///
     /// On a machine that is not booted, a run that covers what cannot be
     /// applied there ends as it starts, with no other effect: an apply
@@ -493,6 +529,11 @@ impl Run {
         redactor: Redactor,
         machine: Machine,
     ) -> (Self, Vec<Effect<F>>) {
+        debug_assert!(
+            machine == Machine::Live
+                || !matches!(&writes, Writes::Asked { carried } if !carried.is_empty()),
+            "only an apply on a machine that is booted carries anything in",
+        );
         let tree: PlanFlatTree<Atom> = tree.into();
         debug_assert!(
             epochs
@@ -528,6 +569,9 @@ impl Run {
             unsettled: BTreeSet::new(),
             changed_atoms_by_branch: HashMap::new(),
             owed: BTreeSet::new(),
+            carried_in: BTreeMap::new(),
+            fired_owed: false,
+            fired_unchanged: BTreeSet::new(),
             found_changes: false,
             asked: BTreeSet::new(),
             writes,
@@ -553,9 +597,97 @@ impl Run {
             let covered = run.covered(cover);
             effects.push(Effect::Emit(AppUpdate::RunCovers { covered }));
         }
+        if let Writes::Asked { carried } = &mut run.writes {
+            let carried = std::mem::take(carried);
+            run.match_carried(carried, &mut effects);
+        }
         run.begin_epoch(0, &mut effects);
         run.debug_assert_end_is_said(false, &effects);
         (run, effects)
+    }
+
+    /// Match what the run carried in to the plan as it is: each item by
+    /// its path. An item whose handlers the run can fire is owed in this
+    /// run from here, and due in its last epoch. One the plan gives no
+    /// handlers to fire is dropped, and the stream says so. One of which
+    /// the run covers no atom is carried on as it is.
+    fn match_carried<F>(&mut self, carried: Vec<Carried>, effects: &mut Vec<Effect<F>>) {
+        let mut dropped = Vec::new();
+        for Carried { item, run } in carried {
+            match self.carried_to(&item) {
+                CarriedTo::Due { branch } => {
+                    self.owed.insert(branch);
+                    self.carried_in.insert(branch, run);
+                }
+                CarriedTo::Dropped(why) => dropped.push(Dropped { item, why }),
+                CarriedTo::NotCovered => {}
+            }
+        }
+        if !dropped.is_empty() {
+            effects.push(Effect::Emit(AppUpdate::HandlersDropped { items: dropped }));
+        }
+    }
+
+    /// What becomes of the handlers carried in for the item at `item`, as
+    /// the plan is now.
+    fn carried_to(&self, item: &PlanPath) -> CarriedTo {
+        let found = self.tree.nodes_indexed().find(|(_, node)| {
+            let (PlanFlatTreeNode::Branch { meta, .. } | PlanFlatTreeNode::Leaf { meta, .. }) =
+                node;
+            meta.item_path() == Some(item)
+        });
+        let Some((branch, node)) = found else {
+            return CarriedTo::Dropped(DroppedWhy::ItemGone);
+        };
+        let has_handlers = matches!(
+            node,
+            PlanFlatTreeNode::Branch { meta, .. } if !meta.handlers.is_empty()
+        );
+        if !has_handlers {
+            return CarriedTo::Dropped(DroppedWhy::NoOnChange);
+        }
+        if self.latest_epoch_by_branch.contains_key(&branch) {
+            return CarriedTo::Due { branch };
+        }
+        let fired_by_an_atom = self
+            .handler_branches_of
+            .values()
+            .any(|branches| branches.contains(&branch));
+        match fired_by_an_atom {
+            true => CarriedTo::NotCovered,
+            false => CarriedTo::Dropped(DroppedWhy::NoAtom),
+        }
+    }
+
+    /// Have the handlers the run carried in, and that are due in this
+    /// epoch, fire though no atom of their item changed: each runs for the
+    /// atoms of its item that the run covers. A branch under which an atom
+    /// did change fires for those atoms, as it would with nothing carried
+    /// in.
+    fn fire_carried_in(&mut self, resource_epoch: usize) {
+        for &branch in self.carried_in.keys() {
+            if self.latest_epoch_by_branch.get(&branch) != Some(&resource_epoch)
+                || self.changed_atoms_by_branch.contains_key(&branch)
+            {
+                continue;
+            }
+            // Every atom of the branch that the run covers is in an epoch
+            // by now diffed, this one the last, so in no epoch still held.
+            let covered =
+                |atom: &usize| self.cover.as_ref().is_none_or(|cover| cover.covers(*atom));
+            let atoms: BTreeSet<usize> = self
+                .handler_branches_of
+                .iter()
+                .filter(|(atom, branches)| branches.contains(&branch) && covered(atom))
+                .map(|(atom, _)| *atom)
+                .collect();
+            debug_assert!(
+                !atoms.is_empty(),
+                "a branch with a last epoch has an atom the run covers",
+            );
+            self.fired_unchanged.extend(&atoms);
+            self.changed_atoms_by_branch.insert(branch, atoms);
+        }
     }
 
     /// Whether the run has a privileged step: something it covers may
@@ -741,15 +873,22 @@ impl Run {
                     index,
                     error: Some(error.clone()),
                 }));
-                // A set of arena indices, so the keys are in the tree's
-                // order.
-                let atoms: Vec<AtomKey> = atoms.iter().map(|&atom| self.key_of(atom)).collect();
-                effects.extend(atoms.iter().map(|atom| {
+                // An atom whose change the run made is said to have
+                // failed. One that a handler carried in ran for, with no
+                // change of its own, is named by the ending alone: its
+                // leaf holds no change to have failed.
+                let changed = atoms
+                    .iter()
+                    .filter(|atom| !self.fired_unchanged.contains(atom));
+                effects.extend(changed.map(|&atom| {
                     Effect::Emit(AppUpdate::ResourceApplyFailed {
-                        atom: atom.clone(),
+                        atom: self.key_of(atom),
                         error: error.clone(),
                     })
                 }));
+                // A set of arena indices, so the keys are in the tree's
+                // order.
+                let atoms: Vec<AtomKey> = atoms.iter().map(|&atom| self.key_of(atom)).collect();
                 effects.push(Effect::End(Ending::OperationFailed { atoms, failure }));
             }
 
@@ -921,7 +1060,9 @@ impl Run {
     fn begin_epoch<F>(&mut self, resource_epoch: usize, effects: &mut Vec<Effect<F>>) {
         let Some(atoms) = self.epochs.get_mut(resource_epoch).map(std::mem::take) else {
             let had_changes = match self.writes {
-                Writes::Asked | Writes::Approved { .. } => self.found_changes,
+                Writes::Asked { .. } | Writes::Approved { .. } => {
+                    self.found_changes || self.fired_owed
+                }
                 Writes::Off => {
                     effects.push(Effect::Emit(AppUpdate::ChangeSet(self.take_change_set())));
                     false
@@ -1012,7 +1153,7 @@ impl Run {
             }));
 
             match &self.writes {
-                Writes::Asked => {}
+                Writes::Asked { .. } => {}
                 Writes::Approved { approved, .. } => {
                     if let Some(difference) = approved.difference(&key, change.as_ref()) {
                         if let Difference::WasUnknown {} = difference {
@@ -1087,6 +1228,9 @@ impl Run {
         }
 
         self.found_changes |= epoch_changes;
+        // After every change of the epoch is recorded, so that a handler
+        // carried in fires for the atoms that changed where any did.
+        self.fire_carried_in(resource_epoch);
 
         match &self.writes {
             // A preview asks nothing and runs nothing. What this epoch
@@ -1187,7 +1331,7 @@ impl Run {
                 return;
             }
 
-            Writes::Asked => {}
+            Writes::Asked { .. } => {}
         }
         let handlers: Vec<FiredHandler> = self
             .due_handlers(resource_epoch)
@@ -1400,7 +1544,8 @@ impl Run {
     /// The branches whose handlers are due in this epoch, each with the
     /// atoms that fire them: a branch whose last atom is in this epoch,
     /// and under which an atom has changed, in this epoch or an earlier
-    /// one.
+    /// one, or whose handlers the run carried in
+    /// ([`Run::fire_carried_in`]).
     fn due_handlers(
         &self,
         resource_epoch: usize,
@@ -1432,6 +1577,7 @@ impl Run {
                 .collect(),
             operations: meta.handlers.clone(),
             left_offline,
+            owed: self.carried_in.get(&branch).cloned(),
         }
     }
 
@@ -1497,6 +1643,7 @@ impl Run {
                 Ok(PlanFlatTreeNode::Branch { meta, .. }) => &meta.handlers,
                 _ => unreachable!("`latest_epoch_by_branch` holds branches with handlers alone"),
             };
+            let carried_in = self.carried_in.contains_key(branch);
             for handler in handlers {
                 if self.is_nothing_to_do(handler) {
                     if !left.iter().any(|held| written_alike(held, handler)) {
@@ -1504,6 +1651,7 @@ impl Run {
                     }
                     continue;
                 }
+                self.fired_owed |= carried_in;
                 due.push((
                     RunsFor {
                         atoms: trigger_atoms.clone(),
@@ -1537,6 +1685,20 @@ impl Run {
         };
         ChangeSet::of_selection(selection, std::mem::take(&mut self.answers), handlers)
     }
+}
+
+/// What becomes of the handlers a run carried in for an item.
+enum CarriedTo {
+    /// The plan gives the item handlers, and the run covers an atom that
+    /// fires them: they are due in the item's last epoch, at `branch`.
+    Due { branch: usize },
+
+    /// The plan gives the item's path no handlers to fire.
+    Dropped(DroppedWhy),
+
+    /// The plan gives the item handlers, and the run covers no atom of
+    /// it: carried on.
+    NotCovered,
 }
 
 impl OperationQueue {
@@ -1797,6 +1959,13 @@ mod tests {
     /// Why an operation failed, as a test's driver says it: a message alone.
     type Failure = &'static str;
 
+    /// An apply with no change set that carried nothing in.
+    fn asks() -> Writes {
+        Writes::Asked {
+            carried: Vec::new(),
+        }
+    }
+
     /// [`Run::start`], for a run with no secret to redact.
     fn started(
         tree: PlanTree<Atom>,
@@ -1880,7 +2049,7 @@ mod tests {
     /// (`/c`). `/a` and `/b` are in epoch 0 and `/c` in epoch 1, since
     /// `/c` requires `/a`.
     fn two_epochs() -> (Run, Vec<Effect<Failure>>) {
-        two_epochs_with(Writes::Asked)
+        two_epochs_with(asks())
     }
 
     /// [`two_epochs`], as an apply or as a preview.
@@ -1935,12 +2104,20 @@ mod tests {
                 Effect::AskApproval {
                     resource_epoch,
                     summary,
-                } => format!(
-                    "EpochReady {resource_epoch}: {} of {} atoms change, {} handlers due\n-> ask, of epoch {resource_epoch}",
-                    summary.atoms_changed,
-                    summary.atoms_total,
-                    summary.handlers.len(),
-                ),
+                } => {
+                    // Said only of an ask that shows a handler as owed.
+                    let owed = summary.handlers.iter().filter(|h| h.owed.is_some()).count();
+                    let owed = match owed {
+                        0 => String::new(),
+                        owed => format!(", {owed} owed"),
+                    };
+                    format!(
+                        "EpochReady {resource_epoch}: {} of {} atoms change, {} handlers due{owed}\n-> ask, of epoch {resource_epoch}",
+                        summary.atoms_changed,
+                        summary.atoms_total,
+                        summary.handlers.len(),
+                    )
+                }
                 // Two lines: the start event, which is the effect's own
                 // and written as the operation starts, and the run.
                 Effect::RunOperation {
@@ -2057,6 +2234,13 @@ mod tests {
             AppUpdate::OperationsNode { atom, .. } => format!("OperationsNode {atom}"),
             AppUpdate::HandlersOwed { items } => format!("HandlersOwed {}", paths(items)),
             AppUpdate::HandlersSettled { items } => format!("HandlersSettled {}", paths(items)),
+            AppUpdate::HandlersDropped { items } => {
+                let items: Vec<String> = items
+                    .iter()
+                    .map(|dropped| format!("{} ({:?})", dropped.item, dropped.why))
+                    .collect();
+                format!("HandlersDropped {}", items.join(", "))
+            }
             AppUpdate::UnknownsAppliedOffline {
                 resource_epoch,
                 summary,
@@ -2467,7 +2651,7 @@ mod tests {
     #[test]
     fn a_failed_operation_s_text_is_redacted_in_the_operation_s_end_and_in_each_atom_s_failure() {
         let redactor = redactor_of(&["hunter2hunter2"]);
-        let (mut run, _) = two_epochs_redacting(Writes::Asked, redactor);
+        let (mut run, _) = two_epochs_redacting(asks(), redactor);
         step(&mut run, probed(2, absent()));
         step(&mut run, probed(4, absent()));
         step(&mut run, Input::Approved);
@@ -2619,7 +2803,7 @@ mod tests {
     /// One item with a handler and two atoms, `/a` (2) in epoch 0 and `/b`
     /// (3) in epoch 1.
     fn item_with_a_handler() -> (Run, Vec<Effect<Failure>>) {
-        item_with_a_handler_with(Writes::Asked)
+        item_with_a_handler_with(asks())
     }
 
     /// [`item_with_a_handler`], as an apply or as a preview.
@@ -2864,7 +3048,7 @@ mod tests {
             vec![vec![(2, file("/a"))]],
             requires(&[]),
             None,
-            Writes::Asked,
+            asks(),
         );
         effects.extend(run.step(probed(2, absent())));
         effects.extend(run.step(Input::Approved));
@@ -2901,8 +3085,7 @@ mod tests {
             item("two", vec![shell_op("reload two")], &["/b"]),
         ]);
         let epochs = vec![vec![(2, file("/a")), (4, file("/b"))]];
-        let (mut run, mut effects) =
-            started(atoms(tree), epochs, requires(&[]), None, Writes::Asked);
+        let (mut run, mut effects) = started(atoms(tree), epochs, requires(&[]), None, asks());
         effects.extend(run.step(probed(2, absent())));
         effects.extend(run.step(probed(4, absent())));
         effects.extend(run.step(Input::Approved));
@@ -2923,6 +3106,306 @@ mod tests {
         assert_eq!(leaves_owed(&effects), ["two"]);
     }
 
+    /// The run that left what a test's run carries in.
+    const LEFT_BY: &str = "20261206-023643-123-apply";
+
+    /// What a run is handed as carried in: each of `items`, by its path,
+    /// as left by [`LEFT_BY`].
+    fn carried(items: &[&str]) -> Vec<Carried> {
+        items
+            .iter()
+            .map(|item| Carried {
+                item: item.parse().expect("the test's path is one"),
+                run: LEFT_BY.parse().expect("a run's name"),
+            })
+            .collect()
+    }
+
+    /// [`item_with_a_handler`], as an apply that asks and that carried in
+    /// the handler of `conf`.
+    fn item_with_a_handler_carried_in() -> (Run, Vec<Effect<Failure>>) {
+        let tree = plain_branch(vec![item("conf", vec![handler_op()], &["/a", "/b"])]);
+        let epochs = vec![vec![(2, file("/a"))], vec![(3, file("/b"))]];
+        Run::start(
+            atoms(tree),
+            epochs,
+            requires(&[(3, 2)]),
+            None,
+            Writes::Asked {
+                carried: carried(&["conf"]),
+            },
+            Redactor::empty(),
+            Machine::Live,
+        )
+    }
+
+    /// The atoms `effects` ask an operation for, each operation's in the
+    /// tree's order.
+    fn operated_for(effects: &[Effect<Failure>]) -> Vec<Vec<String>> {
+        effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::RunOperation { atoms, .. } => {
+                    Some(atoms.iter().map(ToString::to_string).collect())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A handler the run carried in fires though no atom of its item
+    /// changes: in the on-change phase of the item's last epoch, behind
+    /// that epoch's ask, which shows it as owed with the run that left it.
+    /// Its operation runs for the atoms of the item the run covers. The
+    /// run says the item is settled, never that it came to be owed, and
+    /// ends as one that had changes.
+    #[test]
+    fn a_handler_carried_in_fires_in_its_item_s_last_epoch_with_no_change_behind_an_ask_that_shows_it_as_owed()
+     {
+        let (mut run, opening) = item_with_a_handler_carried_in();
+        assert_eq!(
+            told(&opening),
+            ["-> probe, of epoch 0: 2 (ResourceStatesNodeStart file:/a)"],
+        );
+        // The item's last atom is in epoch 1, so epoch 0 has nothing due
+        // and asks nothing.
+        assert_eq!(
+            step(&mut run, probed(2, present())),
+            [
+                "ResourceStatesNodeComplete file:/a: Present",
+                "ResourceChangesNode file:/a: no change",
+                "-> probe, of epoch 1: 3 (ResourceStatesNodeStart file:/b)",
+            ],
+        );
+        let asks = run.step(probed(3, present()));
+        assert_eq!(
+            told(&asks),
+            [
+                "ResourceStatesNodeComplete file:/b: Present",
+                "ResourceChangesNode file:/b: no change",
+                "EpochReady 1: 0 of 1 atoms change, 1 handlers due, 1 owed",
+                "-> ask, of epoch 1",
+            ],
+        );
+        let shown = &asked(&asks).handlers[0];
+        assert_eq!(shown.item.to_string(), "conf");
+        assert_eq!(
+            shown.owed.as_ref().map(ToString::to_string).as_deref(),
+            Some(LEFT_BY)
+        );
+        assert_eq!(
+            shown
+                .atoms
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            ["file:/a", "file:/b"],
+        );
+
+        let approved = run.step(Input::Approved);
+        assert_eq!(
+            told(&approved),
+            [
+                "OperationsApplyEpochAdded 0: epoch 1, OnChange, 1 operations",
+                "OperationApplyStart 0.0",
+                "-> run 0.0",
+            ],
+        );
+        assert_eq!(operated_for(&approved), [["file:/a", "file:/b"]]);
+        assert_eq!(
+            step(&mut run, Input::OperationDone(Ok(()))),
+            [
+                "OperationApplyComplete 0.0",
+                "HandlersSettled conf",
+                "-> end: succeeded, with changes",
+            ],
+        );
+    }
+
+    /// A no at the ask that shows a handler carried in, an ask nobody
+    /// answers and a handler that fails again each end the run with no
+    /// word that the item is settled: it stays owed. A failure's ending
+    /// names the atoms the handler ran for, and no event says of one that
+    /// its apply failed: none of them changed.
+    #[test]
+    fn a_handler_carried_in_stays_owed_where_its_ask_gets_no_yes_or_its_operation_fails() {
+        let at_its_ask = || {
+            let (mut run, _) = item_with_a_handler_carried_in();
+            step(&mut run, probed(2, present()));
+            step(&mut run, probed(3, present()));
+            run
+        };
+        let by = AbortedBy::No;
+        assert_eq!(
+            step(&mut at_its_ask(), Input::Canceled { by }),
+            ["-> end: aborted at epoch 1, at its ask: a front end said no"],
+        );
+        assert_eq!(
+            step(&mut at_its_ask(), Input::Unanswered),
+            ["-> end: needs approval of epoch 1, with 0 differences"],
+        );
+
+        let mut run = at_its_ask();
+        step(&mut run, Input::Approved);
+        assert_eq!(
+            step(&mut run, Input::OperationDone(Err("no such unit"))),
+            [
+                "OperationApplyComplete 0.0: no such unit",
+                "-> end: an operation failed for file:/a, file:/b: no such unit",
+            ],
+        );
+    }
+
+    /// Where an atom of the item changes in this run too, the handler
+    /// fires once, for the atom that changed, and its ask shows it as
+    /// owed. The item was owed already, so the run does not say that it
+    /// came to be.
+    #[test]
+    fn a_handler_carried_in_fires_once_with_what_this_run_s_own_change_fires() {
+        let (mut run, _) = item_with_a_handler_carried_in();
+        run.step(probed(2, present()));
+        let asks = run.step(probed(3, absent()));
+        assert_eq!(
+            told(&asks)[3..],
+            [
+                "EpochReady 1: 1 of 1 atoms change, 1 handlers due, 1 owed",
+                "-> ask, of epoch 1",
+            ],
+        );
+
+        let mut effects = run.step(Input::Approved);
+        effects.extend(run.step(Input::OperationDone(Ok(()))));
+        effects.extend(run.step(Input::OperationDone(Ok(()))));
+        assert_eq!(operated_for(&effects), [["file:/b"], ["file:/b"]]);
+        let said: Vec<String> = told(&effects)
+            .into_iter()
+            .filter(|line| line.starts_with("Handlers") || line.starts_with("-> end"))
+            .collect();
+        assert_eq!(
+            said,
+            ["HandlersSettled conf", "-> end: succeeded, with changes"]
+        );
+    }
+
+    /// An item the plan, read whole, gives no handlers to fire is dropped,
+    /// and the run says so with why, before its first probe: the item is
+    /// gone, has no `on_change` now, or has no atom. Nothing is asked and
+    /// nothing runs for it.
+    #[test]
+    fn what_is_carried_in_for_an_item_the_plan_gives_no_handlers_to_fire_is_dropped_and_said() {
+        let tree = plain_branch(vec![
+            item("plain", vec![], &["/a"]),
+            item("empty", vec![handler_op()], &[]),
+        ]);
+        let epochs = vec![vec![(2, file("/a"))]];
+        let (mut run, opening) = Run::start(
+            atoms(tree),
+            epochs,
+            requires(&[]),
+            None,
+            Writes::Asked {
+                carried: carried(&["gone", "plain", "empty"]),
+            },
+            Redactor::empty(),
+            Machine::Live,
+        );
+
+        assert_eq!(
+            told(&opening),
+            [
+                "HandlersDropped gone (ItemGone), plain (NoOnChange), empty (NoAtom)",
+                "-> probe, of epoch 0: 2 (ResourceStatesNodeStart file:/a)",
+            ],
+        );
+        assert_eq!(
+            step(&mut run, probed(2, present())),
+            [
+                "ResourceStatesNodeComplete file:/a: Present",
+                "ResourceChangesNode file:/a: no change",
+                "-> end: succeeded, with no change",
+            ],
+        );
+    }
+
+    /// A run whose selection covers a part of the item's atoms fires the
+    /// handler it carried in for those alone, in the last epoch that holds
+    /// one of them, and names no atom it leaves out.
+    #[test]
+    fn a_handler_carried_in_runs_for_the_atoms_of_its_item_that_a_selection_covers() {
+        let tree = atoms(plain_branch(vec![item(
+            "conf",
+            vec![handler_op()],
+            &["/a", "/b"],
+        )]));
+        let requires = requires(&[(3, 2)]);
+        let names = ["file:/a".parse().expect("the test's name is one")];
+        let cover = select(&tree, &requires, &names).expect("the name names an atom");
+        let epochs = vec![vec![(2, file("/a"))], vec![(3, file("/b"))]];
+        let run = Run::start(
+            tree,
+            epochs,
+            requires,
+            Some(cover),
+            Writes::Asked {
+                carried: carried(&["conf"]),
+            },
+            Redactor::empty(),
+            Machine::Live,
+        );
+
+        let effects = stepped(run, |atom| probed(atom, present()), There::Yes);
+
+        assert_eq!(operated_for(&effects), [["file:/a"]]);
+        let said: Vec<String> = told(&effects)
+            .into_iter()
+            .filter(|line| line.starts_with("EpochReady") || line.starts_with("Handlers"))
+            .collect();
+        assert_eq!(
+            said,
+            [
+                "EpochReady 0: 0 of 1 atoms change, 1 handlers due, 1 owed",
+                "HandlersSettled conf",
+            ],
+        );
+    }
+
+    /// A run whose selection covers no atom of the item carries its
+    /// handler on: nothing is said of it, nothing is asked and nothing
+    /// runs, so the item stays owed as it was carried in.
+    #[test]
+    fn a_run_whose_selection_covers_no_atom_of_the_item_carries_its_handler_on() {
+        let epochs = vec![
+            vec![(2, file("/a")), (4, file("/b"))],
+            vec![(6, file("/c"))],
+        ];
+        let run = Run::start(
+            handlers_tree(),
+            epochs,
+            requires(&[(6, 2)]),
+            Some(part_of_two_epochs(&["b"])),
+            Writes::Asked {
+                carried: carried(&["a"]),
+            },
+            Redactor::empty(),
+            Machine::Live,
+        );
+
+        let effects = stepped_to_its_end(run, |atom| probed(atom, present()));
+
+        let said: Vec<String> = told(&effects)
+            .into_iter()
+            .filter(|line| !line.starts_with("Resource"))
+            .collect();
+        assert_eq!(
+            said,
+            [
+                "RunCovers: file:/b",
+                "-> probe, of epoch 0: 4 (ResourceStatesNodeStart file:/b)",
+                "-> end: succeeded, with no change",
+            ],
+        );
+    }
+
     /// Two items whose handlers are written alike fire one operation
     /// between them. It counts for each: its end settles both.
     #[test]
@@ -2932,7 +3415,7 @@ mod tests {
             item("two", vec![shell_op("reload nginx")], &["/b"]),
         ]);
         let epochs = vec![vec![(2, file("/a")), (4, file("/b"))]];
-        let (mut run, _) = started(atoms(tree), epochs, requires(&[]), None, Writes::Asked);
+        let (mut run, _) = started(atoms(tree), epochs, requires(&[]), None, asks());
         step(&mut run, probed(2, absent()));
         step(&mut run, probed(4, absent()));
         assert_eq!(
@@ -3061,13 +3544,7 @@ mod tests {
             item("again", vec![shell_op("reload again")], &["/a", "/b"]),
         ]);
         let epochs = vec![vec![(2, file("/a"))], vec![(4, file("/b"))]];
-        let (mut run, _) = started(
-            atoms(tree),
-            epochs,
-            requires(&[(4, 2)]),
-            None,
-            Writes::Asked,
-        );
+        let (mut run, _) = started(atoms(tree), epochs, requires(&[(4, 2)]), None, asks());
 
         assert_eq!(
             step(&mut run, probed(2, absent())),
@@ -4701,7 +5178,7 @@ mod tests {
         let approved = Approved::of(&change_set, &handlers_tree(), Some(&cover()))
             .expect("the change set is of this plan and this selection");
 
-        for writes in [Writes::Asked, held_to(approved), Writes::Off] {
+        for writes in [asks(), held_to(approved), Writes::Off] {
             let said = format!("{writes:?}");
             let (_, opening) = two_epochs_covering(cover(), writes);
             assert_eq!(
@@ -4793,7 +5270,7 @@ mod tests {
         let requires = requires(&[(3, 2)]);
         let names = ["file:/first".parse().expect("a key")];
         let cover = select(&tree, &requires, &names).expect("the key names an atom");
-        let (mut run, _) = started(tree, epochs, requires, Some(cover), Writes::Asked);
+        let (mut run, _) = started(tree, epochs, requires, Some(cover), asks());
 
         let asked = step(&mut run, probed(2, absent()));
         assert_eq!(
@@ -4822,7 +5299,7 @@ mod tests {
             vec![],
             requires(&[]),
             None,
-            Writes::Asked,
+            asks(),
         );
         assert_eq!(told(&opening), ["-> end: succeeded, with no change"]);
     }
@@ -4907,7 +5384,7 @@ mod tests {
              site in test.lusid (its on_change operation {})",
             starts_a_container()
         );
-        for writes in [Writes::Asked, Writes::Off] {
+        for writes in [asks(), Writes::Off] {
             assert_eq!(
                 opened_with_a_container(Machine::Offline, &[], writes),
                 [refused.as_str()]
@@ -4919,7 +5396,7 @@ mod tests {
     /// the `on_change` of an item whose atoms are all left out.
     #[test]
     fn an_offline_run_whose_selection_leaves_out_what_cannot_be_applied_there_runs() {
-        let opened = opened_with_a_container(Machine::Offline, &["conf"], Writes::Asked);
+        let opened = opened_with_a_container(Machine::Offline, &["conf"], asks());
         assert_eq!(opened[0], "RunCovers: file:/a");
         assert!(
             opened.iter().all(|line| !line.starts_with("-> end")),
@@ -4940,14 +5417,14 @@ mod tests {
             starts_a_container()
         );
         assert_eq!(
-            opened_with_a_container(Machine::Offline, &["site"], Writes::Asked),
+            opened_with_a_container(Machine::Offline, &["site"], asks()),
             [refused.as_str()]
         );
     }
 
     #[test]
     fn a_run_on_a_live_machine_asks_nothing_of_what_cannot_be_applied_offline() {
-        let opened = opened_with_a_container(Machine::Live, &[], Writes::Asked);
+        let opened = opened_with_a_container(Machine::Live, &[], asks());
         assert!(
             opened.iter().all(|line| !line.starts_with("-> end")),
             "{opened:?}"
@@ -5067,27 +5544,23 @@ mod tests {
         let own_unit = || unit("syncthing.service", true);
 
         // An item under `sudo: true`: its probe runs under `sudo`.
-        assert!(privileged_with(
-            Machine::Live,
-            file_under_sudo(),
-            Writes::Asked
-        ));
+        assert!(privileged_with(Machine::Live, file_under_sudo(), asks()));
         assert!(privileged_with(
             Machine::Live,
             file_under_sudo(),
             Writes::Off
         ));
         // A type that is changed under `sudo` and probed without it.
-        assert!(privileged_with(Machine::Live, system_unit(), Writes::Asked));
+        assert!(privileged_with(Machine::Live, system_unit(), asks()));
         assert!(!privileged_with(Machine::Live, system_unit(), Writes::Off));
         // Neither.
-        assert!(!privileged_with(Machine::Live, file("/a"), Writes::Asked));
-        assert!(!privileged_with(Machine::Live, own_unit(), Writes::Asked));
+        assert!(!privileged_with(Machine::Live, file("/a"), asks()));
+        assert!(!privileged_with(Machine::Live, own_unit(), asks()));
         // Nothing is wrapped in `sudo` on a machine that is not booted.
         assert!(!privileged_with(
             Machine::Offline,
             file_under_sudo(),
-            Writes::Asked
+            asks()
         ));
         assert!(!privileged_with(
             Machine::Offline,
@@ -5102,7 +5575,7 @@ mod tests {
     fn an_apply_has_a_privileged_step_where_an_on_change_operation_it_can_fire_runs_under_sudo_and_a_preview_of_it_has_none()
      {
         let own_unit = || unit("syncthing.service", true);
-        let (apply, _) = with_a_unit(Machine::Live, own_unit(), Writes::Asked);
+        let (apply, _) = with_a_unit(Machine::Live, own_unit(), asks());
         assert!(apply.has_privileged_step());
         let (preview, _) = with_a_unit(Machine::Live, own_unit(), Writes::Off);
         assert!(!preview.has_privileged_step());
@@ -5116,7 +5589,7 @@ mod tests {
      {
         // The unit is enabled already, so nothing of it changes.
         let nginx = || unit("nginx.service", false);
-        let (mut run, _) = with_a_unit(Machine::Offline, nginx(), Writes::Asked);
+        let (mut run, _) = with_a_unit(Machine::Offline, nginx(), asks());
         step(&mut run, probed(2, present()));
         assert_eq!(
             step(&mut run, probed(4, unit_found(true, None))),
@@ -5132,7 +5605,7 @@ mod tests {
         );
 
         // A unit that is not enabled is enabled, and no more.
-        let (mut run, _) = with_a_unit(Machine::Offline, nginx(), Writes::Asked);
+        let (mut run, _) = with_a_unit(Machine::Offline, nginx(), asks());
         step(&mut run, probed(2, present()));
         let diffed = run.step(probed(4, unit_found(false, None)));
         assert!(told(&diffed).contains(&NOT_STARTED.to_owned()));
@@ -5177,7 +5650,7 @@ mod tests {
     #[test]
     fn offline_a_fired_systemd_operation_runs_no_command_and_is_shown_as_nothing_to_do() {
         let nginx = || unit("nginx.service", false);
-        let (mut run, _) = with_a_unit(Machine::Offline, nginx(), Writes::Asked);
+        let (mut run, _) = with_a_unit(Machine::Offline, nginx(), asks());
         step(&mut run, probed(4, unit_found(true, None)));
         let diffed = run.step(probed(2, absent()));
         let fired = &asked(&diffed).handlers[0];
@@ -5249,7 +5722,7 @@ mod tests {
             epochs,
             requires(&[(3, 2)]),
             None,
-            Writes::Asked,
+            asks(),
             Redactor::empty(),
             Machine::Offline,
         );
@@ -5281,7 +5754,7 @@ mod tests {
                 epochs,
                 requires(&[(3, 2)]),
                 None,
-                Writes::Asked,
+                asks(),
                 Redactor::empty(),
                 machine,
             );
@@ -5307,7 +5780,7 @@ mod tests {
 
     #[test]
     fn a_unit_of_a_user_s_own_instance_is_a_plan_error_offline_that_names_its_item() {
-        for writes in [Writes::Asked, Writes::Off] {
+        for writes in [asks(), Writes::Off] {
             let (_, effects) =
                 with_a_unit(Machine::Offline, unit("syncthing.service", true), writes);
             assert_eq!(
@@ -5321,7 +5794,7 @@ mod tests {
     /// reads: the unit is started, and the handler restarts nginx.
     #[test]
     fn on_a_live_machine_a_unit_is_started_and_a_fired_systemd_operation_runs() {
-        let (mut run, _) = with_a_unit(Machine::Live, unit("nginx.service", false), Writes::Asked);
+        let (mut run, _) = with_a_unit(Machine::Live, unit("nginx.service", false), asks());
         step(&mut run, probed(2, absent()));
         let diffed = run.step(probed(4, unit_found(true, Some(false))));
         assert!(

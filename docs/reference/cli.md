@@ -496,7 +496,7 @@ On a terminal, with neither `--no-tui` nor `--json`, `runs <machine> <run>` draw
 - **A run in flight** has `q leave, the run goes on` in the footer. `q` and Ctrl-C leave it and cancel nothing: lusid says which run it stopped following, and exits `6`.
 - **An ask that stands is answered there**, as on the run's own screen: Enter or `y` is a yes, and Esc is a no, which ends the run as aborted. An ask stands only while a front end that answers is attached, so a run whose last one left at an ask has ended as one that needs approval by the time this screen comes to it.
 - **`x` cancels the run, once it has asked.** The key is offered while the run is in flight. Pressing it sends nothing: the footer asks `Tell this run to stop?`, and the pane above the pages says what a cancel leaves behind. Enter or `y` there sends the cancel `--cancel` sends, and Esc sends none. `q` at that ask leaves and sends none.
-  - What the pane says: what the run has out runs to its end, it starts nothing more, and it ends as aborted. What it changed stays changed. A handler that a change already made would have fired may be left unfired, which no later apply mends.
+  - What the pane says: what the run has out runs to its end, it starts nothing more, and it ends as aborted. What it changed stays changed. A handler that a change already made would have fired may be left owed: an apply under `--yes` or `--step` fires it.
   - While the cancel is on its way the footer reads `sending the cancel`, and once it is written `told to stop, and stops once what it has out has ended`. The key is offered no more: [a second cancel would change nothing](#canceling-a-run). The screen follows the run to its final event.
   - Once the run has taken the cancel, the header reads `stopping: told to stop by a cancel`, until the run ends.
   - A cancel that could not be sent says why in that pane, as for a run that ended meanwhile, and the key is offered again.
@@ -521,7 +521,16 @@ run aborted at epoch 2, before its operation 3.1: it was canceled
 - **So a cancel waits for what is out.** A command that never ends holds the cancel with it. End that command on the machine, which fails its operation and the run, or kill the worker outright, which leaves a record with no final event.
 - **It ends as aborted**, and the command exits `130`. The final event says where the run stood and what stopped it: before an epoch's probes, at its ask, or before one of its operations, which the final event's line names by its place in the stream. Every operation the record says started has its end there too.
 - **What it changed stays changed.** Epochs applied before it stay applied, and so do the operations of the epoch that ran. Applying again carries on from there.
-- **A handler it never fired is named as owed.** Where the run stopped between a change and the `on_change` that change fires, the plain log's last line of the run says so, the TUI has a pane for it, `run_events` names it in its `ended` and the cancel tools in their `owed`, and [the record](#the-record-of-a-run) holds it. No later apply fires that handler.
+- **A handler it never fired is named as owed.** Where the run stopped between a change and the `on_change` that change fires, the plain log's last line of the run says so, the TUI has a pane for it, `run_events` names it in its `ended` and the cancel tools in their `owed`, and [the record](#the-record-of-a-run) holds it.
+- **Applying again fires it**, where the apply runs under `--yes` or `--step`, or is the MCP tool `plan_rehearse`, which applies in the dev VM and so fires what a run there left owed. It holds for every stop between a change and its handler: a cancel, a failed operation, an ask nobody answered and a killed worker.
+  - The apply reads what is owed from the record of the apply before it, on that machine, as the worker's user. The handlers it fires are the ones the plan gives the item now, and they fire where a change would fire them, behind the same approval: `--yes` approves them, and under `--step` the epoch's prompt shows each as `left owed by the run <run>` and asks, though nothing in the epoch changes.
+  - Such a run [exits `0`](#exit-codes) as one that had changes. Its [plain log](#output) has a `[carried in]` line and a `[settled]` line for the handler.
+  - A no at that prompt leaves the handler owed, and so does a handler that fails again.
+  - An item the plan no longer gives an `on_change`, or no longer holds, is dropped, and the log says so. So taking the `on_change` out of the plan forgives what is owed.
+  - A run whose [selection](#selecting-a-part-of-a-plan) leaves the item out, and a run of another plan file, carry it on as it is.
+  - `apply <machine>` on a terminal with none of the three flags, `--change-set <file>` and the MCP tool `change_set_apply` apply a change set. Such an apply fires a handler where one of its own changes does, and carries on what is owed beside that.
+  - What is owed is kept per machine and per user of the worker, and a `--local` run's is this user's. An apply after lusid was upgraded to another version of the stream cannot read the record before it: it says so, with a `[not read]` line, and what that record left owed is forgotten.
+  - [A build](#the-record-of-a-build) fires nothing a build before it left owed.
 - **The run says that it was told, as it is told.** Its record holds one event for it, `RunToldToStop`, written while what the run has out still runs. The plain log has a `[told to stop]` line for it, the TUI's header reads `stopping`, and `run_events` has an entry.
 - **A run that ends first ends as it would have.** A cancel that comes after the run's last operation has started changes nothing, and the command shows that ending and exits by it. The `[told to stop]` line above another ending than aborted is how to read that the cancel came too late.
 - **At an ask** the cancel ends a run whose front end is there and never answers, which nothing else does.
@@ -693,9 +702,9 @@ No operation of an apply to a machine runs that no approval covers. `apply <mach
 | Approval | What it approves | What it needs |
 | --- | --- | --- |
 | [One answer to a preview](#on-a-terminal) | Exactly the change set of a preview the apply runs first and shows whole. A change that preview could not know is asked about on the apply's screen. | The TUI: a terminal, with neither `--no-tui` nor `--json`. None of the three flags below. |
-| `--yes` / `-y` | Every epoch, unseen: whatever each epoch is found to hold when the run reaches it. | Nothing. |
+| `--yes` / `-y` | Every epoch, unseen: whatever each epoch is found to hold when the run reaches it, and each handler [the apply before left owed](#canceling-a-run). | Nothing. |
 | `--change-set <file>` | Exactly the change set a preview gave: each atom's change and each handler as the preview found them, and nothing else. A change the preview could not know is asked about, and the TUI alone answers. | The file. No terminal and no `--yes`. |
-| `--step` | One epoch at a time, with no preview: the changes that epoch's prompt showed, and the handlers they fire. A no ends the run before that epoch's first operation, as aborted. A screen that is left at the prompt ends it there too, as one that needs approval. | The TUI. |
+| `--step` | One epoch at a time, with no preview: the changes that epoch's prompt showed, the handlers they fire, and each handler it showed as [left owed](#canceling-a-run). A no ends the run before that epoch's first operation, as aborted. A screen that is left at the prompt ends it there too, as one that needs approval. | The TUI. |
 
 - An apply with no terminal and neither `--yes` nor `--change-set` is refused before any worker starts, and exits `1`: nothing can show a preview or a prompt.
 - A build [inside a root](#--root-dir) is the one apply that runs an operation no approval covers: held to a change set, it applies a change its preview could not know, and says so.
@@ -1174,7 +1183,7 @@ It sets `readOnlyHint` to `false` and leaves `destructiveHint` unset, as `plan_t
   - `message` is a failed run's message, with where the error is before it: a plan error's file, line and column, or the key of the atom whose probe failed.
   - `ask` says which ask nobody answered, in a run that needs approval: `epoch`, an epoch's own, `unknown`, [a change the preview could not know](#a-change-the-preview-could-not-know), or `sudo-password`, the ask for [the password `sudo` wants](#a-step-that-needs-root), which comes before the first epoch, so `epoch` is then `1`.
   - `differences` holds what a run held to a change set found other than was approved, for a run that is [not as approved](#--change-set-file) and for an `unknown` ask. Each has its `atom`, by its key, its `difference`, as the stream names it, `Change`, `NoChange`, `OtherChange`, `WasUnknown` or `Handlers`, and `predicted`, whether the approved answer was a prediction, which is `null` where the difference has no such mark. A `Handlers` difference has the `item` whose `on_change` the atom fires where no approval covers it: the change set does not hold it for that atom as it would fire, and no yes to an ask covered the atom's change.
-  - `owed` names each item whose `on_change` handlers the run leaves owed, by its path, in the order they came to be owed: each item a `HandlersOwed` entry names, less each a later `HandlersSettled` entry names. It is of the whole record, whatever the cursor. The plain log's [`[left owed]` line](#output) names the same. A record with no final event has no `ended`: what a run that did not end leaves owed is read from those two entries, from the record's start.
+  - `owed` names each item of the run's plan file whose `on_change` handlers the run leaves owed, by its path, in the order they came to be owed: each item a `HandlersCarriedIn` or a `HandlersOwed` entry names, less each a later `HandlersSettled` or `HandlersDropped` entry names. It is of the whole record, whatever the cursor. The plain log's [`[left owed]` line](#output) names the same. A record with no final event has no `ended`: what a run that did not end leaves owed is read from those four entries, from the record's start.
   - `told_to_stop` says what told the run to stop, `cancel` or `signal`, where its record says that something did. It is of the whole record, whatever the cursor. Beside a `how` other than `aborted`, the word came too late: the run had nothing more to start, or it failed first.
   - A key is `null`, or an empty list, where it does not apply.
 - **The run has no more events** once `ended` is set and `cut` is `null`. A call from that result's `next` returns no event, and the same `ended`.
@@ -1194,6 +1203,8 @@ It sets `readOnlyHint` to `false` and leaves `destructiveHint` unset, as `plan_t
   | `OperationsNode` | The `atom`, and how many operations its change takes, `operations_total`. |
   | `OperationsLeftOffline` | The resource `epoch`, and the `on_change` `operations` it starts none of, since the machine is not booted, a line for each. |
   | `HandlersOwed`, `HandlersSettled` | The `items`, each by its path: for the first, those whose `on_change` handlers came to be owed, and for the second, those settled. |
+  | `HandlersCarriedIn` | What an apply carried in from the apply before it: the `items` of its own plan file that were left owed, each with its `item` and the `run` that left it, those `of_other_plans`, each with its `plan` too, and `not_read`, the `run` whose record could not be read for them with `why`, or `null`. |
+  | `HandlersDropped` | The `items` a run carried in and drops, each with its `item` and `why`: `ItemGone`, `NoOnChange` or `NoAtom`. |
   | `RunToldToStop` | What told the run to stop, under `by`: `cancel` or `signal`. It comes as the run is told, while what it has out still runs. |
   | `OperationsApplyEpochAdded` | The resource `epoch` (counted from `1`, as the plain log's `[epoch]` line gives it), the `phase`, `change` or `on-change`, and the `operations` it runs, a line for each: its name, then the operation as lusid shows it to a person. |
   | `OperationApplyStart`, `OperationApplyComplete` | The `operation`, and for the second its `error`, `null` where it succeeded. |
@@ -1450,7 +1461,7 @@ Each takes `machine` and `run`, and no `dev`. No argument picks a way in, and an
 
 - **Nothing is cut in the middle.** The probes or the operation the run has out run to their own end. The run starts nothing more, and ends as `aborted`.
 - **The tool cannot end what is out.** The run may go on after the tool returns, for as long as its operation does. A command that never ends holds the run, and a second cancel changes nothing.
-- **What the run changed stays changed.** A cancel that comes while a change is out lets the change end, and starts no handler that the change fires. No later apply fires that handler. Once the run has ended, [`run_events`](#tools) names that handler's item in its `ended`, under `owed`, and so does this tool's `owed`.
+- **What the run changed stays changed.** A cancel that comes while a change is out lets the change end, and starts no handler that the change fires. That handler is left owed, and an apply under `--yes` or `--step` fires it, as `plan_rehearse` does in the dev VM: [Canceling a run](#canceling-a-run) has the rest. Once the run has ended, [`run_events`](#tools) names that handler's item in its `ended`, under `owed`, and so does this tool's `owed`.
 - **A run that ends first ends as it would have**, as `succeeded` among it.
 - A cancel sent twice is one cancel, so a call made again does no harm.
 
@@ -1483,7 +1494,7 @@ What reaching the run stages is lusid's worker, and nothing else: no plan and no
 lusid: cancel the run 20261206-023643-123-apply of machine "web"?
 It is reached over SSH, at root@web-a.lan:22.
 A yes tells the run to stop. It cuts nothing in the middle: what the run has out runs to its own end, the run starts nothing more, and it ends as aborted.
-What the run has changed stays changed, and a handler that its last change fires may be left unfired.
+What the run has changed stays changed, and a handler that its last change fires may be left owed: an apply under `--yes` or `--step` fires it.
 ```
 
 - Its one field is a box, `cancel`, which comes unticked. Only a form accepted with `cancel` set to `true` is a yes.
@@ -1569,8 +1580,34 @@ run aborted at epoch 1, before its operation 1.1: it was canceled
 ```
 
 - `[owed]` comes once the run is to make a change that fires the item's handlers, ahead of that change's first operation, and `[settled]` once every operation that ran for the item has ended well.
-- `[left owed]` is the log's last line of a run that ended with a handler still owed: the run was canceled, failed or needed approval between the change and the handler, or the handler's own operation failed. It comes after the final event's line. For a run with no final event, as one whose worker was killed, it comes after the line that says so.
-- No later apply fires a handler that a run left owed.
+- `[left owed]` is the log's last line of a run that ended with a handler still owed: the run was canceled, failed or needed approval between the change and the handler, or the handler's own operation failed. A run that succeeded has the line too where it carried a handler in and did not fire it: its selection left the item out, or it applied a change set. It comes after the final event's line. For a run with no final event, as one whose worker was killed, it comes after the line that says so.
+- An apply under `--yes` or `--step` fires a handler that the apply before it left owed: [Canceling a run](#canceling-a-run) says which applies do, and what becomes of each handler.
+
+An apply says what it carried in from the apply before it, before it reads its plan. Here it fires one handler, and carries one of another plan file on:
+
+```
+[carried in] the on_change of web/conf (left owed by the run 20261206-023643-123-apply), db (left owed by the run 20261205-101500-000-apply) of the plan file plans/db.lusid
+[epoch 1 ready] 2 atom(s), 0 changed, 1 handler(s) pending, owed: the on_change of web/conf (left owed by the run 20261206-023643-123-apply)
+[settled] the on_change of web/conf
+```
+
+An apply of a plan whose item has lost its `on_change` drops what it carried in for it, once the plan is read:
+
+```
+[carried in] the on_change of web/conf (left owed by the run 20261206-023643-123-apply)
+[dropped] the on_change of web/conf (the item has no on_change now): owed no longer
+```
+
+An apply that cannot read the record before it carries nothing in, and says so in the `[carried in]` line's place:
+
+```
+[not read] the record of the run 20261206-023643-123-apply, for what it left owed: it is of stream version 41, and this worker reads version 42. Nothing is carried in from it, and what it left owed is forgotten
+```
+
+- `[carried in]` names each item whose handlers are owed, with the run that left it, and the plan file of one that another plan file's run left. An apply that carried nothing in has no such line.
+- `[dropped]` names each item the plan gives no handlers to fire now, with why.
+- An epoch's `[epoch N ready]` line names each handler it shows that is owed.
+- `[not read]` names the record the apply could not read, and says that what it left owed is forgotten.
 - A worker killed between a handler's end and its `[settled]` line leaves a handler named as owed that ran.
 
 An operation's output is a line for each chunk, `[op 0.1]` for its stdout and `[op 0.1 err]` for its stderr. The stream holds [a bounded part of an output](#the-record-of-a-run), and of one that printed more the log says where it stops and how much was left out before its end, as the TUI does in the operation's pane:

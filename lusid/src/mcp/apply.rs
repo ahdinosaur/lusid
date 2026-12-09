@@ -438,6 +438,7 @@ mod tests {
                 atoms: vec![AtomKey::new("file", "/srv/b")],
                 operations: vec![reload],
                 left_offline: vec![],
+                owed: None,
             }],
         );
 

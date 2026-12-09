@@ -39,7 +39,7 @@ The examples below show the `event` alone.
 The first line of every stream is the version:
 
 ```json
-{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":41}}}
+{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":42}}}
 ```
 
 `version` is [`STREAM_VERSION`](src/lib.rs), a whole number. It goes up by
@@ -58,7 +58,7 @@ its version and not misread: version 38 has no `OperationApplyOutputWithheld`,
 which said that the stream held nothing of what an operation printed, and no
 `ResourcePrepare`. A line back to the producer that a producer of the
 version before would misread raises it too, though no event changes: version
-39 has the beat, which a producer of 38 reads as a no. Version 40 has the password's ask, `SudoAsks`, with the line that answers it and the two words an ending holds for it, `SudoAsk` and `Sudo`: a reader of 39 refuses the event, and a producer of 39 reads a password's line as a no. Version 41 has that ask sent again after a wrong password, with `after_wrong_password` in each `SudoAsks`: a reader of 40 holds that a run asks once, and would show the second ask as the first. The version is the one
+39 has the beat, which a producer of 38 reads as a no. Version 40 has the password's ask, `SudoAsks`, with the line that answers it and the two words an ending holds for it, `SudoAsk` and `Sudo`: a reader of 39 refuses the event, and a producer of 39 reads a password's line as a no. Version 41 has that ask sent again after a wrong password, with `after_wrong_password` in each `SudoAsks`: a reader of 40 holds that a run asks once, and would show the second ask as the first. Version 42 has what an apply carries in, `HandlersCarriedIn` and `HandlersDropped`: a reader of 41 refuses both, and would not count what a run carried in as owed. The version is the one
 word the two ends exchange before a front end writes anything, so a front end
 that refuses a stream by it writes no line its producer cannot read. The
 stream may still
@@ -111,7 +111,7 @@ record's first line, the version, and then the line whose `seq` is the
 point and every line after it:
 
 ```json
-{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":41}}}
+{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":42}}}
 {"seq":7,"at":"2026-12-06T02:36:43.151Z","event":{"ResourceStatesNodeStart":{"atom":"apt:curl"}}}
 {"seq":8,"at":"2026-12-06T02:36:43.160Z","event":{"ResourceStatesNodeComplete":{"atom":"apt:curl","state":"..."}}}
 ```
@@ -138,7 +138,7 @@ A consumer that takes a record a piece at a time reads a part of it, with `Strea
 
 - The lines of a part carry rising numbers, with lines missing between them. The reader holds them to that, and refuses a line it has passed as `OutOfSequence`. It cannot say that it has every line: the consumer tells the window from the rest, by the numbers.
 - The version is line 0 of a part too, and is checked the same way.
-- `says_how_a_run_ended` says, of one line, whether its event is one that how a run ended is folded from: the two `fold_owed` reads, `RunToldToStop` and `RunEnded`. It reads the line for its event's name alone. An event that says more of a run's end gets its name there.
+- `says_how_a_run_ended` says, of one line, whether its event is one that how a run ended is folded from: the four `fold_owed` reads, `RunToldToStop` and `RunEnded`. It reads the line for its event's name alone. An event that says more of a run's end gets its name there.
 
 ## The listing of runs
 
@@ -228,6 +228,8 @@ Outline:
    `Environment`. A run whose record was begun sends it, whatever became
    of stdout on the first line, so its record holds it, unless the
    record's own first write failed.
+
+   `HandlersCarriedIn { items, of_other_plans, not_read }` - what an apply on a machine that is booted carries in from the apply before it, before anything of the plan is read: see [What an apply carries in](#what-an-apply-carries-in). No other run sends it. Once the plan is read, and after `RunCovers` where the run sends one, such a run sends `HandlersDropped { items }` where it drops any of them, before its first probe.
 1. `ResourceParams { resource_params: PlanTree<ResourceParams> }` - the plan
    tree with typed params filled in.
 
@@ -360,7 +362,11 @@ Outline:
       each changed atom, up to a bound, each with the atom's key under
       `atom`. Its `handlers` hold each handler due in the epoch, as the
       change set holds one: the item's path under `item`, the keys of the
-      atoms that fire it under `atoms`, and its `operations`.
+      atoms that fire it under `atoms`, and its `operations`. A handler
+      the run carried in holds under `owed` the run that left it owed, and
+      under `atoms` the atoms it runs for: see
+      [What an apply carries in](#what-an-apply-carries-in). An epoch with
+      no change and such a handler due asks.
 
       The event is an ask, and the producer runs no op of the epoch until it is answered. Its `token` is the ask's own name, an `AskToken`: a string the producer makes up at random as it asks, which nothing held before and no other ask holds. A front end that is attached as one that answers writes one line of `AskAnswer` JSON, which holds that token as the event gave it, and no epoch: `{"token":"9f86d081884c7d659a2feaa0c55ad015","action":"apply"}`, or `"abort"`. So an answer is written only by what has read the ask. A yes approves what the event showed. A no, or a line that is no answer, ends the run as `Aborted`. A line that holds no token is no answer, and nor is one with a key more than `token` and `action`. An answer that holds another token is dropped, and so is one the producer reads while no ask stands: an ask stands from just before this event is written. A front end that shows the ask says that it is still there with a beat, one line of `Beat` JSON that holds the ask's token: `{"token":"9f86d081884c7d659a2feaa0c55ad015","action":"here"}`, written as it shows the ask and every `BEAT_INTERVAL`, 15 seconds, after, until it answers or the stream ends. A beat approves nothing, and one that holds another token or is read while no ask stands is dropped. Where no such front end is attached once the event is written, or each that was leaves with no answer, or no line has named the ask for `QUIET_LIMIT`, ten minutes, the run ends as `NeedsApproval` (5). Under `--yes` the event is still written, and the producer answers it itself. [`lusid-apply`](../lusid-apply/README.md#who-answers-an-ask) says who is attached, and what an answer travels on.
 
@@ -404,7 +410,8 @@ Outline:
 
    f. **On-change phase**: same shape with `phase: OnChange`, carrying the
       `on_change` handlers for any plan-item branch whose latest atom landed
-      in this epoch and which had at least one atom change.
+      in this epoch and which had at least one atom change, or whose
+      handlers the run carried in.
 
       On a machine that is not booted, a handler that acts on what is running is nothing to do, as a unit's restart. The run starts none of those, and holds none in an `OperationsApplyEpochAdded`. It says which it left, once for an epoch that has one, as the phase begins: `OperationsLeftOffline { resource_epoch, operations }`, each operation once, in the order the handlers fire.
 
@@ -470,7 +477,7 @@ Outline:
    | `Secrets` | The secrets could not be loaded or decrypted. |
    | `HostPath` | A host-path source is missing or of the wrong type. `file` and `span` beside `kind` say where the plan writes the source, see below. |
    | `Probe` | An atom's state could not be probed. `atom` beside `kind` holds the key of that atom, as in `{"kind":"Probe","atom":"command:web/migrate","message":"..."}`. It was sent `ResourceStatesNodeStart`, and no event after. |
-   | `Operation` | An operation failed. `atoms` beside `kind` holds the keys of the atoms it ran for, in the tree's order, the ones sent `ResourceApplyFailed`. |
+   | `Operation` | An operation failed. `atoms` beside `kind` holds the keys of the atoms it ran for, in the tree's order: the ones sent `ResourceApplyFailed`, and each atom that a handler the run carried in ran for with no change of its own. |
    | `ChangeSet` | The change set the run was to apply cannot be applied: its file cannot be read, it does not read as a change set whose digest is its content's, or it is of another plan. Nothing was probed. The message says which. |
    | `NotAsApproved` | What the run found at an epoch is not what its change set approved, so it stopped before that epoch's first op. The kind names no cause, since the worker cannot always tell one: see below. `resource_epoch` beside `kind` holds the epoch, zero-based, and `differences` each atom that is not as approved, with how it differs, as in `{"kind":"NotAsApproved","resource_epoch":1,"differences":[{"atom":"file:/etc/motd","difference":{"OtherChange":{"predicted":true}}}],"message":"..."}`. Epochs before it stay applied. |
    | `Selection` | A name of the run's selection names no atom of the plan. `names` beside `kind` holds each such name as it is written, a key or a path, the keys before the paths, as in `{"kind":"Selection","names":["web/ngnix"],"message":"..."}`. Nothing was probed. |
@@ -688,10 +695,32 @@ A handler is the `on_change` of a plan item. It is **owed** from the start of th
   - An operation counts for each item that has a handler written alike it. Two items' handlers that are alike are one operation where their kind merges, as commands and `systemd` operations do, and its end may settle several items.
   - No kind of operation an `on_change` takes is merged into one that is written another way. Were one to be, the worker could not tell which operation a handler went into, so each operation of that kind in its epoch of operations would count for the handler's item.
   - A handler whose operation failed is never settled, and neither is one the run stopped before.
-- **What a run leaves owed** is each item a `HandlersOwed` named, less each a `HandlersSettled` named. `AppView::owed` holds it, in the order the items came to be owed, folded by `fold_owed`, which a reader that keeps no view folds through too. It needs no final event, so it holds for the stream of a killed worker.
+- **What a run leaves owed** is each item of its plan file that it carried in or that a `HandlersOwed` named, less each a `HandlersSettled` or a `HandlersDropped` named. `AppView::owed` holds it, in the order the items came to be owed, folded by `fold_owed`, which a reader that keeps no view folds through too. It needs no final event, so it holds for the stream of a killed worker.
   - A handler fires at least once, and a reader may find one owed that ran: a worker killed between a handler's end and its `HandlersSettled` leaves it so.
 - **On a machine that is not booted**, an item whose every `on_change` operation is nothing to do there is never named: the run starts none of them (`OperationsLeftOffline`). An item with any other operation, as a command, is owed as on any machine.
 - A preview sends neither event: it makes no change.
+
+## What an apply carries in
+
+An apply begins by reading what the apply before it left owed, and says so on its own stream, ahead of anything it reads of the plan:
+
+```json
+{"HandlersCarriedIn":{"items":[{"item":"web/conf","run":"20261206-023643-123-apply"}],"of_other_plans":[{"plan":"plans/db.lusid","item":"db","run":"20261205-101500-000-apply"}],"not_read":null}}
+{"HandlersDropped":{"items":[{"item":"web/conf","why":"NoOnChange"}]}}
+```
+
+- **`HandlersCarriedIn`** is sent once, by an apply on a machine that is booted. A preview, a parse and an apply told its machine is not booted read no record and send none.
+  - `items` are the items of the run's own plan file whose handlers are owed, each with the `run` that left it: the run whose change came to fire them, however many applies have carried the item since.
+  - `of_other_plans` are those of every other plan file, each with its `plan`. The run carries them on as they are, and nothing of them is in `AppView::owed`.
+  - What a run carried in is owed from this line on. So the record of an apply that stops anywhere after it holds everything owed on its machine, by its worker's user, and the next apply reads that one record.
+  - `not_read` names a record the apply could not read, by its `run`, with `why`: one of another stream version, one with a line that is no event or that names no run, or one whose file could not be read. Nothing is carried in from it, and what it left owed is forgotten. The run goes on.
+- **`HandlersDropped`** names each item the run carried in whose handlers it drops, with `why`: the plan, read whole, gives the item's path no handlers to fire. `ItemGone`: the plan holds no item of that path. `NoOnChange`: the item has no `on_change` now. `NoAtom`: it has an `on_change` and no atom. It is sent once the plan is read, before the first probe. A dropped item is owed no longer.
+- **A handler carried in fires as the plan has it now.** No operation is read out of a record. The handlers of an item the run carried in are due in the on-change phase of the last epoch that holds an atom of the item the run covers, once, with what this run's own changes fire. That epoch's `EpochReady` shows them, each with the run that left it under `owed`. Where no atom of the item changed in this run, `atoms` are the atoms of the item the run covers, and the operations run for those.
+  - Once they have ended well the item is named by a `HandlersSettled`, as any is. A run never sends `HandlersOwed` for an item it has due as carried in.
+  - Where such an operation fails, the final event names its atoms, and no `ResourceApplyFailed` is sent for an atom that did not change.
+  - A run whose selection covers no atom of the item carries it on, with nothing said: it stays owed.
+- **A run held to a change set fires none of them, and drops none.** Each is carried on. Where one of its own approved changes fires the item's handlers, they run as approved: the run sends `HandlersOwed` for the item, though it was owed already, and `HandlersSettled` once they have ended well.
+- **A run that fired a handler it carried in had changes**: its final event holds `had_changes: true`, though no atom changed.
 
 ## AppView
 

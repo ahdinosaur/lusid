@@ -1946,3 +1946,68 @@ fn the_plain_log_of_a_live_run_names_a_handler_that_failed_as_left_owed_and_one_
     assert!(said("[settled] the on_change of conf"), "{fired}");
     assert!(!fired.stderr.contains("[left owed]"), "{fired}");
 }
+
+/// The plain log of an apply under `--yes` after one that left a handler
+/// owed: it says what it carried in, with the run that left it, and
+/// fires it. Where the handler fails again the log still reads to its
+/// end, and names the handler as left owed. An apply that cannot read the
+/// record before it says so on a line of its own, and fires nothing.
+#[test]
+fn the_plain_log_of_an_apply_names_what_it_carried_in_and_fires_it_and_names_a_record_it_could_not_read()
+ {
+    let project = ScratchProject::new();
+    project.write_plan(&directory_with_a_handler_plan(&project.target(), "false"));
+    let first = project.lusid(&["apply", MACHINE, "--yes"]);
+    assert_eq!(first.code, Some(1), "{first}");
+    let (left_by, _) = project.records().remove(0);
+    let carried_in = format!("[carried in] the on_change of conf (left owed by the run {left_by})");
+
+    // The handler fails again: no atom changes, and the log reads on.
+    let again = project.lusid(&["apply", MACHINE, "--yes"]);
+    assert_eq!(again.code, Some(1), "{again}");
+    let said = |run: &Run, line: &str| run.stderr.lines().any(|said| said == line);
+    assert!(said(&again, &carried_in), "{again}");
+    assert!(
+        final_line(&again).starts_with("run failed (operation): "),
+        "{again}"
+    );
+    assert!(said(&again, LEFT_OWED), "{again}");
+
+    // The plan's handler of today is the one that fires.
+    let marker = project.target().join("reloaded");
+    let reloads = format!("touch {}", marker.display());
+    project.write_plan(&directory_with_a_handler_plan(&project.target(), &reloads));
+    let fired = project.lusid(&["apply", MACHINE, "--yes"]);
+    assert_eq!(fired.code, Some(0), "{fired}");
+    assert!(said(&fired, &carried_in), "{fired}");
+    assert!(said(&fired, "[settled] the on_change of conf"), "{fired}");
+    assert!(!fired.stderr.contains("[left owed]"), "{fired}");
+    assert!(marker.exists(), "{fired}");
+
+    // A record of another stream version is named, and nothing fires.
+    let project = ScratchProject::new();
+    project.write_plan(&directory_with_a_handler_plan(&project.target(), "false"));
+    let first = project.lusid(&["apply", MACHINE, "--yes"]);
+    assert_eq!(first.code, Some(1), "{first}");
+    let (left_by, record) = project.records().remove(0);
+    let version = lusid_apply_stdio::STREAM_VERSION;
+    let this = format!(r#""StreamVersion":{{"version":{version}}}"#);
+    let before = format!(r#""StreamVersion":{{"version":{}}}"#, version - 1);
+    assert!(record.contains(&this), "{record}");
+    std::fs::write(
+        project.only_record_file(),
+        record.replacen(&this, &before, 1),
+    )
+    .expect("write the record");
+    let unread = project.lusid(&["apply", MACHINE, "--yes"]);
+    assert_eq!(unread.code, Some(0), "{unread}");
+    let not_read = format!(
+        "[not read] the record of the run {left_by}, for what it left owed: it is of stream \
+         version {}, and this worker reads version {version}. Nothing is carried in \
+         from it, and what it left owed is forgotten",
+        version - 1
+    );
+    assert!(said(&unread, &not_read), "{unread}");
+    assert!(!unread.stderr.contains("[carried in]"), "{unread}");
+    assert!(!unread.stderr.contains("[op]"), "{unread}");
+}
