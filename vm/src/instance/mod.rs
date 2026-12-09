@@ -12,7 +12,7 @@ use lusid_ctx::Context as BaseContext;
 use lusid_fs::{self as fs, FsError};
 use lusid_machine::{LoginPassword, Machine};
 use lusid_ssh::{SshKeypair, SshKeypairError};
-use lusid_system::{Arch, CpuCount, DiskSize, Linux, MemorySize, Os, User};
+use lusid_system::{Arch, CpuCount, DiskSize, Linux, MemorySize, User};
 use nix::{
     sys::signal::{Signal, kill},
     unistd::Pid,
@@ -163,15 +163,6 @@ pub enum VmError {
     #[error("{0}")]
     OtherShare(#[from] Box<OtherShare>),
 
-    /// A directory is asked for a guest lusid mounts none in yet. No VM
-    /// was made or started.
-    #[error(
-        "the VM `{id}` would mount this machine's {}, and lusid mounts a directory in a \
-         Debian guest alone so far, not in one of {os}: no VM was made or started",
-        share.display()
-    )]
-    NoShareIn { id: String, share: PathBuf, os: Os },
-
     /// The VM runs and the daemon that serves its share does not, so a
     /// read of the share in the guest would never return.
     #[error(
@@ -191,15 +182,6 @@ pub enum VmError {
     /// not mount the share.
     #[error(transparent)]
     Share(#[from] ShareError),
-}
-
-/// Whether lusid mounts a share in a guest of `os`.
-///
-/// Note(cc): Debian alone, where the mount was booted and read. The
-/// trigger to add another: its image booted with a share, for its login's
-/// uid and a kernel that has virtiofs.
-fn mounts_a_share(os: &Os) -> bool {
-    matches!(os, Os::Linux(Linux::Debian { .. }))
 }
 
 /// The refusal of a VM whose share is not the one asked for now. What a
@@ -504,16 +486,6 @@ impl Vm {
             share,
         } = options;
         debug_assert!(share.is_none_or(Path::is_absolute));
-
-        if let Some(share) = share
-            && !mounts_a_share(&machine.os)
-        {
-            return Err(VmError::NoShareIn {
-                id: instance_id.to_owned(),
-                share: share.to_path_buf(),
-                os: machine.os.clone(),
-            });
-        }
 
         let paths = Paths::new(ctx.paths().clone());
         let _lock = StartLock::take(&paths.instance_lock(instance_id)).await?;
@@ -1663,10 +1635,10 @@ os = {{ type = "linux", linux = "debian", debian = 13 }}
         assert!(order(scratch.path()).is_empty(), "something was started");
     }
 
-    /// An Arch guest is given no share yet. One that is asked none, as for
-    /// an entry with a `remote`, is started as before.
+    /// An Arch guest is given a share as a Debian one is: the daemon first,
+    /// with the share, then QEMU.
     #[tokio::test]
-    async fn a_vm_of_an_arch_machine_that_is_given_a_share_is_refused_by_name_before_a_vm_is_made_and_one_given_none_is_started()
+    async fn a_vm_of_an_arch_machine_that_is_given_a_share_is_started_with_its_daemon_and_the_share()
      {
         let arch: Machine = toml::from_str(
             r#"
@@ -1680,32 +1652,27 @@ os = { type = "linux", linux = "arch" }
         let mut ctx = context_in(scratch.path());
         let places = path_whose_qemu_is(scratch.path(), &qemu_that_says_it_started(scratch.path()));
         with_a_virtiofsd(scratch.path(), &places);
-
-        let error = boot_with(&arch, Some(SHARE), &mut ctx, &places)
-            .await
-            .expect_err("an Arch guest mounts no share yet");
-
-        assert_eq!(
-            error.to_string(),
-            "the VM `machine` would mount this machine's /home/mikey/repos/desk, and lusid \
-             mounts a directory in a Debian guest alone so far, not in one of linux-arch: no VM \
-             was made or started"
-        );
-        assert!(!instance_dir(&ctx).exists(), "a part of the VM was made");
-        assert!(order(scratch.path()).is_empty(), "something was started");
-
         let dir = instance_dir(&ctx);
         std::fs::create_dir_all(&dir).expect("the instance directory");
         let mut vm = vm_in(&dir);
         vm.linux = Linux::Arch;
         vm.user = "arch".to_owned();
+        vm.share = Some(PathBuf::from(SHARE));
         vm.ssh_port = crate::utils::get_free_tcp_port().expect("a free port");
         vm.save().await.expect("save the state");
-        let error = boot_of(&arch, &mut ctx, &places)
+
+        let error = boot_with(&arch, Some(SHARE), &mut ctx, &places)
             .await
             .expect_err("QEMU is gone");
+
         assert!(matches!(&error, VmError::QemuEnded { .. }), "{error:?}");
-        assert_eq!(order(scratch.path()), ["qemu"]);
+        let order = order(scratch.path());
+        assert_eq!(order.len(), 2, "{order:?}");
+        assert!(
+            order[0].starts_with(&format!("virtiofsd --shared-dir {SHARE} --socket-path ")),
+            "{order:?}"
+        );
+        assert_eq!(order[1], "qemu");
     }
 
     /// Each kept VM is down, and the QEMU that stands in would leave a

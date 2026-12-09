@@ -8,7 +8,7 @@ Each example is a self-contained directory with its own `lusid.toml`, one or mor
 
 - **Rust toolchain** (stable) to build lusid.
 - **[just](https://github.com/casey/just)** to run the top-level `justfile` recipes. Recipes wrap `cargo run`; you can run those commands directly if you prefer.
-- **QEMU, mkisofs and virtiofsd** for the `--dev` flow (local VMs). Each example's machine has no `remote`, so its dev VM mounts the example's directory, which `virtiofsd` serves. lusid mounts it in a Debian guest alone so far: `--dev` of `arch-desktop` is refused by name until it mounts one in an Arch guest too.
+- **QEMU, mkisofs and virtiofsd** for the `--dev` flow (local VMs). Each example's machine has no `remote`, so its dev VM mounts the example's directory, which `virtiofsd` serves.
   - Debian: `sudo apt install qemu-system-x86 qemu-utils genisoimage ovmf virtiofsd`
   - Arch: `sudo pacman -S qemu-full cdrtools virtiofsd`
 

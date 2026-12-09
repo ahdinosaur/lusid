@@ -63,7 +63,7 @@ A VM's share is one directory of this machine that the guest mounts at the path 
 - **The daemon is started before QEMU**, at each start of the VM, as the user who starts it. A start waits until the daemon listens, and a daemon that ends first fails the start with what it wrote. It leads a process group of its own and outlives `lusid`, as QEMU does.
 - **Its command line** is `daemon_args`, a pure function: `--shared-dir`, `--socket-path`, `--readonly`, `--cache never`, `--translate-uid map:1000:<uid>:1` and `--translate-gid map:1000:<gid>:1`, the uid and gid being those of the user who starts the VM.
   - `--readonly` refuses every write on this machine's side, so a root in the guest that mounts the share again as writable writes nothing.
-  - The translation shows this user's files as those of the guest's uid and gid 1000. In Debian 13's image the image's own login is 1000 and 1000, and so is a login the seed names with a primary group the image lacks. A login whose primary group the image holds already, as `users`, has the uid 1000 and that group's gid: it owns the files and reads their group as the number 1000. A file of another group of this machine is the guest's `nogroup`'s.
+  - The translation shows this user's files as those of the guest's uid and gid 1000. In Debian 13's image and in Arch's the image's own login is 1000 and 1000, and so is a login the seed names with a primary group the image lacks. A login whose primary group the image holds already, as `users`, has the uid 1000 and that group's gid: it owns the files and reads their group as the number 1000. A file of another group of this machine is the guest's gid 65534's, which Debian names `nogroup` and Arch `nobody`.
   - Under the default `--cache auto` the guest read a file that was renamed over, which is how an editor saves, as it was before, for up to two seconds, and a file written in place at once. Under `never` it reads both at once. `virtiofsd --help` says a shared file is mapped under `never` only with `--allow-mmap`, which is not given: what a program in the guest that maps a file of the share meets was not seen.
 - **The daemon ends with its QEMU.** It serves one connection and ends when that closes: a QEMU that is killed, as by the `kill` a refusal names, and a guest that powers off, take it along. [`Vm::stop`] and [`Vm::remove`] end one that is still there, each process of its group.
 - **Whether it runs** is read from the process `share/fs.pid` names: it is the daemon where its command line, in `/proc`, holds the instance's socket. A start of a VM ends a daemon that is still there, removes what it left and starts one anew.
@@ -75,11 +75,11 @@ A VM's share is one directory of this machine that the guest mounts at the path 
   - Root's part runs under `sudo -n`, or under `sudo -S` with the login's password on its stdin where the login has one.
   - A guest that does not mount the share fails the run (`ShareError::NotMounted`), with what the mount wrote.
 - **The share is fixed when the VM is made**, and kept in `state.json`. [`Vm::run`] refuses a VM kept with another share than the one it is handed, with none where one is asked, or with one where none is (`OtherShare`), as it refuses another login and with the same way out. A `state.json` with no share is a VM that mounts nothing.
-- **A Debian guest alone so far.** A share for a guest of another system is refused before a VM is made (`VmError::NoShareIn`).
+- **A guest of each image mounts it**, Debian's and Arch's: each was booted with a share, and its kernel has virtiofs built in, so the guest loads no module. An image added to `images.toml` is booted with a share first, for its login's uid and its kernel.
 - **No `virtiofsd` is refused by name**, before a setup, with the package and each place that was looked in ("Dependencies"). Only a VM with a share looks for it.
 - **The guest reads the whole directory**, as the user who started the VM reads it. What must not enter a guest must not lie in the share: the caller sees to that.
 
-Seen with Debian's `virtiofsd` 1.13.2-1+deb13u1 and `qemu-system-x86` 1:10.0.13+ds-0+deb13u1 on Linux 6.12, and a Debian 13 guest on Linux 6.12.
+Seen with Debian's `virtiofsd` 1.13.2-1+deb13u1 and `qemu-system-x86` 1:10.0.13+ds-0+deb13u1 on Linux 6.12, a Debian 13 guest on Linux 6.12, and an Arch guest on its `linux` 7.3.6.arch1-2 with cloud-init 26.2.
 
 ## Another user of the machine
 

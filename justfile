@@ -79,8 +79,6 @@ arch-desktop-list:
   cargo run -p lusid --release -- --config ./examples/arch-desktop/lusid.toml machines list
 
 # Boot the desktop VM, apply the plan, and watch LightDM appear in the QEMU window.
-# Refused by name for now, as the shell below is: the VM of an entry with no
-# `remote` mounts the project, which lusid does in a Debian guest alone so far.
 arch-desktop-apply: build-lusid-apply
   cargo run -p lusid --release -- --config ./examples/arch-desktop/lusid.toml apply desktop --dev
 

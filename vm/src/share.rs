@@ -20,7 +20,9 @@
 //!   there, and never over a directory that holds files.
 //!
 //! What `virtiofsd` does is what Debian's 1.13.2-1+deb13u1 was seen to do
-//! and what its `--help` says, on Linux 6.12 with QEMU 10.0.13.
+//! and what its `--help` says, on Linux 6.12 with QEMU 10.0.13. The guests
+//! it was seen with are Debian 13's and Arch's, whose kernels have virtiofs
+//! built in.
 
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStrExt;
@@ -53,11 +55,12 @@ pub(crate) const TAG: &str = "share";
 /// is fixed here and held in the guest by the mount, which refuses a login
 /// with another uid.
 ///
-/// Seen in Debian 13's image, with cloud-init 25.1.4: the image's own login
-/// is 1000 and 1000, and so is a login the seed names with a primary group
-/// the image lacks. A login whose primary group the image holds already,
-/// as `users`, has the uid 1000 and that group's gid: it owns the files,
-/// and reads their group as the number 1000.
+/// Seen in Debian 13's image, with cloud-init 25.1.4, and in Arch's, with
+/// cloud-init 26.2: the image's own login is 1000 and 1000, and so is a
+/// login the seed names with a primary group the image lacks. A login whose
+/// primary group the image holds already, as `users`, has the uid 1000 and
+/// that group's gid: it owns the files, and reads their group as the number
+/// 1000.
 pub(crate) const GUEST_ID: u32 = 1000;
 
 /// How long the mount waits for the VM's SSH server.

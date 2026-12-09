@@ -1,3 +1,7 @@
+# A guest of each image here mounts a VM's share (`README.md`, "The share"):
+# an image added here is booted with a share first, for its login's uid and
+# a kernel that has virtiofs.
+
 [debian-13-x86-64]
 arch = "x86-64"
 os = { type = "linux", linux = "debian", debian = 13 }
