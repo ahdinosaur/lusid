@@ -94,7 +94,7 @@ pub fn name_helper() -> Result<(), NoHelperError> {
 /// in flight, and `sudo` would then run another version's helper, or none.
 /// The link leads to the program this process runs for as long as it
 /// lives, whatever its path holds by then (`proc_pid_exe(5)`).
-fn helper(pid: u32) -> PathBuf {
+pub(crate) fn helper(pid: u32) -> PathBuf {
     PathBuf::from(format!("/proc/{pid}/exe"))
 }
 

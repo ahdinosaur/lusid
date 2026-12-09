@@ -16,9 +16,10 @@ use lusid_apply_stdio::{AppUpdate, Sequenced};
 
 use crate::{
     harness::{
-        Run, Say, Scratch, Worker, password, password_line, path_with_programs, read_as_far_as,
-        read_with, records, run_worker_with_programs, run_worker_with_programs_answering,
-        start_read, start_worker, wait_for, within_budget,
+        RUNS_AS_ROOT, Run, Say, Scratch, ScratchVarLib, Who, Worker, built_worker, password,
+        password_line, path_with_programs, read_as_far_as, read_with, records,
+        run_worker_with_programs, run_worker_with_programs_answering, start_read, start_worker,
+        wait_for, within_budget,
     },
     preview::{answer, change_set},
 };
@@ -361,7 +362,7 @@ fn under_a_sudo_that_wants_no_password_the_run_writes_no_ask_and_the_helper_the_
     // the helper read its stdin, for the start the run authenticates with,
     // and then the one that has it answer nothing.
     let named = fs::read_to_string(&named).expect("the stub wrote what it was named");
-    let worker = fs::canonicalize(worker()).expect("the built worker is there");
+    let worker = fs::canonicalize(built_worker()).expect("the built worker is there");
     let named: Vec<&str> = named.lines().collect();
     let (helpers, marks): (Vec<&str>, Vec<&str>) =
         named.chunks(2).map(|start| (start[0], start[1])).unzip();
@@ -716,6 +717,52 @@ fn a_password_is_in_no_event_no_record_and_no_log_at_debug_for_a_good_answer_a_m
             );
         }
     }
+}
+
+/// The set's write is a privileged step of every apply by a worker that
+/// is not root, under the one authentication a run makes at its start:
+/// an apply of a plan with no step under `sudo` asks for the password
+/// once, before any probe, and the start that keeps its set as root is
+/// asked for none. A preview there keeps no set, and starts no `sudo`.
+#[test]
+fn an_apply_by_a_worker_that_is_not_root_asks_for_the_password_once_though_its_plan_has_no_step_under_sudo_and_keeps_its_set_as_root()
+ {
+    let machine = ScratchVarLib::new();
+    let dir = machine.dir_of("worker");
+    let asked = dir.join("asked");
+    // As a machine's `sudo` does once it has the password: the command
+    // runs as root.
+    let sudo = wants_a_password(&asked).replace("exec \"$@\"", RUNS_AS_ROOT);
+    assert!(sudo.contains(RUNS_AS_ROOT), "the stub grants root");
+    let plan = crate::set::probing_plan(&dir.join("target"));
+
+    let previewed = machine.run("worker", Who::NotRoot, &plan, &["--preview"], &sudo, &[]);
+    assert_eq!(previewed.code, Some(0), "{previewed}");
+    assert_eq!(previewed.events_named(ASKS).len(), 0, "{previewed}");
+    assert!(!asked.exists(), "a preview started sudo: {previewed}");
+
+    let args = &["--yes", "--answers"];
+    let run = machine.run(
+        "worker",
+        Who::NotRoot,
+        &plan,
+        args,
+        &sudo,
+        &[password(PASSWORD)],
+    );
+
+    assert_eq!(run.code, Some(0), "{run}");
+    assert_eq!(run.events_named(ASKS).len(), 1, "{run}");
+    let ask = first(&run, ASKS).expect("the ask");
+    assert!(
+        first(&run, PROBE_STARTS).is_some_and(|probe| ask < probe),
+        "{run}"
+    );
+    // `sudo` was handed the password once, by the start the run
+    // authenticates with: the start that keeps the set found the grant.
+    let asked = fs::read_to_string(&asked).expect("the stub asked the helper");
+    assert_eq!(asked, handed(PASSWORD), "{run}");
+    assert_eq!(machine.var_lib_holds(), crate::set::the_set_as_root_s());
 }
 
 #[test]
@@ -1133,7 +1180,7 @@ fn a_command_that_prints_a_wrong_password_the_run_was_given_has_redacted_in_its_
 /// authenticates with: the mark says the password is on its stdin, which
 /// holds `given` and then ends.
 fn as_sudo_starts_the_helper_that_reads_its_stdin(given: &str) -> std::process::Output {
-    let mut helper = Command::new(worker());
+    let mut helper = Command::new(built_worker());
     helper
         .arg(PROMPT)
         .env_clear()
@@ -1182,7 +1229,7 @@ fn the_helper_of_the_start_a_run_authenticates_with_says_that_sudo_asks_and_prin
 /// stdin would never end.
 fn as_sudo_starts_its_helper(args: &[&str]) -> std::process::Output {
     let (stdin, held_open) = std::io::pipe().expect("make a pipe");
-    let mut helper = Command::new(worker());
+    let mut helper = Command::new(built_worker());
     helper
         .args(args)
         .env_clear()
@@ -1193,12 +1240,6 @@ fn as_sudo_starts_its_helper(args: &[&str]) -> std::process::Output {
     });
     drop(held_open);
     output
-}
-
-/// The built worker, as cargo names it to this test's run.
-fn worker() -> std::ffi::OsString {
-    std::env::var_os("CARGO_BIN_EXE_lusid-apply")
-        .expect("CARGO_BIN_EXE_lusid-apply is set: cargo and nextest name the worker to a test")
 }
 
 #[test]

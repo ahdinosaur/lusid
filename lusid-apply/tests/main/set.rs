@@ -12,7 +12,8 @@ use std::{
 use serde_json::{Value, json};
 
 use crate::harness::{
-    Run, SET, Scratch, declared, read_with, run_handed, run_keeping_sets_in, sets_dir,
+    Run, SET, Scratch, ScratchVarLib, Who, declared, grants_root, read_with, run_handed,
+    run_keeping_sets_in, sets_dir,
 };
 
 /// The event a probe starts with: a run that sent none probed nothing.
@@ -328,4 +329,181 @@ fn a_run_that_ends_as_a_plan_error_makes_no_set() {
 
     assert_eq!(run.code, Some(1), "{run}");
     assert!(!sets.exists(), "a refused run made {sets:?}");
+}
+
+/// What a machine's `/var/lib` holds once an apply has kept the set every
+/// run here is handed: the two directories and the set, each root's, for
+/// root to write and everyone to read ([`ScratchVarLib::var_lib_holds`]).
+pub(crate) fn the_set_as_root_s() -> Vec<String> {
+    vec![
+        "lusid 0:0 755".to_owned(),
+        "lusid/sets 0:0 755".to_owned(),
+        format!("lusid/sets/{SET}.json 0:0 644"),
+    ]
+}
+
+/// The set every run here is handed, on a machine: what a refusal names.
+pub(crate) fn the_machine_s_set() -> String {
+    format!("{}/{SET}.json", lusid_apply::SETS_DIR)
+}
+
+/// The message a run failed with.
+pub(crate) fn failed_with(run: &Run) -> &str {
+    run.events_named("RunEnded")[0]["Failed"]["error"]["message"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the run failed with a message: {run}"))
+}
+
+/// A person who is not root applies on their own machine, handed no
+/// `--sets`, and the set is still root's: the worker starts itself as
+/// root under `sudo` to make the directories and write the set, whatever
+/// its own umask, and changes what its plan names as itself. It reads
+/// the set a first apply left itself, and has it written as root again.
+#[test]
+fn an_apply_by_a_worker_that_is_not_root_leaves_a_set_that_is_root_s_at_0644_in_directories_at_0755()
+ {
+    let machine = ScratchVarLib::new();
+    let target = machine.dir_of("worker").join("target");
+    let plan = probing_plan(&target);
+
+    let run = machine.run(
+        "worker",
+        Who::NotRoot,
+        &plan,
+        &["--yes"],
+        &grants_root(),
+        &[],
+    );
+
+    assert_eq!(run.code, Some(0), "{run}");
+    assert_eq!(machine.var_lib_holds(), the_set_as_root_s(), "{run}");
+    let set: Value = serde_json::from_str(&machine.read(&format!("lusid/sets/{SET}.json")))
+        .expect("the set is JSON");
+    assert_eq!(
+        set,
+        json!({"version": 1, "name": SET, "plan": "plan.lusid"})
+    );
+    // The plan's own change is the worker's, and no doing of root's: the
+    // test's user, which the worker ran as, owns what it made.
+    let made = fs::metadata(target.join("made")).expect("the plan's directory is made");
+    let own = fs::metadata("/proc/self").expect("read this process's own entry in /proc");
+    assert_eq!(made.uid(), own.uid());
+
+    let again = machine.run(
+        "worker",
+        Who::NotRoot,
+        &plan,
+        &["--yes"],
+        &grants_root(),
+        &[],
+    );
+    assert_eq!(again.code, Some(0), "{again}");
+    assert_eq!(machine.var_lib_holds(), the_set_as_root_s(), "{again}");
+}
+
+/// A `sudo` that grants nobody anything, as where the user may not use
+/// it at all.
+const REFUSES_EVERY_COMMAND: &str = "#!/bin/sh
+echo 'lusid-test-user is not in the sudoers file.' >&2
+exit 1
+";
+
+/// A `sudo` that grants the command a run authenticates with, `true`, and
+/// refuses every other, as where the machine's sudoers grants the user a
+/// list of commands.
+const REFUSES_ALL_BUT_TRUE: &str = "#!/bin/sh
+[ \"$2\" = true ] && exit 0
+echo 'Sorry, user lusid-test-user is not allowed to execute that as root.' >&2
+exit 1
+";
+
+/// An apply whose set cannot be kept does not go on: where `sudo` grants
+/// a worker that is not root nothing, or not the start that keeps its
+/// set, the apply ends before any probe, by a message that names the
+/// sets' directory and holds what `sudo` said, and makes nothing. A
+/// preview there needs no root: it reads the set, where there is none and
+/// where root's apply left one, and runs.
+#[test]
+fn where_sudo_is_refused_an_apply_by_a_worker_that_is_not_root_ends_before_any_probe_and_names_the_directory_and_a_preview_there_runs()
+ {
+    for (sudo, said) in [
+        (REFUSES_EVERY_COMMAND, "is not in the sudoers file"),
+        (
+            REFUSES_ALL_BUT_TRUE,
+            "is not allowed to execute that as root",
+        ),
+    ] {
+        let machine = ScratchVarLib::new();
+        let target = machine.dir_of("worker").join("target");
+        let plan = probing_plan(&target);
+
+        let refused = machine.run("worker", Who::NotRoot, &plan, &["--yes"], sudo, &[]);
+
+        assert_eq!(refused.code, Some(2), "{refused}");
+        assert!(refused.events_named(A_PROBE_STARTS).is_empty(), "{refused}");
+        let message = failed_with(&refused);
+        for named in [lusid_apply::SETS_DIR, "is root's alone to write", said] {
+            assert!(message.contains(named), "{named:?} is named: {message}");
+        }
+        assert_eq!(names_in(&target), [] as [&str; 0], "{refused}");
+        assert_eq!(machine.var_lib_holds(), [] as [&str; 0], "{refused}");
+
+        let previewed = machine.run("worker", Who::NotRoot, &plan, &["--preview"], sudo, &[]);
+        assert_eq!(previewed.code, Some(0), "{previewed}");
+        assert_eq!(previewed.events_named(A_PROBE_STARTS).len(), 1);
+        assert_eq!(machine.var_lib_holds(), [] as [&str; 0], "{previewed}");
+
+        // Beside a set that root's own apply left: the preview reads it,
+        // and the refused apply leaves it as it was.
+        let root_s = probing_plan(&machine.dir_of("root").join("target"));
+        let kept = machine.run("root", Who::Root, &root_s, &["--yes"], sudo, &[]);
+        assert_eq!(kept.code, Some(0), "{kept}");
+        for (args, code) in [(&["--preview"][..], 0), (&["--yes"][..], 2)] {
+            let run = machine.run("worker", Who::NotRoot, &plan, args, sudo, &[]);
+            assert_eq!(run.code, Some(code), "{args:?}: {run}");
+            assert_eq!(machine.var_lib_holds(), the_set_as_root_s(), "{args:?}");
+        }
+        assert_eq!(names_in(&target), [] as [&str; 0]);
+    }
+}
+
+/// Where the plan has a step under `sudo` of its own, an apply that
+/// `sudo` grants nothing ends before any probe by the words of the
+/// password's ask, which say what `sudo` was given: the set is not all
+/// the run wanted root for, so the refusal is not the set's.
+#[test]
+fn an_apply_by_a_worker_that_is_not_root_whose_plan_has_a_step_under_sudo_is_refused_by_the_words_of_the_password_s_ask()
+ {
+    let machine = ScratchVarLib::new();
+    let plan = r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/command"
+    id: "tool"
+    params:
+      status: "install"
+      is_installed: "false"
+      install: "true"
+      sudo: true
+"#;
+
+    let refused = machine.run(
+        "worker",
+        Who::NotRoot,
+        plan,
+        &["--yes"],
+        REFUSES_EVERY_COMMAND,
+        &[],
+    );
+
+    assert_eq!(refused.code, Some(2), "{refused}");
+    assert!(refused.events_named(A_PROBE_STARTS).is_empty(), "{refused}");
+    let message = failed_with(&refused);
+    assert!(
+        message.starts_with("the run has a step that needs root, and sudo did not grant it"),
+        "{message}"
+    );
+    assert!(message.contains("is not in the sudoers file"), "{message}");
+    assert_eq!(machine.var_lib_holds(), [] as [&str; 0], "{refused}");
 }

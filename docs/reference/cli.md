@@ -234,11 +234,18 @@ A run has no terminal. A command in it that opens one fails at once, by its own 
 
 #### A step that needs root
 
-For now an apply whose worker is not root is refused before anything is probed: see [`set`](./lusid-toml.md#set). A preview runs. So of a worker that is not root, on this machine or in a dev VM, what follows holds for a preview alone until that is mended.
+Every step of a run that lusid itself raises to root is `sudo -A`: a probe or a change of an item with `sudo: true`, each change of a package, a user, a group or a system unit, and the keeping of [the machine's managed set](./lusid-toml.md#set) by an apply whose worker is not root, on this machine or in a dev VM. An AUR build is the exception: `paru` calls `sudo` itself. With `-A`, `sudo` reads no terminal. Where it wants a password it runs a helper, which is the worker's own binary, named as `/proc/<the worker's pid>/exe`, with its prompt, and where it wants none it runs no helper and the step runs.
 
-Every step of a run that lusid itself raises to root is `sudo -A`: a probe or a change of an item with `sudo: true`, and each change of a package, a user, a group or a system unit. An AUR build is the exception: `paru` calls `sudo` itself. With `-A`, `sudo` reads no terminal. Where it wants a password it runs a helper, which is the worker's own binary, named as `/proc/<the worker's pid>/exe`, with its prompt, and where it wants none it runs no helper and the step runs.
+**A run authenticates once, as it starts.** A run that has such a step starts `sudo -A true` before its first probe, so before any change and before any ask about a change. A preview has such a step where an item with `sudo: true` is probed, and an apply where anything of the list above is in what it covers, though nothing of it turns out to change. So every apply by a worker that is not root has one, whatever its plan holds: it keeps its set as root. A run with no such step starts no `sudo`.
 
-**A run authenticates once, as it starts.** A run that has such a step starts `sudo -A true` before its first probe, so before any change and before any ask about a change. A preview has such a step where an item with `sudo: true` is probed, and an apply where anything of the list above is in what it covers, though nothing of it turns out to change. A run with no such step starts no `sudo`.
+**An apply whose set cannot be kept does not go on.** Where `sudo` grants a worker that is not root nothing, as for a user who may not use it, or does not grant the start that keeps the set, the apply ends as failed before anything is probed or changed, and lusid exits `2`. Where the set is all the run wanted root for, the error names `/var/lib/lusid/sets` and holds what `sudo` said:
+
+```text
+run failed (environment): the run's managed set cannot be read or kept: the set /var/lib/lusid/sets/dotfiles.json cannot be kept: the sets' directory /var/lib/lusid/sets is root's alone to write, and this worker (uid 1000) did not come to write there as root under sudo: the run has a step that needs root, and sudo did not grant it, before anything was probed or changed. sudo asked for the password once and granted nothing: the password was wrong, or this user may not run a command as root. sudo said:
+me is not in the sudoers file.
+```
+
+A preview keeps no set, and runs.
 
 - **Where `sudo` wants no password**, as on a server and in a dev VM, nothing is asked, and nothing of it is in the run's stream. An agent works alone there.
 - **Where `sudo` wants one**, the run asks for it: its stream holds the event `SudoAsks`, with `sudo`'s own prompt, and the plain log the line `[sudo asks] for a password: [sudo] password for me:`. The password is given by a front end that answers, on the run's road or on the stdin of a worker it started with `--answers`, as one line of JSON that holds the ask's token. [`lusid-apply`](../../lusid-apply/README.md#the-passwords-ask) has the line.
@@ -264,7 +271,7 @@ Every step of a run that lusid itself raises to root is `sudo -A`: a probe or a 
 
 - **A refusal** ends the run as aborted, as a no to any ask does, and lusid exits `130`.
 - **The password is in no event, no record and no log.** The worker hands it to `sudo` and to nothing else, and from then on replaces it with `<redacted>` wherever a command of the run prints it: see [Where plaintext lives](../guides/secrets.md#where-plaintext-lives).
-- **What `sudo` must grant** for this: `true`, as the user the worker runs as. The run authenticates with that command and not with `sudo -v`, which asks wherever one rule of the user asks, though another grants everything with no password.
+- **What `sudo` must grant** for this: `true`, as the user the worker runs as. An apply by a worker that is not root needs one command more granted, the worker's own binary, which it names as `/proc/<the worker's pid>/exe`: that start keeps the set. The run authenticates with that command and not with `sudo -v`, which asks wherever one rule of the user asks, though another grants everything with no password.
 
 The helper answers a `sudo` only at that start. At every later step it answers nothing, so a step whose `sudo` asks again fails with what the helper and `sudo` wrote, and nothing waits:
 

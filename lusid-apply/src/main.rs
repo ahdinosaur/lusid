@@ -24,7 +24,8 @@
 //!   be read, or an apply that cannot keep it, exits `2` by its final
 //!   event, before any probe: a set that is not root's own, one of
 //!   another version or another name, one another run writes, and an
-//!   apply by a worker that is not root. A run whose
+//!   apply by a worker that is not root and was not granted root under
+//!   `sudo` to keep it. A run whose
 //!   `--system` declares another OS than the machine's exits `2` too, by
 //!   its final event, before any probe. So does a run with a step under
 //!   `sudo` that `sudo` did not grant root as it began, as where the
@@ -89,6 +90,12 @@
 //! `0` once it has let the directory go, and `2`, with nothing on stdout,
 //! where it could not make it.
 //!
+//! `--keep-set` runs no plan: it keeps the machine's managed set, as root,
+//! for a worker that is not root, which starts it under `sudo`, until its
+//! stdin ends. Stdout is one line of JSON, `{"kept":"<name>"}`, once the
+//! set is written. It exits `0` once it has let the set go, and `2`, with
+//! nothing on stdout and the refusal on stderr, where it could not keep it.
+//!
 //! `--list-runs` and `--show-run` read the records of this machine's runs
 //! and run no plan: stdout is then the listing, or the record's lines, and
 //! no stream of the start's own. `--show-run` takes `--from`, the line to
@@ -111,7 +118,8 @@ use tracing_subscriber::{EnvFilter, fmt};
 
 use lusid_apply::{
     ApplyOptions, Approval, Hold, Holder, Mode, Read, ReadError, RunNotSucceeded, SetName, Staged,
-    apply, never_wait_on, own_session, plan_in_project, read_records,
+    apply, keep_until_let_go, never_wait_on, own_session, plan_in_project, read_records,
+    starts_what_keeps_a_set,
 };
 use lusid_apply_stdio::RunName;
 use lusid_ctx::{Paths, PathsError};
@@ -150,7 +158,7 @@ struct Cli {
     /// Absolute or relative path to the project's directory on this
     /// machine: the one that holds `lusid.toml`, or where its plan files
     /// were staged. Every run takes it, and a read of the records does not.
-    #[arg(long = "root", required_unless_present_any = ["list_runs", "show_run", "cancel_run", "hold_staged"])]
+    #[arg(long = "root", required_unless_present_any = ["list_runs", "show_run", "cancel_run", "hold_staged", "keep_set"])]
     root_path: Option<PathBuf>,
 
     /// Absolute or relative path to the .lusid plan file, which lies in
@@ -159,7 +167,7 @@ struct Cli {
     /// same way, by its `module` string resolved against the name of the
     /// file that calls it. Every run takes it, and a read of the records
     /// does not.
-    #[arg(long = "plan", required_unless_present_any = ["list_runs", "show_run", "cancel_run", "hold_staged"])]
+    #[arg(long = "plan", required_unless_present_any = ["list_runs", "show_run", "cancel_run", "hold_staged", "keep_set"])]
     plan_path: Option<PathBuf>,
 
     /// What the plan reads as `system`, as JSON: what the machine's entry
@@ -399,6 +407,25 @@ struct Cli {
     #[arg(long = "hold-staged", value_name = "NAME", requires = "stage_of", conflicts_with_all = OF_A_RUN, conflicts_with_all = ["list_runs", "show_run", "cancel_run", "answers", "follow", "from"])]
     hold_staged: Option<String>,
 
+    /// Keep the machine's managed set NAME, as root, for a worker that is
+    /// not root, and run no plan: that worker starts this under `sudo`.
+    /// The set is made and written as an apply by root writes it, with
+    /// PLAN of `--of-plan` as the plan file that wrote it, and held, as
+    /// the one writer of the machine's sets, until this start's stdin
+    /// ends: the worker has let go, or has gone.
+    ///
+    /// Stdout is one line of JSON, `{"kept":"<NAME>"}`, once the set is
+    /// written. Where it cannot be kept, stdout is empty, stderr holds
+    /// the refusal as one line, and the exit code is 2. Takes `--of-plan`
+    /// and no other argument, and writes no log.
+    #[arg(long = "keep-set", value_name = "NAME", requires = "of_plan", conflicts_with_all = OF_A_RUN, conflicts_with_all = ["list_runs", "show_run", "cancel_run", "hold_staged", "stage_of", "answers", "follow", "from", "within", "log"])]
+    keep_set: Option<SetName>,
+
+    /// The plan file that writes the set of `--keep-set`, by its name in
+    /// the project, which the set holds.
+    #[arg(long = "of-plan", value_name = "PLAN", requires = "keep_set")]
+    of_plan: Option<String>,
+
     /// List the runs this machine keeps a record of, as the user this is
     /// run as, newest first, and run no plan. Stdout is one JSON document
     /// on one line: for each record the run's name, when it began, what it
@@ -493,11 +520,20 @@ fn main() {
     // Before a single argument is read: where `sudo` started this as its
     // helper, its one argument is a prompt and no flag.
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let mark = std::env::var_os(lusid_cmd::ASKPASS_MARK);
-    if let Some(code) = lusid_apply::askpass::asked_by_sudo(mark, &args) {
-        std::process::exit(code);
+    // What keeps a set is started under `sudo` too, and is no helper,
+    // whatever `sudo` handed on of the worker's environment.
+    if !starts_what_keeps_a_set(&args) {
+        let mark = std::env::var_os(lusid_cmd::ASKPASS_MARK);
+        if let Some(code) = lusid_apply::askpass::asked_by_sudo(mark, &args) {
+            std::process::exit(code);
+        }
     }
     let cli = Cli::parse();
+    // What keeps a set for a worker that is not root is no run: it needs
+    // no runtime, and writes its one line of stderr itself.
+    if let (Some(name), Some(plan)) = (&cli.keep_set, &cli.of_plan) {
+        std::process::exit(keep_until_let_go(name, plan));
+    }
     // Read here, and never in the runtime: what a run reads its
     // directories from is taken out of the environment below.
     let paths = Paths::create();

@@ -35,9 +35,9 @@ use lusid_apply_stdio::{AppView, Sequenced};
 
 use crate::approved::{FIRES, ProgramThenCommand};
 use crate::harness::{
-    Gate, Machine, Reading, Run, Say, Scratch, Worker, answer_line, guessed_yes, read_with,
-    records, records_dir, run_on_a_terminal, start_read, start_worker, start_worker_under,
-    wait_for, wait_until_over, within_budget,
+    Gate, Machine, Reading, Run, Say, Scratch, ScratchVarLib, Who, Worker, answer_line,
+    grants_root, guessed_yes, read_with, records, records_dir, run_on_a_terminal, start_read,
+    start_worker, start_worker_under, wait_for, wait_until_over, within_budget,
 };
 use crate::staged::{holds, one_directory_plan};
 
@@ -2664,4 +2664,68 @@ fn an_apply_held_to_a_change_set_whose_own_change_fires_an_owed_handler_settles_
     );
     assert_eq!(scratch.target_holds(), ["made", "one", "two"], "{held}");
     assert_eq!(left_owed(&newest_record(&scratch)), [] as [&str; 0]);
+}
+
+/// One writer at a time holds between a worker that is root and one that
+/// is not, on the machine's own set: the one that is not root keeps the
+/// set by a start of itself as root, which takes the same lock. So while
+/// root's apply writes the set, an apply of it by a worker that is not
+/// root is refused by the set's name before any probe, and a preview runs
+/// beside. Once root's apply has ended, the other's is the writer, and
+/// root's is refused the same way, until that one has ended too.
+#[test]
+fn a_worker_that_is_not_root_is_refused_by_name_while_a_worker_that_is_root_writes_the_same_set_and_so_is_root_s_while_the_other_s_does()
+ {
+    let machine = ScratchVarLib::new();
+    let set = crate::set::the_machine_s_set();
+    let named = [
+        set.as_str(),
+        "is locked, as by another run that writes a set there",
+        "a machine's sets have one writer at a time",
+    ];
+    // Each in a directory of its own, so that the records' rule of one
+    // apply at a time for a user refuses neither first.
+    let plan_of = |name: &str| crate::set::probing_plan(&machine.dir_of(name).join("target"));
+    let run = |name: &str, who: Who, args: &[&str]| {
+        machine.run(name, who, &plan_of(name), args, &grants_root(), &[])
+    };
+    let refused = |name: &str, who: Who| {
+        let refused = run(name, who, &["--yes"]);
+        assert_eq!(refused.code, Some(2), "{refused}");
+        let probes = refused.events_named(crate::set::A_PROBE_STARTS);
+        assert!(probes.is_empty(), "{refused}");
+        let message = crate::set::failed_with(&refused);
+        for named in named {
+            assert!(message.contains(named), "{named:?} is named: {message}");
+        }
+    };
+
+    for (writer, who_writes, other, who_else) in [
+        ("root", Who::Root, "user", Who::NotRoot),
+        ("held-user", Who::NotRoot, "other-root", Who::Root),
+    ] {
+        let gate = Gate::new(&machine.dir_of(writer));
+        let worker = machine.start(
+            writer,
+            who_writes,
+            &plan_of(writer),
+            &["--yes"],
+            &grants_root(),
+            &[gate.hold_at(crate::set::A_PROBE_STARTS)],
+        );
+        let held = gate.held(&worker);
+
+        refused(other, who_else);
+        let previewed = run(other, who_else, &["--preview"]);
+        assert_eq!(previewed.code, Some(0), "{previewed}");
+
+        drop(held);
+        let (code, _, stderr) = wait_for(worker);
+        assert_eq!(code, Some(0), "{stderr}");
+        // The writer has let go by its end, a worker that is not root's
+        // start as root among them: the set takes a writer at once.
+        let applied = run(other, who_else, &["--yes"]);
+        assert_eq!(applied.code, Some(0), "{applied}");
+        assert_eq!(machine.var_lib_holds(), crate::set::the_set_as_root_s());
+    }
 }

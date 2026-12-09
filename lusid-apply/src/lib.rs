@@ -97,7 +97,10 @@ use crate::record::{Held, Record};
 pub use crate::record::{RECORDS_KEPT, RecordError, make_private_dir};
 use crate::run::{Effect, Ending, Input, Planned, Probe, Run, Writes};
 pub use crate::session::{OwnSessionError, never_wait_on, own_session};
-pub use crate::set::{Kept, SET_VERSION, SETS_DIR, Set, SetError, SetName, SetNameError, Sets};
+pub use crate::set::{
+    Kept, KeptAsRoot, SET_VERSION, SETS_DIR, Set, SetError, SetName, SetNameError, Sets,
+    keep_until_let_go, starts_what_keeps_a_set,
+};
 pub use crate::staged::{Holder, Staged, StagedError, held_line, staged_for};
 
 mod answers;
@@ -1546,33 +1549,65 @@ async fn run(
         .iter()
         .any(|effect| matches!(effect, Effect::End(Ending::RefusedOffline { .. })));
     let sets = sets.map_or_else(Sets::of_the_machine, Sets::handed);
+    let keeps = !previews && !refused_as_it_started;
+    // The machine's sets are root's. An apply by a worker that is not
+    // root keeps its set as root, under `sudo`: a privileged step of the
+    // run, whatever its plan holds. On a machine that is not booted
+    // nothing runs under `sudo`, and such a worker writes as itself, or
+    // not at all.
+    let as_root = keeps && !offline && sets.need_root();
     // Before anyone is asked for a password: an apply by a worker that
     // may not write its machine's sets goes no further.
-    if !previews && !refused_as_it_started {
+    if keeps && !as_root {
         sets.may_be_kept()?;
     }
     // Before the run's first effect, so before any probe, any change and
     // any ask about a change: a run that may start `sudo` authenticates
     // to it once, and a password it is given joins the redactor for the
     // rest of the run.
-    if run.has_privileged_step() {
-        authenticate(&mut stops, epochs_count, redactor).await?;
+    let for_the_set_alone = as_root && !run.has_privileged_step();
+    if run.has_privileged_step() || as_root {
+        match authenticate(&mut stops, epochs_count, redactor).await {
+            // An apply whose set cannot be kept does not go on. Where the
+            // set is all the run wanted root for, the refusal says so, by
+            // the directory: nothing of the plan says why `sudo` was
+            // started.
+            Err(error @ (ApplyError::SudoNotStarted(_) | ApplyError::SudoNotGranted { .. }))
+                if for_the_set_alone =>
+            {
+                return Err(sets.not_kept_as_root(&set, error.to_string()).into());
+            }
+            authenticated => authenticated?,
+        }
         run.redact_with(redactor.clone());
     }
     // The run's set, once every refusal that comes before a probe has
     // passed, and before the first probe: a run that was refused leaves
     // the machine, and a root, as it was. A preview reads the set and
     // makes nothing. An apply is the one writer of the machine's sets from
-    // here to the end of the run.
-    let _kept = match (refused_as_it_started, previews) {
-        (true, _) => None,
-        (false, true) => {
-            sets.read(&set)?;
-            None
+    // here to the end of the run: itself, or the start of itself as root
+    // that it holds, once it has read the set itself.
+    let (kept, kept_as_root) = match (keeps, as_root) {
+        (false, _) => {
+            if !refused_as_it_started {
+                sets.read(&set)?;
+            }
+            (None, None)
         }
-        (false, false) => Some(sets.keep(&set, &plan_name)?),
+        (true, false) => (Some(sets.keep(&set, &plan_name)?), None),
+        (true, true) => {
+            sets.read(&set)?;
+            (None, Some(sets.keep_as_root(&set, &plan_name).await?))
+        }
     };
-    let ending = drive(run, opening, epochs_count, &mut ctx, redactor, stops).await?;
+    let ending = drive(run, opening, epochs_count, &mut ctx, redactor, stops).await;
+    // Whatever ended the run, its set takes a writer again before the
+    // final event is written: the start that held it as root has ended.
+    drop(kept);
+    if let Some(kept) = kept_as_root {
+        kept.let_go().await;
+    }
+    let ending = ending?;
     // The road is removed before the final event is written.
     drop(listener);
 

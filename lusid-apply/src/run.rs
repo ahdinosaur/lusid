@@ -718,7 +718,9 @@ impl Run {
     /// Whether the run has a privileged step: something it covers may
     /// start `sudo`. The driver authenticates such a run to `sudo` before
     /// it does the run's first effect, so before any probe and any ask
-    /// about a change, and asks nothing of `sudo` for any other run.
+    /// about a change. Of any other run it asks nothing of `sudo`, but
+    /// for an apply by a worker that is not root, which keeps its managed
+    /// set as root: that step is the driver's own, and no part of this.
     ///
     /// It is read from the plan alone, and never from the machine: a
     /// preview has one where an atom it covers is probed under `sudo`, and

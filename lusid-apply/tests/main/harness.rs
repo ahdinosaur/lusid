@@ -348,6 +348,298 @@ pub(crate) fn run_keeping_sets_in(
     read_run(wait_on(command, &[]))
 }
 
+/// What starts a program as root in a user namespace and a mount
+/// namespace of its own (`unshare(1)`, util-linux): the test's own user is
+/// [`NOT_ROOT`] there, and root is the first of the user's range of other
+/// ids. So a file root writes there is no file of the user's, as on a
+/// machine.
+const IN_A_NAMESPACE: [&str; 11] = [
+    "unshare",
+    "--user",
+    "--map-user=1000",
+    "--map-group=1000",
+    "--map-auto",
+    "--setuid",
+    "0",
+    "--setgid",
+    "0",
+    "--mount",
+    "--",
+];
+
+/// The user and the group a worker that is not root runs as in
+/// [`IN_A_NAMESPACE`]: the test's own, by another number.
+const NOT_ROOT: &str = "1000";
+
+/// What becomes the user [`NOT_ROOT`] and then the program after it
+/// (`setpriv(1)`, util-linux), started as root in [`IN_A_NAMESPACE`]. The
+/// program keeps two capabilities, to change its user and its group, and
+/// hands them to what it starts: they are all a `sudo` that is a script
+/// needs to grant root ([`grants_root`]), where the machine's own is a
+/// program that is root's and set-user-ID. Neither lets the worker write
+/// a file that is root's as the user it is. With them it could make
+/// itself root, which nothing in the worker does: no test here would
+/// catch a worker that did.
+const AS_NOT_ROOT: [&str; 11] = [
+    "setpriv",
+    "--reuid",
+    NOT_ROOT,
+    "--regid",
+    NOT_ROOT,
+    "--clear-groups",
+    "--inh-caps",
+    "+setuid,+setgid",
+    "--ambient-caps",
+    "+setuid,+setgid",
+    "--",
+];
+
+/// The built worker, as cargo names it to this test's run.
+pub(crate) fn built_worker() -> std::ffi::OsString {
+    std::env::var_os("CARGO_BIN_EXE_lusid-apply")
+        .expect("CARGO_BIN_EXE_lusid-apply is set: cargo and nextest name the worker to a test")
+}
+
+/// The last line of a `sudo` that is a script and grants root: the
+/// command, run as root.
+///
+/// `env` stands between `setpriv` and the command: a program gains
+/// root's capabilities as it is started as root, so `env` has them, and
+/// `setpriv` itself does not. The system asks for one of them of whoever
+/// starts a program by the link to a running process of another user's,
+/// as the worker names its own binary. The command is handed the
+/// script's own environment whole, as `sudo` hands it where the machine's
+/// sudoers keeps it.
+pub(crate) const RUNS_AS_ROOT: &str =
+    "exec setpriv --reuid 0 --regid 0 --clear-groups -- env -- \"$@\"";
+
+/// A `sudo` that grants root and wants no password, for a worker a
+/// [`ScratchVarLib`] started as one that is not root: it drops its `-A`
+/// and runs the command as root, whose exit is then its own, and runs no
+/// helper ([`RUNS_AS_ROOT`]). A first argument that is not `-A` is no
+/// call of the worker's.
+pub(crate) fn grants_root() -> String {
+    format!(
+        "#!/bin/sh
+[ \"$1\" = -A ] || {{ echo \"the stub sudo was not called with -A: $*\" >&2; exit 97; }}
+shift
+{RUNS_AS_ROOT}
+"
+    )
+}
+
+/// Who a worker on a [`ScratchVarLib`] runs as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Who {
+    /// Root, which writes the machine's sets itself.
+    Root,
+
+    /// A user that is not root, whose `sudo` is a script of the test's.
+    NotRoot,
+}
+
+/// A machine whose `/var/lib` is a scratch directory, for a worker handed
+/// no `--sets`: it keeps its set in the machine's own
+/// `/var/lib/lusid/sets`, which is here a directory of the test's, so no
+/// test reads or writes this machine's. Each worker runs in a user
+/// namespace and a mount namespace of its own ([`IN_A_NAMESPACE`]), as
+/// root or as a user that is not, with the scratch directory mounted at
+/// `/var/lib`. So two workers here share one `/var/lib`, as two users of
+/// one machine do. Each runs under a umask that leaves nothing to
+/// another user, so what a set's mode comes to is the worker's doing.
+///
+/// Panics, by name, on a machine that gives the test no such namespace.
+pub(crate) struct ScratchVarLib {
+    /// Holds `var-lib`, and each directory a worker here keeps its own
+    /// things in. A program can be run from it.
+    dir: TempDir,
+}
+
+impl ScratchVarLib {
+    pub(crate) fn new() -> Self {
+        assert_a_namespace_with_root_and_a_user();
+        let dir = TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).expect("create the temp dir");
+        fs::create_dir(dir.path().join("var-lib")).expect("create the scratch /var/lib");
+        Self { dir }
+    }
+
+    /// The directory the worker named `name` keeps everything of its own
+    /// in, with the directory its plan manages things under: `target`.
+    pub(crate) fn dir_of(&self, name: &str) -> PathBuf {
+        let dir = self.dir.path().join(name);
+        fs::create_dir_all(dir.join("target")).expect("create the worker's directory");
+        dir
+    }
+
+    /// The words that start `program` in a namespace of this machine, as
+    /// root, with the scratch directory at `/var/lib`.
+    fn in_the_namespace(&self, program: &[&str]) -> std::process::Command {
+        const ENTER: &str = "mount --bind \"$0\" /var/lib && umask 077 && exec \"$@\"";
+        let mut command = std::process::Command::new(IN_A_NAMESPACE[0]);
+        command
+            .args(&IN_A_NAMESPACE[1..])
+            .args(["/bin/sh", "-c", ENTER])
+            .arg(self.dir.path().join("var-lib"))
+            .args(program);
+        command
+    }
+
+    /// The built worker over `plan` as the worker named `name`, run as
+    /// `who`, with `args` after the root, the plan, the facts and the
+    /// set's name, and handed no `--sets`. Its `sudo` is the `sh` script
+    /// `sudo`, first on its `PATH`: no worker here reaches this machine's.
+    fn worker(&self, name: &str, who: Who, plan: &str, args: &[&str], sudo: &str) -> Command {
+        let dir = self.dir_of(name);
+        let root = dir.join("project");
+        fs::create_dir_all(&root).expect("create the scratch project");
+        let plan_path = root.join("plan.lusid");
+        fs::write(&plan_path, plan).expect("write the plan file");
+        let as_who: &[&str] = match who {
+            Who::Root => &[],
+            Who::NotRoot => &AS_NOT_ROOT,
+        };
+        let mut command = Command::from(self.in_the_namespace(as_who));
+        command
+            .arg(built_worker())
+            .arg("--root")
+            .arg(&root)
+            .arg("--plan")
+            .arg(&plan_path)
+            .args(["--system", &declared(), "--set", SET])
+            .args(args);
+        in_scratch(&mut command, &dir, Stdio::piped());
+        command.env("PATH", path_with_programs(&dir, &[("sudo", sudo)]));
+        command
+    }
+
+    /// Run the worker named `name` over `plan` as `who`, to its end,
+    /// answered with `answers` as [`run_worker`] is: see
+    /// [`worker`](Self::worker).
+    pub(crate) fn run(
+        &self,
+        name: &str,
+        who: Who,
+        plan: &str,
+        args: &[&str],
+        sudo: &str,
+        answers: &[Say],
+    ) -> Run {
+        read_run(wait_on(self.worker(name, who, plan, args, sudo), answers))
+    }
+
+    /// Start the worker named `name` over `plan` as `who`, with `env`
+    /// added to its environment, and do not wait on it: see
+    /// [`worker`](Self::worker).
+    pub(crate) fn start(
+        &self,
+        name: &str,
+        who: Who,
+        plan: &str,
+        args: &[&str],
+        sudo: &str,
+        env: &[(&str, String)],
+    ) -> Worker {
+        let mut command = self.worker(name, who, plan, args, sudo).into_std();
+        command.envs(env.iter().map(|(name, value)| (name, value)));
+        Worker::start(command)
+    }
+
+    /// What stands under this machine's `/var/lib`, as root there sees
+    /// it: a line for each path, the path under `/var/lib`, its user and
+    /// group by number and its permission bits, as `lusid/sets 0:0 755`.
+    pub(crate) fn var_lib_holds(&self) -> Vec<String> {
+        let mut find = self.in_the_namespace(&[
+            "find",
+            "/var/lib",
+            "-mindepth",
+            "1",
+            "-printf",
+            "%P %U:%G %m\\n",
+        ]);
+        let output = within_budget("the listing of the scratch /var/lib", move || {
+            find.stdin(Stdio::null()).output()
+        })
+        .expect("start find in the namespace");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let mut lines: Vec<String> = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        lines.sort();
+        lines
+    }
+
+    /// What the file at `path` under this machine's `/var/lib` holds.
+    pub(crate) fn read(&self, path: &str) -> String {
+        fs::read_to_string(self.dir.path().join("var-lib").join(path))
+            .expect("read the file under the scratch /var/lib")
+    }
+}
+
+impl Drop for ScratchVarLib {
+    /// Give everything root wrote here back to the test's user, which
+    /// could not remove it otherwise.
+    fn drop(&mut self) {
+        let owner = format!("{NOT_ROOT}:{NOT_ROOT}");
+        let mut chown = self.in_the_namespace(&["chown", "--recursive", &owner]);
+        chown.arg(self.dir.path()).stdin(Stdio::null());
+        let given_back = within_budget("chown in the namespace", move || chown.output());
+        // A test that failed is already unwinding, and a second panic
+        // would lose its message.
+        if !thread::panicking() {
+            let output = given_back.expect("start chown in the namespace");
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+}
+
+/// Panics, by name, unless this machine gives the test a user namespace
+/// with root and a user that is not root in it: what a
+/// [`ScratchVarLib`] runs each worker in.
+fn assert_a_namespace_with_root_and_a_user() {
+    // A mount there too, as each worker is started behind one.
+    const PROBE: &str = "mount --bind /var/lib /var/lib && exec \"$0\" \"$@\"";
+    static GIVEN: OnceLock<Result<(), String>> = OnceLock::new();
+    let given = GIVEN.get_or_init(|| {
+        let mut probe = std::process::Command::new(IN_A_NAMESPACE[0]);
+        probe
+            .args(&IN_A_NAMESPACE[1..])
+            .args(["/bin/sh", "-c", PROBE])
+            .args(AS_NOT_ROOT)
+            .arg("true")
+            .stdin(Stdio::null());
+        match within_budget("the probe of a user namespace", move || probe.output()) {
+            Ok(output) if output.status.success() => Ok(()),
+            Ok(output) => Err(String::from_utf8_lossy(&output.stderr).trim().to_owned()),
+            Err(error) => Err(error.to_string()),
+        }
+    });
+    if let Err(why) = given {
+        panic!(
+            "this machine gives the test no user namespace with root and a user that is not \
+             root, which a test of a worker that is not root and keeps its set as root needs: \
+             `{}` failed ({why}). Give the user a range in /etc/subuid and /etc/subgid on a \
+             kernel that lets a user make a user namespace, with util-linux 2.39 or later",
+            [
+                &IN_A_NAMESPACE[..],
+                &["/bin/sh", "-c", &format!("'{PROBE}'")],
+                &AS_NOT_ROOT[..],
+                &["true"]
+            ]
+            .concat()
+            .join(" ")
+        );
+    }
+}
+
 /// This machine's OS, as a `--system` writes one: what a run that probes
 /// has to be handed, since it is refused any other.
 pub(crate) fn this_os() -> Value {

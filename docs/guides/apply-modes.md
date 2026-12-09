@@ -18,7 +18,7 @@ Once a run here has started it goes to its end, whatever becomes of lusid: Ctrl-
 
 ## Dev VM
 
-With `--dev`, boot a local QEMU VM matching the machine spec, copy the plan in, apply over SSH. This works for an entry of either kind, and the machine itself is not reached. For now an apply whose worker is not root is refused before anything is probed: see [`set`](../reference/lusid-toml.md#set). A preview runs. In a dev VM that is an entry with no `remote`, unless it declares the user root.
+With `--dev`, boot a local QEMU VM matching the machine spec, copy the plan in, apply over SSH. This works for an entry of either kind, and the machine itself is not reached. An apply by a worker that is not root keeps the machine's managed set as root, under `sudo`: see [`set`](../reference/lusid-toml.md#set). In a dev VM that is an entry with no `remote`, unless it declares the user root, and the VM's login has a `sudo` that asks nothing unless the entry gives it a password. Where it does, every apply there asks for that password, which `lusid` itself cannot give yet.
 
 ```sh
 lusid --config ./lusid.toml apply my-server --dev

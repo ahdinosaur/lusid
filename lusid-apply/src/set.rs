@@ -19,13 +19,22 @@
 //! write puts the whole set in a new file beside it and renames that over
 //! it, so a set is whole on disk at every instant, and a run that is
 //! killed leaves the set as its last whole write made it.
+//!
+//! A worker that is not root reads the machine's set itself, and keeps it
+//! as root: it starts its own binary under `sudo`
+//! ([`Sets::keep_as_root`]), and that start is the writer, for as long as
+//! the worker holds its stdin open ([`keep_until_let_go`]). So one piece
+//! of code makes, checks, locks and writes a set, whoever the worker is.
 
 use std::{
     fmt,
     fs::{File, TryLockError},
+    future::Future,
     io::{self, Read as _, Write as _},
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
+    pin::Pin,
+    process::ExitStatus,
     str::FromStr,
 };
 
@@ -38,8 +47,13 @@ use nix::{
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use tokio::{
+    io::{AsyncBufReadExt as _, AsyncReadExt as _, BufReader},
+    process::ChildStdin,
+};
 use tracing::{debug, info};
 
+use lusid_cmd::{Command, CommandError, CommandOutput};
 use lusid_plan::{ItemId, ItemIdError};
 
 /// Where a machine's sets lie, on the machine and in a root alike. A
@@ -154,8 +168,10 @@ pub struct Sets {
 /// the set's file.
 #[derive(Error, Debug)]
 pub enum SetError {
-    /// The worker is not root, and the machine's sets are root's to
-    /// write. Run the apply as root.
+    /// The worker is not root, and writes the machine's sets itself:
+    /// it was told its machine is not booted, where nothing runs under
+    /// `sudo`, or it is the start that keeps a set for a worker and was
+    /// not started as root. Run the apply as root.
     #[error(
         "this worker is not root (uid {uid}), and the sets' directory {} is root's alone to write", dir.display()
     )]
@@ -164,6 +180,26 @@ pub enum SetError {
         dir: PathBuf,
         /// The user this worker runs as.
         uid: u32,
+    },
+
+    /// The machine's sets are root's to write, and this worker, which is
+    /// not root, could not keep the run's set as root. `why` says which
+    /// of two it was: `sudo` granted it nothing, or the start of itself
+    /// that `sudo` ran as root was refused the set, as where another run
+    /// writes one. Where it was `sudo`, the fix is on the machine: this
+    /// user may run a command as root, with the password or without.
+    #[error(
+        "the set {} cannot be kept: the sets' directory {} is root's alone to write, and this worker (uid {uid}) did not come to write there as root under sudo: {why}", path.display(), dir.display()
+    )]
+    NotKeptAsRoot {
+        /// The set's file.
+        path: PathBuf,
+        /// The sets' directory.
+        dir: PathBuf,
+        /// The user this worker runs as.
+        uid: u32,
+        /// What `sudo`, or the start it ran, said.
+        why: String,
     },
 
     /// The sets' directory, or one above it, is not there and cannot be
@@ -426,6 +462,85 @@ impl Sets {
         Ok(kept)
     }
 
+    /// Whether these sets are root's and this worker is not: an apply then
+    /// keeps its set by [`Sets::keep_as_root`], which is a step of the
+    /// run under `sudo`, whatever its plan holds.
+    pub fn need_root(&self) -> bool {
+        self.may_be_kept().is_err()
+    }
+
+    /// What a worker that is not root says where it was not granted root
+    /// to keep the set `name`: `why` is what `sudo` said, or the run's own
+    /// words for how its `sudo` ended.
+    pub fn not_kept_as_root(&self, name: &SetName, why: String) -> SetError {
+        SetError::NotKeptAsRoot {
+            path: self.set_path(name),
+            dir: self.dir.clone(),
+            uid: nix::unistd::geteuid().as_raw(),
+            why,
+        }
+    }
+
+    /// Keep the set `name` as [`Sets::keep`] does, as root, for a worker
+    /// that is not: start this worker's own binary under `sudo`
+    /// ([`Command::sudo`]) as what keeps a set until it is let go
+    /// ([`keep_until_let_go`]), and wait for its word that the set is
+    /// written and held. That start is the one writer of the machine's
+    /// sets until the [`KeptAsRoot`] is let go or dropped. These are the
+    /// machine's own sets: that start takes no directory.
+    ///
+    /// The run has authenticated to `sudo` by now, so `sudo` asks nothing
+    /// here. Where it wants a password all the same, its helper gives
+    /// none, and this is refused with what `sudo` said.
+    ///
+    /// The binary is named by the link the system keeps to this process's
+    /// program, as the helper `sudo` asks is: a newer worker that is
+    /// renamed over this one's path mid-run is another version's.
+    pub async fn keep_as_root(&self, name: &SetName, plan: &str) -> Result<KeptAsRoot, SetError> {
+        let not_kept = |why: String| self.not_kept_as_root(name, why);
+        let mut keeper = Command::new(crate::askpass::helper(std::process::id()));
+        keeper
+            .arg(KEEP_SET)
+            .arg(name.as_str())
+            .arg(OF_PLAN)
+            .arg(plan);
+        let CommandOutput {
+            id: _,
+            stdout,
+            stderr,
+            stdin,
+            status,
+        } = keeper
+            .sudo()
+            .output()
+            .await
+            .map_err(|error| not_kept(error.to_string()))?;
+        // Read beside the stdout, so that neither waits on the other's
+        // pipe, and to the keeper's end, so that it never waits on this.
+        let said = tokio::spawn(async move {
+            let mut said = Vec::new();
+            let mut stderr = stderr.take(SAID_MAX);
+            let _ = stderr.read_to_end(&mut said).await;
+            let _ = tokio::io::copy(stderr.get_mut(), &mut tokio::io::sink()).await;
+            String::from_utf8_lossy(&said).trim_end().to_owned()
+        });
+        let mut line = String::new();
+        let read = BufReader::new(stdout).read_line(&mut line).await;
+        if read.is_ok() && line.trim_end() == kept_line(name) {
+            info!(set = %name, "the set is kept, by a start of this worker as root");
+            return Ok(KeptAsRoot { stdin, status });
+        }
+        // No word that the set is kept: `sudo` ran nothing, or what it ran
+        // was refused the set. Each has said which, and has ended or ends
+        // as its stdin does.
+        drop(stdin);
+        let _ = status.await;
+        let said = said
+            .await
+            .unwrap_or_else(|error| format!("what it said could not be read: {error}"));
+        Err(not_kept(said))
+    }
+
     /// Whether this worker may write these sets, which rests on who it
     /// runs as alone: nothing is read or made. An apply asks before it
     /// asks anyone for a password.
@@ -614,6 +729,91 @@ impl Kept {
     }
 }
 
+/// The argument that starts the worker's binary as what keeps a set for a
+/// worker that is not root, with the set's name.
+const KEEP_SET: &str = "--keep-set";
+
+/// Whether `args`, the arguments after the program's name, start the
+/// worker's binary as what keeps a set ([`keep_until_let_go`]). `main`
+/// asks before it asks whether `sudo` started it as its helper: this
+/// start is under `sudo` too, which hands it the helper's mark where the
+/// machine's sudoers keeps the environment.
+pub fn starts_what_keeps_a_set(args: &[std::ffi::OsString]) -> bool {
+    args.first().is_some_and(|first| first == KEEP_SET)
+}
+
+/// The argument that gives such a start the name of the plan file that
+/// writes the set.
+const OF_PLAN: &str = "--of-plan";
+
+/// The most of what `sudo`, or the start it ran, wrote on stderr that an
+/// error holds.
+const SAID_MAX: u64 = 8 * 1024;
+
+/// The line a start that keeps the set `name` writes on its stdout once
+/// the set is written and held, with no line end: one JSON value, as
+/// everything the worker writes there is.
+fn kept_line(name: &SetName) -> String {
+    serde_json::json!({ "kept": name.as_str() }).to_string()
+}
+
+/// Keep the machine's set `name`, with `plan` as the plan file that wrote
+/// it, as [`Sets::keep`] does, and hold it until stdin ends: whoever
+/// started this has let go, or has gone. Returns the code the worker exits
+/// with: `0` once it has let the set go, and `2`, with nothing on stdout
+/// and the refusal as one line on stderr, where the set could not be kept.
+/// Neither is 1, which `sudo` exits with where it ran nothing.
+///
+/// This is what a worker that is not root starts as root
+/// ([`Sets::keep_as_root`]). Stdout is one line of JSON, `{"kept":"<name>"}`,
+/// once the set is written. One that is not root itself is refused as any
+/// worker that writes the machine's sets is.
+///
+/// The read of stdin blocks this thread, which runs nothing else.
+pub fn keep_until_let_go(name: &SetName, plan: &str) -> i32 {
+    let kept = match Sets::of_the_machine().keep(name, plan) {
+        Ok(kept) => kept,
+        Err(error) => {
+            // A stderr that has gone changes no exit.
+            let _ = writeln!(io::stderr().lock(), "lusid-apply: {error}");
+            return 2;
+        }
+    };
+    let mut stdout = io::stdout().lock();
+    // Where nobody takes the line the worker has gone, and stdin ends.
+    let _ = writeln!(stdout, "{}", kept_line(name)).and_then(|()| stdout.flush());
+    // A read that fails is a stdin that has ended.
+    let _ = io::copy(&mut io::stdin().lock(), &mut io::sink());
+    drop(kept);
+    0
+}
+
+/// A set as a worker that is not root holds it: a start of the worker's
+/// own binary as root, under `sudo`, is its one writer
+/// ([`keep_until_let_go`]), from the apply's first write of the set until
+/// this is let go, or dropped, which ends that start's stdin.
+pub struct KeptAsRoot {
+    stdin: ChildStdin,
+    status: Pin<Box<dyn Future<Output = Result<ExitStatus, CommandError>> + Send>>,
+}
+
+impl fmt::Debug for KeptAsRoot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KeptAsRoot").finish_non_exhaustive()
+    }
+}
+
+impl KeptAsRoot {
+    /// Let the set go, and wait until the start that held it has ended,
+    /// so the machine's sets take a writer again once this returns.
+    /// Dropping this lets go too, and waits for nothing.
+    pub async fn let_go(self) {
+        let Self { stdin, status } = self;
+        drop(stdin);
+        let _ = status.await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -757,9 +957,9 @@ mod tests {
     }
 
     /// The machine's own sets are root's to write, so a worker that is
-    /// not root is refused them by the directory's name, before it makes
-    /// or reads anything. A directory a test handed the worker is the
-    /// worker's own.
+    /// not root is refused a write of its own by the directory's name,
+    /// before it makes or reads anything: an apply by one keeps its set
+    /// as root. A directory a test handed the worker is the worker's own.
     #[test]
     fn a_worker_that_is_not_root_may_not_write_the_machine_s_sets_and_the_refusal_names_the_directory()
      {
@@ -774,6 +974,33 @@ mod tests {
 
         let handed = Sets::handed(PathBuf::from("/scratch/sets"));
         assert!(handed.may_be_written_by(1000).is_ok());
+    }
+
+    /// The start that keeps a set is told from `sudo`'s helper by its
+    /// first argument, whatever its environment holds: a prompt is the
+    /// helper's one argument, and a run's first is another flag.
+    #[test]
+    fn what_keeps_a_set_is_known_by_its_first_argument_and_says_the_set_s_name_once_it_is_kept() {
+        let args =
+            |args: &[&str]| -> Vec<std::ffi::OsString> { args.iter().map(Into::into).collect() };
+        assert!(starts_what_keeps_a_set(&args(&[
+            "--keep-set",
+            "web",
+            "--of-plan",
+            "web.lusid"
+        ])));
+        assert!(!starts_what_keeps_a_set(&args(&[
+            "[sudo] password for me: "
+        ])));
+        assert!(!starts_what_keeps_a_set(&args(&[
+            "--root",
+            ".",
+            "--keep-set",
+            "web"
+        ])));
+        assert!(!starts_what_keeps_a_set(&args(&[])));
+
+        assert_eq!(kept_line(&name("web")), r#"{"kept":"web"}"#);
     }
 
     #[test]
