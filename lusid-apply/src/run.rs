@@ -45,10 +45,14 @@
 //!   keys recorded at a path under its selection. One lusid found or
 //!   changed is forgotten: an apply asks for its entry to be dropped
 //!   ([`Effect::Forget`]), and a preview only says so. One lusid made
-//!   stays in the set and waits on its type's undo. The run says both
-//!   ([`AppUpdate::SetHoldsUnnamed`]), and says where the machine has no
-//!   set, which leaves nothing to read. No operation is asked for: the
-//!   thing a forgotten key names stays as lusid last left it.
+//!   stays in the set and waits on its type's undo. A candidate that
+//!   another set of the machine holds ([`Others`]) is dropped from the
+//!   run's set the same way, whatever lusid did first to it, and never
+//!   waits: the thing is that description's still. The run says all
+//!   three ([`AppUpdate::SetHoldsUnnamed`]), the last with each such
+//!   set's name, and says where the machine has no set, which leaves
+//!   nothing to read. No operation is asked for: the thing a dropped
+//!   key names stays as lusid last left it.
 //! - **The change phase** ([`Phase::Change`]). The operations of the
 //!   epoch's changes are ordered into operation epochs, merged by family
 //!   within each, and run one at a time.
@@ -158,8 +162,8 @@ use std::mem::Discriminant;
 
 use lusid_apply_stdio::{
     AbortedAt, AbortedBy, AppUpdate, AtomAnswer, Carried, ChangeLabel, ChangeSet, Covered,
-    Difference, Dropped, DroppedWhy, EpochAsk, EpochSummary, FiredHandler, Phase, RunName,
-    Unapproved, Unnamed, UnnamedKey, written_alike,
+    Difference, Dropped, DroppedWhy, EpochAsk, EpochSummary, FiredHandler, HeldByOthers, Phase,
+    RunName, Unapproved, Unnamed, UnnamedKey, written_alike,
 };
 use lusid_causality::{EpochError, compute_epochs};
 use lusid_operation::Operation;
@@ -176,7 +180,7 @@ use lusid_tree::Tree;
 use crate::approval::Approved;
 use crate::message::message_for_stream;
 use crate::offline::{Machine, RefusedOffline, RefusedPart};
-use crate::set::Entry;
+use crate::set::{Entry, Others};
 
 /// Whether a run makes the changes it finds, and what approves them.
 #[derive(Debug)]
@@ -302,9 +306,10 @@ pub(crate) enum Effect<F> {
 
     /// Forget these entries of the run's managed set, and go on once the
     /// set is on disk without them: the keys the plan stopped naming
-    /// that lusid found or changed, each entry whole as the run was
-    /// handed it. Nothing is done to the thing an entry names. It comes
-    /// before the run's first probe, and only an apply asks for it.
+    /// that lusid found or changed, and then those another set of the
+    /// machine holds, each entry whole as the run was handed it. Nothing
+    /// is done to the thing an entry names. It comes before the run's
+    /// first probe, and only an apply asks for it.
     Forget { entries: Vec<Entry> },
 
     /// The run has ended. It is a step's last effect, and the run's.
@@ -668,18 +673,19 @@ impl Run {
 
     /// Begin the run: hand it `held`, the entries of its managed set as
     /// the driver read it, or `None` where the machine has no set of the
-    /// run's name. Returns what the run says and asks of the set, then
-    /// the first epoch's probes. The driver calls it once, after
-    /// [`Run::start`] and before it does any effect that asks for a
-    /// probe, and never for a run that ended as it started.
+    /// run's name, and `others`, the keys the machine's other sets hold.
+    /// Returns what the run says and asks of the set, then the first
+    /// epoch's probes. The driver calls it once, after [`Run::start`]
+    /// and before it does any effect that asks for a probe, and never
+    /// for a run that ended as it started.
     ///
     /// The run reads the entries against the whole tree ([`candidates`]).
-    /// Where a key is forgotten, an apply asks for that first
-    /// ([`Effect::Forget`]), so the stream says it of a set that is
-    /// written. Then the run says what the set holds that the plan
-    /// stopped naming ([`AppUpdate::SetHoldsUnnamed`]): where there is
-    /// such a key, and where there is no set.
-    pub(crate) fn begin<F>(&mut self, held: Option<Vec<Entry>>) -> Vec<Effect<F>> {
+    /// Where a key is forgotten, or dropped as another set's, an apply
+    /// asks for that first ([`Effect::Forget`]), so the stream says it
+    /// of a set that is written. Then the run says what the set holds
+    /// that the plan stopped naming ([`AppUpdate::SetHoldsUnnamed`]):
+    /// where there is such a key, and where there is no set.
+    pub(crate) fn begin<F>(&mut self, held: Option<Vec<Entry>>, others: &Others) -> Vec<Effect<F>> {
         debug_assert!(
             matches!(self.stage, Stage::Started),
             "a run begins once, after its start",
@@ -691,8 +697,11 @@ impl Run {
                 ..Unnamed::default()
             },
             Some(held) => {
-                let Candidates { forgotten, waiting } =
-                    candidates(held, &self.tree, self.cover.as_ref());
+                let Candidates {
+                    forgotten,
+                    waiting,
+                    held_by_others,
+                } = candidates(held, &self.tree, self.cover.as_ref(), others);
                 let said = |entries: &[Entry]| -> Vec<UnnamedKey> {
                     let key_of = |entry: &Entry| UnnamedKey {
                         key: entry.key.clone(),
@@ -704,9 +713,20 @@ impl Run {
                     no_set: false,
                     forgotten: said(&forgotten),
                     waiting: said(&waiting),
+                    held_by_others: held_by_others
+                        .iter()
+                        .map(|(entry, sets)| HeldByOthers {
+                            key: entry.key.clone(),
+                            paths: entry.paths.clone(),
+                            sets: sets.clone(),
+                        })
+                        .collect(),
                 };
-                if !forgotten.is_empty() && !matches!(self.writes, Writes::Off) {
-                    effects.push(Effect::Forget { entries: forgotten });
+                // One write of the set drops both kinds.
+                let mut entries = forgotten;
+                entries.extend(held_by_others.into_iter().map(|(entry, _)| entry));
+                if !entries.is_empty() && !matches!(self.writes, Writes::Off) {
+                    effects.push(Effect::Forget { entries });
                 }
                 unnamed
             }
@@ -1903,17 +1923,24 @@ impl<F> Input<F> {
 /// becomes of each. Each list is in the set's order.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Candidates {
-    /// Those lusid found or changed. An apply forgets each: its entry is
-    /// dropped, and the thing stays as lusid last left it.
+    /// Those lusid found or changed, which no other set holds. An apply
+    /// forgets each: its entry is dropped, and the thing stays as lusid
+    /// last left it.
     pub(crate) forgotten: Vec<Entry>,
-    /// Those lusid made. Each stays in the set and waits on its type's
-    /// undo, which no type has yet.
+    /// Those lusid made, which no other set holds. Each stays in the set
+    /// and waits on its type's undo, which no type has yet.
     pub(crate) waiting: Vec<Entry>,
+    /// Those another set of the machine holds, whatever lusid did first
+    /// to each, with the names of the sets that hold it. An apply drops
+    /// each entry, and the thing is never removed: it is another
+    /// description's still.
+    pub(crate) held_by_others: Vec<(Entry, Vec<String>)>,
 }
 
 /// Read `held`, the entries of a run's managed set, against `tree`, the
-/// whole plan, and `cover`, the part of it the run covers, `None` for the
-/// whole. A pure function of the three.
+/// whole plan, `cover`, the part of it the run covers, `None` for the
+/// whole, and `others`, the keys the machine's other sets hold. A pure
+/// function of the four.
 ///
 /// An entry is a candidate where no atom of the whole tree has its key: a
 /// key the plan still names is none, though the run's selection leaves its
@@ -1922,12 +1949,15 @@ pub(crate) struct Candidates {
 /// every other with nothing said: a run of the whole plan, or of the part
 /// that held the thing, reads it.
 ///
-/// A candidate lusid made ([`First::made`](lusid_resource::First::made))
+/// A candidate that another set holds is that set's, under any reading
+/// of what lusid did first: no removal is to read it as waiting. Of the
+/// rest, one lusid made ([`First::made`](lusid_resource::First::made))
 /// waits, and any other is forgotten.
 pub(crate) fn candidates(
     held: Vec<Entry>,
     tree: &PlanFlatTree<Atom>,
     cover: Option<&Selected>,
+    others: &Others,
 ) -> Candidates {
     let named: HashSet<&AtomKey> = tree
         .nodes_indexed()
@@ -1940,6 +1970,11 @@ pub(crate) fn candidates(
     for entry in held {
         let under_the_selection = cover.is_none_or(|cover| cover.is_over(&entry.paths));
         if named.contains(&entry.key) || !under_the_selection {
+            continue;
+        }
+        let sets = others.holding(&entry.key);
+        if !sets.is_empty() {
+            candidates.held_by_others.push((entry, sets.to_vec()));
             continue;
         }
         match entry.first.made() {
@@ -2193,7 +2228,7 @@ mod tests {
     ) -> (Run, Vec<Effect<F>>) {
         let (mut run, mut effects) = Run::start(planned, cover, writes, owed, redactor, machine);
         if !matches!(effects.last(), Some(Effect::End(_))) {
-            effects.extend(run.begin(Some(Vec::new())));
+            effects.extend(run.begin(Some(Vec::new()), &Others::default()));
         }
         (run, effects)
     }
@@ -2581,10 +2616,24 @@ mod tests {
                         .map(|unnamed| format!("{} ({})", unnamed.key, paths(&unnamed.paths)));
                     keys.collect::<Vec<_>>().join(", ")
                 };
+                // Said only where a key is another set's, with each
+                // set's name after its key.
+                let held_by_others: Vec<String> = unnamed
+                    .held_by_others
+                    .iter()
+                    .map(|held| {
+                        let sets = held.sets.join(" and ");
+                        format!("{} ({}) by {sets}", held.key, paths(&held.paths))
+                    })
+                    .collect();
+                let held_by_others = match held_by_others.is_empty() {
+                    true => String::new(),
+                    false => format!(", held by others [{}]", held_by_others.join(", ")),
+                };
                 match unnamed.no_set {
                     true => "SetHoldsUnnamed: no set".to_string(),
                     false => format!(
-                        "SetHoldsUnnamed: forgotten [{}], waiting [{}]",
+                        "SetHoldsUnnamed: forgotten [{}], waiting [{}]{held_by_others}",
                         listed(&unnamed.forgotten),
                         listed(&unnamed.waiting)
                     ),
@@ -2671,7 +2720,7 @@ mod tests {
         ];
         let mut run = two_epochs_started(asks(), &["a"]);
 
-        let begun: Vec<Effect<Failure>> = run.begin(Some(set.clone()));
+        let begun: Vec<Effect<Failure>> = run.begin(Some(set.clone()), &Others::default());
 
         assert_eq!(
             told(&begun),
@@ -2692,7 +2741,7 @@ mod tests {
         // The same set under a run of the whole plan: `/c` is named, and
         // is still no candidate.
         let mut whole = two_epochs_started(asks(), &[]);
-        let begun: Vec<Effect<Failure>> = whole.begin(Some(set));
+        let begun: Vec<Effect<Failure>> = whole.begin(Some(set), &Others::default());
         assert_eq!(
             told(&begun)[..2],
             [
@@ -2726,7 +2775,7 @@ mod tests {
         ];
         let mut run = two_epochs_started(asks(), &[]);
 
-        let begun: Vec<Effect<Failure>> = run.begin(Some(set));
+        let begun: Vec<Effect<Failure>> = run.begin(Some(set), &Others::default());
 
         assert_eq!(
             told(&begun),
@@ -2751,7 +2800,7 @@ mod tests {
     fn a_machine_with_no_set_has_no_candidate_and_the_run_says_so() {
         for writes in [asks(), Writes::Off] {
             let mut run = two_epochs_started(writes, &[]);
-            let begun: Vec<Effect<Failure>> = run.begin(None);
+            let begun: Vec<Effect<Failure>> = run.begin(None, &Others::default());
             assert_eq!(
                 told(&begun),
                 [
@@ -2764,7 +2813,7 @@ mod tests {
 
         let mut run = two_epochs_started(asks(), &[]);
         let all_named = vec![held("file:/a", "a", MADE), held("file:/c", "c", FOUND)];
-        let begun: Vec<Effect<Failure>> = run.begin(Some(all_named));
+        let begun: Vec<Effect<Failure>> = run.begin(Some(all_named), &Others::default());
         assert_eq!(
             told(&begun),
             [
@@ -2791,7 +2840,7 @@ mod tests {
         ];
         let mut run = two_epochs_started(asks(), &["c"]);
 
-        let begun: Vec<Effect<Failure>> = run.begin(Some(set.clone()));
+        let begun: Vec<Effect<Failure>> = run.begin(Some(set.clone()), &Others::default());
 
         assert_eq!(
             told(&begun),
@@ -2807,7 +2856,7 @@ mod tests {
             .filter(|entry| !entry.paths[0].to_string().starts_with("c/"))
             .collect();
         let mut run = two_epochs_started(asks(), &["c"]);
-        let begun: Vec<Effect<Failure>> = run.begin(Some(outside));
+        let begun: Vec<Effect<Failure>> = run.begin(Some(outside), &Others::default());
         assert_eq!(
             told(&begun),
             ["-> probe, of epoch 0: 2 (ResourceStatesNodeStart file:/a)"],
@@ -2824,7 +2873,7 @@ mod tests {
         ];
         let mut run = two_epochs_started(Writes::Off, &[]);
 
-        let begun: Vec<Effect<Failure>> = run.begin(Some(set));
+        let begun: Vec<Effect<Failure>> = run.begin(Some(set), &Others::default());
 
         assert_eq!(
             told(&begun),
@@ -2832,6 +2881,104 @@ mod tests {
                 "SetHoldsUnnamed: forgotten [file:/gone (a/gone)], waiting [apt:curl (tools)]",
                 "-> probe, of epoch 0: 2 (ResourceStatesNodeStart file:/a), \
                  4 (ResourceStatesNodeStart file:/b)",
+            ],
+        );
+    }
+
+    /// A set of the machine named `name` that holds each of `keys`, as a
+    /// thing lusid made for that description.
+    fn other_set(name: &str, keys: &[&str]) -> crate::set::Set {
+        crate::set::Set {
+            version: crate::set::SET_VERSION,
+            name: name.to_owned(),
+            plan: "other.lusid".to_owned(),
+            entries: keys.iter().map(|key| held(key, "theirs", MADE)).collect(),
+        }
+    }
+
+    /// A candidate that another set of the machine holds is dropped from
+    /// the run's set and reported with that set's name, under any
+    /// reading: one lusid made stops waiting on its type's undo, and one
+    /// lusid found or changed is listed with the name and not as
+    /// forgotten. Where several sets hold it, each is named. One that no
+    /// other set holds waits or is forgotten as before, and a key
+    /// another set holds that the plan still names is no candidate. No
+    /// operation is asked for.
+    #[test]
+    fn a_candidate_another_set_holds_is_dropped_under_any_reading_and_said_with_that_set_s_name_and_one_no_other_set_holds_still_waits()
+     {
+        let set = vec![
+            held("file:/a", "a", MADE),
+            held("file:/made-shared", "a/made-shared", MADE),
+            held("file:/made-ours", "a/made-ours", MADE),
+            held("file:/found-shared", "a/found-shared", FOUND),
+            held("file:/found-ours", "a/found-ours", FOUND),
+            held("file:/changed-shared", "a/changed-shared", CHANGED),
+        ];
+        let others = Others::of([
+            other_set(
+                "infra",
+                &["file:/a", "file:/made-shared", "file:/found-shared"],
+            ),
+            other_set("wormfarm", &["file:/found-shared", "file:/changed-shared"]),
+        ]);
+        let mut run = two_epochs_started(asks(), &[]);
+
+        let begun: Vec<Effect<Failure>> = run.begin(Some(set.clone()), &others);
+
+        assert_eq!(
+            told(&begun)[..2],
+            [
+                "-> forget: file:/found-ours, file:/made-shared, file:/found-shared, \
+                 file:/changed-shared",
+                "SetHoldsUnnamed: forgotten [file:/found-ours (a/found-ours)], waiting \
+                 [file:/made-ours (a/made-ours)], held by others [file:/made-shared \
+                 (a/made-shared) by infra, file:/found-shared (a/found-shared) by infra and \
+                 wormfarm, file:/changed-shared (a/changed-shared) by wormfarm]",
+            ],
+        );
+        let Some(Effect::Forget { entries }) = begun.first() else {
+            panic!("the first effect forgets");
+        };
+        let whole = [&set[4], &set[1], &set[3], &set[5]];
+        assert_eq!(entries.iter().collect::<Vec<_>>(), whole);
+        let effects = stepped_to_its_end((run, begun), |atom| probed(atom, present()));
+        assert_eq!(operated_for(&effects), Vec::<Vec<String>>::new());
+    }
+
+    /// A preview says which keys another set holds, with each set's
+    /// name, and asks for no entry to be dropped. A run of a part says
+    /// nothing of such a key recorded outside its selection.
+    #[test]
+    fn a_preview_says_what_another_set_holds_and_asks_for_nothing_and_a_run_of_a_part_passes_over_one_outside_its_selection()
+     {
+        let set = vec![
+            held("file:/b-shared", "b/shared", MADE),
+            held("file:/c-shared", "c/shared", FOUND),
+        ];
+        let others = Others::of([other_set("infra", &["file:/b-shared", "file:/c-shared"])]);
+
+        let mut preview = two_epochs_started(Writes::Off, &[]);
+        let begun: Vec<Effect<Failure>> = preview.begin(Some(set.clone()), &others);
+        assert_eq!(
+            told(&begun),
+            [
+                "SetHoldsUnnamed: forgotten [], waiting [], held by others [file:/b-shared \
+                 (b/shared) by infra, file:/c-shared (c/shared) by infra]",
+                "-> probe, of epoch 0: 2 (ResourceStatesNodeStart file:/a), \
+                 4 (ResourceStatesNodeStart file:/b)",
+            ],
+        );
+
+        let mut part = two_epochs_started(asks(), &["b"]);
+        let begun: Vec<Effect<Failure>> = part.begin(Some(set), &others);
+        assert_eq!(
+            told(&begun),
+            [
+                "-> forget: file:/b-shared",
+                "SetHoldsUnnamed: forgotten [], waiting [], held by others [file:/b-shared \
+                 (b/shared) by infra]",
+                "-> probe, of epoch 0: 4 (ResourceStatesNodeStart file:/b)",
             ],
         );
     }

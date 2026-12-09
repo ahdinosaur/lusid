@@ -98,8 +98,8 @@ pub use crate::record::{RECORDS_KEPT, RecordError, make_private_dir};
 use crate::run::{Effect, Ending, Input, Planned, Probe, Run, Writes};
 pub use crate::session::{OwnSessionError, never_wait_on, own_session};
 pub use crate::set::{
-    Entry, Keeper, Kept, KeptAsRoot, SET_VERSION, SETS_DIR, Set, SetError, SetName, SetNameError,
-    Sets, keep_until_let_go, starts_what_keeps_a_set,
+    Entry, Keeper, Kept, KeptAsRoot, Others, SET_VERSION, SETS_DIR, Set, SetError, SetName,
+    SetNameError, Sets, keep_until_let_go, starts_what_keeps_a_set,
 };
 pub use crate::staged::{Holder, Staged, StagedError, held_line, staged_for};
 
@@ -1663,13 +1663,17 @@ async fn run(
         // holds no lock: an apply that forgets an entry names it whole,
         // and its writer forgets only a set that still holds it so.
         let entries = found.as_ref().map(|found| found.entries.clone());
+        // The machine's other sets, read here too and as lock-free: a
+        // key one of them holds is never this run's to remove, and one
+        // that cannot be read refuses the run as its own would.
+        let others = sets.others(&set)?;
         // Before the apply writes its own plan file's name over it: the
         // one tell of a name two descriptions were given alike. It
         // refuses nothing.
         if let Some(another) = found.and_then(|found| found.names_another(&plan_name)) {
             emit(AppUpdate::SetNamesAnotherPlan(another)).await?;
         }
-        opening.extend(run.begin(entries));
+        opening.extend(run.begin(entries, &others));
     }
     // An apply is the one writer of the machine's sets from here to the
     // end of the run: itself, or the start of itself as root that it

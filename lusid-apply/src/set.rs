@@ -33,6 +33,14 @@
 //! each entry whole, and the writer forgets only a set that still holds
 //! each as named.
 //!
+//! A machine may hold other sets than the run's, of other descriptions,
+//! and a thing one of them still holds is never this run's to remove. So
+//! a run reads every set of its sets' directory ([`Sets::others`]) at the
+//! point it reads its own, and the keys they hold ([`Others`]) go to the
+//! core with its own entries. Another set that cannot be read refuses the
+//! run as its own would: read as a set that holds nothing, it would let a
+//! removal delete what it holds.
+//!
 //! A worker that is not root reads the machine's set itself, and keeps it
 //! as root: it starts its own binary under `sudo`
 //! ([`Sets::keep_as_root`]), and that start is the writer, for as long as
@@ -56,6 +64,7 @@ use std::{
 };
 
 use nix::{
+    dir::Dir,
     errno::Errno,
     fcntl::{OFlag, openat, renameat},
     libc,
@@ -263,6 +272,39 @@ impl Set {
     }
 }
 
+/// The keys the other sets of a machine hold, and for each the names of
+/// the sets that hold it: what a run is handed beside its own set's
+/// entries, so that a key another description still wants is dropped from
+/// the run's set and never removed. The run's own set is none of them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Others {
+    holders: HashMap<AtomKey, Vec<String>>,
+}
+
+impl Others {
+    /// The keys `sets` hold, whatever lusid did first to each thing. A
+    /// key's sets are named in the order `sets` gives them.
+    pub fn of(sets: impl IntoIterator<Item = Set>) -> Self {
+        let mut holders: HashMap<AtomKey, Vec<String>> = HashMap::new();
+        for set in sets {
+            for entry in set.entries {
+                let names = holders.entry(entry.key).or_default();
+                // A set that was written by hand may hold a key twice.
+                if names.last() != Some(&set.name) {
+                    names.push(set.name.clone());
+                }
+            }
+        }
+        Self { holders }
+    }
+
+    /// The names of the other sets that hold `key`, and none where no
+    /// other set does.
+    pub fn holding(&self, key: &AtomKey) -> &[String] {
+        self.holders.get(key).map_or(&[], Vec::as_slice)
+    }
+}
+
 /// Whose a sets' directory and the sets in it have to be.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Owner {
@@ -454,6 +496,34 @@ pub enum SetError {
         asked: SetName,
     },
 
+    /// A file of the sets' directory ends as a set's does, and what
+    /// stands before that is no set's name: no run wrote it, and no run
+    /// can say what it holds. Move it out of the directory.
+    #[error(
+        "the file {} is in the sets' directory and named as a set is, and {error}: no run wrote it, so move it out of the directory", path.display()
+    )]
+    NotNamedAsASet {
+        /// The file.
+        path: PathBuf,
+        /// What its name fails the rule on a set's name by.
+        #[source]
+        error: SetNameError,
+    },
+
+    /// One of the machine's other sets is refused, for what `source`
+    /// says, which names its file. A run reads them all: a key another
+    /// set holds is never removed, and a set that cannot be read might
+    /// hold any key. Mend that set, or move it away if no description
+    /// writes it any more.
+    #[error(
+        "a run reads every set of its machine, since a thing another set still holds is never removed, and one of them is refused: {source}"
+    )]
+    Other {
+        /// Why that set is refused.
+        #[source]
+        source: Box<SetError>,
+    },
+
     /// The directory is locked: another run writes a set of it now, and a
     /// machine's sets have one writer at a time. Wait for that run to
     /// end. Any process that holds the directory open can hold the lock.
@@ -539,6 +609,74 @@ impl Sets {
             Some(dir) => self.read_in(&dir, name),
             None => Ok(None),
         }
+    }
+
+    /// Read every set of the directory but `name`, the run's own, for
+    /// the keys they hold. None where there is no sets' directory.
+    /// Nothing is made.
+    ///
+    /// The sets are the files `<name>.json`, each read through the
+    /// directory as it was opened and checked, and held to the three
+    /// things the run's own is ([`Sets::read`]). One that fails them,
+    /// does not read, or is named by no set's name refuses the run
+    /// ([`SetError::Other`]): it is never read as a set that holds
+    /// nothing. A `<name>.json.new` file is a write that has not landed,
+    /// and no set, and so is any file that ends another way.
+    ///
+    /// This holds no lock. Every write of a set is a rename of a whole
+    /// file, so a set that another run writes meanwhile is read as it
+    /// was or as it is. A set first made while the directory is listed
+    /// may be missed, and POSIX leaves open whether a listing under way
+    /// shows one that is renamed over.
+    pub fn others(&self, name: &SetName) -> Result<Others, SetError> {
+        let Some(dir) = self.open()? else {
+            return Ok(Others::default());
+        };
+        let other = |source: SetError| SetError::Other {
+            source: Box::new(source),
+        };
+        let mut names = self.names_in(&dir)?;
+        names.retain(|listed| listed != name);
+        // So a key's sets are named in one order from run to run.
+        names.sort();
+        let mut sets = Vec::new();
+        for listed in &names {
+            // One that went since it was listed is no set any more.
+            sets.extend(self.read_in(&dir, listed).map_err(other)?);
+        }
+        Ok(Others::of(sets))
+    }
+
+    /// The name of every set in `dir`, the directory as it was opened
+    /// and checked: of each file that ends as a set does. A file that
+    /// ends so under no set's name is refused as another set is
+    /// ([`SetError::Other`]), and a directory that cannot be listed as
+    /// the directory ([`SetError::ReadDir`]).
+    fn names_in(&self, dir: &File) -> Result<Vec<SetName>, SetError> {
+        let unread = |error: Errno| SetError::ReadDir {
+            dir: self.dir.clone(),
+            source: error.into(),
+        };
+        // Opened anew through the directory, so the listing starts at
+        // its first entry whatever else read it.
+        let flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC;
+        let mut listing = Dir::openat(dir, ".", flags, Mode::empty()).map_err(unread)?;
+        let mut names = Vec::new();
+        for entry in listing.iter() {
+            let entry = entry.map_err(unread)?;
+            let file_name = entry.file_name().to_string_lossy();
+            let Some(stem) = file_name.strip_suffix(SET_SUFFIX) else {
+                continue;
+            };
+            let name = stem.parse().map_err(|error| SetError::Other {
+                source: Box::new(SetError::NotNamedAsASet {
+                    path: self.dir.join(&*file_name),
+                    error,
+                }),
+            })?;
+            names.push(name);
+        }
+        Ok(names)
     }
 
     /// Become the one writer of the set `name` and write it, with `plan`
@@ -1454,6 +1592,126 @@ mod tests {
             );
         }
         assert_eq!(names_in(&dir), ["held.json", "linked.json", "web.json"]);
+    }
+
+    /// A sets' directory in a scratch directory that holds the sets
+    /// `web`, with `/web` and `/both`, and `nas`, with `/nas` and `/both`.
+    fn two_sets() -> (tempfile::TempDir, Sets) {
+        let scratch = tempfile::TempDir::new().expect("create the temp dir");
+        let sets = Sets::handed(scratch.path().join("sets"));
+        let made = First::Thing(Did::Made);
+        for set in ["web", "nas"] {
+            let mut kept = sets.keep(&name(set), "plan.lusid").expect("keep the set");
+            let own = entry(&format!("file:/{set}"), "own", made);
+            kept.record(vec![own, entry("file:/both", "both", made)])
+                .expect("record the entries");
+        }
+        (scratch, sets)
+    }
+
+    /// A run reads the keys every other set of its directory holds, with
+    /// each set's name, and its own set is none of them. A file a write
+    /// has not landed from is no set, and neither is one that ends as no
+    /// set does. With no directory there is no other set, and nothing is
+    /// made.
+    #[test]
+    fn the_other_sets_of_a_directory_give_their_keys_with_each_set_s_name_and_a_new_file_is_no_set()
+    {
+        let (scratch, sets) = two_sets();
+        let dir = scratch.path().join("sets");
+        std::fs::write(dir.join("nas.json.new"), "half a set").expect("write the file");
+        std::fs::write(dir.join("README"), "no set").expect("write the file");
+        let key = |key: &str| -> AtomKey { key.parse().expect("a key") };
+
+        let others = sets.others(&name("web")).expect("read the other sets");
+        assert_eq!(others.holding(&key("file:/both")), ["nas"]);
+        assert_eq!(others.holding(&key("file:/nas")), ["nas"]);
+        assert_eq!(others.holding(&key("file:/web")), [] as [&str; 0]);
+
+        // A third description's run reads both, named in one order.
+        let others = sets.others(&name("infra")).expect("read the other sets");
+        assert_eq!(others.holding(&key("file:/both")), ["nas", "web"]);
+        assert_eq!(others.holding(&key("file:/web")), ["web"]);
+
+        let nowhere = Sets::handed(scratch.path().join("no-sets"));
+        let none = nowhere.others(&name("web")).expect("no directory");
+        assert_eq!(none, Others::default());
+        assert!(!scratch.path().join("no-sets").exists());
+    }
+
+    /// Another set that cannot be read might hold any key, so it refuses
+    /// the run by its file's name and is never read as a set that holds
+    /// nothing: one that does not read, one of a later version, one that
+    /// says another name than its file's, a link, a file others can
+    /// write, and a file named as a set by no set's name. The run's own
+    /// set is not read here, whatever it holds.
+    #[test]
+    fn another_set_that_cannot_be_read_refuses_by_its_file_s_name_and_is_never_read_as_holding_nothing()
+     {
+        type Spoil = fn(&Path);
+        let spoils: [(&str, Spoil, &str); 6] = [
+            (
+                "nas.json",
+                |dir| std::fs::write(dir.join("nas.json"), "{").expect("write"),
+                "does not read as a set",
+            ),
+            (
+                "nas.json",
+                |dir| {
+                    let later = r#"{"version":9,"name":"nas","plan":"p","entries":[]}"#;
+                    std::fs::write(dir.join("nas.json"), later).expect("write")
+                },
+                "is of version 9",
+            ),
+            (
+                "copy.json",
+                |dir| {
+                    std::fs::copy(dir.join("nas.json"), dir.join("copy.json")).expect("copy");
+                },
+                "says it is the set \"nas\"",
+            ),
+            (
+                "linked.json",
+                |dir| {
+                    std::os::unix::fs::symlink(dir.join("nas.json"), dir.join("linked.json"))
+                        .expect("link")
+                },
+                "is no real file",
+            ),
+            (
+                "nas.json",
+                |dir| {
+                    let open = std::fs::Permissions::from_mode(0o666);
+                    std::fs::set_permissions(dir.join("nas.json"), open).expect("chmod")
+                },
+                "alone can write",
+            ),
+            (
+                "nas.old.json",
+                |dir| {
+                    std::fs::copy(dir.join("nas.json"), dir.join("nas.old.json")).expect("copy");
+                },
+                "\"nas.old\" is no set's name",
+            ),
+        ];
+        for (file, spoil, says) in spoils {
+            let (scratch, sets) = two_sets();
+            let dir = scratch.path().join("sets");
+            spoil(&dir);
+
+            let refused = sets.others(&name("web")).expect_err("refused");
+
+            assert!(matches!(refused, SetError::Other { .. }), "{refused:?}");
+            let message = refused.to_string();
+            let path = dir.join(file).display().to_string();
+            assert!(message.contains(&path), "{file} is named: {message}");
+            assert!(message.contains(says), "{says:?}: {message}");
+        }
+
+        // The run's own set is read by its own road, and not as another.
+        let (scratch, sets) = two_sets();
+        std::fs::write(scratch.path().join("sets/web.json"), "{").expect("write");
+        sets.others(&name("web")).expect("the others read");
     }
 
     /// The machine's own sets are root's to write, so a worker that is

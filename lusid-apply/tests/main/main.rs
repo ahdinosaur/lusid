@@ -9,6 +9,7 @@ mod final_event;
 mod harness;
 mod held;
 mod offline;
+mod others;
 mod output;
 mod plan_names;
 mod podman;

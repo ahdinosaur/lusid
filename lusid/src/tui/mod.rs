@@ -11162,9 +11162,10 @@ mod tests {
     /// A run whose set holds keys the plan stopped naming shows a
     /// forgotten key and a waiting one in the `set` pane, from the event
     /// on and once the run is over, under the plan file the set names
-    /// where it says that too. A run that sent no such event shows none.
+    /// where it says that too, and a key another set of the machine holds
+    /// with that set's name. A run that sent no such event shows none.
     #[test]
-    fn a_run_whose_set_holds_keys_the_plan_stopped_naming_has_a_pane_that_shows_a_forgotten_key_and_a_waiting_one()
+    fn a_run_whose_set_holds_keys_the_plan_stopped_naming_has_a_pane_that_shows_a_forgotten_key_a_waiting_one_and_one_another_set_holds_with_its_name()
      {
         let key = |key: &str, path: &str| lusid_apply_stdio::UnnamedKey {
             key: key.parse().expect("a key"),
@@ -11174,6 +11175,11 @@ mod tests {
             no_set: false,
             forgotten: vec![key("file:/etc/motd", "web/motd")],
             waiting: vec![key("apt:curl", "web/tools")],
+            held_by_others: vec![lusid_apply_stdio::HeldByOthers {
+                key: "file:/etc/issue".parse().expect("a key"),
+                paths: vec!["web/issue".parse().expect("a path")],
+                sets: vec!["wormfarm-nas".to_owned()],
+            }],
         });
         let another = AppUpdate::SetNamesAnotherPlan(lusid_apply_stdio::AnotherPlan {
             set: "wormfarm".to_owned(),
@@ -11209,6 +11215,10 @@ mod tests {
         assert!(flat.contains("file:/etc/motd (web/motd)"), "{shown}");
         assert!(
             flat.contains("wait on their type's undo: apt:curl (web/tools)"),
+            "{shown}"
+        );
+        assert!(
+            flat.contains("file:/etc/issue (web/issue), held by the set wormfarm-nas"),
             "{shown}"
         );
 

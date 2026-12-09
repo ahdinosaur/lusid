@@ -141,7 +141,7 @@ pub use unapproved::{Difference, Unapproved};
 ///
 /// The version says what a record holds of a secret file's content too:
 /// from 35 on, its length and nothing worked out from its bytes.
-pub const STREAM_VERSION: u32 = 46;
+pub const STREAM_VERSION: u32 = 47;
 
 /// One line of the stream: an event, its place in the run's stream, and
 /// when it was written.
@@ -1269,7 +1269,7 @@ impl AnotherPlan {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Unnamed {
     /// Whether the machine holds no set of the run's name. Nothing is
-    /// known of what the plan stopped naming then, and both lists are
+    /// known of what the plan stopped naming then, and every list is
     /// empty.
     pub no_set: bool,
 
@@ -1282,6 +1282,31 @@ pub struct Unnamed {
     /// The things lusid made, in the set's order. Each stays in the set
     /// and on the machine, and waits on its type's undo.
     pub waiting: Vec<UnnamedKey>,
+
+    /// The things another set of the machine still holds, in the set's
+    /// order, whatever lusid did first to each: none of them is in the
+    /// two lists above. An apply drops each key from the run's set, and
+    /// the thing is never removed: it is the other description's still.
+    /// A preview lists what an apply would drop.
+    pub held_by_others: Vec<HeldByOthers>,
+}
+
+/// One key a managed set holds that the plan stopped naming, and that
+/// another set of the machine holds too.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldByOthers {
+    /// What the thing is on the machine.
+    pub key: AtomKey,
+
+    /// The path of each plan item that declared it, as the apply of the
+    /// run's own set that last applied it read the plan.
+    pub paths: Vec<PlanPath>,
+
+    /// The name of each other set of the machine that holds the key, one
+    /// or more, in the names' order. A set nothing writes any more holds
+    /// its keys for good, and this is the one place that says which set
+    /// keeps a thing.
+    pub sets: Vec<String>,
 }
 
 /// One key a managed set holds that the plan stopped naming.
@@ -1304,6 +1329,7 @@ impl Unnamed {
             no_set,
             forgotten,
             waiting,
+            held_by_others,
         } = self;
         let listed = |keys: &[UnnamedKey]| {
             let keys: Vec<String> = keys.iter().map(UnnamedKey::words).collect();
@@ -1333,6 +1359,15 @@ impl Unnamed {
                 listed(waiting)
             ));
         }
+        if !held_by_others.is_empty() {
+            let keys: Vec<String> = held_by_others.iter().map(HeldByOthers::words).collect();
+            words.push(format!(
+                "the description stopped naming {} thing(s) another set of the machine still \
+                 holds, which an apply drops from this run's set and never removes: {}",
+                held_by_others.len(),
+                keys.join("; ")
+            ));
+        }
         words
     }
 }
@@ -1343,6 +1378,19 @@ impl UnnamedKey {
     fn words(&self) -> String {
         let paths: Vec<String> = self.paths.iter().map(PlanPath::to_string).collect();
         format!("{} ({})", self.key, paths.join(", "))
+    }
+}
+
+impl HeldByOthers {
+    /// The key, with where the plan last declared it and each set that
+    /// holds it: `file:/etc/motd (web/motd), held by the set wormfarm-nas`.
+    fn words(&self) -> String {
+        let paths: Vec<String> = self.paths.iter().map(PlanPath::to_string).collect();
+        let sets = match self.sets.as_slice() {
+            [set] => format!("the set {set}"),
+            sets => format!("the sets {}", sets.join(", ")),
+        };
+        format!("{} ({}), held by {sets}", self.key, paths.join(", "))
     }
 }
 
@@ -3789,8 +3837,9 @@ mod tests {
                 key: AtomKey::new("apt", "curl"),
                 paths: vec!["web/tools".parse().unwrap()],
             }],
+            held_by_others: Vec::new(),
         };
-        let line = r#"{"SetHoldsUnnamed":{"no_set":false,"forgotten":[{"key":"file:/etc/motd","paths":["web/motd","base/motd"]}],"waiting":[{"key":"apt:curl","paths":["web/tools"]}]}}"#;
+        let line = r#"{"SetHoldsUnnamed":{"no_set":false,"forgotten":[{"key":"file:/etc/motd","paths":["web/motd","base/motd"]}],"waiting":[{"key":"apt:curl","paths":["web/tools"]}],"held_by_others":[]}}"#;
         let event = AppUpdate::SetHoldsUnnamed(unnamed.clone());
         assert_eq!(serde_json::to_string(&event).unwrap(), line);
         let read: AppUpdate = serde_json::from_str(line).unwrap();
@@ -3822,6 +3871,43 @@ mod tests {
             ]
         );
         assert_eq!(Unnamed::default().words(), Vec::<String>::new());
+    }
+
+    /// The fold keeps a key another set of the machine holds beside the
+    /// tree, with that set's name, as the event's line on the wire gives
+    /// it, and the words a reader shows name each set. The stream's
+    /// version rose with the list.
+    #[test]
+    fn a_view_fed_the_event_holds_a_key_another_set_holds_with_that_set_s_name() {
+        const { assert!(STREAM_VERSION >= 47) };
+        let held = |path: &str, sets: &[&str]| HeldByOthers {
+            key: key(path),
+            paths: vec!["web/motd".parse().unwrap()],
+            sets: sets.iter().map(|set| (*set).to_owned()).collect(),
+        };
+        let unnamed = Unnamed {
+            held_by_others: vec![
+                held("/etc/motd", &["wormfarm-nas"]),
+                held("/etc/issue", &["infra", "wormfarm-nas"]),
+            ],
+            ..Unnamed::default()
+        };
+        let line = r#"{"SetHoldsUnnamed":{"no_set":false,"forgotten":[],"waiting":[],"held_by_others":[{"key":"file:/etc/motd","paths":["web/motd"],"sets":["wormfarm-nas"]},{"key":"file:/etc/issue","paths":["web/motd"],"sets":["infra","wormfarm-nas"]}]}}"#;
+        let event = AppUpdate::SetHoldsUnnamed(unnamed.clone());
+        assert_eq!(serde_json::to_string(&event).unwrap(), line);
+        let read: AppUpdate = serde_json::from_str(line).unwrap();
+
+        let v = AppView::default().update(read).unwrap();
+        assert_eq!(v.set_holds_unnamed, Some(unnamed.clone()));
+        assert_eq!(
+            unnamed.words(),
+            [
+                "the description stopped naming 2 thing(s) another set of the machine still \
+                 holds, which an apply drops from this run's set and never removes: \
+                 file:/etc/motd (web/motd), held by the set wormfarm-nas; \
+                 file:/etc/issue (web/motd), held by the sets infra, wormfarm-nas"
+            ]
+        );
     }
 
     #[test]

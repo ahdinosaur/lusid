@@ -83,7 +83,7 @@ use tokio_util::sync::CancellationToken;
 use lusid_apply::Read;
 use lusid_apply_stdio::{
     Answer, AppUpdate, AtomAnswer, ChangeSet, FiredHandler, ListedRun, RunEnding, RunError,
-    RunErrorKind, RunName, RunNameError, RunStart, Runs, StreamReader, Unnamed, UnnamedKey,
+    RunErrorKind, RunName, RunNameError, RunStart, Runs, StreamReader, Unnamed,
 };
 use lusid_machine::Remote;
 use lusid_plan::{
@@ -577,7 +577,7 @@ struct Shortened {
 }
 
 /// The most bytes of JSON a tool gives of each list of the keys a run's
-/// set holds that the plan stopped naming. Two such lists and the words
+/// set holds that the plan stopped naming. Three such lists and the words
 /// beside them are then under [`bound::MAX_ITEM_BYTES`], so the event is
 /// an entry of `run_events` whatever its set holds.
 const UNNAMED_LIST_BYTES: usize = bound::MAX_TEXT_BYTES / 2;
@@ -588,7 +588,7 @@ const UNNAMED_LIST_BYTES: usize = bound::MAX_TEXT_BYTES / 2;
 #[derive(Debug, PartialEq, Serialize)]
 struct UnnamedShown {
     /// Whether the machine holds no set of the run's name: nothing is
-    /// known of what the plan stopped naming, and both lists are empty.
+    /// known of what the plan stopped naming, and every list is empty.
     no_set: bool,
 
     /// The things lusid found or changed, which an apply forgets and
@@ -605,22 +605,33 @@ struct UnnamedShown {
 
     /// What was cut from `waiting`.
     waiting_cut: Option<bound::Cut>,
+
+    /// The things another set of the machine still holds, which an apply
+    /// drops from the run's set and never removes: each by its `key`,
+    /// with the `paths` that declared it and the `sets` that hold it.
+    held_by_others: Vec<serde_json::Value>,
+
+    /// What was cut from `held_by_others`.
+    held_by_others_cut: Option<bound::Cut>,
 }
 
 impl UnnamedShown {
     fn of(unnamed: &Unnamed) -> Self {
-        let fit = |keys: &[UnnamedKey]| {
+        fn fit<T: Serialize>(keys: &[T]) -> (Vec<serde_json::Value>, Option<bound::Cut>) {
             bound::fit(keys, UNNAMED_LIST_BYTES)
-                .expect("a key and a path are each written as a JSON string")
-        };
+                .expect("a key, a path and a set's name are each written as a JSON string")
+        }
         let (forgotten, forgotten_cut) = fit(&unnamed.forgotten);
         let (waiting, waiting_cut) = fit(&unnamed.waiting);
+        let (held_by_others, held_by_others_cut) = fit(&unnamed.held_by_others);
         Self {
             no_set: unnamed.no_set,
             forgotten,
             forgotten_cut,
             waiting,
             waiting_cut,
+            held_by_others,
+            held_by_others_cut,
         }
     }
 }
@@ -2719,13 +2730,17 @@ impl<V: DevVms> Server<V> {
             Nothing is refused for it, and an apply writes its own plan file's name over the other. \
             `set_holds_unnamed` is null, but where the machine has no set of that name yet, \
             or its set holds keys that no part of the plan names any more, under the selection where `select` was given. \
-            It then holds `no_set`, and two lists of such keys, each with the `paths` that declared it: \
+            It then holds `no_set`, and three lists of such keys, each with the `paths` that declared it: \
             `forgotten`, the things lusid found or changed, which an apply drops from the set \
             and leaves on the machine as lusid last left them, \
-            and `waiting`, the things lusid made, which stay on the machine and in the set \
-            until their type has an undo. Nothing on the machine is removed. \
-            Each list is cut at a whole key to 2 KiB, and `forgotten_cut` or `waiting_cut` then says \
-            how many of how many it holds. A preview of a part lists only keys recorded under its selection. \
+            `waiting`, the things lusid made, which stay on the machine and in the set \
+            until their type has an undo, \
+            and `held_by_others`, the things another managed set of the machine still holds, \
+            whatever lusid did first to them, each with the `sets` that hold it by name: \
+            an apply drops such a key from this set and never removes the thing. \
+            Nothing on the machine is removed. \
+            Each list is cut at a whole key to 2 KiB, and `forgotten_cut`, `waiting_cut` or \
+            `held_by_others_cut` then says how many of how many it holds. A preview of a part lists only keys recorded under its selection. \
             The run is a preview: it probes every atom of every epoch and runs no operation. \
             A probe reads the machine, and the probe of a `@resource/command` atom runs \
             the command the plan gives it as `is_installed`. \
@@ -3293,9 +3308,11 @@ impl<V: DevVms> Server<V> {
             names any more, once, before the first probe: `no_set` where the machine has no set yet, \
             the keys `forgotten`, things lusid found or changed, which an apply has dropped from \
             the set and left on the machine and a preview only lists, \
-            and the keys `waiting`, things lusid made, which stay in the set until their type has an undo. \
+            the keys `waiting`, things lusid made, which stay in the set until their type has an undo, \
+            and the keys `held_by_others`, things another managed set of the machine still holds, \
+            each with the `sets` that hold it by name, which an apply has dropped from this set and never removes. \
             Each key is with the `paths` that declared it, and each list is cut at a whole key to 2 KiB, \
-            with `forgotten_cut` or `waiting_cut` saying how many of how many it holds. \
+            with `forgotten_cut`, `waiting_cut` or `held_by_others_cut` saying how many of how many it holds. \
             No result of this tool holds what an operation printed: an `OperationOutput` entry \
             stands for each chunk of output from its `seq` through its `through`, and holds how many \
             `chunks` and `bytes` the operation wrote on `stdout` and on `stderr`, and none of them. \

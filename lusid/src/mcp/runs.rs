@@ -1790,13 +1790,14 @@ mod tests {
 
     /// The events tool returns what a run's set holds that the plan
     /// stopped naming as an entry: a forgotten key and a waiting one,
-    /// each with its paths. A list over its bound is cut at a whole key
+    /// each with its paths, and a key another set holds, with that
+    /// set's name. A list over its bound is cut at a whole key
     /// and says so, so the entry is under an item's bound whatever the
     /// set holds, and is never a stub.
     #[test]
     fn the_entry_of_what_a_set_holds_unnamed_gives_a_forgotten_key_and_a_waiting_one_and_cuts_a_long_list()
      {
-        use lusid_apply_stdio::{Unnamed, UnnamedKey};
+        use lusid_apply_stdio::{HeldByOthers, STREAM_VERSION, Unnamed, UnnamedKey};
         let key = |key: String, path: &str| UnnamedKey {
             key: key.parse().expect("a key"),
             paths: vec![path.parse().expect("a path")],
@@ -1804,17 +1805,30 @@ mod tests {
         let many: Vec<UnnamedKey> = (0..400)
             .map(|index| key(format!("file:/srv/{index:04}"), "web/files"))
             .collect();
+        let held = |key: String| HeldByOthers {
+            key: key.parse().expect("a key"),
+            paths: vec!["web/files".parse().expect("a path")],
+            sets: vec!["wormfarm-nas".to_owned()],
+        };
+        let many_held: Vec<HeldByOthers> = (0..400)
+            .map(|index| held(format!("file:/srv/{index:04}")))
+            .collect();
+        const { assert!(STREAM_VERSION >= 47) };
         let record = [
-            AppUpdate::StreamVersion { version: 46 },
+            AppUpdate::StreamVersion {
+                version: STREAM_VERSION,
+            },
             AppUpdate::SetHoldsUnnamed(Unnamed {
                 no_set: false,
                 forgotten: vec![key("file:/etc/motd".into(), "web/motd")],
                 waiting: vec![key("apt:curl".into(), "web/tools")],
+                held_by_others: vec![held("file:/etc/issue".into())],
             }),
             AppUpdate::SetHoldsUnnamed(Unnamed {
                 no_set: false,
                 forgotten: many.clone(),
                 waiting: many,
+                held_by_others: many_held,
             }),
             AppUpdate::RunEnded(RunEnding::Succeeded { had_changes: false }),
         ];
@@ -1832,13 +1846,23 @@ mod tests {
                 "forgotten_cut": null,
                 "waiting": [{ "key": "apt:curl", "paths": ["web/tools"] }],
                 "waiting_cut": null,
+                "held_by_others": [{
+                    "key": "file:/etc/issue",
+                    "paths": ["web/files"],
+                    "sets": ["wormfarm-nas"],
+                }],
+                "held_by_others_cut": null,
                 "shortened": [],
             })
         );
         let long = &whole["events"][2];
         assert_eq!(long["event"], "SetHoldsUnnamed", "no stub: {long}");
         assert!(long.to_string().len() <= bound::MAX_ITEM_BYTES, "{long}");
-        for (list, cut) in [("forgotten", "forgotten_cut"), ("waiting", "waiting_cut")] {
+        for (list, cut) in [
+            ("forgotten", "forgotten_cut"),
+            ("waiting", "waiting_cut"),
+            ("held_by_others", "held_by_others_cut"),
+        ] {
             let returned = long[list].as_array().expect("a list").len();
             assert!(returned > 0 && returned < 400, "{returned}");
             assert_eq!(long[cut], json!({ "returned": returned, "total": 400 }));

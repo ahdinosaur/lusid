@@ -13,11 +13,11 @@ use crate::harness::{Run, SET, Scratch, ScratchVarLib, Who, grants_root, sets_di
 use crate::preview::change_set;
 use crate::set::{A_PROBE_STARTS, set_file};
 
-const UNNAMED: &str = "SetHoldsUnnamed";
+pub(crate) const UNNAMED: &str = "SetHoldsUnnamed";
 
 /// The one event of `run` that says what its set holds that the plan
 /// stopped naming, which stands before the run's first probe.
-fn unnamed(run: &Run) -> &Value {
+pub(crate) fn unnamed(run: &Run) -> &Value {
     let said = run.events_named(UNNAMED);
     assert_eq!(said.len(), 1, "{run}");
     let place = |name: &str| {
@@ -33,13 +33,13 @@ fn unnamed(run: &Run) -> &Value {
 
 /// One key as the event lists it: the file `name` under the target of
 /// `scratch`, which the item at the path `name` declared.
-fn listed(scratch: &Scratch, name: &str) -> Value {
+pub(crate) fn listed(scratch: &Scratch, name: &str) -> Value {
     json!({ "key": file(scratch, name, "").0, "paths": [name] })
 }
 
 /// `plan`, as [`three_files`] gives it, with only the item of each of
 /// `kept` left in it: the plan has stopped naming the others.
-fn less(plan: &str, kept: &[&str]) -> String {
+pub(crate) fn less(plan: &str, kept: &[&str]) -> String {
     const ITEM: &str = "  - module:";
     let mut items = plan.split(ITEM);
     let head = items.next().expect("what stands before the first item");
@@ -76,6 +76,7 @@ fn a_dropped_file_lusid_found_is_left_reported_and_forgotten_and_one_lusid_chang
             "no_set": false,
             "forgotten": [listed(&scratch, "changed"), listed(&scratch, "found")],
             "waiting": [],
+            "held_by_others": [],
         }),
         "{run}"
     );
@@ -109,6 +110,7 @@ fn a_dropped_file_lusid_made_stays_in_the_set_and_on_the_machine_and_each_run_sa
         "no_set": false,
         "forgotten": [],
         "waiting": [listed(&scratch, "made")],
+        "held_by_others": [],
     });
 
     for args in [&["--yes"][..], &["--preview"][..], &["--yes"][..]] {
@@ -131,7 +133,12 @@ fn a_machine_with_no_set_has_no_candidate_and_the_run_says_so_and_an_apply_makes
     let scratch = Scratch::new();
     let sets = sets_dir(scratch.dir.path());
     let plan = three_files(&scratch);
-    let no_set = json!({ "no_set": true, "forgotten": [], "waiting": [] });
+    let no_set = json!({
+        "no_set": true,
+        "forgotten": [],
+        "waiting": [],
+        "held_by_others": [],
+    });
 
     let preview = scratch.preview(&plan);
     assert_eq!(*unnamed(&preview), no_set, "{preview}");
@@ -203,6 +210,7 @@ fn a_preview_reports_what_an_apply_would_forget_and_leaves_the_set_byte_for_byte
         "no_set": false,
         "forgotten": [listed(&scratch, "found")],
         "waiting": [],
+        "held_by_others": [],
     });
     assert_eq!(*unnamed(&preview), would, "{preview}");
     assert_eq!(fs::read(set_file(&sets)).expect("read the set"), before);
@@ -238,7 +246,7 @@ fn a_preview_reports_what_an_apply_would_forget_and_leaves_the_set_byte_for_byte
 /// A plan of the files `kept` and `dropped` under `target`, or of `kept`
 /// alone. A test makes `dropped` before the first apply, so lusid finds
 /// it.
-fn kept_and_dropped(target: &std::path::Path, dropped: bool) -> String {
+pub(crate) fn kept_and_dropped(target: &std::path::Path, dropped: bool) -> String {
     let item = |name: &str| {
         format!(
             r#"  - module: "@resource/file"

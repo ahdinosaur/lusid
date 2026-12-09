@@ -341,8 +341,8 @@ pub(crate) fn digest(update: &AppUpdate, app: &AppView) -> Option<String> {
             not_read,
         } => carried_in_lines(items, of_other_plans, not_read.as_ref()),
         AppUpdate::SetNamesAnotherPlan(another) => Some(format!("[set] {}", another.words())),
-        // A line for what is forgotten and one for what waits, or one
-        // for a machine with no set.
+        // A line for what is forgotten, one for what waits and one for
+        // what another set holds, or one for a machine with no set.
         AppUpdate::SetHoldsUnnamed(unnamed) => {
             let lines: Vec<String> = unnamed
                 .words()
@@ -2353,6 +2353,7 @@ mod tests {
             no_set: false,
             forgotten: vec![key("file:/etc/motd", "web/motd")],
             waiting: vec![key("apt:curl", "web/tools")],
+            held_by_others: Vec::new(),
         });
         assert_eq!(
             digest(&unnamed, &AppView::default()).as_deref(),
@@ -2374,6 +2375,28 @@ mod tests {
                 "[set] the machine holds no set of this run's name, so nothing the \
                  description stopped naming is known: nothing is forgotten, and nothing \
                  waits on an undo"
+            )
+        );
+    }
+
+    /// The plain log says in a line of its own which keys another set of
+    /// the machine holds, each with that set's name.
+    #[test]
+    fn the_plain_log_says_in_a_line_a_key_another_set_holds_with_that_set_s_name() {
+        let held = AppUpdate::SetHoldsUnnamed(lusid_apply_stdio::Unnamed {
+            held_by_others: vec![lusid_apply_stdio::HeldByOthers {
+                key: "file:/etc/motd".parse().expect("a key"),
+                paths: vec!["web/motd".parse().expect("a path")],
+                sets: vec!["wormfarm-nas".to_owned()],
+            }],
+            ..Default::default()
+        });
+        assert_eq!(
+            digest(&held, &AppView::default()).as_deref(),
+            Some(
+                "[set] the description stopped naming 1 thing(s) another set of the machine \
+                 still holds, which an apply drops from this run's set and never removes: \
+                 file:/etc/motd (web/motd), held by the set wormfarm-nas"
             )
         );
     }

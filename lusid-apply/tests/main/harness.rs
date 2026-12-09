@@ -489,6 +489,19 @@ impl ScratchVarLib {
     /// set's name, and handed no `--sets`. Its `sudo` is the `sh` script
     /// `sudo`, first on its `PATH`: no worker here reaches this machine's.
     fn worker(&self, name: &str, who: Who, plan: &str, args: &[&str], sudo: &str) -> Command {
+        self.worker_of_set(SET, name, who, plan, args, sudo)
+    }
+
+    /// [`worker`](Self::worker), told `set` as the name of its set.
+    fn worker_of_set(
+        &self,
+        set: &str,
+        name: &str,
+        who: Who,
+        plan: &str,
+        args: &[&str],
+        sudo: &str,
+    ) -> Command {
         let dir = self.dir_of(name);
         let root = dir.join("project");
         fs::create_dir_all(&root).expect("create the scratch project");
@@ -505,7 +518,7 @@ impl ScratchVarLib {
             .arg(&root)
             .arg("--plan")
             .arg(&plan_path)
-            .args(["--system", &declared(), "--set", SET])
+            .args(["--system", &declared(), "--set", set])
             .args(args);
         in_scratch(&mut command, &dir, Stdio::piped());
         command.env("PATH", path_with_programs(&dir, &[("sudo", sudo)]));
@@ -525,6 +538,15 @@ impl ScratchVarLib {
         answers: &[Say],
     ) -> Run {
         read_run(wait_on(self.worker(name, who, plan, args, sudo), answers))
+    }
+
+    /// Apply `plan` as root, as the worker named `name`, with every
+    /// epoch approved, under `set` as the name of its set: another
+    /// description of this machine's. Panics unless it succeeded.
+    pub(crate) fn apply_of_set(&self, set: &str, name: &str, plan: &str) {
+        let worker = self.worker_of_set(set, name, Who::Root, plan, &["--yes"], "exit 1");
+        let run = read_run(wait_on(worker, &[]));
+        assert_eq!(run.code, Some(0), "{run}");
     }
 
     /// Start the worker named `name` over `plan` as `who`, with `env`
