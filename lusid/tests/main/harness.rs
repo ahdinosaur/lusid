@@ -1533,6 +1533,17 @@ setup: (params, system) =>
       install: "true"
 "#;
 
+/// [`FAILING_PROBE_PLAN`] with the item of [`directory_plan`] of `path`
+/// ahead of its own: for a run after an apply of that plan, which made
+/// the directory. A plan that named nothing lusid made on the machine
+/// would be refused for that, before any probe.
+pub fn failing_probe_plan_beside_directory(path: &Path) -> String {
+    let (_, items) = FAILING_PROBE_PLAN
+        .split_once("setup: (params, system) =>\n")
+        .expect("the plan has a setup");
+    format!("{}{items}", directory_plan(path))
+}
+
 /// The program of [`program_then_command_plan`], as the project's source
 /// `tool`: it exits 0 once the file `installed` stands beside it, and
 /// non-zero until then.

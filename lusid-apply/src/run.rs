@@ -53,6 +53,13 @@
 //!   set's name, and says where the machine has no set, which leaves
 //!   nothing to read. No operation is asked for: the thing a dropped
 //!   key names stays as lusid last left it.
+//! - **A plan that names nothing lusid made.** Where the set records a
+//!   key as made, and every such key is a candidate, the run ends as it
+//!   begins ([`Ending::EveryMadeDropped`]), an apply and a preview alike:
+//!   a description emptied by mistake would read so. It is the one
+//!   effect of that call, so nothing is forgotten, no key is dropped as
+//!   another set's and nothing is probed. A candidate another set holds
+//!   counts, and so does one whose type has no undo.
 //! - **The change phase** ([`Phase::Change`]). The operations of the
 //!   epoch's changes are ordered into operation epochs, merged by family
 //!   within each, and run one at a time.
@@ -368,6 +375,12 @@ pub(crate) enum Ending<F> {
     /// The machine is not booted, and the run covers what cannot be
     /// applied to one: `refused`, never empty. Nothing was probed.
     RefusedOffline { refused: Vec<RefusedOffline> },
+
+    /// Every key the run's set records as made is one the plan stopped
+    /// naming: `dropped`, never empty. The run ended as it began, with
+    /// this as the one effect of [`Run::begin`]: nothing was forgotten,
+    /// no key was dropped as another set's, and nothing was probed.
+    EveryMadeDropped { dropped: Vec<DroppedMade> },
 
     /// What the run found in this epoch is not what its change set
     /// approved, so it stopped before the epoch's first operation.
@@ -685,6 +698,11 @@ impl Run {
     /// of a set that is written. Then the run says what the set holds
     /// that the plan stopped naming ([`AppUpdate::SetHoldsUnnamed`]):
     /// where there is such a key, and where there is no set.
+    ///
+    /// A run in which every key the set records as made is a candidate
+    /// ends here, with [`Ending::EveryMadeDropped`] as its one effect
+    /// ([`Candidates::every_made`]). The driver reads that ending out
+    /// of what this returns, and never becomes the set's writer.
     pub(crate) fn begin<F>(&mut self, held: Option<Vec<Entry>>, others: &Others) -> Vec<Effect<F>> {
         debug_assert!(
             matches!(self.stage, Stage::Started),
@@ -697,11 +715,19 @@ impl Run {
                 ..Unnamed::default()
             },
             Some(held) => {
+                let made = held.iter().filter(|entry| entry.first.made()).count();
+                let candidates = candidates(held, &self.tree, self.cover.as_ref(), others);
+                if let Some(dropped) = candidates.every_made(made) {
+                    self.stage = Stage::Ended;
+                    let effects = vec![Effect::End(Ending::EveryMadeDropped { dropped })];
+                    self.debug_assert_end_is_said(false, &effects);
+                    return effects;
+                }
                 let Candidates {
                     forgotten,
                     waiting,
                     held_by_others,
-                } = candidates(held, &self.tree, self.cover.as_ref(), others);
+                } = candidates;
                 let said = |entries: &[Entry]| -> Vec<UnnamedKey> {
                     let key_of = |entry: &Entry| UnnamedKey {
                         key: entry.key.clone(),
@@ -1937,6 +1963,47 @@ pub(crate) struct Candidates {
     pub(crate) held_by_others: Vec<(Entry, Vec<String>)>,
 }
 
+/// A key a managed set records as made that the plan stopped naming, as
+/// the refusal of a run that dropped every such key names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DroppedMade {
+    /// What the thing is on the machine.
+    pub key: AtomKey,
+    /// Where the plan declared it, as the set recorded it.
+    pub paths: Vec<PlanPath>,
+    /// The machine's other sets that hold the key, and none where it is
+    /// this set's alone.
+    pub sets: Vec<String>,
+}
+
+impl Candidates {
+    /// The candidates lusid made, where they are every key the set
+    /// records as made, of which there are `made`: those no other set
+    /// holds, then those another holds, each list in the set's order.
+    /// `None` where the set records no key as made, or keeps one: a
+    /// made key the plan still names, or one a run of a part passes
+    /// over.
+    ///
+    /// The line is read the stricter way. A candidate counts whatever
+    /// its undo would do, and whether another set holds it: a plan that
+    /// stopped naming everything lusid made reads as a description
+    /// emptied by mistake, whatever would become of each thing.
+    fn every_made(&self, made: usize) -> Option<Vec<DroppedMade>> {
+        let dropped = |entry: &Entry, sets: &[String]| DroppedMade {
+            key: entry.key.clone(),
+            paths: entry.paths.clone(),
+            sets: sets.to_vec(),
+        };
+        let ours = self.waiting.iter().map(|entry| dropped(entry, &[]));
+        let shared = self.held_by_others.iter();
+        let shared = shared.filter(|(entry, _)| entry.first.made());
+        let all: Vec<DroppedMade> = ours
+            .chain(shared.map(|(entry, sets)| dropped(entry, sets)))
+            .collect();
+        (made > 0 && all.len() == made).then_some(all)
+    }
+}
+
 /// Read `held`, the entries of a run's managed set, against `tree`, the
 /// whole plan, `cover`, the part of it the run covers, `None` for the
 /// whole, and `others`, the keys the machine's other sets hold. A pure
@@ -2459,6 +2526,16 @@ mod tests {
                         refused.iter().map(RefusedOffline::to_string).collect();
                     format!("-> end: refused offline: {}", refused.join("; "))
                 }
+                Effect::End(Ending::EveryMadeDropped { dropped }) => {
+                    let dropped: Vec<String> = dropped
+                        .iter()
+                        .map(|dropped| match dropped.sets.is_empty() {
+                            true => dropped.key.to_string(),
+                            false => format!("{} by {}", dropped.key, dropped.sets.join(" and ")),
+                        })
+                        .collect();
+                    format!("-> end: every made key dropped: {}", dropped.join(", "))
+                }
                 Effect::End(Ending::NotAsApproved {
                     resource_epoch,
                     differences,
@@ -2768,6 +2845,9 @@ mod tests {
             starting: Some(Did::Found),
         };
         let set = vec![
+            // The plan names one thing lusid made still, so the run is
+            // not refused.
+            held("file:/a", "a", MADE),
             held("apt:curl", "tools/curl", MADE),
             held("systemd:web.service", "web/unit", started),
             held("systemd:old.service", "web/old", stood),
@@ -2868,6 +2948,7 @@ mod tests {
     #[test]
     fn a_preview_says_what_an_apply_would_forget_and_asks_for_nothing_to_be_forgotten() {
         let set = vec![
+            held("file:/a", "a", MADE),
             held("file:/gone", "a/gone", FOUND),
             held("apt:curl", "tools", MADE),
         ];
@@ -2953,6 +3034,7 @@ mod tests {
     fn a_preview_says_what_another_set_holds_and_asks_for_nothing_and_a_run_of_a_part_passes_over_one_outside_its_selection()
      {
         let set = vec![
+            held("file:/a", "a", MADE),
             held("file:/b-shared", "b/shared", MADE),
             held("file:/c-shared", "c/shared", FOUND),
         ];
@@ -2980,6 +3062,157 @@ mod tests {
                  (b/shared) by infra]",
                 "-> probe, of epoch 0: 4 (ResourceStatesNodeStart file:/b)",
             ],
+        );
+    }
+
+    /// What a run handed `set` and `others` begins with, as an apply and
+    /// as a preview, which begin alike here: the selection is `names`.
+    fn begun_on(set: &[Entry], others: &Others, names: &[&str]) -> Vec<String> {
+        let [apply, preview] = [asks(), Writes::Off].map(|writes| {
+            let mut run = two_epochs_started(writes, names);
+            let begun: Vec<Effect<Failure>> = run.begin(Some(set.to_vec()), others);
+            if matches!(begun.last(), Some(Effect::End(_))) {
+                // The run has ended: what is fed after is dropped.
+                assert_eq!(step(&mut run, probed(2, present())), Vec::<String>::new());
+            }
+            told(&begun)
+        });
+        assert_eq!(apply, preview, "a preview is refused as an apply is");
+        apply
+    }
+
+    /// Every key the set records as made is a candidate: the run ends as
+    /// it begins, an apply and a preview alike, and the ending is its
+    /// one effect. So no probe is asked for, and no operation, nothing
+    /// is forgotten, though the set holds a dropped key lusid found, and
+    /// no key is dropped for another set's sake, though another set
+    /// holds one. The made key another set holds counts among them.
+    #[test]
+    fn a_run_in_which_every_key_the_set_records_as_made_is_a_candidate_is_refused_before_any_probe_with_no_operation_nothing_forgotten_and_no_key_dropped_for_another_set_s_sake()
+     {
+        let set = [
+            held("file:/found-gone", "a/found-gone", FOUND),
+            held("file:/made-ours", "a/made-ours", MADE),
+            held("file:/found-shared", "a/found-shared", FOUND),
+            held("file:/made-shared", "b/made-shared", MADE),
+            // The plan names it still, and lusid only found it.
+            held("file:/b", "b", FOUND),
+        ];
+        let others = Others::of([other_set(
+            "infra",
+            &["file:/found-shared", "file:/made-shared"],
+        )]);
+
+        assert_eq!(
+            begun_on(&set, &others, &[]),
+            ["-> end: every made key dropped: file:/made-ours, file:/made-shared by infra"],
+        );
+
+        // One made key alone, which another set holds: the costly case
+        // of the reading, refused though nothing would be removed.
+        let handed_over = [held("file:/made-shared", "b/made-shared", MADE)];
+        assert_eq!(
+            begun_on(&handed_over, &others, &[]),
+            ["-> end: every made key dropped: file:/made-shared by infra"],
+        );
+    }
+
+    /// The refusal reads no type's undo: a made file and a made thing of
+    /// another type, both dropped, are refused as two files are, and so
+    /// is a unit of which lusid made one aspect.
+    #[test]
+    fn a_set_of_a_made_file_and_a_made_thing_of_another_type_both_dropped_is_refused_the_same_way()
+    {
+        let started = First::Unit {
+            enabling: Did::Found,
+            starting: Some(Did::Made),
+        };
+        let set = [
+            held("file:/made", "web/made", MADE),
+            held("apt:curl", "tools/curl", MADE),
+            held("systemd:web.service", "web/unit", started),
+        ];
+
+        assert_eq!(
+            begun_on(&set, &Others::default(), &[]),
+            ["-> end: every made key dropped: file:/made, apt:curl, systemd:web.service"],
+        );
+    }
+
+    /// A set that records no key as made refuses nothing, though the
+    /// plan stopped naming every key it holds. Neither does one that
+    /// keeps a made key the plan still names beside the made keys it
+    /// dropped.
+    #[test]
+    fn a_set_with_no_key_recorded_as_made_and_one_that_keeps_a_made_key_the_plan_still_names_are_not_refused()
+     {
+        let probes = "-> probe, of epoch 0: 2 (ResourceStatesNodeStart file:/a), \
+                      4 (ResourceStatesNodeStart file:/b)";
+        let none_made = [
+            held("file:/found-gone", "a/found-gone", FOUND),
+            held("file:/changed-gone", "a/changed-gone", CHANGED),
+        ];
+        let mut run = two_epochs_started(asks(), &[]);
+        let begun: Vec<Effect<Failure>> = run.begin(Some(none_made.to_vec()), &Others::default());
+        assert_eq!(
+            told(&begun),
+            [
+                "-> forget: file:/found-gone, file:/changed-gone",
+                "SetHoldsUnnamed: forgotten [file:/found-gone (a/found-gone), file:/changed-gone \
+                 (a/changed-gone)], waiting []",
+                probes,
+            ],
+        );
+
+        let keeps_one = [
+            held("file:/a", "a", MADE),
+            held("file:/made-gone", "a/made-gone", MADE),
+        ];
+        assert_eq!(
+            begun_on(&keeps_one, &Others::default(), &[]),
+            [
+                "SetHoldsUnnamed: forgotten [], waiting [file:/made-gone (a/made-gone)]",
+                probes,
+            ],
+        );
+        // An empty set holds no made key either.
+        assert_eq!(begun_on(&[], &Others::default(), &[]), [probes]);
+    }
+
+    /// A run of a part has as candidates only the keys under its
+    /// selection, and is held against every made key of the set. So it
+    /// is refused where those candidates are every made key, and not
+    /// where the set holds a made key outside the selection, dropped or
+    /// not.
+    #[test]
+    fn a_run_of_a_part_is_refused_only_where_its_candidates_are_every_made_key_of_the_set() {
+        let under_b = [
+            held("file:/b-made", "b/made", MADE),
+            held("apt:b-tool", "b/tool", MADE),
+            held("file:/c-found", "c/found", FOUND),
+        ];
+        assert_eq!(
+            begun_on(&under_b, &Others::default(), &["b"]),
+            ["-> end: every made key dropped: file:/b-made, apt:b-tool"],
+        );
+
+        // A made key the plan dropped too, recorded outside the
+        // selection: the run of the part passes over it, so it is no
+        // candidate of this run, and the run goes on. A run of the
+        // whole plan reads it, and is refused.
+        let mut and_outside = under_b.to_vec();
+        and_outside.push(held("file:/c-made", "c/made", MADE));
+        assert_eq!(
+            begun_on(&and_outside, &Others::default(), &["b"]),
+            [
+                "SetHoldsUnnamed: forgotten [], waiting [file:/b-made (b/made), apt:b-tool \
+                 (b/tool)]",
+                "-> probe, of epoch 0: 4 (ResourceStatesNodeStart file:/b)",
+            ],
+        );
+        assert_eq!(
+            begun_on(&and_outside, &Others::default(), &[]),
+            ["-> end: every made key dropped: file:/b-made, apt:b-tool, file:/c-made"],
         );
     }
 

@@ -595,6 +595,24 @@ impl ScratchVarLib {
         lines
     }
 
+    /// Put `to` in place of each `from` in the file at `path` under this
+    /// machine's `/var/lib`, as root there, and keep the file's mode.
+    /// `from` is read as a pattern of `sed`, and neither text holds a
+    /// `|`.
+    pub(crate) fn replace_in(&self, path: &str, from: &str, to: &str) {
+        let (script, path) = (format!("s|{from}|{to}|g"), format!("/var/lib/{path}"));
+        let mut sed = self.in_the_namespace(&["sed", "-i", &script, &path]);
+        let output = within_budget("the edit under the scratch /var/lib", move || {
+            sed.stdin(Stdio::null()).output()
+        })
+        .expect("start sed in the namespace");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
     /// What the file at `path` under this machine's `/var/lib` holds.
     pub(crate) fn read(&self, path: &str) -> String {
         fs::read_to_string(self.dir.path().join("var-lib").join(path))

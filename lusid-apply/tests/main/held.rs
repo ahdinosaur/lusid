@@ -1973,15 +1973,18 @@ fn a_set_has_one_writer_at_a_time_and_a_second_run_that_would_write_it_is_refuse
     let held = gate.held(&worker);
 
     // In a scratch directory of its own, so that the records' rule of one
-    // apply at a time for a user does not refuse it first.
+    // apply at a time for a user does not refuse it first. Its plan is
+    // the first's, as the set's other user would run the one
+    // description: a plan that named nothing the first made would be
+    // refused for that.
     let second = Scratch::new();
-    let second_plan = crate::set::probing_plan(&second.target());
+    let second_plan = &plan;
     let args = &["--yes"];
     let refused = crate::harness::run_keeping_sets_in(
         second.dir.path(),
         &sets,
         "plan.lusid",
-        &second_plan,
+        second_plan,
         args,
     );
 
@@ -1997,7 +2000,7 @@ fn a_set_has_one_writer_at_a_time_and_a_second_run_that_would_write_it_is_refuse
         second.dir.path(),
         &sets,
         "plan.lusid",
-        &second_plan,
+        second_plan,
         &["--preview"],
     );
     assert_eq!(previewed.code, Some(0), "{previewed}");
@@ -2014,7 +2017,7 @@ fn a_set_has_one_writer_at_a_time_and_a_second_run_that_would_write_it_is_refuse
         second.dir.path(),
         &sets,
         "plan.lusid",
-        &second_plan,
+        second_plan,
         args,
     );
     assert_eq!(run.code, Some(0), "{run}");
@@ -2178,6 +2181,13 @@ setup: (params, system) =>
     )
 }
 
+/// [`made_with_no_handler_plan`] with its item under another id: the
+/// item `made` is gone, and the plan still names the file lusid made, so
+/// the run is not refused as one that names nothing lusid made.
+fn made_under_another_item_plan(target: &Path) -> String {
+    made_with_no_handler_plan(target).replace("id: \"made\"", "id: \"moved\"")
+}
+
 /// The plan gives the item no handlers to fire now: its `on_change` was
 /// taken out, or the item was. What was owed is dropped, and the stream
 /// says so with why. Nothing runs, and nothing is owed after.
@@ -2188,12 +2198,14 @@ fn what_is_owed_for_an_item_the_plan_has_dropped_or_given_no_on_change_is_droppe
             made_with_no_handler_plan as fn(&Path) -> String,
             "NoOnChange",
         ),
-        (one_directory_plan as fn(&Path) -> String, "ItemGone"),
+        (
+            made_under_another_item_plan as fn(&Path) -> String,
+            "ItemGone",
+        ),
     ];
     for (plan, why) in cases {
         let scratch = Scratch::new();
         stopped_between_a_change_and_its_handlers(&scratch);
-        // The other plan's directory is one more name in the target.
         let before = scratch.target_holds().len();
 
         let second = scratch.run(&plan(&scratch.target()), &["--yes"]);
@@ -2206,11 +2218,41 @@ fn what_is_owed_for_an_item_the_plan_has_dropped_or_given_no_on_change_is_droppe
         );
         let holds = scratch.target_holds();
         assert!(
-            !holds.contains(&"one".to_owned()) && holds.len() <= before + 1,
+            !holds.contains(&"one".to_owned()) && holds.len() == before,
             "no handler ran: {holds:?}"
         );
         assert_eq!(left_owed(&newest_record(&scratch)), [] as [&str; 0]);
     }
+}
+
+/// A plan that names nothing lusid made is refused, and the refused
+/// apply drops nothing that is owed: the item `made` is gone from the
+/// plan it was refused for, and its handlers stay owed. The next apply
+/// of the plan as it was carries them in and fires them.
+#[test]
+fn an_apply_refused_for_naming_nothing_lusid_made_leaves_what_is_owed_owed() {
+    let scratch = Scratch::new();
+    let first = stopped_between_a_change_and_its_handlers(&scratch);
+
+    let refused = scratch.run(&one_directory_plan(&scratch.target()), &["--yes"]);
+
+    assert_eq!(refused.code, Some(1), "{refused}");
+    assert!(
+        refused.events_named("HandlersDropped").is_empty(),
+        "{refused}"
+    );
+    assert_eq!(left_owed(&newest_record(&scratch)), ["made"], "{refused}");
+
+    let plan = three_operations_plan(&scratch.target(), "true");
+    let mended = scratch.run(&plan, &["--yes"]);
+
+    assert_eq!(mended.code, Some(0), "{mended}");
+    assert_eq!(
+        carried_in(&mended)["items"],
+        made_left_by(&first),
+        "{mended}"
+    );
+    assert_eq!(scratch.target_holds(), ["made", "one", "two"], "{mended}");
 }
 
 /// What is owed is matched to a plan by the plan file's name. A run of
@@ -2684,10 +2726,12 @@ fn a_worker_that_is_not_root_is_refused_by_name_while_a_worker_that_is_root_writ
         "a machine's sets have one writer at a time",
     ];
     // Each in a directory of its own, so that the records' rule of one
-    // apply at a time for a user refuses neither first.
-    let plan_of = |name: &str| crate::set::probing_plan(&machine.dir_of(name).join("target"));
+    // apply at a time for a user refuses neither first, and all of the
+    // one description: a plan that named nothing the set records as
+    // made would be refused for that.
+    let plan = crate::set::probing_plan(&machine.dir_of("shared").join("target"));
     let run = |name: &str, who: Who, args: &[&str]| {
-        machine.run(name, who, &plan_of(name), args, &grants_root(), &[])
+        machine.run(name, who, &plan, args, &grants_root(), &[])
     };
     let refused = |name: &str, who: Who| {
         let refused = run(name, who, &["--yes"]);
@@ -2708,7 +2752,7 @@ fn a_worker_that_is_not_root_is_refused_by_name_while_a_worker_that_is_root_writ
         let worker = machine.start(
             writer,
             who_writes,
-            &plan_of(writer),
+            &plan,
             &["--yes"],
             &grants_root(),
             &[gate.hold_at(crate::set::A_PROBE_STARTS)],

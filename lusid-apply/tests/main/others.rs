@@ -10,8 +10,8 @@ use serde_json::{Value, json};
 
 use crate::entries::{file, readings, readings_in, three_files};
 use crate::harness::{Run, SET, Scratch, ScratchVarLib, Who, grants_root, sets_dir};
-use crate::set::{assert_refused_before_any_probe, names_in, set_file};
-use crate::unnamed::{UNNAMED, kept_and_dropped, less, listed, unnamed};
+use crate::set::{assert_refused_before_any_probe, files_in, names_in, set_file};
+use crate::unnamed::{UNNAMED, and_stays, kept_and_dropped, less, listed, unnamed};
 
 /// The name of the other set a test here puts beside the run's own.
 const OTHER: &str = "another";
@@ -58,14 +58,13 @@ fn held_by(scratch: &Scratch, name: &str, sets: &[&str]) -> Value {
 }
 
 /// Assert that `run` ran no operation and that all three files of
-/// [`three_files`] stand.
+/// [`three_files`] stand. The file [`and_stays`] adds is not looked at:
+/// no plan here stops naming it.
 fn assert_nothing_removed(run: &Run, scratch: &Scratch) {
     assert!(run.events_named("OperationApplyStart").is_empty(), "{run}");
-    assert_eq!(
-        scratch.target_holds(),
-        ["changed", "found", "made"],
-        "{run}"
-    );
+    let mut holds = scratch.target_holds();
+    holds.retain(|name| name != "stays");
+    assert_eq!(holds, ["changed", "found", "made"], "{run}");
 }
 
 #[test]
@@ -73,10 +72,10 @@ fn a_dropped_key_lusid_made_that_another_set_holds_is_dropped_from_the_run_s_set
  {
     let scratch = Scratch::new();
     let sets = sets_dir(scratch.dir.path());
-    let plan = three_files(&scratch);
+    let plan = and_stays(&scratch, &three_files(&scratch));
     scratch.apply(&plan);
     let theirs = another_set(&scratch, &sets, OTHER, &["made"]);
-    let less = less(&plan, &["changed", "found"]);
+    let less = less(&plan, &["changed", "found", "stays"]);
 
     let run = scratch.run(&less, &["--yes"]);
 
@@ -98,6 +97,7 @@ fn a_dropped_key_lusid_made_that_another_set_holds_is_dropped_from_the_run_s_set
         [
             file(&scratch, "changed", "changed"),
             file(&scratch, "found", "found"),
+            file(&scratch, "stays", "made"),
         ],
         "{run}"
     );
@@ -146,19 +146,12 @@ fn a_dropped_key_lusid_found_that_another_set_holds_is_forgotten_with_that_set_s
 fn a_preview_reports_a_key_another_set_holds_with_that_set_s_name_and_writes_nothing() {
     let scratch = Scratch::new();
     let sets = sets_dir(scratch.dir.path());
-    let plan = three_files(&scratch);
+    let plan = and_stays(&scratch, &three_files(&scratch));
     scratch.apply(&plan);
     another_set(&scratch, &sets, OTHER, &["made", "found"]);
-    let held = |sets: &Path| -> Vec<(String, Vec<u8>)> {
-        let read = |name: String| {
-            let holds = fs::read(sets.join(&name)).expect("read the file");
-            (name, holds)
-        };
-        names_in(sets).into_iter().map(read).collect()
-    };
-    let before = held(&sets);
+    let before = files_in(&sets);
 
-    let preview = scratch.preview(&less(&plan, &["changed"]));
+    let preview = scratch.preview(&less(&plan, &["changed", "stays"]));
 
     assert_eq!(
         *unnamed(&preview),
@@ -173,7 +166,7 @@ fn a_preview_reports_a_key_another_set_holds_with_that_set_s_name_and_writes_not
         }),
         "{preview}"
     );
-    assert_eq!(held(&sets), before, "{preview}");
+    assert_eq!(files_in(&sets), before, "{preview}");
     assert_eq!(before.len(), 2, "the two sets, and nothing beside them");
     assert_nothing_removed(&preview, &scratch);
 }
@@ -185,12 +178,12 @@ fn a_preview_reports_a_key_another_set_holds_with_that_set_s_name_and_writes_not
 fn a_dropped_key_lusid_made_that_no_other_set_holds_still_waits_on_its_type_s_undo() {
     let scratch = Scratch::new();
     let sets = sets_dir(scratch.dir.path());
-    let plan = three_files(&scratch);
+    let plan = and_stays(&scratch, &three_files(&scratch));
     scratch.apply(&plan);
     another_set(&scratch, &sets, OTHER, &["found", "elsewhere"]);
     let before = fs::read_to_string(set_file(&sets)).expect("read the set");
 
-    let run = scratch.run(&less(&plan, &["changed", "found"]), &["--yes"]);
+    let run = scratch.run(&less(&plan, &["changed", "found", "stays"]), &["--yes"]);
 
     assert_eq!(run.code, Some(0), "{run}");
     assert_eq!(

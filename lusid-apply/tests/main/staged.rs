@@ -61,11 +61,14 @@ fn a_worker_told_what_was_staged_for_its_run_removes_it_at_the_run_s_end_however
     assert!(!staged.exists(), "{run}");
 
     // A run that stops as not as approved: the directory its change set
-    // approved the making of is there already.
+    // approved the making of is there already. The preview is of the
+    // same plan, in a scratch directory of its own with no set: a plan
+    // that named nothing the machine's set records as made would be
+    // refused for that first.
     let other = Scratch::new();
-    let plan = one_directory_plan(&other.target());
+    fs::remove_dir(scratch.target().join("made")).expect("change the scratch target");
     let approved = change_set(&other.preview(&plan)).to_string();
-    fs::create_dir(other.target().join("made")).expect("change the scratch target");
+    fs::create_dir(scratch.target().join("made")).expect("change the scratch target");
     let staged = machine.stage("stops", &plan);
     let staged_change_set = staged.join("change-set.json");
     fs::write(&staged_change_set, approved).expect("stage the change set");

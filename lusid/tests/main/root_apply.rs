@@ -907,7 +907,11 @@ fn a_plan_in_a_root_reads_the_entry_s_hostname_and_user_and_gives_the_tree_its_o
     assert!(root.at("var/lib/built-box.deploy").is_file(), "{run}");
 
     // The entry of this machine, read by the way its entry gives and
-    // inside a root, is one tree.
+    // inside a root, is one tree. Inside a root of its own, which holds
+    // no set: the two entries write one set's name, the plan names a
+    // file by the entry's hostname, and a run that names nothing the
+    // root's set records as made is refused.
+    let root = ScratchRoot::new();
     let here = Hostname::get().unwrap().to_string();
     project.add_machine("here", &here, user);
     let local = project.lusid(&["preview", "here", "--json"]);

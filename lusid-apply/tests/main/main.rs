@@ -5,6 +5,7 @@ mod approved;
 mod certificates;
 mod command;
 mod entries;
+mod every_made;
 mod final_event;
 mod harness;
 mod held;

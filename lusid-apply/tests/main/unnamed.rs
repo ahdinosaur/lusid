@@ -54,6 +54,22 @@ pub(crate) fn less(plan: &str, kept: &[&str]) -> String {
     format!("{head}{kept}")
 }
 
+/// `plan`, as [`three_files`] gives it, with one more item, `stays`: a
+/// file with nothing at its path, which lusid makes. A test whose plan
+/// stops naming `made` keeps `stays`, so that the set records a made key
+/// the plan still names: a plan that names none is refused.
+pub(crate) fn and_stays(scratch: &Scratch, plan: &str) -> String {
+    format!(
+        r#"{plan}  - module: "@resource/file"
+    id: "stays"
+    params:
+      state: "present"
+      path: "{}/stays"
+"#,
+        scratch.target().display()
+    )
+}
+
 /// What the file `name` under the target of `scratch` holds.
 fn holds(scratch: &Scratch, name: &str) -> String {
     fs::read_to_string(scratch.target().join(name)).expect("read the file")
@@ -102,10 +118,10 @@ fn a_dropped_file_lusid_found_is_left_reported_and_forgotten_and_one_lusid_chang
 fn a_dropped_file_lusid_made_stays_in_the_set_and_on_the_machine_and_each_run_says_that_it_waits() {
     let scratch = Scratch::new();
     let sets = sets_dir(scratch.dir.path());
-    let plan = three_files(&scratch);
+    let plan = and_stays(&scratch, &three_files(&scratch));
     scratch.apply(&plan);
     let before = fs::read_to_string(set_file(&sets)).expect("read the set");
-    let less = less(&plan, &["changed", "found"]);
+    let less = less(&plan, &["changed", "found", "stays"]);
     let waits = json!({
         "no_set": false,
         "forgotten": [],
@@ -124,7 +140,10 @@ fn a_dropped_file_lusid_made_stays_in_the_set_and_on_the_machine_and_each_run_sa
             before,
             "{run}"
         );
-        assert_eq!(scratch.target_holds(), ["changed", "found", "made"]);
+        assert_eq!(
+            scratch.target_holds(),
+            ["changed", "found", "made", "stays"]
+        );
     }
 }
 

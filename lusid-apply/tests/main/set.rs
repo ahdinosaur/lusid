@@ -39,6 +39,16 @@ fn said_beside_its_entries(mut set: Value) -> Value {
     set
 }
 
+/// The files of `dir`, each by its name with its bytes, in the names'
+/// order.
+pub(crate) fn files_in(dir: &Path) -> Vec<(String, Vec<u8>)> {
+    let read = |name: String| {
+        let holds = fs::read(dir.join(&name)).expect("read the file");
+        (name, holds)
+    };
+    names_in(dir).into_iter().map(read).collect()
+}
+
 /// The names of what `dir` holds, in order.
 pub(crate) fn names_in(dir: &Path) -> Vec<String> {
     let mut names: Vec<String> = fs::read_dir(dir)
@@ -235,7 +245,7 @@ fn a_preview_writes_no_set_and_makes_no_directory() {
 
 /// The event by which a run says that its set names another plan file
 /// than its own.
-const ANOTHER_PLAN: &str = "SetNamesAnotherPlan";
+pub(crate) const ANOTHER_PLAN: &str = "SetNamesAnotherPlan";
 
 /// Where the first event of `name` stands among the events of `run`.
 fn place_of(run: &Run, name: &str) -> usize {
@@ -570,7 +580,12 @@ fn where_sudo_is_refused_an_apply_by_a_worker_that_is_not_root_ends_before_any_p
 
         // Beside a set that root's own apply left: the preview reads it,
         // and the refused apply leaves it as it was.
-        let root_s = probing_plan(&machine.dir_of("root").join("target"));
+        // Root's apply finds its directory there, so its set records
+        // nothing as made: the worker's plan names none of the set's
+        // keys, and a plan that named no made key would be refused.
+        let root_s_target = machine.dir_of("root").join("target");
+        fs::create_dir(root_s_target.join("made")).expect("make what root's apply finds");
+        let root_s = probing_plan(&root_s_target);
         let kept = machine.run("root", Who::Root, &root_s, &["--yes"], sudo, &[]);
         assert_eq!(kept.code, Some(0), "{kept}");
         for (args, code) in [(&["--preview"][..], 0), (&["--yes"][..], 2)] {

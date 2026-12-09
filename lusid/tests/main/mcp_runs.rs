@@ -17,7 +17,8 @@ use lusid_apply_stdio::{AppUpdate, Sequenced};
 
 use crate::approved_apply::{chain_project, previewed};
 use crate::harness::{
-    FAILING_PROBE_PLAN, MACHINE, McpClient, PLAN_NAME, Run, ScratchProject, directory_plan,
+    MACHINE, McpClient, PLAN_NAME, Run, ScratchProject, directory_plan,
+    failing_probe_plan_beside_directory,
 };
 use crate::mcp::{MAX_LIST_BYTES, call_with, directories_plan, text, value};
 
@@ -153,7 +154,7 @@ fn after_an_apply_of_a_scratch_plan_the_runs_tool_lists_the_run_with_how_it_ende
     let applied = project.lusid(&["--no-tui", "apply", MACHINE, "--yes"]);
     assert_eq!(applied.code, Some(0), "{applied}");
     // A second apply, which fails at a probe.
-    project.write_plan(FAILING_PROBE_PLAN);
+    project.write_plan(&failing_probe_plan_beside_directory(&project.target()));
     let failed = project.lusid(&["--no-tui", "apply", MACHINE, "--yes"]);
     assert_eq!(failed.code, Some(1), "{failed}");
     // What the command lists, which holds each run's name and its times.

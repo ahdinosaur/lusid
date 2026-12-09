@@ -1769,6 +1769,18 @@ A preview or an apply also says what the machine's set holds that the descriptio
 
 - A run whose set holds nothing the description stopped naming has no such line.
 
+A run whose description names none of the things its set records as made by lusid is refused, a preview and an apply alike. A description emptied by mistake reads so, and a removal would then take everything lusid made on the machine:
+
+```
+run failed (plan): plans/web.lusid: the plan names none of the 1 thing(s) its managed set records as made by lusid, as a description emptied by mistake would: apt:curl (web/tools). A run that would remove every thing lusid made is refused: nothing was probed, nothing is forgotten, and the set is as it was. There are two roads out. To have a thing removed, keep its item and say so in it, as a file's `state: "absent"` does. To have lusid leave a thing and forget it, a plan names the keys to forget, which no plan can do yet
+```
+
+- **Nothing is probed or forgotten, and the set is not written.** The set is as it was, and no `[set]` line of what the description stopped naming is written. What an earlier apply left owed stays owed. The run exits `1`.
+- **Every thing lusid made counts**, whatever its type, and one that another set of the machine still holds too: the message names that set. A thing lusid only found or changed never counts, so a set that records nothing as made refuses nothing.
+- **One thing lusid made that the description still names is enough** for the run to go on.
+- **A run of a part** is refused only where the things declared under its selection are every thing lusid made in the set.
+- **The road out today** is the word in the item: keep the item, and say that the thing is to go, as a file's `state: "absent"`. A type that has no such word has no road yet, and neither has a thing lusid is to leave and forget.
+
 A run that is told to stop says so in a line, as it is told, and by what, a cancel or a signal to its worker:
 
 ```
@@ -1871,7 +1883,7 @@ For a program that reads it:
 | Code | When |
 | --- | --- |
 | `0` | The apply or the preview succeeded. An apply that changed nothing counts, and so does a preview that found changes: its change set says what it found, and its exit code does not. An apply [on a terminal](#on-a-terminal) whose preview found nothing to change counts too. |
-| `1` | The plan, or what it targets, is wrong: a plan that does not load or validate, two items that want different things for one key, a dependency cycle, a missing secret, a bad host path, a probe or an operation that failed. |
+| `1` | The plan, or what it targets, is wrong: a plan that does not load or validate, a plan that names [none of the things lusid made](#output) on the machine, two items that want different things for one key, a dependency cycle, a missing secret, a bad host path, a probe or an operation that failed. |
 | `2` | The environment is wrong: `sudo` did not grant a run that has [a step that needs root](#a-step-that-needs-root), as where each password it was given is wrong, lusid's own directories or its HTTP client cannot be set up, [the run's record](#the-record-of-a-run) cannot be kept, the system cannot be inspected, the params are not valid, an operation's output cannot be read, or the worker's own output cannot be written. Or the run was asked for what the plan does not hold: a name of `--select` selects no atom. Or an apply is [in flight](#a-run-goes-on-without-lusid) on the machine: the final event's kind is then `ApplyInFlight`, which names that run. |
 | `3` | The change set of an apply's `--change-set` was not applied in full. The worker refused it before any probe, or the run stopped before the first operation of an epoch that is not as the change set holds it, as when the machine or the plan has changed since the preview. Epochs applied before it stay applied. lusid exits `3` itself, before any worker starts, over a file it read and can take no change set from. A fresh preview gives a change set that fits: see [Approving an apply](#approving-an-apply). |
 | `4` | The run needs approval: it asked, and nobody was there to answer. An apply of a change set asks about a change the preview could not know, and an apply under `--step` before each epoch. A run with [a step that needs root](#a-step-that-needs-root) asks for the password `sudo` wants, as it starts, before anything is probed, and ends so once it has waited ten minutes for a person to give it. Nothing failed. Epochs applied before it stay applied, and no operation of that epoch has run. For a change the preview could not know, a fresh preview gives a change set that holds the change: see [A change the preview could not know](#a-change-the-preview-could-not-know). For an epoch of `--step`, apply again and answer. |

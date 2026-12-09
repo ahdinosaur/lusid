@@ -95,6 +95,7 @@ use crate::owed::{Before, left_by_the_apply_before};
 pub use crate::read::{Read, ReadError, read_records};
 use crate::record::{Held, Record};
 pub use crate::record::{RECORDS_KEPT, RecordError, make_private_dir};
+pub use crate::run::DroppedMade;
 use crate::run::{Effect, Ending, Input, Planned, Probe, Run, Writes};
 pub use crate::session::{OwnSessionError, never_wait_on, own_session};
 pub use crate::set::{
@@ -542,6 +543,15 @@ pub enum ApplyError {
     /// probe. An item a selection leaves out raises none.
     #[error("{}", format_refused_offline(refused))]
     RefusedOffline { refused: Vec<RefusedOffline> },
+
+    /// The plan names none of the keys the run's managed set records as
+    /// made: `dropped`, never empty. A description emptied by mistake
+    /// reads so, and a run that would remove every thing lusid made is
+    /// refused, an apply and a preview alike. Raised as the core is
+    /// handed the set, before any probe and before an apply becomes the
+    /// set's writer: nothing is forgotten, and the set is as it was.
+    #[error("{}", format_every_made_dropped(dropped))]
+    EveryMadeDropped { dropped: Vec<DroppedMade> },
 
     /// The run was stopped at `resource_epoch`: a front end said no to
     /// its ask or wrote a line that is no answer there, or the run was
@@ -1224,6 +1234,12 @@ fn error_ending(
                 .map_or_else(|| plan_id.name(), |refused| refused.item.file()),
             span: None,
         },
+        // The plan's too, and it points at no span: what it stopped
+        // naming is in no file. The message names each key.
+        ApplyError::EveryMadeDropped { .. } => RunErrorKind::Plan {
+            file: plan_id.name(),
+            span: None,
+        },
         ApplyError::KeyConflict(conflict) => RunErrorKind::KeyConflict {
             key: conflict.key.clone(),
             places: conflict
@@ -1266,6 +1282,35 @@ fn error_ending(
             message: message_for_stream(error, redactor),
         },
     }
+}
+
+/// The message of a run refused because its plan names none of the keys
+/// its managed set records as made, `dropped`: each key with where the
+/// plan last declared it and the other sets that hold it, what the
+/// refusal left as it was, and the two roads out.
+fn format_every_made_dropped(dropped: &[DroppedMade]) -> String {
+    let keys: Vec<String> = dropped
+        .iter()
+        .map(|dropped| {
+            let paths: Vec<String> = dropped.paths.iter().map(PlanPath::to_string).collect();
+            let held = match dropped.sets.as_slice() {
+                [] => String::new(),
+                [set] => format!(", held too by the set {set}"),
+                sets => format!(", held too by the sets {}", sets.join(" and ")),
+            };
+            format!("{} ({}){held}", dropped.key, paths.join(", "))
+        })
+        .collect();
+    format!(
+        "the plan names none of the {} thing(s) its managed set records as made by lusid, as a \
+         description emptied by mistake would: {}. A run that would remove every thing lusid \
+         made is refused: nothing was probed, nothing is forgotten, and the set is as it was. \
+         There are two roads out. To have a thing removed, keep its item and say so in it, as \
+         a file's `state: \"absent\"` does. To have lusid leave a thing and forget it, a plan \
+         names the keys to forget, which no plan can do yet",
+        dropped.len(),
+        keys.join("; ")
+    )
 }
 
 /// The kind of a plan error, which holds where the error is: the plan file,
@@ -1675,10 +1720,27 @@ async fn run(
         }
         opening.extend(run.begin(entries, &others));
     }
+    // A run the core ended as one that names nothing its set records as
+    // made was refused on what the set holds, and leaves the set as it
+    // was: to become its writer is to write it. No other ending of
+    // `Run::begin` is read so: a run of no epochs ends there too, and
+    // keeps its set.
+    let refused_by_its_set = opening
+        .iter()
+        .any(|effect| matches!(effect, Effect::End(Ending::EveryMadeDropped { .. })));
+    if refused_by_its_set {
+        // `Run::start` dropped what is owed for an item the plan stopped
+        // naming, ahead of the set. The run is refused for that plan, so
+        // it says no such thing: that line of an apply's record would
+        // drop those handlers for good.
+        let drops =
+            |effect: &Effect<_>| matches!(effect, Effect::Emit(AppUpdate::HandlersDropped { .. }));
+        opening.retain(|effect| !drops(effect));
+    }
     // An apply is the one writer of the machine's sets from here to the
     // end of the run: itself, or the start of itself as root that it
     // holds.
-    let mut keeper = match (keeps, as_root) {
+    let mut keeper = match (keeps && !refused_by_its_set, as_root) {
         (false, _) => None,
         (true, false) => Some(Keeper::Itself(sets.keep(&set, &plan_name)?)),
         (true, true) => Some(Keeper::AsRoot(sets.keep_as_root(&set, &plan_name).await?)),
@@ -1736,6 +1798,13 @@ async fn run(
                 "refused: the machine is not booted, and the run covers what cannot be applied to one"
             );
             Err(ApplyError::RefusedOffline { refused })
+        }
+        Ending::EveryMadeDropped { dropped } => {
+            info!(
+                keys = dropped.len(),
+                "refused: the plan names none of the keys its set records as made"
+            );
+            Err(ApplyError::EveryMadeDropped { dropped })
         }
         Ending::NotAsApproved {
             resource_epoch,
@@ -3225,6 +3294,35 @@ mod tests {
     fn handlers(item: &str) -> Difference {
         Difference::Handlers {
             item: item.parse().expect("the test's path is one"),
+        }
+    }
+
+    /// The refusal's message names each key with where the plan last
+    /// declared it, each other set that holds one, and both roads out.
+    #[test]
+    fn format_every_made_dropped_names_each_key_the_sets_that_hold_one_and_both_roads_out() {
+        let dropped = |key: &str, paths: &[&str], sets: &[&str]| DroppedMade {
+            key: key.parse().expect("the test's key is one"),
+            paths: paths
+                .iter()
+                .map(|path| path.parse().expect("the test's path is one"))
+                .collect(),
+            sets: sets.iter().map(|set| (*set).to_owned()).collect(),
+        };
+        let message = format_every_made_dropped(&[
+            dropped("file:/etc/motd", &["web/motd", "base/motd"], &[]),
+            dropped("apt:curl", &["tools"], &["infra"]),
+            dropped("file:/etc/issue", &["web/issue"], &["infra", "nas"]),
+        ]);
+        for named in [
+            "none of the 3 thing(s)",
+            "file:/etc/motd (web/motd, base/motd); apt:curl (tools), held too by the set infra; \
+             file:/etc/issue (web/issue), held too by the sets infra and nas. A run",
+            "nothing was probed, nothing is forgotten, and the set is as it was",
+            "say so in it, as a file's `state: \"absent\"` does",
+            "a plan names the keys to forget, which no plan can do yet",
+        ] {
+            assert!(message.contains(named), "{named:?} is named: {message}");
         }
     }
 

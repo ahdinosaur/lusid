@@ -741,6 +741,9 @@ pub enum RunErrorKind {
     /// nested plan's own file for an error in one. It is the file's name:
     /// its location within the project, as `plans/web.lusid`, the same on
     /// every machine and by every way in.
+    ///
+    /// A plan that names none of the keys the run's managed set records
+    /// as made ends a run so too, with the run's plan file and no span.
     Plan {
         file: String,
         span: Option<SourceSpan>,
