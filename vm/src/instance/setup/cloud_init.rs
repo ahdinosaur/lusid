@@ -29,11 +29,12 @@ struct CloudInitMetaData {
     local_hostname: String,
 }
 
+/// The seed's `user-data`. It names no package for cloud-init to install:
+/// `README.md`, step 2, says why.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CloudInitUserData {
     hostname: String,
     ssh_authorized_keys: Vec<String>,
-    packages: Vec<String>,
     /// The login the caller gave, in the place of the image's own, or what
     /// the image's own login is given. Left out where the login is the
     /// image's and has no password.
@@ -122,7 +123,6 @@ fn user_data(
     let user_data = CloudInitUserData {
         hostname: hostname.to_owned(),
         ssh_authorized_keys: vec![ssh_public_key.to_owned()],
-        packages: vec!["openssh".to_owned()],
         user,
         groups: login
             .map(|login| vec![login.primary_group.clone()])
@@ -193,7 +193,7 @@ mod tests {
     const KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIVmsOwnKey";
 
     #[test]
-    fn the_seed_of_a_vm_made_with_the_image_s_login_holds_a_hostname_one_key_and_one_package_and_names_no_user()
+    fn the_seed_of_a_vm_made_with_the_image_s_login_holds_a_hostname_and_one_key_asks_for_no_package_and_names_no_user()
      {
         let seed = user_data("web-a", KEY, None, None).expect("the seed");
 
@@ -202,9 +202,7 @@ mod tests {
             "#cloud-config\n\
              hostname: web-a\n\
              ssh_authorized_keys:\n\
-             - ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIVmsOwnKey\n\
-             packages:\n\
-             - openssh\n"
+             - ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIVmsOwnKey\n"
         );
     }
 
@@ -227,8 +225,6 @@ mod tests {
              hostname: desk\n\
              ssh_authorized_keys:\n\
              - ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIVmsOwnKey\n\
-             packages:\n\
-             - openssh\n\
              user:\n  name: mikey\n  homedir: /srv/people/mikey\n  primary_group: staff\n  \
              sudo: ALL=(ALL) ALL\n  plain_text_passwd: rehearsal\n  lock_passwd: false\n\
              groups:\n\
@@ -250,8 +246,6 @@ mod tests {
              hostname: web-a\n\
              ssh_authorized_keys:\n\
              - ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIVmsOwnKey\n\
-             packages:\n\
-             - openssh\n\
              user:\n  sudo: ALL=(ALL) ALL\n  plain_text_passwd: rehearsal\n  lock_passwd: false\n"
         );
     }
@@ -292,8 +286,6 @@ mod tests {
              hostname: desk\n\
              ssh_authorized_keys:\n\
              - ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIVmsOwnKey\n\
-             packages:\n\
-             - openssh\n\
              user:\n  name: mikey\n  homedir: /srv/people/mikey\n  primary_group: staff\n  \
              sudo: ALL=(ALL) NOPASSWD:ALL\n\
              groups:\n\

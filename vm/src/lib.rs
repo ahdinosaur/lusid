@@ -10,8 +10,8 @@
 //! 1. **Setup** (first run only) - download + hash-validate the guest image
 //!    ([`image`]), build a qcow2 overlay on top of it, convert OVMF UEFI vars to
 //!    qcow2, mint an ed25519 SSH keypair, and produce a cloud-init ISO seeding
-//!    hostname + authorized key + `openssh` package, and the login where the
-//!    caller gives one in the place of the image's own. A share the caller
+//!    hostname + authorized key, and the login where the caller gives one in
+//!    the place of the image's own. A share the caller
 //!    gives is kept in the state.
 //! 2. **Save** - sync what the setup wrote to the disk, then serialize
 //!    [`Vm`] to `<instance_dir>/state.json`, written last, synced, and whole

@@ -2952,14 +2952,17 @@ fn validate_ssh_user(user: &str) -> Result<(), AppError> {
 /// Run the per-image `ready_check` snippet over SSH and block on its exit.
 ///
 /// Bridges between "guest port 22 answers" (what `Vm::run` waits for) and
-/// "guest is done with first-boot races". The Arch cloud image, for
-/// example, runs cloud-init's package module and `reflector.service` after
-/// sshd is already listening; both take pacman's db lock, so a plan that
-/// starts with `pacman -Sy` would race them.
+/// "guest is done with first-boot races". cloud-init's modules run after
+/// sshd is already listening, and the Arch image's snippet also waits while
+/// anything holds pacman's db lock, so a plan that starts with `pacman -Sy`
+/// does not race it.
 ///
-/// Non-zero exit is logged but not propagated: cloud-init's `--wait` exits
-/// 1 on warnings, 2 on errors, and aborting here would mask the more
-/// useful failure that the subsequent apply will surface.
+/// A non-zero exit is logged with the snippet's output, and the run goes
+/// on. `cloud-init status --wait` exits 1 where cloud-init met an error,
+/// and 2 where it only logged a warning (`cloudinit/cmd/status.py` of
+/// cloud-init 25.1.4). Ending the run on 2 would end it on a warning, and
+/// ending it on either would hide the more useful failure that the apply
+/// then reports.
 async fn wait_for_vm_ready<S: Session>(
     session: &mut S,
     ready_check: Option<&str>,

@@ -499,8 +499,8 @@ pub struct Vm {
     pub kvm: Option<bool>,
     /// Image-supplied shell snippet to run over SSH after the guest's port 22
     /// opens, before the caller drives the VM. Lets per-image defaults drain
-    /// first-boot races (cloud-init `packages:`, mirror refreshers) that
-    /// hold OS-level package locks. Idempotent on re-runs.
+    /// first-boot work (cloud-init's modules, anything that holds the package
+    /// lock). Idempotent on re-runs.
     pub ready_check: Option<String>,
     /// The directory of this machine the guest mounts at the path it has
     /// here, read-only. `None` for a VM that mounts none, as in the state

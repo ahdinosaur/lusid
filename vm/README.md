@@ -12,8 +12,10 @@ reachable over SSH at `127.0.0.1:<ssh_port>`. Behind that single call:
 2. **Setup** ([`instance/setup/`](src/instance/setup)) - create `overlay.qcow2`
    backed by the cached image, copy OVMF UEFI vars into a per-VM qcow2,
    mint an ed25519 SSH keypair, and produce a cloud-init seed ISO that
-   injects the hostname, the public key, and `openssh` at first boot, and
-   the login where the caller gives one ("The login").
+   cloud-init reads at first boot: the hostname, the public key, and the
+   login where the caller gives one ("The login"). It asks for no package:
+   each image ships its SSH server, and a name one system lacks ends
+   cloud-init in error.
 3. **Save** - sync what the setup wrote to the disk, then serialize [`Vm`]
    to `<instance_dir>/state.json` so future calls with the same `instance_id`
    skip setup. It is written last, synced, and whole or not at all, and it
