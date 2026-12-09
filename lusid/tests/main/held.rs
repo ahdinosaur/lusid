@@ -1748,7 +1748,7 @@ fn lusid_runs_with_cancel_cancels_a_held_run_which_ends_as_aborted_once_let_go()
 
 /// A plan of one item, `conf`: the directory at `target`, whose change
 /// fires a handler that runs `command`.
-fn directory_with_a_handler_plan(target: &Path, command: &str) -> String {
+pub(crate) fn directory_with_a_handler_plan(target: &Path, command: &str) -> String {
     format!(
         r#"name: "scratch"
 version: "0.1.0"

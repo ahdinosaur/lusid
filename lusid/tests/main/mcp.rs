@@ -1199,6 +1199,7 @@ fn the_preview_tool_returns_the_change_set_of_a_plan_of_two_epochs_and_leaves_th
                 "left_offline": "",
                 "atoms": [child],
                 "operations": format!("Command(touch {target}/fired)"),
+                "owed": null,
                 "shortened": [],
             },
         ]),

@@ -25,7 +25,7 @@ use lusid_apply_stdio::{Answer, ChangeSet};
 
 use super::ask::Asks;
 use super::bound;
-use crate::tui::{counts_in_words, kind_of_change};
+use crate::tui::{counts_in_words, kind_of_change, left_by};
 
 /// The key the ask stands under among a result's input requests, and its
 /// answer among a retry's input responses.
@@ -276,11 +276,13 @@ impl Closed {
 /// how many items' handlers would fire, as the plain log counts them, the
 /// names of the change set's selection where it covers a part of the plan,
 /// then the key of each atom that would change, with the kind of its
-/// change.
+/// change, then the path of each item whose handlers the apply before
+/// left owed and this one would fire, with the run that left them.
 ///
 /// The keys are listed as far as [`bound::MAX_TEXT_BYTES`], each whole, and
 /// the line after them says how many of how many were listed where that is
-/// not all of them. A digest alone tells a person nothing.
+/// not all of them, and so are the items. A digest alone tells a person
+/// nothing.
 pub fn asking(
     machine: &str,
     dev: bool,
@@ -297,7 +299,6 @@ pub fn asking(
             Answer::NoChange {} | Answer::Unknown {} => None,
         })
         .collect();
-    let (listed, cut) = bound::fit(&changes, bound::MAX_TEXT_BYTES)?;
     let mut lines = vec![
         format!(
             "lusid: apply a change set to {}?",
@@ -325,22 +326,40 @@ pub fn asking(
                 .to_owned(),
         );
     }
-    if !changes.is_empty() {
-        lines.push("The atoms that would change:".to_owned());
-        lines.extend(listed.iter().filter_map(Value::as_str).map(str::to_owned));
-    }
-    if let Some(cut) = cut {
-        lines.push(format!(
-            "(The first {} of {}. `plan_preview` lists each.)",
-            cut.returned, cut.total
-        ));
-    }
+    lines.extend(listed("The atoms that would change:", &changes)?);
+    // A handler left owed fires whether or not an atom changes, so no
+    // key above names it.
+    let owed: Vec<String> = change_set
+        .handlers()
+        .iter()
+        .filter_map(|handler| Some(left_by(&handler.item, handler.owed.as_ref()?)))
+        .collect();
+    lines.extend(listed("The handlers left owed that it would fire:", &owed)?);
     lines.push(
         "A yes starts the apply, held to exactly this change set: \
          it stops before any change that is not in it."
             .to_owned(),
     );
     Ok(lines.join("\n"))
+}
+
+/// The lines of the ask that list `items` under `heading`: each whole, as
+/// far as [`bound::MAX_TEXT_BYTES`], then a line that says how many of how
+/// many were listed where that is not all of them. None for no item.
+fn listed(heading: &str, items: &[String]) -> Result<Vec<String>, serde_json::Error> {
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (fit, cut) = bound::fit(items, bound::MAX_TEXT_BYTES)?;
+    let mut lines = vec![heading.to_owned()];
+    lines.extend(fit.iter().filter_map(Value::as_str).map(str::to_owned));
+    if let Some(cut) = cut {
+        lines.push(format!(
+            "(The first {} of {}. `plan_preview` lists each.)",
+            cut.returned, cut.total
+        ));
+    }
+    Ok(lines)
 }
 
 /// Whether a retry's `responses` hold a yes to an ask whose form has the
@@ -373,7 +392,7 @@ pub fn said_yes(responses: Option<&InputResponses>, field: &'static str) -> Resu
 mod tests {
     use serde_json::json;
 
-    use lusid_apply_stdio::{AtomAnswer, FiredHandler};
+    use lusid_apply_stdio::{AtomAnswer, FiredHandler, RunName};
     use lusid_operation::Operation;
     use lusid_operation::operations::file::FilePath;
     use lusid_operation::operations::systemd::SystemdOperation;
@@ -515,6 +534,54 @@ mod tests {
             "{} bytes",
             ask.len()
         );
+    }
+
+    /// A change set with no change and handlers left owed is one to
+    /// apply: the ask names each such item, whole, with the run that left
+    /// it, to the list's bound, and says where it cut. A handler a change
+    /// fires is not named there.
+    #[test]
+    fn an_ask_names_each_handler_left_owed_with_its_run_to_its_bound_and_says_where_it_cut() {
+        let run: RunName = "20261206-023643-123-apply".parse().expect("a run's name");
+        let fired = |item: &str, owed: Option<RunName>| FiredHandler {
+            item: item.parse().expect("a path"),
+            atoms: vec![AtomKey::new("file", "/srv/a")],
+            operations: vec![],
+            left_offline: vec![],
+            owed,
+        };
+        let items: Vec<String> = (0..400).map(|at| format!("i{at:0100}")).collect();
+        let mut handlers: Vec<FiredHandler> = items
+            .iter()
+            .map(|item| fired(item, Some(run.clone())))
+            .collect();
+        handlers.push(fired("www", None));
+        let change_set = ChangeSet::new(
+            vec![AtomAnswer::new(&absent("/srv/a"), false, None)],
+            handlers,
+        );
+
+        let ask = asking("web", false, HERE, &change_set).expect("the ask encodes");
+
+        assert!(
+            ask.contains(
+                "0 of 1 atom(s) would change, 401 handler(s) would fire.\n\
+                 The handlers left owed that it would fire:\n"
+            ),
+            "{ask}"
+        );
+        assert!(!ask.contains("The atoms that would change"), "{ask}");
+        let named: Vec<&str> = ask.lines().filter(|line| line.starts_with('i')).collect();
+        assert!(!named.is_empty() && named.len() < 400, "{}", named.len());
+        for (line, item) in named.iter().zip(&items) {
+            assert_eq!(*line, format!("{item} (left owed by the run {run})"));
+        }
+        let said = format!(
+            "(The first {} of 400. `plan_preview` lists each.)",
+            named.len()
+        );
+        assert!(ask.contains(&said), "{ask}");
+        assert!(!ask.contains("www (left owed"), "{ask}");
     }
 
     #[test]

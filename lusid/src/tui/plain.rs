@@ -477,7 +477,7 @@ fn owed_of(handlers: &[FiredHandler]) -> String {
 }
 
 /// An item whose handlers the run `run` left owed, as a line names it.
-fn left_by(item: &PlanPath, run: &RunName) -> String {
+pub(crate) fn left_by(item: &PlanPath, run: &RunName) -> String {
     format!("{item} (left owed by the run {run})")
 }
 
@@ -638,7 +638,7 @@ pub(crate) fn counts(change_set: &ChangeSet) -> String {
 }
 
 /// How many plan items a change set holds the handlers of as owed.
-fn owed_handlers(change_set: &ChangeSet) -> usize {
+pub(crate) fn owed_handlers(change_set: &ChangeSet) -> usize {
     let handlers = change_set.handlers().iter();
     handlers.filter(|handler| handler.owed.is_some()).count()
 }

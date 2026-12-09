@@ -115,7 +115,7 @@ On a terminal, `lusid apply` does both:
 lusid --config ./lusid.toml apply my-server
 ```
 
-It previews the plan, shows the whole preview in the terminal UI and asks once. Enter or `y` applies exactly the change set the screen showed, and the terminal UI then shows that run. Esc applies nothing, and exits `130`. A preview that finds nothing to change asks nothing.
+It previews the plan, shows the whole preview in the terminal UI and asks once. Enter or `y` applies exactly the change set the screen showed, and the terminal UI then shows that run. Esc applies nothing, and exits `130`. A preview that finds nothing to change asks nothing. A handler [an earlier run left owed](../reference/cli.md#canceling-a-run) is something to change, so a preview that finds one asks, and a yes fires it.
 
 Where the apply finds an epoch that is not as the preview found it, it stops before that epoch. The terminal UI then says how the epoch differs, and its footer asks `Preview again?`. A yes previews again and shows what differs from the change set you approved, with the whole preview one key away, on `d`. A yes there applies the new change set. So each round after the first costs a look at what changed, and no second read of the whole plan.
 

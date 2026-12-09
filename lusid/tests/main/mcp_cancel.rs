@@ -158,7 +158,7 @@ fn a_held_run_the_apply_tool_started_is_canceled_by_its_handle_with_the_ask_answ
              A yes tells the run to stop. It cuts nothing in the middle: what the run has out \
              runs to its own end, the run starts nothing more, and it ends as aborted.\n\
              What the run has changed stays changed, and a handler that its last change fires \
-             may be left owed: an apply under `--yes` or `--step` fires it."
+             may be left owed: the next apply fires it."
         ),
         "{server}"
     );
@@ -325,7 +325,8 @@ fn each_cancel_tool_takes_the_machine_and_the_run_and_which_tool_it_is_says_whet
              for as long as its operation does, and a command that never ends holds the run.",
             "A cancel that comes while a change is out lets the change end \
              and starts no handler that the change fires: that handler is left owed, \
-             and an apply under `--yes` or `--step` fires it, as `plan_rehearse` does in the dev VM.",
+             and the next apply there fires it: one of `change_set_apply`, \
+             or of `plan_rehearse` in the dev VM.",
             "A run that ends before it takes the cancel ends as it would have, \
              as `succeeded` among it.",
             "What reaching the run stages there is lusid's worker, and nothing else: \

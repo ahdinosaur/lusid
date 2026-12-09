@@ -508,7 +508,7 @@ On a terminal, with neither `--no-tui` nor `--json`, `runs <machine> <run>` draw
 - **A run in flight** has `q leave, the run goes on` in the footer. `q` and Ctrl-C leave it and cancel nothing: lusid says which run it stopped following, and exits `6`.
 - **An ask that stands is answered there**, as on the run's own screen: Enter or `y` is a yes, and Esc is a no, which ends the run as aborted. Where the run asks for [the password `sudo` wants](#a-step-that-needs-root), the box comes up there as on the run's own screen. An ask stands only while a front end that answers is attached, so a run whose last one left at an ask has ended as one that needs approval by the time this screen comes to it.
 - **`x` cancels the run, once it has asked.** The key is offered while the run is in flight. Pressing it sends nothing: the footer asks `Tell this run to stop?`, and the pane above the pages says what a cancel leaves behind. Enter or `y` there sends the cancel `--cancel` sends, and Esc sends none. `q` at that ask leaves and sends none.
-  - What the pane says: what the run has out runs to its end, it starts nothing more, and it ends as aborted. What it changed stays changed. A handler that a change already made would have fired may be left owed: an apply under `--yes` or `--step` fires it.
+  - What the pane says: what the run has out runs to its end, it starts nothing more, and it ends as aborted. What it changed stays changed. A handler that a change already made would have fired may be left owed: the next apply fires it.
   - While the cancel is on its way the footer reads `sending the cancel`, and once it is written `told to stop, and stops once what it has out has ended`. The key is offered no more: [a second cancel would change nothing](#canceling-a-run). The screen follows the run to its final event.
   - Once the run has taken the cancel, the header reads `stopping: told to stop by a cancel`, until the run ends.
   - A cancel that could not be sent says why in that pane, as for a run that ended meanwhile, and the key is offered again.
@@ -534,14 +534,14 @@ run aborted at epoch 2, before its operation 3.1: it was canceled
 - **It ends as aborted**, and the command exits `130`. The final event says where the run stood and what stopped it: before an epoch's probes, at its ask, or before one of its operations, which the final event's line names by its place in the stream. Every operation the record says started has its end there too.
 - **What it changed stays changed.** Epochs applied before it stay applied, and so do the operations of the epoch that ran. Applying again carries on from there.
 - **A handler it never fired is named as owed.** Where the run stopped between a change and the `on_change` that change fires, the plain log's last line of the run says so, the TUI has a pane for it, `run_events` names it in its `ended` and the cancel tools in their `owed`, and [the record](#the-record-of-a-run) holds it.
-- **Applying again fires it**, where the apply runs under `--yes` or `--step`, or is the MCP tool `plan_rehearse`, which applies in the dev VM and so fires what a run there left owed. It holds for every stop between a change and its handler: a cancel, a failed operation, an ask nobody answered and a killed worker.
+- **Applying again fires it**, whatever approves the apply: `apply <machine>` on a terminal, `--yes`, `--step` and `--change-set`, and the MCP tools `change_set_apply` and `plan_rehearse`, which applies in the dev VM and so fires what a run there left owed. It holds for every stop between a change and its handler: a cancel, a failed operation, an ask nobody answered and a killed worker.
   - The apply reads what is owed from the record of the apply before it, on that machine, as the worker's user. The handlers it fires are the ones the plan gives the item now, and they fire where a change would fire them, behind the same approval: `--yes` approves them, and under `--step` the epoch's prompt shows each as `left owed by the run <run>` and asks, though nothing in the epoch changes.
   - Such a run [exits `0`](#exit-codes) as one that had changes. Its [plain log](#output) has a `[carried in]` line and a `[settled]` line for the handler.
   - A no at that prompt leaves the handler owed, and so does a handler that fails again.
   - An item the plan no longer gives an `on_change`, or no longer holds, is dropped, and the log says so. So taking the `on_change` out of the plan forgives what is owed.
   - A run whose [selection](#selecting-a-part-of-a-plan) leaves the item out, and a run of another plan file, carry it on as it is.
   - `--change-set <file>` and the MCP tool `change_set_apply` apply a change set. A [preview](#preview) reads what is owed and its change set holds each such handler as owed, so an apply of that change set fires it. An owed handler the change set does not hold as owed stays owed, and the apply goes on.
-  - `apply <machine>` on a terminal with none of the three flags applies its preview's change set, and asks only where the preview found an atom that would change or is unknown. So it fires an owed handler where the preview found that too, and its screen shows the handler as one that fires, with no word that it is owed. With nothing else to change it applies nothing, and the handler stays owed.
+  - `apply <machine>` on a terminal with none of the three flags applies its preview's change set. A preview that finds an owed handler has something to do though no atom would change: its screen shows the handler as `left owed by the run <run>` and asks, and a yes fires it.
   - What is owed is kept per machine and per user of the worker, and a `--local` run's is this user's. An apply after lusid was upgraded to another version of the stream cannot read the record before it: it says so, with a `[not read]` line, and what that record left owed is forgotten.
   - [A build](#the-record-of-a-build) fires nothing a build before it left owed.
 - **The run says that it was told, as it is told.** Its record holds one event for it, `RunToldToStop`, written while what the run has out still runs. The plain log has a `[told to stop]` line for it, the TUI's header reads `stopping`, and `run_events` has an entry.
@@ -591,6 +591,7 @@ For a person on a terminal, a preview draws the terminal UI. Once the change set
 - **The pane above the pages** holds the digest, then the counts and that nothing was changed, as `2 of 5 atom(s) would change, 1 unknown, 1 handler(s) would fire, and nothing was changed`. For a preview of a selection it also says what the selection covers, in the words of the plain log's `[selection]` line.
 - **Each atom's row in the tree** starts with its answer: `would change: added`, `removed` or `modified`, `would not change`, or `unknown`. A change that is a prediction is marked `follows a change`, and an atom that was pulled in `pulled in`, as in the plain log. An atom the selection does not cover reads `left out`, from before the first probe on. The atom's detail shows the change with its diff.
 - **The row of each plan item whose handlers would fire** says so, with its operations, as `would fire: Command(echo reloaded)`. The item's detail names the atoms whose change fires them.
+- **A handler [left owed](#canceling-a-run)** fires though no atom changes, and the screen says so: its item's row reads `would fire: Command(echo reloaded), left owed by the run <run>`, its detail `Would fire, left owed by the run <run>, for` and the atoms it would run for, and the header counts it, as `preview ended: 0 of 2 atom(s) would change, 1 handler(s) owed`.
 - The selection starts at the top of the tree. `n` and `N` step through the changes, and `q` or Ctrl-C ends the UI.
 
 With no terminal, or under `--no-tui`, a preview prints the [plain log](#output) on stderr. The log ends with the change set and the final line, the digest cut short here:
@@ -608,7 +609,7 @@ run succeeded: 2 atom(s) would change
 - `follows a change` marks a prediction: the atom is in a later epoch than an atom that would change, so an apply would probe it again after that change, and may find another answer.
 - Each plan item whose handlers would fire has a `[would fire]` line: the item's [path](./plan-syntax.md#paths), its `on_change` operations, and the atoms whose change fires them, each named as on its own line.
 - An atom that would not change has no line, unless an apply would leave something of it, see below. Where nothing would change, the `[change set]` line stands alone and the final line reads `run succeeded: nothing would change`.
-- A handler that an apply before [left owed](#canceling-a-run) has a `[would fire]` line that says so, with the run that left it and the atoms it would run for, as `[would fire] motd: Command(echo reloaded), left owed by the run 20261206-023643-123-apply, for file:/srv/www/motd ...`. An apply of the change set fires it though no atom of the item changes, and an atom of a later epoch is marked `follows a change`. Where no atom would change the final line reads `run succeeded: no atom would change, 1 handler(s) left owed would fire`. The terminal UI shows such a handler as any that would fire, with no word that it is owed. A preview of a machine that is not booted reads nothing of what is owed.
+- A handler that an apply before [left owed](#canceling-a-run) has a `[would fire]` line that says so, with the run that left it and the atoms it would run for, as `[would fire] motd: Command(echo reloaded), left owed by the run 20261206-023643-123-apply, for file:/srv/www/motd ...`. An apply of the change set fires it though no atom of the item changes, and an atom of a later epoch is marked `follows a change`. Where no atom would change the final line reads `run succeeded: no atom would change, 1 handler(s) left owed would fire`. The terminal UI shows it as owed too. A preview of a machine that is not booted reads nothing of what is owed.
 - A preview of a machine that is [not booted](./resources.md#offline) says what an apply would leave. An atom that wants what such a machine cannot be given has a `[would leave]` line, after its `[would change]` line or by itself where it would not change, as `[would leave] systemd:nginx.service ...: not started: nothing can start on a machine that is not booted`. A `[would fire]` line gives the operations an apply would run, and ends with those that are nothing to do there, after `; nothing to do on a machine that is not booted:`. It reads `no operation` where the item has no other.
 - An atom that is unknown has an `[unknown]` line, at its key's place among the `[would change]` lines. The `[change set]` line and the final line then count those atoms too:
 
@@ -629,7 +630,7 @@ Under [`--json`](#--json) stdout is the worker's stream, and the change set is t
 
 - `selection` holds the names `--select` gave, each once, the keys before the paths, and is empty for a preview of the whole plan.
 - `answers` holds one entry for every atom the preview covers, in the order of the keys: its key under `atom`, the `paths` of the plan items that declare it, its `resource_type`, `follows_a_change`, `pulled_in`, and its `answer`. An `answer` is `NoChange`, a `Change` with its `kind` and the `change` itself, or `Unknown`, which holds neither. `pulled_in` is `true` for an atom that no name of the selection names, which the preview covers because a selected atom requires it.
-- `handlers` holds one entry for each plan item whose handlers would fire: its `item`, the `atoms` whose change fires it, and its `operations`.
+- `handlers` holds one entry for each plan item whose handlers would fire: its `item`, the `atoms` whose change fires it, and its `operations`. A handler [left owed](#canceling-a-run) has `owed` too, the run that left it, and fires whether or not an atom changes: where none does, its `atoms` are those of its item the preview covers.
 - An answer's `left_offline` and a handler's `left_offline` say what an apply would leave on a machine that is [not booted](./resources.md#offline): `null` and `[]` on a machine that is. [`lusid-apply-stdio`](../../apply-stdio/README.md#the-change-set) has both.
 - The final event of a preview that succeeded says `had_changes` is `false`, since the run changed nothing. What would change is in the change set alone.
 - A preview that fails sends no change set.
@@ -738,7 +739,7 @@ With no flag that approves it, an apply on a terminal is two runs, one after the
 
 - The change set never leaves lusid: the one the screen showed is the one the apply is held to. No file is written for the operator to hand over.
 - A no applies nothing, and lusid exits `130`. So does leaving the preview's screen with `q` or Ctrl-C at the ask. Leaving it while the preview still runs starts no apply either: lusid leaves that run, which [goes on without lusid](#a-run-goes-on-without-lusid), and exits `6`.
-- A preview that finds nothing to change, with no atom unknown, says so in its footer, asks nothing and starts no apply. Leaving its screen exits `0`.
+- A preview that finds nothing to change, with no atom unknown and no handler that would fire, says so in its footer, asks nothing and starts no apply. Leaving its screen exits `0`. A handler [left owed](#canceling-a-run) is something to change: a preview that finds one alone asks, and a yes fires it.
 - A preview that failed is shown as any failed run is, and lusid exits as for that run.
 - Each run reaches the machine anew. Between two of them the TUI gives the terminal back for a moment.
 - [A change the preview could not know](#a-change-the-preview-could-not-know) is asked about on the apply's screen.
@@ -781,7 +782,7 @@ How the flow ends from there:
 
 - A no to `Preview again?`, or leaving that screen with `q` or Ctrl-C, ends lusid as the run ended: `3`, or `4` for a run that needs approval.
 - A no to the fresh preview exits `130`. What the stopped apply had applied stays applied.
-- A fresh preview that finds nothing to change asks nothing, and leaving its screen exits `0`.
+- A fresh preview that finds nothing to change, and no handler left owed, asks nothing, and leaving its screen exits `0`.
 - An apply of the fresh change set that stops is offered a preview again, and so on, for as long as the operator says yes.
 
 ### `--change-set <file>`
@@ -1021,6 +1022,7 @@ It sets `readOnlyHint` to `false`, since reaching a machine writes lusid's own f
       "item": "motd",
       "left_offline": "",
       "operations": "Command(echo reloaded)",
+      "owed": null,
       "shortened": []
     },
     {
@@ -1049,6 +1051,7 @@ It sets `readOnlyHint` to `false`, since reaching a machine writes lusid's own f
 - `follows_a_change` is `true` where the atom is in a later epoch than an atom that would change. Its answer is then a prediction: an apply would probe it again after that change, and may find another answer.
 - `pulled_in` is `true` where no name of `select` names the atom: the preview covers it because a selected atom requires it. It is `false` for every atom of a preview of the whole plan.
 - A handler's `item` is the [path](./plan-syntax.md#paths) of the plan item whose `on_change` it is, its `atoms` are the keys of the atoms whose change fires it, and its `operations` are the item's `on_change` operations as lusid shows them to a person, with a newline between one and the next.
+- A handler's `owed` names the run that [left it owed](#canceling-a-run), as `20261206-023643-123-apply`, and is `null` where no run did. An apply of the change set fires an owed handler whether or not an atom of its item changes. Where none would change, its `atoms` are those of its item the preview covers.
 - `left_offline` says what an apply would leave on a machine that is [not booted](./resources.md#offline). An atom's is what it wants and would not get, as lusid says it to a person, and `null` for an atom with nothing left. Such an atom is listed with those that would change, whatever its `answer`. A handler's holds those of its `operations` that are nothing to do there, written as `operations` is, and is empty on a machine that is booted.
 - `shortened` says whether the entry's text was cut, an atom's `change` or a handler's `operations` or `left_offline`: see [A bounded result](#a-bounded-result).
 - `digest` names the change set, written `sha256:` and 64 hex digits. It is the digest the [`preview`](#preview) command gives for the same plan and the same machine, in its `[change set]` line and in its `ChangeSet` event.
@@ -1056,7 +1059,7 @@ It sets `readOnlyHint` to `false`, since reaching a machine writes lusid's own f
 - `counts` holds how many `atoms` the change set answers for, how many of them `would_change`, how many are `unknown`, and how many plan items' `handlers` would fire.
 - The digest and the counts are of the whole change set, whatever `cut` says of the list. `covers` says so in a sentence, with what the change set covers and what the preview found. For a selection it opens `The part of the plan that web/nginx selects`, and counts the atoms that were pulled in.
 
-Where nothing would change, every atom's `answer` is `NoChange`, `counts` holds `0` for `would_change`, `unknown` and `handlers`, and `covers` says `Nothing would change.`
+Where nothing would change, every atom's `answer` is `NoChange`, `counts` holds `0` for `would_change`, `unknown` and `handlers`, and `covers` says `Nothing would change.` Where no atom would change and a handler left owed would fire, `covers` says `No atom would change, and 1 handler(s) left owed would fire.`, and the change set is one to apply.
 
 The result is the change set for a reader, and not the one an apply takes. It gives each change and each handler's operations as text, where the change set holds the values. So the digest cannot be computed from the result, and [`--change-set`](#--change-set-file) takes the stream of a `preview --json`. The digest is the one `preview <machine>` gives for the same plan, the same machine and the same names.
 
@@ -1369,6 +1372,7 @@ A yes starts the apply, held to exactly this change set: it stops before any cha
 
 - Its second line says where the apply would run, as the machine's entry stands: this machine, the machine's dev VM, or the host it is reached at over SSH.
 - It lists the key of each atom that would change, the first 4 KiB of them, and says how many it left out. For a preview of a part of the plan it names the selection.
+- Below the keys it lists each handler the change set holds as [left owed](#canceling-a-run), under `The handlers left owed that it would fire:`, as `web/conf (left owed by the run 20261206-023643-123-apply)`, the first 4 KiB of them. A change set that holds such a handler and no change is one to apply: the apply fires the handler.
 - Its one field is a box, `apply`, which comes unticked. Only a form accepted with `apply` set to `true` is a yes.
 - A yes is good for one call: for that machine, reached as the ask said, that change set, and the ask it answers. An answer closes the ask it names, whatever else the call names and whatever becomes of the call.
 
@@ -1480,7 +1484,7 @@ Each takes `machine` and `run`, and no `dev`. No argument picks a way in, and an
 
 - **Nothing is cut in the middle.** The probes or the operation the run has out run to their own end. The run starts nothing more, and ends as `aborted`.
 - **The tool cannot end what is out.** The run may go on after the tool returns, for as long as its operation does. A command that never ends holds the run, and a second cancel changes nothing.
-- **What the run changed stays changed.** A cancel that comes while a change is out lets the change end, and starts no handler that the change fires. That handler is left owed, and an apply under `--yes` or `--step` fires it, as `plan_rehearse` does in the dev VM: [Canceling a run](#canceling-a-run) has the rest. Once the run has ended, [`run_events`](#tools) names that handler's item in its `ended`, under `owed`, and so does this tool's `owed`.
+- **What the run changed stays changed.** A cancel that comes while a change is out lets the change end, and starts no handler that the change fires. That handler is left owed, and the next apply there fires it: one of `change_set_apply`, or of `plan_rehearse` in the dev VM. [Canceling a run](#canceling-a-run) has the rest. Once the run has ended, [`run_events`](#tools) names that handler's item in its `ended`, under `owed`, and so does this tool's `owed`.
 - **A run that ends first ends as it would have**, as `succeeded` among it.
 - A cancel sent twice is one cancel, so a call made again does no harm.
 
@@ -1513,7 +1517,7 @@ What reaching the run stages is lusid's worker, and nothing else: no plan and no
 lusid: cancel the run 20261206-023643-123-apply of machine "web"?
 It is reached over SSH, at root@web-a.lan:22.
 A yes tells the run to stop. It cuts nothing in the middle: what the run has out runs to its own end, the run starts nothing more, and it ends as aborted.
-What the run has changed stays changed, and a handler that its last change fires may be left owed: an apply under `--yes` or `--step` fires it.
+What the run has changed stays changed, and a handler that its last change fires may be left owed: the next apply fires it.
 ```
 
 - Its one field is a box, `cancel`, which comes unticked. Only a form accepted with `cancel` set to `true` is a yes.
@@ -1600,7 +1604,7 @@ run aborted at epoch 1, before its operation 1.1: it was canceled
 
 - `[owed]` comes once the run is to make a change that fires the item's handlers, ahead of that change's first operation, and `[settled]` once every operation that ran for the item has ended well.
 - `[left owed]` is the log's last line of a run that ended with a handler still owed: the run was canceled, failed or needed approval between the change and the handler, or the handler's own operation failed. A run that succeeded has the line too where it carried a handler in and did not fire it: its selection left the item out, or it applied a change set. It comes after the final event's line. For a run with no final event, as one whose worker was killed, it comes after the line that says so.
-- An apply under `--yes` or `--step` fires a handler that the apply before it left owed: [Canceling a run](#canceling-a-run) says which applies do, and what becomes of each handler.
+- The next apply fires a handler that the apply before it left owed: [Canceling a run](#canceling-a-run) says what becomes of each handler.
 
 An apply says what it carried in from the apply before it, before it reads its plan. Here it fires one handler, and carries one of another plan file on:
 

@@ -96,7 +96,7 @@ use self::rehearse::{Boots, DevVms, NotUp};
 use crate::config::{Config, ConfigError};
 use crate::leave;
 use crate::reach::{Approval, Mode, WayIn};
-use crate::tui::{PassedTo, kind_word, placed};
+use crate::tui::{PassedTo, kind_word, owed_handlers, placed};
 use crate::{
     AppError, DevVm, Renderer, cancel_of, cancel_told, cmd_run, is_no_record, runs_listing, stage,
     way_in_to,
@@ -505,7 +505,10 @@ enum PreviewEntry {
         /// The path of the plan item whose `on_change` this is.
         item: PlanPath,
 
-        /// The keys of the atoms whose change would fire it.
+        /// The keys of the atoms it would run for: those whose change
+        /// would fire it, or, for a handler left owed whose item has no
+        /// atom that would change, the atoms of its item the preview
+        /// covers.
         atoms: Vec<AtomKey>,
 
         /// The item's `on_change` operations, as lusid shows them to a
@@ -516,6 +519,11 @@ enum PreviewEntry {
         /// preview's machine is not booted, written as `operations` is.
         /// Empty on a machine that is booted.
         left_offline: String,
+
+        /// The run that left the handler owed ([`FiredHandler::owed`]): an
+        /// apply fires it whether or not an atom of its item changes.
+        /// `None` for a handler that no run left owed.
+        owed: Option<RunName>,
 
         /// The `operations`, where they were cut to fit
         /// [`bound::MAX_TEXT_BYTES`].
@@ -1981,6 +1989,7 @@ fn handler_entry(handler: &FiredHandler) -> PreviewEntry {
         atoms: handler.atoms.clone(),
         operations,
         left_offline,
+        owed: handler.owed.clone(),
         shortened,
     }
 }
@@ -2000,10 +2009,17 @@ fn shorten(field: &'static str, text: &str, shortened: &mut Vec<Shortened>) -> S
 /// bound is not.
 fn covers(change_set: &ChangeSet) -> String {
     let counts = counts(change_set);
-    let found = match (counts.would_change, counts.unknown) {
-        (0, 0) => "Nothing would change.".to_owned(),
-        (changes, 0) => format!("{changes} atom(s) would change."),
-        (changes, unknown) => format!("{changes} atom(s) would change, {unknown} unknown."),
+    let found = match (
+        counts.would_change,
+        counts.unknown,
+        owed_handlers(change_set),
+    ) {
+        (0, 0, 0) => "Nothing would change.".to_owned(),
+        (0, 0, owed) => {
+            format!("No atom would change, and {owed} handler(s) left owed would fire.")
+        }
+        (changes, 0, _) => format!("{changes} atom(s) would change."),
+        (changes, unknown, _) => format!("{changes} atom(s) would change, {unknown} unknown."),
     };
     let names: Vec<String> = change_set
         .selection()
@@ -2273,7 +2289,8 @@ macro_rules! canceling {
         and so do the operations that ran. \
         A cancel that comes while a change is out lets the change end \
         and starts no handler that the change fires: that handler is left owed, \
-        and an apply under `--yes` or `--step` fires it, as `plan_rehearse` does in the dev VM. \
+        and the next apply there fires it: one of `change_set_apply`, \
+        or of `plan_rehearse` in the dev VM. \
         Once the run has ended, `run_events` names that handler's item in its `ended`, under `owed`. \
         A run that ends before it takes the cancel ends as it would have, as `succeeded` among it. \
         A preview takes a cancel too, and then gives no change set. \
@@ -2454,9 +2471,14 @@ impl<V: DevVms> Server<V> {
             as the plan wants it, whatever its `answer`. A handler's `left_offline` holds \
             those of its `operations` that are nothing to do on such a machine. \
             An entry whose `entry` is `handler` is a plan item whose `on_change` handlers \
-            would fire: its `item`, the item's path, the `atoms` whose change fires it, \
+            would fire: its `item`, the item's path, the `atoms` it would run for, \
             by their keys, and its `operations` as lusid shows them to a person, \
             with a newline between one and the next. \
+            `owed` names the run that left the handler owed, by stopping between a change \
+            and the handler, or by a handler that failed, and is null where no run did: \
+            an apply of the change set fires an owed handler whether or not an atom changes, \
+            and where no atom of its item would change, its `atoms` are those of its item \
+            that the preview covers. \
             The list holds each atom that would change or is unknown, in the order of the keys, \
             then each handler, in the order of the items' paths, \
             then each atom that would not change. \
@@ -2568,7 +2590,9 @@ impl<V: DevVms> Server<V> {
             it answers the call with the protocol's `input_required`, which holds a form. \
             The form says what the yes is to: the machine and how it is reached, the digest, \
             how many atoms would change and how many handlers would fire, \
-            and the key of each atom that would change, the first 4 KiB of them where there are more. \
+            and the key of each atom that would change, the first 4 KiB of them where there are more, \
+            then the path of each item whose handlers an earlier run left owed and the apply would fire, \
+            with that run, the first 4 KiB of them. \
             The client shows the form to a person and sends the call again with the answer. \
             Only a form accepted with `apply` set to true is a yes, and it is good for that one call. \
             A no, a form that was dismissed, an answer to no ask the server has open, \
@@ -3458,6 +3482,7 @@ mod tests {
                     atoms: vec![AtomKey::new("file", "/srv/b")],
                     operations: "Systemd::Reload(nginx)\nSystemd::Reload(php-fpm)".to_owned(),
                     left_offline: String::new(),
+                    owed: None,
                     shortened: Vec::new(),
                 },
                 atom("/srv/a", "a", false, AnswerWord::NoChange, None, None),
@@ -3620,6 +3645,24 @@ mod tests {
             format!(
                 "The whole plan: an answer for each of its 3 atom(s). \
                  0 atom(s) would change, 3 unknown. {whole}"
+            )
+        );
+
+        // No atom would change, and a handler left owed would fire: the
+        // change set is one to apply.
+        let answers = vec![AtomAnswer::new(&absent("/srv/0", "www"), false, None)];
+        let owed = FiredHandler {
+            item: "www".parse().expect("a path"),
+            atoms: vec![AtomKey::new("file", "/srv/0")],
+            operations: vec![],
+            left_offline: vec![],
+            owed: Some("20261206-023643-123-apply".parse().expect("a run's name")),
+        };
+        assert_eq!(
+            covers(&ChangeSet::new(answers, vec![owed])),
+            format!(
+                "The whole plan: an answer for each of its 1 atom(s). \
+                 No atom would change, and 1 handler(s) left owed would fire. {whole}"
             )
         );
     }

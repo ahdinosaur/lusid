@@ -94,9 +94,9 @@ Two file edits, one reload.
 
 - **Cross-epoch coalescing isn't handled.** If resource `a` reloads nginx, `b` also reloads nginx, and `b` `requires: ["a"]` (different epoch), nginx reloads **twice**. Workaround: pull the reload into a single downstream `@resource/command`, or accept the duplicate (most reloads are idempotent).
 - **A hook that fails is owed.** If a hook fails, apply aborts, and the run's log ends with a `[left owed]` line for the item. The resource is now in its target state, and the hook still runs on the next apply:
-  - `lusid apply <machine> --yes` and `--step` fire it again, as the plan has it now. So mend the hook in the plan, and apply.
-  - `lusid apply <machine>` with neither flag applies a preview's change set, which holds the hook as owed, and fires it where the preview found something else to change. Where it found nothing else, it applies nothing and leaves the hook owed: apply with `--yes`, or run the operation by hand (`sudo systemctl reload nginx`).
-  - Taking the `on_change` out of the plan forgives it: the next such apply drops what was owed.
+  - The next apply fires it again, as the plan has it now: under `--yes` or `--step`, or held to the change set of a preview made since, which holds it. So mend the hook in the plan, and apply.
+  - `lusid apply <machine>` with no flag shows the hook in its preview as `left owed by the run <run>`, and asks though nothing else would change. A yes fires it.
+  - Taking the `on_change` out of the plan forgives it: the next apply drops what was owed.
   - [The CLI reference](../reference/cli.md#canceling-a-run) has the rest, which holds for a run that was canceled or killed before its hook too.
 
 ## See also

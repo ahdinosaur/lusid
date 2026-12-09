@@ -62,7 +62,8 @@ mod plain;
 pub use collect::{PassedOn, collect, keep};
 pub use pass_through::{PassedTo, pass_record_through, pass_through};
 pub(crate) use plain::{
-    count_tree_leaves, counts as counts_in_words, kind_of_change, listed_ending,
+    count_tree_leaves, counts as counts_in_words, kind_of_change, left_by, listed_ending,
+    owed_handlers,
 };
 pub use plain::{plain, plain_of_record};
 
@@ -2927,15 +2928,10 @@ fn owed_text(owed: &[PlanPath], width: u16, most: usize) -> Text<'static> {
 
 /// What a yes to the ask before a cancel does, as the pane above the pages
 /// holds it: a cancel is not undone, so the screen says first what it
-/// leaves behind.
-///
-/// Note(cc): the last line names what fires a handler that a stopped run
-/// left owed, and does not say that nothing else does. An apply held to a
-/// change set fires what its change set holds as owed, so `lusid apply`
-/// with no flag does where its preview found another change. Trigger to
-/// add to its words, here and in `docs/reference/cli.md`, "A run on a
-/// terminal": `lusid apply` with no flag asks about a preview that found
-/// an owed handler alone, so that every apply fires what is owed.
+/// leaves behind. Every apply on a machine that is booted fires what the
+/// apply before it left owed, but one held to a change set that does not
+/// hold it, so the last line names no flag. `lusid runs` reads no build's record, so no screen that
+/// cancels is one of a build, which no later run mends.
 fn cancel_text() -> Text<'static> {
     Text::from(vec![
         Line::from(
@@ -2944,8 +2940,8 @@ fn cancel_text() -> Text<'static> {
         ),
         bullet_line("what it changed stays changed: epochs applied stay applied"),
         bullet_line(
-            "a handler that a change already made would have fired may be left owed: an apply \
-             under --yes or --step fires it",
+            "a handler that a change already made would have fired may be left owed: the next \
+             apply fires it",
         ),
     ])
 }
@@ -3019,10 +3015,13 @@ fn ask_text(
 }
 
 /// Whether `change_set` holds nothing to change: no atom would change,
-/// and none is unknown, which may turn out to be a change. It may still
-/// hold a handler that is owed, which an apply of it would fire.
+/// none is unknown, which may turn out to be a change, and no handler
+/// would fire. With no change, a handler that would fire is one the apply
+/// before left owed, and an apply of the change set fires it.
 fn nothing_to_change(change_set: &ChangeSet) -> bool {
-    change_set.count_changes() == 0 && change_set.count_unknown() == 0
+    change_set.count_changes() == 0
+        && change_set.count_unknown() == 0
+        && change_set.handlers().is_empty()
 }
 
 /// What became of the preview `lusid apply` shows before it applies.
@@ -3308,14 +3307,20 @@ fn status_summary(app: &TuiApp, outcome: Option<&Result<(), TuiError>>) -> (Stri
                 0 => String::new(),
                 n => format!(", {n} unknown"),
             };
-            let color = if changes == 0 && unknown.is_empty() {
+            // A handler left owed fires whether or not an atom changes,
+            // so an apply of a preview that holds one has something to do.
+            let owed = match plain::owed_handlers(change_set) {
+                0 => String::new(),
+                n => format!(", {n} handler(s) owed"),
+            };
+            let color = if nothing_to_change(change_set) {
                 Color::Green
             } else {
                 Color::Yellow
             };
             (
                 format!(
-                    "preview ended: {changes} of {} atom(s) would change{unknown}",
+                    "preview ended: {changes} of {} atom(s) would change{unknown}{owed}",
                     change_set.answers().len()
                 ),
                 Style::default().fg(color),
@@ -3826,8 +3831,13 @@ fn walk_for_rows(
                 .and_then(|_| ctx.latest_epoch_by_branch.get(&arena_index).copied());
             let found = fired_of(ctx.change_set, meta)
                 .map(|fired| {
+                    let owed = fired
+                        .owed
+                        .as_ref()
+                        .map(|run| format!(", left owed by the run {run}"))
+                        .unwrap_or_default();
                     format!(
-                        "would fire: {}{}",
+                        "would fire: {}{owed}{}",
                         plain::operations_of(fired),
                         plain::left_offline_of(fired)
                     )
@@ -4157,9 +4167,15 @@ fn detail_for_branch(
         }
         if let Some(fired) = fired {
             let atoms: Vec<String> = fired.atoms.iter().map(AtomKey::to_string).collect();
+            // A handler left owed fires for its item's atoms, whether or
+            // not one changes.
+            let fired_by = match &fired.owed {
+                Some(run) => format!("left owed by the run {run}, for"),
+                None => "on a change of".to_owned(),
+            };
             lines.push(blank_line());
             lines.push(status_line(&format!(
-                "Would fire, on a change of {}",
+                "Would fire, {fired_by} {}",
                 atoms.join(", ")
             )));
         }
@@ -10186,6 +10202,96 @@ mod tests {
         assert!(!shown.contains("Apply this"), "no ask:\n{shown}");
     }
 
+    /// A preview that finds no atom to change and a handler the apply
+    /// before left owed has something to do: its screen shows the handler
+    /// as owed, with the run that left it, and asks. A yes starts the
+    /// apply, held to that change set, which fires the handler.
+    #[tokio::test]
+    async fn a_preview_with_no_change_and_an_owed_handler_asks_and_a_yes_starts_the_apply() {
+        let left_by: RunName = "20261206-023643-123-apply".parse().expect("a run's name");
+        let tree = PlanTree::Branch {
+            meta: PlanMeta::default(),
+            children: vec![item_branch(
+                "web",
+                vec![command_op("reload")],
+                vec![resource_leaf("/a"), resource_leaf("/b")],
+            )],
+        };
+        let answers = vec![
+            AtomAnswer::new(&atom_of("/a"), false, None),
+            AtomAnswer::new(&atom_of("/b"), false, None),
+        ];
+        let owed = FiredHandler {
+            item: "web".parse().expect("a path"),
+            atoms: vec![key("/a"), key("/b")],
+            operations: vec![command_op("reload")],
+            left_offline: vec![],
+            owed: Some(left_by.clone()),
+        };
+        let change_set = ChangeSet::of_selection(web_selection(), answers, vec![owed]);
+        let digest = change_set.digest().to_string();
+        let mut started = Vec::new();
+        let mut screens = Vec::new();
+
+        let run = async |mode: Mode, screen: &mut Screen| {
+            if let Mode::Preview { .. } = mode {
+                let mut events = preview_begins(web_selection(), tree.clone(), WEB_EPOCHS);
+                events.extend(probed("/a", None));
+                events.extend(probed("/b", None));
+                events.extend(preview_ends(change_set.clone()));
+                read(screen, "preview web", &stream_of(events));
+                worker_ends(screen);
+                screens.push(draw_screen(&mut screen.app));
+                // The item's row, below the root's.
+                assert!(!press(screen, KeyCode::Char('j')), "j moves down");
+                screens.push(draw_screen(&mut screen.app));
+                assert!(press(screen, KeyCode::Char('y')), "a yes leaves the screen");
+            } else {
+                let mut events =
+                    run_begins(RunKind::Apply, web_selection(), tree.clone(), WEB_EPOCHS);
+                events.push(AppUpdate::RunEnded(RunEnding::Succeeded {
+                    had_changes: true,
+                }));
+                read(screen, "apply web", &stream_of(events));
+                worker_ends(screen);
+            }
+            started.push(mode);
+            Ok(())
+        };
+        preview_then_apply(web_selection(), run)
+            .await
+            .expect("the apply succeeded");
+
+        let [_, apply] = &started[..] else {
+            panic!("a preview, then an apply: {started:?}");
+        };
+        assert!(is_held_to(apply, &digest), "{apply:?}");
+        let shown = &screens[0];
+        assert!(
+            shown.contains("preview ended: 0 of 2 atom(s) would change, 1 handler(s) owed"),
+            "the header:\n{shown}"
+        );
+        assert!(
+            row_of(shown, "▼ web").contains(&format!(
+                "would fire: Command(reload), left owed by the run {left_by}"
+            )),
+            "the item's row:\n{shown}"
+        );
+        assert!(
+            shown.contains("Apply this change set? · ↵/y apply  Esc abort"),
+            "the ask:\n{shown}"
+        );
+        assert!(!shown.contains("Nothing to apply"), "the footer:\n{shown}");
+        let detail = &screens[1];
+        assert!(
+            detail.contains(&format!(
+                "Would fire, left owed by the run {left_by}, for file:/a, file:/b"
+            )),
+            "the item's detail:\n{detail}"
+        );
+        assert!(!detail.contains("on a change of"), "no change:\n{detail}");
+    }
+
     /// The preview cannot probe `/b` until `/a` is written, so it answers
     /// unknown for it. The apply finds that `/b` would change, which
     /// nothing approved, and asks. The ask is shown on the screen of the
@@ -11064,6 +11170,35 @@ mod tests {
         assert!(!footer.contains("the run goes on"), "{footer:?}");
     }
 
+    /// The ask before a cancel says what it leaves: what the run changed
+    /// stays changed, and a handler it leaves owed is fired by the next
+    /// apply, whatever approves that apply, so its words name no flag.
+    #[test]
+    fn the_ask_before_a_cancel_says_the_next_apply_fires_what_is_owed_and_names_no_flag() {
+        let text = cancel_text();
+        let lines: Vec<String> = text
+            .lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect()
+            })
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "a yes tells the run to stop: what it has out runs to its end, it starts nothing \
+                 more, and it ends as aborted",
+                "  • what it changed stays changed: epochs applied stay applied",
+                "  • a handler that a change already made would have fired may be left owed: the \
+                 next apply fires it",
+            ]
+        );
+        assert!(lines.iter().all(|line| !line.contains("--")), "{lines:?}");
+    }
+
     #[test]
     fn q_and_ctrl_c_send_no_cancel_and_the_cancel_key_sends_one_only_after_it_has_asked() {
         let ctrl_c = Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
@@ -11098,7 +11233,9 @@ mod tests {
         assert!(shown.contains("↵/y stop it"), "the ask:\n{shown}");
         assert!(shown.contains("stay applied"), "the ask:\n{shown}");
         assert!(shown.contains("left owed"), "the ask:\n{shown}");
-        assert!(shown.contains("--step fires it"), "the ask:\n{shown}");
+        // The pane's last line is wrapped after "fires": its words are
+        // held whole by the test of `cancel_text`.
+        assert!(shown.contains("the next apply fires"), "the ask:\n{shown}");
 
         // A no sends none, and the key is offered again.
         assert!(!press(&mut back, KeyCode::Esc), "a no leaves no screen");

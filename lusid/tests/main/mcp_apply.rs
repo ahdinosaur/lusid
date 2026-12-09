@@ -20,6 +20,7 @@ use rmcp::{
 use serde_json::{Value, json};
 
 use crate::harness::{MACHINE, McpClient, Person, ScratchProject, directory_plan, wait_until_over};
+use crate::held::directory_with_a_handler_plan;
 use crate::mcp::{CHANGES_NOTHING, call_with, directories_plan, plan_preview, text, value};
 use crate::mcp_runs::{run_events, runs_list};
 use crate::preview::program_then_command;
@@ -357,6 +358,81 @@ fn an_apply_of_the_change_set_the_preview_returned_with_the_ask_answered_yes_ret
     assert_eq!(listed["run"], handle, "{listed}");
     assert_eq!(listed["change_set"], digest.as_str(), "{listed}");
     assert_eq!(person.asked().len(), 1, "one ask for the one call: {run}");
+}
+
+/// An apply left the handler of `conf` owed: its change was made and the
+/// handler failed. Then the plan's handler is mended. The preview tool
+/// returns the owed handler in its change set, with the run that left it,
+/// though no atom would change, and the ask of the apply tool names it.
+/// On a yes the apply fires it, and leaves nothing owed.
+#[test]
+fn the_preview_tool_returns_a_handler_left_owed_and_the_apply_tool_shows_it_in_its_ask_and_fires_it()
+ {
+    let project = ScratchProject::new();
+    project.write_plan(&directory_with_a_handler_plan(&project.target(), "false"));
+    let first = project.lusid(&["apply", MACHINE, "--yes"]);
+    assert_eq!(first.code, Some(1), "the handler failed: {first}");
+    let (left_by, _) = project.records().remove(0);
+    let reloaded = project.target().join("reloaded");
+    let reloads = format!("touch {}", reloaded.display());
+    project.write_plan(&directory_with_a_handler_plan(&project.target(), &reloads));
+    let person = Person::who_answers(yes());
+
+    let ((preview, results), run) = project.mcp_asking(&person, &[], async |client| {
+        let preview = plan_preview(client, MACHINE).await;
+        let digest = value(&preview)["digest"].as_str().expect("a digest");
+        let applied = apply(client, digest).await;
+        let handle = value(&applied)["run"].as_str().expect("the run's name");
+        wait_until_over(&project.record_file(handle));
+        (preview, read_to_its_end(client, handle).await)
+    });
+
+    assert_eq!(run.code, Some(0), "{run}");
+    let preview = value(&preview);
+    assert_eq!(
+        preview["counts"],
+        json!({ "atoms": 1, "would_change": 0, "unknown": 0, "handlers": 1 }),
+        "{run}"
+    );
+    let target = project.target().display().to_string();
+    let handler = preview["entries"]
+        .as_array()
+        .expect("entries is an array")
+        .iter()
+        .find(|entry| entry["entry"] == "handler")
+        .expect("the owed handler is an entry");
+    assert_eq!(
+        *handler,
+        json!({
+            "entry": "handler",
+            "item": "conf",
+            "atoms": [format!("directory:{target}")],
+            "operations": format!("Command({reloads})"),
+            "left_offline": "",
+            "owed": left_by,
+            "shortened": [],
+        }),
+        "{run}"
+    );
+    let asked = person.asked();
+    let [ask] = &asked[..] else {
+        panic!("one ask: {asked:?}");
+    };
+    assert!(
+        ask.contains("0 of 1 atom(s) would change, 1 handler(s) would fire."),
+        "{ask}"
+    );
+    assert!(
+        ask.contains(&format!(
+            "The handlers left owed that it would fire:\nconf (left owed by the run {left_by})"
+        )),
+        "{ask}"
+    );
+    let ended = &results.last().expect("a result")["ended"];
+    assert_eq!(ended["how"], "succeeded", "{ended}: {run}");
+    assert_eq!(ended["had_changes"], true, "{ended}: {run}");
+    assert_eq!(ended["owed"], json!([]), "{ended}: {run}");
+    assert!(reloaded.exists(), "the owed handler fired: {run}");
 }
 
 /// The server's own ask is what keeps a run from starting: each client

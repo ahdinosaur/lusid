@@ -548,14 +548,15 @@ pub enum ApplyError {
     /// canceled, by its name or by a signal to its process. `at` is where
     /// in the epoch it stood, and `by` what stopped it. Nothing was cut in
     /// the middle, and nothing is undone: earlier epochs stay applied, and
-    /// so do the operations of this one that ran. The message advises a
-    /// re-run to retry from this epoch.
-    #[error("{}", format_aborted(*resource_epoch, *total, *at, *by))]
+    /// so do the operations of this one that ran. The message says what
+    /// a run after it does, `again`.
+    #[error("{}", format_aborted(*resource_epoch, *total, *at, *by, *again))]
     Aborted {
         resource_epoch: usize,
         total: usize,
         at: AbortedAt,
         by: AbortedBy,
+        again: Again,
     },
 
     /// The run has a privileged step, and the `sudo` it authenticates
@@ -657,11 +658,18 @@ fn format_sudo_not_granted(passwords: usize, said: &str) -> String {
 }
 
 /// Build the operator-facing message for [`ApplyError::Aborted`]: where
-/// the run stood and what stopped it, then what stays applied. The
+/// the run stood and what stopped it, what stays applied, then what a
+/// later run does with what this one left owed. The
 /// "earlier epochs ran" suffix is dropped at epoch 0 so the message doesn't
 /// claim work happened when none did; at epoch 1 only one prior epoch ran,
 /// so we singularize to avoid the "epochs 1 through 1" awkwardness.
-fn format_aborted(resource_epoch: usize, total: usize, at: AbortedAt, by: AbortedBy) -> String {
+fn format_aborted(
+    resource_epoch: usize,
+    total: usize,
+    at: AbortedAt,
+    by: AbortedBy,
+    again: Again,
+) -> String {
     let one_based = resource_epoch + 1;
     let prior_summary = prior_epochs_summary(resource_epoch);
     let of_this_epoch = match at {
@@ -678,12 +686,52 @@ fn format_aborted(resource_epoch: usize, total: usize, at: AbortedAt, by: Aborte
              after it was started"
         }
     };
+    let again = match again {
+        Again::Preview => "Re-run to retry from this epoch.",
+        Again::Apply => {
+            "Re-run to retry from this epoch: the next apply fires what this run left owed."
+        }
+        Again::Build => {
+            "No later run fires what this run left owed: a run told its machine is not booted \
+             fires nothing that is owed. Run any handler it left owed in the root by hand, or \
+             build into a fresh root."
+        }
+    };
     format!(
         "aborted at resource epoch {one_based} of {total}, {}: {}. {of_this_epoch}; \
-         {prior_summary}. Re-run to retry from this epoch.",
+         {prior_summary}. {again}",
         at.words(),
         by.words(),
     )
+}
+
+/// What a run after one that was aborted does with what it left owed, as
+/// the aborted run's message says it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Again {
+    /// The run was a preview, which leaves nothing owed.
+    Preview,
+
+    /// The run applied to a machine that is booted: the next apply there
+    /// fires what it left owed.
+    Apply,
+
+    /// The run was told its machine is not booted, as a build into a root
+    /// is. No run fires what it left owed: a root's records name no root,
+    /// so what one root is owed could fire in another.
+    Build,
+}
+
+impl Again {
+    /// What comes after a run that previews or not, `previews`, and was
+    /// told its machine is not booted or not, `offline`.
+    fn of(previews: bool, offline: bool) -> Self {
+        match (previews, offline) {
+            (true, _) => Self::Preview,
+            (false, false) => Self::Apply,
+            (false, true) => Self::Build,
+        }
+    }
 }
 
 /// What became of the epochs before `resource_epoch`, zero-based, in a
@@ -1561,13 +1609,15 @@ async fn run(
     if keeps && !as_root {
         sets.may_be_kept()?;
     }
+    // What an aborted run's message says comes after it.
+    let again = Again::of(previews, offline);
     // Before the run's first effect, so before any probe, any change and
     // any ask about a change: a run that may start `sudo` authenticates
     // to it once, and a password it is given joins the redactor for the
     // rest of the run.
     let for_the_set_alone = as_root && !run.has_privileged_step();
     if run.has_privileged_step() || as_root {
-        match authenticate(&mut stops, epochs_count, redactor).await {
+        match authenticate(&mut stops, epochs_count, again, redactor).await {
             // An apply whose set cannot be kept does not go on. Where the
             // set is all the run wanted root for, the refusal says so, by
             // the directory: nothing of the plan says why `sudo` was
@@ -1631,6 +1681,7 @@ async fn run(
                 total: epochs_count,
                 at,
                 by,
+                again,
             })
         }
         Ending::ProbeFailed { atom, error } => Err(ApplyError::ResourceState { error, atom }),
@@ -2093,10 +2144,12 @@ fn stop_signalled() -> std::io::Result<watch::Receiver<bool>> {
 ///   it ends having granted nothing, and the run ends as failed, with how
 ///   many passwords `sudo` was given, as counted here, and what it said.
 ///
-/// `total` is how many epochs the run has, for an ending's message.
+/// `total` is how many epochs the run has, and `again` what a run after
+/// it does, for an ending's message.
 async fn authenticate(
     stops: &mut Stops<'_>,
     total: usize,
+    again: Again,
     redactor: &mut Redactor,
 ) -> Result<(), ApplyError> {
     let aborted = |by| ApplyError::Aborted {
@@ -2104,6 +2157,7 @@ async fn authenticate(
         total,
         at: AbortedAt::SudoAsk,
         by,
+        again,
     };
     if let Some(by) = stops.asked().await {
         return Err(aborted(by));
@@ -2953,6 +3007,7 @@ mod tests {
                     total: 3,
                     at: AbortedAt::Operation { index: (2, 1) },
                     by: AbortedBy::Cancel,
+                    again: Again::Apply,
                 }),
                 root,
                 &plan_id,
@@ -3225,7 +3280,7 @@ mod tests {
              there to give it. Nothing was probed and nothing was changed. Run again where \
              someone can give the password, or on a machine whose sudo asks this user for none."
         );
-        let refused = format_aborted(0, 3, AbortedAt::SudoAsk, AbortedBy::No);
+        let refused = format_aborted(0, 3, AbortedAt::SudoAsk, AbortedBy::No, Again::Apply);
         assert_eq!(
             refused,
             "aborted at the ask for the sudo password, before anything was probed: a front \
@@ -4034,7 +4089,7 @@ setup: (params, system) => []
     #[test]
     fn format_aborted_handles_epoch_zero() {
         // Abort at the first epoch: don't claim earlier work happened.
-        let msg = format_aborted(0, 3, AbortedAt::Ask, AbortedBy::No);
+        let msg = format_aborted(0, 3, AbortedAt::Ask, AbortedBy::No, Again::Apply);
         assert!(msg.contains("resource epoch 1 of 3"));
         assert!(msg.contains("no earlier epochs ran"));
         assert!(!msg.contains("epochs 1"));
@@ -4044,7 +4099,7 @@ setup: (params, system) => []
     fn format_aborted_singularizes_single_prior_epoch() {
         // Abort at epoch 1 (0-indexed) of 3: exactly one prior epoch ran,
         // so the message is singular rather than "epochs 1 through 1".
-        let msg = format_aborted(1, 3, AbortedAt::Ask, AbortedBy::No);
+        let msg = format_aborted(1, 3, AbortedAt::Ask, AbortedBy::No, Again::Apply);
         assert!(msg.contains("resource epoch 2 of 3"));
         assert!(msg.contains("epoch 1 has already been applied"));
         assert!(!msg.contains("through"));
@@ -4054,38 +4109,79 @@ setup: (params, system) => []
     fn format_aborted_lists_prior_epochs() {
         // Abort at epoch 2 (0-indexed) of 4: epochs 1 and 2 (one-based)
         // already ran. Use "through" for prose clarity rather than `..`.
-        let msg = format_aborted(2, 4, AbortedAt::Ask, AbortedBy::No);
+        let msg = format_aborted(2, 4, AbortedAt::Ask, AbortedBy::No, Again::Apply);
         assert!(msg.contains("resource epoch 3 of 4"));
         assert!(msg.contains("epochs 1 through 2"));
     }
 
-    /// The message says where the run stood and what stopped it, and for
-    /// a stop in the middle of an epoch that the operations before it stay
-    /// applied.
+    /// The message says where the run stood and what stopped it, for a
+    /// stop in the middle of an epoch that the operations before it stay
+    /// applied, and that the next apply fires what the run left owed.
     #[test]
     fn format_aborted_says_where_the_run_stood_and_what_stopped_it() {
         assert_eq!(
-            format_aborted(0, 2, AbortedAt::Ask, AbortedBy::NotAnAnswer),
+            format_aborted(0, 2, AbortedAt::Ask, AbortedBy::NotAnAnswer, Again::Apply),
             "aborted at resource epoch 1 of 2, at its ask: a front end wrote a line that is no \
              answer. No operation of that epoch was run; no earlier epochs ran. Re-run to retry \
-             from this epoch."
+             from this epoch: the next apply fires what this run left owed."
         );
         assert_eq!(
             format_aborted(
                 1,
                 2,
                 AbortedAt::Operation { index: (3, 1) },
-                AbortedBy::Cancel
+                AbortedBy::Cancel,
+                Again::Apply,
             ),
             "aborted at resource epoch 2 of 2, before its operation 3.1: it was canceled. Each \
              operation of that epoch before it ran to its end and stays applied, and none after \
              it was started; epoch 1 has already been applied to the target. Re-run to retry \
-             from this epoch."
+             from this epoch: the next apply fires what this run left owed."
         );
-        let signalled = format_aborted(1, 2, AbortedAt::Probes, AbortedBy::Signal);
+        let signalled = format_aborted(1, 2, AbortedAt::Probes, AbortedBy::Signal, Again::Apply);
         assert!(
             signalled.contains("before its probes: a signal told its worker to stop"),
             "{signalled}"
         );
+    }
+
+    /// A run told its machine is not booted says that no later run fires
+    /// what it left owed, and offers no re-run of the same root. A preview
+    /// leaves nothing owed, and says nothing of it.
+    #[test]
+    fn format_aborted_of_a_build_says_no_later_run_fires_what_it_left_owed_and_of_a_preview_nothing()
+     {
+        let stopped = |again| {
+            format_aborted(
+                0,
+                2,
+                AbortedAt::Operation { index: (1, 0) },
+                AbortedBy::Signal,
+                again,
+            )
+        };
+        let opening = "aborted at resource epoch 1 of 2, before its operation 1.0: a signal told \
+                       its worker to stop. Each operation of that epoch before it ran to its end \
+                       and stays applied, and none after it was started; no earlier epochs ran.";
+        assert_eq!(
+            stopped(Again::Build),
+            format!(
+                "{opening} No later run fires what this run left owed: a run told its machine is \
+                 not booted fires nothing that is owed. Run any handler it left owed in the root by \
+                 hand, or build into a fresh root."
+            )
+        );
+        assert_eq!(
+            stopped(Again::Preview),
+            format!("{opening} Re-run to retry from this epoch.")
+        );
+        for (previews, offline, again) in [
+            (true, false, Again::Preview),
+            (true, true, Again::Preview),
+            (false, false, Again::Apply),
+            (false, true, Again::Build),
+        ] {
+            assert_eq!(Again::of(previews, offline), again, "{previews} {offline}");
+        }
     }
 }
