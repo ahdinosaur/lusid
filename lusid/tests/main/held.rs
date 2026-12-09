@@ -27,7 +27,7 @@ use nix::{
     sys::{
         prctl::set_child_subreaper,
         signal::{Signal, kill, killpg},
-        wait::{WaitPidFlag, WaitStatus, waitpid},
+        wait::{Id, WaitPidFlag, WaitStatus, waitid, waitpid},
     },
     unistd::Pid,
 };
@@ -683,6 +683,38 @@ fn a_lusid_whose_stderr_has_gone_still_ends_on_a_signal_with_its_own_code_and_le
     wait_until_over(&record);
 
     assert_finished(&project);
+}
+
+/// A `lusid` that has watched a run takes the signals a terminal and a
+/// service manager end a program with, for the rest of its life. One
+/// that comes once no run it watches is in flight ends it with the code a
+/// shell reads for an end by that signal: 128 and the signal's number.
+/// `lusid mcp` outlives the run of a preview, which is over by the time
+/// the tool gives its result.
+#[test]
+fn a_lusid_mcp_ended_by_a_signal_once_its_run_is_over_exits_128_and_the_signal_s_number() {
+    for (signal, code) in [(Signal::SIGINT, 130), (Signal::SIGTERM, 143)] {
+        let project = one_directory_project();
+        let ((), server) = project.mcp(&["mcp"], async |client| {
+            value(&plan_preview(client, MACHINE).await);
+            let config = project.project_dir().display().to_string();
+            let lusid = child_told(std::process::id(), &config);
+            let pid = Pid::from_raw(lusid.try_into().expect("a process id"));
+            kill(pid, signal).expect("signal lusid");
+            // Ended before the client goes, which would end it too. The
+            // wait leaves it for the harness to reap.
+            within_budget("lusid to end on the signal", move || {
+                waitid(Id::Pid(pid), WaitPidFlag::WEXITED | WaitPidFlag::WNOWAIT)
+                    .expect("wait on lusid");
+            });
+        });
+
+        assert_eq!(server.code, Some(code), "{signal}: {server}");
+        assert!(
+            !server.stderr.contains("left the run"),
+            "{signal}: {server}"
+        );
+    }
 }
 
 /// The hold reaches a worker that `lusid mcp` starts, as it reaches one

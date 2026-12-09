@@ -4175,6 +4175,46 @@ mod tests {
         }]
     }
 
+    /// A run in a dev VM or over SSH forwards the secrets re-encryption
+    /// gave, each as it gave it. A project with no `lusid-secrets.toml`,
+    /// and a machine its `[machines]` does not list, forward none, and any
+    /// other failure fails the run with its cause.
+    #[test]
+    fn a_run_forwards_the_secrets_re_encryption_gave_and_none_where_the_project_or_machine_has_none()
+     {
+        let forwarded = secrets_to_forward(Ok(sealed_secret())).expect("the secrets are forwarded");
+        let forwarded: Vec<(String, Vec<u8>)> = forwarded
+            .into_iter()
+            .map(|secret| (secret.stem, secret.ciphertext))
+            .collect();
+        assert_eq!(forwarded, [("api_token".to_owned(), b"sealed".to_vec())]);
+
+        let none = [
+            ReencryptForTargetError::Recipients(RecipientsError::Missing {
+                path: PathBuf::from("/project/lusid-secrets.toml"),
+            }),
+            ReencryptForTargetError::UnknownMachine {
+                machine_id: "web".to_owned(),
+            },
+        ];
+        for error in none {
+            let forwarded = secrets_to_forward(Err(error)).expect("none is forwarded");
+            assert!(forwarded.is_empty(), "{} forwarded", forwarded.len());
+        }
+
+        let unread = ReencryptForTargetError::ReadFile {
+            path: PathBuf::from("/project/secrets/api_token.age"),
+            source: std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+        };
+        let failed = secrets_to_forward(Err(unread)).expect_err("the run fails");
+        assert!(
+            failed
+                .to_string()
+                .contains("/project/secrets/api_token.age"),
+            "{failed}"
+        );
+    }
+
     /// The remote way over a stand-in for its SSH session, with `secrets`
     /// as what re-encryption gave.
     fn remote_way<'a>(

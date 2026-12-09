@@ -185,6 +185,34 @@ setup: (params, ctx) => []
         load(code, source_id).expect("load should see to_string in scope");
     }
 
+    /// What `load` says of `code`, a plan file that does not parse.
+    fn parse_failure(code: &str) -> String {
+        let source_id = SourceId::from("/project/plan.lusid".to_string());
+        match load(code, source_id) {
+            Err(error @ LoadError::RimuParse(_)) => error.to_string(),
+            Err(other) => panic!("{code:?} parsed, and failed with: {other}"),
+            Ok(_) => panic!("{code:?} parsed"),
+        }
+    }
+
+    /// Each parse error of a plan file is said whole, with `; ` between two
+    /// and nowhere else: a file with one, and a file with two.
+    #[test]
+    fn each_parse_error_of_a_plan_file_is_said_whole_with_a_semicolon_between_two() {
+        // A backtick is no character of rimu's, and each one is an error.
+        let one = parse_failure("a: `x\n");
+        let backtick = one
+            .strip_prefix("Rimu parse failed: ")
+            .unwrap_or_else(|| panic!("the error is a parse failure: {one}"));
+        assert!(!backtick.is_empty(), "{one}");
+        assert!(!backtick.contains("; "), "one error, said once: {one}");
+
+        assert_eq!(
+            parse_failure("a: `x\nb: `y\n"),
+            format!("{one}; {backtick}")
+        );
+    }
+
     /// `host_path` called with `argument`, in the plan file
     /// `/project/plans/web.lusid`.
     fn host_path_of(argument: Value) -> Result<Value, rimu::EvalError> {

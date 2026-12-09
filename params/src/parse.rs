@@ -844,6 +844,27 @@ mod tests {
         );
     }
 
+    /// A boolean field reads as the plan wrote it: `false` as much as
+    /// `true`, required or optional.
+    #[test]
+    fn a_boolean_field_reads_as_the_plan_wrote_it_false_as_much_as_true() {
+        for written in [false, true] {
+            let mut map: IndexMap<String, Spanned<Value>> = IndexMap::new();
+            for key in ["enabled", "sudo"] {
+                map.insert(
+                    key.into(),
+                    Spanned::new(Value::Boolean(written), empty_span()),
+                );
+            }
+            let value = Spanned::new(Value::Object(map), empty_span());
+            let mut fields =
+                StructFields::new(value, &ParamsContext::new("/project")).expect("an object");
+
+            assert_eq!(fields.required_bool("enabled").ok(), Some(written));
+            assert_eq!(fields.optional_bool("sudo").ok(), Some(Some(written)));
+        }
+    }
+
     /// The name a parser is given for the host-path `written` in the plan
     /// file `plans/web.lusid` of the project at `root`.
     fn named(root: &str, written: &str) -> SourceName {

@@ -443,16 +443,41 @@ setup: (params, system) =>
         );
     }
 
+    /// The reads of a plan with another mistake than a `..` after a
+    /// symlink do not set `dot_dot_after_symlink`. Two such mistakes: a
+    /// plan file that does not parse, and an item whose host path leads
+    /// out of the project, which is refused where the item's params are
+    /// read, as a `..` after a symlink is. A way in that stages a copy of
+    /// the project refuses a plan only for a `..` after a symlink, and
+    /// stages a plan with any other mistake for the worker to say it.
     #[tokio::test]
     async fn the_reads_of_a_plan_with_a_mistake_are_the_mistake_a_check_gives() {
-        let dir = tempfile::TempDir::new().expect("create the scratch plan directory");
-        std::fs::write(dir.path().join("plan.lusid"), "setup: =>").expect("write the plan file");
+        let outside = r#"name: "scratch"
+version: "0.1.0"
 
-        let read = reads(options(dir.path())).await;
-        let checked = check(options(dir.path())).await;
+setup: (params, system) =>
+  - module: "@resource/file"
+    id: "motd"
+    params:
+      state: "sourced"
+      source: "../motd"
+      path: "/etc/motd"
+"#;
+        let mistakes = [
+            ("setup: =>", "Rimu parse failed"),
+            (outside, "leads outside the project"),
+        ];
+        for (plan, said) in mistakes {
+            let dir = tempfile::TempDir::new().expect("create the scratch plan directory");
+            std::fs::write(dir.path().join("plan.lusid"), plan).expect("write the plan file");
 
-        let unread = read.expect_err("the plan has a mistake");
-        assert_eq!(Some(unread.mistake), checked.err());
-        assert!(!unread.dot_dot_after_symlink, "no path was refused");
+            let read = reads(options(dir.path())).await;
+            let checked = check(options(dir.path())).await;
+
+            let unread = read.expect_err("the plan has a mistake");
+            assert!(unread.mistake.message.contains(said), "{unread:?}");
+            assert_eq!(Some(unread.mistake), checked.err(), "{plan}");
+            assert!(!unread.dot_dot_after_symlink, "no path was refused: {plan}");
+        }
     }
 }
