@@ -325,6 +325,113 @@ fn the_runs_tool_refuses_a_cursor_that_is_no_run_s_name_before_any_machine_is_re
     );
 }
 
+/// A plan of a directory under the scratch target for each of `names`,
+/// each an item of that name.
+fn named_directories(project: &ScratchProject, names: &[&str]) -> String {
+    let mut plan =
+        "name: \"scratch\"\nversion: \"0.1.0\"\n\nsetup: (params, system) =>\n".to_owned();
+    for name in names {
+        plan.push_str(&format!(
+            "  - module: \"@resource/directory\"\n    id: \"{name}\"\n    params:\n      state: \"present\"\n      path: \"{}/{name}\"\n",
+            project.target().display()
+        ));
+    }
+    plan
+}
+
+/// A machine whose set holds a directory lusid found and one it made,
+/// under a plan that names neither any more. The preview tool's result
+/// lists the first as forgotten and the second as waiting, and writes
+/// nothing. An apply then forgets the first, says both in its plain log
+/// before its first probe, and the events tool gives its event as an
+/// entry with both keys. Both directories stand.
+#[test]
+fn the_events_tool_and_the_preview_tool_each_give_a_forgotten_key_and_a_waiting_one() {
+    let project = ScratchProject::new();
+    let target = project.target();
+    fs::create_dir_all(target.join("found")).expect("make the directory lusid finds");
+    project.write_plan(&named_directories(&project, &["kept", "made", "found"]));
+    let applied = project.lusid(&["--no-tui", "apply", MACHINE, "--yes"]);
+    assert_eq!(applied.code, Some(0), "{applied}");
+    project.write_plan(&named_directories(&project, &["kept"]));
+    let key = |name: &str| json!({ "key": format!("directory:{}/{name}", target.display()), "paths": [name] });
+    let unnamed = json!({
+        "no_set": false,
+        "forgotten": [key("found")],
+        "forgotten_cut": null,
+        "waiting": [key("made")],
+        "waiting_cut": null,
+    });
+
+    let (previewed, server) = project.mcp(&["mcp"], async |client| {
+        crate::mcp::plan_preview(client, MACHINE).await
+    });
+    assert_eq!(server.code, Some(0), "{server}");
+    assert_eq!(value(&previewed)["set_holds_unnamed"], unnamed, "{server}");
+    // A preview forgot nothing: the next one lists the same.
+    let (again, server) = project.mcp(&["mcp"], async |client| {
+        crate::mcp::plan_preview(client, MACHINE).await
+    });
+    assert_eq!(value(&again)["set_holds_unnamed"], unnamed, "{server}");
+
+    let applied = project.lusid(&["--no-tui", "apply", MACHINE, "--yes"]);
+    assert_eq!(applied.code, Some(0), "{applied}");
+    let log = &applied.stderr;
+    let forgotten = format!(
+        "[set] the description stopped naming 1 thing(s) lusid found or changed, which an \
+         apply forgets and leaves on the machine as lusid last left them: \
+         directory:{}/found (found)",
+        target.display()
+    );
+    let waiting = format!(
+        "[set] the description stopped naming 1 thing(s) lusid made, which stay on the \
+         machine and in the set, and wait on their type's undo: directory:{}/made (made)",
+        target.display()
+    );
+    let at = |said: &str| {
+        log.find(said)
+            .unwrap_or_else(|| panic!("{said}: {applied}"))
+    };
+    assert!(
+        at(&forgotten) < at(&waiting) && at(&waiting) < at("[probe]"),
+        "{applied}"
+    );
+    assert!(target.join("found").is_dir() && target.join("made").is_dir());
+
+    let (run, _) = project.records().pop().expect("the last record");
+    assert!(run.ends_with("-apply"), "{run}");
+    let results = every_result(&project, &run);
+    let said: Vec<&Value> = entries(&results)
+        .into_iter()
+        .filter(|entry| entry["event"] == "SetHoldsUnnamed")
+        .collect();
+    assert_eq!(said.len(), 1, "{results:?}");
+    let mut entry = said[0].clone();
+    let fields = entry.as_object_mut().expect("an entry is an object");
+    assert!(fields.remove("seq").is_some() && fields.remove("at").is_some());
+    let mut wanted = unnamed.clone();
+    wanted["event"] = json!("SetHoldsUnnamed");
+    wanted["shortened"] = json!([]);
+    assert_eq!(entry, wanted);
+
+    // The apply forgot the one and kept the other: the next preview
+    // lists what waits alone.
+    let (after, server) = project.mcp(&["mcp"], async |client| {
+        crate::mcp::plan_preview(client, MACHINE).await
+    });
+    assert_eq!(
+        value(&after)["set_holds_unnamed"],
+        json!({
+            "no_set": false,
+            "forgotten": [],
+            "forgotten_cut": null,
+            "waiting": [key("made")],
+            "waiting_cut": null,
+        }),
+        "{server}"
+    );
+}
+
 #[test]
 fn the_events_tool_asked_from_0_and_then_from_each_cursor_gives_the_record_s_events_none_missing_and_none_twice_and_each_result_says_how_the_run_ended()
  {

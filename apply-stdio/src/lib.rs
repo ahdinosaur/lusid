@@ -141,7 +141,7 @@ pub use unapproved::{Difference, Unapproved};
 ///
 /// The version says what a record holds of a secret file's content too:
 /// from 35 on, its length and nothing worked out from its bytes.
-pub const STREAM_VERSION: u32 = 45;
+pub const STREAM_VERSION: u32 = 46;
 
 /// One line of the stream: an event, its place in the run's stream, and
 /// when it was written.
@@ -424,6 +424,16 @@ pub enum AppUpdate {
     /// none. It refuses nothing: an apply goes on, and its set names the
     /// run's plan file from then on.
     SetNamesAnotherPlan(AnotherPlan),
+
+    /// What the run's managed set holds that no part of the plan names
+    /// any more, and what becomes of each such key. Sent once, by a
+    /// preview and by an apply, before the run's first probe: by a run
+    /// on a machine with no set of its name, and by one whose set holds
+    /// such a key that the run reads, which for a run of a part is one
+    /// recorded under its selection. A run that reads none sends nothing. An apply
+    /// has forgotten what it lists as forgotten by the time it sends
+    /// this, and a preview has written nothing.
+    SetHoldsUnnamed(Unnamed),
 
     /// The plan items a run carried in whose `on_change` handlers it
     /// drops, each with why: the plan, read whole, gives the item's path
@@ -1248,6 +1258,94 @@ impl AnotherPlan {
     }
 }
 
+/// What a run's managed set holds that the plan stopped naming: what
+/// [`AppUpdate::SetHoldsUnnamed`] holds. A key is here where the set
+/// holds it and no part of the whole plan names it, whatever part of the
+/// plan the run covers. A run of a part lists only the keys the set
+/// recorded at a path under its selection.
+///
+/// These keys are of no atom of the run's tree, so a reader keeps them
+/// beside the tree, and looks none of them up in it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Unnamed {
+    /// Whether the machine holds no set of the run's name. Nothing is
+    /// known of what the plan stopped naming then, and both lists are
+    /// empty.
+    pub no_set: bool,
+
+    /// The things lusid found or changed, in the set's order. An apply
+    /// forgets each: it drops the key from the set, and what is on the
+    /// machine stays as lusid last left it. A preview lists what an
+    /// apply would forget.
+    pub forgotten: Vec<UnnamedKey>,
+
+    /// The things lusid made, in the set's order. Each stays in the set
+    /// and on the machine, and waits on its type's undo.
+    pub waiting: Vec<UnnamedKey>,
+}
+
+/// One key a managed set holds that the plan stopped naming.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnnamedKey {
+    /// What the thing is on the machine.
+    pub key: AtomKey,
+
+    /// The path of each plan item that declared it, as the apply that
+    /// last applied it read the plan.
+    pub paths: Vec<PlanPath>,
+}
+
+impl Unnamed {
+    /// What a reader shows a person of it: one line where the machine
+    /// has no set, and else one for what is forgotten and one for what
+    /// waits, each where it holds a key.
+    pub fn words(&self) -> Vec<String> {
+        let Self {
+            no_set,
+            forgotten,
+            waiting,
+        } = self;
+        let listed = |keys: &[UnnamedKey]| {
+            let keys: Vec<String> = keys.iter().map(UnnamedKey::words).collect();
+            keys.join(", ")
+        };
+        let mut words = Vec::new();
+        if *no_set {
+            words.push(
+                "the machine holds no set of this run's name, so nothing the description \
+                 stopped naming is known: nothing is forgotten, and nothing waits on an undo"
+                    .to_owned(),
+            );
+        }
+        if !forgotten.is_empty() {
+            words.push(format!(
+                "the description stopped naming {} thing(s) lusid found or changed, which an \
+                 apply forgets and leaves on the machine as lusid last left them: {}",
+                forgotten.len(),
+                listed(forgotten)
+            ));
+        }
+        if !waiting.is_empty() {
+            words.push(format!(
+                "the description stopped naming {} thing(s) lusid made, which stay on the \
+                 machine and in the set, and wait on their type's undo: {}",
+                waiting.len(),
+                listed(waiting)
+            ));
+        }
+        words
+    }
+}
+
+impl UnnamedKey {
+    /// The key, with where the plan last declared it: `file:/etc/motd
+    /// (web/motd)`.
+    fn words(&self) -> String {
+        let paths: Vec<String> = self.paths.iter().map(PlanPath::to_string).collect();
+        format!("{} ({})", self.key, paths.join(", "))
+    }
+}
+
 /// A record an apply could not read for what its run left owed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecordNotRead {
@@ -1854,6 +1952,10 @@ pub struct AppView {
     /// than the run's own: `Some` once
     /// [`AppUpdate::SetNamesAnotherPlan`] is folded.
     pub set_names_another_plan: Option<AnotherPlan>,
+    /// What the run's managed set holds that the plan stopped naming:
+    /// `Some` once [`AppUpdate::SetHoldsUnnamed`] is folded. Its keys are
+    /// of no atom of the tree, and are kept here, beside it.
+    pub set_holds_unnamed: Option<Unnamed>,
     /// How the run ended, with the error of a failed run: `Some` once
     /// [`AppUpdate::RunEnded`] is folded. The view cannot see its stream
     /// end, so `None` is a run still going or one that ended with no final
@@ -2233,6 +2335,10 @@ impl AppView {
             }
 
             SetNamesAnotherPlan(another) => self.set_names_another_plan = Some(another),
+
+            // Its keys are of things the plan stopped naming, so none is
+            // looked up in the tree.
+            SetHoldsUnnamed(unnamed) => self.set_holds_unnamed = Some(unnamed),
 
             // The first word counts: the worker writes one.
             RunToldToStop { by } => {
@@ -3663,6 +3769,59 @@ mod tests {
              run's plan file is plans/db.lusid: two descriptions were given one set's name, \
              or the plan file moved"
         );
+    }
+
+    /// The fold keeps what a run's set holds that the plan stopped
+    /// naming, a forgotten key and a waiting one, beside the tree: no key
+    /// of it is in the tree, and the fold refuses none. The event reads
+    /// back from its line on the wire, and the stream's version rose with
+    /// it.
+    #[test]
+    fn a_view_fed_the_event_holds_a_forgotten_key_and_a_waiting_one_that_are_in_no_tree() {
+        const { assert!(STREAM_VERSION >= 46) };
+        let unnamed = Unnamed {
+            no_set: false,
+            forgotten: vec![UnnamedKey {
+                key: key("/etc/motd"),
+                paths: vec!["web/motd".parse().unwrap(), "base/motd".parse().unwrap()],
+            }],
+            waiting: vec![UnnamedKey {
+                key: AtomKey::new("apt", "curl"),
+                paths: vec!["web/tools".parse().unwrap()],
+            }],
+        };
+        let line = r#"{"SetHoldsUnnamed":{"no_set":false,"forgotten":[{"key":"file:/etc/motd","paths":["web/motd","base/motd"]}],"waiting":[{"key":"apt:curl","paths":["web/tools"]}]}}"#;
+        let event = AppUpdate::SetHoldsUnnamed(unnamed.clone());
+        assert_eq!(serde_json::to_string(&event).unwrap(), line);
+        let read: AppUpdate = serde_json::from_str(line).unwrap();
+
+        let v = AppView::default();
+        assert_eq!(v.set_holds_unnamed, None, "no event, nothing unnamed");
+        let v = v.update(read).unwrap();
+        assert_eq!(v.set_holds_unnamed, Some(unnamed.clone()));
+        assert_eq!(
+            unnamed.words(),
+            [
+                "the description stopped naming 1 thing(s) lusid found or changed, which an \
+                 apply forgets and leaves on the machine as lusid last left them: \
+                 file:/etc/motd (web/motd, base/motd)",
+                "the description stopped naming 1 thing(s) lusid made, which stay on the \
+                 machine and in the set, and wait on their type's undo: apt:curl (web/tools)",
+            ]
+        );
+
+        let no_set = Unnamed {
+            no_set: true,
+            ..Unnamed::default()
+        };
+        assert_eq!(
+            no_set.words(),
+            [
+                "the machine holds no set of this run's name, so nothing the description \
+              stopped naming is known: nothing is forgotten, and nothing waits on an undo"
+            ]
+        );
+        assert_eq!(Unnamed::default().words(), Vec::<String>::new());
     }
 
     #[test]

@@ -83,7 +83,7 @@ use tokio_util::sync::CancellationToken;
 use lusid_apply::Read;
 use lusid_apply_stdio::{
     Answer, AppUpdate, AtomAnswer, ChangeSet, FiredHandler, ListedRun, RunEnding, RunError,
-    RunErrorKind, RunName, RunNameError, RunStart, Runs, StreamReader,
+    RunErrorKind, RunName, RunNameError, RunStart, Runs, StreamReader, Unnamed, UnnamedKey,
 };
 use lusid_machine::Remote;
 use lusid_plan::{
@@ -574,6 +574,55 @@ struct Shortened {
 
     /// The whole text's length.
     bytes: usize,
+}
+
+/// The most bytes of JSON a tool gives of each list of the keys a run's
+/// set holds that the plan stopped naming. Two such lists and the words
+/// beside them are then under [`bound::MAX_ITEM_BYTES`], so the event is
+/// an entry of `run_events` whatever its set holds.
+const UNNAMED_LIST_BYTES: usize = bound::MAX_TEXT_BYTES / 2;
+
+/// What a tool gives of the keys a run's managed set holds that the plan
+/// stopped naming ([`Unnamed`]): each list from its first key, cut at a
+/// whole key to [`UNNAMED_LIST_BYTES`], with the cut where there was one.
+#[derive(Debug, PartialEq, Serialize)]
+struct UnnamedShown {
+    /// Whether the machine holds no set of the run's name: nothing is
+    /// known of what the plan stopped naming, and both lists are empty.
+    no_set: bool,
+
+    /// The things lusid found or changed, which an apply forgets and
+    /// leaves on the machine: each by its `key`, with the `paths` that
+    /// declared it.
+    forgotten: Vec<serde_json::Value>,
+
+    /// What was cut from `forgotten`.
+    forgotten_cut: Option<bound::Cut>,
+
+    /// The things lusid made, which stay in the set and wait on their
+    /// type's undo.
+    waiting: Vec<serde_json::Value>,
+
+    /// What was cut from `waiting`.
+    waiting_cut: Option<bound::Cut>,
+}
+
+impl UnnamedShown {
+    fn of(unnamed: &Unnamed) -> Self {
+        let fit = |keys: &[UnnamedKey]| {
+            bound::fit(keys, UNNAMED_LIST_BYTES)
+                .expect("a key and a path are each written as a JSON string")
+        };
+        let (forgotten, forgotten_cut) = fit(&unnamed.forgotten);
+        let (waiting, waiting_cut) = fit(&unnamed.waiting);
+        Self {
+            no_set: unnamed.no_set,
+            forgotten,
+            forgotten_cut,
+            waiting,
+            waiting_cut,
+        }
+    }
 }
 
 /// How much a change set holds, whatever a list of its entries was cut to.
@@ -2351,6 +2400,7 @@ const PREVIEW_KEYS: &[&str] = &[
     "counts",
     "covers",
     "set_names_another_plan",
+    "set_holds_unnamed",
 ];
 
 /// What every tool's description says of a tool error's bound.
@@ -2667,6 +2717,15 @@ impl<V: DevVms> Server<V> {
             each plan file by its name in its project. \
             Two descriptions were then given one set's name, or the plan file moved. \
             Nothing is refused for it, and an apply writes its own plan file's name over the other. \
+            `set_holds_unnamed` is null, but where the machine has no set of that name yet, \
+            or its set holds keys that no part of the plan names any more, under the selection where `select` was given. \
+            It then holds `no_set`, and two lists of such keys, each with the `paths` that declared it: \
+            `forgotten`, the things lusid found or changed, which an apply drops from the set \
+            and leaves on the machine as lusid last left them, \
+            and `waiting`, the things lusid made, which stay on the machine and in the set \
+            until their type has an undo. Nothing on the machine is removed. \
+            Each list is cut at a whole key to 2 KiB, and `forgotten_cut` or `waiting_cut` then says \
+            how many of how many it holds. A preview of a part lists only keys recorded under its selection. \
             The run is a preview: it probes every atom of every epoch and runs no operation. \
             A probe reads the machine, and the probe of a `@resource/command` atom runs \
             the command the plan gives it as `is_installed`. \
@@ -2730,6 +2789,19 @@ impl<V: DevVms> Server<V> {
             AppUpdate::SetNamesAnotherPlan(another) => Some(another.clone()),
             _ => None,
         });
+        let unnamed = events.iter().find_map(|event| match event {
+            AppUpdate::SetHoldsUnnamed(unnamed) => Some(UnnamedShown::of(unnamed)),
+            _ => None,
+        });
+        // What the keys take comes out of the list's room, so the result
+        // is as long as it was at most.
+        let unnamed_bytes = match serde_json::to_string(&unnamed) {
+            Ok(written) => written.len(),
+            Err(error) => {
+                let error = format!("failed to encode what the set holds as JSON: {error}");
+                return Ok(tool_error("plan_preview", error));
+            }
+        };
         let change_set = match previewed(events) {
             Ok(change_set) => change_set,
             Err(error) => return Ok(tool_error("plan_preview", error)),
@@ -2738,25 +2810,28 @@ impl<V: DevVms> Server<V> {
         self.previewed().keep(&machine, dev, change_set.clone());
         let counts = counts(&change_set);
         let entries = preview_entries(&change_set);
-        Ok(match bound::fit(&entries, bound::MAX_LIST_BYTES) {
-            Ok((entries, cut)) => {
-                let result = json!({
-                    "entries": entries,
-                    "cut": cut,
-                    "digest": change_set.digest(),
-                    "selection": change_set.selection(),
-                    "counts": counts,
-                    "covers": covers(&change_set),
-                    "set_names_another_plan": another,
-                });
-                debug_assert!(holds_each(&result, PREVIEW_KEYS));
-                CallToolResult::structured(with_vm(result, dev))
-            }
-            Err(error) => tool_error(
-                "plan_preview",
-                format!("failed to encode the change set as JSON: {error}"),
-            ),
-        })
+        Ok(
+            match bound::fit(&entries, bound::MAX_LIST_BYTES - unnamed_bytes) {
+                Ok((entries, cut)) => {
+                    let result = json!({
+                        "entries": entries,
+                        "cut": cut,
+                        "digest": change_set.digest(),
+                        "selection": change_set.selection(),
+                        "counts": counts,
+                        "covers": covers(&change_set),
+                        "set_names_another_plan": another,
+                        "set_holds_unnamed": unnamed,
+                    });
+                    debug_assert!(holds_each(&result, PREVIEW_KEYS));
+                    CallToolResult::structured(with_vm(result, dev))
+                }
+                Err(error) => tool_error(
+                    "plan_preview",
+                    format!("failed to encode the change set as JSON: {error}"),
+                ),
+            },
+        )
     }
 
     #[tool(
@@ -3214,6 +3289,13 @@ impl<V: DevVms> Server<V> {
             by the plan file `named`, another than the run's own `plan`: \
             two descriptions were given one set's name, or the plan file moved. \
             A run sends it once, before its first probe, and is refused nothing for it. \
+            `SetHoldsUnnamed` says what the machine's managed set holds that no part of the plan \
+            names any more, once, before the first probe: `no_set` where the machine has no set yet, \
+            the keys `forgotten`, things lusid found or changed, which an apply has dropped from \
+            the set and left on the machine and a preview only lists, \
+            and the keys `waiting`, things lusid made, which stay in the set until their type has an undo. \
+            Each key is with the `paths` that declared it, and each list is cut at a whole key to 2 KiB, \
+            with `forgotten_cut` or `waiting_cut` saying how many of how many it holds. \
             No result of this tool holds what an operation printed: an `OperationOutput` entry \
             stands for each chunk of output from its `seq` through its `through`, and holds how many \
             `chunks` and `bytes` the operation wrote on `stdout` and on `stderr`, and none of them. \

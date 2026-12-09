@@ -1581,7 +1581,7 @@ async fn run(
 
     // From here the core decides and the driver does. The plan is loaded
     // and planned, so nothing below reads a plan file.
-    let (mut run, opening) = Run::start(
+    let (mut run, mut opening) = Run::start(
         Planned {
             tree: atoms,
             epochs: atom_epochs,
@@ -1656,15 +1656,20 @@ async fn run(
     // passed, and before the first probe: a run that was refused leaves
     // the machine, and a root, as it was. Every run reads the set itself,
     // and a preview makes nothing.
-    let found = match refused_as_it_started {
-        true => None,
-        false => sets.read(&set)?,
-    };
-    // Before the apply writes its own plan file's name over it: the one
-    // tell of a name two descriptions were given alike. It refuses
-    // nothing.
-    if let Some(another) = found.and_then(|found| found.names_another(&plan_name)) {
-        emit(AppUpdate::SetNamesAnotherPlan(another)).await?;
+    if !refused_as_it_started {
+        let found = sets.read(&set)?;
+        // The core is handed the set's entries before it asks for its
+        // first probe, and says what the plan stopped naming. This read
+        // holds no lock: an apply that forgets an entry names it whole,
+        // and its writer forgets only a set that still holds it so.
+        let entries = found.as_ref().map(|found| found.entries.clone());
+        // Before the apply writes its own plan file's name over it: the
+        // one tell of a name two descriptions were given alike. It
+        // refuses nothing.
+        if let Some(another) = found.and_then(|found| found.names_another(&plan_name)) {
+            emit(AppUpdate::SetNamesAnotherPlan(another)).await?;
+        }
+        opening.extend(run.begin(entries));
     }
     // An apply is the one writer of the machine's sets from here to the
     // end of the run: itself, or the start of itself as root that it
@@ -2459,6 +2464,14 @@ async fn drive(
                     .as_mut()
                     .expect("the core records for an apply alone, which keeps its set");
                 keeper.record(entries).await?;
+            }
+
+            Effect::Forget { entries } => {
+                debug!(entries = entries.len(), "forgetting in the set");
+                let keeper = keeper
+                    .as_mut()
+                    .expect("the core forgets for an apply alone, which keeps its set");
+                keeper.forget(entries).await?;
             }
 
             Effect::End(ending) => return Ok(ending),

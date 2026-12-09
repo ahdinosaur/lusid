@@ -15,7 +15,7 @@ use crate::set::set_file;
 
 /// Each entry of the set `text` holds, in the set's order: its key, and
 /// its first reading as the set writes it.
-fn readings_in(text: &str) -> Vec<(String, Value)> {
+pub(crate) fn readings_in(text: &str) -> Vec<(String, Value)> {
     let set: Value = serde_json::from_str(text).expect("the set is JSON");
     let entries = set["entries"].as_array().expect("a set holds its entries");
     let reading = |entry: &Value| {
@@ -26,13 +26,13 @@ fn readings_in(text: &str) -> Vec<(String, Value)> {
 }
 
 /// [`readings_in`], of the set every run here is handed, in `sets`.
-fn readings(sets: &Path) -> Vec<(String, Value)> {
+pub(crate) fn readings(sets: &Path) -> Vec<(String, Value)> {
     readings_in(&fs::read_to_string(set_file(sets)).expect("read the set"))
 }
 
 /// The key of the file `name` under the target of `scratch`, with a
 /// reading.
-fn file(scratch: &Scratch, name: &str, first: &str) -> (String, Value) {
+pub(crate) fn file(scratch: &Scratch, name: &str, first: &str) -> (String, Value) {
     let key = format!("file:{}/{name}", scratch.target().display());
     (key, json!({ "thing": first }))
 }
@@ -41,7 +41,7 @@ fn file(scratch: &Scratch, name: &str, first: &str) -> (String, Value) {
 /// source, which the project is given here: `made`, with nothing at its
 /// path, `changed`, where a file that differs stands, and `found`, where
 /// one as the source stands.
-fn three_files(scratch: &Scratch) -> String {
+pub(crate) fn three_files(scratch: &Scratch) -> String {
     let files = scratch.dir.path().join("project/files");
     fs::create_dir_all(&files).expect("make the project's files");
     fs::write(files.join("motd"), "as wanted\n").expect("write the source");

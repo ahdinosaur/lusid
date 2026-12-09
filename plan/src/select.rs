@@ -56,10 +56,23 @@ impl SelectionName {
     fn names(&self, atom: &Atom) -> bool {
         match self {
             SelectionName::Key(key) => atom.key == *key,
-            SelectionName::Path(path) => atom
+            SelectionName::Path(_) => atom
                 .paths
                 .iter()
-                .any(|declared| declared.ids().starts_with(path.ids())),
+                .any(|declared| self.is_at_or_above(declared)),
+        }
+    }
+
+    /// Whether the name is a path, and `declared` is that path or one
+    /// under it. A key is above no path.
+    ///
+    /// It reads no tree, so it holds for a path that no item is at any
+    /// more: the path a managed set recorded for a thing the plan has
+    /// stopped naming.
+    fn is_at_or_above(&self, declared: &PlanPath) -> bool {
+        match self {
+            SelectionName::Key(_) => false,
+            SelectionName::Path(path) => declared.ids().starts_with(path.ids()),
         }
     }
 }
@@ -125,6 +138,17 @@ impl Selected {
     /// requires them, directly or through other atoms.
     pub fn pulled_in(&self) -> &BTreeSet<usize> {
         &self.pulled_in
+    }
+
+    /// Whether one of `recorded`, the paths a managed set recorded for a
+    /// thing, is under the selection: at a path one of its names gives,
+    /// or under it. A thing in no tree is asked about so, where
+    /// [`Selected::covers`] has no atom to ask about. A name that is a
+    /// key is over no recorded path, and neither is what a selection
+    /// pulled in: only what a name names.
+    pub fn is_over(&self, recorded: &[PlanPath]) -> bool {
+        let mut recorded = recorded.iter();
+        recorded.any(|path| self.names.iter().any(|name| name.is_at_or_above(path)))
     }
 
     /// Whether the selection covers the atom at `atom`: a name names it,
@@ -670,5 +694,38 @@ mod tests {
         let base = item_leaves(&tree)[0].index;
         assert!(one.named().contains(&base) && !one.pulled_in().contains(&base));
         assert!(one.covers(base));
+    }
+
+    /// A selection is over a recorded path that one of its names gives or
+    /// is above, whether or not an item is still at the path. It is over
+    /// no path of what it pulled in, and a key is over none.
+    #[test]
+    fn a_selection_is_over_a_recorded_path_at_or_under_a_path_it_names_and_over_no_other() {
+        let tree = web_plan();
+        let names: Vec<SelectionName> = ["web", "file:/other"]
+            .iter()
+            .map(|name| name.parse().expect("the test's name is one"))
+            .collect();
+        let selected = select(&tree, &edges(&tree), &names).expect("named");
+        let paths = |paths: &[&str]| -> Vec<PlanPath> {
+            paths
+                .iter()
+                .map(|path| path.parse().expect("the test's path is one"))
+                .collect()
+        };
+
+        assert!(selected.is_over(&paths(&["web"])));
+        assert!(selected.is_over(&paths(&["web/conf"])));
+        // No item is at this path: a set recorded it before the plan
+        // stopped naming the thing.
+        assert!(selected.is_over(&paths(&["web/gone"])));
+        assert!(selected.is_over(&paths(&["site", "web/gone"])));
+        // `base` is pulled in, and `other` is named by its atom's key.
+        assert!(!selected.is_over(&paths(&["base"])));
+        assert!(!selected.is_over(&paths(&["other"])));
+        // A path names whole ids.
+        assert!(!selected.is_over(&paths(&["we"])));
+        assert!(!selected.is_over(&paths(&["website/conf"])));
+        assert!(!selected.is_over(&[]));
     }
 }

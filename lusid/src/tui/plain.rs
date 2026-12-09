@@ -341,6 +341,16 @@ pub(crate) fn digest(update: &AppUpdate, app: &AppView) -> Option<String> {
             not_read,
         } => carried_in_lines(items, of_other_plans, not_read.as_ref()),
         AppUpdate::SetNamesAnotherPlan(another) => Some(format!("[set] {}", another.words())),
+        // A line for what is forgotten and one for what waits, or one
+        // for a machine with no set.
+        AppUpdate::SetHoldsUnnamed(unnamed) => {
+            let lines: Vec<String> = unnamed
+                .words()
+                .iter()
+                .map(|l| format!("[set] {l}"))
+                .collect();
+            (!lines.is_empty()).then(|| lines.join("\n"))
+        }
         AppUpdate::HandlersDropped { items } => {
             let items: Vec<String> = items
                 .iter()
@@ -2325,6 +2335,45 @@ mod tests {
                 "[set] the set wormfarm was last written by the plan file plans/web.lusid, \
                  and this run's plan file is plans/db.lusid: \
                  two descriptions were given one set's name, or the plan file moved"
+            )
+        );
+    }
+
+    /// The plain log says what the run's set holds that the plan stopped
+    /// naming in a line for each lot: a forgotten key and a waiting one,
+    /// each with the path that declared it. A machine with no set has
+    /// one line that says so.
+    #[test]
+    fn the_plain_log_says_in_a_line_each_a_forgotten_key_and_a_waiting_one() {
+        let key = |key: &str, path: &str| lusid_apply_stdio::UnnamedKey {
+            key: key.parse().expect("a key"),
+            paths: vec![path.parse().expect("a path")],
+        };
+        let unnamed = AppUpdate::SetHoldsUnnamed(lusid_apply_stdio::Unnamed {
+            no_set: false,
+            forgotten: vec![key("file:/etc/motd", "web/motd")],
+            waiting: vec![key("apt:curl", "web/tools")],
+        });
+        assert_eq!(
+            digest(&unnamed, &AppView::default()).as_deref(),
+            Some(
+                "[set] the description stopped naming 1 thing(s) lusid found or changed, \
+                 which an apply forgets and leaves on the machine as lusid last left them: \
+                 file:/etc/motd (web/motd)\n\
+                 [set] the description stopped naming 1 thing(s) lusid made, which stay on \
+                 the machine and in the set, and wait on their type's undo: apt:curl (web/tools)"
+            )
+        );
+        let no_set = AppUpdate::SetHoldsUnnamed(lusid_apply_stdio::Unnamed {
+            no_set: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            digest(&no_set, &AppView::default()).as_deref(),
+            Some(
+                "[set] the machine holds no set of this run's name, so nothing the \
+                 description stopped naming is known: nothing is forgotten, and nothing \
+                 waits on an undo"
             )
         );
     }

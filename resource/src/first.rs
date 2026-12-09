@@ -79,6 +79,18 @@ impl First {
             (first, _) => first,
         }
     }
+
+    /// Whether lusid made the thing: nothing was there. A unit reads as
+    /// made where lusid made either of its aspects, its enabling or its
+    /// starting, since each is a thing an undo takes back.
+    pub fn made(self) -> bool {
+        match self {
+            First::Thing(did) => did == Did::Made,
+            First::Unit { enabling, starting } => {
+                enabling == Did::Made || starting == Some(Did::Made)
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -110,6 +122,20 @@ mod tests {
         let live = unit(Did::Made, Some(Did::Made));
         assert_eq!(live.kept_beside(unit(Did::Found, Some(Did::Found))), live);
         assert_eq!(live.kept_beside(unit(Did::Found, None)), live);
+    }
+
+    #[test]
+    fn a_thing_reads_as_made_where_nothing_was_there_and_a_unit_where_lusid_made_either_aspect() {
+        assert!(First::Thing(Did::Made).made());
+        assert!(!First::Thing(Did::Changed).made());
+        assert!(!First::Thing(Did::Found).made());
+
+        let unit = |enabling, starting| First::Unit { enabling, starting };
+        assert!(unit(Did::Made, Some(Did::Found)).made());
+        assert!(unit(Did::Found, Some(Did::Made)).made());
+        assert!(unit(Did::Made, None).made());
+        assert!(!unit(Did::Changed, Some(Did::Found)).made());
+        assert!(!unit(Did::Found, None).made());
     }
 
     #[test]

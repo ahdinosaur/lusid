@@ -1091,6 +1091,7 @@ setup: (params, system) =>
                 "counts": null,
                 "covers": null,
                 "set_names_another_plan": null,
+                "set_holds_unnamed": null,
                 "vm": "booting",
             }))
         );

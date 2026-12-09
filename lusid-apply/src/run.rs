@@ -37,6 +37,18 @@
 //!   read from this epoch's probe, one that stands as it is among them, as
 //!   found. An epoch that no approval covers records nothing, and neither
 //!   does a preview.
+//! - **What the plan stopped naming.** Before its first probe a run is
+//!   handed the entries of its managed set ([`Run::begin`]), and reads
+//!   them against the whole tree ([`candidates`]). A key the set holds
+//!   and no part of the tree names is a candidate, whatever part of the
+//!   plan the run covers, and a run of a part has as candidates only the
+//!   keys recorded at a path under its selection. One lusid found or
+//!   changed is forgotten: an apply asks for its entry to be dropped
+//!   ([`Effect::Forget`]), and a preview only says so. One lusid made
+//!   stays in the set and waits on its type's undo. The run says both
+//!   ([`AppUpdate::SetHoldsUnnamed`]), and says where the machine has no
+//!   set, which leaves nothing to read. No operation is asked for: the
+//!   thing a forgotten key names stays as lusid last left it.
 //! - **The change phase** ([`Phase::Change`]). The operations of the
 //!   epoch's changes are ordered into operation epochs, merged by family
 //!   within each, and run one at a time.
@@ -140,14 +152,14 @@
 //! ending of a run that failed: an index is no name, and goes no further
 //! than the driver.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Display;
 use std::mem::Discriminant;
 
 use lusid_apply_stdio::{
     AbortedAt, AbortedBy, AppUpdate, AtomAnswer, Carried, ChangeLabel, ChangeSet, Covered,
     Difference, Dropped, DroppedWhy, EpochAsk, EpochSummary, FiredHandler, Phase, RunName,
-    Unapproved, written_alike,
+    Unapproved, Unnamed, UnnamedKey, written_alike,
 };
 use lusid_causality::{EpochError, compute_epochs};
 use lusid_operation::Operation;
@@ -230,9 +242,9 @@ pub(crate) enum Input<F> {
 }
 
 /// What the core asks of the driver. The driver does a step's effects in
-/// order. [`Emit`](Effect::Emit), [`Record`](Effect::Record) and
-/// [`End`](Effect::End) take no answer, and each other effect is answered
-/// with one [`Input`].
+/// order. [`Emit`](Effect::Emit), [`Record`](Effect::Record),
+/// [`Forget`](Effect::Forget) and [`End`](Effect::End) take no answer, and
+/// each other effect is answered with one [`Input`].
 #[derive(Debug)]
 #[expect(
     clippy::large_enum_variant,
@@ -287,6 +299,13 @@ pub(crate) enum Effect<F> {
         resource_epoch: usize,
         entries: Vec<Entry>,
     },
+
+    /// Forget these entries of the run's managed set, and go on once the
+    /// set is on disk without them: the keys the plan stopped naming
+    /// that lusid found or changed, each entry whole as the run was
+    /// handed it. Nothing is done to the thing an entry names. It comes
+    /// before the run's first probe, and only an apply asks for it.
+    Forget { entries: Vec<Entry> },
 
     /// The run has ended. It is a step's last effect, and the run's.
     End(Ending<F>),
@@ -490,6 +509,10 @@ pub(crate) struct Run {
 
 /// Where a run stands, and so which input it waits on.
 enum Stage {
+    /// The run has started and has not begun: it waits to be handed its
+    /// managed set ([`Run::begin`]), and has asked for no probe.
+    Started,
+
     /// The epoch's probes are out. `states` holds what has come back:
     /// each atom's state, or `None` for an atom that cannot be probed yet.
     Probing {
@@ -551,8 +574,9 @@ impl Run {
     /// The run matches each to the plan as it starts
     /// ([`Run::match_carried`]), and holds none after.
     /// Returns the run at its start and the effects that open it: what the
-    /// run covers, where that is a part of the plan, the items it carried
-    /// in and drops, then the first epoch's probes.
+    /// run covers, where that is a part of the plan, and the items it
+    /// carried in and drops. It asks for no probe: the run goes on once it
+    /// is handed its managed set ([`Run::begin`]).
     ///
     /// On a machine that is not booted, a run that covers what cannot be
     /// applied there ends as it starts, with no other effect: an apply
@@ -638,9 +662,64 @@ impl Run {
             effects.push(Effect::Emit(AppUpdate::RunCovers { covered }));
         }
         run.match_carried(owed, &mut effects);
-        run.begin_epoch(0, &mut effects);
-        run.debug_assert_end_is_said(false, &effects);
+        run.stage = Stage::Started;
         (run, effects)
+    }
+
+    /// Begin the run: hand it `held`, the entries of its managed set as
+    /// the driver read it, or `None` where the machine has no set of the
+    /// run's name. Returns what the run says and asks of the set, then
+    /// the first epoch's probes. The driver calls it once, after
+    /// [`Run::start`] and before it does any effect that asks for a
+    /// probe, and never for a run that ended as it started.
+    ///
+    /// The run reads the entries against the whole tree ([`candidates`]).
+    /// Where a key is forgotten, an apply asks for that first
+    /// ([`Effect::Forget`]), so the stream says it of a set that is
+    /// written. Then the run says what the set holds that the plan
+    /// stopped naming ([`AppUpdate::SetHoldsUnnamed`]): where there is
+    /// such a key, and where there is no set.
+    pub(crate) fn begin<F>(&mut self, held: Option<Vec<Entry>>) -> Vec<Effect<F>> {
+        debug_assert!(
+            matches!(self.stage, Stage::Started),
+            "a run begins once, after its start",
+        );
+        let mut effects = Vec::new();
+        let unnamed = match held {
+            None => Unnamed {
+                no_set: true,
+                ..Unnamed::default()
+            },
+            Some(held) => {
+                let Candidates { forgotten, waiting } =
+                    candidates(held, &self.tree, self.cover.as_ref());
+                let said = |entries: &[Entry]| -> Vec<UnnamedKey> {
+                    let key_of = |entry: &Entry| UnnamedKey {
+                        key: entry.key.clone(),
+                        paths: entry.paths.clone(),
+                    };
+                    entries.iter().map(key_of).collect()
+                };
+                let unnamed = Unnamed {
+                    no_set: false,
+                    forgotten: said(&forgotten),
+                    waiting: said(&waiting),
+                };
+                if !forgotten.is_empty() && !matches!(self.writes, Writes::Off) {
+                    effects.push(Effect::Forget { entries: forgotten });
+                }
+                unnamed
+            }
+        };
+        if unnamed != Unnamed::default() {
+            effects.push(Effect::Emit(AppUpdate::SetHoldsUnnamed(unnamed)));
+        }
+        // As a step does: the epoch sets the stage the run goes on in,
+        // and a run of no epoch has ended.
+        self.stage = Stage::Ended;
+        self.begin_epoch(0, &mut effects);
+        self.debug_assert_end_is_said(false, &effects);
+        effects
     }
 
     /// Match what the run was handed as owed to the plan as it is: each
@@ -801,6 +880,9 @@ impl Run {
 
             (stage, Input::Canceled { by }) => {
                 let (resource_epoch, at) = match stage {
+                    // Nothing is out yet: the first epoch's probes are
+                    // what the run would ask for next.
+                    Stage::Started => (0, AbortedAt::Probes),
                     Stage::Probing { resource_epoch, .. } => (resource_epoch, AbortedAt::Probes),
                     Stage::Asking { resource_epoch, .. } => (resource_epoch, AbortedAt::Ask),
                     Stage::Operating { index, queue, .. } => {
@@ -1796,6 +1878,7 @@ impl Stage {
     /// for.
     fn name(&self) -> &'static str {
         match self {
+            Stage::Started => "started, and not begun",
             Stage::Probing { .. } => "probing",
             Stage::Asking { .. } => "asking for an approval",
             Stage::Operating { .. } => "running an operation",
@@ -1814,6 +1897,57 @@ impl<F> Input<F> {
             Input::Canceled { .. } => "a cancel",
         }
     }
+}
+
+/// The keys a managed set holds that the plan stopped naming, by what
+/// becomes of each. Each list is in the set's order.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Candidates {
+    /// Those lusid found or changed. An apply forgets each: its entry is
+    /// dropped, and the thing stays as lusid last left it.
+    pub(crate) forgotten: Vec<Entry>,
+    /// Those lusid made. Each stays in the set and waits on its type's
+    /// undo, which no type has yet.
+    pub(crate) waiting: Vec<Entry>,
+}
+
+/// Read `held`, the entries of a run's managed set, against `tree`, the
+/// whole plan, and `cover`, the part of it the run covers, `None` for the
+/// whole. A pure function of the three.
+///
+/// An entry is a candidate where no atom of the whole tree has its key: a
+/// key the plan still names is none, though the run's selection leaves its
+/// atom out. A run of a part has as candidates only the entries recorded
+/// at a path under its selection ([`Selected::is_over`]), and passes over
+/// every other with nothing said: a run of the whole plan, or of the part
+/// that held the thing, reads it.
+///
+/// A candidate lusid made ([`First::made`](lusid_resource::First::made))
+/// waits, and any other is forgotten.
+pub(crate) fn candidates(
+    held: Vec<Entry>,
+    tree: &PlanFlatTree<Atom>,
+    cover: Option<&Selected>,
+) -> Candidates {
+    let named: HashSet<&AtomKey> = tree
+        .nodes_indexed()
+        .filter_map(|(_, node)| match node {
+            PlanFlatTreeNode::Leaf { node, .. } => Some(&node.key),
+            PlanFlatTreeNode::Branch { .. } => None,
+        })
+        .collect();
+    let mut candidates = Candidates::default();
+    for entry in held {
+        let under_the_selection = cover.is_none_or(|cover| cover.is_over(&entry.paths));
+        if named.contains(&entry.key) || !under_the_selection {
+            continue;
+        }
+        match entry.first.made() {
+            true => candidates.waiting.push(entry),
+            false => candidates.forgotten.push(entry),
+        }
+    }
+    candidates
 }
 
 /// The differences of a handler, one for each atom of `fired`. A caller
@@ -2045,6 +2179,25 @@ mod tests {
         Writes::Asked
     }
 
+    /// [`Run::start`] and then [`Run::begin`], for a run whose set holds
+    /// no entry, which says and asks nothing of its set: the run and the
+    /// effects that open it, the first epoch's probes among them. A run
+    /// that ended as it started is not begun.
+    fn begun<F>(
+        planned: Planned,
+        cover: Option<Selected>,
+        writes: Writes,
+        owed: Vec<Carried>,
+        redactor: Redactor,
+        machine: Machine,
+    ) -> (Run, Vec<Effect<F>>) {
+        let (mut run, mut effects) = Run::start(planned, cover, writes, owed, redactor, machine);
+        if !matches!(effects.last(), Some(Effect::End(_))) {
+            effects.extend(run.begin(Some(Vec::new())));
+        }
+        (run, effects)
+    }
+
     /// [`Run::start`], for a run with no secret to redact.
     fn started(
         tree: PlanTree<Atom>,
@@ -2053,7 +2206,7 @@ mod tests {
         cover: Option<Selected>,
         writes: Writes,
     ) -> (Run, Vec<Effect<Failure>>) {
-        Run::start(
+        begun(
             Planned {
                 tree,
                 epochs,
@@ -2150,7 +2303,7 @@ mod tests {
             vec![(2, file("/a")), (4, file("/b"))],
             vec![(6, file("/c"))],
         ];
-        Run::start(
+        begun(
             Planned {
                 tree: atoms(tree),
                 epochs,
@@ -2198,6 +2351,11 @@ mod tests {
                         })
                         .collect();
                     format!("-> record, of epoch {resource_epoch}: {}", entries.join(", "))
+                }
+                Effect::Forget { entries } => {
+                    let keys: Vec<String> =
+                        entries.iter().map(|entry| entry.key.to_string()).collect();
+                    format!("-> forget: {}", keys.join(", "))
                 }
                 Effect::Probe {
                     resource_epoch,
@@ -2416,8 +2574,282 @@ mod tests {
                 let said: Vec<String> = said.chain(fired).collect();
                 format!("ChangeSet: {}", said.join("; "))
             }
+            AppUpdate::SetHoldsUnnamed(unnamed) => {
+                let listed = |keys: &[UnnamedKey]| {
+                    let keys = keys
+                        .iter()
+                        .map(|unnamed| format!("{} ({})", unnamed.key, paths(&unnamed.paths)));
+                    keys.collect::<Vec<_>>().join(", ")
+                };
+                match unnamed.no_set {
+                    true => "SetHoldsUnnamed: no set".to_string(),
+                    false => format!(
+                        "SetHoldsUnnamed: forgotten [{}], waiting [{}]",
+                        listed(&unnamed.forgotten),
+                        listed(&unnamed.waiting)
+                    ),
+                }
+            }
             other => panic!("the core sends no {other:?}"),
         }
+    }
+
+    /// An entry of a set: the thing at `key`, declared at `path`, with
+    /// what lusid did first to it.
+    fn held(key: &str, path: &str, first: First) -> Entry {
+        Entry {
+            key: key.parse().expect("the test's key is one"),
+            paths: vec![path.parse().expect("the test's path is one")],
+            requires: Vec::new(),
+            sudo: false,
+            first,
+        }
+    }
+
+    /// [`two_epochs_with`], started and not begun: the run waits on its
+    /// set. `names` are its selection, and none for the whole plan.
+    fn two_epochs_started(writes: Writes, names: &[&str]) -> Run {
+        let tree = atoms(plain_branch(vec![
+            item("a", vec![], &["/a"]),
+            item("b", vec![], &["/b"]),
+            item("c", vec![], &["/c"]),
+        ]));
+        let epochs = vec![
+            vec![(2, file("/a")), (4, file("/b"))],
+            vec![(6, file("/c"))],
+        ];
+        let requires = requires(&[(6, 2)]);
+        let names: Vec<SelectionName> = names
+            .iter()
+            .map(|name| name.parse().expect("the test's name is one"))
+            .collect();
+        let cover = (!names.is_empty())
+            .then(|| select(&tree, &requires, &names).expect("each name names an atom"));
+        let (run, opening) = Run::start::<Failure>(
+            Planned {
+                tree,
+                epochs,
+                requires,
+            },
+            cover,
+            writes,
+            Vec::new(),
+            Redactor::empty(),
+            Machine::Live,
+        );
+        assert!(
+            opening
+                .iter()
+                .all(|effect| matches!(effect, Effect::Emit(AppUpdate::RunCovers { .. }))),
+            "a run asks for no probe before it is handed its set",
+        );
+        run
+    }
+
+    const MADE: First = First::Thing(Did::Made);
+    const CHANGED: First = First::Thing(Did::Changed);
+    const FOUND: First = First::Thing(Did::Found);
+
+    /// A key the set holds and no part of the tree names is a candidate:
+    /// one lusid found or changed is forgotten, by one effect of an
+    /// apply that names its entries whole, ahead of the event and of the
+    /// first probe. A key the plan still names is none, though the run's
+    /// selection leaves its atom out. Nothing of it asks for an
+    /// operation, to the end of a run that finds nothing to change.
+    #[test]
+    fn a_key_in_the_set_and_in_no_part_of_the_tree_is_a_candidate_and_one_the_plan_names_is_none_though_a_selection_leaves_it_out_and_no_operation_is_asked_for()
+     {
+        let set = vec![
+            held("file:/a", "a", FOUND),
+            held("file:/gone", "a/gone", FOUND),
+            // The plan names `/c` still, and the selection of `a` leaves
+            // its atom out. The set recorded it under `a`, where the
+            // plan once declared it, so the selection is over its entry:
+            // only the whole tree says that it is no candidate.
+            held("file:/c", "a/c", MADE),
+            held("file:/rewritten", "a/rewritten", CHANGED),
+        ];
+        let mut run = two_epochs_started(asks(), &["a"]);
+
+        let begun: Vec<Effect<Failure>> = run.begin(Some(set.clone()));
+
+        assert_eq!(
+            told(&begun),
+            [
+                "-> forget: file:/gone, file:/rewritten",
+                "SetHoldsUnnamed: forgotten [file:/gone (a/gone), file:/rewritten (a/rewritten)], \
+                 waiting []",
+                "-> probe, of epoch 0: 2 (ResourceStatesNodeStart file:/a)",
+            ],
+        );
+        let Some(Effect::Forget { entries }) = begun.first() else {
+            panic!("the first effect forgets");
+        };
+        assert_eq!(*entries, [set[1].clone(), set[3].clone()]);
+        let effects = stepped_to_its_end((run, begun), |atom| probed(atom, present()));
+        assert_eq!(operated_for(&effects), Vec::<Vec<String>>::new());
+
+        // The same set under a run of the whole plan: `/c` is named, and
+        // is still no candidate.
+        let mut whole = two_epochs_started(asks(), &[]);
+        let begun: Vec<Effect<Failure>> = whole.begin(Some(set));
+        assert_eq!(
+            told(&begun)[..2],
+            [
+                "-> forget: file:/gone, file:/rewritten",
+                "SetHoldsUnnamed: forgotten [file:/gone (a/gone), file:/rewritten (a/rewritten)], \
+                 waiting []",
+            ],
+        );
+    }
+
+    /// A dropped thing lusid made waits on its type's undo: the run says
+    /// so, asks for no entry to be forgotten and for no operation, and
+    /// goes on. No type has an undo yet, so a package, a file and a unit
+    /// of which lusid made one aspect all wait.
+    #[test]
+    fn a_dropped_thing_lusid_made_of_a_type_that_is_no_file_stays_in_the_set_and_is_reported_as_waiting_with_no_operation()
+     {
+        let started = First::Unit {
+            enabling: Did::Found,
+            starting: Some(Did::Made),
+        };
+        let stood = First::Unit {
+            enabling: Did::Changed,
+            starting: Some(Did::Found),
+        };
+        let set = vec![
+            held("apt:curl", "tools/curl", MADE),
+            held("systemd:web.service", "web/unit", started),
+            held("systemd:old.service", "web/old", stood),
+            held("file:/made", "web/made", MADE),
+        ];
+        let mut run = two_epochs_started(asks(), &[]);
+
+        let begun: Vec<Effect<Failure>> = run.begin(Some(set));
+
+        assert_eq!(
+            told(&begun),
+            [
+                "-> forget: systemd:old.service",
+                "SetHoldsUnnamed: forgotten [systemd:old.service (web/old)], waiting \
+                 [apt:curl (tools/curl), systemd:web.service (web/unit), file:/made (web/made)]",
+                "-> probe, of epoch 0: 2 (ResourceStatesNodeStart file:/a), \
+                 4 (ResourceStatesNodeStart file:/b)",
+            ],
+        );
+        let effects = stepped_to_its_end((run, begun), |atom| probed(atom, present()));
+        assert_eq!(operated_for(&effects), Vec::<Vec<String>>::new());
+        let forgets = |effect: &Effect<Failure>| matches!(effect, Effect::Forget { .. });
+        assert_eq!(effects.iter().filter(|effect| forgets(effect)).count(), 1);
+    }
+
+    /// A machine with no set has no candidate, and the run says so, an
+    /// apply and a preview alike. A set that holds no key the plan
+    /// stopped naming has none either, and of that nothing is said.
+    #[test]
+    fn a_machine_with_no_set_has_no_candidate_and_the_run_says_so() {
+        for writes in [asks(), Writes::Off] {
+            let mut run = two_epochs_started(writes, &[]);
+            let begun: Vec<Effect<Failure>> = run.begin(None);
+            assert_eq!(
+                told(&begun),
+                [
+                    "SetHoldsUnnamed: no set",
+                    "-> probe, of epoch 0: 2 (ResourceStatesNodeStart file:/a), \
+                     4 (ResourceStatesNodeStart file:/b)",
+                ],
+            );
+        }
+
+        let mut run = two_epochs_started(asks(), &[]);
+        let all_named = vec![held("file:/a", "a", MADE), held("file:/c", "c", FOUND)];
+        let begun: Vec<Effect<Failure>> = run.begin(Some(all_named));
+        assert_eq!(
+            told(&begun),
+            [
+                "-> probe, of epoch 0: 2 (ResourceStatesNodeStart file:/a), \
+              4 (ResourceStatesNodeStart file:/b)"
+            ],
+        );
+    }
+
+    /// A run of a part reads only the keys recorded at a path under its
+    /// selection. One recorded elsewhere is neither forgotten nor said to
+    /// wait, and neither is one recorded under an item the selection
+    /// only pulled in. Where every such key is outside, the run says
+    /// nothing of its set.
+    #[test]
+    fn a_run_of_a_part_reports_and_forgets_no_key_recorded_outside_the_selection() {
+        let set = vec![
+            held("file:/c-gone", "c/gone", FOUND),
+            held("file:/b-gone", "b/gone", FOUND),
+            held("apt:b-made", "b/made", MADE),
+            // `c` requires `a`, so a selection of `c` pulls `a` in.
+            held("file:/a-gone", "a/gone", CHANGED),
+            held("apt:c-made", "c/made", MADE),
+        ];
+        let mut run = two_epochs_started(asks(), &["c"]);
+
+        let begun: Vec<Effect<Failure>> = run.begin(Some(set.clone()));
+
+        assert_eq!(
+            told(&begun),
+            [
+                "-> forget: file:/c-gone",
+                "SetHoldsUnnamed: forgotten [file:/c-gone (c/gone)], waiting [apt:c-made (c/made)]",
+                "-> probe, of epoch 0: 2 (ResourceStatesNodeStart file:/a)",
+            ],
+        );
+
+        let outside: Vec<Entry> = set
+            .into_iter()
+            .filter(|entry| !entry.paths[0].to_string().starts_with("c/"))
+            .collect();
+        let mut run = two_epochs_started(asks(), &["c"]);
+        let begun: Vec<Effect<Failure>> = run.begin(Some(outside));
+        assert_eq!(
+            told(&begun),
+            ["-> probe, of epoch 0: 2 (ResourceStatesNodeStart file:/a)"],
+        );
+    }
+
+    /// A preview says what an apply would forget and what waits, and
+    /// asks for no entry to be forgotten.
+    #[test]
+    fn a_preview_says_what_an_apply_would_forget_and_asks_for_nothing_to_be_forgotten() {
+        let set = vec![
+            held("file:/gone", "a/gone", FOUND),
+            held("apt:curl", "tools", MADE),
+        ];
+        let mut run = two_epochs_started(Writes::Off, &[]);
+
+        let begun: Vec<Effect<Failure>> = run.begin(Some(set));
+
+        assert_eq!(
+            told(&begun),
+            [
+                "SetHoldsUnnamed: forgotten [file:/gone (a/gone)], waiting [apt:curl (tools)]",
+                "-> probe, of epoch 0: 2 (ResourceStatesNodeStart file:/a), \
+                 4 (ResourceStatesNodeStart file:/b)",
+            ],
+        );
+    }
+
+    /// A cancel that comes before the run is handed its set ends it as
+    /// aborted at the first epoch's probes, which it has not asked for.
+    #[test]
+    fn a_cancel_before_the_run_is_handed_its_set_ends_it_at_the_first_epoch_s_probes() {
+        let mut run = two_epochs_started(asks(), &[]);
+        let by = AbortedBy::Signal;
+        assert_eq!(
+            step(&mut run, Input::Canceled { by }),
+            [format!(
+                "-> end: aborted at epoch 0, {}: {}",
+                AbortedAt::Probes.words(),
+                by.words()
+            )],
+        );
     }
 
     #[test]
@@ -3324,7 +3756,7 @@ mod tests {
     fn item_with_a_handler_carried_in() -> (Run, Vec<Effect<Failure>>) {
         let tree = plain_branch(vec![item("conf", vec![handler_op()], &["/a", "/b"])]);
         let epochs = vec![vec![(2, file("/a"))], vec![(3, file("/b"))]];
-        Run::start(
+        begun(
             Planned {
                 tree: atoms(tree),
                 epochs,
@@ -3497,7 +3929,7 @@ mod tests {
             item("empty", vec![handler_op()], &[]),
         ]);
         let epochs = vec![vec![(2, file("/a"))]];
-        let (mut run, opening) = Run::start(
+        let (mut run, opening) = begun(
             Planned {
                 tree: atoms(tree),
                 epochs,
@@ -3541,7 +3973,7 @@ mod tests {
         let names = ["file:/a".parse().expect("the test's name is one")];
         let cover = select(&tree, &requires, &names).expect("the name names an atom");
         let epochs = vec![vec![(2, file("/a"))], vec![(3, file("/b"))]];
-        let run = Run::start(
+        let run = begun(
             Planned {
                 tree,
                 epochs,
@@ -3579,7 +4011,7 @@ mod tests {
             vec![(2, file("/a")), (4, file("/b"))],
             vec![(6, file("/c"))],
         ];
-        let run = Run::start(
+        let run = begun(
             Planned {
                 tree: handlers_tree(),
                 epochs,
@@ -3620,7 +4052,7 @@ mod tests {
 
     /// A run of [`conf_then_c_tree`], handed `owed`.
     fn conf_then_c(writes: Writes, owed: &[&str]) -> (Run, Vec<Effect<Failure>>) {
-        Run::start(
+        begun(
             Planned {
                 tree: conf_then_c_tree(),
                 epochs: vec![vec![(2, file("/a"))], vec![(4, file("/c"))]],
@@ -3751,7 +4183,7 @@ mod tests {
             ]))
         };
         let start = |writes| {
-            Run::start(
+            begun(
                 Planned {
                     tree: tree(),
                     epochs: vec![
@@ -4069,7 +4501,10 @@ mod tests {
                     There::Nobody => effects.extend(run.step(Input::Unanswered)),
                     There::NoAsk => panic!("the run asked for an approval"),
                 },
-                Effect::Emit(_) | Effect::Record { .. } | Effect::End(_) => {}
+                Effect::Emit(_)
+                | Effect::Record { .. }
+                | Effect::Forget { .. }
+                | Effect::End(_) => {}
             }
             asked.push(effect);
         }
@@ -4356,7 +4791,7 @@ mod tests {
             vec![(7, file("/d"))],
         ];
         let requires = requires(&[(4, 2), (5, 2), (7, 5)]);
-        Run::start(
+        begun(
             Planned {
                 tree,
                 epochs,
@@ -5751,7 +6186,7 @@ mod tests {
                 .collect();
             select(&tree, &requires, &names).expect("each name names an atom")
         });
-        let (_, effects) = Run::start::<Failure>(
+        let (_, effects) = begun::<Failure>(
             Planned {
                 tree,
                 epochs,
@@ -5860,7 +6295,7 @@ mod tests {
         writes: Writes,
     ) -> (Run, Vec<Effect<Failure>>) {
         let epochs = vec![vec![(2, file("/a")), (4, wanted.clone())]];
-        Run::start(
+        begun(
             Planned {
                 tree: with_a_unit_tree(wanted),
                 epochs,
@@ -5905,7 +6340,7 @@ mod tests {
                 node: wanted.clone(),
             }],
         };
-        let (run, _): (Run, Vec<Effect<Failure>>) = Run::start(
+        let (run, _): (Run, Vec<Effect<Failure>>) = begun(
             Planned {
                 tree: atoms(plain_branch(vec![only])),
                 epochs: vec![vec![(2, wanted)]],
@@ -6112,7 +6547,7 @@ mod tests {
     fn offline_an_epoch_whose_handlers_are_all_nothing_to_do_asks_nothing_and_says_what_it_left() {
         let tree = plain_branch(vec![item("conf", vec![restarts_nginx()], &["/a", "/b"])]);
         let epochs = vec![vec![(2, file("/a"))], vec![(3, file("/b"))]];
-        let (mut run, _) = Run::start::<Failure>(
+        let (mut run, _) = begun::<Failure>(
             Planned {
                 tree: atoms(tree),
                 epochs,
@@ -6147,7 +6582,7 @@ mod tests {
         let of = |handlers: Vec<Operation>, machine: Machine| {
             let tree = plain_branch(vec![item("conf", handlers, &["/a", "/b"])]);
             let epochs = vec![vec![(2, file("/a"))], vec![(3, file("/b"))]];
-            let (mut run, mut effects) = Run::start::<Failure>(
+            let (mut run, mut effects) = begun::<Failure>(
                 Planned {
                     tree: atoms(tree),
                     epochs,

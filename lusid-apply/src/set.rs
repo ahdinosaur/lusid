@@ -26,6 +26,13 @@
 //! operation starts ([`Kept::record`]), so a run that fails, is stopped or
 //! is killed leaves what it did. A removal will read them.
 //!
+//! A run reads its set against its plan before its first probe, and an
+//! apply forgets what the plan stopped naming that lusid only found or
+//! changed ([`Kept::forget`]): the entry goes, and the thing stays. The
+//! run made that reading before it became the set's writer, so it names
+//! each entry whole, and the writer forgets only a set that still holds
+//! each as named.
+//!
 //! A worker that is not root reads the machine's set itself, and keeps it
 //! as root: it starts its own binary under `sudo`
 //! ([`Sets::keep_as_root`]), and that start is the writer, for as long as
@@ -36,7 +43,7 @@
 //! is.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fmt,
     fs::{File, TryLockError},
     future::Future,
@@ -223,6 +230,27 @@ impl Set {
         );
     }
 
+    /// Forget `entries`: drop each from the set, with nothing done to
+    /// the thing it names. Each is named whole, as a run read it before
+    /// it held the set's lock, and all are dropped or none: where the
+    /// set holds one of them otherwise, or not at all, another run wrote
+    /// the set since that read, and `Err` holds the first such key. The
+    /// entries that stay keep their places.
+    pub fn forget(&mut self, entries: &[Entry]) -> Result<(), AtomKey> {
+        let held: HashMap<&AtomKey, &Entry> = self
+            .entries
+            .iter()
+            .map(|entry| (&entry.key, entry))
+            .collect();
+        let not_as_read = |entry: &&Entry| held.get(&entry.key) != Some(entry);
+        if let Some(entry) = entries.iter().find(not_as_read) {
+            return Err(entry.key.clone());
+        }
+        let forgotten: HashSet<&AtomKey> = entries.iter().map(|entry| &entry.key).collect();
+        self.entries.retain(|entry| !forgotten.contains(&entry.key));
+        Ok(())
+    }
+
     /// What a run of the plan file `plan` says of this set where the set
     /// names another plan file as the last that wrote it, and `None`
     /// where it names `plan`.
@@ -299,10 +327,11 @@ pub enum SetError {
         why: String,
     },
 
-    /// The start of this worker that keeps the set as root did not write
-    /// the entries it was handed: `why` is what it said, or that it has
-    /// gone. The run goes no further: no operation starts that the set
-    /// does not name.
+    /// The start of this worker that keeps the set as root did not do
+    /// what it was asked, to record entries or to forget them: `why` is
+    /// what it said, as the words of [`SetError::NotAsRead`], or that it
+    /// has gone. The run goes no further: no operation starts that the
+    /// set does not name.
     #[error(
         "the set {} was not written by the start of this worker that keeps it as root: {why}", path.display()
     )]
@@ -454,6 +483,19 @@ pub enum SetError {
         path: PathBuf,
         #[source]
         source: io::Error,
+    },
+
+    /// The set under its writer's lock does not hold an entry as the run
+    /// read it before it took the lock: another run wrote the set
+    /// between the two. Nothing was forgotten. Run again.
+    #[error(
+        "the set {} does not hold {key} as this run read it before it became the set's writer: another run wrote the set in between, so nothing was forgotten, and a new run reads the set as it is now", path.display()
+    )]
+    NotAsRead {
+        /// The set's file.
+        path: PathBuf,
+        /// The first key the set holds otherwise, or no more.
+        key: AtomKey,
     },
 }
 
@@ -855,36 +897,67 @@ impl Kept {
         self.set.record(entries);
         self.write()
     }
+
+    /// Forget `entries` ([`Set::forget`]) and write the set: all of them,
+    /// or none where the set does not hold each as named, which is
+    /// refused. The set is on disk without them once this returns.
+    pub fn forget(&mut self, entries: &[Entry]) -> Result<(), SetError> {
+        self.set
+            .forget(entries)
+            .map_err(|key| SetError::NotAsRead {
+                path: self.path.clone(),
+                key,
+            })?;
+        self.write()
+    }
 }
 
-/// What the start that keeps a set answers a line of entries with, as one
-/// line of JSON: `{"recorded":2}`, how many it was handed, once the set
-/// that holds them is on disk, or `{"not_recorded":"<why>"}`.
+/// What a worker that is not root asks of the start that keeps its set,
+/// as one line of JSON down that start's stdin: `{"record":[...]}`, the
+/// entries of an epoch to record, or `{"forget":[...]}`, entries to
+/// forget, each whole as the worker read it.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Asked {
+    Record(Vec<Entry>),
+    Forget(Vec<Entry>),
+}
+
+/// What the start that keeps a set answers a line with, as one line of
+/// JSON: `{"recorded":2}` or `{"forgotten":2}`, how many entries it was
+/// handed, once the set is on disk with them or without them, or
+/// `{"not_done":"<why>"}`, with the set as it was.
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Answer {
     Recorded(usize),
-    NotRecorded(String),
+    Forgotten(usize),
+    NotDone(String),
 }
 
-/// Record in `kept` the entries `line` holds, a JSON list of them, and
-/// give the answer to write back.
+/// Do in `kept` what `line` asks, an [`Asked`], and give the answer to
+/// write back.
 ///
 /// Note(cc): root writes here what a worker that is not root hands it,
 /// as that worker read its plan: a line of any length, and entries held
 /// to their shape alone. `sudo` granted that worker root, so it is
 /// trusted as root is. The first removal that deletes on an entry weighs
 /// whether that still holds.
-fn record_line(kept: &mut Kept, line: &str) -> Answer {
-    let entries: Vec<Entry> = match serde_json::from_str(line) {
-        Ok(entries) => entries,
-        Err(error) => return Answer::NotRecorded(format!("the line holds no entries: {error}")),
+fn answer_line(kept: &mut Kept, line: &str) -> Answer {
+    let asked: Asked = match serde_json::from_str(line) {
+        Ok(asked) => asked,
+        Err(error) => return Answer::NotDone(format!("the line asks for nothing: {error}")),
     };
-    let count = entries.len();
-    match kept.record(entries) {
-        Ok(()) => Answer::Recorded(count),
-        Err(error) => Answer::NotRecorded(error.to_string()),
-    }
+    let done = match asked {
+        Asked::Record(entries) => {
+            let count = entries.len();
+            kept.record(entries).map(|()| Answer::Recorded(count))
+        }
+        Asked::Forget(entries) => kept
+            .forget(&entries)
+            .map(|()| Answer::Forgotten(entries.len())),
+    };
+    done.unwrap_or_else(|error| Answer::NotDone(error.to_string()))
 }
 
 /// The argument that starts the worker's binary as what keeps a set for a
@@ -917,9 +990,10 @@ fn kept_line(name: &SetName) -> String {
 
 /// Keep the machine's set `name`, with `plan` as the plan file that wrote
 /// it, as [`Sets::keep`] does, and hold it until stdin ends: whoever
-/// started this has let go, or has gone. Until then each line of stdin is
-/// a list of entries to record ([`KeptAsRoot::record`]), answered with one
-/// line on stdout once the set is written. Returns the code the worker exits
+/// started this has let go, or has gone. Until then each line of stdin
+/// asks for entries to be recorded or forgotten ([`KeptAsRoot::record`],
+/// [`KeptAsRoot::forget`]), answered with one line on stdout once the set
+/// is written. Returns the code the worker exits
 /// with: `0` once it has let the set go, and `2`, with nothing on stdout
 /// and the refusal as one line on stderr, where the set could not be kept.
 /// Neither is 1, which `sudo` exits with where it ran nothing.
@@ -946,7 +1020,7 @@ pub fn keep_until_let_go(name: &SetName, plan: &str) -> i32 {
     // nobody takes.
     for line in io::stdin().lock().lines() {
         let Ok(line) = line else { break };
-        let answer = record_line(&mut kept, &line);
+        let answer = answer_line(&mut kept, &line);
         let answer = serde_json::to_string(&answer).expect("an answer is written as JSON");
         if writeln!(stdout, "{answer}")
             .and_then(|()| stdout.flush())
@@ -990,21 +1064,38 @@ impl KeptAsRoot {
     /// Record `entries` as [`Kept::record`] does, by the start that keeps
     /// the set: one line down its stdin, and its answer back once the set
     /// is on disk.
-    pub async fn record(&mut self, entries: &[Entry]) -> Result<(), SetError> {
-        let mut line = serde_json::to_string(entries).expect("an entry is written as JSON");
+    pub async fn record(&mut self, entries: Vec<Entry>) -> Result<(), SetError> {
+        let count = entries.len();
+        self.ask(Asked::Record(entries), Answer::Recorded(count))
+            .await
+    }
+
+    /// Forget `entries` as [`Kept::forget`] does, by the start that keeps
+    /// the set, which holds it under the lock: one line down its stdin,
+    /// and its answer back once the set is on disk without them.
+    pub async fn forget(&mut self, entries: Vec<Entry>) -> Result<(), SetError> {
+        let count = entries.len();
+        self.ask(Asked::Forget(entries), Answer::Forgotten(count))
+            .await
+    }
+
+    /// Write `asked` to the start that keeps the set as one line, and
+    /// read its answer, which is `done` where it did what was asked.
+    async fn ask(&mut self, asked: Asked, done: Answer) -> Result<(), SetError> {
+        let mut line = serde_json::to_string(&asked).expect("what is asked is written as JSON");
         line.push('\n');
         let mut answer = String::new();
-        let asked = async {
+        let answered = async {
             self.stdin.write_all(line.as_bytes()).await?;
             self.stdin.flush().await?;
             self.stdout.read_line(&mut answer).await
         };
-        let why = match asked.await {
+        let why = match answered.await {
             Ok(0) => "it has gone, with no answer".to_owned(),
-            Ok(_) => match serde_json::from_str(&answer) {
-                Ok(Answer::Recorded(count)) if count == entries.len() => return Ok(()),
-                Ok(Answer::NotRecorded(why)) => why,
-                Ok(Answer::Recorded(_)) | Err(_) => {
+            Ok(_) => match serde_json::from_str::<Answer>(&answer) {
+                Ok(read) if read == done => return Ok(()),
+                Ok(Answer::NotDone(why)) => why,
+                Ok(Answer::Recorded(_) | Answer::Forgotten(_)) | Err(_) => {
                     format!("it answered {:?}, which is no answer", answer.trim_end())
                 }
             },
@@ -1031,7 +1122,17 @@ impl Keeper {
     pub async fn record(&mut self, entries: Vec<Entry>) -> Result<(), SetError> {
         match self {
             Keeper::Itself(kept) => kept.record(entries),
-            Keeper::AsRoot(kept) => kept.record(&entries).await,
+            Keeper::AsRoot(kept) => kept.record(entries).await,
+        }
+    }
+
+    /// Forget `entries`, each named whole as the run read it: the set is
+    /// on disk without them once this returns, or holds one of them
+    /// otherwise and is refused as it was ([`SetError::NotAsRead`]).
+    pub async fn forget(&mut self, entries: Vec<Entry>) -> Result<(), SetError> {
+        match self {
+            Keeper::Itself(kept) => kept.forget(&entries),
+            Keeper::AsRoot(kept) => kept.forget(entries).await,
         }
     }
 
@@ -1173,29 +1274,100 @@ mod tests {
     }
 
     /// What the start that keeps a set as root answers a line with: how
-    /// many entries it recorded, and for a line that holds none, why not,
-    /// with the set left as it was.
+    /// many entries it recorded or forgot, and for a line that asks for
+    /// nothing, why not, with the set left as it was.
     #[test]
-    fn a_line_of_entries_is_recorded_and_answered_with_their_count_and_a_line_that_holds_none_is_answered_with_why()
+    fn a_line_of_entries_is_recorded_or_forgotten_and_answered_with_their_count_and_a_line_that_asks_nothing_is_answered_with_why()
      {
         let scratch = tempfile::TempDir::new().expect("create the temp dir");
         let sets = Sets::handed(scratch.path().join("sets"));
         let mut kept = sets.keep(&name("web"), "web.lusid").expect("keep the set");
-        let entries = vec![entry("file:/a", "a", First::Thing(Did::Made))];
-        let line = serde_json::to_string(&entries).expect("write the entries");
+        let (a, b) = (
+            entry("file:/a", "a", First::Thing(Did::Made)),
+            entry("file:/b", "b", First::Thing(Did::Found)),
+        );
+        let line = |asked: Asked| serde_json::to_string(&asked).expect("write what is asked");
+        let record = line(Asked::Record(vec![a.clone(), b.clone()]));
+        assert!(
+            record.starts_with(r#"{"record":[{"key":"file:/a","#),
+            "{record}"
+        );
 
-        assert_eq!(record_line(&mut kept, &line), Answer::Recorded(1));
-        let answer = record_line(&mut kept, "not entries");
-        assert!(matches!(&answer, Answer::NotRecorded(why) if why.contains("holds no entries")));
+        assert_eq!(answer_line(&mut kept, &record), Answer::Recorded(2));
+        let answer = answer_line(&mut kept, "not a line");
+        assert!(matches!(&answer, Answer::NotDone(why) if why.contains("asks for nothing")));
+        // A list with no word over it asks for nothing.
+        let bare = serde_json::to_string(&[&a]).expect("write the entries");
+        assert!(matches!(answer_line(&mut kept, &bare), Answer::NotDone(_)));
+        let read = || sets.read(&name("web")).expect("read the set");
+        assert_eq!(
+            read().expect("the set is there").entries,
+            [a.clone(), b.clone()]
+        );
 
-        let read = sets.read(&name("web")).expect("read the set");
-        assert_eq!(read.expect("the set is there").entries, entries);
+        let forget = line(Asked::Forget(vec![b.clone()]));
+        assert!(
+            forget.starts_with(r#"{"forget":[{"key":"file:/b","#),
+            "{forget}"
+        );
+        assert_eq!(answer_line(&mut kept, &forget), Answer::Forgotten(1));
+        assert_eq!(read().expect("the set is there").entries, [a]);
+        // It is gone, so the set does not hold it as named.
+        let again = answer_line(&mut kept, &forget);
+        assert!(
+            matches!(&again, Answer::NotDone(why) if why.contains("does not hold file:/b as this run read it")),
+            "{again:?}"
+        );
+
         let written = |answer: Answer| serde_json::to_string(&answer).expect("write the answer");
         assert_eq!(written(Answer::Recorded(1)), r#"{"recorded":1}"#);
+        assert_eq!(written(Answer::Forgotten(2)), r#"{"forgotten":2}"#);
         assert_eq!(
-            written(Answer::NotRecorded("why".into())),
-            r#"{"not_recorded":"why"}"#
+            written(Answer::NotDone("why".into())),
+            r#"{"not_done":"why"}"#
         );
+    }
+
+    /// A writer forgets the entries it is named, each whole, and leaves
+    /// the rest in their places, on disk. Where the set holds one of them
+    /// otherwise than named, or no more, another run wrote the set since
+    /// the read: nothing is forgotten, and the refusal names the key.
+    #[test]
+    fn a_writer_forgets_the_entries_it_is_named_and_none_where_the_set_holds_one_otherwise() {
+        let scratch = tempfile::TempDir::new().expect("create the temp dir");
+        let sets = Sets::handed(scratch.path().join("sets"));
+        let (made, found) = (First::Thing(Did::Made), First::Thing(Did::Found));
+        let held = vec![
+            entry("file:/a", "a", found),
+            entry("file:/b", "b", made),
+            entry("file:/c", "c", found),
+        ];
+        let mut kept = sets.keep(&name("web"), "web.lusid").expect("keep the set");
+        kept.record(held.clone()).expect("record the entries");
+        let read = || {
+            let read = sets.read(&name("web")).expect("read the set");
+            read.expect("the set is there").entries
+        };
+
+        // `/a` as the run read it, and `/c` as it was before another run
+        // recorded it at another path.
+        let stale = vec![held[0].clone(), entry("file:/c", "old/c", found)];
+        let refused = kept.forget(&stale).expect_err("refused");
+        assert!(
+            matches!(&refused, SetError::NotAsRead { key, .. } if key.to_string() == "file:/c"),
+            "{refused:?}"
+        );
+        assert_eq!(read(), held, "nothing was forgotten");
+        let gone = vec![entry("file:/d", "d", found)];
+        let refused = kept.forget(&gone).expect_err("refused");
+        assert!(matches!(refused, SetError::NotAsRead { .. }), "{refused:?}");
+
+        kept.forget(&[held[2].clone(), held[0].clone()])
+            .expect("forget the entries");
+        assert_eq!(read(), [held[1].clone()]);
+        assert_eq!(kept.set().entries, [held[1].clone()]);
+        kept.forget(&[]).expect("forget nothing");
+        assert_eq!(read(), [held[1].clone()]);
     }
 
     #[test]

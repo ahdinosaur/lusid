@@ -1743,6 +1743,7 @@ impl TuiApp {
             | AppUpdate::HandlersCarriedIn { .. }
             | AppUpdate::HandlersDropped { .. }
             | AppUpdate::SetNamesAnotherPlan(_)
+            | AppUpdate::SetHoldsUnnamed(_)
             | AppUpdate::EpochReady { .. }
             | AppUpdate::SudoAsks { .. }
             | AppUpdate::RunToldToStop { .. }
@@ -2571,13 +2572,26 @@ fn draw_ui(frame: &mut ratatui::Frame, app: &mut TuiApp, outcome: Option<&Result
     });
     // Above both, from the run's word of it to its end and after: the
     // plan file its set names, where that is another than its own.
+    // The same pane holds what the set holds that the plan stopped
+    // naming, a line for each lot, under that.
     let another = view.set_names_another_plan.as_ref();
-    let another = another.map(|another| (SET_PANE, Text::from(another.words()), quarter));
+    let unnamed = view.set_holds_unnamed.as_ref();
+    let of_the_set: Vec<Line<'static>> = another
+        .map(lusid_apply_stdio::AnotherPlan::words)
+        .into_iter()
+        .chain(
+            unnamed
+                .into_iter()
+                .flat_map(lusid_apply_stdio::Unnamed::words),
+        )
+        .map(Line::from)
+        .collect();
+    let of_the_set = (!of_the_set.is_empty()).then(|| (SET_PANE, Text::from(of_the_set), quarter));
     let sized = |(title, text, most): (&'static str, Text<'static>, usize)| {
         let height = wrapped_rows(&text, inner_width) + 2;
         (title, text, height.min(most) as u16)
     };
-    let another = another.map(sized);
+    let of_the_set = of_the_set.map(sized);
     let pane = pane.map(sized);
     let owed = owed.map(sized);
     let height_of = |pane: &Option<(_, _, u16)>| pane.as_ref().map_or(0, |(_, _, height)| *height);
@@ -2585,9 +2599,9 @@ fn draw_ui(frame: &mut ratatui::Frame, app: &mut TuiApp, outcome: Option<&Result
         .direction(Direction::Vertical)
         .constraints(
             [
-                Constraint::Length(1),                   // header strip
-                Constraint::Length(1),                   // tab strip
-                Constraint::Length(height_of(&another)), // the plan file the set names
+                Constraint::Length(1),                      // header strip
+                Constraint::Length(1),                      // tab strip
+                Constraint::Length(height_of(&of_the_set)), // what the run read of its set
                 Constraint::Length(height_of(&pane)), // a stop, an ask, or a preview's change set
                 Constraint::Length(height_of(&owed)), // what the run leaves owed
                 Constraint::Min(3),                   // body
@@ -2599,7 +2613,11 @@ fn draw_ui(frame: &mut ratatui::Frame, app: &mut TuiApp, outcome: Option<&Result
 
     draw_header(frame, layout[0], app, outcome);
     draw_tab_strip(frame, layout[1], app);
-    for (pane, area) in [(another, layout[2]), (pane, layout[3]), (owed, layout[4])] {
+    for (pane, area) in [
+        (of_the_set, layout[2]),
+        (pane, layout[3]),
+        (owed, layout[4]),
+    ] {
         if let Some((title, text, _)) = pane {
             let widget = Paragraph::new(text)
                 .block(Block::default().borders(Borders::ALL).title(title))
@@ -3432,8 +3450,10 @@ const SESSION_CLOSED_PAGE: &str = "The session to the run's machine closed with 
 /// worker is seen to end or its session to close.
 const STREAM_ENDED: &str = "stream ended: waiting for the worker's end";
 
-/// The title of the pane that says a run's set names another plan file
-/// than the run's own, as the plain log's `[set]` line does.
+/// The title of the pane that says what a run read of its managed set,
+/// as the plain log's `[set]` lines do: that the set names another plan
+/// file than the run's own, and what it holds that the plan stopped
+/// naming.
 const SET_PANE: &str = "set";
 
 /// The title of the pane that names what a run leaves owed, as the plain
@@ -11137,6 +11157,76 @@ mod tests {
         }));
         let shown = draw_screen(&mut app_after_run("apply web", none));
         assert!(!shown.contains("was last written by"), "{shown}");
+    }
+
+    /// A run whose set holds keys the plan stopped naming shows a
+    /// forgotten key and a waiting one in the `set` pane, from the event
+    /// on and once the run is over, under the plan file the set names
+    /// where it says that too. A run that sent no such event shows none.
+    #[test]
+    fn a_run_whose_set_holds_keys_the_plan_stopped_naming_has_a_pane_that_shows_a_forgotten_key_and_a_waiting_one()
+     {
+        let key = |key: &str, path: &str| lusid_apply_stdio::UnnamedKey {
+            key: key.parse().expect("a key"),
+            paths: vec![path.parse().expect("a path")],
+        };
+        let unnamed = AppUpdate::SetHoldsUnnamed(lusid_apply_stdio::Unnamed {
+            no_set: false,
+            forgotten: vec![key("file:/etc/motd", "web/motd")],
+            waiting: vec![key("apt:curl", "web/tools")],
+        });
+        let another = AppUpdate::SetNamesAnotherPlan(lusid_apply_stdio::AnotherPlan {
+            set: "wormfarm".to_owned(),
+            named: "plans/web.lusid".to_owned(),
+            plan: "plans/db.lusid".to_owned(),
+        });
+        let mut events = web_apply_begins();
+        let first_probe = events
+            .iter()
+            .position(|event| matches!(event, AppUpdate::ResourceStatesNodeStart { .. }))
+            .expect("the first probe");
+        events.insert(first_probe, unnamed);
+        events.insert(first_probe, another);
+
+        let mut app = TuiApp::new("apply web".into());
+        for line in &stream_of(events.clone())[..=first_probe + 2] {
+            app.read_line(line).expect("the line is folded");
+        }
+        let shown = draw_screen(&mut app);
+        let flat: String = shown
+            .lines()
+            .map(|line| line.trim_matches(|c| c == '│' || c == ' '))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            flat.contains("the set wormfarm was last written"),
+            "{shown}"
+        );
+        assert!(
+            flat.contains("lusid found or changed, which an apply forgets"),
+            "before the first probe:\n{shown}"
+        );
+        assert!(flat.contains("file:/etc/motd (web/motd)"), "{shown}");
+        assert!(
+            flat.contains("wait on their type's undo: apt:curl (web/tools)"),
+            "{shown}"
+        );
+
+        events.push(AppUpdate::RunEnded(RunEnding::Succeeded {
+            had_changes: true,
+        }));
+        let shown = draw_screen(&mut app_after_run("apply web", events));
+        assert!(
+            shown.contains("file:/etc/motd (web/motd)"),
+            "once the run is over:\n{shown}"
+        );
+
+        let mut none = web_apply_begins();
+        none.push(AppUpdate::RunEnded(RunEnding::Succeeded {
+            had_changes: true,
+        }));
+        let shown = draw_screen(&mut app_after_run("apply web", none));
+        assert!(!shown.contains("the description stopped naming"), "{shown}");
     }
 
     #[test]

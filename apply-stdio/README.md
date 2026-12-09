@@ -39,7 +39,7 @@ The examples below show the `event` alone.
 The first line of every stream is the version:
 
 ```json
-{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":45}}}
+{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":46}}}
 ```
 
 `version` is [`STREAM_VERSION`](src/lib.rs), a whole number. It goes up by
@@ -58,7 +58,7 @@ its version and not misread: version 38 has no `OperationApplyOutputWithheld`,
 which said that the stream held nothing of what an operation printed, and no
 `ResourcePrepare`. A line back to the producer that a producer of the
 version before would misread raises it too, though no event changes: version
-39 has the beat, which a producer of 38 reads as a no. Version 40 has the password's ask, `SudoAsks`, with the line that answers it and the two words an ending holds for it, `SudoAsk` and `Sudo`: a reader of 39 refuses the event, and a producer of 39 reads a password's line as a no. Version 41 has that ask sent again after a wrong password, with `after_wrong_password` in each `SudoAsks`: a reader of 40 holds that a run asks once, and would show the second ask as the first. Version 42 has what an apply carries in, `HandlersCarriedIn` and `HandlersDropped`: a reader of 41 refuses both, and would not count what a run carried in as owed. Version 43 has a change set that holds a handler as owed: a reader of 42 would take the `atoms` of such a handler as atoms that would change, and a producer of 42 held to such a change set would not fire it. Version 44 has a state changed: the state of a link that is not as wanted, `NotLinked` of a file and of a directory, says whether the path held nothing, and a reader of 43 refuses it. Version 45 has the word that a run's managed set names another plan file than the run's own, `SetNamesAnotherPlan`: a reader of 44 refuses the event. The version is the one
+39 has the beat, which a producer of 38 reads as a no. Version 40 has the password's ask, `SudoAsks`, with the line that answers it and the two words an ending holds for it, `SudoAsk` and `Sudo`: a reader of 39 refuses the event, and a producer of 39 reads a password's line as a no. Version 41 has that ask sent again after a wrong password, with `after_wrong_password` in each `SudoAsks`: a reader of 40 holds that a run asks once, and would show the second ask as the first. Version 42 has what an apply carries in, `HandlersCarriedIn` and `HandlersDropped`: a reader of 41 refuses both, and would not count what a run carried in as owed. Version 43 has a change set that holds a handler as owed: a reader of 42 would take the `atoms` of such a handler as atoms that would change, and a producer of 42 held to such a change set would not fire it. Version 44 has a state changed: the state of a link that is not as wanted, `NotLinked` of a file and of a directory, says whether the path held nothing, and a reader of 43 refuses it. Version 45 has the word that a run's managed set names another plan file than the run's own, `SetNamesAnotherPlan`: a reader of 44 refuses the event. Version 46 has what a run's managed set holds that the plan stopped naming, `SetHoldsUnnamed`: a reader of 45 refuses the event. The version is the one
 word the two ends exchange before a front end writes anything, so a front end
 that refuses a stream by it writes no line its producer cannot read. The
 stream may still
@@ -111,7 +111,7 @@ record's first line, the version, and then the line whose `seq` is the
 point and every line after it:
 
 ```json
-{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":45}}}
+{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":46}}}
 {"seq":7,"at":"2026-12-06T02:36:43.151Z","event":{"ResourceStatesNodeStart":{"atom":"apt:curl"}}}
 {"seq":8,"at":"2026-12-06T02:36:43.160Z","event":{"ResourceStatesNodeComplete":{"atom":"apt:curl","state":"..."}}}
 ```
@@ -336,6 +336,13 @@ Outline:
    - The producer hands the password to `sudo` and keeps it out of every event, its record and its log. From then on its redactor holds it, so the output of an op and an error's message hold `<redacted>` in its place. A wrong password is kept the same way.
 
    `SetNamesAnotherPlan { set, named, plan }` - the run's managed set `set` names the plan file `named` as the last that wrote it, and the run's own is `plan`, each by its name in its project (`AnotherPlan`). A preview and an apply send it once, after `PipelineInfo` and any `SudoAsks`, and before `RunCovers`, `HandlersDropped` and the first probe, and a run with no set, or whose set names its own plan file, sends none. It is the one tell of a set's name that two descriptions were given alike, and of a plan file that moved, and it refuses nothing. `AppView::set_names_another_plan` keeps it, and `AnotherPlan::words` is the line every reader shows a person.
+
+   `SetHoldsUnnamed { no_set, forgotten, waiting }` - what the run's managed set holds that no part of the plan names any more (`Unnamed`). A preview and an apply send it once, after `RunCovers` and `HandlersDropped` and before the first probe: a run on a machine with no set of its name, with `no_set` as `true` and both lists empty, and a run whose set holds such a key that it reads, which for a run of a part is one recorded under its selection. A run that reads no such key sends nothing.
+   - `forgotten` lists the things lusid found or changed, in the set's order. An apply has dropped each from the set by the time it sends the event, and what is on the machine stays as lusid last left it. A preview lists what an apply would forget, and writes nothing.
+   - `waiting` lists the things lusid made. Each stays in the set and on the machine, and waits on its type's undo.
+   - Each is an `UnnamedKey`: `key`, an `AtomKey`, and `paths`, the path of each plan item that declared it, as the set's entry recorded them. The field is `key` and not `atom`: the key is of no atom of the run's tree.
+   - A run of a part lists only the keys recorded at a path under its selection.
+   - `AppView::set_holds_unnamed` keeps it, beside the tree, and `Unnamed::words` gives the lines every reader shows a person: one for a machine with no set, and else one for what is forgotten and one for what waits.
 
 4. Per resource epoch, in strict order:
 
@@ -794,6 +801,8 @@ The view holds nothing of a screen. The epoch the TUI asks to confirm, the atom 
 `AppView::change_set` holds a preview's change set once `ChangeSet` is
 folded, and nothing in any other run. The view refuses a change set that
 names a key the tree does not hold, as `NoSuchAtom`.
+
+`AppView::set_holds_unnamed` holds what the run's managed set holds that the plan stopped naming once `SetHoldsUnnamed` is folded, and nothing in a run that sent none. Its keys are of things the plan names no more, so they are in no tree: the fold keeps them beside the tree and looks none of them up, where it refuses any other event's key that the tree does not hold.
 
 `AppView::told_to_stop` holds what told the run to stop once `RunToldToStop` is folded, and stays so however the run ends. A view that holds it and no ending is of a run that is stopping.
 

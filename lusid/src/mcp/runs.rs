@@ -38,7 +38,7 @@ use lusid_render::{DiffOptions, Render, render_change};
 use lusid_resource::{AtomKey, ChangeKind, ResourceChangeTrait};
 
 use super::bound::{self, Cut};
-use super::{Counts, Shortened, counts, ending_word, shorten, with_place};
+use super::{Counts, Shortened, UnnamedShown, counts, ending_word, shorten, with_place};
 use crate::tui::{PassedTo, count_tree_leaves, kind_word};
 
 /// One run of a machine, as the history tool lists it: what `lusid runs
@@ -463,6 +463,11 @@ enum EventEntry {
         plan: String,
     },
 
+    /// What the run's managed set holds that the plan stopped naming:
+    /// the keys an apply forgets and those that wait on an undo, each
+    /// list cut to its bound.
+    SetHoldsUnnamed(UnnamedShown),
+
     /// The run was told to stop, and by what: `cancel` or `signal`.
     RunToldToStop {
         by: &'static str,
@@ -732,6 +737,9 @@ fn event_entry(seq: u64, event: AppUpdate, shortened: &mut Vec<Shortened>) -> Ev
         AppUpdate::HandlersDropped { items } => EventEntry::HandlersDropped { items },
         AppUpdate::SetNamesAnotherPlan(AnotherPlan { set, named, plan }) => {
             EventEntry::SetNamesAnotherPlan { set, named, plan }
+        }
+        AppUpdate::SetHoldsUnnamed(unnamed) => {
+            EventEntry::SetHoldsUnnamed(UnnamedShown::of(&unnamed))
         }
         AppUpdate::RunToldToStop { by } => EventEntry::RunToldToStop { by: told_word(by) },
         AppUpdate::OperationsLeftOffline {
@@ -1778,6 +1786,64 @@ mod tests {
                 "shortened": [],
             })
         );
+    }
+
+    /// The events tool returns what a run's set holds that the plan
+    /// stopped naming as an entry: a forgotten key and a waiting one,
+    /// each with its paths. A list over its bound is cut at a whole key
+    /// and says so, so the entry is under an item's bound whatever the
+    /// set holds, and is never a stub.
+    #[test]
+    fn the_entry_of_what_a_set_holds_unnamed_gives_a_forgotten_key_and_a_waiting_one_and_cuts_a_long_list()
+     {
+        use lusid_apply_stdio::{Unnamed, UnnamedKey};
+        let key = |key: String, path: &str| UnnamedKey {
+            key: key.parse().expect("a key"),
+            paths: vec![path.parse().expect("a path")],
+        };
+        let many: Vec<UnnamedKey> = (0..400)
+            .map(|index| key(format!("file:/srv/{index:04}"), "web/files"))
+            .collect();
+        let record = [
+            AppUpdate::StreamVersion { version: 46 },
+            AppUpdate::SetHoldsUnnamed(Unnamed {
+                no_set: false,
+                forgotten: vec![key("file:/etc/motd".into(), "web/motd")],
+                waiting: vec![key("apt:curl".into(), "web/tools")],
+            }),
+            AppUpdate::SetHoldsUnnamed(Unnamed {
+                no_set: false,
+                forgotten: many.clone(),
+                waiting: many,
+            }),
+            AppUpdate::RunEnded(RunEnding::Succeeded { had_changes: false }),
+        ];
+
+        let whole = read(&record, 0).expect("a result");
+
+        assert_eq!(
+            whole["events"][1],
+            json!({
+                "seq": 1,
+                "at": AT_SHOWN,
+                "event": "SetHoldsUnnamed",
+                "no_set": false,
+                "forgotten": [{ "key": "file:/etc/motd", "paths": ["web/motd"] }],
+                "forgotten_cut": null,
+                "waiting": [{ "key": "apt:curl", "paths": ["web/tools"] }],
+                "waiting_cut": null,
+                "shortened": [],
+            })
+        );
+        let long = &whole["events"][2];
+        assert_eq!(long["event"], "SetHoldsUnnamed", "no stub: {long}");
+        assert!(long.to_string().len() <= bound::MAX_ITEM_BYTES, "{long}");
+        for (list, cut) in [("forgotten", "forgotten_cut"), ("waiting", "waiting_cut")] {
+            let returned = long[list].as_array().expect("a list").len();
+            assert!(returned > 0 && returned < 400, "{returned}");
+            assert_eq!(long[cut], json!({ "returned": returned, "total": 400 }));
+            assert_eq!(long[list][0]["key"], "file:/srv/0000");
+        }
     }
 
     #[test]

@@ -1,0 +1,317 @@
+//! A run reads its managed set against its plan before its first probe,
+//! and says which keys the plan stopped naming. One lusid found or
+//! changed is forgotten: an apply drops its entry, and the thing stays as
+//! lusid last left it. One lusid made stays in the set and waits on its
+//! type's undo. Nothing on the machine is removed.
+
+use std::fs;
+
+use serde_json::{Value, json};
+
+use crate::entries::{file, readings, readings_in, three_files};
+use crate::harness::{Run, SET, Scratch, ScratchVarLib, Who, grants_root, sets_dir};
+use crate::preview::change_set;
+use crate::set::{A_PROBE_STARTS, set_file};
+
+const UNNAMED: &str = "SetHoldsUnnamed";
+
+/// The one event of `run` that says what its set holds that the plan
+/// stopped naming, which stands before the run's first probe.
+fn unnamed(run: &Run) -> &Value {
+    let said = run.events_named(UNNAMED);
+    assert_eq!(said.len(), 1, "{run}");
+    let place = |name: &str| {
+        run.events
+            .iter()
+            .position(|event| event.get(name).is_some())
+    };
+    if let Some(probe) = place(A_PROBE_STARTS) {
+        assert!(place(UNNAMED) < Some(probe), "{run}");
+    }
+    said[0]
+}
+
+/// One key as the event lists it: the file `name` under the target of
+/// `scratch`, which the item at the path `name` declared.
+fn listed(scratch: &Scratch, name: &str) -> Value {
+    json!({ "key": file(scratch, name, "").0, "paths": [name] })
+}
+
+/// `plan`, as [`three_files`] gives it, with only the item of each of
+/// `kept` left in it: the plan has stopped naming the others.
+fn less(plan: &str, kept: &[&str]) -> String {
+    const ITEM: &str = "  - module:";
+    let mut items = plan.split(ITEM);
+    let head = items.next().expect("what stands before the first item");
+    let is_kept = |item: &&str| {
+        let mut kept = kept.iter();
+        kept.any(|name| item.contains(&format!("id: \"{name}\"")))
+    };
+    let kept: String = items
+        .filter(is_kept)
+        .map(|item| format!("{ITEM}{item}"))
+        .collect();
+    format!("{head}{kept}")
+}
+
+/// What the file `name` under the target of `scratch` holds.
+fn holds(scratch: &Scratch, name: &str) -> String {
+    fs::read_to_string(scratch.target().join(name)).expect("read the file")
+}
+
+#[test]
+fn a_dropped_file_lusid_found_is_left_reported_and_forgotten_and_one_lusid_changed_is_left_as_lusid_last_wrote_it()
+ {
+    let scratch = Scratch::new();
+    let sets = sets_dir(scratch.dir.path());
+    let plan = three_files(&scratch);
+    scratch.apply(&plan);
+
+    let run = scratch.run(&less(&plan, &["made"]), &["--yes"]);
+
+    assert_eq!(run.code, Some(0), "{run}");
+    assert_eq!(
+        *unnamed(&run),
+        json!({
+            "no_set": false,
+            "forgotten": [listed(&scratch, "changed"), listed(&scratch, "found")],
+            "waiting": [],
+        }),
+        "{run}"
+    );
+    assert_eq!(readings(&sets), [file(&scratch, "made", "made")], "{run}");
+    // Nothing ran, and both files stand: the one lusid changed as lusid
+    // last wrote it, from the source.
+    assert!(run.events_named("OperationApplyStart").is_empty(), "{run}");
+    assert_eq!(scratch.target_holds(), ["changed", "found", "made"]);
+    assert_eq!(holds(&scratch, "changed"), "as wanted\n");
+    assert_eq!(holds(&scratch, "found"), "as wanted\n");
+
+    // Forgotten once: the next run's set holds no key the plan does not
+    // name, and it says nothing of its set.
+    let again = scratch.run(&less(&plan, &["made"]), &["--yes"]);
+    assert_eq!(again.code, Some(0), "{again}");
+    assert!(again.events_named(UNNAMED).is_empty(), "{again}");
+}
+
+/// A dropped file lusid made stays in the set and on the machine, and
+/// every run says that it waits, an apply and a preview alike, until its
+/// type has an undo.
+#[test]
+fn a_dropped_file_lusid_made_stays_in_the_set_and_on_the_machine_and_each_run_says_that_it_waits() {
+    let scratch = Scratch::new();
+    let sets = sets_dir(scratch.dir.path());
+    let plan = three_files(&scratch);
+    scratch.apply(&plan);
+    let before = fs::read_to_string(set_file(&sets)).expect("read the set");
+    let less = less(&plan, &["changed", "found"]);
+    let waits = json!({
+        "no_set": false,
+        "forgotten": [],
+        "waiting": [listed(&scratch, "made")],
+    });
+
+    for args in [&["--yes"][..], &["--preview"][..], &["--yes"][..]] {
+        let run = scratch.run(&less, args);
+
+        assert_eq!(run.code, Some(0), "{run}");
+        assert_eq!(*unnamed(&run), waits, "{run}");
+        assert!(run.events_named("OperationApplyStart").is_empty(), "{run}");
+        assert_eq!(
+            fs::read_to_string(set_file(&sets)).expect("read the set"),
+            before,
+            "{run}"
+        );
+        assert_eq!(scratch.target_holds(), ["changed", "found", "made"]);
+    }
+}
+
+#[test]
+fn a_machine_with_no_set_has_no_candidate_and_the_run_says_so_and_an_apply_makes_the_set_after() {
+    let scratch = Scratch::new();
+    let sets = sets_dir(scratch.dir.path());
+    let plan = three_files(&scratch);
+    let no_set = json!({ "no_set": true, "forgotten": [], "waiting": [] });
+
+    let preview = scratch.preview(&plan);
+    assert_eq!(*unnamed(&preview), no_set, "{preview}");
+    assert!(!sets.exists(), "a preview makes nothing");
+
+    let first = scratch.run(&plan, &["--yes"]);
+    assert_eq!(first.code, Some(0), "{first}");
+    assert_eq!(*unnamed(&first), no_set, "{first}");
+    assert_eq!(readings(&sets).len(), 3, "{first}");
+
+    // The machine has a set now, which holds no key the plan stopped
+    // naming: nothing is said.
+    let second = scratch.run(&plan, &["--yes"]);
+    assert_eq!(second.code, Some(0), "{second}");
+    assert!(second.events_named(UNNAMED).is_empty(), "{second}");
+}
+
+/// The dropped keys were recorded at the paths `changed` and `found`,
+/// and a run of the part `made` is over neither: it says nothing of
+/// them and forgets none. A run of the whole plan then reads both.
+#[test]
+fn a_run_of_a_part_reports_and_forgets_no_key_recorded_outside_the_selection() {
+    let scratch = Scratch::new();
+    let sets = sets_dir(scratch.dir.path());
+    let plan = three_files(&scratch);
+    scratch.apply(&plan);
+    let before = fs::read_to_string(set_file(&sets)).expect("read the set");
+    let less = less(&plan, &["made"]);
+
+    for args in [
+        &["--yes", "--select", "made"][..],
+        &["--preview", "--select", "made"][..],
+    ] {
+        let part = scratch.run(&less, args);
+
+        assert_eq!(part.code, Some(0), "{part}");
+        assert!(part.events_named(UNNAMED).is_empty(), "{part}");
+        assert_eq!(
+            fs::read_to_string(set_file(&sets)).expect("read the set"),
+            before,
+            "{part}"
+        );
+    }
+
+    let whole = scratch.run(&less, &["--yes"]);
+    assert_eq!(whole.code, Some(0), "{whole}");
+    assert_eq!(
+        unnamed(&whole)["forgotten"].as_array().map(Vec::len),
+        Some(2)
+    );
+    assert_eq!(readings(&sets), [file(&scratch, "made", "made")], "{whole}");
+}
+
+/// A preview lists what an apply would forget, and writes nothing. An
+/// apply held to that preview's change set then forgets it: a forgotten
+/// key is no change, and no change set holds one.
+#[test]
+fn a_preview_reports_what_an_apply_would_forget_and_leaves_the_set_byte_for_byte_as_it_was() {
+    let scratch = Scratch::new();
+    let sets = sets_dir(scratch.dir.path());
+    let plan = three_files(&scratch);
+    scratch.apply(&plan);
+    let before = fs::read(set_file(&sets)).expect("read the set");
+    let less = less(&plan, &["made", "changed"]);
+
+    let preview = scratch.preview(&less);
+
+    let would = json!({
+        "no_set": false,
+        "forgotten": [listed(&scratch, "found")],
+        "waiting": [],
+    });
+    assert_eq!(*unnamed(&preview), would, "{preview}");
+    assert_eq!(fs::read(set_file(&sets)).expect("read the set"), before);
+    let held: Vec<String> = fs::read_dir(&sets)
+        .expect("list the sets")
+        .map(|entry| {
+            entry
+                .expect("an entry")
+                .file_name()
+                .into_string()
+                .expect("a name")
+        })
+        .collect();
+    assert_eq!(held, [format!("{SET}.json")], "nothing beside the set");
+
+    let approved = scratch.dir.path().join("change-set.json");
+    fs::write(&approved, change_set(&preview).to_string()).expect("write the change set");
+    let approved = approved.to_str().expect("a scratch path is UTF-8");
+    let apply = scratch.run(&less, &["--change-set", approved]);
+
+    assert_eq!(apply.code, Some(0), "{apply}");
+    assert_eq!(*unnamed(&apply), would, "{apply}");
+    assert_eq!(
+        readings(&sets),
+        [
+            file(&scratch, "made", "made"),
+            file(&scratch, "changed", "changed"),
+        ],
+        "{apply}"
+    );
+}
+
+/// A plan of the files `kept` and `dropped` under `target`, or of `kept`
+/// alone. A test makes `dropped` before the first apply, so lusid finds
+/// it.
+fn kept_and_dropped(target: &std::path::Path, dropped: bool) -> String {
+    let item = |name: &str| {
+        format!(
+            r#"  - module: "@resource/file"
+    id: "{name}"
+    params:
+      state: "present"
+      path: "{}/{name}"
+"#,
+            target.display()
+        )
+    };
+    let dropped = if dropped {
+        item("dropped")
+    } else {
+        String::new()
+    };
+    format!(
+        "name: \"scratch\"\nversion: \"0.1.0\"\n\nsetup: (params, system) =>\n{}{dropped}",
+        item("kept")
+    )
+}
+
+/// At the seam of a worker that is not root: what it forgets goes to the
+/// start of itself that keeps the set as root, as one line, and the set
+/// in root's own directory then holds the entry no more. A worker that
+/// is root forgets by its own write, and the set comes to the same.
+#[test]
+fn a_worker_that_is_not_root_forgets_an_entry_through_the_start_that_keeps_its_set_as_root() {
+    for (name, who) in [("worker", Who::NotRoot), ("root", Who::Root)] {
+        let machine = ScratchVarLib::new();
+        let target = machine.dir_of(name).join("target");
+        fs::write(target.join("dropped"), "").expect("write the file lusid finds");
+        let apply = |dropped: bool| {
+            let plan = kept_and_dropped(&target, dropped);
+            machine.run(name, who, &plan, &["--yes"], &grants_root(), &[])
+        };
+        let set = || readings_in(&machine.read(&format!("lusid/sets/{SET}.json")));
+        let key = |name: &str| format!("file:{}/{name}", target.display());
+
+        let first = apply(true);
+        assert_eq!(first.code, Some(0), "{name}: {first}");
+        assert_eq!(
+            set(),
+            [
+                (key("kept"), json!({ "thing": "made" })),
+                (key("dropped"), json!({ "thing": "found" })),
+            ],
+            "{name}: {first}"
+        );
+
+        let second = apply(false);
+
+        assert_eq!(second.code, Some(0), "{name}: {second}");
+        assert_eq!(
+            unnamed(&second)["forgotten"],
+            json!([{ "key": key("dropped"), "paths": ["dropped"] }]),
+            "{name}: {second}"
+        );
+        assert_eq!(
+            set(),
+            [(key("kept"), json!({ "thing": "made" }))],
+            "{name}: {second}"
+        );
+        assert!(target.join("dropped").exists(), "{name}: the file stays");
+        // The set is root's still, and nothing stands beside it.
+        assert_eq!(
+            machine.var_lib_holds(),
+            [
+                "lusid 0:0 755".to_owned(),
+                "lusid/sets 0:0 755".to_owned(),
+                format!("lusid/sets/{SET}.json 0:0 644"),
+            ],
+            "{name}: {second}"
+        );
+    }
+}
