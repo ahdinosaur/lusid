@@ -13,9 +13,9 @@ use std::pin::Pin;
 
 use lusid_apply::{Gone, reader_gone};
 use lusid_apply_stdio::{
-    Answer, AppUpdate, AppView, AtomAnswer, Carried, CarriedOn, ChangeKind, ChangeSet, Covered,
-    EpochSummary, FiredHandler, LeafState, ListedRun, OutputStream, Phase, RecordNotRead,
-    RunEnding, RunErrorKind, RunKind, RunName, StreamError, StreamReader, ToldBy,
+    AbortedAt, Answer, AppUpdate, AppView, AtomAnswer, Carried, CarriedOn, ChangeKind, ChangeSet,
+    Covered, EpochAsk, EpochSummary, FiredHandler, LeafState, ListedRun, OutputStream, Phase,
+    RecordNotRead, RunEnding, RunErrorKind, RunKind, RunName, StreamError, StreamReader, ToldBy,
 };
 use lusid_plan::{PlanPath, SelectionName};
 use lusid_render::Render;
@@ -351,6 +351,8 @@ pub(crate) fn digest(update: &AppUpdate, app: &AppView) -> Option<String> {
                 .collect();
             (!lines.is_empty()).then(|| lines.join("\n"))
         }
+        // What came of one removal: its key is of no atom of the tree.
+        AppUpdate::Removal(removal) => Some(format!("[removal] {}", removal.words())),
         AppUpdate::HandlersDropped { items } => {
             let items: Vec<String> = items
                 .iter()
@@ -374,6 +376,14 @@ pub(crate) fn digest(update: &AppUpdate, app: &AppView) -> Option<String> {
             let phase_tag = match phase {
                 Phase::Change => "change",
                 Phase::OnChange => "on-change",
+                // Of no resource epoch: ahead of the first.
+                Phase::Removal => {
+                    return Some(format!(
+                        "[epoch] #{epoch_index} (removal, before the first resource epoch): {} \
+                         operation(s)",
+                        operations.len()
+                    ));
+                }
             };
             // The resource epoch is counted from 1, as on every line of
             // the log that gives one. `#{epoch_index}` is a name, as
@@ -420,6 +430,21 @@ pub(crate) fn digest(update: &AppUpdate, app: &AppView) -> Option<String> {
         // own, and else the run ends at the ask as one that needs approval,
         // unless a front end that answers has attached to it. So an
         // `EpochReady` here is surfaced as a one-liner, and nothing more.
+        AppUpdate::EpochReady { summary, .. } if summary.ask == EpochAsk::Removals => {
+            let shown: Vec<String> = summary
+                .change_labels
+                .iter()
+                .map(|label| format!("{}: {}", label.atom, label.summary))
+                .collect();
+            // The list is whole: the removals' ask is never cut.
+            Some(format!(
+                "[removals ready] {} of {} thing(s) the description stopped naming are there \
+                 to remove: {}",
+                summary.atoms_changed,
+                summary.atoms_total,
+                shown.join("; "),
+            ))
+        }
         AppUpdate::EpochReady {
             resource_epoch,
             summary,
@@ -920,6 +945,24 @@ fn ending_line(ending: &RunEnding, app: &AppView) -> String {
                 }
             }
         },
+        // The removals are of no epoch: they come before the first.
+        RunEnding::Aborted {
+            at: AbortedAt::Removals,
+            by,
+            ..
+        } => format!(
+            "run aborted in the removals of what the description stopped naming, before the \
+             first epoch: {}",
+            by.words()
+        ),
+        RunEnding::NeedsApproval {
+            ask: ask @ EpochAsk::Removals,
+            differences,
+            ..
+        } => format!(
+            "run needs approval before the first epoch: {}",
+            ask.unanswered(differences)
+        ),
         RunEnding::Aborted {
             resource_epoch,
             at,
@@ -1133,8 +1176,8 @@ mod tests {
     use super::*;
     use lusid_apply_stdio::{
         AbortedAt, AbortedBy, AppUpdate, AskToken, AtomAnswer, ChangeLabel, ChangeSet, Covered,
-        Difference, Dropped, DroppedWhy, Ended, EpochAsk, FiredHandler, RunError, RunKind, RunName,
-        RunStart, SourcePosition, SourceSpan, Unapproved,
+        Difference, Dropped, DroppedWhy, Ended, FiredHandler, RunError, RunKind, RunName, RunStart,
+        SourcePosition, SourceSpan, Unapproved,
     };
     use lusid_operation::Operation;
     use lusid_operation::operations::file::FilePath;
@@ -2354,6 +2397,7 @@ mod tests {
             forgotten: vec![key("file:/etc/motd", "web/motd")],
             waiting: vec![key("apt:curl", "web/tools")],
             held_by_others: Vec::new(),
+            removing: Vec::new(),
         });
         assert_eq!(
             digest(&unnamed, &AppView::default()).as_deref(),
@@ -2398,6 +2442,71 @@ mod tests {
                  still holds, which an apply drops from this run's set and never removes: \
                  file:/etc/motd (web/motd), held by the set wormfarm-nas"
             )
+        );
+    }
+
+    /// The plain log shows a removal: what an apply is to remove, in the
+    /// set's line; the ask, with each thing by its key; the removal's
+    /// operations, as of no resource epoch; and what came of it. None of
+    /// it reads the tree, which holds no removed key.
+    #[test]
+    fn the_plain_log_shows_a_removal_from_what_is_to_be_removed_to_what_came_of_it() {
+        let motd = lusid_apply_stdio::UnnamedKey {
+            key: "file:/etc/motd".parse().expect("a key"),
+            paths: vec!["web/motd".parse().expect("a path")],
+        };
+        let view = AppView::default();
+        let said = |event: AppUpdate| digest(&event, &view).expect("a line");
+        let removing = AppUpdate::SetHoldsUnnamed(lusid_apply_stdio::Unnamed {
+            removing: vec![motd.clone()],
+            ..Default::default()
+        });
+        assert_eq!(
+            said(removing),
+            "[set] the description stopped naming 1 thing(s) lusid made, which an apply \
+             removes once its ask is answered with a yes, in this order: file:/etc/motd \
+             (web/motd)"
+        );
+        let ready = AppUpdate::EpochReady {
+            resource_epoch: 0,
+            token: AskToken::of([7; AskToken::BYTES]),
+            summary: lusid_apply_stdio::EpochSummary {
+                ask: EpochAsk::Removals,
+                atoms_total: 2,
+                atoms_changed: 1,
+                handlers: Vec::new(),
+                change_labels: vec![lusid_apply_stdio::ChangeLabel {
+                    atom: motd.key.clone(),
+                    kind: lusid_resource::ChangeKind::Removed,
+                    summary: "File::Remove(path = /etc/motd)".to_owned(),
+                }],
+                truncated_count: 0,
+            },
+        };
+        assert_eq!(
+            said(ready),
+            "[removals ready] 1 of 2 thing(s) the description stopped naming are there to \
+             remove: file:/etc/motd: File::Remove(path = /etc/motd)"
+        );
+        let operations = AppUpdate::OperationsApplyEpochAdded {
+            epoch_index: 0,
+            resource_epoch: 0,
+            phase: Phase::Removal,
+            operations: Vec::new(),
+        };
+        assert_eq!(
+            said(operations),
+            "[epoch] #0 (removal, before the first resource epoch): 0 operation(s)"
+        );
+        let removed = AppUpdate::Removal(lusid_apply_stdio::Removal {
+            key: motd.key,
+            paths: motd.paths,
+            came: lusid_apply_stdio::RemovalCame::Removed {},
+        });
+        assert_eq!(
+            said(removed),
+            "[removal] removed file:/etc/motd (web/motd), which lusid made and the \
+             description stopped naming"
         );
     }
 

@@ -577,10 +577,10 @@ struct Shortened {
 }
 
 /// The most bytes of JSON a tool gives of each list of the keys a run's
-/// set holds that the plan stopped naming. Three such lists and the words
+/// set holds that the plan stopped naming. Four such lists and the words
 /// beside them are then under [`bound::MAX_ITEM_BYTES`], so the event is
 /// an entry of `run_events` whatever its set holds.
-const UNNAMED_LIST_BYTES: usize = bound::MAX_TEXT_BYTES / 2;
+const UNNAMED_LIST_BYTES: usize = bound::MAX_TEXT_BYTES * 3 / 8;
 
 /// What a tool gives of the keys a run's managed set holds that the plan
 /// stopped naming ([`Unnamed`]): each list from its first key, cut at a
@@ -613,6 +613,14 @@ struct UnnamedShown {
 
     /// What was cut from `held_by_others`.
     held_by_others_cut: Option<bound::Cut>,
+
+    /// The things lusid made that an apply removes, behind its ask, in
+    /// the order it removes them. A preview lists what such an apply
+    /// would remove.
+    removing: Vec<serde_json::Value>,
+
+    /// What was cut from `removing`.
+    removing_cut: Option<bound::Cut>,
 }
 
 impl UnnamedShown {
@@ -624,6 +632,7 @@ impl UnnamedShown {
         let (forgotten, forgotten_cut) = fit(&unnamed.forgotten);
         let (waiting, waiting_cut) = fit(&unnamed.waiting);
         let (held_by_others, held_by_others_cut) = fit(&unnamed.held_by_others);
+        let (removing, removing_cut) = fit(&unnamed.removing);
         Self {
             no_set: unnamed.no_set,
             forgotten,
@@ -632,6 +641,8 @@ impl UnnamedShown {
             waiting_cut,
             held_by_others,
             held_by_others_cut,
+            removing,
+            removing_cut,
         }
     }
 }
@@ -2730,17 +2741,22 @@ impl<V: DevVms> Server<V> {
             Nothing is refused for it, and an apply writes its own plan file's name over the other. \
             `set_holds_unnamed` is null, but where the machine has no set of that name yet, \
             or its set holds keys that no part of the plan names any more, under the selection where `select` was given. \
-            It then holds `no_set`, and three lists of such keys, each with the `paths` that declared it: \
+            It then holds `no_set`, and four lists of such keys, each with the `paths` that declared it: \
             `forgotten`, the things lusid found or changed, which an apply drops from the set \
             and leaves on the machine as lusid last left them, \
             `waiting`, the things lusid made, which stay on the machine and in the set \
             until their type has an undo, \
-            and `held_by_others`, the things another managed set of the machine still holds, \
+            `held_by_others`, the things another managed set of the machine still holds, \
             whatever lusid did first to them, each with the `sets` that hold it by name: \
-            an apply drops such a key from this set and never removes the thing. \
-            Nothing on the machine is removed. \
-            Each list is cut at a whole key to 2 KiB, and `forgotten_cut`, `waiting_cut` or \
-            `held_by_others_cut` then says how many of how many it holds. A preview of a part lists only keys recorded under its selection. \
+            an apply drops such a key from this set and never removes the thing, \
+            and `removing`, the things lusid made whose type has an undo, as a file has, \
+            in the order an apply removes them: an apply with no change set asks about them once, \
+            before its first epoch, and a yes or `--yes` deletes each. \
+            This preview removes nothing, and its change set holds no removal: \
+            `change_set_apply` stops by name, before anything is probed or removed, while `removing` holds a key, \
+            and `lusid apply --yes` or `lusid apply --step` on a terminal is the way through. \
+            Each list is cut at a whole key to 1.5 KiB, and `forgotten_cut`, `waiting_cut`, \
+            `held_by_others_cut` or `removing_cut` then says how many of how many it holds. A preview of a part lists only keys recorded under its selection. \
             The run is a preview: it probes every atom of every epoch and runs no operation. \
             A probe reads the machine, and the probe of a `@resource/command` atom runs \
             the command the plan gives it as `is_installed`. \
@@ -2893,6 +2909,10 @@ impl<V: DevVms> Server<V> {
             Nobody watches the run, so an atom the preview called `Unknown` \
             that turns out to change ends it as `needs-approval`, with nothing of that atom applied. \
             After either, preview again and apply that change set. \
+            Where the preview's `set_holds_unnamed` lists a key under `removing`, the run stops by name \
+            before it probes or removes anything, as `failed` with the kind `change-set`: \
+            a change set holds no removal yet, no preview mends that and no tool approves a removal on the machine itself. \
+            A person then runs `lusid apply <machine> --step` on a terminal, or `--yes`. \
             One apply runs on a machine at a time: a second is a tool error \
             that names the run in flight. \
             A call that brings a yes waits its turn behind another call's worker, with no bound of time. \
@@ -2965,6 +2985,8 @@ impl<V: DevVms> Server<V> {
             Nobody is asked: each epoch is approved as it comes, \
             as `lusid apply <machine> --dev --yes` approves it. \
             The run is held to no change set: it applies what the plan asks of the VM as it finds it. \
+            Where the plan stopped naming a file lusid made in the VM, the run deletes that file there, unasked too, \
+            before anything else: its `SetHoldsUnnamed` entry lists the key under `removing`, and a `Removal` entry says what came of it. \
             Returns `run`, the name of the run that started, with the `machine` and the `select` \
             it was started for, and `vm`, which is then `up`. \
             The tool returns once the run has said its name and does not wait for it: \
@@ -3309,10 +3331,18 @@ impl<V: DevVms> Server<V> {
             the keys `forgotten`, things lusid found or changed, which an apply has dropped from \
             the set and left on the machine and a preview only lists, \
             the keys `waiting`, things lusid made, which stay in the set until their type has an undo, \
-            and the keys `held_by_others`, things another managed set of the machine still holds, \
-            each with the `sets` that hold it by name, which an apply has dropped from this set and never removes. \
-            Each key is with the `paths` that declared it, and each list is cut at a whole key to 2 KiB, \
-            with `forgotten_cut`, `waiting_cut` or `held_by_others_cut` saying how many of how many it holds. \
+            the keys `held_by_others`, things another managed set of the machine still holds, \
+            each with the `sets` that hold it by name, which an apply has dropped from this set and never removes, \
+            and the keys `removing`, things lusid made that an apply with no change set removes, in that order. \
+            Each key is with the `paths` that declared it, and each list is cut at a whole key to 1.5 KiB, \
+            with `forgotten_cut`, `waiting_cut`, `held_by_others_cut` or `removing_cut` saying how many of how many it holds. \
+            An apply asks about its removals once, before its first epoch: an `EpochReady` whose `ask` is `removals`, \
+            with `atoms_total` the removals it read and `atoms_changed` those that delete something. \
+            Their operations are an `OperationsApplyEpochAdded` of the `phase` `removal`. \
+            `Removal` says what came of one, with its `key`, its `paths` and `came`: `removed`, \
+            `nothing-there`, where the set named a thing that was not there and only dropped the key, \
+            or `held-by-others`, where another set came to hold the key, named in `sets`, and the thing was left. \
+            A run that ended as failed with the kind `removal` could not read or remove the thing its message names. \
             No result of this tool holds what an operation printed: an `OperationOutput` entry \
             stands for each chunk of output from its `seq` through its `through`, and holds how many \
             `chunks` and `bytes` the operation wrote on `stdout` and on `stderr`, and none of them. \

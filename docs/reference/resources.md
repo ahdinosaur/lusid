@@ -197,9 +197,26 @@ The table has, for each type, the probed state that counts as nothing there. An 
 - **A unit has two readings**, one for its enabling and one for its starting, since one atom holds both, under one [key](#keys). A unit that was disabled and stopped reads as made twice. Where the probe did not read whether the unit runs, as on a machine that is [offline](#a-unit-offline), there is no reading of its starting.
 - **An atom that wants a thing gone never reads as made.** With `state: "absent"`, with a `command`'s `status: "uninstall"`, and for a unit with `enabled: false` or `active: false`, it reads as found where the thing was already gone and as changed where lusid took it out.
 - **A link reads as made where the path held nothing.** With `state: "linked"`, a file or a directory reads as made where nothing was at the path, as changed where a file, a directory or a link to somewhere else was there, and as found where the path was the wanted link. The probe reads the link itself and follows none, so a link whose target is missing is something there.
-- **Under any other state, a link that leads nowhere reads as nothing there.** The other probes of a `file` and a `directory`, and those of a `git` checkout and an `apt-repo`'s sources file, follow a link at the path, so a link whose target is missing is read as a path with nothing at it: an atom that wants the thing there reads as made.
+- **Under a state that wants the thing there, a link that leads nowhere reads as nothing there.** The probes of a `file` and a `directory` with `state: "present"` or a source, and those of a `git` checkout and an `apt-repo`'s sources file, follow a link at the path, so a link whose target is missing is read as a path with nothing at it: an atom that wants the thing there reads as made. A file's `state: "absent"` reads the path itself, as `state: "linked"` does: a link there is something there.
 - **A mode, an owner and a `keep_only` are never made.** Each is an aspect of a file or a directory that is there.
 - The reading is a pure function, `ResourceType::first`. An apply keeps it in the machine's [managed set](./lusid-toml.md#set), in the entry of the atom's key, and the reading of the first apply that applied the atom stays: no later run writes over it.
+
+## A type's undo
+
+A description that stops naming a thing lusid [made](#what-lusid-did-first) has the thing removed, where its type has an undo. An apply makes each removal before anything else it does, behind an ask that shows it: see [What the description stopped naming](./cli.md#what-the-description-stopped-naming).
+
+A type's undo is the atom that wants the thing gone, read from the machine's [managed set](./lusid-toml.md#set) alone: the thing's key, whether its item reached it under `sudo`, and what lusid did first. So a removal does to a thing what an item that wants it gone does.
+
+| Resource | Undo of a thing lusid made |
+| --- | --- |
+| `file`, `secret` | The file is deleted, as `state: "absent"` at its path does, under `sudo` where the item had `sudo: true`. |
+| Every other type | None yet. The thing stays on the machine and in the set, and each run says that it waits. |
+
+- **Only a thing lusid made has an undo.** A thing lusid found or changed is left as lusid last left it and forgotten. A file's `mode`, `user` and `group` are never made, so they have none.
+- **A file is deleted whatever it holds now.** The set holds nothing of a file's content. So a file a person has edited since lusid wrote it is deleted as any made file is, and so is one a person put by hand at a path the set names as made. The ask shows each removal before it is made.
+- **A link at the path is removed, and never what it leads to.** The removal reads the path itself and follows no link, so a link whose target is missing is removed too.
+- **Nothing at the path is nothing to do.** The run says so and drops the thing from the set, with nothing asked.
+- The undo is a pure function, `ResourceType::undo`.
 
 ---
 
@@ -459,6 +476,8 @@ Create / source / link / remove a file. Same state vocabulary as `@resource/dire
 | `"absent"` | `path` (target-path, required), `sudo` (optional bool, default `false`). |
 
 `sudo: true` semantics match `@resource/directory`: writes via stage-and-`sudo install`, at the item's `mode` and with none at `0644`, symlinks via stage-temp-then-atomic-`mv`, removes via `sudo rm -f`. Probes run under `sudo -A` too.
+
+`state: "absent"` reads the path itself and follows no link: a file or a link at the path is removed, a link whose target is missing among them, and never what a link leads to. A directory at the path fails the remove. A file lusid made that the description stops naming is removed the same way: see [A type's undo](#a-types-undo).
 
 What a `sourced` file is where its item leaves a field out:
 

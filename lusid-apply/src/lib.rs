@@ -553,6 +553,51 @@ pub enum ApplyError {
     #[error("{}", format_every_made_dropped(dropped))]
     EveryMadeDropped { dropped: Vec<DroppedMade> },
 
+    /// The apply is held to a change set, and its managed set gives
+    /// removals: `removals`, never empty. A change set holds no removal,
+    /// so nothing approves one. Raised where [`Self::EveryMadeDropped`]
+    /// is, and after it: nothing is probed, forgotten or removed, and the
+    /// set is as it was.
+    #[error("{}", format_removals_not_held(removals))]
+    RemovalsNotHeld { removals: Vec<DroppedMade> },
+
+    /// What is at a thing the run was to remove could not be read: the
+    /// thing of `key`, which lusid made and the plan stopped naming.
+    /// Nothing was removed, and no epoch was probed.
+    #[error(
+        "the run was to remove {key}, which lusid made and the plan stopped naming, and could not read what is there: {error}. Nothing was removed, and nothing of the plan was probed"
+    )]
+    RemovalState {
+        key: AtomKey,
+        #[source]
+        error: ResourceStateError,
+    },
+
+    /// An operation that removes a thing failed: the thing of `key`,
+    /// which lusid made and the plan stopped naming. Its entry stays in
+    /// the run's set, and the removals before it stay done.
+    #[error(
+        "the removal of {key}, which lusid made and the plan stopped naming, failed: {error}. Its entry stays in the set, each removal before it stays done, and nothing of the plan was probed"
+    )]
+    RemovalApply {
+        key: AtomKey,
+        #[source]
+        error: OperationApplyError,
+    },
+
+    /// The run's one step that needs root is a removal, and `sudo` did
+    /// not grant it: `keys` are the things it was to remove under
+    /// `sudo`, as its set records that each item reached its thing.
+    /// Nothing was probed, removed or changed.
+    #[error(
+        "nothing the plan names needs root, and the run was to remove under sudo what its managed set records as made under `sudo: true`: {}. {error}", keys.iter().map(AtomKey::to_string).collect::<Vec<_>>().join(", ")
+    )]
+    RemovalNotGrantedRoot {
+        keys: Vec<AtomKey>,
+        #[source]
+        error: Box<ApplyError>,
+    },
+
     /// The run was stopped at `resource_epoch`: a front end said no to
     /// its ask or wrote a line that is no answer there, or the run was
     /// canceled, by its name or by a signal to its process. `at` is where
@@ -698,6 +743,15 @@ fn format_aborted(
                 by.words(),
             );
         }
+        AbortedAt::Removals => {
+            return format!(
+                "aborted in the removals of what the plan stopped naming, before the first \
+                 resource epoch: {}. Each removal the run said it made stays made, and no other \
+                 was made: the rest stay in the set. Nothing of the plan was probed. Re-run to \
+                 go on from there.",
+                by.words(),
+            );
+        }
         AbortedAt::Probes | AbortedAt::Ask => "No operation of that epoch was run",
         AbortedAt::Operation { .. } => {
             "Each operation of that epoch before it ran to its end and stays applied, and none \
@@ -788,6 +842,11 @@ fn format_needs_approval(
              answer the ask. No operation of that epoch was run; {prior}. Apply again where \
              someone can answer.",
         ),
+        EpochAsk::Removals => "the run was to remove what the plan stopped naming and lusid \
+             made, which needs approval, and nobody was there to answer the ask. Nothing was \
+             removed, and nothing of the plan was probed. Apply again where someone can answer, \
+             or with `--yes`."
+            .to_owned(),
         EpochAsk::Sudo => format!(
             "the run has a step that needs root, sudo asked for a password, and nobody gave it. \
              A run waits {} at that ask for a person to give one at a terminal, from the ask and \
@@ -1220,6 +1279,7 @@ fn error_ending(
         | ApplyError::Signals(_)
         | ApplyError::SudoNotStarted(_)
         | ApplyError::SudoNotGranted { .. }
+        | ApplyError::RemovalNotGrantedRoot { .. }
         | ApplyError::SudoPasswordNotHeld(_)
         | ApplyError::Answers(_)
         | ApplyError::Set(_)
@@ -1240,6 +1300,12 @@ fn error_ending(
             file: plan_id.name(),
             span: None,
         },
+        // The change set's: it holds no removal, so it cannot be applied
+        // to a set that gives one.
+        ApplyError::RemovalsNotHeld { .. } => RunErrorKind::ChangeSet,
+        ApplyError::RemovalState { key, .. } | ApplyError::RemovalApply { key, .. } => {
+            RunErrorKind::Removal { key: key.clone() }
+        }
         ApplyError::KeyConflict(conflict) => RunErrorKind::KeyConflict {
             key: conflict.key.clone(),
             places: conflict
@@ -1309,6 +1375,28 @@ fn format_every_made_dropped(dropped: &[DroppedMade]) -> String {
          a file's `state: \"absent\"` does. To have lusid leave a thing and forget it, a plan \
          names the keys to forget, which no plan can do yet",
         dropped.len(),
+        keys.join("; ")
+    )
+}
+
+/// The message of an apply held to a change set whose managed set gives
+/// `removals`: each key with where the plan last declared it, what the
+/// stop left as it was, and the way through.
+fn format_removals_not_held(removals: &[DroppedMade]) -> String {
+    let keys: Vec<String> = removals
+        .iter()
+        .map(|removal| {
+            let paths: Vec<String> = removal.paths.iter().map(PlanPath::to_string).collect();
+            format!("{} ({})", removal.key, paths.join(", "))
+        })
+        .collect();
+    format!(
+        "the plan stopped naming {} thing(s) lusid made, which an apply removes: {}. This apply \
+         is held to a change set, and a change set holds no removal yet, so nothing approves \
+         one: nothing was probed, nothing is forgotten or removed, and the set is as it was. \
+         The way through is an apply that asks about the removal: `lusid apply --yes`, which \
+         approves it unasked, or `lusid apply --step` on a terminal, which asks before it",
+        removals.len(),
         keys.join("; ")
     )
 }
@@ -1668,45 +1756,19 @@ async fn run(
     }
     // What an aborted run's message says comes after it.
     let again = Again::of(previews, offline);
-    // Before the run's first effect, so before any probe, any change and
-    // any ask about a change: a run that may start `sudo` authenticates
-    // to it once, and a password it is given joins the redactor for the
-    // rest of the run.
-    let for_the_set_alone = as_root && !run.has_privileged_step();
-    // The password the run holds for its later `sudo`s, where it was
-    // asked for one, from here to the end of its effects.
-    let mut held = None;
-    if run.has_privileged_step() || as_root {
-        let took = match authenticate(&mut stops, epochs_count, again, redactor).await {
-            // An apply whose set cannot be kept does not go on. Where the
-            // set is all the run wanted root for, the refusal says so, by
-            // the directory: nothing of the plan says why `sudo` was
-            // started.
-            Err(error @ (ApplyError::SudoNotStarted(_) | ApplyError::SudoNotGranted { .. }))
-                if for_the_set_alone =>
-            {
-                return Err(sets.not_kept_as_root(&set, error.to_string()).into());
-            }
-            authenticated => authenticated?,
-        };
-        run.redact_with(redactor.clone());
-        // What `sudo` granted runs out, and a `sudo` that a program of the
-        // run starts itself was granted nothing: the run answers each of
-        // those from the password `sudo` took, and asks nobody again.
-        held = took
-            .map(|password| HeldPassword::hold(password.expose_secret()))
-            .transpose()?;
-    }
-    // The run's set, once every refusal that comes before a probe has
-    // passed, and before the first probe: a run that was refused leaves
-    // the machine, and a root, as it was. Every run reads the set itself,
-    // and a preview makes nothing.
+    // The run's set is read once the plan is read, and before anyone is
+    // asked for a password: what the set holds may refuse the run, and
+    // may give it a step under `sudo`, a removal. A read makes nothing,
+    // so a run that is refused after it leaves the machine, and a root,
+    // as it was. Every run reads the set itself.
     if !refused_as_it_started {
         let found = sets.read(&set)?;
         // The core is handed the set's entries before it asks for its
         // first probe, and says what the plan stopped naming. This read
         // holds no lock: an apply that forgets an entry names it whole,
-        // and its writer forgets only a set that still holds it so.
+        // and its writer forgets only a set that still holds it so. An
+        // apply that removes reads the sets again once it is their
+        // writer.
         let entries = found.as_ref().map(|found| found.entries.clone());
         // The machine's other sets, read here too and as lock-free: a
         // key one of them holds is never this run's to remove, and one
@@ -1720,14 +1782,18 @@ async fn run(
         }
         opening.extend(run.begin(entries, &others));
     }
-    // A run the core ended as one that names nothing its set records as
-    // made was refused on what the set holds, and leaves the set as it
-    // was: to become its writer is to write it. No other ending of
-    // `Run::begin` is read so: a run of no epochs ends there too, and
-    // keeps its set.
-    let refused_by_its_set = opening
-        .iter()
-        .any(|effect| matches!(effect, Effect::End(Ending::EveryMadeDropped { .. })));
+    // A run the core ended on what its set holds was refused, and leaves
+    // the set as it was: to become its writer is to write it. Two
+    // endings of `Run::begin` are read so: a plan that names nothing its
+    // set records as made, and an apply held to a change set whose set
+    // gives a removal. No other is: a run of no epochs ends there too,
+    // and keeps its set.
+    let refused_by_its_set = opening.iter().any(|effect| {
+        matches!(
+            effect,
+            Effect::End(Ending::EveryMadeDropped { .. } | Ending::RemovalsNotHeld { .. })
+        )
+    });
     if refused_by_its_set {
         // `Run::start` dropped what is owed for an item the plan stopped
         // naming, ahead of the set. The run is refused for that plan, so
@@ -1737,10 +1803,54 @@ async fn run(
             |effect: &Effect<_>| matches!(effect, Effect::Emit(AppUpdate::HandlersDropped { .. }));
         opening.retain(|effect| !drops(effect));
     }
+    // A run that was refused keeps no set, and starts no `sudo`.
+    let keeps = keeps && !refused_by_its_set;
+    let as_root = as_root && !refused_by_its_set;
+    // Before the run's first effect, so before any probe, any change and
+    // any ask about a change: a run that may start `sudo` authenticates
+    // to it once, and a password it is given joins the redactor for the
+    // rest of the run. The core has been handed the set by now, so a
+    // removal under `sudo` counts among its privileged steps.
+    let for_the_set_alone = as_root && !run.has_privileged_step();
+    // The password the run holds for its later `sudo`s, where it was
+    // asked for one, from here to the end of its effects.
+    let mut held = None;
+    if !refused_by_its_set && (run.has_privileged_step() || as_root) {
+        let took = match authenticate(&mut stops, epochs_count, again, redactor).await {
+            // An apply whose set cannot be kept does not go on. Where the
+            // set is all the run wanted root for, the refusal says so, by
+            // the directory: nothing of the plan says why `sudo` was
+            // started.
+            Err(error @ (ApplyError::SudoNotStarted(_) | ApplyError::SudoNotGranted { .. }))
+                if for_the_set_alone =>
+            {
+                return Err(sets.not_kept_as_root(&set, error.to_string()).into());
+            }
+            // Nor does the plan say it where a removal is the run's one
+            // step under `sudo`: the refusal names what was to be
+            // removed.
+            Err(error @ (ApplyError::SudoNotStarted(_) | ApplyError::SudoNotGranted { .. }))
+                if !run.privileged_by_removals_alone().is_empty() =>
+            {
+                return Err(ApplyError::RemovalNotGrantedRoot {
+                    keys: run.privileged_by_removals_alone().to_vec(),
+                    error: Box::new(error),
+                });
+            }
+            authenticated => authenticated?,
+        };
+        run.redact_with(redactor.clone());
+        // What `sudo` granted runs out, and a `sudo` that a program of the
+        // run starts itself was granted nothing: the run answers each of
+        // those from the password `sudo` took, and asks nobody again.
+        held = took
+            .map(|password| HeldPassword::hold(password.expose_secret()))
+            .transpose()?;
+    }
     // An apply is the one writer of the machine's sets from here to the
     // end of the run: itself, or the start of itself as root that it
     // holds.
-    let mut keeper = match (keeps && !refused_by_its_set, as_root) {
+    let mut keeper = match (keeps, as_root) {
         (false, _) => None,
         (true, false) => Some(Keeper::Itself(sets.keep(&set, &plan_name)?)),
         (true, true) => Some(Keeper::AsRoot(sets.keep_as_root(&set, &plan_name).await?)),
@@ -1750,6 +1860,8 @@ async fn run(
         ctx: &mut ctx,
         redactor,
         keeper: keeper.as_mut(),
+        sets: &sets,
+        set: &set,
     };
     let ending = drive(run, opening, driven, stops).await;
     // Whatever ended the run, its set takes a writer again before the
@@ -1806,6 +1918,18 @@ async fn run(
             );
             Err(ApplyError::EveryMadeDropped { dropped })
         }
+        Ending::RemovalsNotHeld { removals } => {
+            info!(
+                keys = removals.len(),
+                "stopped: the set gives removals, and the change set holds none"
+            );
+            Err(ApplyError::RemovalsNotHeld { removals })
+        }
+        Ending::RemovalProbeFailed { key, error } => Err(ApplyError::RemovalState { key, error }),
+        Ending::RemovalFailed { key, failure } => Err(match failure {
+            OperationFailure::Operation(error) => ApplyError::RemovalApply { key, error },
+            OperationFailure::Output(error) => error,
+        }),
         Ending::NotAsApproved {
             resource_epoch,
             differences,
@@ -2409,6 +2533,12 @@ fn ended_with_no_password(asked: Option<&Asked>, total: usize, again: Again) -> 
 ///   the core ends as a run that needs approval.
 /// - An operation is run to its end, its output streamed as it comes,
 ///   after its start event is written.
+/// - A run's removals are probed together as an epoch's atoms are, with
+///   no start event, once the sets were read again: the run's own set
+///   held to the entries it is to remove the things of, and the other
+///   sets as they are now that the run is their one writer
+///   ([`Sets::read_again`]). A set that no longer holds one of those
+///   entries as read ends the run at once, as [`ApplyError::Set`].
 /// - An epoch's entries are recorded in the run's set through its keeper,
 ///   and are on disk before the next effect is done. A set that cannot be
 ///   written ends the run at once, as [`ApplyError::Set`]: no operation
@@ -2436,6 +2566,8 @@ async fn drive(
         ctx,
         redactor,
         mut keeper,
+        sets,
+        set,
     } = driven;
     let mut effects: VecDeque<Effect<OperationFailure>> = opening.into();
     loop {
@@ -2461,6 +2593,35 @@ async fn drive(
                 for input in probe_together(probes, ctx).await? {
                     effects.extend(run.step(input));
                 }
+            }
+
+            Effect::ProbeRemovals { probes } => {
+                if let Some(by) = stops.asked().await {
+                    effects.extend(run.step(Input::Canceled { by }));
+                    continue;
+                }
+                debug!(
+                    removals = probes.len(),
+                    "reading what is at each thing to remove"
+                );
+                for input in probe_together(probes, ctx).await? {
+                    effects.extend(run.step(input));
+                }
+            }
+
+            Effect::Reread { entries } => {
+                // A removal deletes on this reading, which is made under
+                // the lock or not at all.
+                assert!(
+                    keeper.is_some(),
+                    "the core removes for an apply alone, which is its sets' writer by now",
+                );
+                debug!(
+                    entries = entries.len(),
+                    "reading the sets again, as their writer"
+                );
+                let others = sets.read_again(set, &entries)?;
+                effects.extend(run.step(Input::Reread { others }));
             }
 
             Effect::AskApproval {
@@ -2561,6 +2722,10 @@ struct Driven<'a> {
     redactor: &'a Redactor,
     /// The run's set as its writer holds it, and `None` for a preview.
     keeper: Option<&'a mut Keeper>,
+    /// The machine's sets, and the name of the run's own, for the read
+    /// an apply makes of them once it is their writer.
+    sets: &'a Sets,
+    set: &'a SetName,
 }
 
 /// Make the probes of one epoch together, and return what to feed the
@@ -2602,7 +2767,9 @@ async fn probe_together<F>(probes: Vec<Probe>, ctx: &Context) -> Result<Vec<Inpu
                 may_be_unknown,
                 started,
             } = probe;
-            emit(started).await.map_err(NoAnswer::Unsent)?;
+            if let Some(started) = started {
+                emit(started).await.map_err(NoAnswer::Unsent)?;
+            }
             match resource.state(&mut ctx).await {
                 Ok(state) => Ok((atom, Ok(state))),
                 Err(error) if may_be_unknown && error.cannot_probe_yet() => {

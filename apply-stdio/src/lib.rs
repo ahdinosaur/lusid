@@ -36,6 +36,12 @@
 //!    A run of a part of the plan then says which atoms it covers,
 //!    [`AppUpdate::RunCovers`], before its first probe. It sends no event
 //!    more for an atom it leaves out.
+//!    An apply with no change set whose managed set gives removals makes
+//!    them here, ahead of the first epoch: one ask,
+//!    [`AppUpdate::EpochReady`] with [`EpochAsk::Removals`], then for
+//!    each removal its operations, of the phase [`Phase::Removal`], and
+//!    [`AppUpdate::Removal`], which says what came of it. A removed key
+//!    is of no atom of the tree.
 //! 3. Per resource epoch (in causality order):
 //!    - state probe events for atoms in this epoch,
 //!    - change events,
@@ -141,7 +147,7 @@ pub use unapproved::{Difference, Unapproved};
 ///
 /// The version says what a record holds of a secret file's content too:
 /// from 35 on, its length and nothing worked out from its bytes.
-pub const STREAM_VERSION: u32 = 47;
+pub const STREAM_VERSION: u32 = 48;
 
 /// One line of the stream: an event, its place in the run's stream, and
 /// when it was written.
@@ -435,6 +441,19 @@ pub enum AppUpdate {
     /// this, and a preview has written nothing.
     SetHoldsUnnamed(Unnamed),
 
+    /// What came of the removal of one thing lusid made that the plan
+    /// stopped naming. Sent by an apply alone, once for each key the
+    /// [`AppUpdate::SetHoldsUnnamed`] before it lists as `removing`,
+    /// before the run's first probe of the plan, and once the run's set
+    /// holds the key no longer. The key is of no atom of the tree.
+    ///
+    /// A removal that deletes is asked about first: an
+    /// [`AppUpdate::EpochReady`] whose `ask` is [`EpochAsk::Removals`].
+    /// Its operations are sent as an operation epoch of the phase
+    /// [`Phase::Removal`]. A run that stops before a removal sends
+    /// nothing for it, and its key stays in the set.
+    Removal(Removal),
+
     /// The plan items a run carried in whose `on_change` handlers it
     /// drops, each with why: the plan, read whole, gives the item's path
     /// no handlers to fire. Sent once the plan is read, before the run's
@@ -708,7 +727,8 @@ impl RunEnding {
                 | RunErrorKind::Secrets
                 | RunErrorKind::HostPath { .. }
                 | RunErrorKind::Probe { .. }
-                | RunErrorKind::Operation { .. } => 1,
+                | RunErrorKind::Operation { .. }
+                | RunErrorKind::Removal { .. } => 1,
 
                 RunErrorKind::Selection { .. }
                 | RunErrorKind::Environment
@@ -796,10 +816,21 @@ pub enum RunErrorKind {
     /// got a [`AppUpdate::ResourceApplyFailed`] first.
     Operation { atoms: Vec<AtomKey> },
 
+    /// The removal of a thing lusid made failed: the read of what is at
+    /// the thing, or an operation that removes it. `key` is the thing's,
+    /// which is of no atom of the tree. The thing's entry stays in the
+    /// run's set, and removals that ended before it stay done. No epoch
+    /// was probed.
+    Removal { key: AtomKey },
+
     /// The change set the run was to apply cannot be applied: its file
     /// cannot be read, it does not read as a change set whose digest is
     /// its content's, or it is of another plan than the run's. Nothing was
     /// probed. The message says which.
+    ///
+    /// An apply held to a change set whose managed set gives a removal
+    /// ends so too, until a change set holds a removal: nothing was
+    /// probed or removed, and the set is as it was.
     ChangeSet,
 
     /// What the run found at `resource_epoch`, zero-based, is not what its
@@ -1133,6 +1164,14 @@ pub enum AbortedAt {
     /// changed. The ending's `resource_epoch` is then 0, the epoch the run
     /// had not begun.
     SudoAsk,
+
+    /// In the run's removals, which come before its first epoch: at
+    /// their probes, at their ask or before an operation of one. The
+    /// ending's `resource_epoch` is then 0, the epoch the run had not
+    /// begun. Each removal an [`AppUpdate::Removal`] before the final
+    /// event says was made stays made, and no other was: the rest stay
+    /// in the set. Nothing of the plan was probed.
+    Removals,
 }
 
 /// What stopped a run that ended as [`RunEnding::Aborted`].
@@ -1185,6 +1224,10 @@ impl AbortedAt {
                 index: (epoch, nth),
             } => format!("before its operation {epoch}.{nth}"),
             AbortedAt::SudoAsk => "before its probes, at the ask for the sudo password".to_owned(),
+            AbortedAt::Removals => {
+                "before its probes, in the removals of what the description stopped naming"
+                    .to_owned()
+            }
         }
     }
 }
@@ -1282,8 +1325,9 @@ pub struct Unnamed {
     /// apply would forget.
     pub forgotten: Vec<UnnamedKey>,
 
-    /// The things lusid made, in the set's order. Each stays in the set
-    /// and on the machine, and waits on its type's undo.
+    /// The things lusid made whose type has no undo, in the set's order.
+    /// Each stays in the set and on the machine, and waits on its type's
+    /// undo.
     pub waiting: Vec<UnnamedKey>,
 
     /// The things another set of the machine still holds, in the set's
@@ -1292,6 +1336,77 @@ pub struct Unnamed {
     /// the thing is never removed: it is the other description's still.
     /// A preview lists what an apply would drop.
     pub held_by_others: Vec<HeldByOthers>,
+
+    /// The things lusid made that an apply removes, in the order it
+    /// removes them: each is of a type that has an undo, and no other
+    /// set of the machine holds it. An apply asks before it removes any
+    /// ([`EpochAsk::Removals`]), and says what came of each
+    /// ([`AppUpdate::Removal`]). A preview lists what such an apply would
+    /// remove, and its change set holds none of it.
+    pub removing: Vec<UnnamedKey>,
+}
+
+/// What came of the removal of one thing lusid made: what
+/// [`AppUpdate::Removal`] holds. By the time it is sent the run's set
+/// holds the key no longer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Removal {
+    /// What the thing is on the machine.
+    pub key: AtomKey,
+
+    /// The path of each plan item that declared it, as the apply that
+    /// last applied it read the plan.
+    pub paths: Vec<PlanPath>,
+
+    /// What the removal did.
+    pub came: RemovalCame,
+}
+
+/// What a removal did to its thing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RemovalCame {
+    /// The thing was removed, behind an ask that showed its removal.
+    Removed {},
+
+    /// Nothing was there to remove: the set named a thing that was never
+    /// made, or that something else took away since. Nothing was done
+    /// and nobody was asked.
+    NothingThere {},
+
+    /// Another set of the machine came to hold the key between the run's
+    /// first read of the sets and its taking of their lock: `sets`, by
+    /// name. The thing is that description's, and was left.
+    HeldByOthers { sets: Vec<String> },
+}
+
+impl Removal {
+    /// What a reader shows a person of it, in one line.
+    pub fn words(&self) -> String {
+        let paths: Vec<String> = self.paths.iter().map(PlanPath::to_string).collect();
+        let thing = format!("{} ({})", self.key, paths.join(", "));
+        match &self.came {
+            RemovalCame::Removed {} => {
+                format!("removed {thing}, which lusid made and the description stopped naming")
+            }
+            RemovalCame::NothingThere {} => format!(
+                "nothing was there to remove at {thing}, which the set recorded as made by \
+                 lusid: the set holds it no longer"
+            ),
+            RemovalCame::HeldByOthers { sets } => format!(
+                "left {thing}, which {} came to hold before this run took the sets' lock: \
+                 dropped from this run's set, and not removed",
+                held_by(sets)
+            ),
+        }
+    }
+}
+
+/// The sets that hold a key, as a line names them: `the set infra`.
+fn held_by(sets: &[String]) -> String {
+    match sets {
+        [set] => format!("the set {set}"),
+        sets => format!("the sets {}", sets.join(", ")),
+    }
 }
 
 /// One key a managed set holds that the plan stopped naming, and that
@@ -1325,14 +1440,16 @@ pub struct UnnamedKey {
 
 impl Unnamed {
     /// What a reader shows a person of it: one line where the machine
-    /// has no set, and else one for what is forgotten and one for what
-    /// waits, each where it holds a key.
+    /// has no set, and else one for each lot that holds a key: what is
+    /// forgotten, what waits, what another set holds and what an apply
+    /// removes.
     pub fn words(&self) -> Vec<String> {
         let Self {
             no_set,
             forgotten,
             waiting,
             held_by_others,
+            removing,
         } = self;
         let listed = |keys: &[UnnamedKey]| {
             let keys: Vec<String> = keys.iter().map(UnnamedKey::words).collect();
@@ -1371,6 +1488,14 @@ impl Unnamed {
                 keys.join("; ")
             ));
         }
+        if !removing.is_empty() {
+            words.push(format!(
+                "the description stopped naming {} thing(s) lusid made, which an apply \
+                 removes once its ask is answered with a yes, in this order: {}",
+                removing.len(),
+                listed(removing)
+            ));
+        }
         words
     }
 }
@@ -1389,10 +1514,7 @@ impl HeldByOthers {
     /// holds it: `file:/etc/motd (web/motd), held by the set wormfarm-nas`.
     fn words(&self) -> String {
         let paths: Vec<String> = self.paths.iter().map(PlanPath::to_string).collect();
-        let sets = match self.sets.as_slice() {
-            [set] => format!("the set {set}"),
-            sets => format!("the sets {}", sets.join(", ")),
-        };
+        let sets = held_by(&self.sets);
         format!("{} ({}), held by {sets}", self.key, paths.join(", "))
     }
 }
@@ -1493,6 +1615,16 @@ pub enum EpochAsk {
     /// password, whose `resource_epoch` is then 0, the epoch the run had
     /// not begun, and whose `differences` is empty.
     Sudo,
+
+    /// The removals', in an apply with no change set, and no epoch's:
+    /// the things lusid made that the plan stopped naming, which a yes
+    /// has removed before the first epoch is probed. Its
+    /// [`AppUpdate::EpochReady`] has `resource_epoch` 0, the epoch the
+    /// run has not begun. Its summary's `change_labels` name each thing
+    /// by its key, which is of no atom of the tree, `atoms_total` counts
+    /// the removals the run read and `atoms_changed` those that delete
+    /// something, and it holds no handler: a removal fires none.
+    Removals,
 }
 
 impl EpochAsk {
@@ -1505,6 +1637,11 @@ impl EpochAsk {
         match self {
             EpochAsk::Unknown => Unapproved::named(differences),
             EpochAsk::Epoch => "nobody was there to answer the epoch's ask".to_owned(),
+            EpochAsk::Removals => {
+                "nobody was there to answer the ask about what the run would remove: nothing \
+                 was removed"
+                    .to_owned()
+            }
             EpochAsk::Sudo => format!(
                 "sudo asked for a password, and nobody gave it: a run waits {} at that ask for a \
                  person to attach",
@@ -1525,8 +1662,8 @@ pub struct Covered {
     pub pulled_in: bool,
 }
 
-/// Which phase of a resource epoch an [`AppUpdate::OperationsApplyEpochAdded`]
-/// belongs to. `Change` is the change ops produced by the epoch's atoms;
+/// Which phase an [`AppUpdate::OperationsApplyEpochAdded`] belongs to, of
+/// a resource epoch or ahead of the first. `Change` is the change ops produced by the epoch's atoms;
 /// `OnChange` is the `on_change` handlers fired after `Change` completes for
 /// any handler-bearing plan-item branch whose latest atom landed in this
 /// epoch.
@@ -1534,6 +1671,10 @@ pub struct Covered {
 pub enum Phase {
     Change,
     OnChange,
+    /// The operations of one removal, of a thing lusid made that the
+    /// plan stopped naming. They run before the first epoch is probed,
+    /// and their `resource_epoch` is 0, the epoch the run has not begun.
+    Removal,
 }
 
 /// Which of an operation's two outputs an event is about.
@@ -2007,6 +2148,10 @@ pub struct AppView {
     /// `Some` once [`AppUpdate::SetHoldsUnnamed`] is folded. Its keys are
     /// of no atom of the tree, and are kept here, beside it.
     pub set_holds_unnamed: Option<Unnamed>,
+    /// What came of each removal the run made or passed over, in the
+    /// order they ended: an entry for each [`AppUpdate::Removal`] folded.
+    /// Their keys are of no atom of the tree either.
+    pub removals: Vec<Removal>,
     /// How the run ended, with the error of a failed run: `Some` once
     /// [`AppUpdate::RunEnded`] is folded. The view cannot see its stream
     /// end, so `None` is a run still going or one that ended with no final
@@ -2390,6 +2535,9 @@ impl AppView {
             // Its keys are of things the plan stopped naming, so none is
             // looked up in the tree.
             SetHoldsUnnamed(unnamed) => self.set_holds_unnamed = Some(unnamed),
+
+            // As what the set holds unnamed: a removed key is in no tree.
+            Removal(removal) => self.removals.push(removal),
 
             // The first word counts: the worker writes one.
             RunToldToStop { by } => {
@@ -3841,8 +3989,9 @@ mod tests {
                 paths: vec!["web/tools".parse().unwrap()],
             }],
             held_by_others: Vec::new(),
+            removing: Vec::new(),
         };
-        let line = r#"{"SetHoldsUnnamed":{"no_set":false,"forgotten":[{"key":"file:/etc/motd","paths":["web/motd","base/motd"]}],"waiting":[{"key":"apt:curl","paths":["web/tools"]}],"held_by_others":[]}}"#;
+        let line = r#"{"SetHoldsUnnamed":{"no_set":false,"forgotten":[{"key":"file:/etc/motd","paths":["web/motd","base/motd"]}],"waiting":[{"key":"apt:curl","paths":["web/tools"]}],"held_by_others":[],"removing":[]}}"#;
         let event = AppUpdate::SetHoldsUnnamed(unnamed.clone());
         assert_eq!(serde_json::to_string(&event).unwrap(), line);
         let read: AppUpdate = serde_json::from_str(line).unwrap();
@@ -3876,6 +4025,103 @@ mod tests {
         assert_eq!(Unnamed::default().words(), Vec::<String>::new());
     }
 
+    /// The fold keeps what an apply removes, and what came of each
+    /// removal, beside the tree: a removed key is in no tree, and the
+    /// fold refuses none. Each event reads back from its line on the
+    /// wire, the removals' ask and their operations' phase among them,
+    /// and the stream's version rose with them.
+    #[test]
+    fn a_view_fed_a_removal_holds_what_an_apply_removes_and_what_came_of_each_beside_the_tree_and_the_stream_s_version_rose()
+     {
+        const { assert!(STREAM_VERSION >= 48) };
+        let motd = UnnamedKey {
+            key: key("/etc/motd"),
+            paths: vec!["web/motd".parse().unwrap()],
+        };
+        let unnamed = Unnamed {
+            removing: vec![motd.clone()],
+            ..Unnamed::default()
+        };
+        let line = r#"{"SetHoldsUnnamed":{"no_set":false,"forgotten":[],"waiting":[],"held_by_others":[],"removing":[{"key":"file:/etc/motd","paths":["web/motd"]}]}}"#;
+        assert_eq!(
+            serde_json::to_string(&AppUpdate::SetHoldsUnnamed(unnamed.clone())).unwrap(),
+            line
+        );
+        assert_eq!(
+            unnamed.words(),
+            [
+                "the description stopped naming 1 thing(s) lusid made, which an apply removes \
+              once its ask is answered with a yes, in this order: file:/etc/motd (web/motd)"
+            ]
+        );
+
+        let came = |came: RemovalCame| Removal {
+            key: motd.key.clone(),
+            paths: motd.paths.clone(),
+            came,
+        };
+        let removed = came(RemovalCame::Removed {});
+        let nothing = came(RemovalCame::NothingThere {});
+        let theirs = came(RemovalCame::HeldByOthers {
+            sets: vec!["infra".to_owned()],
+        });
+        let removed_line =
+            r#"{"Removal":{"key":"file:/etc/motd","paths":["web/motd"],"came":{"Removed":{}}}}"#;
+        assert_eq!(
+            serde_json::to_string(&AppUpdate::Removal(removed.clone())).unwrap(),
+            removed_line
+        );
+        let theirs_line = r#"{"Removal":{"key":"file:/etc/motd","paths":["web/motd"],"came":{"HeldByOthers":{"sets":["infra"]}}}}"#;
+        assert_eq!(
+            serde_json::to_string(&AppUpdate::Removal(theirs.clone())).unwrap(),
+            theirs_line
+        );
+
+        // No tree was folded, and no key is looked up in one.
+        let v = AppView::default()
+            .update(serde_json::from_str(line).unwrap())
+            .unwrap()
+            .update(AppUpdate::OperationsApplyEpochAdded {
+                epoch_index: 0,
+                resource_epoch: 0,
+                phase: Phase::Removal,
+                operations: Vec::new(),
+            })
+            .unwrap()
+            .update(serde_json::from_str(removed_line).unwrap())
+            .unwrap()
+            .update(AppUpdate::Removal(nothing.clone()))
+            .unwrap()
+            .update(serde_json::from_str(theirs_line).unwrap())
+            .unwrap();
+        assert_eq!(v.set_holds_unnamed, Some(unnamed));
+        assert_eq!(
+            v.removals,
+            [removed.clone(), nothing.clone(), theirs.clone()]
+        );
+        assert_eq!(v.operation_epoch_meta[0].phase, Phase::Removal);
+        assert_eq!(
+            [removed.words(), nothing.words(), theirs.words()],
+            [
+                "removed file:/etc/motd (web/motd), which lusid made and the description \
+                 stopped naming",
+                "nothing was there to remove at file:/etc/motd (web/motd), which the set \
+                 recorded as made by lusid: the set holds it no longer",
+                "left file:/etc/motd (web/motd), which the set infra came to hold before this \
+                 run took the sets' lock: dropped from this run's set, and not removed",
+            ]
+        );
+        assert_eq!(
+            serde_json::to_string(&(EpochAsk::Removals, Phase::Removal)).unwrap(),
+            r#"["Removals","Removal"]"#
+        );
+        assert_eq!(
+            EpochAsk::Removals.unanswered(&[]),
+            "nobody was there to answer the ask about what the run would remove: nothing was \
+             removed"
+        );
+    }
+
     /// The fold keeps a key another set of the machine holds beside the
     /// tree, with that set's name, as the event's line on the wire gives
     /// it, and the words a reader shows name each set. The stream's
@@ -3895,7 +4141,7 @@ mod tests {
             ],
             ..Unnamed::default()
         };
-        let line = r#"{"SetHoldsUnnamed":{"no_set":false,"forgotten":[],"waiting":[],"held_by_others":[{"key":"file:/etc/motd","paths":["web/motd"],"sets":["wormfarm-nas"]},{"key":"file:/etc/issue","paths":["web/motd"],"sets":["infra","wormfarm-nas"]}]}}"#;
+        let line = r#"{"SetHoldsUnnamed":{"no_set":false,"forgotten":[],"waiting":[],"held_by_others":[{"key":"file:/etc/motd","paths":["web/motd"],"sets":["wormfarm-nas"]},{"key":"file:/etc/issue","paths":["web/motd"],"sets":["infra","wormfarm-nas"]}],"removing":[]}}"#;
         let event = AppUpdate::SetHoldsUnnamed(unnamed.clone());
         assert_eq!(serde_json::to_string(&event).unwrap(), line);
         let read: AppUpdate = serde_json::from_str(line).unwrap();

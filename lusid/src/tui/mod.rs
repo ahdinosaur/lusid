@@ -122,6 +122,7 @@ pub(crate) fn kind_word(kind: &RunErrorKind) -> &'static str {
         RunErrorKind::HostPath { .. } => "host-path",
         RunErrorKind::Probe { .. } => "probe",
         RunErrorKind::Operation { .. } => "operation",
+        RunErrorKind::Removal { .. } => "removal",
         RunErrorKind::ChangeSet => "change-set",
         RunErrorKind::NotAsApproved { .. } => "not-as-approved",
         RunErrorKind::Selection { .. } => "selection",
@@ -308,6 +309,11 @@ impl Screen {
     }
 }
 
+/// What the footer of a preview says where `lusid apply` showed it first
+/// and it lists a thing an apply removes: nothing is asked, and why.
+const REMOVAL_NOT_HELD: &str = "An apply would remove what the set pane lists, and no change set holds a removal yet: \
+     leave with q, then run apply --step, or apply --yes";
+
 /// What a refusal calls the change set of [`preview_then_apply`]: no file
 /// holds it, so the worker is told what the operator knows it as. The
 /// worker's message reads `the change set at <this> cannot be applied`.
@@ -327,6 +333,11 @@ pub(crate) const SHOWN_CHANGE_SET: &str = "the preview shown before this apply";
 ///
 /// - A preview that finds nothing to change asks nothing, and ends the
 ///   command with no apply of it and no error.
+/// - A preview whose set gives a removal asks nothing either, and ends
+///   the command by name, with no apply ([`AppError::RemovalNotHeld`]): a
+///   change set holds no removal yet, so the apply held to this one
+///   would stop before it did anything, and a fresh preview would mend
+///   nothing. Its screen says so in the footer.
 /// - A no, or a screen the operator leaves before a yes, ends it as
 ///   [`AppError::NotApproved`]. But where `run` says the screen was left
 ///   with its run in flight, as the local way does of a preview that still
@@ -380,6 +391,7 @@ where
             Previewed::Approved(change_set) => change_set,
             Previewed::NothingToChange => return Ok(()),
             Previewed::NotApproved => return Err(AppError::NotApproved),
+            Previewed::Removes(keys) => return Err(AppError::RemovalNotHeld { keys }),
         };
         let approval = Approval::ChangeSet {
             change_set: change_set.clone(),
@@ -1350,7 +1362,19 @@ impl TuiApp {
         let exited = self.child_exited && !self.child_failed;
         let asks = exited && self.answer.is_none();
         let change_set = self.previewed_change_set();
-        change_set.filter(|change_set| asks && !nothing_to_change(change_set))
+        let removes = self.previewed_removals().is_some();
+        change_set.filter(|change_set| asks && !removes && !nothing_to_change(change_set))
+    }
+
+    /// The things an apply would remove, as the preview `lusid apply`
+    /// shows first listed them, once that preview has ended as succeeded
+    /// and where it lists one. The screen then asks nothing and no apply
+    /// follows: the apply would be held to the preview's change set,
+    /// which holds no removal.
+    fn previewed_removals(&self) -> Option<&[lusid_apply_stdio::UnnamedKey]> {
+        self.previewed_change_set()?;
+        let unnamed = self.app_view.set_holds_unnamed.as_ref()?;
+        (!unnamed.removing.is_empty()).then_some(unnamed.removing.as_slice())
     }
 
     /// Whether this screen offers a fresh preview, while it does: it is of
@@ -1382,6 +1406,10 @@ impl TuiApp {
             self.answer.is_none() || !self.nothing_to_apply(),
             "an answer was taken to a preview that asked nothing"
         );
+        if let Some(removing) = self.previewed_removals() {
+            let keys = removing.iter().map(|removing| removing.key.clone());
+            return Previewed::Removes(keys.collect());
+        }
         if self.nothing_to_apply() {
             return Previewed::NothingToChange;
         }
@@ -1646,6 +1674,16 @@ impl TuiApp {
                     self.pending_epoch = None;
                 }
             }
+            // A removal that was asked about has ended, so its ask was
+            // answered: one whose change took no operation sends no
+            // epoch of them.
+            AppUpdate::Removal(_) => {
+                let of_removals =
+                    |(_, _, summary): &(_, _, EpochSummary)| summary.ask == EpochAsk::Removals;
+                if self.pending_epoch.as_ref().is_some_and(of_removals) {
+                    self.pending_epoch = None;
+                }
+            }
             AppUpdate::RunEnded(ending) => {
                 if let RunEnding::Failed {
                     error:
@@ -1744,6 +1782,7 @@ impl TuiApp {
             | AppUpdate::HandlersDropped { .. }
             | AppUpdate::SetNamesAnotherPlan(_)
             | AppUpdate::SetHoldsUnnamed(_)
+            | AppUpdate::Removal(_)
             | AppUpdate::EpochReady { .. }
             | AppUpdate::SudoAsks { .. }
             | AppUpdate::RunToldToStop { .. }
@@ -2573,7 +2612,8 @@ fn draw_ui(frame: &mut ratatui::Frame, app: &mut TuiApp, outcome: Option<&Result
     // Above both, from the run's word of it to its end and after: the
     // plan file its set names, where that is another than its own.
     // The same pane holds what the set holds that the plan stopped
-    // naming, a line for each lot, under that.
+    // naming, a line for each lot, under that, and then a line for what
+    // came of each removal.
     let another = view.set_names_another_plan.as_ref();
     let unnamed = view.set_holds_unnamed.as_ref();
     let of_the_set: Vec<Line<'static>> = another
@@ -2584,6 +2624,8 @@ fn draw_ui(frame: &mut ratatui::Frame, app: &mut TuiApp, outcome: Option<&Result
                 .into_iter()
                 .flat_map(lusid_apply_stdio::Unnamed::words),
         )
+        // What came of each removal, under what the run was to remove.
+        .chain(view.removals.iter().map(lusid_apply_stdio::Removal::words))
         .map(Line::from)
         .collect();
     let of_the_set = (!of_the_set.is_empty()).then(|| (SET_PANE, Text::from(of_the_set), quarter));
@@ -2791,7 +2833,10 @@ fn differing_rows(view: &AppView, approved: &ChangeSet, differs: ChangeSetDiff) 
 }
 
 /// Why an apply held to a change set stopped short of it, as its final
-/// event says: the three endings a fresh preview mends.
+/// event says: the three endings a fresh preview mends. A change set
+/// refused for a removal it cannot hold is among them only so far: the
+/// fresh preview lists the removal, and the command then ends by name
+/// ([`AppError::RemovalNotHeld`]).
 #[derive(Debug, Clone, Copy)]
 enum Stop<'a> {
     /// The worker refused the change set before any probe, for the reason
@@ -2840,10 +2885,11 @@ impl<'a> Stop<'a> {
                 differences,
             }),
             // An epoch's own ask that nobody answered is of an apply held
-            // to no change set, which no fresh preview mends, and neither
-            // does one mend a password nobody gave.
+            // to no change set, which no fresh preview mends, and so is
+            // the removals'. Neither does one mend a password nobody
+            // gave.
             RunEnding::NeedsApproval {
-                ask: EpochAsk::Epoch | EpochAsk::Sudo,
+                ask: EpochAsk::Epoch | EpochAsk::Sudo | EpochAsk::Removals,
                 ..
             }
             | RunEnding::Succeeded { .. }
@@ -2989,6 +3035,7 @@ fn ask_title(summary: &EpochSummary) -> &'static str {
         // No summary holds the password's ask: it is no epoch's.
         EpochAsk::Epoch | EpochAsk::Sudo => "apply this epoch?",
         EpochAsk::Unknown => "a change the preview could not know",
+        EpochAsk::Removals => "remove what the description stopped naming?",
     }
 }
 
@@ -3011,6 +3058,10 @@ fn ask_text(
         EpochAsk::Epoch | EpochAsk::Sudo => {
             format!("epoch {} of {total}: a yes applies", epoch + 1)
         }
+        // Of no epoch: the removals are made before the first.
+        EpochAsk::Removals => "before the first epoch: lusid made each of these, and the \
+                               description stopped naming it. A yes removes"
+            .to_owned(),
         EpochAsk::Unknown => format!(
             "held to an approved change set: the rest of epoch {} of {total} is as approved, \
              and a yes applies what the preview could not know",
@@ -3069,6 +3120,10 @@ enum Previewed {
 
     /// The preview found nothing to change, so the screen asked nothing.
     NothingToChange,
+
+    /// The preview listed these things as ones an apply removes, so the
+    /// screen asked nothing: no change set holds a removal.
+    Removes(Vec<AtomKey>),
 
     /// The operator said no, or left the screen before a yes: while the
     /// preview ran, at the ask, or after a preview that did not succeed.
@@ -3308,6 +3363,25 @@ fn status_summary(app: &TuiApp, outcome: Option<&Result<(), TuiError>>) -> (Stri
                 Style::default().fg(Color::Yellow),
             );
         }
+        // Neither are the removals: they come before the first too.
+        Some(RunEnding::Aborted {
+            at: AbortedAt::Removals,
+            ..
+        }) => {
+            return (
+                "aborted in its removals, before the first epoch".to_owned(),
+                Style::default().fg(Color::Yellow),
+            );
+        }
+        Some(RunEnding::NeedsApproval {
+            ask: EpochAsk::Removals,
+            ..
+        }) => {
+            return (
+                "needs approval of its removals, and nothing was removed".to_owned(),
+                Style::default().fg(Color::Yellow),
+            );
+        }
         Some(RunEnding::Aborted { resource_epoch, .. }) => {
             return (
                 format!("aborted at epoch {}", resource_epoch + 1),
@@ -3413,6 +3487,7 @@ fn status_summary(app: &TuiApp, outcome: Option<&Result<(), TuiError>>) -> (Stri
         let status = match summary.ask {
             EpochAsk::Epoch | EpochAsk::Sudo => "awaiting confirm",
             EpochAsk::Unknown => "awaiting confirm of a change the preview could not know",
+            EpochAsk::Removals => "awaiting confirm of the removals",
         };
         (status.to_string(), Style::default().fg(Color::Yellow))
     } else if !view.operations_epochs.is_empty() {
@@ -3507,6 +3582,12 @@ fn draw_footer(frame: &mut ratatui::Frame, area: Rect, app: &TuiApp) {
     } else if app.asks_to_cancel() {
         // The pane above the page says what a cancel leaves behind.
         ask_line("Tell this run to stop?", "stop it", "let it run")
+    } else if app.previewed_removals().is_some() {
+        // The `set` pane, above the page, names what would be removed.
+        Line::from(Span::styled(
+            REMOVAL_NOT_HELD,
+            Style::default().fg(Color::Yellow),
+        ))
     } else if app.asked().is_some() {
         // The change set's pane, above the page, holds what the yes
         // approves: the digest and the counts.
@@ -4553,6 +4634,12 @@ fn build_epochs_rows(
             .get(&(epoch, Phase::OnChange))
             .cloned()
             .unwrap_or_default();
+        // The run's removals, which are made before the first epoch and
+        // stand under it, above its atoms.
+        let removal_op_epochs = ops_by_epoch_phase
+            .get(&(epoch, Phase::Removal))
+            .cloned()
+            .unwrap_or_default();
 
         // Header.
         rows.push(EpochsRow {
@@ -4573,17 +4660,37 @@ fn build_epochs_rows(
         if let Some((pending_epoch, _, summary)) = pending_epoch
             && *pending_epoch == epoch
         {
-            rows.push(EpochsRow {
-                cursor: EpochsCursor::PendingPreview { epoch },
-                depth: 1,
-                badge: None,
-                label: format!(
+            let label = match summary.ask {
+                EpochAsk::Removals => format!("Pending: {} removal(s)", summary.atoms_changed),
+                EpochAsk::Epoch | EpochAsk::Unknown | EpochAsk::Sudo => format!(
                     "Pending: {} atom changes, {} handlers",
                     summary.atoms_changed,
                     summary.handlers.len(),
                 ),
+            };
+            rows.push(EpochsRow {
+                cursor: EpochsCursor::PendingPreview { epoch },
+                depth: 1,
+                badge: None,
+                label,
                 annotation: None,
             });
+        }
+
+        if !removal_op_epochs.is_empty() {
+            rows.push(EpochsRow {
+                cursor: EpochsCursor::PhaseHeader {
+                    epoch,
+                    phase: Phase::Removal,
+                },
+                depth: 1,
+                badge: None,
+                label: format!("Removals · {} op event(s)", removal_op_epochs.len()),
+                annotation: None,
+            });
+            for &epoch_index in &removal_op_epochs {
+                push_op_rows(&mut rows, view, epoch_index);
+            }
         }
 
         // Atoms. The view holds an epoch for an atom of its tree alone, so
@@ -4981,6 +5088,10 @@ fn detail_for_phase_header(view: &AppView, epoch: usize, phase: Phase) -> Text<'
         Phase::OnChange => {
             "Change Event Operations: on_change handlers fired by this epoch's branches"
         }
+        Phase::Removal => {
+            "Removals: what lusid made and the description stopped naming, removed before \
+             this epoch"
+        }
     };
     lines.push(section_header(label));
 
@@ -5002,6 +5113,7 @@ fn detail_for_phase_header(view: &AppView, epoch: usize, phase: Phase) -> Text<'
         let note = match phase {
             Phase::Change => "no op events yet (epoch may not have run, or had no changes)",
             Phase::OnChange => "no on_change handlers fired",
+            Phase::Removal => "nothing was removed",
         };
         lines.push(status_line(note));
     } else {
@@ -5054,6 +5166,7 @@ fn detail_for_op(
             match meta.phase {
                 Phase::Change => "change",
                 Phase::OnChange => "on-change",
+                Phase::Removal => "removal",
             },
         ));
     }
@@ -11180,6 +11293,7 @@ mod tests {
                 paths: vec!["web/issue".parse().expect("a path")],
                 sets: vec!["wormfarm-nas".to_owned()],
             }],
+            removing: Vec::new(),
         });
         let another = AppUpdate::SetNamesAnotherPlan(lusid_apply_stdio::AnotherPlan {
             set: "wormfarm".to_owned(),
@@ -11237,6 +11351,124 @@ mod tests {
         }));
         let shown = draw_screen(&mut app_after_run("apply web", none));
         assert!(!shown.contains("the description stopped naming"), "{shown}");
+    }
+
+    /// The screen shows a removal from the event that lists it to what
+    /// came of it: the `set` pane says what the apply is to remove, the
+    /// ask's pane shows each thing by its key and what a yes does, the
+    /// removal's operations stand under the first epoch, above its
+    /// atoms, and the `set` pane then says the thing was removed. A
+    /// removed key is in no tree, and no line of it reads one.
+    #[test]
+    fn a_run_that_removes_a_thing_shows_what_it_is_to_remove_its_ask_its_operations_and_what_came_of_it()
+     {
+        let old = lusid_apply_stdio::UnnamedKey {
+            key: "file:/etc/old".parse().expect("a key"),
+            paths: vec!["web/old".parse().expect("a path")],
+        };
+        let removing = AppUpdate::SetHoldsUnnamed(lusid_apply_stdio::Unnamed {
+            removing: vec![old.clone()],
+            ..Default::default()
+        });
+        let ask = AppUpdate::EpochReady {
+            resource_epoch: 0,
+            token: token_of(3),
+            summary: lusid_apply_stdio::EpochSummary {
+                ask: EpochAsk::Removals,
+                atoms_total: 1,
+                atoms_changed: 1,
+                handlers: Vec::new(),
+                change_labels: vec![lusid_apply_stdio::ChangeLabel {
+                    atom: old.key.clone(),
+                    kind: lusid_resource::ChangeKind::Removed,
+                    summary: "File::Remove(path = /etc/old)".to_owned(),
+                }],
+                truncated_count: 0,
+            },
+        };
+        let mut events = run_begins(RunKind::Apply, web_selection(), web_tree(), WEB_EPOCHS);
+        events.extend([removing, ask]);
+        let flat = |shown: &str| -> String {
+            shown
+                .lines()
+                .map(|line| line.trim_matches(|c| c == '│' || c == ' '))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+
+        let mut app = TuiApp::new("apply web".into());
+        for line in stream_of(events.clone()) {
+            app.read_line(&line).expect("the line is folded");
+        }
+        let shown = draw_screen(&mut app);
+        let asked = flat(&shown);
+        assert!(
+            asked.contains("which an apply removes once its ask is answered with a yes"),
+            "{shown}"
+        );
+        assert!(
+            asked.contains("remove what the description stopped naming?"),
+            "{shown}"
+        );
+        assert!(asked.contains("A yes removes"), "{shown}");
+        assert!(
+            asked.contains("file:/etc/old: removed: File::Remove(path = /etc/old)"),
+            "{shown}"
+        );
+        let rows = build_epochs_rows(&app.app_view, app.pending_epoch.as_ref(), &app.epochs);
+        assert!(
+            rows.iter().any(|row| row.label == "Pending: 1 removal(s)"),
+            "{rows:?}"
+        );
+        assert!(
+            shown.contains("awaiting confirm of the removals"),
+            "{shown}"
+        );
+
+        events.extend([
+            AppUpdate::OperationsApplyEpochAdded {
+                epoch_index: 0,
+                resource_epoch: 0,
+                phase: Phase::Removal,
+                operations: vec![command_op("remove")],
+            },
+            AppUpdate::OperationApplyStart { index: (0, 0) },
+            AppUpdate::OperationApplyComplete {
+                index: (0, 0),
+                error: None,
+            },
+            AppUpdate::Removal(lusid_apply_stdio::Removal {
+                key: old.key,
+                paths: old.paths,
+                came: lusid_apply_stdio::RemovalCame::Removed {},
+            }),
+        ]);
+        let mut app = TuiApp::new("apply web".into());
+        for line in stream_of(events) {
+            app.read_line(&line).expect("the line is folded");
+        }
+        assert!(app.pending_epoch.is_none(), "the ask was answered");
+        let shown = draw_screen(&mut app);
+        let removed = flat(&shown);
+        let rows = build_epochs_rows(&app.app_view, app.pending_epoch.as_ref(), &app.epochs);
+        let labels: Vec<&str> = rows.iter().map(|row| row.label.as_str()).collect();
+        let removals = labels
+            .iter()
+            .position(|label| *label == "Removals · 1 op event(s)");
+        let atom = rows
+            .iter()
+            .position(|row| matches!(row.cursor, EpochsCursor::Atom { .. }));
+        assert!(removals.is_some() && removals < atom, "{labels:?}");
+        assert!(
+            removed.contains(
+                "removed file:/etc/old (web/old), which lusid made and the description stopped"
+            ),
+            "{shown}"
+        );
+        assert!(
+            !removed.contains("remove what the description stopped naming?"),
+            "{shown}"
+        );
     }
 
     #[test]
@@ -12430,6 +12662,70 @@ mod tests {
         let shown = draw_screen(&mut screen.app);
         let most = format!("a line to a run holds {LINE_MAX} at most");
         assert!(shown.contains(&most), "{shown}");
+    }
+
+    /// `lusid apply` on a terminal, where the preview lists a thing an
+    /// apply removes: the screen asks nothing and says why in its footer,
+    /// no apply is started, and the command ends by name, with the key
+    /// and the way through, and exits as a change set that was not
+    /// applied does. So it is where the preview finds a change, and
+    /// where the removal is all there is to do, which a preview that
+    /// found nothing to change would else end with no error and no word.
+    #[tokio::test]
+    async fn an_apply_on_a_terminal_whose_preview_lists_a_removal_asks_nothing_starts_no_apply_and_ends_by_name()
+     {
+        for change in [None, Some(write_of("/a"))] {
+            let follows = change.is_some();
+            let b = AtomAnswer::new(&atom_of("/b"), follows, None);
+            let change_set = web_change_set(change, b);
+            let removing = AppUpdate::SetHoldsUnnamed(lusid_apply_stdio::Unnamed {
+                removing: vec![lusid_apply_stdio::UnnamedKey {
+                    key: "file:/etc/old".parse().expect("a key"),
+                    paths: vec!["web/old".parse().expect("a path")],
+                }],
+                ..Default::default()
+            });
+            let mut runs = 0;
+            let run = async |mode: Mode, screen: &mut Screen| {
+                screen.keys = None;
+                runs += 1;
+                assert!(matches!(mode, Mode::Preview { .. }), "no apply is started");
+                let mut events =
+                    run_begins(RunKind::Preview, web_selection(), web_tree(), WEB_EPOCHS);
+                events.push(removing.clone());
+                events.push(AppUpdate::ResourceStatesNodeStart { atom: key("/a") });
+                events.push(AppUpdate::ResourceStatesNodeStart { atom: key("/b") });
+                events.extend(preview_ends(change_set.clone()));
+                let lines = stream_of(events);
+                let (left, _) = shown(screen, async |hands| {
+                    hands.writes(&lines).await;
+                    hands.stream_ends();
+                    hands.worker_ends(Ok(()));
+                    hands.sees("no change set holds a removal yet").await;
+                    hands.sees_no_more("Apply this change set?").await;
+                    // A yes is taken by no ask.
+                    hands.press(KeyCode::Char('y'));
+                    hands.press(KeyCode::Char('q'));
+                })
+                .await;
+                left.map_err(AppError::Tui)
+            };
+
+            let ended = preview_then_apply(web_selection(), run)
+                .await
+                .expect_err("no apply follows");
+
+            assert_eq!(runs, 1, "the preview alone ran");
+            assert!(
+                matches!(&ended, AppError::RemovalNotHeld { keys } if keys.len() == 1),
+                "{ended}"
+            );
+            assert_eq!(ended.exit_code(), 3, "{ended}");
+            let said = ended.to_string();
+            for named in ["file:/etc/old", "--step", "--yes", "no apply was started"] {
+                assert!(said.contains(named), "{named:?} is named: {said}");
+            }
+        }
     }
 
     /// A stand-in for the two workers of [`preview_then_apply`], each

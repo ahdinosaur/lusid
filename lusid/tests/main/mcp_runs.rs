@@ -364,6 +364,8 @@ fn the_events_tool_and_the_preview_tool_each_give_a_forgotten_key_and_a_waiting_
         "waiting_cut": null,
         "held_by_others": [],
         "held_by_others_cut": null,
+        "removing": [],
+        "removing_cut": null,
     });
 
     let (previewed, server) = project.mcp(&["mcp"], async |client| {
@@ -432,6 +434,8 @@ fn the_events_tool_and_the_preview_tool_each_give_a_forgotten_key_and_a_waiting_
             "waiting_cut": null,
             "held_by_others": [],
             "held_by_others_cut": null,
+            "removing": [],
+            "removing_cut": null,
         }),
         "{server}"
     );
@@ -480,6 +484,8 @@ fn the_events_tool_and_the_preview_tool_each_give_a_key_another_set_holds_with_t
         "waiting_cut": null,
         "held_by_others": [{ "key": made, "paths": ["made"], "sets": ["wormfarm-nas"] }],
         "held_by_others_cut": null,
+        "removing": [],
+        "removing_cut": null,
     });
 
     for _ in 0..2 {

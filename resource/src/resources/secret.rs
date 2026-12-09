@@ -39,7 +39,7 @@ use rimu::Spanned;
 use serde::{Deserialize, Serialize};
 
 use crate::resources::file::{File, FileChange, FileResource, FileState, FileStateError};
-use crate::{AtomKey, First, Offline, ResourceType};
+use crate::{AtomKey, First, Made, Offline, ResourceType};
 
 /// Default mode applied when the plan omits `mode`. `0o600` = read/write
 /// for the owner only. Overridable by the plan (e.g. a secret that is
@@ -188,6 +188,10 @@ impl ResourceType for Secret {
 
     fn first(resource: &Self::Resource, state: &Self::State) -> First {
         <File as ResourceType>::first(resource, state)
+    }
+
+    fn undo(made: &Made<'_>) -> Option<Self::Resource> {
+        <File as ResourceType>::undo(made)
     }
 
     fn key(resource: &Self::Resource, path: &impl Display) -> AtomKey {

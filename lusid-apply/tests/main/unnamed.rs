@@ -1,8 +1,8 @@
 //! A run reads its managed set against its plan before its first probe,
 //! and says which keys the plan stopped naming. One lusid found or
 //! changed is forgotten: an apply drops its entry, and the thing stays as
-//! lusid last left it. One lusid made stays in the set and waits on its
-//! type's undo. Nothing on the machine is removed.
+//! lusid last left it. Nothing is done to the thing of a forgotten key.
+//! What becomes of a dropped key lusid made is in `removal.rs`.
 
 use std::fs;
 
@@ -93,6 +93,7 @@ fn a_dropped_file_lusid_found_is_left_reported_and_forgotten_and_one_lusid_chang
             "forgotten": [listed(&scratch, "changed"), listed(&scratch, "found")],
             "waiting": [],
             "held_by_others": [],
+            "removing": [],
         }),
         "{run}"
     );
@@ -111,42 +112,6 @@ fn a_dropped_file_lusid_found_is_left_reported_and_forgotten_and_one_lusid_chang
     assert!(again.events_named(UNNAMED).is_empty(), "{again}");
 }
 
-/// A dropped file lusid made stays in the set and on the machine, and
-/// every run says that it waits, an apply and a preview alike, until its
-/// type has an undo.
-#[test]
-fn a_dropped_file_lusid_made_stays_in_the_set_and_on_the_machine_and_each_run_says_that_it_waits() {
-    let scratch = Scratch::new();
-    let sets = sets_dir(scratch.dir.path());
-    let plan = and_stays(&scratch, &three_files(&scratch));
-    scratch.apply(&plan);
-    let before = fs::read_to_string(set_file(&sets)).expect("read the set");
-    let less = less(&plan, &["changed", "found", "stays"]);
-    let waits = json!({
-        "no_set": false,
-        "forgotten": [],
-        "waiting": [listed(&scratch, "made")],
-        "held_by_others": [],
-    });
-
-    for args in [&["--yes"][..], &["--preview"][..], &["--yes"][..]] {
-        let run = scratch.run(&less, args);
-
-        assert_eq!(run.code, Some(0), "{run}");
-        assert_eq!(*unnamed(&run), waits, "{run}");
-        assert!(run.events_named("OperationApplyStart").is_empty(), "{run}");
-        assert_eq!(
-            fs::read_to_string(set_file(&sets)).expect("read the set"),
-            before,
-            "{run}"
-        );
-        assert_eq!(
-            scratch.target_holds(),
-            ["changed", "found", "made", "stays"]
-        );
-    }
-}
-
 #[test]
 fn a_machine_with_no_set_has_no_candidate_and_the_run_says_so_and_an_apply_makes_the_set_after() {
     let scratch = Scratch::new();
@@ -157,6 +122,7 @@ fn a_machine_with_no_set_has_no_candidate_and_the_run_says_so_and_an_apply_makes
         "forgotten": [],
         "waiting": [],
         "held_by_others": [],
+        "removing": [],
     });
 
     let preview = scratch.preview(&plan);
@@ -230,6 +196,7 @@ fn a_preview_reports_what_an_apply_would_forget_and_leaves_the_set_byte_for_byte
         "forgotten": [listed(&scratch, "found")],
         "waiting": [],
         "held_by_others": [],
+        "removing": [],
     });
     assert_eq!(*unnamed(&preview), would, "{preview}");
     assert_eq!(fs::read(set_file(&sets)).expect("read the set"), before);

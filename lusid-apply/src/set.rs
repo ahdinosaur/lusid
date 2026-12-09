@@ -24,7 +24,7 @@
 //! with what lusid did first to the thing. An apply records an epoch's
 //! entries once the epoch's changes are approved and before its first
 //! operation starts ([`Kept::record`]), so a run that fails, is stopped or
-//! is killed leaves what it did. A removal will read them.
+//! is killed leaves what it did. A removal reads them.
 //!
 //! A run reads its set against its plan before its first probe, and an
 //! apply forgets what the plan stopped naming that lusid only found or
@@ -32,6 +32,11 @@
 //! run made that reading before it became the set's writer, so it names
 //! each entry whole, and the writer forgets only a set that still holds
 //! each as named.
+//!
+//! An apply removes a thing lusid made that the plan stopped naming, and
+//! deletes only on a reading made while it is the sets' one writer
+//! ([`Sets::read_again`]): its own set held to the entries it first read,
+//! and the other sets as they are by then.
 //!
 //! A machine may hold other sets than the run's, of other descriptions,
 //! and a thing one of them still holds is never this run's to remove. So
@@ -246,18 +251,27 @@ impl Set {
     /// the set since that read, and `Err` holds the first such key. The
     /// entries that stay keep their places.
     pub fn forget(&mut self, entries: &[Entry]) -> Result<(), AtomKey> {
+        self.holds_as_read(entries)?;
+        let forgotten: HashSet<&AtomKey> = entries.iter().map(|entry| &entry.key).collect();
+        self.entries.retain(|entry| !forgotten.contains(&entry.key));
+        Ok(())
+    }
+
+    /// Whether the set holds each of `entries` whole, as a run read it
+    /// before it held the set's lock. `Err` holds the first key the set
+    /// holds otherwise, or not at all: another run wrote the set since
+    /// that read.
+    pub fn holds_as_read(&self, entries: &[Entry]) -> Result<(), AtomKey> {
         let held: HashMap<&AtomKey, &Entry> = self
             .entries
             .iter()
             .map(|entry| (&entry.key, entry))
             .collect();
         let not_as_read = |entry: &&Entry| held.get(&entry.key) != Some(entry);
-        if let Some(entry) = entries.iter().find(not_as_read) {
-            return Err(entry.key.clone());
+        match entries.iter().find(not_as_read) {
+            Some(entry) => Err(entry.key.clone()),
+            None => Ok(()),
         }
-        let forgotten: HashSet<&AtomKey> = entries.iter().map(|entry| &entry.key).collect();
-        self.entries.retain(|entry| !forgotten.contains(&entry.key));
-        Ok(())
     }
 
     /// What a run of the plan file `plan` says of this set where the set
@@ -557,9 +571,11 @@ pub enum SetError {
 
     /// The set under its writer's lock does not hold an entry as the run
     /// read it before it took the lock: another run wrote the set
-    /// between the two. Nothing was forgotten. Run again.
+    /// between the two. None of the entries named with it was forgotten,
+    /// and nothing was removed: where it is a removal's entry, what the
+    /// run forgot before it stays forgotten. Run again.
     #[error(
-        "the set {} does not hold {key} as this run read it before it became the set's writer: another run wrote the set in between, so nothing was forgotten, and a new run reads the set as it is now", path.display()
+        "the set {} does not hold {key} as this run read it before it became the set's writer: another run wrote the set in between, so none of the entries named with it was forgotten and nothing was removed, and a new run reads the set as it is now", path.display()
     )]
     NotAsRead {
         /// The set's file.
@@ -677,6 +693,32 @@ impl Sets {
             names.push(name);
         }
         Ok(names)
+    }
+
+    /// Read the sets again for a run that is their one writer by now,
+    /// before it removes the things of `entries`: its first reading
+    /// held no lock, so another run may have written a set since. The
+    /// set `name`, the run's own, is held to `entries`, each whole as
+    /// the run first read it ([`SetError::NotAsRead`]), and the other
+    /// sets are read as [`Sets::others`] reads them.
+    ///
+    /// The caller holds the lock on the sets' directory, itself or by
+    /// the start of itself that keeps its set as root, so no set is
+    /// written between this reading and the end of the run but by the
+    /// run: what this gives is what a removal may delete on.
+    pub fn read_again(&self, name: &SetName, entries: &[Entry]) -> Result<Others, SetError> {
+        let as_read = match self.read(name)? {
+            Some(set) => set.holds_as_read(entries),
+            // A set that has gone holds none of them.
+            None => entries
+                .first()
+                .map_or(Ok(()), |entry| Err(entry.key.clone())),
+        };
+        as_read.map_err(|key| SetError::NotAsRead {
+            path: self.set_path(name),
+            key,
+        })?;
+        self.others(name)
     }
 
     /// Become the one writer of the set `name` and write it, with `plan`
@@ -1076,11 +1118,13 @@ enum Answer {
 /// Do in `kept` what `line` asks, an [`Asked`], and give the answer to
 /// write back.
 ///
-/// Note(cc): root writes here what a worker that is not root hands it,
-/// as that worker read its plan: a line of any length, and entries held
-/// to their shape alone. `sudo` granted that worker root, so it is
-/// trusted as root is. The first removal that deletes on an entry weighs
-/// whether that still holds.
+/// Root writes here what a worker that is not root hands it, as that
+/// worker read its plan: a line of any length, and entries held to their
+/// shape alone. A removal deletes on such an entry, and that gives the
+/// worker nothing it lacked: `sudo` granted it root to start this, so it
+/// could delete the thing itself, and the removal of an entry under
+/// `sudo` is that worker's own `sudo` again. Nobody whom `sudo` grants
+/// nothing reaches this line.
 fn answer_line(kept: &mut Kept, line: &str) -> Answer {
     let asked: Asked = match serde_json::from_str(line) {
         Ok(asked) => asked,
@@ -1506,6 +1550,50 @@ mod tests {
         assert_eq!(kept.set().entries, [held[1].clone()]);
         kept.forget(&[]).expect("forget nothing");
         assert_eq!(read(), [held[1].clone()]);
+    }
+
+    /// The second read of the sets, which a removal deletes on, is made
+    /// by the run that holds their lock: it gives what the other sets
+    /// hold by then, and refuses where the run's own set no longer
+    /// holds an entry as the run first read it. A set written between
+    /// the first read and the lock is in it.
+    #[test]
+    fn the_sets_read_again_by_their_writer_hold_the_run_s_own_to_what_it_first_read_and_give_what_the_others_hold_by_then()
+     {
+        let scratch = tempfile::TempDir::new().expect("create the temp dir");
+        let sets = Sets::handed(scratch.path().join("sets"));
+        let made = First::Thing(Did::Made);
+        let held = vec![entry("file:/a", "a", made), entry("file:/b", "b", made)];
+        let mut kept = sets.keep(&name("web"), "web.lusid").expect("keep the set");
+        kept.record(held.clone()).expect("record the entries");
+        drop(kept);
+        // The run's first read, with no lock: no other set is there.
+        let first = sets.others(&name("web")).expect("read the other sets");
+        assert!(first.holding(&held[0].key).is_empty());
+
+        // Another description's apply comes to hold `/a`, and ends.
+        let mut other = sets.keep(&name("nas"), "nas.lusid").expect("keep the set");
+        other.record(vec![held[0].clone()]).expect("record");
+        drop(other);
+
+        // The run takes the lock, and reads again.
+        let kept = sets.keep(&name("web"), "web.lusid").expect("keep the set");
+        let now = sets.read_again(&name("web"), &held).expect("read again");
+        assert_eq!(now.holding(&held[0].key), ["nas"]);
+        assert!(now.holding(&held[1].key).is_empty());
+        // While it holds the lock no other run writes a set.
+        let refused = sets.keep(&name("nas"), "nas.lusid").expect_err("refused");
+        assert!(matches!(refused, SetError::Written { .. }), "{refused:?}");
+
+        let stale = vec![entry("file:/b", "old/b", made)];
+        let refused = sets.read_again(&name("web"), &stale).expect_err("refused");
+        assert!(
+            matches!(&refused, SetError::NotAsRead { key, .. } if key.to_string() == "file:/b"),
+            "{refused:?}"
+        );
+        let refused = sets.read_again(&name("gone"), &held).expect_err("refused");
+        assert!(matches!(refused, SetError::NotAsRead { .. }), "{refused:?}");
+        drop(kept);
     }
 
     #[test]

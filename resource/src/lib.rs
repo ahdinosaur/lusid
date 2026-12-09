@@ -8,6 +8,7 @@ pub use crate::catalog::{CatalogEntry, catalog};
 pub use crate::first::{Did, First};
 pub use crate::key::{AtomKey, AtomKeyError, Scope};
 pub use crate::resources::*;
+pub use crate::undo::Made;
 
 use async_trait::async_trait;
 use lusid_causality::CausalityTree;
@@ -25,6 +26,7 @@ pub mod first;
 pub mod key;
 pub mod probe;
 mod resources;
+pub mod undo;
 
 use crate::resources::apt::{Apt, AptChange, AptParams, AptResource, AptState};
 use crate::resources::apt_repo::{
@@ -156,6 +158,17 @@ pub trait ResourceType {
     /// there. The change's [`ChangeKind`] does not say it. Found is where
     /// [`Self::change`] gives none, and [`Did::read`] holds the rule.
     fn first(resource: &Self::Resource, state: &Self::State) -> First;
+
+    /// The undo of a thing of this type that lusid made, as `made`, what
+    /// a managed set's entry says of it: the atom that wants the thing
+    /// gone. A removal probes that atom and makes its change, so what a
+    /// removal does to a thing is what a plan that wants it gone does.
+    /// A pure function of `made`.
+    ///
+    /// `None` where the type has no undo, and for a key of the type that
+    /// is never made, as an aspect of a thing: a removal leaves the
+    /// thing, and its entry waits.
+    fn undo(made: &Made<'_>) -> Option<Self::Resource>;
 
     /// What `resource` is on the machine: this type, what names the thing
     /// there and, where one item makes several atoms, which aspect of the
@@ -792,6 +805,29 @@ impl Resource {
                 Group::first(resource, state)
             }
             _ => panic!("Unmatched resource and state"),
+        }
+    }
+
+    /// The undo of the thing `made` names, a thing lusid made: the atom
+    /// that wants it gone, by [`ResourceType::undo`] of the key's type.
+    /// `None` where that type has no undo, and for a key of no type.
+    pub fn undo(made: &Made<'_>) -> Option<Resource> {
+        match made.key.resource_type() {
+            Apt::ID => Apt::undo(made).map(Resource::Apt),
+            AptRepo::ID => AptRepo::undo(made).map(Resource::AptRepo),
+            Aur::ID => Aur::undo(made).map(Resource::Aur),
+            File::ID => File::undo(made).map(Resource::File),
+            Directory::ID => Directory::undo(made).map(Resource::Directory),
+            Flatpak::ID => Flatpak::undo(made).map(Resource::Flatpak),
+            FlatpakRemote::ID => FlatpakRemote::undo(made).map(Resource::FlatpakRemote),
+            Pacman::ID => Pacman::undo(made).map(Resource::Pacman),
+            Podman::ID => Podman::undo(made).map(Resource::Podman),
+            Command::ID => Command::undo(made).map(Resource::Command),
+            Git::ID => Git::undo(made).map(Resource::Git),
+            Systemd::ID => Systemd::undo(made).map(Resource::Systemd),
+            User::ID => User::undo(made).map(Resource::User),
+            Group::ID => Group::undo(made).map(Resource::Group),
+            _ => None,
         }
     }
 

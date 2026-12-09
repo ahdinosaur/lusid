@@ -54,15 +54,21 @@ Every atom has a key, an [`AtomKey`](./src/key.rs): its resource type, what name
    - An atom that wants a thing gone never reads as made, and the test holds what it reads.
    - A type whose one atom manages two things, as a unit's atom manages its enabling and its starting, gives a reading for each, as a variant of `First`.
    - Give it its row in the table of the [resources reference](../docs/reference/resources.md#what-lusid-did-first).
-8. Declare its params in its impl of `DeclaredParams`, beside the parser: `MEANS`, what the type manages, and `SHAPES`, each shape its params take, with a line for every param. This is the type's entry in the catalog:
+8. Say what undoes a thing of the type that lusid made, in `ResourceType::undo`, with a test beside it that holds the answer:
+   - It is a pure function of what a managed set's entry says of the thing, a `Made`: its key, whether its item reached it under `sudo`, and what lusid did first.
+   - The undo is the atom that wants the thing gone, built from the key alone: a removal probes that atom and makes its change, so it does what an item that wants the thing gone does. The test holds that the atom's key is the entry's, and that its change of a thing that is there is a remove.
+   - `None` where the type has no undo, and for a key that is never made, as an aspect of a thing: the thing stays, and its entry waits.
+   - An undo deletes on a reading of made, so its atom's probe reads the thing itself, and never through a link to something else.
+   - Give it its row in the table of the [resources reference](../docs/reference/resources.md#a-types-undo).
+9. Declare its params in its impl of `DeclaredParams`, beside the parser: `MEANS`, what the type manages, and `SHAPES`, each shape its params take, with a line for every param. This is the type's entry in the catalog:
    - A shape is what one arm of the parser reads: the params it asks for as required, and those it asks for as optional.
    - A shape that a param's value picks, as `state: "present"`, says so with `Shape::when`.
    - The parser asks for every key through the `StructFields` it is handed, and never calls `finish`: `ParseParams::parse_params` does.
-9. Give it its line in `each_type` in [`src/catalog.rs`](./src/catalog.rs), in the order of the ids. That lists it in the catalog and puts it under the test that holds its shapes to its parser.
-10. Give it its section in the [resources reference](../docs/reference/resources.md), which names every param and every state.
-11. Add a variant to each of: `ResourceParams`, `Resource`, `ResourceState`, `ResourceStateError`, `ResourceChange`.
-12. Thread it through the match arms in `src/lib.rs`, `Resource::key`, `Resource::offline`, `Resource::first` and `ResourceStateError::cannot_probe_yet` among them. A type that reads a `host-path` holds it as the `SourceName` its `StructFields` gives, in its params, its atom, its change and its operation, and joins the name to the project's directory only where it reads the source (`SourceName::location`, with `Context::root` in a probe or an operation): a path on the worker's machine in any of those would make the change another change in the next start. It checks the source in `ResourceParams::validate_host_paths` and lists it in `ResourceParams::host_sources`, as a file or as a directory: a run in a dev VM or over SSH is staged the sources listed there, and finds no other.
-13. Register the module in [`lusid-plan`](../plan) so plans can reference `@resource/<id>`.
+10. Give it its line in `each_type` in [`src/catalog.rs`](./src/catalog.rs), in the order of the ids. That lists it in the catalog and puts it under the test that holds its shapes to its parser.
+11. Give it its section in the [resources reference](../docs/reference/resources.md), which names every param and every state.
+12. Add a variant to each of: `ResourceParams`, `Resource`, `ResourceState`, `ResourceStateError`, `ResourceChange`.
+13. Thread it through the match arms in `src/lib.rs`, `Resource::key`, `Resource::offline`, `Resource::first`, `Resource::undo` and `ResourceStateError::cannot_probe_yet` among them. A type that reads a `host-path` holds it as the `SourceName` its `StructFields` gives, in its params, its atom, its change and its operation, and joins the name to the project's directory only where it reads the source (`SourceName::location`, with `Context::root` in a probe or an operation): a path on the worker's machine in any of those would make the change another change in the next start. It checks the source in `ResourceParams::validate_host_paths` and lists it in `ResourceParams::host_sources`, as a file or as a directory: a run in a dev VM or over SSH is staged the sources listed there, and finds no other.
+14. Register the module in [`lusid-plan`](../plan) so plans can reference `@resource/<id>`.
 
 ## Notes
 

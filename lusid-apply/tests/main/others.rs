@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use crate::entries::{file, readings, readings_in, three_files};
 use crate::harness::{Run, SET, Scratch, ScratchVarLib, Who, grants_root, sets_dir};
-use crate::set::{assert_refused_before_any_probe, files_in, names_in, set_file};
+use crate::set::{assert_refused_before_any_probe, files_in, names_in};
 use crate::unnamed::{UNNAMED, and_stays, kept_and_dropped, less, listed, unnamed};
 
 /// The name of the other set a test here puts beside the run's own.
@@ -87,6 +87,7 @@ fn a_dropped_key_lusid_made_that_another_set_holds_is_dropped_from_the_run_s_set
             "forgotten": [],
             "waiting": [],
             "held_by_others": [held_by(&scratch, "made", &[OTHER])],
+            "removing": [],
         }),
         "{run}"
     );
@@ -135,6 +136,7 @@ fn a_dropped_key_lusid_found_that_another_set_holds_is_forgotten_with_that_set_s
             "forgotten": [listed(&scratch, "changed")],
             "waiting": [],
             "held_by_others": [held_by(&scratch, "found", &["a-third", OTHER])],
+            "removing": [],
         }),
         "{run}"
     );
@@ -163,6 +165,7 @@ fn a_preview_reports_a_key_another_set_holds_with_that_set_s_name_and_writes_not
                 held_by(&scratch, "made", &[OTHER]),
                 held_by(&scratch, "found", &[OTHER]),
             ],
+            "removing": [],
         }),
         "{preview}"
     );
@@ -172,16 +175,15 @@ fn a_preview_reports_a_key_another_set_holds_with_that_set_s_name_and_writes_not
 }
 
 /// Another set that holds other keys takes nothing from the run's: a
-/// dropped key lusid made that no other set holds waits on its type's
-/// undo, and stays in the set.
+/// dropped file lusid made that no other set holds is the run's to
+/// remove, and an apply removes it and drops its entry.
 #[test]
-fn a_dropped_key_lusid_made_that_no_other_set_holds_still_waits_on_its_type_s_undo() {
+fn a_dropped_key_lusid_made_that_no_other_set_holds_is_the_run_s_to_remove() {
     let scratch = Scratch::new();
     let sets = sets_dir(scratch.dir.path());
     let plan = and_stays(&scratch, &three_files(&scratch));
     scratch.apply(&plan);
     another_set(&scratch, &sets, OTHER, &["found", "elsewhere"]);
-    let before = fs::read_to_string(set_file(&sets)).expect("read the set");
 
     let run = scratch.run(&less(&plan, &["changed", "found", "stays"]), &["--yes"]);
 
@@ -191,17 +193,22 @@ fn a_dropped_key_lusid_made_that_no_other_set_holds_still_waits_on_its_type_s_un
         json!({
             "no_set": false,
             "forgotten": [],
-            "waiting": [listed(&scratch, "made")],
+            "waiting": [],
             "held_by_others": [],
+            "removing": [listed(&scratch, "made")],
         }),
         "{run}"
     );
     assert_eq!(
-        fs::read_to_string(set_file(&sets)).expect("read the set"),
-        before,
+        readings(&sets),
+        [
+            file(&scratch, "changed", "changed"),
+            file(&scratch, "found", "found"),
+            file(&scratch, "stays", "made"),
+        ],
         "{run}"
     );
-    assert_nothing_removed(&run, &scratch);
+    assert_eq!(scratch.target_holds(), ["changed", "found", "stays"]);
 }
 
 /// Read as a set that holds nothing, another set that does not read
@@ -278,6 +285,7 @@ fn a_worker_that_is_not_root_reads_the_machine_s_other_sets_itself_and_drops_a_k
             "forgotten": [],
             "waiting": [],
             "held_by_others": [{ "key": key("dropped"), "paths": ["dropped"], "sets": [OTHER] }],
+            "removing": [],
         }),
         "{second}"
     );

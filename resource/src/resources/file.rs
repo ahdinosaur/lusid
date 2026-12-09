@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::probe::{self, ProbeError};
-use crate::{AtomKey, ChangeKind, First, Offline, ResourceChangeTrait, ResourceType};
+use crate::{AtomKey, ChangeKind, First, Made, Offline, ResourceChangeTrait, ResourceType};
 
 /// Byte payload of a file as it appears in [`FileState`] / [`FileChange`].
 ///
@@ -828,6 +828,21 @@ impl ResourceType for File {
         First::thing(Self::change(resource, state).is_none(), nothing_there)
     }
 
+    /// A file lusid made is deleted: its undo is the atom that wants
+    /// nothing at the path, reached as the item reached it. A mode, a
+    /// user and a group are never made, and have none.
+    ///
+    /// The entry holds nothing of the file's content, so the undo cannot
+    /// tell a file as lusid wrote it from one a person edited since, or
+    /// put there by hand: whatever file or link is at the path is what
+    /// the remove takes.
+    fn undo(made: &Made<'_>) -> Option<Self::Resource> {
+        (made.key.aspect().is_none() && made.first.made()).then(|| FileResource::Absent {
+            path: FilePath::new(made.key.name()),
+            sudo: made.sudo,
+        })
+    }
+
     /// The file itself, however it is asked to be, has no aspect. `sudo`
     /// is how the file is reached, and no part of what it is.
     fn key(resource: &Self::Resource, _path: &impl Display) -> AtomKey {
@@ -930,11 +945,24 @@ impl ResourceType for File {
                 }
             }
 
-            FileResource::Present { path, sudo, .. } | FileResource::Absent { path, sudo } => {
+            FileResource::Present { path, sudo, .. } => {
                 if probe::path_exists(path.as_path(), *sudo).await? {
                     FileState::Present
                 } else {
                     FileState::Absent
+                }
+            }
+
+            // The path itself is read, and no link followed: a link at
+            // the path is something there, to anywhere or to nowhere, and
+            // the remove takes the link and never what it leads to. A
+            // removal reads this state too ([`File::undo`]), and a link
+            // lusid made whose source has gone is still lusid's to
+            // remove.
+            FileResource::Absent { path, sudo } => {
+                match probe::probe_symlink(path.as_path(), *sudo).await? {
+                    SymlinkTarget::Missing => FileState::Absent,
+                    SymlinkTarget::Symlink(_) | SymlinkTarget::NotASymlink => FileState::Present,
                 }
             }
 
@@ -2133,6 +2161,72 @@ mod first_tests {
             File::first(&absent, &FileState::Absent),
             First::Thing(Did::Found)
         );
+    }
+
+    /// The undo of a file lusid made is the atom that wants nothing at
+    /// its path, reached under `sudo` where the entry says so, and its
+    /// change is a remove. A file lusid found or changed, and a mode, a
+    /// user and a group, have none.
+    #[test]
+    fn the_undo_of_a_file_lusid_made_is_the_atom_that_wants_it_gone_under_the_entry_s_sudo_and_no_other_reading_or_aspect_has_one()
+     {
+        let key = file_key(&path());
+        let made = |key: &AtomKey, sudo: bool, did: Did| {
+            let first = First::Thing(did);
+            File::undo(&Made { key, sudo, first })
+        };
+        for sudo in [false, true] {
+            let undo = made(&key, sudo, Did::Made).expect("a made file has an undo");
+            assert_eq!(undo, FileResource::Absent { path: path(), sudo });
+            assert_eq!(File::key(&undo, &"dropped"), key, "the undo is of the key");
+            let change = File::change(&undo, &FileState::Present).expect("a file there is removed");
+            assert_eq!(change.kind(), ChangeKind::Removed);
+            assert!(File::change(&undo, &FileState::Absent).is_none());
+        }
+        assert_eq!(made(&key, false, Did::Changed), None);
+        assert_eq!(made(&key, false, Did::Found), None);
+        for aspect in ["mode", "user", "group"] {
+            let key = key.clone().with_aspect(aspect);
+            assert_eq!(made(&key, false, Did::Made), None, "{aspect}");
+        }
+        // By the key's type, for any atom.
+        let first = First::Thing(Did::Made);
+        let made = |key: &AtomKey| {
+            crate::Resource::undo(&Made {
+                key,
+                sudo: false,
+                first,
+            })
+        };
+        assert!(matches!(made(&key), Some(crate::Resource::File(_))));
+        assert_eq!(made(&AtomKey::new("apt", "curl")), None, "no undo is built");
+    }
+
+    /// The probe of a file wanted gone reads the path itself: a link is
+    /// something there, whatever it leads to, so a link whose target is
+    /// missing is removed, the link and nothing else.
+    #[tokio::test]
+    async fn a_file_wanted_gone_is_there_where_a_link_whose_target_is_missing_is_at_its_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = lusid_ctx::Context::create(dir.path()).unwrap();
+        let at = |name: &str| FileResource::Absent {
+            path: FilePath::new(dir.path().join(name).to_string_lossy().into_owned()),
+            sudo: false,
+        };
+        let state = File::state(&mut ctx, &at("nothing")).await.unwrap();
+        assert!(matches!(state, FileState::Absent), "{state:?}");
+
+        tokio::fs::write(dir.path().join("file"), b"x")
+            .await
+            .unwrap();
+        let state = File::state(&mut ctx, &at("file")).await.unwrap();
+        assert!(matches!(state, FileState::Present), "{state:?}");
+
+        tokio::fs::symlink(dir.path().join("gone"), dir.path().join("dangling"))
+            .await
+            .unwrap();
+        let state = File::state(&mut ctx, &at("dangling")).await.unwrap();
+        assert!(matches!(state, FileState::Present), "{state:?}");
     }
 
     #[test]

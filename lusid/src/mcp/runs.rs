@@ -30,8 +30,8 @@ use tokio::io::AsyncWrite;
 use lusid_apply::Gone;
 use lusid_apply_stdio::{
     AnotherPlan, AppUpdate, Carried, CarriedOn, Difference, Dropped, EpochAsk, ListedRun,
-    OutputStream, Phase, RecordNotRead, RunEnding, RunErrorKind, RunName, Sequenced, ToldBy,
-    Unapproved, fold_owed,
+    OutputStream, Phase, RecordNotRead, Removal, RemovalCame, RunEnding, RunErrorKind, RunName,
+    Sequenced, ToldBy, Unapproved, fold_owed,
 };
 use lusid_plan::{PlanPath, SelectionName};
 use lusid_render::{DiffOptions, Render, render_change};
@@ -319,6 +319,7 @@ fn ask_word(ask: EpochAsk) -> &'static str {
         EpochAsk::Epoch => "epoch",
         EpochAsk::Unknown => "unknown",
         EpochAsk::Sudo => "sudo-password",
+        EpochAsk::Removals => "removals",
     }
 }
 
@@ -467,6 +468,16 @@ enum EventEntry {
     /// the keys an apply forgets and those that wait on an undo, each
     /// list cut to its bound.
     SetHoldsUnnamed(UnnamedShown),
+
+    /// What came of the removal of one thing lusid made that the plan
+    /// stopped naming: `removed`, `nothing-there` or `held-by-others`,
+    /// the last with the `sets` that hold the key.
+    Removal {
+        key: AtomKey,
+        paths: Vec<PlanPath>,
+        came: &'static str,
+        sets: Vec<String>,
+    },
 
     /// The run was told to stop, and by what: `cancel` or `signal`.
     RunToldToStop {
@@ -741,6 +752,19 @@ fn event_entry(seq: u64, event: AppUpdate, shortened: &mut Vec<Shortened>) -> Ev
         AppUpdate::SetHoldsUnnamed(unnamed) => {
             EventEntry::SetHoldsUnnamed(UnnamedShown::of(&unnamed))
         }
+        AppUpdate::Removal(Removal { key, paths, came }) => {
+            let (came, sets) = match came {
+                RemovalCame::Removed {} => ("removed", Vec::new()),
+                RemovalCame::NothingThere {} => ("nothing-there", Vec::new()),
+                RemovalCame::HeldByOthers { sets } => ("held-by-others", sets),
+            };
+            EventEntry::Removal {
+                key,
+                paths,
+                came,
+                sets,
+            }
+        }
         AppUpdate::RunToldToStop { by } => EventEntry::RunToldToStop { by: told_word(by) },
         AppUpdate::OperationsLeftOffline {
             resource_epoch,
@@ -774,6 +798,7 @@ fn event_entry(seq: u64, event: AppUpdate, shortened: &mut Vec<Shortened>) -> Ev
                 phase: match phase {
                     Phase::Change => "change",
                     Phase::OnChange => "on-change",
+                    Phase::Removal => "removal",
                 },
                 operations: shorten("operations", &lines.join("\n"), shortened),
             }
@@ -1823,12 +1848,21 @@ mod tests {
                 forgotten: vec![key("file:/etc/motd".into(), "web/motd")],
                 waiting: vec![key("apt:curl".into(), "web/tools")],
                 held_by_others: vec![held("file:/etc/issue".into())],
+                removing: vec![key("file:/etc/old".into(), "web/old")],
             }),
             AppUpdate::SetHoldsUnnamed(Unnamed {
                 no_set: false,
                 forgotten: many.clone(),
-                waiting: many,
+                waiting: many.clone(),
                 held_by_others: many_held,
+                removing: many,
+            }),
+            AppUpdate::Removal(lusid_apply_stdio::Removal {
+                key: "file:/etc/old".parse().expect("a key"),
+                paths: vec!["web/old".parse().expect("a path")],
+                came: lusid_apply_stdio::RemovalCame::HeldByOthers {
+                    sets: vec!["infra".to_owned()],
+                },
             }),
             AppUpdate::RunEnded(RunEnding::Succeeded { had_changes: false }),
         ];
@@ -1852,6 +1886,21 @@ mod tests {
                     "sets": ["wormfarm-nas"],
                 }],
                 "held_by_others_cut": null,
+                "removing": [{ "key": "file:/etc/old", "paths": ["web/old"] }],
+                "removing_cut": null,
+                "shortened": [],
+            })
+        );
+        assert_eq!(
+            whole["events"][3],
+            json!({
+                "seq": 3,
+                "at": AT_SHOWN,
+                "event": "Removal",
+                "key": "file:/etc/old",
+                "paths": ["web/old"],
+                "came": "held-by-others",
+                "sets": ["infra"],
                 "shortened": [],
             })
         );
@@ -1862,6 +1911,7 @@ mod tests {
             ("forgotten", "forgotten_cut"),
             ("waiting", "waiting_cut"),
             ("held_by_others", "held_by_others_cut"),
+            ("removing", "removing_cut"),
         ] {
             let returned = long[list].as_array().expect("a list").len();
             assert!(returned > 0 && returned < 400, "{returned}");
