@@ -15,6 +15,7 @@ lusid-tree = { path = "../tree", version = "0.2" }
 displaydoc.workspace = true
 rimu.workspace = true
 rimu-interop = { path = "../rimu-interop", version = "0.2" }
+rimu-value.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

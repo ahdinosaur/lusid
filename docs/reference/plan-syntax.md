@@ -130,7 +130,9 @@ A nested plan's path is resolved by its text alone: each `.` is dropped, and eac
 - **A plan file lies in the project**, the directory that holds `lusid.toml`. A `module` that leads outside it is an error at the `module`, and so is one that names the project's own directory.
 - **A nested plan's path is relative.** An absolute path is an error at the `module`, wherever it leads: the project is another directory on the next machine.
 - **A `..` that follows a symlink is an error at the `module`.** By the text it leads to the symlink's own directory, and on disk to the directory above where the symlink points. Name the file by a path that goes through no symlink before a `..`. It is refused by every way in: a `dev` or a `remote` run ends with this error before lusid reaches the machine, as [`check`](./cli.md#check) says.
-- A relative `host-path`, as `source: "./files/motd"`, is resolved the same way against the directory of the plan file that writes it, and refuses the same `..`. It may lead outside the project, where a run in a dev VM or over SSH does not find it: [`check`](./cli.md#check) says what such a run is staged.
+- A relative `host-path`, as `source: "./files/motd"`, is resolved the same way against the directory of the plan file that writes it, and refuses the same `..`.
+- **A `host-path` lies in the project**, as a plan file does. One that leads outside it is an error at the path, by every way in: as a string, as a value of `host_path()`, and as a relative `host-path` among a machine's `params`, which is resolved against the project's directory. A run in a dev VM or over SSH reads a copy of the project, where such a path would name another file, or none. A path that leaves the project and comes back, as `../<the project's directory>/files/motd`, is refused too: the project's directory has another name in that copy. To read a file the project does not hold, put a symlink to it in the project and name the symlink.
+- **A `host-path` is relative.** An absolute string is an error at the path, and so is `host_path()` called with an absolute path, wherever it leads.
 
 ## Param schema
 
@@ -145,7 +147,7 @@ The `params:` block declares what params a plan accepts. Each field has a `type:
 | `"number"` | integers, floats | |
 | `"list"` | `[a, b, c]` | Requires `item: { type: ... }` for the element type. |
 | `"object"` | `{ k: v }` | Requires `value: { type: ... }` for the value type; keys are always strings. |
-| `"host-path"` | path string | Path on the operator's machine. Relative strings are resolved against the plan's source dir. |
+| `"host-path"` | path string | Path on the operator's machine. Relative strings are resolved against the plan's source dir. It [lies in the project](#module-forms). |
 | `"target-path"` | absolute path string | Path on the managed host. Must be absolute and [spelled one way](./resources.md#target-paths), typed or a string, as a resource's is. |
 
 ### Examples

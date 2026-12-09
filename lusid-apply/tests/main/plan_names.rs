@@ -6,7 +6,7 @@ use std::{fs, path::Path};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use crate::harness::{Run, run_refused_at, run_worker_at, within_budget};
+use crate::harness::{Run, declared, run_refused_at, run_worker_at, within_budget};
 
 /// A plan whose one item has a mistake: no directory has the state
 /// "presnt", on line 8 from column 14.
@@ -51,6 +51,220 @@ fn a_worker_started_as_each_way_in_starts_it_names_a_plan_error_s_file_by_its_pl
             error["span"]["start"],
             json!({ "line": 8, "column": 14 }),
             "{project}: {run}"
+        );
+    }
+}
+
+/// A plan at `plans/web.lusid` of one item, a file sourced from `source`,
+/// a rimu expression that starts on line 9 at column 15.
+fn sourcing(source: &str) -> String {
+    format!(
+        r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/file"
+    id: "motd"
+    params:
+      state: "sourced"
+      source: {source}
+      path: "/tmp/never-made"
+"#
+    )
+}
+
+/// The directories each way in holds the project in on its machine: the
+/// local way where it is, and the remote and the dev way in the directory
+/// of one start of a run.
+const PROJECTS: [&str; 3] = [
+    "project",
+    "var/lib/lusid/stage/deploy/runs/t/project",
+    "home/debian/stage/debian/runs/t/project",
+];
+
+/// The plan error of a parse of `plan`, written as `plans/web.lusid` of
+/// a project at `project` in a new temp dir, by a worker started with
+/// `args`: where the error starts in that file, and its message. The
+/// project holds `files/motd`, and the temp dir a `motd` outside it.
+/// Panics unless the message holds no location in the temp dir, where
+/// `names_no_location` says so.
+fn plan_error_at(
+    project: &str,
+    plan: &dyn Fn(&Path) -> String,
+    args: &[&str],
+    names_no_location: bool,
+) -> (Value, String) {
+    let dir = TempDir::new().expect("create the temp dir");
+    let root = dir.path().join(project);
+    let plan_path = root.join("plans/web.lusid");
+    for directory in ["plans", "files"] {
+        fs::create_dir_all(root.join(directory)).expect("create the directory");
+    }
+    fs::write(root.join("files/motd"), "hello\n").expect("write the source");
+    fs::write(dir.path().join("motd"), "hello\n").expect("write the file outside");
+    fs::write(&plan_path, plan(&root)).expect("write the plan file");
+
+    let mut all = vec!["--parse-only"];
+    all.extend(args);
+    let run = run_worker_at(dir.path(), &root, &plan_path, &all);
+
+    assert_eq!(run.code, Some(1), "{project}: {run}");
+    let ended = run.events.last().expect("a final event");
+    let error = &ended["RunEnded"]["Failed"]["error"];
+    assert_eq!(error["kind"], "Plan", "{project}: {run}");
+    assert_eq!(error["file"], "plans/web.lusid", "{project}: {run}");
+    let message = error["message"].as_str().expect("a message").to_owned();
+    if names_no_location {
+        let temp = dir.path().to_str().expect("the temp dir is UTF-8");
+        assert!(!message.contains(temp), "{project}: {message}");
+        assert!(!message.contains("\"/"), "{project}: {message}");
+    }
+    (error["span"]["start"].clone(), message)
+}
+
+/// Every way in refuses a host path that leads outside the project, as a
+/// string and as a value of `host_path()`, and a `host_path()` of an
+/// absolute path that lies in the project. The staged ways hold the
+/// project in another directory than the local way, with other
+/// directories above it, and say the same.
+#[test]
+fn a_worker_started_as_the_dev_and_the_remote_way_start_it_refuses_a_host_path_outside_the_project_and_an_absolute_host_path_as_the_local_way_does()
+ {
+    // From `plans/web.lusid` the project's directory is one `..` up.
+    let outside: [(&str, u32, &str); 3] = [
+        (r#""../../motd""#, 15, "../../motd"),
+        (r#"host_path("../../motd")"#, 15, "../../motd"),
+        // A typed path is joined on, and is named from the plan file's
+        // directory.
+        (
+            r#"host_path("../files") + "/../../motd""#,
+            15,
+            "../files/../../motd",
+        ),
+    ];
+    for (source, column, written) in outside {
+        let said: Vec<String> = PROJECTS
+            .iter()
+            .map(|project| {
+                let (start, message) = plan_error_at(project, &|_| sourcing(source), &[], true);
+                assert_eq!(start, json!({ "line": 9, "column": column }), "{source}");
+                message
+            })
+            .collect();
+        let refusal = format!(r#"Host-path "{written}" leads outside the project"#);
+        assert!(said[0].contains(&refusal), "{source}: {}", said[0]);
+        assert_eq!(said[1], said[0], "{source}: the remote way");
+        assert_eq!(said[2], said[0], "{source}: the dev way");
+    }
+
+    // The argument of `host_path(` stands at column 25. The path is as
+    // the plan wrote it, so the message holds it.
+    for project in PROJECTS {
+        let absolute = |root: &Path| {
+            let inside = root.join("files/motd");
+            sourcing(&format!(r#"host_path("{}")"#, inside.display()))
+        };
+        let (start, message) = plan_error_at(project, &absolute, &[], false);
+        assert_eq!(start, json!({ "line": 9, "column": 25 }), "{project}");
+        assert!(
+            message.contains("a path relative to the plan file that calls host_path()"),
+            "{project}: {message}"
+        );
+    }
+}
+
+/// A plan that takes a `host-path` param, `source`, and sources a file
+/// from it. The param's type is declared on line 6 from column 11.
+const SOURCING_FROM_A_PARAM: &str = r#"name: "scratch"
+version: "0.1.0"
+
+params:
+  source:
+    type: "host-path"
+
+setup: (params, system) =>
+  - module: "@resource/file"
+    id: "motd"
+    params:
+      state: "sourced"
+      source: params.source
+      path: "/tmp/never-made"
+"#;
+
+/// A relative `host-path` among a machine's `params` is resolved against
+/// the project's directory, by every way in: `lusid` hands the worker the
+/// entry's `params` as `--params`, and a check reads them the same.
+#[test]
+fn a_relative_host_path_among_a_machine_s_params_that_leads_outside_the_project_is_refused_alike_by_a_check_and_by_a_staged_run()
+ {
+    let params = r#"{"source":"./files/../../motd"}"#;
+    let refusal = r#"Host-path "./files/../../motd" leads outside the project"#;
+
+    let said: Vec<(Value, String)> = PROJECTS
+        .iter()
+        .map(|project| {
+            let plan = |_: &Path| SOURCING_FROM_A_PARAM.to_owned();
+            plan_error_at(project, &plan, &["--params", params], true)
+        })
+        .collect();
+    assert!(said[0].1.contains(refusal), "{}", said[0].1);
+    assert_eq!(said[1], said[0], "the remote way");
+    assert_eq!(said[2], said[0], "the dev way");
+
+    // A check, as `lusid check` runs one: in its own process, with the
+    // project where it is.
+    let dir = TempDir::new().expect("create the temp dir");
+    let root = dir.path().join("project");
+    fs::create_dir_all(root.join("plans")).expect("create the plan's directory");
+    fs::write(root.join("plans/web.lusid"), SOURCING_FROM_A_PARAM).expect("write the plan file");
+    let options = lusid_apply::CheckOptions {
+        root_path: root,
+        plan_id: lusid_plan::PlanId::Path("plans/web.lusid".into()),
+        params_json: Some(params.to_owned()),
+        secrets_dir: None,
+        system: serde_json::from_str(&declared()).expect("the declared system is one"),
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("build a runtime");
+    let mistake = runtime
+        .block_on(lusid_apply::check(options))
+        .expect_err("the plan has a mistake");
+    assert_eq!(mistake.message, said[0].1);
+    let mistake = serde_json::to_value(&mistake).expect("a mistake is written as JSON");
+    assert_eq!(mistake["span"]["start"], said[0].0);
+}
+
+/// A `..` that climbs out of a project reached through a symlink follows
+/// that symlink. It leads outside the project all the same, and is
+/// refused as that, as it is in a project reached by its real location.
+#[test]
+fn a_host_path_that_leaves_a_project_reached_through_a_symlink_is_refused_as_outside_the_project() {
+    let dir = TempDir::new().expect("create the temp dir");
+    let real = dir.path().join("real");
+    fs::create_dir_all(&real).expect("create the project");
+    fs::write(dir.path().join("motd"), "hello\n").expect("write the file outside");
+    fs::write(real.join("plan.lusid"), sourcing(r#""../motd""#)).expect("write the plan file");
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&real, &link).expect("create the symlink");
+
+    for root in [&real, &link] {
+        let run = run_worker_at(
+            dir.path(),
+            root,
+            &root.join("plan.lusid"),
+            &["--parse-only"],
+        );
+
+        assert_eq!(run.code, Some(1), "{}: {run}", root.display());
+        let ended = run.events.last().expect("a final event");
+        let error = &ended["RunEnded"]["Failed"]["error"];
+        assert_eq!(error["kind"], "Plan", "{}: {run}", root.display());
+        let message = error["message"].as_str().expect("a message");
+        assert!(
+            message.contains(r#"Host-path "../motd" leads outside the project"#),
+            "{}: {run}",
+            root.display()
         );
     }
 }

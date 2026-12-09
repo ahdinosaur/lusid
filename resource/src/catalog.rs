@@ -122,11 +122,11 @@ mod tests {
                 Kind::String => Value::String("x".into()),
                 Kind::Number => Value::Number(Number::from(1u32)),
                 Kind::Boolean => Value::Boolean(true),
-                Kind::HostPath => Value::HostPath(PathBuf::from("/plans/x")),
+                Kind::HostPath => Value::HostPath(PathBuf::from("/project/x")),
                 Kind::TargetPath => Value::String("/x".into()),
                 Kind::StringList => strings(&["x"]),
                 Kind::HostPathList => {
-                    Value::List(vec![spanned(Value::HostPath(PathBuf::from("/plans/x")))])
+                    Value::List(vec![spanned(Value::HostPath(PathBuf::from("/project/x")))])
                 }
             },
         }

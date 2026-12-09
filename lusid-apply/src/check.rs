@@ -62,7 +62,7 @@ pub struct Reads {
     pub plans: Vec<PathBuf>,
 
     /// Each `host-path` source an item reads, in the order of the items,
-    /// once for each that names it. A source may lie outside the project.
+    /// once for each that names it. Every one lies in the project.
     pub sources: Vec<HostSource>,
 }
 

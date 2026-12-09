@@ -1,11 +1,19 @@
 //! Parse `.lusid` Rimu source into a [`Plan`] value (with spans preserved for
 //! diagnostics).
 
-use std::{cell::RefCell, fmt, rc::Rc};
+use std::{
+    cell::RefCell,
+    fmt,
+    path::{Path, PathBuf},
+    rc::Rc,
+};
 
 use displaydoc::Display;
-use rimu::{ErrorReport, SourceId, Span, Spanned};
+use rimu::{
+    Environment, ErrorReport, Function, FunctionBody, SerdeValue, SourceId, Span, Spanned, Value,
+};
 use rimu_interop::FromRimu;
+use rimu_value::NativeFunction;
 use thiserror::Error;
 
 use lusid_params::innermost_span;
@@ -79,9 +87,57 @@ impl LoadError {
     }
 }
 
+/// What `host_path()` takes, as the error for another argument says it.
+const HOST_PATH_ARGUMENT: &str = "a path relative to the plan file that calls host_path()";
+
+/// The `host_path` a plan calls: a [`Value::HostPath`] of a relative
+/// string, joined to the directory of the plan file the call stands in.
+///
+/// It stands in for rimu's own, which takes an absolute path too and keeps
+/// it. Once joined, an absolute argument and a relative one are one value,
+/// so this call is the one place that can refuse an absolute path, and it
+/// does, wherever the path leads: the project is another directory on the
+/// next machine. Whether a relative one stays in the project is asked
+/// where the value is read (`lusid_params::parse_host_path`).
+fn host_path() -> Function {
+    let function = |span: Span, args: &[Spanned<Value>]| {
+        let (arg, arg_span) = args[0].clone().take();
+        let refused = |got: SerdeValue| rimu::EvalError::TypeError {
+            span: arg_span.clone(),
+            expected: HOST_PATH_ARGUMENT.into(),
+            got: Box::new(got),
+        };
+        let Value::String(written) = arg else {
+            return Err(refused(arg.into()));
+        };
+        if Path::new(&written).is_absolute() {
+            return Err(refused(SerdeValue::String(written)));
+        }
+        // A plan file is read at a location under the project's
+        // directory, so its source always has a directory.
+        let source = PathBuf::from(span.source().as_str());
+        let Some(source_dir) = source.parent() else {
+            return Err(rimu::EvalError::TypeError {
+                span: span.clone(),
+                expected: "a call of host_path() in a file that has a directory".into(),
+                got: Box::new(SerdeValue::String(span.source().as_str().to_owned())),
+            });
+        };
+        Ok(Spanned::new(
+            Value::HostPath(source_dir.join(written)),
+            span,
+        ))
+    };
+    Function {
+        args: vec!["arg".into()],
+        env: Rc::new(RefCell::new(Environment::new())),
+        body: FunctionBody::Native(NativeFunction::new("host_path", function)),
+    }
+}
+
 /// Parse Rimu source, evaluate it against an environment seeded with the Rimu stdlib,
 /// and project the resulting value into a [`Plan`] (name, version, params schema, setup
-/// function).
+/// function). The stdlib's `host_path` is lusid's own ([`host_path`]).
 ///
 /// The stdlib is in scope at both top-level evaluation and inside the `setup` closure
 /// it returns (the closure captures this environment), so plan authors can call
@@ -105,6 +161,7 @@ pub fn load(code: &str, source_id: SourceId) -> Result<Spanned<Plan>, LoadError>
     for (key, value) in rimu::create_stdlib() {
         env.insert(key, value);
     }
+    env.insert("host_path", SerdeValue::from(host_path()));
     let env = Rc::new(RefCell::new(env));
     let value = rimu::evaluate(&ast, env).map_err(Box::new)?;
     let plan =
@@ -126,5 +183,47 @@ setup: (params, ctx) => []
 "#;
         let source_id = SourceId::from("/tmp/test.lusid".to_string());
         load(code, source_id).expect("load should see to_string in scope");
+    }
+
+    /// `host_path` called with `argument`, in the plan file
+    /// `/project/plans/web.lusid`.
+    fn host_path_of(argument: Value) -> Result<Value, rimu::EvalError> {
+        let source = SourceId::from("/project/plans/web.lusid".to_string());
+        let call = Span::new(source.clone(), 10, 30);
+        let argument = Spanned::new(argument, Span::new(source, 20, 29));
+        rimu::call(call, host_path(), &[argument]).map(Spanned::into_inner)
+    }
+
+    #[test]
+    fn host_path_joins_a_relative_path_to_its_plan_file_s_directory() {
+        for (written, joined) in [
+            ("./files/motd", "/project/plans/./files/motd"),
+            ("../shared/motd", "/project/plans/../shared/motd"),
+        ] {
+            assert_eq!(
+                host_path_of(Value::String(written.into())).expect("a host path"),
+                Value::HostPath(PathBuf::from(joined))
+            );
+        }
+    }
+
+    /// Once joined to the plan file's directory an absolute path and a
+    /// relative one are one value, so the call refuses it, at the argument.
+    #[test]
+    fn host_path_refuses_an_absolute_path_wherever_it_leads_and_a_value_that_is_no_string() {
+        let absolute = |path: &str| Value::String(path.into());
+        let refused = [
+            absolute("/etc/hostname"),
+            absolute("/project/files/motd"),
+            Value::Number(3.into()),
+        ];
+        for argument in refused {
+            let error = host_path_of(argument.clone()).expect_err("the call refuses it");
+            let rimu::EvalError::TypeError { span, expected, .. } = error else {
+                panic!("{argument}: {error}");
+            };
+            assert_eq!(expected, HOST_PATH_ARGUMENT);
+            assert_eq!((span.start(), span.end()), (20, 29), "{argument}");
+        }
     }
 }

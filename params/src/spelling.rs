@@ -50,9 +50,53 @@ pub fn resolve_by_text(path: &Path) -> Result<PathBuf, DotDotAfterSymlink> {
     Ok(resolved)
 }
 
+/// Whether `path` leads outside the project at `root`, by its text alone:
+/// it is not under `root` as it is written, or a `..` in it climbs above
+/// `root`. No disk is read, so the answer is the same on every machine,
+/// whatever lies above the project there and whether or not the project
+/// is reached through a symlink.
+///
+/// `root` is absolute and spelled one way. `path` is a path joined under
+/// it, with its `.` and `..` still in it.
+pub fn leaves_project(root: &Path, path: &Path) -> bool {
+    let Ok(below) = path.strip_prefix(root) else {
+        return true;
+    };
+    let mut depth: usize = 0;
+    for component in below.components() {
+        match component {
+            Component::CurDir => {}
+            Component::Normal(_) => depth += 1,
+            Component::ParentDir => match depth.checked_sub(1) {
+                Some(above) => depth = above,
+                None => return true,
+            },
+            Component::RootDir | Component::Prefix(_) => return true,
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_path_leaves_the_project_where_its_text_climbs_above_the_root_or_is_not_under_it() {
+        let leaves = |path: &str| leaves_project(Path::new("/project"), Path::new(path));
+        assert!(!leaves("/project/files/motd"));
+        assert!(!leaves("/project/plans/../files/./motd"));
+        assert!(!leaves("/project/plans/.."));
+        assert!(leaves("/project/plans/../../motd"));
+        assert!(leaves("/project/../motd"));
+        // It leaves though it comes back: the text names the directory
+        // above the project, which is another on the next machine.
+        assert!(leaves("/project/../project/motd"));
+        assert!(leaves("/etc/motd"));
+        // A directory beside the project whose name begins as the
+        // project's does is outside it.
+        assert!(leaves("/project-b/motd"));
+    }
 
     fn resolved(path: &str) -> std::ffi::OsString {
         resolve_by_text(Path::new(path))

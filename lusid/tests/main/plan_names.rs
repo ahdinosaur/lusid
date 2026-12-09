@@ -28,6 +28,12 @@ setup: (params, system) =>
 /// A plan of one item `id`, which holds the file at `path` to what
 /// `source` holds, a host path as the plan writes it.
 fn sourcing(id: &str, source: &str, path: &Path) -> String {
+    sourcing_from(id, &format!("{source:?}"), path)
+}
+
+/// As [`sourcing`], with the source a rimu expression, which starts on
+/// line 9 at column 15.
+fn sourcing_from(id: &str, source: &str, path: &Path) -> String {
     format!(
         r#"name: "sourcing"
 version: "0.1.0"
@@ -37,7 +43,7 @@ setup: (params, system) =>
     id: "{id}"
     params:
       state: "sourced"
-      source: "{source}"
+      source: {source}
       path: "{}"
 "#,
         path.display()
@@ -420,6 +426,123 @@ fn a_plan_outside_the_project_is_refused_by_name() {
         "{}",
         error.message
     );
+}
+
+/// Hold that the plan of `project` is a plan error that says `refusal`, on
+/// line 9 at `column`, in a check, a preview and an apply on this machine,
+/// and that the apply made nothing. With `names_no_location`, the message
+/// holds no location in the project's temp dir.
+fn assert_host_path_refused(
+    project: &ScratchProject,
+    refusal: &str,
+    column: usize,
+    names_no_location: bool,
+) {
+    let place = format!("(plan): {PLAN_NAME}:9:{column}: ");
+
+    let checked = project.lusid(&["check", MACHINE]);
+    assert_eq!(checked.code, Some(1), "{checked}");
+    assert!(
+        checked
+            .stdout
+            .starts_with(&format!("[mistake] {MACHINE} {place}"))
+            && checked.stdout.contains(refusal),
+        "{checked}"
+    );
+
+    let (error, file, start) = plan_error(project);
+    assert_eq!(file, PLAN_NAME);
+    assert_eq!((start.line, start.column), (9, column));
+    assert!(error.message.contains(refusal), "{}", error.message);
+    if names_no_location {
+        let temp = project.project_dir();
+        let temp = temp.parent().expect("the project is in the temp dir");
+        for said in [&error.message, &checked.stdout] {
+            assert!(!said.contains(&*temp.to_string_lossy()), "{said}");
+        }
+    }
+
+    let run = project.lusid(&["--no-tui", "apply", MACHINE, "-y"]);
+    assert_eq!(run.code, Some(1), "{run}");
+    assert!(
+        final_line(&run).starts_with(&format!("run failed {place}")),
+        "{run}"
+    );
+    assert!(!project.target().exists(), "{run}");
+}
+
+/// Every file a plan reads lies in the project. A host path that leads
+/// outside it names another file where a copy of the project is read, in
+/// a dev VM or over SSH, or none.
+#[test]
+fn a_relative_host_path_that_leads_outside_the_project_is_a_plan_error_at_the_path_s_place_in_a_check_and_a_local_run()
+ {
+    let project = ScratchProject::new();
+    // The file is there: the path is refused for where it leads.
+    project.keep("motd", "hello\n");
+    project.write_plan(&sourcing("motd", "../motd", &project.target()));
+    assert_host_path_refused(
+        &project,
+        r#"Host-path "../motd" leads outside the project"#,
+        15,
+        true,
+    );
+
+    // From a plan file below the project's directory too, by a path that
+    // goes down before it climbs out.
+    project.plan_at("./plans/web.lusid");
+    project.write_at(
+        "plans/web.lusid",
+        &sourcing("motd", "./files/../../../motd", &project.target()),
+    );
+    let (error, file, start) = plan_error(&project);
+    assert_eq!(file, "plans/web.lusid");
+    assert_eq!((start.line, start.column), (9, 15));
+    assert!(
+        error
+            .message
+            .contains(r#"Host-path "./files/../../../motd" leads outside the project"#),
+        "{}",
+        error.message
+    );
+}
+
+/// A value of `host_path()` is held to the rule a string is. And an
+/// absolute argument is refused wherever it leads, a file of the project
+/// among them: the project is another directory on the next machine.
+#[test]
+fn host_path_called_with_a_path_that_leads_outside_the_project_or_with_an_absolute_path_inside_it_is_a_plan_error_at_its_place_in_a_check_and_a_local_run()
+ {
+    let project = ScratchProject::new();
+    project.keep("motd", "hello\n");
+    let plan = sourcing_from("motd", r#"host_path("../motd")"#, &project.target());
+    project.write_plan(&plan);
+    assert_host_path_refused(
+        &project,
+        r#"Host-path "../motd" leads outside the project"#,
+        15,
+        true,
+    );
+
+    // The argument stands after `host_path(`, at column 25. The message
+    // holds the path as the plan wrote it.
+    let project = ScratchProject::new();
+    project.write_at("motd", "hello\n");
+    let inside = project.project_dir().join("motd");
+    let call = format!(r#"host_path("{}")"#, inside.display());
+    project.write_plan(&sourcing_from("motd", &call, &project.target()));
+    assert_host_path_refused(
+        &project,
+        "a path relative to the plan file that calls host_path()",
+        25,
+        false,
+    );
+
+    // The same file by a relative path is sound.
+    let relative = sourcing_from("motd", r#"host_path("./motd")"#, &project.target());
+    project.write_plan(&relative);
+    let checked = project.lusid(&["check", MACHINE]);
+    assert_eq!(checked.code, Some(0), "{checked}");
 }
 
 /// Have `project`'s machine take the plan `plan`, and hold that a preview

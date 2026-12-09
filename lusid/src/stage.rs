@@ -4,10 +4,11 @@
 //! Such a run reads a copy of the project that `lusid` staged on its
 //! machine. The plan is read here first, as a check reads it
 //! ([`lusid_apply::reads`]), which gives every plan file and every
-//! `host-path` source it names. The directory of the machine's plan file
-//! is staged whole, and each of the others that lies in the project is
-//! staged at its own place there ([`beside`]). So the staged run finds the
-//! files of the project that a check of the plan found.
+//! `host-path` source it names. Each lies in the project: a plan that
+//! names one outside it does not read. The directory of the machine's plan
+//! file is staged whole, and each of the others is staged at its own place
+//! in the project ([`beside`]). So the staged run finds the files that a
+//! check of the plan found.
 //!
 //! A source under the project's secrets directory is staged as any other
 //! is. The worker's own secrets are staged beside the staged project, so
@@ -36,9 +37,9 @@ use crate::reach::{Beside, Mode};
 /// (`Job::secrets_place`). The directory is spelled as a file's secret mark
 /// spells it, by its text.
 ///
-/// `None` for a secrets directory outside the project: a source under it
-/// lies outside the project too, and is not staged. `None` for a read of
-/// the records, which stages no project.
+/// `None` for a secrets directory outside the project: no plan reads a
+/// source under it, which lies outside the project too. `None` for a read
+/// of the records, which stages no project.
 ///
 /// A secrets directory with a `..` that follows a symlink starts no run:
 /// the staged copy holds no symlink, so its text would lead the worker to
@@ -57,9 +58,7 @@ pub(crate) fn secrets_place(
 
 /// What `reads` holds of the project at `root` beside the directory of
 /// the plan file `plan`: each file and directory to stage at its own
-/// place, in the order of the places, and each source that is left
-/// because it lies outside the project, so that the staged project has no
-/// place for it.
+/// place, in the order of the places.
 ///
 /// What lies under the plan file's directory is staged with it, and what
 /// lies under a directory listed here is staged with that, so neither is
@@ -70,9 +69,8 @@ pub(crate) fn secrets_place(
 /// it, and is listed: put for itself, a file or a directory is read
 /// through a symlink, and stands at the place the plan's text gives it.
 /// This is the one read of the disk here.
-pub(crate) fn beside(reads: &Reads, root: &Path, plan: &PlanId) -> (Vec<Beside>, Vec<PathBuf>) {
+pub(crate) fn beside(reads: &Reads, root: &Path, plan: &PlanId) -> Vec<Beside> {
     let mut found = BTreeSet::new();
-    let mut left = Vec::new();
     for location in &reads.plans {
         match location.strip_prefix(root) {
             Ok(place) => {
@@ -82,9 +80,8 @@ pub(crate) fn beside(reads: &Reads, root: &Path, plan: &PlanId) -> (Vec<Beside>,
         }
     }
     for source in &reads.sources {
-        let path = source.path();
-        let Ok(place) = path.strip_prefix(root) else {
-            left.push(path.to_path_buf());
+        let Ok(place) = source.path().strip_prefix(root) else {
+            debug_assert!(false, "a source outside the project was read");
             continue;
         };
         found.insert(match source {
@@ -114,7 +111,7 @@ pub(crate) fn beside(reads: &Reads, root: &Path, plan: &PlanId) -> (Vec<Beside>,
         beside.push(entry.clone());
     }
     beside.sort_by(|a, b| a.place().cmp(b.place()));
-    (beside, left)
+    beside
 }
 
 /// Whether the copy of the directory at `directory` holds what is at
@@ -161,8 +158,6 @@ pub(crate) async fn refused_before_the_reach(
 /// file's directory, in the project at `root`: [`beside`], of the plan as
 /// it reads on this machine for the machine the entry declares, as a check
 /// reads it. A read of the records stages no plan, and reads none here.
-///
-/// A source that is left is logged by its path.
 ///
 /// A plan that this read refuses for a `..` that follows a symlink starts
 /// no run: the error is that refusal, as a check gives it
@@ -211,15 +206,7 @@ pub(crate) async fn read_beside(
             return Ok(Vec::new());
         }
     };
-    let (beside, left) = beside(&reads, root, plan);
-    for path in left {
-        tracing::warn!(
-            source = %path.display(),
-            "a host-path source the plan reads lies outside the project and is not staged, \
-             so the run will not find it"
-        );
-    }
-    Ok(beside)
+    Ok(beside(&reads, root, plan))
 }
 
 #[cfg(test)]
@@ -344,7 +331,7 @@ setup: (params, system) =>
             ],
         );
 
-        let (beside, left) = beside(&reads, Path::new("/project"), &web());
+        let beside = beside(&reads, Path::new("/project"), &web());
 
         assert_eq!(
             beside,
@@ -355,7 +342,6 @@ setup: (params, system) =>
                 Beside::Directory(PathBuf::from("site")),
             ]
         );
-        assert_eq!(left, [] as [PathBuf; 0]);
     }
 
     /// The copy of a directory leaves out each symlink in it. So what a
@@ -394,7 +380,7 @@ setup: (params, system) =>
             ],
         };
 
-        let (beside, left) = beside(&reads, root, &web());
+        let beside = beside(&reads, root, &web());
 
         assert_eq!(
             beside,
@@ -407,7 +393,6 @@ setup: (params, system) =>
                 Beside::File(PathBuf::from("site/assets/logo")),
             ]
         );
-        assert_eq!(left, [] as [PathBuf; 0]);
     }
 
     /// The directory of a plan file at the top of the project is the
@@ -428,21 +413,16 @@ setup: (params, system) =>
         };
         let plan = PlanId::Path(PathBuf::from("plan.lusid"));
 
-        let (beside, left) = beside(&reads, Path::new("/project"), &plan);
+        let beside = beside(&reads, Path::new("/project"), &plan);
 
         assert_eq!(beside, []);
-        assert_eq!(left, [] as [PathBuf; 0]);
     }
 
     #[test]
-    fn a_source_outside_the_project_is_left_and_one_under_the_secrets_directory_is_staged_as_any_other()
-     {
+    fn a_source_under_the_secrets_directory_is_staged_as_any_other() {
         let reads = reads(
             &[],
             vec![
-                file("/elsewhere/motd"),
-                // A name that only starts as the project's does.
-                directory("/project-two/site"),
                 file("/project/secrets/token"),
                 directory("/project/secrets/keys"),
                 // Staged with the directory above.
@@ -451,7 +431,7 @@ setup: (params, system) =>
             ],
         );
 
-        let (beside, left) = beside(&reads, Path::new("/project"), &web());
+        let beside = beside(&reads, Path::new("/project"), &web());
 
         assert_eq!(
             beside,
@@ -459,13 +439,6 @@ setup: (params, system) =>
                 Beside::File(PathBuf::from("files/motd")),
                 Beside::Directory(PathBuf::from("secrets/keys")),
                 Beside::File(PathBuf::from("secrets/token")),
-            ]
-        );
-        assert_eq!(
-            left,
-            [
-                PathBuf::from("/elsewhere/motd"),
-                PathBuf::from("/project-two/site"),
             ]
         );
     }

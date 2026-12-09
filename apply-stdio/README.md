@@ -183,7 +183,8 @@ machine holds it:
   same by every way in and in every start of a run, wherever the worker's
   machine holds the project. The project's own directory is `""`.
 - `Outside` is a source that is not in the project, as the absolute path
-  the worker reads it at. No way in stages such a source.
+  the worker reads it at. No run sends one: a plan that names a source
+  outside the project is a plan error.
 - The name stands wherever an event holds a source: the `source` of a
   `file` or a `directory` item, in its params (1), its atom (2), its
   change (4b), its operations (4c) and the change set.

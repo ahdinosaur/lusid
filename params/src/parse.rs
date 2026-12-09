@@ -18,7 +18,7 @@
 //! - [`parse_host_path`] resolves a relative string against the source
 //!   span's parent directory. Absolute strings are rejected - they have no
 //!   anchoring source dir to credit, and forwarded host paths arrive
-//!   typed.
+//!   typed. Either way a path that leads outside the project is refused.
 //! - [`parse_target_path`] requires an absolute path, typed or a string,
 //!   and refuses a second spelling of one location, as `/etc/a/../b`.
 //!
@@ -49,7 +49,10 @@ use indexmap::IndexMap;
 use rimu::{Number, Span, Spanned, Value};
 use thiserror::Error;
 
-use crate::{ParamsContext, SourceName, innermost_span, spelling::resolve_by_text};
+use crate::{
+    ParamsContext, SourceName, innermost_span,
+    spelling::{leaves_project, resolve_by_text},
+};
 
 /// A value an error quotes back, written as a plan writes it: a string or a
 /// path in quotes, a list and an object with their items, and no span.
@@ -137,6 +140,9 @@ pub enum ParseError {
     /// Host-path string "{value}" must be relative
     HostPathNotRelative { value: String },
 
+    /// Host-path "{value}" leads outside the project: every file a plan reads lies in the project, the directory that holds lusid.toml
+    HostPathOutsideProject { value: String },
+
     /// Cannot resolve relative host-path "{value}": its value-span source ({source_id:?}) has no parent directory to anchor against. This usually means the value came from CLI `--params` JSON (empty source) or a synthesised string. Declare the field as `host-path` in the plan's params schema so [`crate::validate`] coerces it once at the plan boundary against `ctx.root_path`.
     HostPathNoSourceDir { value: String, source_id: String },
 
@@ -203,6 +209,7 @@ impl ParseError {
             Self::TypeMismatch { .. }
             | Self::NumberOutOfRangeU32 { .. }
             | Self::HostPathNotRelative { .. }
+            | Self::HostPathOutsideProject { .. }
             | Self::HostPathNoSourceDir { .. }
             | Self::TargetPathNotAbsolute { .. }
             | Self::TargetPathNotOneSpelling { .. }
@@ -226,6 +233,7 @@ impl ParseError {
             Self::TypeMismatch { .. }
             | Self::NumberOutOfRangeU32 { .. }
             | Self::HostPathNotRelative { .. }
+            | Self::HostPathOutsideProject { .. }
             | Self::HostPathNoSourceDir { .. }
             | Self::HostPathDotDotAfterSymlink { .. }
             | Self::TargetPathNotAbsolute { .. }
@@ -589,28 +597,47 @@ pub fn parse_u32(value: Spanned<Value>) -> Result<u32, Spanned<ParseError>> {
         .ok_or_else(|| Spanned::new(ParseError::NumberOutOfRangeU32 { value: number }, span))
 }
 
-/// Parse a host-path field into a [`PathBuf`].
+/// Parse a host-path field into a [`PathBuf`], for the project at `root`.
 ///
 /// Accepts either:
-/// - a [`Value::HostPath`] produced by Rimu's `host_path("./rel")` stdlib
-///   (already resolved against its source dir at construction time), or
+/// - a [`Value::HostPath`], made by `host_path("./rel")` or from a plan's
+///   `host-path` param (already joined to its source dir where it was
+///   made), or
 /// - a [`Value::String`] holding a *relative* path, which is resolved here
 ///   against the source span's parent directory - preserving behaviour for
 ///   plans that wrote `source: "./gitconfig"` rather than
 ///   `source: host_path("./gitconfig")`.
 ///
-/// Either way the path is spelled one way, by [`resolve_by_text`]: it holds
-/// no `.` and no `..`, so one host file that two plan files reach by
-/// different relative paths has one location. A `..` that follows a symlink
-/// is refused.
+/// Either way the path lies in the project, by its text
+/// ([`leaves_project`]): one that leads outside it is refused, whatever
+/// lies above the project on this machine. And it is spelled one way, by
+/// [`resolve_by_text`]: it holds no `.` and no `..`, so one host file that
+/// two plan files reach by different relative paths has one location. A
+/// `..` that follows a symlink is refused.
 ///
-/// The result is absolute where the source is: the worker reads every plan
-/// file from under its root, which it holds as an absolute path. No symlink
-/// is followed.
-pub fn parse_host_path(value: Spanned<Value>) -> Result<PathBuf, Spanned<ParseError>> {
+/// The result is absolute, under `root`: the worker reads every plan file
+/// from under its root, which it holds as an absolute path. No symlink is
+/// followed.
+pub fn parse_host_path(value: Spanned<Value>, root: &Path) -> Result<PathBuf, Spanned<ParseError>> {
     let (value, span) = value.take();
-    let path = match value {
-        Value::HostPath(path) => path,
+    let source = span.source();
+    let source_dir = Path::new(source.as_str()).parent();
+    // A path is named in an error from the plan file's directory where it
+    // is under it, which is how the plan wrote it, and else from the
+    // project's. Every path a plan can give is joined under one of the
+    // two, so the message holds no location on the worker's machine.
+    let written = |path: &Path| {
+        [source_dir, Some(root)]
+            .into_iter()
+            .flatten()
+            .filter_map(|dir| path.strip_prefix(dir).ok())
+            .find(|under| !under.as_os_str().is_empty())
+            .unwrap_or(path)
+            .to_string_lossy()
+            .into_owned()
+    };
+    let (path, string) = match value {
+        Value::HostPath(path) => (path, None),
         Value::String(s) => {
             let value_path = PathBuf::from(&s);
             // Forwarded host paths arrive typed as `Value::HostPath` -
@@ -623,17 +650,16 @@ pub fn parse_host_path(value: Spanned<Value>) -> Result<PathBuf, Spanned<ParseEr
                     span,
                 ));
             }
-            let source_id = span.source().as_str().to_owned();
-            let Some(source_dir) = Path::new(&source_id).parent() else {
+            let Some(source_dir) = source_dir else {
                 return Err(Spanned::new(
                     ParseError::HostPathNoSourceDir {
                         value: s,
-                        source_id,
+                        source_id: source.as_str().to_owned(),
                     },
                     span,
                 ));
             };
-            source_dir.join(value_path)
+            (source_dir.join(value_path), Some(s))
         }
         other => {
             return Err(Spanned::new(
@@ -645,22 +671,17 @@ pub fn parse_host_path(value: Spanned<Value>) -> Result<PathBuf, Spanned<ParseEr
             ));
         }
     };
+    // Asked of the text before the disk: a `..` that climbs out of a
+    // project reached through a symlink follows that symlink, and is
+    // outside the project all the same.
+    if leaves_project(root, &path) {
+        let value = string.unwrap_or_else(|| written(&path));
+        return Err(Spanned::new(
+            ParseError::HostPathOutsideProject { value },
+            span,
+        ));
+    }
     resolve_by_text(&path).map_err(|error| {
-        // Both are named from the plan file's directory where they are
-        // under it, so the message holds no location on the worker's
-        // machine. That directory itself has no name from there, so where
-        // it is the symlink it is named by where it is, as a symlink
-        // above it is.
-        let source = span.source();
-        let source_dir = Path::new(source.as_str()).parent();
-        let written = |path: &Path| {
-            source_dir
-                .and_then(|dir| path.strip_prefix(dir).ok())
-                .filter(|under| !under.as_os_str().is_empty())
-                .unwrap_or(path)
-                .to_string_lossy()
-                .into_owned()
-        };
         let error = ParseError::HostPathDotDotAfterSymlink {
             value: written(&error.path),
             symlink: written(&error.symlink),
@@ -678,7 +699,7 @@ fn parse_source_name(
     root: &Path,
 ) -> Result<Spanned<SourceName>, Spanned<ParseError>> {
     let span = value.span();
-    let location = parse_host_path(value)?;
+    let location = parse_host_path(value, root)?;
     Ok(Spanned::new(SourceName::within(root, &location), span))
 }
 
@@ -844,32 +865,75 @@ mod tests {
         assert_eq!(named("/stage/runs/b/project", "../files/motd"), in_project);
     }
 
+    /// The refusal of the host path `value`, read in the project at
+    /// `/home/ada/project`.
+    fn refused_as_outside(value: Value, source: Span) -> String {
+        let root = Path::new("/home/ada/project");
+        let error = parse_host_path(Spanned::new(value, source.clone()), root).unwrap_err();
+        assert_eq!(error.span(), source);
+        match error.into_inner() {
+            ParseError::HostPathOutsideProject { value } => value,
+            other => panic!("expected HostPathOutsideProject, got {other:?}"),
+        }
+    }
+
+    /// The refusal names the path as the plan wrote it, which holds no
+    /// location on the machine that reads the plan.
     #[test]
-    fn a_host_path_field_that_leads_outside_the_project_keeps_the_path_it_leads_to() {
+    fn a_host_path_that_leads_outside_the_project_is_refused_by_the_path_as_the_plan_wrote_it() {
+        let web = || span("/home/ada/project/plans/web.lusid");
+        let string = |written: &str| Value::String(written.into());
+        let typed = |location: &str| Value::HostPath(PathBuf::from(location));
+
+        for written in ["../../shared/motd", "./../files/../../motd"] {
+            assert_eq!(refused_as_outside(string(written), web()), written);
+        }
+        // A typed value was joined to the directory of the plan file that
+        // made it. Where that is the file it is read in, it is named as
+        // that file wrote it.
         assert_eq!(
-            named("/home/ada/project", "../../shared/motd"),
-            SourceName::Outside("/home/ada/shared/motd".into())
+            refused_as_outside(typed("/home/ada/project/plans/../../shared/motd"), web()),
+            "../../shared/motd"
+        );
+        // Read in another plan file, or in none, it is named from the
+        // project's directory.
+        for source in [span("/home/ada/project/shared/tools.lusid"), empty_span()] {
+            assert_eq!(
+                refused_as_outside(typed("/home/ada/project/plans/../../motd"), source),
+                "plans/../../motd"
+            );
+        }
+        // A path that leaves the project and comes back names the
+        // directory above the project, which is another on the next
+        // machine.
+        assert_eq!(
+            refused_as_outside(string("../../project/files/motd"), web()),
+            "../../project/files/motd"
         );
     }
 
     #[test]
     fn parse_host_path_passes_through_typed_value() {
-        let value = Spanned::new(Value::HostPath(PathBuf::from("/abs")), empty_span());
-        let result = parse_host_path(value).expect("ok");
-        assert_eq!(result, PathBuf::from("/abs"));
+        let value = Spanned::new(Value::HostPath(PathBuf::from("/abs/motd")), empty_span());
+        let result = parse_host_path(value, Path::new("/abs")).expect("ok");
+        assert_eq!(result, PathBuf::from("/abs/motd"));
     }
 
     #[test]
     fn parse_host_path_resolves_relative_string_against_file_source_dir() {
         let value = Spanned::new(Value::String("bar".into()), span("/plans/foo.lusid"));
-        let result = parse_host_path(value).expect("ok");
+        let result = parse_host_path(value, Path::new("/plans")).expect("ok");
         assert_eq!(result, PathBuf::from("/plans/bar"));
     }
 
     #[test]
     fn parse_host_path_spells_a_path_one_way_whichever_plan_file_reaches_it() {
         let from = |source: &str, written: &str| {
-            parse_host_path(Spanned::new(Value::String(written.into()), span(source))).expect("ok")
+            parse_host_path(
+                Spanned::new(Value::String(written.into()), span(source)),
+                Path::new("/plans"),
+            )
+            .expect("ok")
         };
         let shared = PathBuf::from("/plans/shared/motd");
         assert_eq!(from("/plans/a/web.lusid", "../shared/motd"), shared);
@@ -877,7 +941,7 @@ mod tests {
         // A typed value was joined where it was made, and is spelled here.
         let typed = Value::HostPath(PathBuf::from("/plans/a/./../shared/motd"));
         assert_eq!(
-            parse_host_path(Spanned::new(typed, empty_span())).expect("ok"),
+            parse_host_path(Spanned::new(typed, empty_span()), Path::new("/plans")).expect("ok"),
             shared
         );
     }
@@ -892,7 +956,7 @@ mod tests {
         let source = plan.to_str().expect("the temp dir's path is UTF-8");
 
         let value = Spanned::new(Value::String("./linked/../motd".into()), span(source));
-        let err = parse_host_path(value).unwrap_err();
+        let err = parse_host_path(value, dir.path()).unwrap_err();
         // Both are named from the plan file's directory.
         assert_eq!(
             err.inner().to_string(),
@@ -904,7 +968,7 @@ mod tests {
     fn parse_host_path_rejects_absolute_string() {
         // An absolute string for a `host-path` field cannot be a flattened forwarded value.
         let value = Spanned::new(Value::String("/abs".into()), span("/plans/foo.lusid"));
-        let err = parse_host_path(value).unwrap_err();
+        let err = parse_host_path(value, Path::new("/plans")).unwrap_err();
         assert!(matches!(
             err.inner(),
             ParseError::HostPathNotRelative { .. }
@@ -913,9 +977,11 @@ mod tests {
 
     /// From the plan file's directory that directory itself has no name,
     /// so where it is the symlink the `..` follows, the refusal names it
-    /// by where it is: a name a reader can find.
+    /// by its place in the project: a name a reader can find, and one
+    /// that holds no location on the machine.
     #[test]
-    fn the_refusal_of_a_host_path_names_the_symlink_where_it_is_the_plan_file_s_own_directory() {
+    fn the_refusal_of_a_host_path_names_the_symlink_by_its_place_in_the_project_where_it_is_the_plan_file_s_own_directory()
+     {
         let dir = tempfile::tempdir().expect("create the temp dir");
         std::fs::create_dir(dir.path().join("real")).expect("create the real directory");
         let plans = dir.path().join("plans");
@@ -924,12 +990,12 @@ mod tests {
         let source = plan_file.to_str().expect("the temp dir is UTF-8");
 
         let value = Spanned::new(Value::String("../motd".into()), span(source));
-        let error = parse_host_path(value).unwrap_err();
+        let error = parse_host_path(value, dir.path()).unwrap_err();
 
         match error.inner() {
             ParseError::HostPathDotDotAfterSymlink { value, symlink } => {
                 assert_eq!(value, "../motd");
-                assert_eq!(Path::new(symlink), plans);
+                assert_eq!(symlink, "plans");
             }
             other => panic!("expected HostPathDotDotAfterSymlink, got {other:?}"),
         }
@@ -942,7 +1008,7 @@ mod tests {
     #[test]
     fn parse_host_path_empty_source_returns_no_source_dir_error() {
         let value = Spanned::new(Value::String("bar".into()), empty_span());
-        let err = parse_host_path(value).unwrap_err();
+        let err = parse_host_path(value, Path::new("/plans")).unwrap_err();
         match err.inner() {
             ParseError::HostPathNoSourceDir { value, source_id } => {
                 assert_eq!(value, "bar");
@@ -1023,7 +1089,7 @@ mod tests {
         ]);
         let parsed = parse_list(Spanned::new(items, empty_span()), |item| {
             let span = item.span();
-            parse_host_path(item).map(|path| Spanned::new(path, span))
+            parse_host_path(item, Path::new("/host")).map(|path| Spanned::new(path, span))
         })
         .expect("ok");
         assert_eq!(parsed.len(), 2);

@@ -16,7 +16,7 @@ pub use crate::parse::{
     parse_list, parse_number, parse_string, parse_target_path, parse_u32,
 };
 pub use crate::source::SourceName;
-pub use crate::spelling::{DotDotAfterSymlink, resolve_by_text};
+pub use crate::spelling::{DotDotAfterSymlink, leaves_project, resolve_by_text};
 
 use std::{
     fmt,
@@ -623,6 +623,7 @@ fn coerce_type(
         // HostPath: typed values pass through unchanged; relative strings get
         // resolved against the value-span's source dir (or `ctx.root_path` if
         // the span has no real source) and re-emitted as a typed `Value::HostPath`.
+        // One that leads outside the project is refused.
         // The rewrite is what fixes parent → sub-plan forwarding: the parent's
         // validate produces a typed path, and rimu's `Environment` stores
         // typed `SpannedValue` directly, so the sub-plan never sees a string.
@@ -638,8 +639,18 @@ fn coerce_type(
                     )),
                 });
             }
-            let origin = coerce_origin(&span, ctx);
-            Ok(Spanned::new(Value::HostPath(origin.join(path)), span))
+            let location = coerce_origin(&span, ctx).join(path);
+            // Refused here, where the path is still as it was written.
+            if leaves_project(ctx.root_path(), &location) {
+                return Err(ValidateValueError::Parse {
+                    expected_type: Box::new(param_type.clone()),
+                    error: Box::new(Spanned::new(
+                        ParseError::HostPathOutsideProject { value: s },
+                        span,
+                    )),
+                });
+            }
+            Ok(Spanned::new(Value::HostPath(location), span))
         }
 
         // TargetPath: typed or a string, held to the rule a resource holds its
@@ -993,15 +1004,49 @@ mod tests {
     #[test]
     fn coerces_relative_string_using_file_source_dir() {
         let schema = struct_schema(vec![("path", ParamType::HostPath, false)]);
-        let span = file_span("/plans/foo.lusid");
+        let span = file_span("/project/root/plans/foo.lusid");
         let value = obj(vec![("path", Value::String("bar".into()))], span);
         let coerced = validate(Some(&schema), Some(value), &ctx())
             .expect("ok")
             .expect("some");
         let map = unwrap_object(coerced);
         match map.get("path").expect("path field").inner() {
-            Value::HostPath(p) => assert_eq!(p, &PathBuf::from("/plans/bar")),
+            Value::HostPath(p) => assert_eq!(p, &PathBuf::from("/project/root/plans/bar")),
             other => panic!("expected HostPath, got {other:?}"),
+        }
+    }
+
+    /// A relative string that leads outside the project is refused where
+    /// it is made a host path, by the text it was written as: one written
+    /// in a plan file, and one given on the command line, which is
+    /// resolved against the project's directory.
+    #[test]
+    fn a_relative_string_for_a_host_path_that_leads_outside_the_project_is_refused_as_written() {
+        let schema = struct_schema(vec![("path", ParamType::HostPath, false)]);
+        let cases = [
+            (file_span("/project/root/plans/foo.lusid"), "../../../bar"),
+            (empty_span(), "../bar"),
+            (empty_span(), "files/../../bar"),
+        ];
+        for (span, written) in cases {
+            let value = obj(vec![("path", Value::String(written.into()))], span);
+            let err = validate(Some(&schema), Some(value), &ctx()).unwrap_err();
+            let ParamsValidationError::Struct(boxed) = err else {
+                panic!("expected Struct error");
+            };
+            match boxed.errors.first() {
+                Some(ParamValidationError::InvalidParam { error, .. }) => assert!(
+                    matches!(
+                        error.as_ref(),
+                        ValidateValueError::Parse { error, .. } if matches!(
+                            error.inner(),
+                            ParseError::HostPathOutsideProject { value } if value == written
+                        )
+                    ),
+                    "expected HostPathOutsideProject, got {error:?}"
+                ),
+                other => panic!("expected InvalidParam, got {other:?}"),
+            }
         }
     }
 

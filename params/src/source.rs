@@ -19,8 +19,12 @@ use serde::{Deserialize, Serialize};
 /// project's directory as this machine holds it.
 ///
 /// `Outside` holds a source that is not in the project: the absolute path
-/// it is read at. No way in stages such a source, so it is one the machine
-/// the plan is read on holds at that path itself.
+/// it is read at. No plan gives one: a `host-path` that leads outside the
+/// project is a plan error ([`parse_host_path`](crate::parse_host_path)).
+///
+/// TODO(cc): remove `Outside`, and have `within` refuse a location that is
+/// not under the root, with the next change that raises the stream's
+/// version: the variant is on the wire.
 ///
 /// Each holds its path as text, so two names are equal where they are
 /// written the same, which is how an atom and an approved change are
@@ -47,12 +51,6 @@ impl SourceName {
     /// The name of the source at `location`, for the project at `root`.
     /// Both are absolute and spelled one way, by their text
     /// ([`resolve_by_text`](crate::resolve_by_text)).
-    ///
-    /// Note(cc): a relative `host-path` that climbs out of a staged
-    /// project lands beside it, in the directory of that one start, so its
-    /// name holds that directory and differs in the next start. Nothing
-    /// but lusid's own staged files is there to read. A `host-path` held
-    /// in the project would end the case.
     pub fn within(root: &Path, location: &Path) -> Self {
         let text = |path: &Path| Box::from(path.to_string_lossy());
         match location.strip_prefix(root) {

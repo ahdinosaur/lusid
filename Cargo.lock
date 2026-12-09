@@ -2853,6 +2853,7 @@ dependencies = [
  "lusid-tree",
  "rimu",
  "rimu-interop",
+ "rimu-value",
  "serde",
  "serde_json",
  "tempfile",
