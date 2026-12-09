@@ -1824,7 +1824,7 @@ async fn read_plan(
     // as their project root, not the CWD lusid-apply happens to run from.
     // A run in a dev VM or over SSH resolves it the same way, against the
     // project's directory as its machine holds it: `lusid` stages the file
-    // there, at its place in the project.
+    // there, at its place in the project, or the dev VM mounts the project.
     let params_ctx = ParamsContext::new(root_path);
 
     // Parse + evaluate to a tree of resource params.

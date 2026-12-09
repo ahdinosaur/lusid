@@ -82,6 +82,97 @@ fn a_worker_told_what_was_staged_for_its_run_removes_it_at_the_run_s_end_however
     assert_eq!(holds(&machine.runs()), Vec::<String>::new());
 }
 
+/// Every file under `dir`, by its place there, with its bytes, or for a
+/// symlink the link's text.
+fn files_under(dir: &Path) -> Vec<(String, Vec<u8>)> {
+    fn walk(dir: &Path, top: &Path, found: &mut Vec<(String, Vec<u8>)>) {
+        for entry in fs::read_dir(dir).expect("read the directory") {
+            let path = entry.expect("read an entry").path();
+            let place = path.strip_prefix(top).expect("under the top");
+            let place = place.to_string_lossy().into_owned();
+            let kind = fs::symlink_metadata(&path).expect("read the entry");
+            if kind.is_symlink() {
+                let text = fs::read_link(&path).expect("read the link");
+                found.push((place, text.to_string_lossy().into_owned().into_bytes()));
+            } else if kind.is_dir() {
+                found.push((place, Vec::new()));
+                walk(&path, top, found);
+            } else {
+                found.push((place, fs::read(&path).expect("read the file")));
+            }
+        }
+    }
+    let mut found = Vec::new();
+    walk(dir, dir, &mut found);
+    found.sort();
+    found
+}
+
+/// A run in a dev VM that mounts the project is told the project where
+/// it stands, as `--root`, and the directory that was staged for the run
+/// alone, which holds its secrets and its change set and nothing of the
+/// project. It removes that directory at its end, and no file under
+/// `--root`. A `linked` item's link leads into `--root`, so it reads its
+/// source once the run has ended, and a second run finds it as wanted.
+#[test]
+fn a_worker_told_a_root_outside_its_run_s_directory_removes_that_directory_at_the_run_s_end_and_leaves_every_file_under_the_root()
+ {
+    let scratch = Scratch::where_a_program_runs();
+    let machine = Machine::in_dir(scratch.dir.path());
+    let mount = scratch.dir.path().join("mount");
+    fs::create_dir_all(mount.join("files/nvim")).expect("make the project");
+    fs::write(mount.join("files/motd"), "hello\n").expect("write a source");
+    fs::write(mount.join("files/nvim/init.lua"), "-- init\n").expect("write a source");
+    let target = scratch.target();
+    let plan = format!(
+        r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/file"
+    id: "motd"
+    params:
+      state: "linked"
+      source: "./files/motd"
+      path: "{target}/motd"
+  - module: "@resource/directory"
+    id: "nvim"
+    params:
+      state: "linked"
+      source: "./files/nvim"
+      path: "{target}/nvim"
+"#,
+        target = target.display()
+    );
+    fs::write(mount.join("plan.lusid"), plan).expect("write the plan file");
+    let before = files_under(&mount);
+
+    let staged = machine.stage_beside_a_mount("first");
+    let run = machine.run_over_a_mount("first", &mount, &["--yes"]);
+
+    assert_eq!(run.code, Some(0), "{run}");
+    let succeeded = |had_changes: bool| json!({ "Succeeded": { "had_changes": had_changes } });
+    assert_eq!(run.events_named("RunEnded"), [&succeeded(true)], "{run}");
+    assert!(!staged.exists(), "{run}");
+    assert_eq!(holds(&machine.runs()), [""; 0], "{run}");
+    assert_eq!(files_under(&mount), before, "{run}");
+    // Each link leads into the root, which is there after the run.
+    let link = |name: &str| fs::read_link(target.join(name)).expect("read the link");
+    assert_eq!(link("motd"), mount.join("files/motd"), "{run}");
+    assert_eq!(link("nvim"), mount.join("files/nvim"), "{run}");
+    let through = |place: &str| fs::read_to_string(target.join(place)).ok();
+    assert_eq!(through("motd").as_deref(), Some("hello\n"), "{run}");
+    assert_eq!(through("nvim/init.lua").as_deref(), Some("-- init\n"));
+
+    let staged = machine.stage_beside_a_mount("second");
+    let run = machine.run_over_a_mount("second", &mount, &["--yes"]);
+
+    assert_eq!(run.code, Some(0), "{run}");
+    assert_eq!(run.events_named("RunEnded"), [&succeeded(false)], "{run}");
+    assert!(!staged.exists(), "{run}");
+    assert_eq!(files_under(&mount), before, "{run}");
+}
+
 #[test]
 fn a_worker_told_a_name_that_is_not_one_part_of_a_path_refuses_with_no_stream_and_removes_nothing()
 {

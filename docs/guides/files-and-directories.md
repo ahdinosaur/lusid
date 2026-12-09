@@ -19,7 +19,7 @@
 - **What happens.** lusid reads `source` from your machine and writes the bytes to `path` on the target, atomically.
 - **Drift.** Edits to `source` only propagate on the next apply.
 - **Mode / owner.** Optional `mode` / `user` / `group` fields. With no `user` and no `group` the file is owned by the user the worker runs as: you on this machine, root over SSH. With no `mode` it has the permission bits of `source` on your machine, and with one it is written at that mode. Under `sudo: true` it is root's, with mode `0644` where the item names none. The [resource reference](../reference/resources.md#resourcefile) has the whole of it, and what differs for a directory.
-- **Use when.** The bytes need to live on the target independently of your filesystem - system configs, deployable artifacts, anything you'd apply in a dev VM or over SSH, where the operator's machine isn't reachable from the target.
+- **Use when.** The bytes need to live on the target independently of your filesystem - system configs, deployable artifacts, anything you'd apply over SSH, or in the dev VM of a machine reached over SSH, where the operator's machine isn't reachable from the target.
 
 For directories, `sourced` recursively copies the tree.
 
@@ -40,6 +40,8 @@ For directories, `sourced` recursively copies the tree.
 - **Use when.** You're editing config files in place and want changes to take effect without re-applying. The classic dotfiles ergonomic.
 
 The same applies to `@resource/directory` with `state: "linked"`.
+
+A link needs its source to stay where it is, so `linked` is for a machine lusid runs on: an entry with no `remote`. Its [dev VM](./apply-modes.md#dev-vm) mounts the project at the same path, so the link holds in a rehearsal too. The mount is read-only, so a program in the VM that writes through the link fails there, where on the machine itself it writes.
 
 ## Source validation
 
@@ -75,7 +77,8 @@ A `present` directory can also be held to a list of entries with `keep_only`: ev
 | --- | --- |
 | Dotfile you edit daily | `linked` |
 | System config you commit to a repo | `sourced` |
-| Anything applied in a dev VM or over SSH | `sourced` |
+| Dotfile rehearsed in the dev VM of an entry with no `remote` | `linked` |
+| Anything applied over SSH, or in the dev VM of an entry with a `remote` | `sourced` |
 | Config for a binary running with stricter perms than your editor | `sourced` |
 
 If you're not sure, `sourced` is the safer default - it works in every apply mode and the file on the target is a regular file with whatever mode you set.

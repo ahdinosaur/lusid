@@ -18,7 +18,7 @@ Once a run here has started it goes to its end, whatever becomes of lusid: Ctrl-
 
 ## Dev VM
 
-With `--dev`, boot a local QEMU VM matching the machine spec, copy the plan in, apply over SSH. This works for an entry of either kind, and the machine itself is not reached. An apply by a worker that is not root keeps the machine's managed set as root, under `sudo`: see [`set`](../reference/lusid-toml.md#set). In a dev VM that is an entry with no `remote`, unless it declares the user root, and the VM's login has a `sudo` that asks nothing unless the entry gives it a password. Where it does, every apply there asks for that password, which the TUI takes in a box and nothing else of `lusid` gives.
+With `--dev`, boot a local QEMU VM matching the machine spec, and apply there over SSH. This works for an entry of either kind, and the machine itself is not reached. An apply by a worker that is not root keeps the machine's managed set as root, under `sudo`: see [`set`](../reference/lusid-toml.md#set). In a dev VM that is an entry with no `remote`, unless it declares the user root, and the VM's login has a `sudo` that asks nothing unless the entry gives it a password. Where it does, every apply there asks for that password, which the TUI takes in a box and nothing else of `lusid` gives.
 
 ```sh
 lusid --config ./lusid.toml apply my-server --dev
@@ -38,9 +38,16 @@ The VM's login has a `sudo` that asks nothing, so a run there asks nobody. To re
 
 An agent runs the same loop through [`lusid mcp`](../reference/cli.md#mcp). Its tool `plan_rehearse` applies the plan in the machine's dev VM with nobody asked, and runs it nowhere else. Where the VM is not up, the server boots it, and the tool says that it is booting until it is ready: see [the reference](../reference/cli.md#plan_rehearse).
 
-The dev VM of an entry with no `remote` mounts the project's directory at the path it has on this machine, read-only, so a shell there reads the project as it stands now: [the reference](../reference/cli.md#--dev) says what the guest reads and what is refused. A run there does not read the mount yet.
+What a run in the VM reads of the project goes by the machine's entry, so that the rehearsal reads what the machine's own run would:
 
-A run in the VM goes to its end whatever becomes of lusid, as a run on this machine does. Each run reads a copy of the project that lusid stages for it alone, and removes that copy at its end. So a `linked` file or directory, which points at its source, points at nothing once the run has ended: use `sourced` in a plan you rehearse here.
+- **An entry with no `remote`** is a machine lusid runs on, where a plan reads the project where it stands. Its dev VM mounts the project's directory at the path it has on this machine, and a run reads it there. Nothing of the project is copied.
+  - A `linked` file or directory points into the mount. It holds once the run has ended, as on the machine itself, and a second run finds nothing to change.
+  - An edit you make here shows through the link at once, with no run between. An edit made while a run goes on is read by that run.
+  - The mount is read-only: a rehearsal never writes the project it rehearses. So a program in the VM that writes through a link fails there with `Read-only file system`, where on the machine itself it writes. An editor that saves a lock file into a linked directory is one.
+  - The mount holds the project and nothing else of this machine. A plan file or a source that a symlink of the project leads to outside the project is not there in the VM, so lusid refuses the run by name before it boots the VM. Keep the file in the project.
+- **An entry with a `remote`** is reached over SSH, so a run in its dev VM is staged a copy of the project, as the server is, and removes that copy at its end. A `linked` file or directory there points at nothing once the run has ended: use `sourced` in such a plan.
+
+[The reference](../reference/cli.md#--dev) says what the guest reads of the mount and what is refused. A run in the VM goes to its end whatever becomes of lusid, as a run on this machine does. What lusid stages for it, the secrets sealed for the VM and an approved change set among it, the run removes at its end.
 
 ### Resources / prerequisites
 

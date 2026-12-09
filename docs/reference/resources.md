@@ -406,7 +406,7 @@ read (e.g. `/root/`) is still observed.
 
 A `sourced` directory whose item names no `user` and no `group` is owned by the user the worker runs as, with all it holds, whoever owns the source: see [The user is read, not acted as](./system.md#the-user-is-read-not-acted-as). Under `sudo: true` it is root's.
 
-With no `mode`, a file of the copy has the permission bits of its source as your machine holds it, less those the worker's umask takes away. On this machine a directory of the copy, `path` among them, has its source directory's bits the same way. In a dev VM, over SSH and inside a root it does not: a directory's mode is not staged, so each directory of the copy has the mode the umask on that machine gives. A `mode` is the mode of `path` itself, and of nothing inside it.
+With no `mode`, a file of the copy has the permission bits of its source as your machine holds it, less those the worker's umask takes away. On this machine a directory of the copy, `path` among them, has its source directory's bits the same way. In a run that is staged a copy of the project, over SSH and in the dev VM of an entry with a `remote`, and inside a root it does not: a directory's mode is not staged, so each directory of the copy has the mode the umask on that machine gives. A `mode` is the mode of `path` itself, and of nothing inside it.
 
 `keep_only` holds a `present` directory to the entries it names. Every other
 entry is removed: a file, a symlink (never what it points at) or a whole

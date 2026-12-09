@@ -827,6 +827,31 @@ pub enum AppError {
         error: Box<lusid_apply_stdio::RunError>,
     },
 
+    /// The plan reads a file that a symlink of the project leads to
+    /// outside the project. The dev VM of an entry with no `remote` mounts
+    /// the project and nothing else of this machine, so the run there would
+    /// read the file as missing, and none was started. Keep the file in the
+    /// project.
+    #[error(
+        "the plan reads {} of the project, which leads to {}, outside the project at {}: \
+         the dev VM mounts the project and nothing else of this machine, so a run there \
+         would not find the file, and none was started; keep the file in the project",
+        read.display(),
+        leads_to.display(),
+        project.display()
+    )]
+    OutsideTheMount {
+        /// What the plan reads, by its place in the project.
+        read: PathBuf,
+
+        /// Where this machine's disk leads from there, every symlink
+        /// followed.
+        leads_to: PathBuf,
+
+        /// The project's directory, which the VM mounts.
+        project: PathBuf,
+    },
+
     /// The read of a plan for what its run stages did not come back: the
     /// thread it ran on panicked. That is a fault of lusid's, and no
     /// mistake of the plan.
@@ -3292,11 +3317,12 @@ pub(crate) async fn boot_dev(
 /// The run of a machine's dev VM: boot the VM ([`boot_dev`]), then run the
 /// worker there ([`run_in_dev_vm`]).
 ///
-/// Bringing the VM up may take minutes, and a staged run may be refused
+/// Bringing the VM up may take minutes, and a run there may be refused
 /// for its plan or its secrets directory. So both are read once before
 /// the boot, for those refusals alone
 /// ([`stage::refused_before_the_reach`]). `run_in_dev_vm` reads them
-/// again, as they stand once the VM is up, for what the way stages.
+/// again, as they stand once the VM is up, for where the worker reads the
+/// project and what the way stages.
 async fn run_dev<Out>(
     config: Config,
     machine_id: String,
@@ -3326,8 +3352,10 @@ where
 
 /// Run the worker in `vm`, the dev VM of the machine `machine_id` names,
 /// which is up: by the [`DevWay`], over the VM's session. The plan is read
-/// here first, as it stands now, for what the way stages beside the plan
-/// file's directory.
+/// here first, as it stands now ([`stage::project_of_a_dev_run`]): for
+/// what the way stages beside the plan file's directory where the entry
+/// has a `remote`, and for what a run that reads the mount refuses where
+/// it has none.
 pub(crate) async fn run_in_dev_vm<S, Out>(
     vm: DevVm<S>,
     config: Config,
@@ -3344,7 +3372,11 @@ where
     let root = config.root();
     let entry = config.get_machine(&machine_id)?;
     let secrets_place = stage::secrets_place(root, &secrets_dir, &mode)?;
-    let beside = stage::read_beside(root, &entry, &secrets_dir, &mode).await?;
+    let (beside, mount) =
+        match stage::project_of_a_dev_run(root, &entry, &secrets_dir, &mode).await? {
+            stage::DevProject::Staged(beside) => (beside, None),
+            stage::DevProject::Mounted(mount) => (Vec::new(), Some(mount)),
+        };
     let MachineConfig {
         plan,
         machine,
@@ -3378,6 +3410,7 @@ where
         session,
         job,
         worker_is: dev_worker(&machine),
+        mount,
         user: &user,
         ready_check: ready_check.as_deref(),
         worker,
@@ -3407,17 +3440,30 @@ where
 /// image's own, and is started with no `sudo`.
 ///
 /// It stages in a directory of the run's own in the stage beside the
-/// worker ([`RunStage`]) the plan's directory and what the plan reads
-/// of the project beside it, each at its place in a project directory
-/// there ([`Job::staged`]), the change set of an apply held to one and,
-/// where the project has secrets for the machine, the VM's own key and the
-/// secrets re-encrypted for it.
+/// worker ([`RunStage`]) the change set of an apply held to one and, where
+/// the project has secrets for the machine, the VM's own key and the
+/// secrets re-encrypted for it. Where the worker reads the project is by
+/// the machine's entry:
+///
+/// - An entry with a `remote`: in that directory, as over SSH. The way
+///   stages there the plan's directory and what the plan reads of the
+///   project beside it, each at its place in a project directory
+///   ([`Job::staged`]), and the worker's `--root` is that directory.
+/// - An entry with no `remote`: where the VM mounts it, read-only, at the
+///   path the project has on this machine ([`mount`](Self::mount)). The
+///   way stages nothing of the project, and the worker's `--root` is the
+///   mount, so a `linked` item's link leads into the mount and holds once
+///   the run has ended, as it holds on the machine itself.
 ///
 /// The worker owns the run, as the remote way's does: it is started with
-/// `--carry-on` and told what was staged for it, which it removes at the
-/// run's end. The way gives back the session, and with it the hold on the
-/// run's directory ([`HeldStage`]). For a read of the records it puts the
-/// worker and stages nothing else.
+/// `--carry-on` and told the run's directory, by `--stage-of` and
+/// `--staged`, which it removes at the run's end. It is told so for a run
+/// that reads the mount too, and removes that directory alone: nothing of
+/// the mount lies in it. So a run was staged a copy of the project exactly
+/// where its `--root` lies in the directory it was told. The way gives
+/// back the session, and with it the hold on the run's directory
+/// ([`HeldStage`]). For a read of the records it puts the worker and
+/// stages nothing else.
 struct DevWay<'a, S> {
     session: S,
 
@@ -3425,6 +3471,12 @@ struct DevWay<'a, S> {
 
     /// Who the worker is, as the machine's entry gives it ([`dev_worker`]).
     worker_is: DevWorker<'a>,
+
+    /// The project where the VM mounts it, for an entry with no `remote`:
+    /// the path it has on this machine (`dev_share`), which is where the
+    /// worker reads it. `None` for an entry with a `remote`, whose worker
+    /// reads the copy this way stages.
+    mount: Option<&'a Path>,
 
     /// The VM's login user, whom the session is open as.
     user: &'a str,
@@ -3465,15 +3517,14 @@ impl<S: Session> Way for DevWay<'_, S> {
             }
         };
         let stage = RunStage::of(&guest_apply_path, self.user, &self.tag);
-        let guest_project = stage.project();
 
-        // A read of the records stages nothing of a run. Its worker is
-        // started as the run's was, so it reads the state directory the
-        // run wrote.
+        // A read of the records stages nothing of a run, and is told no
+        // project. Its worker is started as the run's was, so it reads the
+        // state directory the run wrote.
         if self.job.mode.reads_the_records() {
-            let command =
-                self.job
-                    .command(&guest_apply_path, &guest_project, Vec::new(), None, None)?;
+            let command = self
+                .job
+                .command(&guest_apply_path, "", Vec::new(), None, None)?;
             let command = self.started(command);
             return self.session.start(&command).await;
         }
@@ -3543,8 +3594,17 @@ impl<S: Session> DevWay<'_, S> {
         stage: &RunStage,
         guest_apply_path: &str,
     ) -> Result<Worker, AppError> {
-        let guest_project = stage.project();
-        let mut volumes = self.job.staged(&guest_project);
+        // The project is read in the mount, where the VM has one, and
+        // nothing of it is staged. The VM mounts no path that is not
+        // UTF-8, so the path's text is the path.
+        let (guest_project, mut volumes) = match self.mount {
+            Some(mount) => (mount.to_string_lossy().into_owned(), Vec::new()),
+            None => {
+                let staged = stage.project();
+                let volumes = self.job.staged(&staged);
+                (staged, volumes)
+            }
+        };
 
         let mut change_set = None;
         if let Some(bytes) = self.job.change_set_file()? {
@@ -4109,6 +4169,7 @@ mod tests {
             session,
             job,
             worker_is: DevWorker::ImagesLogin,
+            mount: None,
             user: "debian",
             ready_check: Some("cloud-init status --wait"),
             worker: b"worker",
@@ -4770,6 +4831,7 @@ mod tests {
     ) -> DevWay<'a, StandIn> {
         DevWay {
             worker_is: dev_worker(machine),
+            mount: dev_share(machine, job.root),
             ..dev_way(session, job, secrets)
         }
     }
@@ -4830,14 +4892,45 @@ mod tests {
         a_dev_run_as_root_takes_the_steps_of_a_run_over_ssh(web_entry(None)).await;
     }
 
+    /// The worker is root, so it is put and started as the worker of an
+    /// entry with a `remote` is. The entry has none, so the VM mounts the
+    /// project, and the worker reads it there.
     #[tokio::test]
-    async fn a_dev_run_of_an_entry_with_no_remote_whose_declared_user_is_root_makes_lusid_s_directory_stages_under_it_and_starts_its_worker_under_sudo()
+    async fn a_dev_run_of_an_entry_with_no_remote_whose_declared_user_is_root_makes_lusid_s_directory_puts_no_file_of_the_project_and_starts_its_worker_under_sudo_over_the_mount()
      {
-        a_dev_run_as_root_takes_the_steps_of_a_run_over_ssh(local_entry(Some("root"))).await;
+        let entry = local_entry(Some("root"));
+        let session = clean_session(Some(0));
+        let steps = session.steps();
+        let system = system_of(&entry.machine);
+        let job = Job {
+            system: check::declared_system(&entry.machine),
+            ..job()
+        };
+
+        let way = dev_way_of(session, job, &entry.machine, None);
+        run_within_budget(way, "apply web --dev").await.unwrap();
+
+        assert_eq!(
+            steps.taken(),
+            [
+                "run cloud-init status --wait".to_owned(),
+                bootstrap_as_debian(),
+                DEBIAN_PUTS_THE_WORKER[0].to_owned(),
+                DEBIAN_PUTS_THE_WORKER[1].to_owned(),
+                DEBIAN_HOLDS_ITS_RUN.to_owned(),
+                format!(
+                    "start sudo -n /var/lib/lusid/lusid-apply --root /project \
+                     --plan /project/plans/web.lusid --log info {system} --set web --yes \
+                     --stage-of debian --staged t --carry-on"
+                ),
+                "the worker ended".to_owned(),
+                "close".to_owned(),
+            ]
+        );
     }
 
     #[tokio::test]
-    async fn a_dev_run_of_an_entry_with_no_remote_and_no_user_starts_its_worker_beside_the_login_s_home_with_no_sudo()
+    async fn a_dev_run_of_an_entry_with_no_remote_and_no_user_starts_its_worker_beside_the_login_s_home_with_no_sudo_over_the_mount()
      {
         let entry = local_entry(None);
         let session = clean_session(Some(0));
@@ -4853,10 +4946,9 @@ mod tests {
                 DEV_PUTS_THE_WORKER[0].to_owned(),
                 DEV_PUTS_THE_WORKER[1].to_owned(),
                 DEV_HOLDS_ITS_RUN.to_owned(),
-                format!("put the directory /project/plans at {DEV_RUN}/project/plans"),
                 format!(
-                    "start /home/debian/lusid-apply --root {DEV_RUN}/project \
-                     --plan {DEV_RUN}/project/plans/web.lusid --log info {SYSTEM} --set web --yes \
+                    "start /home/debian/lusid-apply --root /project \
+                     --plan /project/plans/web.lusid --log info {SYSTEM} --set web --yes \
                      --stage-of debian --staged t --carry-on"
                 ),
                 "the worker ended".to_owned(),
@@ -4865,10 +4957,18 @@ mod tests {
         );
     }
 
+    /// The VM of an entry with no `remote` mounts the project at the path
+    /// it has on this machine, so the way puts no file of it, and the
+    /// worker's `--root` is that path: a `linked` item's link then leads
+    /// into the mount, which stays. What is lusid's own is still put, in
+    /// the run's directory, which the worker is told and removes: the
+    /// worker, the change set, the VM's key and the secrets, and the
+    /// project's secrets directory is named at its place in the mount.
+    ///
     /// The declared user of [`local_entry`] has a home that is not under
     /// `/home`. The VM's login is that user, so the session's user is.
     #[tokio::test]
-    async fn a_dev_run_of_an_entry_with_no_remote_and_a_declared_user_stages_in_the_declared_home_and_starts_its_worker_there_with_no_sudo()
+    async fn the_dev_way_of_an_entry_with_no_remote_puts_no_file_of_the_project_puts_the_change_set_and_the_secrets_in_the_run_s_directory_and_starts_its_worker_with_root_at_the_project_s_host_path()
      {
         const RUN: &str = "/srv/deploy/stage/deploy/runs/t";
         let entry = local_entry(Some("deploy"));
@@ -4878,32 +4978,128 @@ mod tests {
 
         let job = Job {
             system: check::declared_system(&entry.machine),
+            // What a staged run would be put, which this run is not.
+            beside: vec![Beside::File(PathBuf::from("shared/tools.lusid"))],
+            secrets_place: Some(PathBuf::from("secrets")),
+            mode: Mode::Apply {
+                approval: Approval::ChangeSet {
+                    change_set: ChangeSet::new(Vec::new(), Vec::new()),
+                    answers: false,
+                    name: "preview.jsonl".to_owned(),
+                },
+            },
             ..job()
+        };
+        let secrets = VmSecrets {
+            identity: "the vm's key".to_owned(),
+            secrets: sealed_secret(),
         };
 
         let way = DevWay {
             user: "deploy",
-            ..dev_way_of(session, job, &entry.machine, None)
+            ..dev_way_of(session, job, &entry.machine, Some(secrets))
         };
         run_within_budget(way, "apply web --dev").await.unwrap();
 
+        let steps = steps.taken();
+        let change_set = steps
+            .iter()
+            .find(|step| step.contains("change-set.json, mode 600"))
+            .unwrap_or_else(|| panic!("the change set was put: {steps:#?}"));
         assert_eq!(
-            steps.taken(),
+            steps,
             [
                 "run cloud-init status --wait".to_owned(),
                 r#"put "worker" at /srv/deploy/lusid-apply.t.new, mode 755"#.to_owned(),
                 "run mv -f /srv/deploy/lusid-apply.t.new /srv/deploy/lusid-apply".to_owned(),
                 "hold /srv/deploy/lusid-apply --stage-of deploy --hold-staged t".to_owned(),
-                format!("put the directory /project/plans at {RUN}/project/plans"),
+                change_set.clone(),
+                format!(r#"put "the vm's key" at {RUN}/identity, mode 600"#),
+                format!(r#"put "sealed" at {RUN}/secrets/api_token.age"#),
                 format!(
-                    "start /srv/deploy/lusid-apply --root {RUN}/project \
-                     --plan {RUN}/project/plans/web.lusid --log info {system} --set web --yes \
+                    "start /srv/deploy/lusid-apply --root /project \
+                     --plan /project/plans/web.lusid --log info {system} --set web --guest-mode \
+                     --identity {RUN}/identity --secrets-dir {RUN}/secrets \
+                     --project-secrets-dir /project/secrets \
+                     --change-set {RUN}/change-set.json --change-set-name preview.jsonl \
                      --stage-of deploy --staged t --carry-on"
                 ),
                 "the worker ended".to_owned(),
                 "close".to_owned(),
             ]
         );
+        assert!(change_set.ends_with(&format!(" at {RUN}/change-set.json, mode 600")));
+    }
+
+    /// A read and a cancel find a run's record in the state directory of
+    /// the user the run's worker ran as, so each is started at the path
+    /// and as the user the run's worker was: for a run that read the
+    /// mount as for one that was staged a copy. Neither is told a project.
+    #[tokio::test]
+    async fn a_read_of_the_records_and_a_cancel_under_dev_for_an_entry_with_no_remote_start_the_worker_at_the_path_and_as_the_user_the_run_s_was_started()
+     {
+        const LISTING: &str = "{\"runs\":[]}\n";
+        let cases = [
+            (Some("deploy"), "deploy", "start /srv/deploy/lusid-apply"),
+            (None, "debian", "start /home/debian/lusid-apply"),
+            (
+                Some("root"),
+                "debian",
+                "start sudo -n /var/lib/lusid/lusid-apply",
+            ),
+        ];
+
+        for (declared, login, starts) in cases {
+            let entry = local_entry(declared);
+            // The worker of a run of the entry, for where and as whom it
+            // was started.
+            let session = clean_session(Some(0));
+            let steps = session.steps();
+            let way = DevWay {
+                user: login,
+                ..dev_way_of(session, job(), &entry.machine, None)
+            };
+            run_within_budget(way, "apply web --dev").await.unwrap();
+            let run = started_line(&steps.taken());
+            assert!(
+                run.starts_with(&format!("{starts} --root /project ")),
+                "{run}"
+            );
+
+            for (read, reading) in reads() {
+                let job = Job {
+                    mode: Mode::Runs(read),
+                    ..job()
+                };
+                let session = StandIn::new(LISTING, WorkerEnd::Channel(Some(0)));
+                let steps = session.steps();
+                let way = DevWay {
+                    user: login,
+                    secrets: no_secrets_are_asked_for(),
+                    ..dev_way_of(session, job, &entry.machine, None)
+                };
+                kept_of(way, "runs web --dev").await;
+
+                let steps = steps.taken();
+                assert_eq!(
+                    started_line(&steps),
+                    format!("{starts} --log info {reading}"),
+                    "{declared:?}: {reading}"
+                );
+                let staged = steps.iter().filter(|step| step.contains("/runs/t"));
+                assert_eq!(staged.count(), 0, "{declared:?}: {steps:#?}");
+            }
+        }
+    }
+
+    /// The one step of `steps` that starts a worker.
+    fn started_line(steps: &[String]) -> String {
+        let started: Vec<&String> = steps
+            .iter()
+            .filter(|step| step.starts_with("start "))
+            .collect();
+        assert_eq!(started.len(), 1, "{steps:#?}");
+        started[0].clone()
     }
 
     /// A read and a cancel find a run's record in the state directory of
@@ -5457,6 +5653,197 @@ setup: (params, system) =>
             "{}",
             refused.message
         );
+    }
+
+    /// The steps of a parse of the machine `web`, whose entry is `entry`,
+    /// in the dev VM of the project at `project`, from the point where the
+    /// VM is up, with `t` for the word that names the one start.
+    async fn steps_of_a_parse_in_the_dev_vm(project: &Path, entry: MachineConfig) -> Vec<String> {
+        let session = clean_session(Some(0));
+        let steps = session.steps();
+        parse_in_the_dev_vm(config_of(project, entry), session)
+            .await
+            .expect("the run goes on");
+        let steps = steps.taken();
+        let tag = started_with(&steps, "--staged");
+        steps.iter().map(|step| step.replace(&tag, "t")).collect()
+    }
+
+    /// [`run_in_dev_vm`] reads from the machine's entry where the worker
+    /// reads the project, so every road that runs a plan in a dev VM takes
+    /// the same project: the command line's and the MCP server's both
+    /// start their worker there. An entry with a `remote` is staged a copy
+    /// in the run's directory, as over SSH. An entry with none is put no
+    /// file of the project, and its worker's `--root` is the project's own
+    /// path on this machine, where the VM mounts it.
+    #[tokio::test]
+    async fn a_dev_run_of_an_entry_with_a_remote_is_staged_a_copy_and_started_over_it_and_one_of_an_entry_with_no_remote_is_put_no_file_of_the_project_and_started_over_the_mount()
+     {
+        let web = r#"name: "web"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "../shared/tools.lusid"
+    id: "tools"
+  - module: "@resource/file"
+    id: "motd"
+    params:
+      state: "linked"
+      source: "../files/motd"
+      path: "/etc/motd"
+"#;
+        let project = scratch_project(&[
+            ("plans/web.lusid", web),
+            ("shared/tools.lusid", TOOLS_PLAN),
+            ("files/motd", "hello\n"),
+        ]);
+        let project = project.path();
+        let here = project.display();
+        let of_the_project = |steps: &[String]| -> Vec<String> {
+            let put = |step: &&String| step.starts_with("put the ");
+            steps.iter().filter(put).cloned().collect()
+        };
+
+        let steps = steps_of_a_parse_in_the_dev_vm(project, web_entry(None)).await;
+        assert_eq!(
+            of_the_project(&steps),
+            [
+                format!("put the directory {here}/plans at {DEBIANS_RUN}/project/plans"),
+                format!("put the file {here}/files/motd at {DEBIANS_RUN}/project/files/motd"),
+                format!(
+                    "put the file {here}/shared/tools.lusid \
+                     at {DEBIANS_RUN}/project/shared/tools.lusid"
+                ),
+            ]
+        );
+        assert_eq!(
+            started_line(&steps),
+            format!(
+                "start sudo -n /var/lib/lusid/lusid-apply --root {DEBIANS_RUN}/project \
+                 --plan {DEBIANS_RUN}/project/plans/web.lusid --log info {SYSTEM} --set web \
+                 --project-secrets-dir {DEBIANS_RUN}/project/secrets --parse-only \
+                 --stage-of debian --staged t --carry-on"
+            )
+        );
+
+        let steps = steps_of_a_parse_in_the_dev_vm(project, local_entry(None)).await;
+        assert_eq!(of_the_project(&steps), [] as [String; 0], "{steps:#?}");
+        let started = started_line(&steps);
+        assert!(
+            started.starts_with(&format!(
+                "start /home/debian/lusid-apply --root {here} --plan {here}/plans/web.lusid "
+            )),
+            "{started}"
+        );
+        assert!(
+            started.ends_with(&format!(
+                " --project-secrets-dir {here}/secrets --parse-only \
+                 --stage-of debian --staged t --carry-on"
+            )),
+            "{started}"
+        );
+    }
+
+    /// The dev VM of an entry with no `remote` mounts the project and
+    /// nothing else of this machine. The guest is handed a symlink of the
+    /// project as its text, so a source that such a link leads to outside
+    /// the project is not there in the VM. The run is refused by name
+    /// before the way takes a step, and never reads the file as missing.
+    /// An entry with a `remote` is staged a copy of what the link leads
+    /// to, and goes on.
+    #[tokio::test]
+    async fn a_dev_run_of_an_entry_with_no_remote_whose_plan_reads_a_source_outside_the_project_is_refused_by_name_before_the_way_takes_a_step_and_one_of_an_entry_with_a_remote_is_staged_it()
+     {
+        let outside = scratch_project(&[("dotfiles/motd", "hello\n")]);
+        let outside = std::fs::canonicalize(outside.path()).expect("the directory is there");
+        let project = scratch_project(&[
+            ("plans/web.lusid", &sourcing("../files/motd")),
+            ("files/keep", ""),
+        ]);
+        let project = project.path();
+        std::os::unix::fs::symlink(outside.join("dotfiles/motd"), project.join("files/motd"))
+            .expect("create the symlink");
+
+        let session = clean_session(Some(0));
+        let steps = session.steps();
+        let refused = parse_in_the_dev_vm(config_of(project, local_entry(None)), session)
+            .await
+            .expect_err("the source is outside the mount");
+
+        match &refused {
+            AppError::OutsideTheMount {
+                read,
+                leads_to,
+                project: mounted,
+            } => {
+                assert_eq!(read, Path::new("files/motd"));
+                assert_eq!(*leads_to, outside.join("dotfiles/motd"));
+                assert_eq!(mounted, project);
+            }
+            other => panic!("the run was not refused for the source: {other:?}"),
+        }
+        let message = refused.to_string();
+        assert!(
+            message.starts_with("the plan reads files/motd of the project, which leads to ")
+                && message.contains("outside the project")
+                && message.contains("none was started")
+                && !message.ends_with('.'),
+            "{message}"
+        );
+        assert_eq!(steps.taken(), [] as [String; 0], "the way's steps");
+
+        // Before the boot too, as `run_dev` and the MCP server ask it.
+        let entry = local_entry(None);
+        let secrets_dir = project.join("secrets");
+        let before = stage::refused_before_the_reach(project, &entry, &secrets_dir, &Mode::Parse);
+        let before = before.await.expect_err("the source is outside the mount");
+        assert!(
+            matches!(before, AppError::OutsideTheMount { .. }),
+            "{before:?}"
+        );
+        // A read of the records and a cancel read no plan.
+        for (read, reading) in reads() {
+            let mode = Mode::Runs(read);
+            let before = stage::refused_before_the_reach(project, &entry, &secrets_dir, &mode);
+            assert!(before.await.is_ok(), "{reading}");
+        }
+
+        let steps = steps_of_a_parse_in_the_dev_vm(project, web_entry(None)).await;
+        let put = format!(
+            "put the file {}/files/motd at {DEBIANS_RUN}/project/files/motd",
+            project.display()
+        );
+        assert!(steps.contains(&put), "{steps:#?}");
+    }
+
+    /// A `..` that follows a symlink is refused by the worker by every way
+    /// in, so a run that reads the mount is refused for it before its VM
+    /// is booted too, with the plan error a check gives.
+    #[tokio::test]
+    async fn a_dot_dot_after_a_symlink_ends_a_dev_run_that_reads_the_mount_with_the_plan_error_a_check_gives_and_the_way_takes_no_step()
+     {
+        let project = scratch_project(&[
+            ("plans/web.lusid", &sourcing("./linked/../motd")),
+            ("plans/motd", "hello\n"),
+            ("shared/real/keep", ""),
+        ]);
+        link_in(project.path(), "plans/linked", "../shared/real");
+        let entry = local_entry(None);
+        let secrets_dir = project.path().join("secrets");
+        let options = check::check_options(project.path(), &entry, &secrets_dir).unwrap();
+        let checked = lusid_apply::check(options)
+            .await
+            .expect_err("a check calls the plan a mistake");
+
+        let session = clean_session(Some(0));
+        let steps = session.steps();
+        let dev = parse_in_the_dev_vm(config_of(project.path(), entry), session).await;
+
+        match dev {
+            Err(AppError::PlanRefused { error }) => assert_eq!(*error, checked),
+            other => panic!("the dev way was not refused: {other:?}"),
+        }
+        assert_eq!(steps.taken(), [] as [String; 0], "the dev way's steps");
     }
 
     /// The refusal of a path in a nested plan stops the run too, and is
@@ -7378,12 +7765,34 @@ setup: (params, system) =>
         let entry = web_entry(None);
         let login = local_entry(None);
         // The dev way twice: as the VM's login, and as root.
+        // The last word is a put that fails: the upload of the plan's
+        // directory, after the secrets of a remote start. The login's run
+        // reads the mount and is put no plan, so a secret's upload fails.
+        let plans = "/project/plans";
         let ways = [
-            ("apply web --dev", &login, DEV_RUN, DEV_HOLDS_ITS_RUN),
-            ("apply web --dev", &entry, DEBIANS_RUN, DEBIAN_HOLDS_ITS_RUN),
-            ("apply web", &entry, DEPLOYS_RUN, DEPLOY_HOLDS_ITS_RUN),
+            (
+                "apply web --dev",
+                &login,
+                DEV_RUN,
+                DEV_HOLDS_ITS_RUN,
+                "/secrets/",
+            ),
+            (
+                "apply web --dev",
+                &entry,
+                DEBIANS_RUN,
+                DEBIAN_HOLDS_ITS_RUN,
+                plans,
+            ),
+            (
+                "apply web",
+                &entry,
+                DEPLOYS_RUN,
+                DEPLOY_HOLDS_ITS_RUN,
+                plans,
+            ),
         ];
-        for (label, entry, run, holds_it) in ways {
+        for (label, entry, run, holds_it, fails_at) in ways {
             let dev = label.ends_with("--dev");
             let start = async |session: StandIn| {
                 if dev {
@@ -7423,9 +7832,7 @@ setup: (params, system) =>
             assert_eq!(last[..2], ["close", "the worker ended"], "{label}");
             assert!(!after.contains(&"the holder let go".to_owned()), "{label}");
 
-            // A start that fails: the upload of the plan's directory
-            // fails, after the secrets of a remote start.
-            let session = clean_session(Some(0)).failing_puts_at("/project/plans");
+            let session = clean_session(Some(0)).failing_puts_at(fails_at);
             let steps = session.steps();
             let error = start(session).await.unwrap_err();
             assert!(matches!(error, AppError::Ssh(_)), "{label}: {error:?}");

@@ -221,10 +221,11 @@ fn a_dot_dot_that_follows_a_symlink_is_a_plan_error_that_names_the_symlink() {
     );
 }
 
-/// A run in a dev VM or over SSH reads a copy of the project that holds
-/// no symlink, so it would take the `..` out by the text. `lusid` reads
-/// the plan here first, and starts no such run: no VM is brought up and no
-/// connection is tried, and the error is the one a check gives.
+/// A run that is staged the project reads a copy that holds no symlink,
+/// so it would take the `..` out by the text. A run in a dev VM that
+/// mounts the project would end on the mistake, as a run here does.
+/// `lusid` reads the plan here first, and starts neither: no VM is brought
+/// up and no connection is tried, and the error is the one a check gives.
 #[test]
 fn a_dot_dot_that_follows_a_symlink_starts_no_run_in_a_dev_vm_or_over_ssh() {
     let project = ScratchProject::new();
@@ -275,6 +276,44 @@ fn a_dot_dot_that_follows_a_symlink_starts_no_run_in_a_dev_vm_or_over_ssh() {
             );
         }
     }
+}
+
+/// The dev VM of an entry with no `remote` mounts the project and nothing
+/// else of this machine, so a source that a symlink leads to outside the
+/// project is not there in the VM. `lusid` reads the plan here first and
+/// starts no such run: it names the source and where it leads, and no VM
+/// is brought up. A check calls the plan sound, as it reads on this
+/// machine.
+#[test]
+fn a_source_that_a_symlink_leads_to_outside_the_project_starts_no_run_in_the_dev_vm_of_an_entry_with_no_remote()
+ {
+    let project = ScratchProject::new();
+    let elsewhere = project.target();
+    fs::create_dir_all(&elsewhere).expect("create a directory outside the project");
+    fs::write(elsewhere.join("zshrc"), "outside\n").expect("write the file outside the project");
+    symlink(elsewhere.join("zshrc"), project.project_dir().join("zshrc"))
+        .expect("create the symlink");
+    project.write_plan(&sourcing("zshrc", "./zshrc", &elsewhere.join("made")));
+
+    let checked = project.lusid(&["check", MACHINE]);
+    assert_eq!(checked.code, Some(0), "{checked}");
+
+    // The run is told no directory to keep a VM under, so one that went
+    // on past the refusal would stop there, with another error.
+    let run = project.lusid_without(
+        &["HOME", "XDG_DATA_HOME"],
+        &["preview", MACHINE, "--dev", "--json"],
+    );
+
+    assert_eq!(run.code, Some(1), "{run}");
+    assert_eq!(run.stdout, "", "{run}");
+    assert!(
+        run.stderr
+            .contains("the plan reads zshrc of the project, which leads to ")
+            && run.stderr.contains("outside the project")
+            && run.stderr.contains("none was started"),
+        "{run}"
+    );
 }
 
 #[test]

@@ -313,13 +313,14 @@ pub(crate) struct Job<'a> {
     pub beside: Vec<Beside>,
 
     /// The place of the project's secrets directory in the project, for a
-    /// way that stages the plan (`stage::secrets_place`): its worker is
-    /// told the directory at that place in the staged project, as
-    /// `--project-secrets-dir`, and marks a file sourced from under it as
-    /// a secret. `None` where the directory lies outside the project, so
-    /// that nothing under it is staged, and for a way whose worker reads
-    /// the project where it stands, which is told the directory itself as
-    /// `--secrets-dir`.
+    /// way that stages its worker's secrets apart from the project, the
+    /// dev and the remote way (`stage::secrets_place`): its worker is told
+    /// the directory at that place in the project on its machine, the
+    /// staged copy or the one a dev VM mounts, as `--project-secrets-dir`,
+    /// and marks a file sourced from under it as a secret. `None` where
+    /// the directory lies outside the project, so that nothing under it is
+    /// staged, and for a way whose worker reads its secrets from the
+    /// project's own directory, which is told it as `--secrets-dir`.
     pub secrets_place: Option<PathBuf>,
 
     pub log: &'a str,

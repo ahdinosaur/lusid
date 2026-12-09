@@ -877,9 +877,14 @@ fn each_tool_that_reaches_a_machine_says_what_that_does_each_way() {
             // The dev VM.
             "In the dev VM, which the call waited on, \
              it copies into the VM the worker, and into a directory of the run's own \
-             the plan directory, what the plan reads of the project outside that directory, \
-             and the plan's secrets where it has any. \
+             the plan's secrets where it has any. \
              The secrets go with the VM's own key, which reads them. \
+             For an entry with a `remote` it copies into that directory the plan directory \
+             and what the plan reads of the project outside it too. \
+             The VM of an entry with no `remote` mounts the project read-only, \
+             at the path it has on this machine, and the run reads it there: \
+             a `linked` item holds, and a plan that reads a file \
+             a symlink leads to outside the project is a tool error. \
              The run removes its directory at its end, and the worker stays. \
              The VM is left running.",
             DEV_VM_WAIT,

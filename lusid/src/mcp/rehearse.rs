@@ -429,8 +429,28 @@ pub(super) enum NoRehearsal {
     #[error("the secrets directory cannot be spelled one way: {0}")]
     SecretsDir(#[source] lusid_params::DotDotAfterSymlink),
 
+    /// The entry has no `remote`, so its dev VM mounts the project and
+    /// nothing else of this machine, and the plan reads a file that a
+    /// symlink of the project leads to outside it. `read` is the file by
+    /// its place in the project, and `leads_to` where this machine's disk
+    /// leads from there. Keep the file in the project.
+    #[error(
+        "the rehearsal's plan reads {} of the project, which leads to {}, outside the project at {}: \
+         the dev VM mounts the project and nothing else of this machine, so the run would not find the file",
+        read.display(),
+        leads_to.display(),
+        project.display()
+    )]
+    OutsideTheMount {
+        read: PathBuf,
+
+        leads_to: PathBuf,
+
+        project: PathBuf,
+    },
+
     /// What the run stages could not be read before the boot, for another
-    /// cause than those two: the machine's `params` in `lusid.toml` do not
+    /// cause than those three: the machine's `params` in `lusid.toml` do not
     /// encode, or the read's thread panicked, which is a fault of lusid's.
     /// The error says which, and the log on stderr holds the rest.
     #[error("the rehearsal's plan could not be read before the boot: {0}")]
@@ -473,6 +493,15 @@ impl NoRehearsal {
         match error {
             AppError::PlanRefused { error } => Self::PlanRefused { error },
             AppError::SecretsDir(error) => Self::SecretsDir(error),
+            AppError::OutsideTheMount {
+                read,
+                leads_to,
+                project,
+            } => Self::OutsideTheMount {
+                read,
+                leads_to,
+                project,
+            },
             other => Self::NotRead(Box::new(other)),
         }
     }
@@ -1683,6 +1712,90 @@ setup: (params, system) =>
         let text = tool_text(&result);
         assert!(
             text.starts_with("the secrets directory cannot be spelled one way"),
+            "{text}"
+        );
+        assert!(text.ends_with("No run was started."), "{text}");
+        assert_eq!(
+            rehearsed.boots.load(Ordering::Relaxed),
+            0,
+            "no boot was started"
+        );
+        let taken = rehearsed.steps.taken();
+        assert_eq!(taken, [""; 0], "the session took no step");
+    }
+
+    /// The project of `rehearsed` with the entry of `web` as one with no
+    /// `remote`: a machine `lusid` runs on, whose dev VM mounts the
+    /// project.
+    fn with_no_remote(rehearsed: &Rehearsed) {
+        let path = rehearsed.project.path().join("lusid.toml");
+        let toml = std::fs::read_to_string(&path).expect("read lusid.toml");
+        let toml = toml.replacen("remote = { host = \"web-a.lan\" }\n", "", 1);
+        std::fs::write(path, toml).expect("write lusid.toml");
+    }
+
+    /// A plan file whose one item sources the file at `files/motd`.
+    const SOURCES_MOTD: &str = "name: \"web\"\nversion: \"0.1.0\"\n\nsetup: (params, system) =>\n  \
+        - module: \"@resource/file\"\n    id: \"motd\"\n    params:\n      \
+        state: \"sourced\"\n      source: \"../files/motd\"\n      path: \"/etc/motd\"\n";
+
+    /// The MCP server's road into a dev VM is the commands': its worker
+    /// reads the project where the VM mounts it, and nothing of the
+    /// project is put.
+    #[tokio::test]
+    async fn a_rehearsal_of_an_entry_with_no_remote_puts_no_file_of_the_project_and_starts_its_worker_with_root_at_the_project_s_host_path()
+     {
+        let rehearsed = server(true, STAND_IN_BUDGET).await;
+        with_no_remote(&rehearsed);
+        let project = rehearsed.project.path();
+        std::fs::create_dir(project.join("files")).expect("make the directory");
+        std::fs::write(project.join("files/motd"), "hello\n").expect("write the source");
+        let checked = with_plan(&rehearsed, SOURCES_MOTD).await;
+        assert!(checked.is_ok(), "a check calls the plan sound: {checked:?}");
+
+        let result = rehearse(&rehearsed.server, &[]).await;
+
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        let taken = rehearsed.steps.taken();
+        let of_the_project = taken.iter().filter(|step| step.starts_with("put the "));
+        assert_eq!(of_the_project.count(), 0, "{taken:#?}");
+        let started = started(&rehearsed.steps).expect("a worker was started");
+        let here = project.display();
+        assert!(
+            started.contains(&format!(
+                "lusid-apply --root {here} --plan {here}/plans/web.lusid "
+            )),
+            "{started}"
+        );
+        rehearsed.in_flight.send_replace(());
+    }
+
+    /// The VM of an entry with no `remote` mounts the project alone, so a
+    /// source that a symlink leads to outside the project is refused by
+    /// name, before any boot.
+    #[tokio::test]
+    async fn a_rehearsal_of_an_entry_with_no_remote_whose_plan_reads_a_source_outside_the_project_is_a_tool_error_that_names_it_and_boots_no_vm()
+     {
+        let rehearsed = server(true, STAND_IN_BUDGET).await;
+        with_no_remote(&rehearsed);
+        let project = rehearsed.project.path();
+        let outside = tempfile::TempDir::new().expect("create a directory outside the project");
+        std::fs::write(outside.path().join("motd"), "hello\n").expect("write the source");
+        std::fs::create_dir(project.join("files")).expect("make the directory");
+        std::os::unix::fs::symlink(outside.path().join("motd"), project.join("files/motd"))
+            .expect("create the symlink");
+        let checked = with_plan(&rehearsed, SOURCES_MOTD).await;
+        assert!(checked.is_ok(), "a check calls the plan sound: {checked:?}");
+
+        let result = rehearse(&rehearsed.server, &[]).await;
+
+        assert_eq!(result.is_error, Some(true), "{result:?}");
+        let text = tool_text(&result);
+        assert!(
+            text.starts_with(
+                "the rehearsal's plan reads files/motd of the project, which leads to "
+            ) && text.contains("outside the project")
+                && !text.contains(".."),
             "{text}"
         );
         assert!(text.ends_with("No run was started."), "{text}");

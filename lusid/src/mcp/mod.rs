@@ -2275,9 +2275,14 @@ macro_rules! reaching_for_a_run {
         On this machine, the run writes lusid's worker into lusid's cache directory here. \
         In the dev VM, which the call waited on, \
         it copies into the VM the worker, and into a directory of the run's own \
-        the plan directory, what the plan reads of the project outside that directory, \
-        and the plan's secrets where it has any. \
+        the plan's secrets where it has any. \
         The secrets go with the VM's own key, which reads them. \
+        For an entry with a `remote` it copies into that directory the plan directory \
+        and what the plan reads of the project outside it too. \
+        The VM of an entry with no `remote` mounts the project read-only, \
+        at the path it has on this machine, and the run reads it there: \
+        a `linked` item holds, and a plan that reads a file \
+        a symlink leads to outside the project is a tool error. \
         The run removes its directory at its end, and the worker stays. \
         The VM is left running. \
         Over SSH, it connects to the machine and stages lusid's own files \
@@ -2745,9 +2750,14 @@ impl<V: DevVms> Server<V> {
             one that comes while the run is being started, or once it has said its name, changes nothing. \
             `dev_run_cancel` stops a run. \
             The run copies into the VM the worker, and into a directory of the run's own \
-            the plan directory, what the plan reads of the project outside that directory, \
-            and the plan's secrets where it has any. \
+            the plan's secrets where it has any. \
             The secrets go with the VM's own key, which reads them. \
+            For an entry with a `remote` it copies into that directory the plan directory \
+            and what the plan reads of the project outside it too. \
+            The VM of an entry with no `remote` mounts the project read-only, \
+            at the path it has on this machine, and the run reads it there: \
+            a `linked` item holds, and a plan that reads a file \
+            a symlink leads to outside the project is a tool error. \
             The run removes its directory at its end, and the worker stays. \
             The VM is left running. \
             A command the plan declares runs in the VM, with the VM's network and those secrets: \

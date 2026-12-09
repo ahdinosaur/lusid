@@ -19,7 +19,7 @@ targets - no re-apply needed.
 
 | State | What it does | Use when |
 | --- | --- | --- |
-| `state: "sourced"` | Copies bytes (file) or the tree (directory) into `path`. Accepts `mode`/`user`/`group`. | The bytes need to live on the target independently - system configs, deployable artifacts, runs in a dev VM or over SSH. |
+| `state: "sourced"` | Copies bytes (file) or the tree (directory) into `path`. Accepts `mode`/`user`/`group`. | The bytes need to live on the target independently - system configs, deployable artifacts, runs over SSH, or in the dev VM of an entry with a `remote`. |
 | `state: "linked"` | Symlinks `path` to `source`. No `mode`/`user`/`group`. | Editing config files in place - changes take effect without re-applying. The dotfiles ergonomic this example uses. |
 
 ## Running

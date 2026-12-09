@@ -906,18 +906,47 @@ impl Machine {
     /// The worker of this machine over the project staged for the run
     /// `start`, told nothing yet of what was staged.
     fn worker_over(&self, start: &str) -> Command {
-        let staged = self.runs().join(start);
+        self.worker_at(&self.runs().join(start).join("project"))
+    }
+
+    /// The worker of this machine over the project at `project`, whose
+    /// plan file is `plan.lusid`, told nothing of what was staged.
+    fn worker_at(&self, project: &Path) -> Command {
         let mut command = Command::new(self.dir.join("lusid-apply"));
         in_scratch(&mut command, &self.dir, Stdio::piped());
         command
             .arg("--root")
-            .arg(staged.join("project"))
+            .arg(project)
             .arg("--plan")
-            .arg(staged.join("project").join("plan.lusid"))
+            .arg(project.join("plan.lusid"))
             .args(["--system", &declared(), "--set", SET])
             .arg("--sets")
             .arg(sets_dir(&self.dir));
         command
+    }
+
+    /// Stage a run under the name `start`, as the dev way does for a VM
+    /// that mounts the project: a secret and a change set's file in the
+    /// run's own directory, and nothing of a project. Returns the run's
+    /// directory.
+    pub(crate) fn stage_beside_a_mount(&self, start: &str) -> PathBuf {
+        let staged = self.runs().join(start);
+        fs::create_dir_all(staged.join("secrets")).expect("stage the secrets");
+        fs::write(staged.join("secrets").join("api_token.age"), "sealed").expect("stage a secret");
+        fs::write(staged.join("change-set.json"), "{}").expect("stage a change set's file");
+        staged
+    }
+
+    /// Run the worker as the dev way starts it in a VM that mounts the
+    /// project: over the project at `mount`, where it stands, and told
+    /// that the run's directory is the one `start` names, then `args`. To
+    /// its end, with its stdin closed. Panics as [`run_worker`] does.
+    pub(crate) fn run_over_a_mount(&self, start: &str, mount: &Path, args: &[&str]) -> Run {
+        let mut command = self.worker_at(mount);
+        command
+            .args(["--stage-of", &self.user, "--staged", start])
+            .args(args);
+        read_run(wait_on(command, &[]))
     }
 
     /// The worker of this machine, over the project staged for the run
