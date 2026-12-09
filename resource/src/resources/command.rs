@@ -15,7 +15,7 @@ use rimu::{Spanned, Value};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::{AtomKey, ChangeKind, Offline, ResourceChangeTrait, ResourceType};
+use crate::{AtomKey, ChangeKind, First, Offline, ResourceChangeTrait, ResourceType};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum CommandParams {
@@ -323,6 +323,12 @@ impl ResourceType for Command {
 
     fn offline(_resource: &Self::Resource) -> Offline {
         Offline::AsLive
+    }
+
+    fn first(resource: &Self::Resource, state: &Self::State) -> First {
+        // Nothing there: `is_installed` said no.
+        let nothing_there = matches!(state, CommandState::NotInstalled);
+        First::thing(Self::change(resource, state).is_none(), nothing_there)
     }
 
     /// Nothing on the machine names what a command does, so the atom is
@@ -667,6 +673,46 @@ mod params_tests {
         assert_eq!(
             change(uninstall, CommandState::Installed).as_deref(),
             Some("Command::Uninstall(rm /etc/foo)")
+        );
+    }
+}
+
+#[cfg(test)]
+mod first_tests {
+    use super::*;
+    use crate::Did;
+
+    fn atom(status: CommandStatus) -> CommandResource {
+        CommandResource {
+            status,
+            is_installed: "command -v rustup".into(),
+            install: Some("install-rustup".into()),
+            uninstall: Some("rustup self uninstall -y".into()),
+            sudo: false,
+        }
+    }
+
+    #[test]
+    fn a_command_whose_check_says_not_installed_reads_as_made_and_one_installed_as_found() {
+        let install = atom(CommandStatus::Install);
+        assert_eq!(
+            Command::first(&install, &CommandState::NotInstalled),
+            First::Thing(Did::Made)
+        );
+        assert_eq!(
+            Command::first(&install, &CommandState::Installed),
+            First::Thing(Did::Found)
+        );
+
+        // An atom that wants the thing gone is never made.
+        let uninstall = atom(CommandStatus::Uninstall);
+        assert_eq!(
+            Command::first(&uninstall, &CommandState::Installed),
+            First::Thing(Did::Changed)
+        );
+        assert_eq!(
+            Command::first(&uninstall, &CommandState::NotInstalled),
+            First::Thing(Did::Found)
         );
     }
 }

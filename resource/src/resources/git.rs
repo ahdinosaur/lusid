@@ -14,7 +14,7 @@ use rimu::Spanned;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::{AtomKey, ChangeKind, Offline, ResourceChangeTrait, ResourceType};
+use crate::{AtomKey, ChangeKind, First, Offline, ResourceChangeTrait, ResourceType};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GitParams {
@@ -226,6 +226,12 @@ impl ResourceType for Git {
 
     fn offline(_resource: &Self::Resource) -> Offline {
         Offline::AsLive
+    }
+
+    fn first(resource: &Self::Resource, state: &Self::State) -> First {
+        // Nothing there: nothing at the path.
+        let nothing_there = matches!(state, GitState::Absent);
+        First::thing(Self::change(resource, state).is_none(), nothing_there)
     }
 
     fn key(resource: &Self::Resource, _path: &impl Display) -> AtomKey {
@@ -773,5 +779,41 @@ mod unknown_tests {
             crate::key::offline_answers::<Git>(params),
             [Offline::AsLive]
         );
+    }
+}
+
+#[cfg(test)]
+mod first_tests {
+    use super::*;
+    use crate::Did;
+
+    #[test]
+    fn a_checkout_that_is_not_there_reads_as_made_and_one_at_another_version_as_changed() {
+        let atom = GitResource {
+            repo: "https://example.org/app.git".into(),
+            path: FilePath::new("/srv/app"),
+            version: Some("v2".into()),
+            update: false,
+            force: false,
+        };
+        let at = |branch: &str| GitState::Present {
+            head: Some("0123abc".into()),
+            branch: Some(branch.into()),
+            is_dirty: false,
+        };
+        assert_eq!(
+            Git::first(&atom, &GitState::Absent),
+            First::Thing(Did::Made)
+        );
+        assert_eq!(Git::first(&atom, &at("v1")), First::Thing(Did::Changed));
+        assert_eq!(Git::first(&atom, &at("v2")), First::Thing(Did::Found));
+
+        // A checkout on its branch with `update` always has a pull to
+        // make, so it never reads as found.
+        let updated = GitResource {
+            update: true,
+            ..atom
+        };
+        assert_eq!(Git::first(&updated, &at("v2")), First::Thing(Did::Changed));
     }
 }

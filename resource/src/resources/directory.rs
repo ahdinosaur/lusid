@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::probe::{self, ProbeError};
-use crate::{AtomKey, ChangeKind, Offline, ResourceChangeTrait, ResourceType};
+use crate::{AtomKey, ChangeKind, First, Offline, ResourceChangeTrait, ResourceType};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum DirectoryParams {
@@ -616,6 +616,15 @@ impl ResourceType for Directory {
 
     fn offline(_resource: &Self::Resource) -> Offline {
         Offline::AsLive
+    }
+
+    fn first(resource: &Self::Resource, state: &Self::State) -> First {
+        // Nothing there: nothing at the path, which is all `NotSourced`
+        // says. `NotLinked` does not say whether the path held anything, so
+        // a link reads as changed. The kept entries, a mode, a user and a
+        // group are aspects of a directory, and are never made.
+        let nothing_there = matches!(state, DirectoryState::NotSourced | DirectoryState::Absent);
+        First::thing(Self::change(resource, state).is_none(), nothing_there)
     }
 
     /// The directory itself, however it is asked to be, has no aspect.
@@ -1505,5 +1514,122 @@ mod unknown_tests {
             crate::key::offline_answers::<Directory>(params),
             [Offline::AsLive]
         );
+    }
+}
+
+#[cfg(test)]
+mod first_tests {
+    use super::*;
+    use crate::Did;
+
+    fn path() -> FilePath {
+        FilePath::new("/srv/www")
+    }
+
+    fn source() -> SourceName {
+        SourceName::Outside("/plan/www".into())
+    }
+
+    #[test]
+    fn a_directory_that_is_not_there_reads_as_made_and_one_there_as_found() {
+        let sudo = false;
+        let present = DirectoryResource::Present { path: path(), sudo };
+        assert_eq!(
+            Directory::first(&present, &DirectoryState::Absent),
+            First::Thing(Did::Made)
+        );
+        assert_eq!(
+            Directory::first(&present, &DirectoryState::Present),
+            First::Thing(Did::Found)
+        );
+
+        // The probe of a sourced directory reads only whether the path
+        // is there, so `NotSourced` is nothing there.
+        let sourced = DirectoryResource::Sourced {
+            source: source(),
+            path: path(),
+            sudo,
+        };
+        assert_eq!(
+            Directory::first(&sourced, &DirectoryState::NotSourced),
+            First::Thing(Did::Made)
+        );
+        assert_eq!(
+            Directory::first(&sourced, &DirectoryState::Sourced),
+            First::Thing(Did::Found)
+        );
+    }
+
+    /// `NotLinked` is a path with nothing at it, a directory, or a link to
+    /// somewhere else, and does not say which.
+    #[test]
+    fn a_linked_directory_that_is_not_as_wanted_reads_as_changed_whatever_the_path_held() {
+        let linked = DirectoryResource::Linked {
+            source: source(),
+            path: path(),
+            sudo: false,
+        };
+        assert_eq!(
+            Directory::first(&linked, &DirectoryState::NotLinked),
+            First::Thing(Did::Changed)
+        );
+        assert_eq!(
+            Directory::first(&linked, &DirectoryState::Linked),
+            First::Thing(Did::Found)
+        );
+    }
+
+    #[test]
+    fn a_directory_wanted_gone_reads_as_changed_where_it_was_there_and_never_as_made() {
+        let absent = DirectoryResource::Absent {
+            path: path(),
+            sudo: false,
+        };
+        assert_eq!(
+            Directory::first(&absent, &DirectoryState::Present),
+            First::Thing(Did::Changed)
+        );
+        assert_eq!(
+            Directory::first(&absent, &DirectoryState::Absent),
+            First::Thing(Did::Found)
+        );
+    }
+
+    #[test]
+    fn the_aspects_of_a_directory_read_as_changed_or_found_and_never_as_made() {
+        let sudo = false;
+        let keep_only = DirectoryResource::KeepOnly {
+            path: path(),
+            entries: vec!["index.html".into()],
+            sudo,
+        };
+        let mode = DirectoryResource::Mode {
+            path: path(),
+            mode: FileMode::new(0o755),
+            sudo,
+        };
+        let user = DirectoryResource::User {
+            path: path(),
+            user: FileUser::new("root"),
+            sudo,
+        };
+        let group = DirectoryResource::Group {
+            path: path(),
+            group: FileGroup::new("root"),
+            sudo,
+        };
+        use DirectoryState::*;
+        for (atom, incorrect, correct) in [
+            (keep_only, Extra(vec!["old.html".into()]), OnlyKept),
+            (mode, ModeIncorrect, ModeCorrect),
+            (user, UserIncorrect, UserCorrect),
+            (group, GroupIncorrect, GroupCorrect),
+        ] {
+            assert_eq!(
+                Directory::first(&atom, &incorrect),
+                First::Thing(Did::Changed)
+            );
+            assert_eq!(Directory::first(&atom, &correct), First::Thing(Did::Found));
+        }
     }
 }

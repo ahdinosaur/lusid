@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::probe::{self, ProbeError};
-use crate::{AtomKey, ChangeKind, Offline, ResourceChangeTrait, ResourceType};
+use crate::{AtomKey, ChangeKind, First, Offline, ResourceChangeTrait, ResourceType};
 
 /// Byte payload of a file as it appears in [`FileState`] / [`FileChange`].
 ///
@@ -800,6 +800,18 @@ impl ResourceType for File {
             FileResource::Secret { .. } => Offline::PlanError,
             _ => Offline::AsLive,
         }
+    }
+
+    fn first(resource: &Self::Resource, state: &Self::State) -> First {
+        // Nothing there: nothing at the path. `NotLinked` does not say
+        // whether the path held anything, so a link reads as changed. A
+        // mode, a user and a group are aspects of a file, and are never
+        // made.
+        let nothing_there = matches!(
+            state,
+            FileState::NotSourced { current: None, .. } | FileState::Absent
+        );
+        First::thing(Self::change(resource, state).is_none(), nothing_there)
     }
 
     /// The file itself, however it is asked to be, has no aspect. `sudo`
@@ -1950,5 +1962,136 @@ mod unknown_tests {
             crate::key::offline_answers::<File>(absent),
             [Offline::AsLive]
         );
+    }
+}
+
+#[cfg(test)]
+mod first_tests {
+    use super::*;
+    use crate::Did;
+
+    fn path() -> FilePath {
+        FilePath::new("/etc/motd")
+    }
+
+    fn sourced() -> FileResource {
+        FileResource::Sourced {
+            source: SourceName::Outside("/plan/motd".into()),
+            path: path(),
+            is_secret: false,
+            mode: None,
+            owner: FileOwner::default(),
+            sudo: false,
+        }
+    }
+
+    fn differs(current: Option<&[u8]>) -> FileState {
+        FileState::NotSourced {
+            current: current.map(|bytes| Content::Bytes(bytes.to_vec())),
+            desired: Content::Bytes(b"new".to_vec()),
+        }
+    }
+
+    #[test]
+    fn a_file_that_is_not_there_reads_as_made() {
+        assert_eq!(
+            File::first(&sourced(), &differs(None)),
+            First::Thing(Did::Made)
+        );
+        let present = FileResource::Present {
+            path: path(),
+            mode: None,
+            owner: FileOwner::default(),
+            sudo: false,
+        };
+        assert_eq!(
+            File::first(&present, &FileState::Absent),
+            First::Thing(Did::Made)
+        );
+        assert_eq!(
+            File::first(&present, &FileState::Present),
+            First::Thing(Did::Found)
+        );
+    }
+
+    #[test]
+    fn a_file_that_differed_reads_as_changed_and_one_already_as_wanted_as_found() {
+        assert_eq!(
+            File::first(&sourced(), &differs(Some(b"old"))),
+            First::Thing(Did::Changed)
+        );
+        assert_eq!(
+            File::first(
+                &sourced(),
+                &FileState::Sourced {
+                    content: Content::Bytes(b"new".to_vec())
+                }
+            ),
+            First::Thing(Did::Found)
+        );
+    }
+
+    /// `NotLinked` is a path with nothing at it, a file, or a link to
+    /// somewhere else, and does not say which. So the reading cannot say
+    /// that nothing was there.
+    #[test]
+    fn a_link_that_is_not_as_wanted_reads_as_changed_whatever_the_path_held() {
+        let linked = FileResource::Linked {
+            source: SourceName::Outside("/plan/motd".into()),
+            path: path(),
+            sudo: false,
+        };
+        assert_eq!(
+            File::first(&linked, &FileState::NotLinked),
+            First::Thing(Did::Changed)
+        );
+        assert_eq!(
+            File::first(&linked, &FileState::Linked),
+            First::Thing(Did::Found)
+        );
+    }
+
+    #[test]
+    fn a_file_wanted_gone_reads_as_changed_where_it_was_there_and_never_as_made() {
+        let absent = FileResource::Absent {
+            path: path(),
+            sudo: false,
+        };
+        assert_eq!(
+            File::first(&absent, &FileState::Present),
+            First::Thing(Did::Changed)
+        );
+        assert_eq!(
+            File::first(&absent, &FileState::Absent),
+            First::Thing(Did::Found)
+        );
+    }
+
+    #[test]
+    fn a_mode_a_user_and_a_group_of_a_file_read_as_changed_or_found_and_never_as_made() {
+        let sudo = false;
+        let mode = FileResource::Mode {
+            path: path(),
+            mode: FileMode::new(0o644),
+            sudo,
+        };
+        let user = FileResource::User {
+            path: path(),
+            user: FileUser::new("root"),
+            sudo,
+        };
+        let group = FileResource::Group {
+            path: path(),
+            group: FileGroup::new("root"),
+            sudo,
+        };
+        for (atom, incorrect, correct) in [
+            (mode, FileState::ModeIncorrect, FileState::ModeCorrect),
+            (user, FileState::UserIncorrect, FileState::UserCorrect),
+            (group, FileState::GroupIncorrect, FileState::GroupCorrect),
+        ] {
+            assert_eq!(File::first(&atom, &incorrect), First::Thing(Did::Changed));
+            assert_eq!(File::first(&atom, &correct), First::Thing(Did::Found));
+        }
     }
 }

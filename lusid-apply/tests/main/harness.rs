@@ -605,8 +605,10 @@ impl Drop for ScratchVarLib {
 /// with root and a user that is not root in it: what a
 /// [`ScratchVarLib`] runs each worker in.
 fn assert_a_namespace_with_root_and_a_user() {
-    // A mount there too, as each worker is started behind one.
-    const PROBE: &str = "mount --bind /var/lib /var/lib && exec \"$0\" \"$@\"";
+    // A mount there too, as each worker is started behind one. With its
+    // submounts, since a namespace of a user may not bind `/var/lib`
+    // without them: a container that runs on the machine mounts under it.
+    const PROBE: &str = "mount --rbind /var/lib /var/lib && exec \"$0\" \"$@\"";
     static GIVEN: OnceLock<Result<(), String>> = OnceLock::new();
     let given = GIVEN.get_or_init(|| {
         let mut probe = std::process::Command::new(IN_A_NAMESPACE[0]);

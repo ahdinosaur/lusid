@@ -10,7 +10,7 @@ use rimu::Spanned;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::{AtomKey, ChangeKind, Offline, ResourceChangeTrait, ResourceType, Scope};
+use crate::{AtomKey, ChangeKind, First, Offline, ResourceChangeTrait, ResourceType, Scope};
 
 /// Default remote name used when a `state: "present"` declaration omits `remote`.
 /// `flathub` is by far the dominant flatpak remote; explicit other remotes
@@ -269,6 +269,12 @@ impl ResourceType for Flatpak {
 
     fn offline(_resource: &Self::Resource) -> Offline {
         Offline::PlanError
+    }
+
+    fn first(resource: &Self::Resource, state: &Self::State) -> First {
+        // Nothing there: the application is not installed.
+        let nothing_there = matches!(state, FlatpakState::NotInstalled);
+        First::thing(Self::change(resource, state).is_none(), nothing_there)
     }
 
     fn key(resource: &Self::Resource, _path: &impl Display) -> AtomKey {
@@ -576,6 +582,44 @@ mod unknown_tests {
         assert_eq!(
             crate::key::offline_answers::<Flatpak>(params),
             [Offline::PlanError]
+        );
+    }
+}
+
+#[cfg(test)]
+mod first_tests {
+    use super::*;
+    use crate::Did;
+
+    #[test]
+    fn a_flatpak_that_is_not_installed_reads_as_made_and_one_wanted_gone_as_changed() {
+        let present = FlatpakResource::Present {
+            name: "org.gnome.Maps".into(),
+            remote: "flathub".into(),
+            user: false,
+        };
+        assert_eq!(
+            Flatpak::first(&present, &FlatpakState::NotInstalled),
+            First::Thing(Did::Made)
+        );
+        assert_eq!(
+            Flatpak::first(&present, &FlatpakState::Installed),
+            First::Thing(Did::Found)
+        );
+
+        // An atom that wants the application gone is never made.
+        let absent = FlatpakResource::Absent {
+            name: "org.gnome.Maps".into(),
+            user: false,
+            delete_data: false,
+        };
+        assert_eq!(
+            Flatpak::first(&absent, &FlatpakState::Installed),
+            First::Thing(Did::Changed)
+        );
+        assert_eq!(
+            Flatpak::first(&absent, &FlatpakState::NotInstalled),
+            First::Thing(Did::Found)
         );
     }
 }

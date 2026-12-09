@@ -13,7 +13,7 @@ use rimu::Spanned;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::{AtomKey, ChangeKind, Offline, ResourceChangeTrait, ResourceType};
+use crate::{AtomKey, ChangeKind, First, Offline, ResourceChangeTrait, ResourceType};
 
 /// Plan-level parameters for the `@resource/user` resource.
 ///
@@ -334,6 +334,12 @@ impl ResourceType for User {
 
     fn offline(_resource: &Self::Resource) -> Offline {
         Offline::AsLive
+    }
+
+    fn first(resource: &Self::Resource, state: &Self::State) -> First {
+        // Nothing there: no user of the name.
+        let nothing_there = matches!(state, UserState::Absent);
+        First::thing(Self::change(resource, state).is_none(), nothing_there)
     }
 
     fn key(resource: &Self::Resource, _path: &impl Display) -> AtomKey {
@@ -751,6 +757,61 @@ mod unknown_tests {
         assert_eq!(
             crate::key::offline_answers::<User>(params),
             [Offline::AsLive]
+        );
+    }
+}
+
+#[cfg(test)]
+mod first_tests {
+    use super::*;
+    use crate::Did;
+
+    #[test]
+    fn a_user_that_is_not_there_reads_as_made_and_one_of_another_shell_as_changed() {
+        let present = UserResource::Present {
+            name: "deploy".into(),
+            uid: None,
+            group: None,
+            append_groups: None,
+            comment: None,
+            home: None,
+            shell: Some("/bin/bash".into()),
+            system: false,
+            create_home: true,
+        };
+        let there = |shell: &str| UserState::Present {
+            uid: 1500,
+            primary_group: "deploy".into(),
+            extra_groups: Vec::new(),
+            comment: String::new(),
+            home: "/home/deploy".into(),
+            shell: shell.into(),
+        };
+        assert_eq!(
+            User::first(&present, &UserState::Absent),
+            First::Thing(Did::Made)
+        );
+        assert_eq!(
+            User::first(&present, &there("/bin/sh")),
+            First::Thing(Did::Changed)
+        );
+        assert_eq!(
+            User::first(&present, &there("/bin/bash")),
+            First::Thing(Did::Found)
+        );
+
+        // An atom that wants the user gone is never made.
+        let absent = UserResource::Absent {
+            name: "deploy".into(),
+            remove_home: false,
+        };
+        assert_eq!(
+            User::first(&absent, &there("/bin/bash")),
+            First::Thing(Did::Changed)
+        );
+        assert_eq!(
+            User::first(&absent, &UserState::Absent),
+            First::Thing(Did::Found)
         );
     }
 }

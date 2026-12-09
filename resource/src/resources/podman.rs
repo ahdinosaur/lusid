@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-use crate::{AtomKey, ChangeKind, Offline, ResourceChangeTrait, ResourceType, Scope};
+use crate::{AtomKey, ChangeKind, First, Offline, ResourceChangeTrait, ResourceType, Scope};
 
 /// Plan-level parameters for the `@resource/podman` resource.
 ///
@@ -513,6 +513,12 @@ impl ResourceType for Podman {
 
     fn offline(_resource: &Self::Resource) -> Offline {
         Offline::PlanError
+    }
+
+    fn first(resource: &Self::Resource, state: &Self::State) -> First {
+        // Nothing there: no container of the name.
+        let nothing_there = matches!(state, PodmanState::Absent);
+        First::thing(Self::change(resource, state).is_none(), nothing_there)
     }
 
     /// `sudo` picks root's containers, and without it the name is one of
@@ -1541,6 +1547,65 @@ mod unknown_tests {
         assert_eq!(
             crate::key::offline_answers::<Podman>(params),
             [Offline::PlanError]
+        );
+    }
+}
+
+#[cfg(test)]
+mod first_tests {
+    use super::*;
+    use crate::Did;
+
+    #[test]
+    fn a_container_that_is_not_there_reads_as_made_and_one_of_another_config_as_changed() {
+        let present = PodmanResource::Present {
+            name: "web".into(),
+            image: "nginx".into(),
+            command: None,
+            env: Vec::new(),
+            ports: Vec::new(),
+            volumes: Vec::new(),
+            restart_policy: None,
+            network: None,
+            running: true,
+            sudo: false,
+        };
+        let there = |running, config_hash: Option<String>| PodmanState::Present {
+            image: "nginx".into(),
+            running,
+            config_hash,
+        };
+        let wanted = config_hash("nginx", None, &[], &[], &[], None, None);
+        assert_eq!(
+            Podman::first(&present, &PodmanState::Absent),
+            First::Thing(Did::Made)
+        );
+        // A container lusid did not make, and one that is stopped.
+        assert_eq!(
+            Podman::first(&present, &there(true, None)),
+            First::Thing(Did::Changed)
+        );
+        assert_eq!(
+            Podman::first(&present, &there(false, Some(wanted.clone()))),
+            First::Thing(Did::Changed)
+        );
+        assert_eq!(
+            Podman::first(&present, &there(true, Some(wanted.clone()))),
+            First::Thing(Did::Found)
+        );
+
+        // An atom that wants the container gone is never made.
+        let absent = PodmanResource::Absent {
+            name: "web".into(),
+            sudo: false,
+        };
+        assert_eq!(
+            Podman::first(&absent, &there(true, Some(wanted))),
+            First::Thing(Did::Changed)
+        );
+        assert_eq!(
+            Podman::first(&absent, &PodmanState::Absent),
+            First::Thing(Did::Found)
         );
     }
 }

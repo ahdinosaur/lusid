@@ -39,7 +39,7 @@ use rimu::Spanned;
 use serde::{Deserialize, Serialize};
 
 use crate::resources::file::{File, FileChange, FileResource, FileState, FileStateError};
-use crate::{AtomKey, Offline, ResourceType};
+use crate::{AtomKey, First, Offline, ResourceType};
 
 /// Default mode applied when the plan omits `mode`. `0o600` = read/write
 /// for the owner only. Overridable by the plan (e.g. a secret that is
@@ -186,6 +186,10 @@ impl ResourceType for Secret {
         File::offline(resource)
     }
 
+    fn first(resource: &Self::Resource, state: &Self::State) -> First {
+        <File as ResourceType>::first(resource, state)
+    }
+
     fn key(resource: &Self::Resource, path: &impl Display) -> AtomKey {
         <File as ResourceType>::key(resource, path)
     }
@@ -322,6 +326,47 @@ mod unknown_tests {
         assert_eq!(
             crate::key::offline_answers::<Secret>(params),
             [Offline::PlanError, Offline::AsLive]
+        );
+    }
+}
+
+#[cfg(test)]
+mod first_tests {
+    use super::*;
+    use crate::Did;
+    use crate::file::Content;
+
+    /// A secret's atoms are a file's, and read as a file's do.
+    #[test]
+    fn a_secret_that_is_not_there_reads_as_made_and_one_that_differs_as_changed() {
+        let atom = FileResource::Secret {
+            name: "api_token".into(),
+            path: FilePath::new("/etc/myapp/token"),
+            mode: None,
+            owner: Default::default(),
+            sudo: false,
+        };
+        let desired = Content::redacted(b"new");
+        let differs = |current: Option<Content>| FileState::NotSourced {
+            current,
+            desired: desired.clone(),
+        };
+        assert_eq!(
+            Secret::first(&atom, &differs(None)),
+            First::Thing(Did::Made)
+        );
+        assert_eq!(
+            Secret::first(&atom, &differs(Some(Content::redacted(b"old")))),
+            First::Thing(Did::Changed)
+        );
+        assert_eq!(
+            Secret::first(
+                &atom,
+                &FileState::Sourced {
+                    content: desired.clone()
+                }
+            ),
+            First::Thing(Did::Found)
         );
     }
 }

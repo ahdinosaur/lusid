@@ -10,7 +10,7 @@ use rimu::Spanned;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::{AtomKey, ChangeKind, Offline, ResourceChangeTrait, ResourceType, Scope};
+use crate::{AtomKey, ChangeKind, First, Offline, ResourceChangeTrait, ResourceType, Scope};
 
 /// Plan-level parameters for the `@core/flatpak-remote` resource.
 ///
@@ -238,6 +238,12 @@ impl ResourceType for FlatpakRemote {
 
     fn offline(_resource: &Self::Resource) -> Offline {
         Offline::PlanError
+    }
+
+    fn first(resource: &Self::Resource, state: &Self::State) -> First {
+        // Nothing there: no remote of the name.
+        let nothing_there = matches!(state, FlatpakRemoteState::Absent);
+        First::thing(Self::change(resource, state).is_none(), nothing_there)
     }
 
     fn key(resource: &Self::Resource, _path: &impl Display) -> AtomKey {
@@ -658,6 +664,54 @@ mod unknown_tests {
         assert_eq!(
             crate::key::offline_answers::<FlatpakRemote>(params),
             [Offline::PlanError]
+        );
+    }
+}
+
+#[cfg(test)]
+mod first_tests {
+    use super::*;
+    use crate::Did;
+
+    #[test]
+    fn a_flatpak_remote_that_is_not_there_reads_as_made_and_one_of_another_url_as_changed() {
+        let present = FlatpakRemoteResource::Present {
+            name: "flathub".into(),
+            url: "https://dl.flathub.org/repo/".into(),
+            user: false,
+        };
+        let first = |state| FlatpakRemote::first(&present, &state);
+        assert_eq!(first(FlatpakRemoteState::Absent), First::Thing(Did::Made));
+        assert_eq!(
+            first(FlatpakRemoteState::Present {
+                url: "https://example.org/repo/".into()
+            }),
+            First::Thing(Did::Changed)
+        );
+        assert_eq!(
+            first(FlatpakRemoteState::Present {
+                url: "https://dl.flathub.org/repo/".into()
+            }),
+            First::Thing(Did::Found)
+        );
+
+        // An atom that wants the remote gone is never made.
+        let absent = FlatpakRemoteResource::Absent {
+            name: "flathub".into(),
+            user: false,
+        };
+        assert_eq!(
+            FlatpakRemote::first(
+                &absent,
+                &FlatpakRemoteState::Present {
+                    url: "https://dl.flathub.org/repo/".into()
+                }
+            ),
+            First::Thing(Did::Changed)
+        );
+        assert_eq!(
+            FlatpakRemote::first(&absent, &FlatpakRemoteState::Absent),
+            First::Thing(Did::Found)
         );
     }
 }

@@ -169,6 +169,40 @@ Each resource type says what an atom of it does offline, from the atom alone:
 
 ---
 
+## What lusid did first
+
+Each resource type says what lusid did first to the thing an atom manages, from the atom and its first probe:
+
+- **Made**: nothing was there, and lusid made it.
+- **Changed**: something other than the atom wants was there, and lusid changed it.
+- **Found**: it was already as the atom wants, and lusid did nothing. This is where the atom has no change.
+
+The table has, for each type, the probed state that counts as nothing there. An atom that would change any other state reads as changed.
+
+| Resource | Nothing there | Reads as changed where |
+| --- | --- | --- |
+| `apt`, `aur`, `pacman` | The package is not installed. | Never: a package is installed or it is not. |
+| `apt-repo` | The sources file is not there. The reading is of the sources file alone: the key file is not read where the sources file is missing, so made does not say that lusid made the key file. | The sources file is there and differs, or the key file does. |
+| `command` | `is_installed` says no. | The item has `status: "uninstall"`, and `is_installed` says yes. |
+| `directory` | Nothing is at the path, for `state: "present"` and `state: "sourced"`. | The directory is `state: "linked"` and the path is not the wanted link: see below. Its `keep_only`, `mode`, `user` and `group`, each an atom of its own, differ. |
+| `file`, `secret` | Nothing is at the path, for a file with a `source`, a secret and `state: "present"`. | The file differs from its source or its secret. The file is `state: "linked"` and the path is not the wanted link: see below. Its `mode`, `user` and `group`, each an atom of its own, differ. |
+| `flatpak` | The application is not installed. | The item has `state: "absent"`, and the application is installed. |
+| `flatpak-remote` | No remote has the name. | The remote has another URL. |
+| `git` | Nothing is at the path. | The checkout is at another version. Or it is on a branch and the item has `update: true`, the default: the probe does not ask whether a pull would bring anything, so such a checkout always has a pull to make, and never reads as found. |
+| `group` | No group has the name. | The group has another gid, or lacks a member. |
+| `podman` | No container has the name. | The container has another configuration, or is not running as wanted. |
+| `systemd` | For its enabling, the unit is disabled. For its starting, the unit is stopped. | The unit is wanted disabled and was enabled, or wanted stopped and ran. |
+| `user` | No user has the name. | The user differs in a field the item names. |
+
+- **A unit has two readings**, one for its enabling and one for its starting, since one atom holds both, under one [key](#keys). A unit that was disabled and stopped reads as made twice. Where the probe did not read whether the unit runs, as on a machine that is [offline](#a-unit-offline), there is no reading of its starting.
+- **An atom that wants a thing gone never reads as made.** With `state: "absent"`, with a `command`'s `status: "uninstall"`, and for a unit with `enabled: false` or `active: false`, it reads as found where the thing was already gone and as changed where lusid took it out.
+- **A link reads as changed or found, never as made.** The probe of `state: "linked"` says only that the path is not the wanted link: nothing may be there, or a file, or a link to somewhere else. The reading cannot say that nothing was there, so it does not.
+- **A link that leads nowhere reads as nothing there.** The probes of a `file`, a `directory`, a `git` checkout and an `apt-repo`'s sources file follow a link at the path, so a link whose target is missing is read as a path with nothing at it, and the atom reads as made.
+- **A mode, an owner and a `keep_only` are never made.** Each is an aspect of a file or a directory that is there.
+- The reading is a pure function, `ResourceType::first`. No run keeps it yet: a [managed set](./lusid-toml.md#set) holds no entry for an atom.
+
+---
+
 ## `@resource/apt`
 
 Install Debian/Ubuntu packages.

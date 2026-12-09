@@ -9,7 +9,7 @@ use rimu::Spanned;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::{AtomKey, ChangeKind, Offline, ResourceChangeTrait, ResourceType};
+use crate::{AtomKey, ChangeKind, First, Offline, ResourceChangeTrait, ResourceType};
 
 /// Plan-level parameters for the `@resource/group` resource.
 ///
@@ -220,6 +220,12 @@ impl ResourceType for Group {
 
     fn offline(_resource: &Self::Resource) -> Offline {
         Offline::AsLive
+    }
+
+    fn first(resource: &Self::Resource, state: &Self::State) -> First {
+        // Nothing there: no group of the name.
+        let nothing_there = matches!(state, GroupState::Absent);
+        First::thing(Self::change(resource, state).is_none(), nothing_there)
     }
 
     fn key(resource: &Self::Resource, _path: &impl Display) -> AtomKey {
@@ -555,6 +561,51 @@ mod unknown_tests {
         assert_eq!(
             crate::key::offline_answers::<Group>(params),
             [Offline::AsLive]
+        );
+    }
+}
+
+#[cfg(test)]
+mod first_tests {
+    use super::*;
+    use crate::Did;
+
+    #[test]
+    fn a_group_that_is_not_there_reads_as_made_and_one_of_another_gid_as_changed() {
+        let present = GroupResource::Present {
+            name: "deploy".into(),
+            gid: Some(1500),
+            system: false,
+            append_users: None,
+        };
+        let there = |gid| GroupState::Present {
+            gid,
+            members: Vec::new(),
+        };
+        assert_eq!(
+            Group::first(&present, &GroupState::Absent),
+            First::Thing(Did::Made)
+        );
+        assert_eq!(
+            Group::first(&present, &there(1400)),
+            First::Thing(Did::Changed)
+        );
+        assert_eq!(
+            Group::first(&present, &there(1500)),
+            First::Thing(Did::Found)
+        );
+
+        // An atom that wants the group gone is never made.
+        let absent = GroupResource::Absent {
+            name: "deploy".into(),
+        };
+        assert_eq!(
+            Group::first(&absent, &there(1500)),
+            First::Thing(Did::Changed)
+        );
+        assert_eq!(
+            Group::first(&absent, &GroupState::Absent),
+            First::Thing(Did::Found)
         );
     }
 }

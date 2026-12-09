@@ -5,6 +5,7 @@ use std::fmt::Display;
 use std::path::{Path, PathBuf};
 
 pub use crate::catalog::{CatalogEntry, catalog};
+pub use crate::first::{Did, First};
 pub use crate::key::{AtomKey, AtomKeyError, Scope};
 pub use crate::resources::*;
 
@@ -20,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub mod catalog;
+pub mod first;
 pub mod key;
 pub mod probe;
 mod resources;
@@ -145,6 +147,15 @@ pub trait ResourceType {
     /// the atom alone. A worker that is told it is offline asks it of each
     /// atom its run covers, before any probe.
     fn offline(resource: &Self::Resource) -> Offline;
+
+    /// What lusid did first to the thing `resource` manages, read from
+    /// `state`, the atom's first probe: it made the thing, changed it or
+    /// found it as wanted. A pure function of its two arguments.
+    ///
+    /// The type says here which of its probed states count as nothing
+    /// there. The change's [`ChangeKind`] does not say it. Found is where
+    /// [`Self::change`] gives none, and [`Did::read`] holds the rule.
+    fn first(resource: &Self::Resource, state: &Self::State) -> First;
 
     /// What `resource` is on the machine: this type, what names the thing
     /// there and, where one item makes several atoms, which aspect of the
@@ -737,6 +748,50 @@ impl Resource {
             Resource::Systemd(resource) => Systemd::offline(resource),
             Resource::User(resource) => User::offline(resource),
             Resource::Group(resource) => Group::offline(resource),
+        }
+    }
+
+    /// What lusid did first to the thing this atom manages, read from the
+    /// atom's first probe: [`ResourceType::first`], asked of the atom's
+    /// type.
+    ///
+    /// Panics if the state variant does not match the resource variant, as
+    /// [`Self::change`] does.
+    pub fn first(&self, state: &ResourceState) -> First {
+        match (self, state) {
+            (Resource::Apt(resource), ResourceState::Apt(state)) => Apt::first(resource, state),
+            (Resource::AptRepo(resource), ResourceState::AptRepo(state)) => {
+                AptRepo::first(resource, state)
+            }
+            (Resource::Aur(resource), ResourceState::Aur(state)) => Aur::first(resource, state),
+            (Resource::File(resource), ResourceState::File(state)) => File::first(resource, state),
+            (Resource::Directory(resource), ResourceState::Directory(state)) => {
+                Directory::first(resource, state)
+            }
+            (Resource::Flatpak(resource), ResourceState::Flatpak(state)) => {
+                Flatpak::first(resource, state)
+            }
+            (Resource::FlatpakRemote(resource), ResourceState::FlatpakRemote(state)) => {
+                FlatpakRemote::first(resource, state)
+            }
+            (Resource::Pacman(resource), ResourceState::Pacman(state)) => {
+                Pacman::first(resource, state)
+            }
+            (Resource::Podman(resource), ResourceState::Podman(state)) => {
+                Podman::first(resource, state)
+            }
+            (Resource::Command(resource), ResourceState::Command(state)) => {
+                Command::first(resource, state)
+            }
+            (Resource::Git(resource), ResourceState::Git(state)) => Git::first(resource, state),
+            (Resource::Systemd(resource), ResourceState::Systemd(state)) => {
+                Systemd::first(resource, state)
+            }
+            (Resource::User(resource), ResourceState::User(state)) => User::first(resource, state),
+            (Resource::Group(resource), ResourceState::Group(state)) => {
+                Group::first(resource, state)
+            }
+            _ => panic!("Unmatched resource and state"),
         }
     }
 

@@ -10,7 +10,7 @@ use rimu::Spanned;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::{AtomKey, ChangeKind, Offline, ResourceChangeTrait, ResourceType};
+use crate::{AtomKey, ChangeKind, First, Offline, ResourceChangeTrait, ResourceType};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum PacmanParams {
@@ -152,6 +152,12 @@ impl ResourceType for Pacman {
         Offline::PlanError
     }
 
+    fn first(resource: &Self::Resource, state: &Self::State) -> First {
+        // Nothing there: the package is not installed.
+        let nothing_there = matches!(state, PacmanState::NotInstalled);
+        First::thing(Self::change(resource, state).is_none(), nothing_there)
+    }
+
     fn key(resource: &Self::Resource, _path: &impl Display) -> AtomKey {
         AtomKey::new(Self::ID, &resource.package)
     }
@@ -278,5 +284,21 @@ mod unknown_tests {
             crate::key::offline_answers::<Pacman>(params),
             [Offline::PlanError]
         );
+    }
+}
+
+#[cfg(test)]
+mod first_tests {
+    use super::*;
+    use crate::Did;
+
+    #[test]
+    fn a_pacman_package_that_is_not_installed_reads_as_made_and_one_installed_as_found() {
+        let atom = PacmanResource {
+            package: "curl".into(),
+        };
+        let first = |state| Pacman::first(&atom, &state);
+        assert_eq!(first(PacmanState::NotInstalled), First::Thing(Did::Made));
+        assert_eq!(first(PacmanState::Installed), First::Thing(Did::Found));
     }
 }

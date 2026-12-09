@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::warn;
 
-use crate::{AtomKey, ChangeKind, Offline, ResourceChangeTrait, ResourceType};
+use crate::{AtomKey, ChangeKind, First, Offline, ResourceChangeTrait, ResourceType};
 
 const KEYRINGS_DIR: &str = "/etc/apt/keyrings";
 const SOURCES_LIST_DIR: &str = "/etc/apt/sources.list.d";
@@ -427,6 +427,14 @@ impl ResourceType for AptRepo {
 
     fn offline(_resource: &Self::Resource) -> Offline {
         Offline::AsLive
+    }
+
+    fn first(resource: &Self::Resource, state: &Self::State) -> First {
+        // Nothing there: no sources file. The probe reads no key file
+        // then, so the reading is of the sources file alone, and made
+        // does not say that lusid made the key file.
+        let nothing_there = matches!(state, AptRepoState::Absent);
+        First::thing(Self::change(resource, state).is_none(), nothing_there)
     }
 
     fn key(resource: &Self::Resource, _path: &impl Display) -> AtomKey {
@@ -1193,6 +1201,44 @@ mod unknown_tests {
         assert_eq!(
             crate::key::offline_answers::<AptRepo>(params),
             [Offline::AsLive]
+        );
+    }
+}
+
+#[cfg(test)]
+mod first_tests {
+    use super::*;
+    use crate::Did;
+
+    #[test]
+    fn an_apt_repo_with_no_sources_file_reads_as_made_and_one_that_differs_as_changed() {
+        let atom = AptRepoResource {
+            name: "docker".into(),
+            sources_path: FilePath::new("/etc/apt/sources.list.d/docker.sources"),
+            sources_content: "Types: deb\n".into(),
+            key_url: "https://example.org/key.asc".into(),
+            key_path: FilePath::new("/etc/apt/keyrings/docker.asc"),
+            key_fingerprints: None,
+        };
+        let there = |sources_matches, key_matches| AptRepoState::Present {
+            sources_matches,
+            key_matches,
+        };
+        assert_eq!(
+            AptRepo::first(&atom, &AptRepoState::Absent),
+            First::Thing(Did::Made)
+        );
+        assert_eq!(
+            AptRepo::first(&atom, &there(false, true)),
+            First::Thing(Did::Changed)
+        );
+        assert_eq!(
+            AptRepo::first(&atom, &there(true, false)),
+            First::Thing(Did::Changed)
+        );
+        assert_eq!(
+            AptRepo::first(&atom, &there(true, true)),
+            First::Thing(Did::Found)
         );
     }
 }

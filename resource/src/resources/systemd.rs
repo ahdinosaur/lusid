@@ -14,7 +14,9 @@ use rimu::Spanned;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::{AtomKey, ChangeKind, Left, Offline, ResourceChangeTrait, ResourceType, Scope};
+use crate::{
+    AtomKey, ChangeKind, Did, First, Left, Offline, ResourceChangeTrait, ResourceType, Scope,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SystemdParams {
@@ -227,6 +229,28 @@ impl ResourceType for Systemd {
         Offline::InPart {
             left: resource.active.then_some(Left::Start),
         }
+    }
+
+    fn first(resource: &Self::Resource, state: &Self::State) -> First {
+        // Nothing there, for each aspect: a unit that is disabled, and a
+        // unit that is stopped.
+        let aspect = |wanted: bool, was: bool| Did::read(wanted == was, !was);
+        let first = First::Unit {
+            enabling: aspect(resource.enabled, state.enabled),
+            starting: state.active.map(|active| aspect(resource.active, active)),
+        };
+        // Found is where `change` gives none, as for every type.
+        debug_assert_eq!(
+            Self::change(resource, state).is_none(),
+            matches!(
+                first,
+                First::Unit {
+                    enabling: Did::Found,
+                    starting: None | Some(Did::Found),
+                }
+            )
+        );
+        first
     }
 
     fn key(resource: &Self::Resource, _path: &impl Display) -> AtomKey {
@@ -742,5 +766,91 @@ mod offline_probe_tests {
         assert_eq!((start.enable, start.active), (None, Some(true)));
         let stop = Systemd::change(&nginx(true, false), &read(true)).unwrap();
         assert_eq!((stop.enable, stop.active), (None, Some(false)));
+    }
+}
+
+#[cfg(test)]
+mod first_tests {
+    use super::*;
+
+    fn unit(enabled: bool, active: bool) -> SystemdResource {
+        SystemdResource {
+            name: "nginx.service".into(),
+            enabled,
+            active,
+            user: false,
+        }
+    }
+
+    fn was(enabled: bool, active: Option<bool>) -> SystemdState {
+        SystemdState { enabled, active }
+    }
+
+    #[test]
+    fn a_unit_disabled_and_stopped_reads_both_aspects_as_made() {
+        assert_eq!(
+            Systemd::first(&unit(true, true), &was(false, Some(false))),
+            First::Unit {
+                enabling: Did::Made,
+                starting: Some(Did::Made),
+            }
+        );
+    }
+
+    #[test]
+    fn a_unit_whose_active_was_not_read_gives_a_reading_of_its_enabling_alone() {
+        assert_eq!(
+            Systemd::first(&unit(true, true), &was(false, None)),
+            First::Unit {
+                enabling: Did::Made,
+                starting: None,
+            }
+        );
+        assert_eq!(
+            Systemd::first(&unit(true, true), &was(true, None)),
+            First::Unit {
+                enabling: Did::Found,
+                starting: None,
+            }
+        );
+    }
+
+    #[test]
+    fn each_aspect_of_a_unit_is_read_alone() {
+        assert_eq!(
+            Systemd::first(&unit(true, true), &was(true, Some(false))),
+            First::Unit {
+                enabling: Did::Found,
+                starting: Some(Did::Made),
+            }
+        );
+        assert_eq!(
+            Systemd::first(&unit(true, true), &was(false, Some(true))),
+            First::Unit {
+                enabling: Did::Made,
+                starting: Some(Did::Found),
+            }
+        );
+    }
+
+    /// An aspect that is wanted off is never made: disabling a unit that
+    /// was enabled, and stopping one that ran, each change what was there.
+    #[test]
+    fn a_unit_wanted_disabled_and_stopped_reads_as_changed_where_it_was_on_and_as_found_where_off()
+    {
+        assert_eq!(
+            Systemd::first(&unit(false, false), &was(true, Some(true))),
+            First::Unit {
+                enabling: Did::Changed,
+                starting: Some(Did::Changed),
+            }
+        );
+        assert_eq!(
+            Systemd::first(&unit(false, false), &was(false, Some(false))),
+            First::Unit {
+                enabling: Did::Found,
+                starting: Some(Did::Found),
+            }
+        );
     }
 }
