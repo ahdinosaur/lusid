@@ -35,8 +35,11 @@ use crate::worker::WorkerFailure;
 /// too, which starts with `run failed: `.
 ///
 /// `stdin` mirrors [`super::tui`]'s parameter; plain mode has no interactive
-/// confirm so it never writes acks.
+/// confirm so it never writes acks. `label` is what the renderer calls the
+/// run (`Job::label`), which the log reads the machine off where it says
+/// how to attach to the run ([`waits_for_the_password_line`]).
 pub async fn plain<Stdin, Stdout, Stderr, Wait, WaitError>(
+    label: &str,
     stdin: Stdin,
     stdout: Stdout,
     stderr: Stderr,
@@ -51,6 +54,7 @@ where
 {
     let gone = reader_gone(std::io::stderr());
     plain_log(
+        label,
         stdin,
         stdout,
         stderr,
@@ -72,6 +76,7 @@ where
 /// [`NOT_ENDED_LINE`] and `shown` is left as `None`. Where that worker
 /// failed, nothing says how the run ended, and its failure is returned.
 pub async fn plain_of_record<Stdin, Stdout, Stderr, Wait, WaitError>(
+    label: &str,
     stdin: Stdin,
     stdout: Stdout,
     stderr: Stderr,
@@ -86,7 +91,8 @@ where
     WaitError: Into<TuiError>,
 {
     let gone = reader_gone(std::io::stderr());
-    plain_log(stdin, stdout, stderr, wait, StreamOf::Record, shown, gone).await
+    let stream_of = StreamOf::Record;
+    plain_log(label, stdin, stdout, stderr, wait, stream_of, shown, gone).await
 }
 
 /// Write `line` as the plain log's next line, on stderr. A stderr that
@@ -118,7 +124,9 @@ pub(super) const NOT_ENDED_LINE: &str = "run did not end: its record holds no fi
 /// the final event's line is printed, the log ends as on a line that
 /// stderr does not take, with no line to write: a run may have none for as
 /// long as a command takes.
+#[allow(clippy::too_many_arguments)]
 async fn plain_log<Stdin, Stdout, Stderr, Wait, WaitError>(
+    label: &str,
     _stdin: Stdin,
     stdout: Stdout,
     stderr: Stderr,
@@ -185,6 +193,14 @@ where
                             // and avoids cloning the update.
                             if let Some(text) = digest(&update, &app) {
                                 say(text)?;
+                            }
+                            // Of a live run alone: a record may be of a
+                            // run that is long over.
+                            if stream_of == StreamOf::LiveRun
+                                && let Some(waits) =
+                                    waits_for_the_password_line(&update, label, &app)
+                            {
+                                say(waits)?;
                             }
                             if let Some(ending) = reader.ending() {
                                 *shown = Some(ending.clone());
@@ -405,9 +421,8 @@ pub(crate) fn digest(update: &AppUpdate, app: &AppView) -> Option<String> {
             summary.handlers.len(),
             owed_of(&summary.handlers),
         )),
-        // As an epoch's ask: this log gives no password, so the run ends
-        // at the ask as one that needs approval, unless a front end that
-        // answers is attached to it.
+        // This log gives no password. The line after this one says what
+        // the run does then ([`waits_for_the_password_line`]).
         AppUpdate::SudoAsks {
             prompt,
             after_wrong_password: false,
@@ -444,6 +459,46 @@ pub(crate) fn digest(update: &AppUpdate, app: &AppView) -> Option<String> {
             })
         }
     }
+}
+
+/// The command that attaches a terminal to the run `run` of `machine`:
+/// the machine as `lusid runs` is handed it, its id, with ` --dev` after
+/// it for its dev VM. On a terminal that command draws the terminal UI
+/// over the run, which answers an ask that stands.
+pub(crate) fn attach_command(machine: &str, run: &RunName) -> String {
+    format!("lusid runs {machine} {run}")
+}
+
+/// The plain log's second line for the password's ask `update`, and `None`
+/// for every other event: that the run waits for a person, for how long,
+/// and the command that attaches. It is said once in a run, at the first
+/// ask: an ask that follows a wrong password is one a front end answered.
+///
+/// `label` is the run's, as `Job::label` makes it: what the run does,
+/// then the machine as `lusid runs` is handed it. `app` is the view
+/// before the event, which holds the run's name, since a run names itself
+/// ahead of every ask.
+///
+/// Note(cc): the label of a build into a root holds its `--root` too,
+/// which `lusid runs` does not take. A worker in a root is root, so its
+/// `sudo` never asks. Trigger: a way in whose label is no machine as
+/// `lusid runs` takes it and whose worker can meet a `sudo` that asks.
+fn waits_for_the_password_line(update: &AppUpdate, label: &str, app: &AppView) -> Option<String> {
+    let AppUpdate::SudoAsks {
+        after_wrong_password: false,
+        ..
+    } = update
+    else {
+        return None;
+    };
+    let run = &app.started.as_ref()?.run;
+    let machine = label.split_once(' ').map_or(label, |(_, machine)| machine);
+    Some(format!(
+        "[sudo asks] this log gives no password: the run waits {} for a person to give it at a \
+         terminal, with `{}`, and then ends as one that needs approval",
+        lusid_apply_stdio::quiet_limit_words(),
+        attach_command(machine, run),
+    ))
 }
 
 /// The line that says a run was told to stop, and by what. It says
@@ -1105,6 +1160,7 @@ mod tests {
         let mut shown = None;
 
         let log = plain_log(
+            "apply web",
             tokio::io::sink(),
             lusid_end,
             tokio::io::empty(),
@@ -1136,6 +1192,7 @@ mod tests {
         let mut shown = None;
 
         let log = plain_log(
+            "apply web",
             tokio::io::sink(),
             lusid_end,
             tokio::io::empty(),
@@ -2179,7 +2236,7 @@ mod tests {
         };
         assert_eq!(
             digest(&ended(unanswered), &AppView::default()).unwrap(),
-            "run needs approval at epoch 1: sudo asked for a password, and nobody was there to give it"
+            "run needs approval at epoch 1: sudo asked for a password, and nobody gave it: a run waits 10 minutes at that ask for a person to attach"
         );
         let refused = RunEnding::Aborted {
             resource_epoch: 0,
@@ -2190,6 +2247,49 @@ mod tests {
             digest(&ended(refused), &AppView::default()).unwrap(),
             "run aborted at epoch 1, before its probes, at the ask for the sudo password: a front end said no"
         );
+    }
+
+    /// A run that nobody can type into waits at the password's ask for a
+    /// person, and the plain log is such a run's front end: it says once
+    /// what the run waits for, for how long, and the command that
+    /// attaches, for the machine and for its dev VM.
+    #[test]
+    fn the_plain_log_says_once_that_the_run_waits_for_the_sudo_password_and_the_command_that_attaches()
+     {
+        let run: RunName = "20261206-023643-123-apply".parse().unwrap();
+        let started = AppUpdate::RunStarted(RunStart {
+            run: run.clone(),
+            kind: RunKind::Apply,
+            plan: "plan.lusid".parse().unwrap(),
+            selection: Vec::new(),
+            change_set: None,
+        });
+        let app = folded(vec![started]);
+        let asks = |after_wrong_password| AppUpdate::SudoAsks {
+            token: AskToken::of([7; AskToken::BYTES]),
+            prompt: "[sudo] password for me:".into(),
+            after_wrong_password,
+        };
+        assert_eq!(
+            waits_for_the_password_line(&asks(false), "apply web", &app).as_deref(),
+            Some(
+                "[sudo asks] this log gives no password: the run waits 10 minutes for a person \
+                 to give it at a terminal, with `lusid runs web 20261206-023643-123-apply`, and \
+                 then ends as one that needs approval"
+            )
+        );
+        let in_the_dev_vm = waits_for_the_password_line(&asks(false), "preview web --dev", &app);
+        assert!(in_the_dev_vm.is_some_and(|line| {
+            line.contains("with `lusid runs web --dev 20261206-023643-123-apply`,")
+        }),);
+        // Once: an ask that follows a wrong password has no such line, and
+        // neither has any other event.
+        assert_eq!(
+            waits_for_the_password_line(&asks(true), "apply web", &app),
+            None
+        );
+        let ready = AppUpdate::ResourcesStart {};
+        assert_eq!(waits_for_the_password_line(&ready, "apply web", &app), None);
     }
 
     #[test]

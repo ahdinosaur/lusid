@@ -475,18 +475,6 @@ struct TreeNode<'tree> {
     epoch: Option<usize>,
 }
 
-/// How far a tool's run goes.
-#[derive(Debug, Clone)]
-enum Extent {
-    /// The worker parses the plan and no more.
-    Parse,
-
-    /// The worker's preview: it probes every atom of every epoch the part
-    /// `selection` names holds, runs no operation, and ends by sending the
-    /// change set. No name is the whole plan.
-    Preview { selection: Vec<SelectionName> },
-}
-
 /// One entry of a change set, as the preview tool lists it: what a
 /// preview found for one atom, or the handlers of one plan item that would
 /// fire.
@@ -675,55 +663,126 @@ impl<V: DevVms> Server<V> {
     }
 
     /// Run the worker for the machine `machine_id` names, or for its dev
-    /// VM where `dev` is set, as far as `extent` says. The way in is the
-    /// one its entry gives ([`way_in_to`]). Returns the events the worker
-    /// wrote, which hold the final event of a run that failed too, and how
-    /// the run ended.
+    /// VM where `dev` is set, as far as a parse of the plan and no more.
+    /// The way in is the one its entry gives ([`way_in_to`]). Returns the
+    /// events the worker wrote, which hold the final event of a run that
+    /// failed too, and how the run ended.
     ///
-    /// Neither extent asks for an approval or runs an operation, and no
-    /// run here is told `--yes` or `--answers`, so one that asked would
-    /// end as one that needs approval. The reader of the run's events
-    /// writes a no to an epoch that asks all the same
-    /// ([`Renderer::Events`]). Nothing here can say yes.
+    /// A parse asks nothing, of nobody, and is told neither `--yes` nor
+    /// `--answers`. The reader of its events writes a no to an epoch that
+    /// asks all the same ([`Renderer::Events`]). Nothing here can say yes.
     async fn run(
         &self,
         config: Config,
         machine_id: String,
         dev: bool,
-        extent: Extent,
     ) -> (Vec<AppUpdate>, Result<(), AppError>) {
         let mut events = Vec::new();
         let renderer = Renderer::<tokio::io::Sink>::Events(&mut events);
         let identity_path = self.identity_path.clone();
-        let mode = match extent {
-            Extent::Parse => Mode::Parse,
-            // The reader of a tool's run answers no ask.
-            Extent::Preview { selection } => Mode::Preview {
-                selection,
-                answers: false,
-            },
-        };
         let result = match way_in_to(&config, &machine_id, dev) {
             Ok(way) => {
+                let mode = Mode::Parse;
                 let worker = self.worker(way, config, machine_id, identity_path, mode, renderer);
                 worker.await
             }
             Err(error) => Err(error.into()),
         };
-        // What every tool reads its run's ending from, as it was read.
-        let worker = worker_end(result.as_ref().err());
-        match events.last() {
-            Some(AppUpdate::RunEnded(ending)) => tracing::info!(
-                ending = ending_word(ending),
-                event = ?ending,
-                %worker,
-                "a tool's run ended"
-            ),
-            // No run began in a dev VM the call was not given.
-            _ if matches!(result, Err(AppError::NoDevVm(_))) => {}
-            _ => tracing::warn!(%worker, "a tool's run ended with no final event"),
-        }
+        log_the_end(&events, &result);
         (events, result)
+    }
+
+    /// Run the worker's preview for the machine `machine_id` names, or for
+    /// its dev VM where `dev` is set: it probes every atom of every epoch
+    /// the part `selection` names holds, runs no operation, and ends by
+    /// sending the change set. No name is the whole plan. The way in is
+    /// the one its entry gives ([`way_in_to`]).
+    ///
+    /// A preview asks about no change, and is told no `--answers`: the
+    /// reader of its events is no front end that answers, and writes a no
+    /// to an epoch that asks all the same ([`Renderer::Passed`]).
+    ///
+    /// It asks one thing, the password `sudo` wants, and waits at that ask
+    /// for a person to attach at a terminal, which no tool is. The call
+    /// does not wait with it: [`Ran::AtThePasswordSAsk`] is returned as
+    /// the ask is read, and the run is left to wait and to end by itself.
+    /// So a preview is read by a task of the session, as an apply's run
+    /// is ([`Server::start_apply`]), which reads it to its end so that the
+    /// worker never waits on a pipe nobody reads. [`Server::one_run`] is
+    /// held until this returns, and no longer: a run that waits holds no
+    /// later call.
+    async fn preview_run(
+        &self,
+        config: Config,
+        machine_id: String,
+        dev: bool,
+        selection: Vec<SelectionName>,
+    ) -> Ran {
+        let ended = |events: Vec<AppUpdate>, result: Result<(), AppError>| {
+            log_the_end(&events, &result);
+            Ran::ToItsEnd(events, result)
+        };
+        // The reader of a tool's run answers no ask.
+        let mode = Mode::Preview {
+            selection,
+            answers: false,
+        };
+        let into = match way_in_to(&config, &machine_id, dev) {
+            Ok(way) => self.way_into(way, &config, &machine_id, &mode).await,
+            Err(error) => Err(error.into()),
+        };
+        let into = match into {
+            Ok(into) => into,
+            Err(error) => return ended(Vec::new(), Err(error)),
+        };
+        let _one_run = self.one_run.lock().await;
+        let secrets_dir = self.secrets_dir.clone();
+        let identity_path = self.identity_path.clone();
+        let (pass, mut passed) = tokio::sync::mpsc::unbounded_channel();
+        let watching = tokio::spawn(async move {
+            let renderer = Renderer::<tokio::io::Sink>::Passed(pass);
+            let run = into.run(
+                config,
+                machine_id,
+                secrets_dir,
+                identity_path,
+                mode,
+                renderer,
+            );
+            run.await
+        });
+        let mut events = Vec::new();
+        let mut named = None;
+        while let Some(event) = passed.recv().await {
+            match (&event, &named) {
+                (AppUpdate::RunStarted(start), _) => named = Some(start.run.clone()),
+                (AppUpdate::SudoAsks { .. }, Some(run)) => {
+                    tracing::info!(
+                        %run,
+                        "a tool's preview asks for the sudo password: the call returns, and the run waits for a person by itself"
+                    );
+                    return Ran::AtThePasswordSAsk(run.clone());
+                }
+                // A run names itself before it asks: an ask ahead of the
+                // name would be waited out here, with the turn held.
+                (AppUpdate::SudoAsks { .. }, None) => {
+                    debug_assert!(
+                        false,
+                        "a run asked for the password before it said its name"
+                    );
+                }
+                _ => {}
+            }
+            events.push(event);
+        }
+        // The stream is over, so the task that read it is ending. A task
+        // that panicked is a panic of this call's, as it was when the
+        // call read its run itself.
+        let result = match watching.await {
+            Ok(result) => result,
+            Err(error) => std::panic::resume_unwind(error.into_panic()),
+        };
+        ended(events, result)
     }
 
     /// Start the worker of the machine `machine_id` names, or of its dev
@@ -872,6 +931,64 @@ impl<V: DevVms> Server<V> {
             }
         }
     }
+}
+
+/// What became of a preview a tool started and waits on
+/// ([`Server::preview_run`]).
+enum Ran {
+    /// It ran to its end: the events it wrote, and how its worker ended.
+    ToItsEnd(Vec<AppUpdate>, Result<(), AppError>),
+
+    /// It asked for the password `sudo` wants, and stands at that ask,
+    /// under this name. It goes on waiting once the call has returned,
+    /// for a person to attach at a terminal, and ends by itself.
+    AtThePasswordSAsk(RunName),
+}
+
+/// Log what every tool reads the ending of its run from, as it was read:
+/// the last of `events`, and how the worker ended, `result`.
+fn log_the_end(events: &[AppUpdate], result: &Result<(), AppError>) {
+    let worker = worker_end(result.as_ref().err());
+    match events.last() {
+        Some(AppUpdate::RunEnded(ending)) => tracing::info!(
+            ending = ending_word(ending),
+            event = ?ending,
+            %worker,
+            "a tool's run ended"
+        ),
+        // No run began in a dev VM the call was not given.
+        _ if matches!(result, Err(AppError::NoDevVm(_))) => {}
+        _ => tracing::warn!(%worker, "a tool's run ended with no final event"),
+    }
+}
+
+/// The machine `machine` as `lusid runs` is handed it: its id, with
+/// ` --dev` after it for its dev VM.
+fn machine_as_runs_takes_it(machine: &str, dev: bool) -> String {
+    if dev {
+        format!("{machine} --dev")
+    } else {
+        machine.to_owned()
+    }
+}
+
+/// The tool error of a call whose run stands at the password's ask: what
+/// the run waits for, who gives it and how, and what becomes of the run.
+/// No tool carries a password, so the call says who does.
+fn waits_for_the_password(tool: &str, machine: &str, dev: bool, run: &RunName) -> CallToolResult {
+    let attach = crate::tui::attach_command(&machine_as_runs_takes_it(machine, dev), run);
+    let within = lusid_apply_stdio::quiet_limit_words();
+    tool_error(
+        tool,
+        format!(
+            "the run {run} waits for the sudo password: sudo asks its user for one, and no tool \
+             of this server carries a password. A person gives it at a terminal, with \
+             `{attach}`, within {within} of the ask or of the last word of a terminal that \
+             showed it. Past that the run ends as `needs-approval`, with nothing probed. This \
+             call does not wait for it, returns no result of the run and keeps no change set of \
+             it: `run_events` reads the run, and says under `waits` while it stands at the ask."
+        ),
+    )
 }
 
 /// How a worker a call starts gets into its machine: what
@@ -2220,7 +2337,7 @@ const TREE_KEYS: &[&str] = &["nodes", "cut"];
 const LIST_KEYS: &[&str] = &["runs", "cut", "next"];
 
 /// What `run_events` returns, by its keys.
-const EVENTS_KEYS: &[&str] = &["events", "cut", "next", "ended"];
+const EVENTS_KEYS: &[&str] = &["events", "cut", "next", "ended", "waits"];
 
 /// What `operation_output` returns, by its keys.
 const OUTPUT_KEYS: &[&str] = &["output", "cut", "next", "done"];
@@ -2456,7 +2573,7 @@ impl<V: DevVms> Server<V> {
             Ok(config) => config,
             Err(error) => return Ok(tool_error("plan_tree", error)),
         };
-        let (events, result) = self.run(config, machine, dev, Extent::Parse).await;
+        let (events, result) = self.run(config, machine, dev).await;
         if let Some(vm) = result.as_ref().err().and_then(not_up) {
             return Ok(not_up_result(vm, TREE_KEYS));
         }
@@ -2541,6 +2658,10 @@ impl<V: DevVms> Server<V> {
             the command the plan gives it as `is_installed`. \
             With `select`, the atoms the preview covers are the only ones it probes. \
             The run asks for no approval, and this tool can give none. \
+            Where `sudo` on the machine asks for a password, which no tool gives, \
+            the tool returns a tool error as the run asks, and does not wait: \
+            the error names the run and the command a person runs on a terminal to give it, \
+            and no change set is kept of that run. \
             Changes nothing a plan manages. \
             The server keeps the change set, the newest for the machine and for its dev VM each, \
             for as long as it runs: it is the one `change_set_apply` applies, named by its `digest`. \
@@ -2578,8 +2699,13 @@ impl<V: DevVms> Server<V> {
             Ok(config) => config,
             Err(error) => return Ok(tool_error("plan_preview", error)),
         };
-        let extent = Extent::Preview { selection };
-        let (events, result) = self.run(config, machine.clone(), dev, extent).await;
+        let ran = self.preview_run(config, machine.clone(), dev, selection);
+        let (events, result) = match ran.await {
+            Ran::ToItsEnd(events, result) => (events, result),
+            Ran::AtThePasswordSAsk(run) => {
+                return Ok(waits_for_the_password("plan_preview", &machine, dev, &run));
+            }
+        };
         if let Some(vm) = result.as_ref().err().and_then(not_up) {
             return Ok(not_up_result(vm, PREVIEW_KEYS));
         }
@@ -3038,6 +3164,10 @@ impl<V: DevVms> Server<V> {
             is read from those four entries, from the record's start. \
             Each key of `ended` is null, or an empty list, where it does not apply. \
             The run has no more events once `ended` is set and `cut` is null. \
+            `waits` is null, but for a run whose record ends on the ask for the password `sudo` wants: \
+            it then holds `for`, which is `sudo-password`, `attach`, the command a person runs \
+            on a terminal to attach to the run and type the password, and `within`, how long \
+            the run waits for that before it ends as `needs-approval`. No tool gives a password. \
             An entry of `events` holds its `seq`, its sequence number, `at`, when it was written, \
             and `event`, the event's name in lusid's event stream, with what is worth reading of it. \
             An atom is named by its key, under `atom`, as `plan_tree` names it. \
@@ -3126,13 +3256,15 @@ impl<V: DevVms> Server<V> {
         if let Err(error) = self.read_part(&config, &machine, dev, &mut events).await {
             return Ok(refused(error));
         }
-        Ok(match events.result() {
-            Ok(result) => {
-                debug_assert!(holds_each(&result, EVENTS_KEYS));
-                CallToolResult::structured(with_vm(result, dev))
-            }
-            Err(error) => tool_error("run_events", error),
-        })
+        Ok(
+            match events.result(&machine_as_runs_takes_it(&machine, dev)) {
+                Ok(result) => {
+                    debug_assert!(holds_each(&result, EVENTS_KEYS));
+                    CallToolResult::structured(with_vm(result, dev))
+                }
+                Err(error) => tool_error("run_events", error),
+            },
+        )
     }
 
     #[tool(
@@ -3549,6 +3681,25 @@ mod tests {
         // own bound is the wider one.
         let result = CallToolResult::success(vec![ContentBlock::text(long.clone())]);
         assert_eq!(text_of(bounded(result.into())), long);
+    }
+
+    /// No tool carries a password, and neither does a form: every form
+    /// the server sends is made by [`ask_requests`] over one of its two
+    /// boxes, and holds that box alone, a boolean.
+    #[test]
+    fn each_form_of_the_server_has_one_field_a_box_to_tick_and_none_for_a_password() {
+        for tick in [&APPLY_BOX, &CANCEL_BOX] {
+            let requests = ask_requests("a message".to_owned(), tick).expect("a form");
+            let requests = serde_json::to_value(&requests).expect("a form as JSON");
+            let form = &requests[apply::ASK]["params"];
+            let properties = form["requestedSchema"]["properties"]
+                .as_object()
+                .unwrap_or_else(|| panic!("a form has properties: {requests}"));
+            let fields: Vec<&String> = properties.keys().collect();
+            assert_eq!(fields, [tick.field], "{requests}");
+            assert_eq!(properties[tick.field]["type"], "boolean", "{requests}");
+            assert!(!tick.field.contains("pass"), "{requests}");
+        }
     }
 
     #[test]

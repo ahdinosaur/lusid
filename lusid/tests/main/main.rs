@@ -19,6 +19,7 @@ mod mcp_cancel;
 mod mcp_reading;
 mod mcp_rehearse;
 mod mcp_runs;
+mod mcp_sudo;
 mod plan_names;
 mod preview;
 mod record;

@@ -926,6 +926,12 @@ pub(super) struct Events {
     /// What told the run to stop, where a line read so far says so.
     told: Option<ToldBy>,
 
+    /// Whether the last line read is the password's ask: the record's
+    /// last, once the part is read. A run that stands at that ask writes
+    /// no event after it until the ask is answered or the run is told to
+    /// stop, so a record that ends on it is of a run that waits there.
+    at_the_password_s_ask: bool,
+
     /// Why a line could not be folded, the first that could not.
     fault: Option<serde_json::Error>,
 }
@@ -946,6 +952,7 @@ impl Events {
             ended: None,
             owed: Vec::new(),
             told: None,
+            at_the_password_s_ask: false,
             fault: None,
         }
     }
@@ -981,6 +988,7 @@ impl Events {
             self.told.get_or_insert(*by);
         }
         self.last = Some(seq);
+        self.at_the_password_s_ask = matches!(event, AppUpdate::SudoAsks { .. });
         if seq < self.from {
             // A line before the cursor, which says how the run ended.
             return;
@@ -1058,7 +1066,13 @@ impl Events {
     /// cursor that fit the bound with how the run ended beside them, what
     /// the record holds past them, the cursor to ask from next, and how
     /// the run ended, where the record holds its final event.
-    pub(super) fn result(mut self) -> Result<Value, EventsError> {
+    ///
+    /// `waits` is what a run whose record ends on the password's ask
+    /// waits for, a person at a terminal, with the command that attaches
+    /// one, and null for every other record. `machine` is the machine as
+    /// `lusid runs` is handed it, for that command. No tool gives the
+    /// password, so the result says who does.
+    pub(super) fn result(mut self, machine: &str) -> Result<Value, EventsError> {
         let last = std::mem::take(&mut self.pending);
         self.fold_line(&last);
         if let Some(fault) = self.fault {
@@ -1099,8 +1113,38 @@ impl Events {
             returned: events.len(),
             lines_left,
         });
-        Ok(json!({ "events": events, "cut": cut, "next": next, "ended": ended }))
+        let waits = self.at_the_password_s_ask.then(|| Waits {
+            waits_for: "sudo-password",
+            attach: crate::tui::attach_command(machine, &self.run),
+            within: lusid_apply_stdio::quiet_limit_words(),
+        });
+        Ok(json!({
+            "events": events,
+            "cut": cut,
+            "next": next,
+            "ended": ended,
+            "waits": waits,
+        }))
     }
+}
+
+/// What a result of the events tool says of a run whose record ends on
+/// the password's ask.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct Waits {
+    /// What the run waits for: `sudo-password`, the word an ending that
+    /// needs approval has for that ask.
+    #[serde(rename = "for")]
+    waits_for: &'static str,
+
+    /// The command a person runs on a terminal to attach to the run and
+    /// give the password.
+    attach: String,
+
+    /// How long the run waits from its ask, and from the last word of a
+    /// front end that showed it, before it ends as one that needs
+    /// approval.
+    within: String,
 }
 
 /// What a result of the events tool says where the record holds lines
@@ -1251,7 +1295,7 @@ mod tests {
     fn read(events: &[AppUpdate], from: u64) -> Result<Value, EventsError> {
         let mut fold = Events::from_cursor(run(), from);
         write_part(&mut fold, events);
-        fold.result()
+        fold.result("web")
     }
 
     /// The lines of `record` that a part of it holds, from the point
@@ -1301,7 +1345,7 @@ mod tests {
             ..Events::from_cursor(run(), from)
         };
         write_part(&mut fold, events);
-        fold.result().expect("a result")
+        fold.result("web").expect("a result")
     }
 
     /// A read goes no further into a record than its window, and each
@@ -1722,7 +1766,7 @@ mod tests {
         assert_eq!(so_far["next"], 4);
         assert_eq!(
             nothing_new,
-            json!({ "events": [], "cut": null, "next": 4, "ended": null })
+            json!({ "events": [], "cut": null, "next": 4, "ended": null, "waits": null })
         );
         // The rest of the first operation's output, which the first result
         // counted the start of.
@@ -1761,6 +1805,45 @@ mod tests {
         assert_eq!(asks["after_wrong_password"], true, "{read}");
         assert!(asks.get("token").is_none(), "{read}");
         assert_eq!(read["ended"]["ask"], "sudo-password", "{read}");
+        // The run has ended, so it waits for nothing.
+        assert_eq!(read["waits"], Value::Null, "{read}");
+    }
+
+    /// No tool carries a password, so a result of a run that stands at
+    /// the password's ask says who gives one: a person at a terminal, with
+    /// the command that attaches, wherever the result's cursor is. A
+    /// record that goes on past the ask is of a run that was answered.
+    #[test]
+    fn a_result_of_a_run_whose_record_ends_on_the_password_s_ask_says_that_it_waits_for_a_person_at_a_terminal_and_the_command_that_attaches()
+     {
+        let asks = AppUpdate::SudoAsks {
+            token: lusid_apply_stdio::AskToken::of([7; 16]),
+            prompt: "[sudo] password for me:".into(),
+            after_wrong_password: false,
+        };
+        let standing = vec![
+            AppUpdate::StreamVersion { version: 44 },
+            AppUpdate::ResourcesStart {},
+            asks.clone(),
+        ];
+        for from in [0, 2, 3] {
+            let read = read(&standing, from).expect("a result");
+            assert_eq!(
+                read["waits"],
+                json!({
+                    "for": "sudo-password",
+                    "attach": format!("lusid runs web {}", run()),
+                    "within": "10 minutes",
+                }),
+                "{from}: {read}"
+            );
+            assert_eq!(read["ended"], Value::Null, "{from}: {read}");
+            assert!(!read.to_string().contains(&"07".repeat(16)), "{read}");
+        }
+
+        let answered = [standing, vec![AppUpdate::ResourcesComplete {}]].concat();
+        let read = read(&answered, 0).expect("a result");
+        assert_eq!(read["waits"], Value::Null, "{read}");
     }
 
     /// The stream holds the start and the end of an output past its bound,
@@ -1855,7 +1938,7 @@ mod tests {
         );
         assert_eq!(
             of_no_line,
-            json!({ "events": [], "cut": null, "next": 0, "ended": null })
+            json!({ "events": [], "cut": null, "next": 0, "ended": null, "waits": null })
         );
         assert!(
             matches!(one_of_no_line, EventsError::NoSuchCursor { from: 1, .. }),

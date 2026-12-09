@@ -770,11 +770,14 @@ fn format_needs_approval(
              answer the ask. No operation of that epoch was run; {prior}. Apply again where \
              someone can answer.",
         ),
-        EpochAsk::Sudo => "the run has a step that needs root, sudo asked for a password, and \
-                           nobody was there to give it. Nothing was probed and nothing was \
-                           changed. Run again where someone can give the password, or on a \
-                           machine whose sudo asks this user for none."
-            .to_owned(),
+        EpochAsk::Sudo => format!(
+            "the run has a step that needs root, sudo asked for a password, and nobody gave it. \
+             A run waits {} at that ask for a person to give one at a terminal, from the ask and \
+             from the last word of a front end that showed it. Nothing was probed and nothing \
+             was changed. Run again and give the password within that time, on a terminal, or \
+             run on a machine whose sudo asks this user for none.",
+            lusid_apply_stdio::quiet_limit_words(),
+        ),
     }
 }
 
@@ -2131,10 +2134,16 @@ fn stop_signalled() -> std::io::Result<watch::Receiver<bool>> {
 ///   token. `--yes` is no answer to it. The password joins `redactor`
 ///   before it is handed over, so nothing that prints it later reaches
 ///   the stream, and the run's own hold of it ends as it is handed over.
-/// - A refusal ends the run as aborted, and nobody there as one that
-///   needs approval, as at an ask about a change. A cancel and a signal
-///   are heard while the ask stands. In each the helper is given nothing,
-///   and `sudo` ends by itself, having run nothing.
+/// - A refusal ends the run as aborted, as at an ask about a change. A
+///   cancel and a signal are heard while the ask stands.
+/// - Where nobody is there, the run waits for a person to attach with a
+///   front end that answers, by its road: a run that nobody can type
+///   into, as one under the plain log, `--json` or an MCP tool, has
+///   nobody there as it asks. Once nothing has named the ask for
+///   [`lusid_apply_stdio::QUIET_LIMIT`], the run ends as one that needs
+///   approval ([`ended_with_no_password`]).
+/// - In each of these the helper is given nothing, and `sudo` ends by
+///   itself, having run nothing.
 /// - `sudo` asks again where the password was wrong, as often as its own
 ///   `passwd_tries` allows, and says nothing of it to its helper: the
 ///   second ask of the one `sudo` is the sign. Each is a new ask of the
@@ -2205,33 +2214,60 @@ async fn authenticate(
                     Ok(_) = stops.signalled.wait_for(|signalled| *signalled) => None,
                     asked = stops.listener.ask(token, Wants::Password) => Some(asked),
                 };
-                let ended = match asked {
+                let asked = match asked {
                     Some(Asked::Password(Password(password))) => {
                         redactor.hold(password.clone());
                         sudo.give(password.expose_secret()).await;
                         passwords += 1;
                         continue;
                     }
-                    None => aborted(AbortedBy::Signal),
-                    Some(Asked::Cancel) => aborted(AbortedBy::Cancel),
-                    Some(Asked::Answered(Answered::No)) => aborted(AbortedBy::No),
-                    // A yes is no password: the listener reads one as no
-                    // answer, and gives none to this ask.
-                    Some(Asked::Answered(Answered::NotAnAnswer | Answered::Yes)) => {
-                        aborted(AbortedBy::NotAnAnswer)
-                    }
-                    Some(Asked::Answered(Answered::Nobody | Answered::Quiet)) => {
-                        info!("stopped: sudo wants a password, and nobody was there to give it");
-                        ApplyError::NeedsApproval {
-                            resource_epoch: 0,
-                            total,
-                            ask: EpochAsk::Sudo,
-                            differences: Vec::new(),
-                        }
-                    }
+                    asked => asked,
                 };
                 sudo.give_nothing();
-                unanswered = Some(ended);
+                unanswered = Some(ended_with_no_password(asked.as_ref(), total, again));
+            }
+        }
+    }
+}
+
+/// How a run ends whose ask for the password got none. `asked` is what
+/// became of the ask, and `None` where a signal told the worker to stop
+/// while it stood. `total` and `again` are as [`authenticate`] takes them.
+///
+/// The run waited at the ask for as long as the listener let it stand
+/// ([`Answers::attend`](crate::answers::Answers::attend)): for
+/// [`lusid_apply_stdio::QUIET_LIMIT`], but where no person could come,
+/// as to a run with no road. An ask nobody answered ends the run as one
+/// that needs approval, before its first probe, and the message says how
+/// long a run waits, never that this one did.
+fn ended_with_no_password(asked: Option<&Asked>, total: usize, again: Again) -> ApplyError {
+    let aborted = |by| ApplyError::Aborted {
+        resource_epoch: 0,
+        total,
+        at: AbortedAt::SudoAsk,
+        by,
+        again,
+    };
+    match asked {
+        None => aborted(AbortedBy::Signal),
+        Some(Asked::Cancel) => aborted(AbortedBy::Cancel),
+        Some(Asked::Answered(Answered::No)) => aborted(AbortedBy::No),
+        // A yes is no password: the listener reads one as no answer, and
+        // gives none to this ask. Neither is a password that reaches
+        // here, which [`authenticate`] hands to `sudo`.
+        Some(Asked::Answered(Answered::NotAnAnswer | Answered::Yes) | Asked::Password(_)) => {
+            aborted(AbortedBy::NotAnAnswer)
+        }
+        Some(Asked::Answered(Answered::Nobody | Answered::Quiet)) => {
+            info!(
+                waits = ?lusid_apply_stdio::QUIET_LIMIT,
+                "stopped: sudo wants a password, and nobody gave it. A run waits that long at the ask for a person to attach"
+            );
+            ApplyError::NeedsApproval {
+                resource_epoch: 0,
+                total,
+                ask: EpochAsk::Sudo,
+                differences: Vec::new(),
             }
         }
     }
@@ -3276,15 +3312,68 @@ mod tests {
         let unanswered = format_needs_approval(0, 3, EpochAsk::Sudo, &[]);
         assert_eq!(
             unanswered,
-            "the run has a step that needs root, sudo asked for a password, and nobody was \
-             there to give it. Nothing was probed and nothing was changed. Run again where \
-             someone can give the password, or on a machine whose sudo asks this user for none."
+            "the run has a step that needs root, sudo asked for a password, and nobody gave it. \
+             A run waits 10 minutes at that ask for a person to give one at a terminal, from \
+             the ask and from the last word of a front end that showed it. Nothing was probed \
+             and nothing was changed. Run again and give the password within that time, on a \
+             terminal, or run on a machine whose sudo asks this user for none."
         );
         let refused = format_aborted(0, 3, AbortedAt::SudoAsk, AbortedBy::No, Again::Apply);
         assert_eq!(
             refused,
             "aborted at the ask for the sudo password, before anything was probed: a front \
              end said no. Nothing was changed. Re-run to be asked again."
+        );
+    }
+
+    /// The listener lets the password's ask stand for as long as the run
+    /// waits for a person, so an ask it gives back as unanswered, with no
+    /// door open or with one that stayed quiet, ends the run as one that
+    /// needs approval, exit 4, at no epoch. A no, a line that is no
+    /// answer, a cancel and a signal each end it as aborted.
+    #[test]
+    fn a_password_s_ask_the_run_waited_on_and_nobody_answered_ends_the_run_as_needing_approval_and_each_other_end_of_it_as_aborted()
+     {
+        for unanswered in [Answered::Quiet, Answered::Nobody] {
+            let asked = Asked::Answered(unanswered);
+            let ended = ended_with_no_password(Some(&asked), 3, Again::Apply);
+            let ending = error_ending(
+                &ended,
+                Path::new("/project"),
+                &PlanId::Path(PathBuf::from("plan.lusid")),
+                |_| None,
+                &redactor_of(&[]),
+            );
+            assert_eq!(
+                ending,
+                RunEnding::NeedsApproval {
+                    resource_epoch: 0,
+                    ask: EpochAsk::Sudo,
+                    differences: Vec::new(),
+                },
+                "{unanswered:?}"
+            );
+            assert_eq!(ending.exit_code(), 4, "{unanswered:?}");
+        }
+        let aborted_by =
+            |asked: Option<Asked>| match ended_with_no_password(asked.as_ref(), 3, Again::Apply) {
+                ApplyError::Aborted {
+                    resource_epoch: 0,
+                    at: AbortedAt::SudoAsk,
+                    by,
+                    ..
+                } => by,
+                other => panic!("{other:?}"),
+            };
+        assert_eq!(aborted_by(None), AbortedBy::Signal);
+        assert_eq!(aborted_by(Some(Asked::Cancel)), AbortedBy::Cancel);
+        assert_eq!(
+            aborted_by(Some(Asked::Answered(Answered::No))),
+            AbortedBy::No
+        );
+        assert_eq!(
+            aborted_by(Some(Asked::Answered(Answered::Yes))),
+            AbortedBy::NotAnAnswer
         );
     }
 

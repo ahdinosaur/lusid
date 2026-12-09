@@ -2271,8 +2271,10 @@ where
             let screen = screen.unwrap_or(&mut own);
             tui(screen, subcommand, stdin, stdout, stderr, wait).await
         }
-        Renderer::Plain => plain(stdin, stdout, stderr, wait).await,
-        Renderer::PlainOfRecord(ended) => plain_of_record(stdin, stdout, stderr, wait, ended).await,
+        Renderer::Plain => plain(subcommand, stdin, stdout, stderr, wait).await,
+        Renderer::PlainOfRecord(ended) => {
+            plain_of_record(subcommand, stdin, stdout, stderr, wait, ended).await
+        }
         Renderer::Json(out) => {
             pass_through(stdin, stdout, stderr, wait, out, tokio::io::stderr()).await
         }

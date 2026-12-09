@@ -826,38 +826,15 @@ fn a_preview_asks_for_the_password_before_its_first_privileged_probe_and_an_appl
 }
 
 /// Beside `--preview` and beside `--yes`, `--answers` means one thing:
-/// whoever started the worker answers the password's ask. `--yes` itself
-/// is no password.
+/// whoever started the worker answers the password's ask.
 #[test]
-fn a_preview_started_with_answers_and_an_apply_under_yes_and_answers_take_the_password_on_their_stdin_and_yes_alone_answers_no_password_s_ask()
+fn a_preview_started_with_answers_and_an_apply_under_yes_and_answers_take_the_password_on_their_stdin()
  {
     for flags in [&["--preview", "--answers"][..], &["--yes", "--answers"]] {
         let (run, asked) = where_sudo_asks(COMMAND_INSTALL, flags, &[password(PASSWORD)]);
         assert_eq!(run.code, Some(0), "{flags:?}: {run}");
         assert_eq!(asked, handed(PASSWORD), "{flags:?}: {run}");
     }
-
-    let (run, asked) = where_sudo_asks(COMMAND_INSTALL, &["--yes"], &[]);
-    assert_needs_the_password(&run);
-    assert_eq!(asked, HANDED_NOTHING, "{run}");
-}
-
-/// The run ended as one that needs approval at the password's ask, exit 4,
-/// with that ask as its last, and neither probed nor ran anything.
-fn assert_needs_the_password(run: &Run) {
-    assert_eq!(run.code, Some(4), "{run}");
-    let needs = json!({ "RunEnded": { "NeedsApproval": {
-        "resource_epoch": 0,
-        "ask": "Sudo",
-        "differences": [],
-    } } });
-    let mut events = run.events.clone();
-    assert_eq!(events.pop(), Some(needs), "{run}");
-    assert!(
-        events.pop().is_some_and(|ask| ask.get(ASKS).is_some()),
-        "{run}"
-    );
-    assert_started_nothing(run);
 }
 
 /// The run made no probe and ran no operation.
@@ -867,19 +844,106 @@ fn assert_started_nothing(run: &Run) {
     }
 }
 
+/// Nothing of `stream`, a run's lines so far, is a probe, an operation or
+/// an ask about a change.
+fn assert_no_line_starts_anything(stream: &str) {
+    for name in [PROBE_STARTS, OPERATION_STARTS, "EpochReady"] {
+        assert!(!stream.contains(&format!("\"{name}\"")), "{name}: {stream}");
+    }
+}
+
+/// A worker started as [`started_where_sudo_asks`] starts one, whose
+/// starter has left by the time it asks: its stdin is closed, so nobody
+/// is there at the password's ask.
+fn started_with_nobody_there(
+    scratch: &Scratch,
+    args: &[&str],
+) -> (
+    Worker,
+    std::io::BufReader<crate::harness::Reading>,
+    String,
+    std::path::PathBuf,
+) {
+    let asked = scratch.dir.path().join("asked");
+    let sudo = wants_a_password(&asked);
+    let path = path_with_programs(scratch.dir.path(), &[("sudo", &sudo)]);
+    let path = path.into_string().expect("a PATH of text");
+    let mut worker = start_worker(
+        scratch.dir.path(),
+        &format!("{PLAN}{COMMAND_INSTALL}"),
+        args,
+        &[("PATH", path)],
+    );
+    drop(worker.stdin.take());
+    let (stream, read, ask) = read_as_far_as(&worker, ASKS);
+    assert_no_line_starts_anything(&read);
+    let token = ask["token"].as_str().expect("a token").to_owned();
+    (worker, stream, token, asked)
+}
+
+/// A run that nobody can type into has nobody there as it asks for the
+/// password: no `--answers`, or a starter that has left. It waits at the
+/// ask, having probed and run nothing, for a person to attach. A worker
+/// in its reading mode that follows the run with `--answers` is how one
+/// does: the password's line it passes on by the road lets the run go on
+/// to its end. `--yes` is no password, and a preview waits as an apply
+/// does.
+///
+/// That the wait ends by the time, with the run as one that needs
+/// approval, is held over a clock a test steps: in `answers.rs`, by
+/// `a_run_with_nobody_there_waits_at_the_password_s_ask_and_once_the_stepped_clock_passes_the_time_the_ask_has_nobody_to_answer_it`,
+/// and in `lib.rs` by the test of `ended_with_no_password`.
 #[test]
-fn with_no_front_end_that_answers_a_run_that_sudo_asks_for_a_password_ends_as_needing_approval_with_no_operation_run()
+fn a_run_with_nobody_there_waits_at_the_password_s_ask_with_nothing_probed_and_goes_on_to_its_end_once_a_reading_worker_that_attaches_by_the_road_writes_the_password_s_line()
  {
-    // No `--answers`, and a starter that leaves at once.
     for flags in [&["--yes"][..], &["--preview"], &["--yes", "--answers"]] {
-        let (run, asked) = where_sudo_asks(COMMAND_INSTALL, flags, &[]);
-        assert_needs_the_password(&run);
-        assert_eq!(asked, HANDED_NOTHING, "{flags:?}: {run}");
-        let message = run.stderr.lines().last().unwrap_or_default();
+        let scratch = Scratch::where_a_program_runs();
+        let (starter, stream, token, asked) = started_with_nobody_there(&scratch, flags);
+        let (mut front_end, read) = attached_at_the_password_s_ask(&scratch);
+        assert_eq!(read["token"], token, "{flags:?}: both read the one ask");
+
+        say(&mut front_end, &password_line(&token, PASSWORD));
+
+        let rest = the_rest(stream);
+        let ended = last_event(&rest);
         assert!(
-            message.contains("nobody was there to give it"),
-            "{flags:?}: {run}"
+            ended["RunEnded"].get("Succeeded").is_some(),
+            "{flags:?}: {rest}"
         );
+        let (code, _, stderr) = wait_for(starter);
+        assert_eq!(code, Some(0), "{flags:?}: {stderr}");
+        let asked = fs::read_to_string(&asked).expect("the stub asked the helper");
+        assert_eq!(asked, handed(PASSWORD), "{flags:?}: {stderr}");
+        let (_, _, logged) = wait_for(front_end);
+        assert!(!logged.contains(PASSWORD), "{flags:?}: {logged}");
+    }
+}
+
+/// A cancel ends the wait of a run with nobody there, as it ends any ask:
+/// the run ends as aborted, and its `sudo` was handed nothing.
+#[test]
+fn a_cancel_ends_the_wait_of_a_run_with_nobody_there_at_the_password_s_ask_and_the_run_ends_as_aborted()
+ {
+    for flags in [&["--yes"][..], &["--preview"]] {
+        let scratch = Scratch::where_a_program_runs();
+        let (starter, stream, _token, asked) = started_with_nobody_there(&scratch, flags);
+        let kept = records(scratch.dir.path());
+
+        let (code, _, stderr) = read_with(scratch.dir.path(), &["--cancel-run", &kept[0].0]);
+        assert_eq!(code, Some(0), "{flags:?}: {stderr}");
+
+        let rest = the_rest(stream);
+        let aborted = json!({ "RunEnded": { "Aborted": {
+            "resource_epoch": 0,
+            "at": "SudoAsk",
+            "by": "Cancel",
+        } } });
+        assert_eq!(last_event(&rest), aborted, "{flags:?}: {rest}");
+        assert_no_line_starts_anything(&rest);
+        let (code, _, stderr) = wait_for(starter);
+        assert_eq!(code, Some(130), "{flags:?}: {stderr}");
+        let asked = fs::read_to_string(&asked).expect("the stub asked the helper");
+        assert_eq!(asked, HANDED_NOTHING, "{flags:?}: {stderr}");
     }
 }
 
@@ -998,23 +1062,57 @@ fn under_a_sudo_of_two_tries_two_wrong_passwords_end_the_run_as_failed_with_two_
 }
 
 /// A front end that gives a wrong password and then leaves has answered
-/// the first ask and not the second.
+/// the first ask and not the second, which then has nobody there: the run
+/// waits at it as at the first, and the next front end to attach answers
+/// it.
 #[test]
-fn a_front_end_that_leaves_after_a_wrong_password_ends_the_run_as_needing_approval_at_the_second_ask()
+fn a_front_end_that_leaves_after_a_wrong_password_leaves_the_run_waiting_at_the_second_ask_which_the_next_front_end_answers()
  {
-    let (run, asked) = where_sudo_asks(
-        COMMAND_INSTALL,
-        &["--yes", "--answers"],
-        &[password(WRONG[0])],
-    );
+    let scratch = Scratch::where_a_program_runs();
+    let (mut starter, stream, token, asked) =
+        started_where_sudo_asks(&scratch, COMMAND_INSTALL, &["--yes", "--answers"]);
+    say(&mut starter, &password_line(&token, WRONG[0]));
+    drop(starter.stdin.take());
 
-    assert_needs_the_password(&run);
-    assert_eq!(each_follows_a_wrong_password(&run), [false, true], "{run}");
+    // The reading worker reads the record from its start, so the first
+    // ask it reads is the one that was answered.
+    let kept = records(scratch.dir.path());
+    let mut front_end = start_read(
+        scratch.dir.path(),
+        &["--show-run", &kept[0].0, "--follow", "--answers"],
+    );
+    let (followed, _, _) = read_as_far_as(&front_end, ASKS);
+    let second = {
+        use std::io::BufRead as _;
+        let mut followed = followed;
+        within_budget("the run to ask again", move || {
+            loop {
+                let mut line = String::new();
+                let got = followed.read_line(&mut line).expect("read the record");
+                assert_ne!(got, 0, "the run ended before it asked again");
+                let line: Value = serde_json::from_str(&line).expect("a line is one JSON value");
+                if let Some(ask) = line["event"].get(ASKS) {
+                    return ask.clone();
+                }
+            }
+        })
+    };
+    assert_eq!(second["after_wrong_password"], true, "{second}");
+    let second = second["token"].as_str().expect("a token");
+    say(&mut front_end, &password_line(second, PASSWORD));
+
+    let rest = the_rest(stream);
+    let succeeded: Value = serde_json::from_str(SUCCEEDED_WITH_CHANGES).unwrap();
+    assert_eq!(last_event(&rest), succeeded, "{rest}");
+    let (code, _, stderr) = wait_for(starter);
+    assert_eq!(code, Some(0), "{stderr}");
+    let asked = fs::read_to_string(&asked).expect("the stub asked the helper");
     assert_eq!(
         asked,
-        format!("{}{HANDED_NOTHING}", handed(WRONG[0])),
-        "{run}"
+        format!("{}{}", handed(WRONG[0]), handed(PASSWORD)),
+        "{stderr}"
     );
+    wait_for(front_end);
 }
 
 /// Each helper reads one line, so a password of two lines would answer

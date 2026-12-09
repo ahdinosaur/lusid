@@ -40,8 +40,8 @@
 //!   the preview could not probe that turns out to change: a fresh preview
 //!   can probe that atom, and its change set holds the change. An apply
 //!   or a preview that has a step under `sudo` ends so too where `sudo`
-//!   asks for a password and nobody was there to give it, before any
-//!   probe.
+//!   asks for a password and nobody gave it in the ten minutes the run
+//!   waits for a person to attach, before any probe.
 //! - `5` where `--show-run` or `--cancel-run` names a run this machine
 //!   keeps no record of.
 //! - `7` where `--cancel-run` names a run that is over.
@@ -321,7 +321,9 @@ struct Cli {
     ///
     /// A run asks whoever is attached so when it asks. Where nobody is, or
     /// each who was has left with no answer, the run ends there as one
-    /// that needs approval, with exit code 4. A no ends it as aborted.
+    /// that needs approval, with exit code 4. At the ask for the password
+    /// `sudo` wants it first waits ten minutes for someone to attach. A
+    /// no ends it as aborted.
     ///
     /// SECURITY: no line read here is logged, at any level, and a password
     /// is in no event and no record.

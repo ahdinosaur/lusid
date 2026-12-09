@@ -18,7 +18,7 @@ Once a run here has started it goes to its end, whatever becomes of lusid: Ctrl-
 
 ## Dev VM
 
-With `--dev`, boot a local QEMU VM matching the machine spec, and apply there over SSH. This works for an entry of either kind, and the machine itself is not reached. An apply by a worker that is not root keeps the machine's managed set as root, under `sudo`: see [`set`](../reference/lusid-toml.md#set). In a dev VM that is an entry with no `remote`, unless it declares the user root, and the VM's login has a `sudo` that asks nothing unless the entry gives it a password. Where it does, every apply there asks for that password, which the TUI takes in a box and nothing else of `lusid` gives.
+With `--dev`, boot a local QEMU VM matching the machine spec, and apply there over SSH. This works for an entry of either kind, and the machine itself is not reached. An apply by a worker that is not root keeps the machine's managed set as root, under `sudo`: see [`set`](../reference/lusid-toml.md#set). In a dev VM that is an entry with no `remote`, unless it declares the user root, and the VM's login has a `sudo` that asks nothing unless the entry gives it a password. Where it does, every apply there asks for that password, which the TUI takes in a box and nothing else of `lusid` gives. An apply nobody can type into, as one under `--no-tui`, `--json` or the MCP tool `plan_rehearse`, waits ten minutes for a person to attach with `lusid runs <machine> --dev <run>` on a terminal, and then ends as one that needs approval, with nothing changed. So an agent rehearses alone in a VM whose login has no password: see [A step that needs root](../reference/cli.md#a-step-that-needs-root).
 
 ```sh
 lusid --config ./lusid.toml apply my-server --dev

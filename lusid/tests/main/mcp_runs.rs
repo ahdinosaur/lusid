@@ -381,7 +381,13 @@ fn the_events_tool_asked_from_0_and_then_from_each_cursor_gives_the_record_s_eve
     assert_eq!(server.code, Some(0), "{server}");
     assert_eq!(
         value(&after),
-        &json!({ "events": [], "cut": null, "next": lines.len(), "ended": last["ended"] })
+        &json!({
+            "events": [],
+            "cut": null,
+            "next": lines.len(),
+            "ended": last["ended"],
+            "waits": null,
+        })
     );
 }
 

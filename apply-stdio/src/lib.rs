@@ -961,6 +961,10 @@ pub const BEAT_INTERVAL: Duration = Duration::from_secs(15);
 /// ask was written, and from each [`Beat`] read that holds its token. Past
 /// it the ask has nobody to answer it, though a door is still open.
 ///
+/// It is also how long a run waits at the password's ask,
+/// [`AppUpdate::SudoAsks`], for a person to attach where nobody is there:
+/// that ask stands with every door closed, and one time serves both.
+///
 /// Ten minutes is a chosen number, and no sum sets it. It is far
 /// past the minute after which `lusid-ssh` gives a quiet session up, so a
 /// `lusid` that still holds its session and shows the ask is never one
@@ -969,6 +973,14 @@ pub const BEAT_INTERVAL: Duration = Duration::from_secs(15);
 /// It is short beside the hours a server's own settings hold a connection
 /// that was cut.
 pub const QUIET_LIMIT: Duration = Duration::from_secs(600);
+
+/// [`QUIET_LIMIT`] as a person reads it: `10 minutes`. The one place its
+/// words are made, for an ending's message and for a front end that says
+/// how long a run waits.
+pub fn quiet_limit_words() -> String {
+    const { assert!(QUIET_LIMIT.as_secs().is_multiple_of(60)) };
+    format!("{} minutes", QUIET_LIMIT.as_secs() / 60)
+}
 
 /// The line that asks a run to stop: a cancel. On the wire:
 /// `{"action":"cancel"}`.
@@ -1308,9 +1320,11 @@ impl EpochAsk {
         match self {
             EpochAsk::Unknown => Unapproved::named(differences),
             EpochAsk::Epoch => "nobody was there to answer the epoch's ask".to_owned(),
-            EpochAsk::Sudo => {
-                "sudo asked for a password, and nobody was there to give it".to_owned()
-            }
+            EpochAsk::Sudo => format!(
+                "sudo asked for a password, and nobody gave it: a run waits {} at that ask for a \
+                 person to attach",
+                quiet_limit_words()
+            ),
         }
     }
 }
@@ -4854,7 +4868,8 @@ mod tests {
         );
         assert_eq!(
             EpochAsk::Sudo.unanswered(&[]),
-            "sudo asked for a password, and nobody was there to give it"
+            "sudo asked for a password, and nobody gave it: a run waits 10 minutes at that ask \
+             for a person to attach"
         );
         assert_eq!(AbortedAt::Ask.words(), "at its ask");
         assert_eq!(

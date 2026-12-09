@@ -221,9 +221,11 @@ pub(crate) enum Answered {
     /// was has left with no answer.
     Nobody,
 
-    /// A door is open, and nothing has named the ask for [`QUIET_LIMIT`]:
-    /// whoever holds the door is taken as gone. The run ends as where
-    /// nobody was there.
+    /// Nothing has named the ask for [`QUIET_LIMIT`]. At an ask about a
+    /// change a door is open, and whoever holds it is taken as gone. At
+    /// the password's ask a door may be open or none: the run waited that
+    /// long for a front end to come and give the password. The run ends
+    /// as where nobody was there.
     Quiet,
 }
 
@@ -385,6 +387,10 @@ impl Answers {
     ///   named by nothing for [`QUIET_LIMIT`], counted from this call,
     ///   which the run makes as it has written the ask, and from each
     ///   beat read that holds the token.
+    /// - The password's ask differs in one thing: where every door is
+    ///   closed it still waits, for a front end to attach by the road and
+    ///   give the password, and ends only by the time
+    ///   ([`Answers::waits_for_a_door`]).
     /// - `wake` becoming readable, or closing, ends it too.
     ///
     /// With no ask, every line that is no cancel is dropped, and kept for
@@ -453,10 +459,10 @@ impl Answers {
                 // The line after it may say more, and so may the other
                 // door.
                 Took::Beat => *named = self.clock.now(),
-                Took::Closed if asked.is_some() => {
+                Took::Closed if asked.is_some_and(|asked| !self.waits_for_a_door(asked)) => {
                     return Some(Heard::Answered(Answered::Nobody));
                 }
-                Took::Open
+                Took::Open | Took::Closed
                     if asked.is_some() && left_of_the_quiet(*named, self.clock.now()).is_none() =>
                 {
                     info!(
@@ -468,6 +474,16 @@ impl Answers {
                 Took::Open | Took::Closed => return None,
             }
         }
+    }
+
+    /// Whether the ask `asked` goes on standing where every door is
+    /// closed: the password's ask does, for as long as the run has a road
+    /// a front end can attach by. A person gives the password at a
+    /// terminal, and a run that nobody can type into has nobody there as
+    /// it asks, so such a run waits for one to come. An ask about a
+    /// change with every door closed has nobody there, with no wait.
+    fn waits_for_a_door(&self, asked: Standing<'_>) -> bool {
+        asked.wants == Wants::Password && self.road.is_some()
     }
 
     /// One look at both doors, with no wait: read what is there now, and
@@ -1473,6 +1489,15 @@ mod tests {
                 .as_mut()
                 .expect("the last ask handed the answers back");
             answers.look(Some(Standing::of(&token(ask), Wants::Approval)), named)
+        }
+
+        /// As [`Bounded::stands_at`], for an ask for a password.
+        fn password_stands_at(&mut self, ask: u8, named: &mut Duration) -> Option<Heard> {
+            let answers = self
+                .answers
+                .as_mut()
+                .expect("the last ask handed the answers back");
+            answers.look(Some(Standing::of(&token(ask), Wants::Password)), named)
         }
 
         /// Whether the run still reads its road.
@@ -2628,13 +2653,118 @@ mod tests {
         pass_on(password_for(3, "by the road").as_bytes(), by_the_road);
         assert_eq!(given(answers.heard_for_a_password(3)), "by the road");
         assert_eq!(answers.next(4), Answered::Yes);
+    }
 
-        // With every door closed, nobody is there to give one.
-        drop(starter);
+    /// The answers of a run that has a road and no starter, timed by a
+    /// clock the test steps: a run nobody can type into, as one under the
+    /// plain log. Under `--yes` where `yes` says so.
+    fn with_nobody_there(yes: bool) -> (Bounded, Records, RunName, Driven) {
+        let (dir, run, road) = a_road();
+        let clock = Driven::default();
+        let answers = Answers {
+            yes,
+            ..Answers::of(None, Some(road), clock.clone())
+        };
+        (Bounded::over(answers), dir, run, clock)
+    }
+
+    /// Nobody is there as the run asks for the password, and the run
+    /// waits for someone to come: the ask stands until the limit, and
+    /// ends there as one nobody answered. An ask about a change with the
+    /// same doors has nobody there at once, and so has the password's ask
+    /// of a run with no road, which nobody can come to.
+    #[test]
+    fn a_run_with_nobody_there_waits_at_the_password_s_ask_and_once_the_stepped_clock_passes_the_time_the_ask_has_nobody_to_answer_it()
+     {
+        for yes in [false, true] {
+            let (mut answers, _dir, _run, clock) = with_nobody_there(yes);
+            let mut named = clock.now();
+            assert_eq!(answers.password_stands_at(1, &mut named), None, "{yes}");
+            clock.advance_to(QUIET_LIMIT - TICK);
+            assert_eq!(answers.password_stands_at(1, &mut named), None, "{yes}");
+            clock.advance_to(QUIET_LIMIT);
+            assert_eq!(
+                answers.password_stands_at(1, &mut named),
+                Some(Heard::Answered(Answered::Quiet)),
+                "{yes}"
+            );
+        }
+
+        let (mut answers, _dir, _run, clock) = with_nobody_there(false);
+        let mut named = clock.now();
         assert_eq!(
-            answers.heard_for_a_password(5),
+            answers.stands_at(1, &mut named),
+            Some(Heard::Answered(Answered::Nobody))
+        );
+        let mut no_road = Bounded::of(None, None);
+        assert_eq!(
+            no_road.heard_for_a_password(1),
             Heard::Answered(Answered::Nobody)
         );
+    }
+
+    /// The wait is for a person: a front end that attaches by the road
+    /// late in it, through a reading worker, and writes the password's
+    /// line gives the run its password.
+    #[test]
+    fn a_front_end_that_attaches_by_the_road_while_a_run_with_nobody_there_waits_gives_the_password_with_its_line()
+     {
+        let (mut answers, dir, run, clock) = with_nobody_there(true);
+        let mut named = clock.now();
+        assert_eq!(answers.password_stands_at(1, &mut named), None);
+        clock.advance_to(QUIET_LIMIT - TICK);
+
+        let road = attach_at(dir.path(), &run)
+            .unwrap()
+            .expect("a road to attach to");
+        pass_on(password_for(1, "typed at a terminal").as_bytes(), road);
+        assert_eq!(
+            given(answers.heard_for_a_password(1)),
+            "typed at a terminal"
+        );
+    }
+
+    /// A front end that shows the box writes a beat for as long as it
+    /// shows it. Each keeps the ask, for a run under `--yes` too, which
+    /// reads a beat while the password's ask stands. Once that front end
+    /// has left, the run waits on from its last beat, for the next.
+    #[test]
+    fn a_beat_while_the_box_is_shown_keeps_the_password_s_ask_past_the_time_for_a_run_under_yes_too_and_the_run_waits_on_once_that_front_end_has_left()
+     {
+        for yes in [false, true] {
+            let (mut answers, dir, run, clock) = with_nobody_there(yes);
+            let mut front_end = attach_at(dir.path(), &run)
+                .unwrap()
+                .expect("a road to attach to");
+            let mut named = clock.now();
+            let read_at = QUIET_LIMIT - TICK;
+            clock.advance_to(read_at);
+            front_end.write_all(beat(1).as_bytes()).unwrap();
+            assert_eq!(answers.password_stands_at(1, &mut named), None, "{yes}");
+            // Past the limit from when the ask was written.
+            clock.advance_to(read_at + QUIET_LIMIT - TICK);
+            assert_eq!(answers.password_stands_at(1, &mut named), None, "{yes}");
+
+            drop(front_end);
+            assert_eq!(answers.password_stands_at(1, &mut named), None, "{yes}");
+            clock.advance_to(read_at + QUIET_LIMIT);
+            assert_eq!(
+                answers.password_stands_at(1, &mut named),
+                Some(Heard::Answered(Answered::Quiet)),
+                "{yes}"
+            );
+        }
+    }
+
+    /// A cancel names no ask and needs no front end: it ends the wait of
+    /// a run with nobody there.
+    #[test]
+    fn a_cancel_ends_the_wait_at_the_password_s_ask_of_a_run_with_nobody_there() {
+        let (mut answers, dir, run, _clock) = with_nobody_there(true);
+        let mut named = Duration::ZERO;
+        assert_eq!(answers.password_stands_at(1, &mut named), None);
+        assert!(cancel_at(dir.path(), &run).unwrap());
+        assert_eq!(answers.heard_for_a_password(1), Heard::Cancel);
     }
 
     /// One look at `lines` for the ask 1, which wants a password.

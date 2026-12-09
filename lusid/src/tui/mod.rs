@@ -62,8 +62,8 @@ mod plain;
 pub use collect::{PassedOn, collect, keep};
 pub use pass_through::{PassedTo, pass_record_through, pass_through};
 pub(crate) use plain::{
-    count_tree_leaves, counts as counts_in_words, kind_of_change, left_by, listed_ending,
-    owed_handlers,
+    attach_command, count_tree_leaves, counts as counts_in_words, kind_of_change, left_by,
+    listed_ending, owed_handlers,
 };
 pub use plain::{plain, plain_of_record};
 
