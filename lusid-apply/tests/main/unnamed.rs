@@ -93,6 +93,7 @@ fn a_dropped_file_lusid_found_is_left_reported_and_forgotten_and_one_lusid_chang
             "forgotten": [listed(&scratch, "changed"), listed(&scratch, "found")],
             "waiting": [],
             "left": [],
+            "named_to_forget": [],
             "held_by_others": [],
             "removing": [],
         }),
@@ -123,6 +124,7 @@ fn a_machine_with_no_set_has_no_candidate_and_the_run_says_so_and_an_apply_makes
         "forgotten": [],
         "waiting": [],
         "left": [],
+        "named_to_forget": [],
         "held_by_others": [],
         "removing": [],
     });
@@ -198,6 +200,7 @@ fn a_preview_reports_what_an_apply_would_forget_and_leaves_the_set_byte_for_byte
         "forgotten": [listed(&scratch, "found")],
         "waiting": [],
         "left": [],
+        "named_to_forget": [],
         "held_by_others": [],
         "removing": [],
     });
@@ -368,6 +371,7 @@ fn a_dropped_command_lusid_made_is_left_on_the_machine_said_as_left_and_dropped_
         "forgotten": [],
         "waiting": [],
         "left": [{ "key": "command:tool", "paths": ["tool"] }],
+        "named_to_forget": [],
         "held_by_others": [],
         "removing": [],
     });
@@ -398,4 +402,111 @@ fn a_dropped_command_lusid_made_is_left_on_the_machine_said_as_left_and_dropped_
     let again = scratch.run(&dropped, &["--yes"]);
     assert_eq!(again.code, Some(0), "{again}");
     assert!(again.events_named(UNNAMED).is_empty(), "{again}");
+}
+
+/// `plan` with a `forget` that names each of `keys`, after its items.
+fn forgetting(plan: &str, keys: &[&str]) -> String {
+    let keys: String = keys.iter().map(|key| format!("  - \"{key}\"\n")).collect();
+    format!("{plan}\nforget:\n{keys}")
+}
+
+/// The plan stops naming the one file lusid made, and names its key to
+/// forget, beside a key its set never held. It is refused nothing,
+/// though it names no thing its set records as made. A preview says the
+/// key in a list of its own, holds no removal of it and leaves the set
+/// byte for byte as it was. An apply says the same, starts no probe and
+/// no operation for it and drops its entry: the file is there as it
+/// was, and the set holds no entry for it. The next run says nothing of
+/// its set, though the plan still names both keys to forget.
+#[test]
+fn after_an_apply_of_a_plan_that_names_a_made_file_s_key_to_forget_the_file_is_there_as_it_was_and_the_set_holds_no_entry_for_it()
+ {
+    let scratch = Scratch::new();
+    let sets = sets_dir(scratch.dir.path());
+    let plan = three_files(&scratch);
+    scratch.apply(&plan);
+    let made = file(&scratch, "made", "made");
+    assert_eq!(readings(&sets)[0], made);
+    let before = fs::read(set_file(&sets)).expect("read the set");
+    let never_held = format!("file:{}/never-held", scratch.target().display());
+    let forgets = forgetting(&less(&plan, &["changed", "found"]), &[&made.0, &never_held]);
+    let named = json!({
+        "no_set": false,
+        "forgotten": [],
+        "waiting": [],
+        "left": [],
+        "named_to_forget": [listed(&scratch, "made")],
+        "held_by_others": [],
+        "removing": [],
+    });
+
+    let preview = scratch.preview(&forgets);
+    assert_eq!(*unnamed(&preview), named, "{preview}");
+    assert_eq!(change_set(&preview)["removals"], json!([]), "{preview}");
+    assert_eq!(
+        fs::read(set_file(&sets)).expect("read the set"),
+        before,
+        "a preview drops nothing"
+    );
+
+    let run = scratch.run(&forgets, &["--yes"]);
+    assert_eq!(run.code, Some(0), "{run}");
+    assert_eq!(*unnamed(&run), named, "{run}");
+    assert_eq!(
+        readings(&sets),
+        [
+            file(&scratch, "changed", "changed"),
+            file(&scratch, "found", "found")
+        ],
+        "{run}"
+    );
+    assert!(run.events_named("OperationApplyStart").is_empty(), "{run}");
+    assert!(run.events_named("Removal").is_empty(), "{run}");
+    let names_the_file = |event: &&Value| event.to_string().contains(&made.0);
+    assert_eq!(
+        run.events.iter().filter(names_the_file).count(),
+        1,
+        "the one event that says it is forgotten names it: {run}"
+    );
+    assert_eq!(scratch.target_holds(), ["changed", "found", "made"]);
+    assert_eq!(holds(&scratch, "made"), "as wanted\n");
+
+    let again = scratch.run(&forgets, &["--yes"]);
+    assert_eq!(again.code, Some(0), "{again}");
+    assert!(again.events_named(UNNAMED).is_empty(), "{again}");
+}
+
+/// A plan that names a key to forget and declares it in an item says
+/// two things of one thing: the run ends as a plan's error at the entry
+/// of `forget`, before any probe, a preview and an apply alike, and the
+/// set is as it was.
+#[test]
+fn a_plan_that_names_a_key_to_forget_which_an_item_of_it_declares_is_refused_at_the_entry_before_any_probe()
+ {
+    let scratch = Scratch::new();
+    let sets = sets_dir(scratch.dir.path());
+    let plan = three_files(&scratch);
+    scratch.apply(&plan);
+    let before = fs::read(set_file(&sets)).expect("read the set");
+    let made = file(&scratch, "made", "made").0;
+    let both = forgetting(&plan, &[&made]);
+    let line = both.lines().count();
+
+    for args in [&["--preview"][..], &["--yes"][..]] {
+        let run = scratch.run(&both, args);
+
+        assert_eq!(run.code, Some(1), "{run}");
+        assert!(run.events_named(A_PROBE_STARTS).is_empty(), "{run}");
+        let ended = run.events_named("RunEnded");
+        let error: &Value = &ended[0]["Failed"]["error"];
+        assert_eq!(error["kind"], "Plan", "{run}");
+        assert_eq!(error["file"], "plan.lusid", "{run}");
+        assert_eq!(error["span"]["start"]["line"], line, "{run}");
+        let message = error["message"].as_str().expect("a message");
+        let says = format!(
+            "the 'forget' of plan.lusid names {made}, which the item made in plan.lusid declares"
+        );
+        assert!(message.contains(&says), "{message}");
+        assert_eq!(fs::read(set_file(&sets)).expect("read the set"), before);
+    }
 }

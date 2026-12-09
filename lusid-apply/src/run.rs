@@ -51,7 +51,11 @@
 //!   stays in the set and waits, where the type's undo is not built. A
 //!   candidate that another set of the machine holds ([`Others`]) is
 //!   dropped from the run's set the same way, whatever lusid did first
-//!   to it, and never waits: the thing is that description's still. The
+//!   to it, and never waits: the thing is that description's still. A
+//!   candidate the plan names to forget ([`Planned::forget`]), which
+//!   no other set holds, is dropped the same way, whatever lusid did
+//!   first to it and whatever its type's undo, and the refusal below
+//!   counts a key named to forget neither as dropped nor as kept. The
 //!   run says each ([`AppUpdate::SetHoldsUnnamed`]), the last with each
 //!   such set's name, and says where the machine has no set, which
 //!   leaves nothing to read. No operation is asked for a key that is
@@ -534,6 +538,8 @@ pub(crate) struct Planned {
     /// directly, each by its arena index: the edges `epochs` was ordered
     /// by.
     pub(crate) requires: HashMap<usize, BTreeSet<usize>>,
+    /// The keys the plan names to forget, of every plan file of it.
+    pub(crate) forget: BTreeSet<AtomKey>,
 }
 
 /// One run of a planned tree, and where it stands.
@@ -556,6 +562,9 @@ pub(crate) struct Run {
     /// For each atom, the atoms it requires directly. An atom with no
     /// entry requires none.
     requires: HashMap<usize, BTreeSet<usize>>,
+    /// The keys the plan names to forget. A candidate among them is
+    /// dropped from the set and nothing is done to its thing.
+    forget: BTreeSet<AtomKey>,
     /// A preview's atoms, of the epochs diffed so far, that an apply would
     /// not find as they were probed: each would change, is unknown, or
     /// requires an atom that is here. An apply keeps none.
@@ -751,6 +760,7 @@ impl Run {
             tree,
             mut epochs,
             requires,
+            forget,
         } = planned;
         let tree: PlanFlatTree<Atom> = tree.into();
         debug_assert!(
@@ -784,6 +794,7 @@ impl Run {
             epochs,
             cover,
             requires,
+            forget,
             unsettled: BTreeSet::new(),
             changed_atoms_by_branch: HashMap::new(),
             owed: BTreeSet::new(),
@@ -832,8 +843,9 @@ impl Run {
     /// for a run that ended as it started.
     ///
     /// The run reads the entries against the whole tree ([`candidates`]).
-    /// Where a key is forgotten, or dropped as another set's, an apply
-    /// asks for that first ([`Effect::Forget`]), so the stream says it
+    /// Where a key is forgotten, left, named to forget by the plan, or
+    /// dropped as another set's, an apply asks for that first
+    /// ([`Effect::Forget`]), so the stream says it
     /// of a set that is written. Then the run says what the set holds
     /// that the plan stopped naming ([`AppUpdate::SetHoldsUnnamed`]):
     /// where there is such a key, and where there is no set.
@@ -865,12 +877,15 @@ impl Run {
             },
             Some(held) => {
                 let made = held.iter().filter(|entry| entry.first.made()).count();
-                let candidates = candidates(held, &self.tree, self.cover.as_ref(), others);
+                let cover = self.cover.as_ref();
+                let candidates = candidates(held, &self.tree, cover, others, &self.forget);
                 let every_made = candidates.every_made(made);
                 let Candidates {
                     forgotten,
                     made,
+                    named_to_forget,
                     held_by_others,
+                    shared_and_named_to_forget: _,
                 } = candidates;
                 let mut waiting = Vec::new();
                 let mut left = Vec::new();
@@ -897,6 +912,7 @@ impl Run {
                     forgotten: said(&forgotten),
                     waiting: said(&waiting),
                     left: said(&left),
+                    named_to_forget: said(&named_to_forget),
                     held_by_others: held_by_others
                         .iter()
                         .map(|(entry, sets)| HeldByOthers {
@@ -910,11 +926,13 @@ impl Run {
                         .map(|Removing { entry, .. }| key_of(entry))
                         .collect(),
                 };
-                // One write of the set drops all three kinds. A thing
-                // that is left is dropped as a forgotten one is: with no
-                // probe, no operation and nobody asked.
+                // One write of the set drops all four kinds. A thing
+                // that is left, and one the plan names to forget, is
+                // dropped as a forgotten one is: with no probe, no
+                // operation and nobody asked.
                 let mut entries = forgotten;
                 entries.extend(left);
+                entries.extend(named_to_forget);
                 entries.extend(held_by_others.into_iter().map(|(entry, _)| entry));
                 if !entries.is_empty() && !matches!(self.writes, Writes::Off) {
                     effects.push(Effect::Forget { entries });
@@ -2555,11 +2573,19 @@ pub(crate) struct Candidates {
     /// and one whose type's undo is not built stays in the set and
     /// waits on it.
     pub(crate) made: Vec<(Entry, Undo<Resource>)>,
+    /// Those the plan names to forget, which no other set holds,
+    /// whatever lusid did first to each. An apply drops each entry, and
+    /// nothing is done to the thing.
+    pub(crate) named_to_forget: Vec<Entry>,
     /// Those another set of the machine holds, whatever lusid did first
     /// to each, with the names of the sets that hold it. An apply drops
     /// each entry, and the thing is never removed: it is another
     /// description's still.
     pub(crate) held_by_others: Vec<(Entry, Vec<String>)>,
+    /// The keys of `held_by_others` that the plan names to forget. Each
+    /// is dropped and said as another set's, and the refusal counts it
+    /// as it counts one of `named_to_forget`.
+    pub(crate) shared_and_named_to_forget: BTreeSet<AtomKey>,
 }
 
 /// A key a managed set records as made that the plan stopped naming, as
@@ -2577,17 +2603,35 @@ pub struct DroppedMade {
 
 impl Candidates {
     /// The candidates lusid made, where they are every key the set
-    /// records as made, of which there are `made`: those no other set
-    /// holds, then those another holds, each list in the set's order.
-    /// `None` where the set records no key as made, or keeps one: a
-    /// made key the plan still names, or one a run of a part passes
-    /// over.
+    /// records as made, of which there are `made`, those the plan names
+    /// to forget aside: those no other set holds, then those another
+    /// holds, each list in the set's order. `None` where the set
+    /// records no such key, or keeps one: a made key the plan still
+    /// names, or one a run of a part passes over.
     ///
     /// The line is read the stricter way. A candidate counts whatever
     /// its undo would do, and whether another set holds it: a plan that
     /// stopped naming everything lusid made reads as a description
     /// emptied by mistake, whatever would become of each thing.
+    ///
+    /// A candidate the plan names to forget is the
+    /// one that does not count, on either side, whether another set
+    /// holds it: the plan said what becomes of it, so it is no key
+    /// dropped by mistake, and it is no key the plan keeps. So a plan
+    /// that names each made key it dropped to forget is refused
+    /// nothing, and one that names some of them is held against the
+    /// rest. A key of `forget` that a run of a part passes over is no
+    /// candidate, and counts as kept, as any key it passes over does.
     fn every_made(&self, made: usize) -> Option<Vec<DroppedMade>> {
+        let named = |entry: &Entry| self.shared_and_named_to_forget.contains(&entry.key);
+        let shared = self.held_by_others.iter().map(|(entry, _)| entry);
+        let uncounted = self
+            .named_to_forget
+            .iter()
+            .chain(shared.filter(|entry| named(entry)));
+        let uncounted = uncounted.filter(|entry| entry.first.made()).count();
+        debug_assert!(uncounted <= made, "each candidate is an entry of the set");
+        let counted = made - uncounted;
         let dropped = |entry: &Entry, sets: &[String]| DroppedMade {
             key: entry.key.clone(),
             paths: entry.paths.clone(),
@@ -2595,18 +2639,19 @@ impl Candidates {
         };
         let ours = self.made.iter().map(|(entry, _)| dropped(entry, &[]));
         let shared = self.held_by_others.iter();
-        let shared = shared.filter(|(entry, _)| entry.first.made());
+        let shared = shared.filter(|(entry, _)| entry.first.made() && !named(entry));
         let all: Vec<DroppedMade> = ours
             .chain(shared.map(|(entry, sets)| dropped(entry, sets)))
             .collect();
-        (made > 0 && all.len() == made).then_some(all)
+        (counted > 0 && all.len() == counted).then_some(all)
     }
 }
 
 /// Read `held`, the entries of a run's managed set, against `tree`, the
 /// whole plan, `cover`, the part of it the run covers, `None` for the
-/// whole, and `others`, the keys the machine's other sets hold. A pure
-/// function of the four.
+/// whole, `others`, the keys the machine's other sets hold, and
+/// `forget`, the keys the plan names to forget. A pure function of the
+/// five.
 ///
 /// An entry is a candidate where no atom of the whole tree has its key: a
 /// key the plan still names is none, though the run's selection leaves its
@@ -2616,16 +2661,22 @@ impl Candidates {
 /// that held the thing, reads it.
 ///
 /// A candidate that another set holds is that set's, under any reading
-/// of what lusid did first: no removal is to read it as its own. Of the
-/// rest, one lusid made ([`First::made`](lusid_resource::First::made))
-/// is listed with its type's undo ([`Resource::undo`]), by which it is
-/// to be removed, to be left and dropped, or to wait. Any other is
-/// forgotten.
+/// of what lusid did first, and whether the plan names it to forget: no
+/// removal is to read it as its own, and it is said with that set's
+/// name. Of the rest, one the plan names to forget is listed as that,
+/// whatever lusid did first to it. A key of `forget` that is no
+/// candidate does nothing here: one the set does not hold, and in a run
+/// of a part one recorded outside the selection, which the run of the
+/// whole plan drops. Of the rest, one lusid made
+/// ([`First::made`](lusid_resource::First::made)) is listed with its
+/// type's undo ([`Resource::undo`]), by which it is to be removed, to be
+/// left and dropped, or to wait. Any other is forgotten.
 pub(crate) fn candidates(
     held: Vec<Entry>,
     tree: &PlanFlatTree<Atom>,
     cover: Option<&Selected>,
     others: &Others,
+    forget: &BTreeSet<AtomKey>,
 ) -> Candidates {
     let named: HashSet<&AtomKey> = tree
         .nodes_indexed()
@@ -2642,7 +2693,15 @@ pub(crate) fn candidates(
         }
         let sets = others.holding(&entry.key);
         if !sets.is_empty() {
+            if forget.contains(&entry.key) {
+                let key = entry.key.clone();
+                candidates.shared_and_named_to_forget.insert(key);
+            }
             candidates.held_by_others.push((entry, sets.to_vec()));
+            continue;
+        }
+        if forget.contains(&entry.key) {
+            candidates.named_to_forget.push(entry);
             continue;
         }
         if !entry.first.made() {
@@ -2974,6 +3033,7 @@ mod tests {
                 tree,
                 epochs,
                 requires,
+                forget: BTreeSet::new(),
             },
             cover,
             writes,
@@ -3071,6 +3131,7 @@ mod tests {
                 tree: atoms(tree),
                 epochs,
                 requires: requires(&[(6, 2)]),
+                forget: BTreeSet::new(),
             },
             None,
             writes,
@@ -3432,6 +3493,11 @@ mod tests {
                     true => String::new(),
                     false => format!(", left [{}]", listed(&unnamed.left)),
                 };
+                // Said only where the plan names a key to forget.
+                let named_to_forget = match unnamed.named_to_forget.is_empty() {
+                    true => String::new(),
+                    false => format!(", named to forget [{}]", listed(&unnamed.named_to_forget)),
+                };
                 // Said only where the run is to remove a thing.
                 let removing = match unnamed.removing.is_empty() {
                     true => String::new(),
@@ -3441,7 +3507,7 @@ mod tests {
                     true => "SetHoldsUnnamed: no set".to_string(),
                     false => format!(
                         "SetHoldsUnnamed: forgotten [{}], waiting \
-                         [{}]{left}{held_by_others}{removing}",
+                         [{}]{left}{named_to_forget}{held_by_others}{removing}",
                         listed(&unnamed.forgotten),
                         listed(&unnamed.waiting)
                     ),
@@ -3478,6 +3544,16 @@ mod tests {
     /// [`two_epochs_with`], started and not begun: the run waits on its
     /// set. `names` are its selection, and none for the whole plan.
     fn two_epochs_started(writes: Writes, names: &[&str]) -> Run {
+        two_epochs_forgetting(writes, names, &[])
+    }
+
+    /// [`two_epochs_started`], of a plan that names each of `forget` as
+    /// a key to forget.
+    fn two_epochs_forgetting(writes: Writes, names: &[&str], forget: &[&str]) -> Run {
+        let forget = forget
+            .iter()
+            .map(|key| key.parse().expect("the test's key is one"))
+            .collect();
         let tree = atoms(plain_branch(vec![
             item("a", vec![], &["/a"]),
             item("b", vec![], &["/b"]),
@@ -3499,6 +3575,7 @@ mod tests {
                 tree,
                 epochs,
                 requires,
+                forget,
             },
             cover,
             writes,
@@ -3513,6 +3590,177 @@ mod tests {
             "a run asks for no probe before it is handed its set",
         );
         run
+    }
+
+    /// A set of one made file the plan still names, a found file it
+    /// dropped, and six things it dropped and names to forget: a made
+    /// file, which a removal would delete, a made package, which would
+    /// wait, a made user, which would be left, a file lusid found, one
+    /// it changed, and a made file another set holds too.
+    fn kept_and_named_to_forget() -> Vec<Entry> {
+        vec![
+            held("file:/a", "a", MADE),
+            held("file:/other-gone", "web/other-gone", FOUND),
+            held("file:/made-gone", "web/made-gone", MADE),
+            held("apt:curl", "web/tools", MADE),
+            held("user:deploy", "web/deploy", MADE),
+            held("file:/found-gone", "web/found-gone", FOUND),
+            held("file:/changed-gone", "web/changed-gone", CHANGED),
+            held("file:/shared", "web/shared", MADE),
+        ]
+    }
+
+    /// The keys the plan of [`kept_and_named_to_forget`] names to
+    /// forget: the six, and one the set does not hold.
+    const TO_FORGET: [&str; 7] = [
+        "file:/made-gone",
+        "apt:curl",
+        "user:deploy",
+        "file:/found-gone",
+        "file:/changed-gone",
+        "file:/shared",
+        "file:/never-held",
+    ];
+
+    const NAMED_TO_FORGET_SAID: &str = "SetHoldsUnnamed: forgotten [file:/other-gone (web/other-gone)], waiting [], named to \
+         forget [file:/made-gone (web/made-gone), apt:curl (web/tools), user:deploy \
+         (web/deploy), file:/found-gone (web/found-gone), file:/changed-gone \
+         (web/changed-gone)], held by others [file:/shared (web/shared) by infra]";
+
+    /// A key the plan names to forget, which the set holds and no atom
+    /// names, is dropped from the set whatever lusid did first to it:
+    /// a made file is not removed, a made package does not wait, a made
+    /// user is not said as left. One another set holds too is said
+    /// with that set's name, as any such key is. The run asks for no probe and no operation of any,
+    /// and for no second read of the sets, says each in a list of its
+    /// own, apart from the file it forgets because lusid found it, and
+    /// an apply asks for each entry to be dropped, whole, by its one
+    /// forget. A key named to forget that the set does not hold is said
+    /// nowhere. A preview says the same and asks for no entry to be
+    /// dropped.
+    #[test]
+    fn a_key_a_plan_names_to_forget_is_dropped_from_the_set_with_no_probe_and_no_operation_whatever_lusid_did_first_to_it_and_the_run_says_so()
+     {
+        let set = kept_and_named_to_forget();
+        let others = Others::of([other_set("infra", &["file:/shared"])]);
+        let mut run = two_epochs_forgetting(asks(), &[], &TO_FORGET);
+
+        let begun: Vec<Effect<Failure>> = run.begin(Some(set.clone()), &others);
+
+        assert_eq!(
+            told(&begun),
+            [
+                "-> forget: file:/other-gone, file:/made-gone, apt:curl, user:deploy, \
+                 file:/found-gone, file:/changed-gone, file:/shared",
+                NAMED_TO_FORGET_SAID,
+                FIRST_PROBES,
+            ],
+        );
+        let Some(Effect::Forget { entries }) = begun.first() else {
+            panic!("the first effect forgets");
+        };
+        assert_eq!(*entries, set[1..]);
+        let effects = stepped_to_its_end((run, begun), |atom| probed(atom, present()));
+        assert_eq!(operated_for(&effects), Vec::<Vec<String>>::new());
+        let forgets = |effect: &Effect<Failure>| matches!(effect, Effect::Forget { .. });
+        assert_eq!(effects.iter().filter(|effect| forgets(effect)).count(), 1);
+        let said = told(&effects);
+        let of_a_key_to_forget = |line: &&String| TO_FORGET.iter().any(|key| line.contains(key));
+        assert_eq!(
+            said.iter().filter(of_a_key_to_forget).collect::<Vec<_>>(),
+            [&said[0], &said[1]],
+            "nothing but the forget and the report names a key to forget: no probe, no ask \
+             and no removal"
+        );
+        let reads_again = |effect: &Effect<Failure>| matches!(effect, Effect::Reread { .. });
+        assert!(!effects.iter().any(reads_again), "nothing is removed");
+
+        let mut preview = two_epochs_forgetting(Writes::Off, &[], &TO_FORGET);
+        let begun: Vec<Effect<Failure>> = preview.begin(Some(set), &others);
+        assert_eq!(told(&begun), [NAMED_TO_FORGET_SAID, FIRST_PROBES]);
+    }
+
+    /// A run whose plan names none of the keys its set records as made,
+    /// and names each of them to forget, is not refused, a preview and
+    /// an apply alike: a made file, a made user and a made file another
+    /// set holds are each dropped and left. A key named to forget is no
+    /// key the plan keeps either: where the plan names two of the three
+    /// to forget, the third is every made key it dropped, and the run
+    /// is refused by a message that names that one alone.
+    #[test]
+    fn a_run_whose_plan_names_none_of_the_keys_its_set_records_as_made_and_names_each_of_them_to_forget_is_not_refused()
+     {
+        let set = [
+            held("file:/b", "b", FOUND),
+            held("file:/gone", "web/gone", MADE),
+            held("user:deploy", "web/deploy", MADE),
+            held("file:/shared", "web/shared", MADE),
+        ];
+        let others = Others::of([other_set("infra", &["file:/shared"])]);
+        let begun_forgetting = |forget: &[&str]| {
+            let [apply, preview] = [asks(), Writes::Off].map(|writes| {
+                let mut run = two_epochs_forgetting(writes, &[], forget);
+                let begun: Vec<Effect<Failure>> = run.begin(Some(set.to_vec()), &others);
+                told(&begun)
+            });
+            (apply, preview)
+        };
+
+        let said = "SetHoldsUnnamed: forgotten [], waiting [], named to forget [file:/gone \
+                    (web/gone), user:deploy (web/deploy)], held by others [file:/shared \
+                    (web/shared) by infra]";
+        let (apply, preview) = begun_forgetting(&["file:/gone", "user:deploy", "file:/shared"]);
+        assert_eq!(
+            apply,
+            [
+                "-> forget: file:/gone, user:deploy, file:/shared",
+                said,
+                FIRST_PROBES
+            ],
+        );
+        assert_eq!(preview, [said, FIRST_PROBES]);
+
+        let refused = ["-> end: every made key dropped: file:/gone"];
+        let (apply, preview) = begun_forgetting(&["user:deploy", "file:/shared"]);
+        assert_eq!(apply, refused);
+        assert_eq!(preview, refused);
+    }
+
+    /// A run of a part reads only the entries under its selection, so a
+    /// key the plan names to forget that the set recorded outside the
+    /// selection stays in the set, with nothing said: the run of the
+    /// whole plan, or of the part that held it, drops it.
+    #[test]
+    fn a_run_of_a_part_drops_no_key_named_to_forget_that_the_set_recorded_outside_its_selection() {
+        let set = vec![
+            held("file:/a", "a", MADE),
+            held("file:/a-gone", "a/gone", MADE),
+            held("file:/c-gone", "c/gone", MADE),
+        ];
+        let forget = ["file:/a-gone", "file:/c-gone"];
+        let mut part = two_epochs_forgetting(asks(), &["a"], &forget);
+
+        let begun: Vec<Effect<Failure>> = part.begin(Some(set.clone()), &Others::default());
+
+        assert_eq!(
+            told(&begun),
+            [
+                "-> forget: file:/a-gone",
+                "SetHoldsUnnamed: forgotten [], waiting [], named to forget [file:/a-gone (a/gone)]",
+                "-> probe, of epoch 0: 2 (ResourceStatesNodeStart file:/a)",
+            ],
+        );
+
+        let mut whole = two_epochs_forgetting(asks(), &[], &forget);
+        let begun: Vec<Effect<Failure>> = whole.begin(Some(set), &Others::default());
+        assert_eq!(
+            told(&begun)[..2],
+            [
+                "-> forget: file:/a-gone, file:/c-gone",
+                "SetHoldsUnnamed: forgotten [], waiting [], named to forget [file:/a-gone \
+                 (a/gone), file:/c-gone (c/gone)]",
+            ],
+        );
     }
 
     const MADE: First = First::Thing(Did::Made);
@@ -3840,6 +4088,7 @@ mod tests {
             tree: atoms(tree),
             epochs,
             requires: HashMap::new(),
+            forget: BTreeSet::new(),
         };
         let (mut run, opening) = Run::start::<Failure>(
             planned,
@@ -3956,6 +4205,7 @@ mod tests {
             tree: atoms(tree),
             epochs: vec![vec![(2, file("/a"))]],
             requires: HashMap::new(),
+            forget: BTreeSet::new(),
         };
         let (mut run, _) = Run::start::<Failure>(
             planned,
@@ -5853,6 +6103,7 @@ mod tests {
                 tree: atoms(tree),
                 epochs,
                 requires: requires(&[(3, 2)]),
+                forget: BTreeSet::new(),
             },
             None,
             Writes::Asked,
@@ -6026,6 +6277,7 @@ mod tests {
                 tree: atoms(tree),
                 epochs,
                 requires: requires(&[]),
+                forget: BTreeSet::new(),
             },
             None,
             Writes::Asked,
@@ -6070,6 +6322,7 @@ mod tests {
                 tree,
                 epochs,
                 requires,
+                forget: BTreeSet::new(),
             },
             Some(cover),
             Writes::Asked,
@@ -6108,6 +6361,7 @@ mod tests {
                 tree: handlers_tree(),
                 epochs,
                 requires: requires(&[(6, 2)]),
+                forget: BTreeSet::new(),
             },
             Some(part_of_two_epochs(&["b"])),
             Writes::Asked,
@@ -6149,6 +6403,7 @@ mod tests {
                 tree: conf_then_c_tree(),
                 epochs: vec![vec![(2, file("/a"))], vec![(4, file("/c"))]],
                 requires: requires(&[(4, 2)]),
+                forget: BTreeSet::new(),
             },
             None,
             writes,
@@ -6283,6 +6538,7 @@ mod tests {
                         vec![(5, file("/b"))],
                     ],
                     requires: requires(&[(5, 2)]),
+                    forget: BTreeSet::new(),
                 },
                 None,
                 writes,
@@ -6899,6 +7155,7 @@ mod tests {
                 tree,
                 epochs,
                 requires,
+                forget: BTreeSet::new(),
             },
             None,
             writes,
@@ -8294,6 +8551,7 @@ mod tests {
                 tree,
                 epochs,
                 requires,
+                forget: BTreeSet::new(),
             },
             cover,
             writes,
@@ -8403,6 +8661,7 @@ mod tests {
                 tree: with_a_unit_tree(wanted),
                 epochs,
                 requires: requires(&[]),
+                forget: BTreeSet::new(),
             },
             None,
             writes,
@@ -8448,6 +8707,7 @@ mod tests {
                 tree: atoms(plain_branch(vec![only])),
                 epochs: vec![vec![(2, wanted)]],
                 requires: requires(&[]),
+                forget: BTreeSet::new(),
             },
             None,
             writes,
@@ -8655,6 +8915,7 @@ mod tests {
                 tree: atoms(tree),
                 epochs,
                 requires: requires(&[(3, 2)]),
+                forget: BTreeSet::new(),
             },
             None,
             asks(),
@@ -8690,6 +8951,7 @@ mod tests {
                     tree: atoms(tree),
                     epochs,
                     requires: requires(&[(3, 2)]),
+                    forget: BTreeSet::new(),
                 },
                 None,
                 asks(),

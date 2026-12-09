@@ -2474,6 +2474,7 @@ mod tests {
             forgotten: vec![key("file:/etc/motd", "web/motd")],
             waiting: vec![key("apt:curl", "web/tools")],
             left: Vec::new(),
+            named_to_forget: Vec::new(),
             held_by_others: Vec::new(),
             removing: Vec::new(),
         });
@@ -2527,6 +2528,36 @@ mod tests {
                  leaves, which stay on the machine as they are, and which an apply \
                  drops from the set, so lusid tracks them no longer: user:deploy (web/deploy), \
                  command:web/tool (web/tool)"
+            )
+        );
+    }
+
+    /// The plain log says in a line of its own which keys the plan names
+    /// to forget: that each is still on the machine, and that lusid
+    /// tracks it no longer.
+    #[test]
+    fn the_plain_log_says_in_a_line_of_its_own_a_key_the_plan_names_to_forget() {
+        let key = |key: &str, path: &str| lusid_apply_stdio::UnnamedKey {
+            key: key.parse().expect("a key"),
+            paths: vec![path.parse().expect("a path")],
+        };
+        let named = AppUpdate::SetHoldsUnnamed(lusid_apply_stdio::Unnamed {
+            forgotten: vec![key("file:/etc/motd", "web/motd")],
+            named_to_forget: vec![
+                key("file:/etc/issue", "web/issue"),
+                key("apt:curl", "tools"),
+            ],
+            ..Default::default()
+        });
+        assert_eq!(
+            digest(&named, &AppView::default()).as_deref(),
+            Some(
+                "[set] the description stopped naming 1 thing(s) lusid found or changed, which \
+                 an apply forgets and leaves on the machine as lusid last left them: \
+                 file:/etc/motd (web/motd)\n\
+                 [set] the plan names 2 thing(s) to forget that its set holds, which stay on \
+                 the machine as they are, and which an apply drops from the set, so lusid \
+                 tracks them no longer: file:/etc/issue (web/issue), apt:curl (tools)"
             )
         );
     }

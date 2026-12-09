@@ -1817,22 +1817,23 @@ mod tests {
     }
 
     /// The events tool returns what a run's set holds that the plan
-    /// stopped naming as an entry: a forgotten key, a waiting one and
-    /// one that is left, each with its paths, and a key another set
-    /// holds, with that set's name. A list over its bound is cut at a whole key
+    /// stopped naming as an entry: a forgotten key, a waiting one, one
+    /// that is left and one the plan names to forget, each with its
+    /// paths, and a key another set holds, with that set's name. A list
+    /// over its bound is cut at a whole key
     /// and says so, so the entry is under an item's bound whatever the
     /// set holds, and is never a stub.
     #[test]
-    fn the_entry_of_what_a_set_holds_unnamed_gives_a_forgotten_key_a_waiting_one_and_a_thing_that_is_left_and_cuts_a_long_list()
+    fn the_entry_of_what_a_set_holds_unnamed_gives_a_forgotten_key_a_waiting_one_a_thing_that_is_left_and_a_key_the_plan_names_to_forget_and_cuts_a_long_list()
      {
         use lusid_apply_stdio::{HeldByOthers, STREAM_VERSION, Unnamed, UnnamedKey};
         let key = |key: String, path: &str| UnnamedKey {
             key: key.parse().expect("a key"),
             paths: vec![path.parse().expect("a path")],
         };
-        // Five lists of 300 keys are a line under the bytes one read of a
+        // Six lists of 250 keys are a line under the bytes one read of a
         // record takes.
-        let many: Vec<UnnamedKey> = (0..300)
+        let many: Vec<UnnamedKey> = (0..250)
             .map(|index| key(format!("file:/srv/{index:04}"), "web/files"))
             .collect();
         let held = |key: String| HeldByOthers {
@@ -1840,10 +1841,10 @@ mod tests {
             paths: vec!["web/files".parse().expect("a path")],
             sets: vec!["wormfarm-nas".to_owned()],
         };
-        let many_held: Vec<HeldByOthers> = (0..300)
+        let many_held: Vec<HeldByOthers> = (0..250)
             .map(|index| held(format!("file:/srv/{index:04}")))
             .collect();
-        const { assert!(STREAM_VERSION >= 50) };
+        const { assert!(STREAM_VERSION >= 51) };
         let record = [
             AppUpdate::StreamVersion {
                 version: STREAM_VERSION,
@@ -1853,6 +1854,7 @@ mod tests {
                 forgotten: vec![key("file:/etc/motd".into(), "web/motd")],
                 waiting: vec![key("apt:curl".into(), "web/tools")],
                 left: vec![key("user:deploy".into(), "web/deploy")],
+                named_to_forget: vec![key("file:/etc/kept".into(), "web/kept")],
                 held_by_others: vec![held("file:/etc/issue".into())],
                 removing: vec![key("file:/etc/old".into(), "web/old")],
             }),
@@ -1861,6 +1863,7 @@ mod tests {
                 forgotten: many.clone(),
                 waiting: many.clone(),
                 left: many.clone(),
+                named_to_forget: many.clone(),
                 held_by_others: many_held,
                 removing: many,
             }),
@@ -1889,6 +1892,8 @@ mod tests {
                 "waiting_cut": null,
                 "left": [{ "key": "user:deploy", "paths": ["web/deploy"] }],
                 "left_cut": null,
+                "named_to_forget": [{ "key": "file:/etc/kept", "paths": ["web/kept"] }],
+                "named_to_forget_cut": null,
                 "held_by_others": [{
                     "key": "file:/etc/issue",
                     "paths": ["web/files"],
@@ -1920,12 +1925,13 @@ mod tests {
             ("forgotten", "forgotten_cut"),
             ("waiting", "waiting_cut"),
             ("left", "left_cut"),
+            ("named_to_forget", "named_to_forget_cut"),
             ("held_by_others", "held_by_others_cut"),
             ("removing", "removing_cut"),
         ] {
             let returned = long[list].as_array().expect("a list").len();
-            assert!(returned > 0 && returned < 300, "{returned}");
-            assert_eq!(long[cut], json!({ "returned": returned, "total": 300 }));
+            assert!(returned > 0 && returned < 250, "{returned}");
+            assert_eq!(long[cut], json!({ "returned": returned, "total": 250 }));
             assert_eq!(long[list][0]["key"], "file:/srv/0000");
         }
     }

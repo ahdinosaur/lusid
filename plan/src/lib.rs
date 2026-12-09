@@ -13,7 +13,8 @@
 //!      recurse, and attach as a subtree (a branch).
 //!
 //! The result is a [`PlanTree<ResourceParams>`] whose branch/leaf metadata carries the
-//! [`PlanNodeId`] identifiers used by causality scheduling downstream.
+//! [`PlanNodeId`] identifiers used by causality scheduling downstream, and beside it the
+//! keys the plan files name to forget ([`ForgetKey`]).
 
 use displaydoc::Display;
 use lusid_params::{
@@ -30,6 +31,7 @@ mod atom;
 mod conflict;
 mod entry;
 mod eval;
+mod forget;
 mod id;
 mod load;
 mod merge;
@@ -43,6 +45,7 @@ mod tree;
 pub use crate::atom::Atom;
 pub use crate::conflict::{ItemPlace, KeyConflict, atoms_by_key, check_keys};
 pub use crate::entry::{EntryField, EntryNamesNothing, check_entries};
+pub use crate::forget::{ForgetKey, ForgetNamesAnAtom, check_forget};
 pub use crate::id::{PlanId, PlanNameError, PlanNodeId, SubItemScope};
 pub use crate::merge::{MergeCycle, MergeError, merge_atoms};
 pub use crate::model::Requirement;
@@ -127,7 +130,20 @@ impl PlanError {
     }
 }
 
-/// Plan a `.lusid` file recursively, producing a tree of typed resource params.
+/// What a plan describes: [`plan`]'s result.
+#[derive(Debug, Clone)]
+pub struct Described {
+    /// The tree of typed resource params.
+    pub tree: PlanTree<ResourceParams>,
+
+    /// The keys the plan names to forget: the `forget` of the plan file
+    /// and of each plan file it calls, in the order the files were read.
+    /// A file called twice gives its keys twice.
+    pub forget: Vec<ForgetKey>,
+}
+
+/// Plan a `.lusid` file recursively, producing a tree of typed resource params
+/// and the keys the plan names to forget.
 ///
 /// Wraps the recursive subplan in a root [`PlanTree::Branch`] with default metadata so
 /// callers always get a tree (never a bare list).
@@ -147,22 +163,25 @@ pub async fn plan(
     ctx: &ParamsContext,
     store: &mut Store,
     system: &System,
-) -> Result<PlanTree<ResourceParams>, PlanError> {
+) -> Result<Described, PlanError> {
     tracing::debug!("Plan {plan_id:?} with params {params_value:?}");
-    let children = plan_recursive(plan_id, &[], params_value, ctx, store, system).await?;
+    let mut forget = Vec::new();
+    let children =
+        plan_recursive(plan_id, &[], params_value, ctx, store, system, &mut forget).await?;
     let tree = PlanTree::Branch {
         children,
         meta: PlanMeta::default(),
     };
     tracing::trace!("Planned resource tree: {:?}", tree);
-    Ok(tree)
+    Ok(Described { tree, forget })
 }
 
 /// Recurse into a plan, producing its item subtrees. `calls` holds the ids
 /// of the plan calls that reach this plan from the root, outermost first -
 /// empty at the top-level call, one element deeper per nesting. Each item's
 /// path is `calls` and then its own id, so two invocations of the same
-/// subplan don't collide on their inner item ids.
+/// subplan don't collide on their inner item ids. The keys each plan file
+/// read names to forget are added to `forget`.
 async fn plan_recursive(
     plan_id: PlanId,
     calls: &[ItemId],
@@ -170,6 +189,7 @@ async fn plan_recursive(
     ctx: &ParamsContext,
     store: &mut Store,
     system: &System,
+    forget: &mut Vec<ForgetKey>,
 ) -> Result<Vec<PlanTree<ResourceParams>>, PlanError> {
     let root = ctx.root_path();
     let bytes = store
@@ -187,7 +207,16 @@ async fn plan_recursive(
         version: _,
         params: param_types,
         setup,
+        forget: named,
     } = plan.into_inner();
+    forget.extend(named.into_iter().map(|key| {
+        let (key, span) = key.take();
+        ForgetKey {
+            key,
+            span,
+            plan_id: plan_id.clone(),
+        }
+    }));
 
     // `validate` returns the coerced params value: relative `host-path`
     // strings have been rewritten into `Value::HostPath`, etc. Feeding the
@@ -201,7 +230,7 @@ async fn plan_recursive(
     let mut resources = Vec::with_capacity(plan_items.len());
     for plan_item in plan_items {
         let node = Box::pin(plan_item_to_resource(
-            plan_item, &plan_id, calls, ctx, store, system,
+            plan_item, &plan_id, calls, ctx, store, system, forget,
         ))
         .await?;
         resources.push(node);
@@ -310,6 +339,7 @@ async fn plan_item_to_resource(
     ctx: &ParamsContext,
     store: &mut Store,
     system: &System,
+    forget: &mut Vec<ForgetKey>,
 ) -> Result<PlanTree<ResourceParams>, PlanItemToResourceError> {
     let (plan_item, _span) = plan_item.take();
     let crate::model::PlanItem {
@@ -391,6 +421,7 @@ async fn plan_item_to_resource(
             ctx,
             store,
             system,
+            forget,
         )
         .await
         .map_err(|error| PlanItemToResourceError::PlanSubtree {
@@ -532,6 +563,17 @@ setup: (params, system) =>
         params: Option<serde_json::Value>,
         system: &System,
     ) -> Result<PlanTree<ResourceParams>, PlanError> {
+        described_on(files, params, system)
+            .await
+            .map(|described| described.tree)
+    }
+
+    /// As [`planned_on`], with the keys the plan names to forget.
+    async fn described_on(
+        files: &[(&str, &str)],
+        params: Option<serde_json::Value>,
+        system: &System,
+    ) -> Result<Described, PlanError> {
         let dir = tempfile::TempDir::new().expect("create the scratch plan directory");
         for (name, source) in files {
             std::fs::write(dir.path().join(name), source).expect("write a plan file");
@@ -575,6 +617,65 @@ setup: (params, system) =>
 "#,
         ),
     ];
+
+    /// The keys to forget are those of the plan file and of each plan
+    /// file it calls, each with the file that names it, in the order the
+    /// files are read. One that is no key ends the read as a plan error
+    /// at its place, in the file that holds it.
+    #[tokio::test]
+    async fn a_plan_names_the_keys_to_forget_of_its_file_and_of_each_file_it_calls() {
+        const ROOT: &str = r#"name: "scratch"
+version: "0.1.0"
+
+forget:
+  - "file:/etc/motd"
+
+setup: (params, system) =>
+  - module: "./web.lusid"
+    id: "web"
+"#;
+        let web = |key: &str| {
+            format!(
+                "name: \"web\"\nforget: [\"user:deploy\", \"{key}\"]\nsetup: (params, system) => []\n"
+            )
+        };
+        let called = web("apt:curl");
+        let described = described_on(
+            &[("plan.lusid", ROOT), ("web.lusid", &called)],
+            None,
+            &scratch_system(),
+        )
+        .await
+        .expect("the plan reads");
+        let named: Vec<(String, String)> = described
+            .forget
+            .iter()
+            .map(|forget| (forget.key.to_string(), forget.plan_id.name()))
+            .collect();
+        let of = |key: &str, file: &str| (key.to_owned(), file.to_owned());
+        assert_eq!(
+            named,
+            [
+                of("file:/etc/motd", "plan.lusid"),
+                of("user:deploy", "web.lusid"),
+                of("apt:curl", "web.lusid"),
+            ]
+        );
+
+        let called = web("curl");
+        let error = planned(&[("plan.lusid", ROOT), ("web.lusid", &called)], None)
+            .await
+            .expect_err("`curl` is no key");
+        let span = error.span().expect("the error is at the entry");
+        assert_eq!(&called[span.range()], "\"curl\"");
+        assert!(span.source().as_str().ends_with("web.lusid"), "{span:?}");
+        assert!(
+            error
+                .to_string()
+                .contains("Invalid \"forget\" list item: invalid key \"curl\""),
+            "{error}"
+        );
+    }
 
     #[tokio::test]
     async fn a_plan_reads_the_user_its_system_holds() {

@@ -36,10 +36,11 @@ fn assert_refused_for(run: &Run, key: &str) {
         "every thing lusid made is refused",
         "the set is as it was",
         "`state: \"absent\"`",
-        "names the keys to forget",
+        "name its key in the plan file's `forget`, a list of keys beside `setup`",
     ] {
         assert!(message.contains(named), "{named:?} is named: {message}");
     }
+    assert!(!message.contains("yet"), "both roads are there: {message}");
 }
 
 /// The plan stops naming the one file lusid made, and a file lusid found
@@ -78,7 +79,7 @@ fn a_run_that_would_remove_every_key_lusid_made_ends_as_failed_by_a_message_that
         assert_eq!(scratch.target_holds(), ["changed", "found", "made"]);
     }
 
-    // The road out that exists: the item says that the file is to go.
+    // The first road out: the item says that the file is to go.
     let absent = plan.replacen(
         "state: \"sourced\"\n      source: \"./files/motd\"",
         "state: \"absent\"",

@@ -4,7 +4,7 @@ A **plan** is a `.lusid` file. It's the unit of configuration lusid loads and ap
 
 ## Shape
 
-A plan has three top-level fields:
+A plan has these top-level fields:
 
 ```yaml
 name: "my-plan"
@@ -26,6 +26,7 @@ setup: (params, system) =>
 - **`name`** and **`version`** - identifying metadata, like a Cargo or npm manifest.
 - **`params`** - schema for the parameters the plan accepts. Optional; omit if the plan takes none.
 - **`setup`** - a function that takes `(params, system)` and returns a list of plan items.
+- **`forget`** - optional, and not in the example: a list of [keys to forget](../reference/plan-syntax.md#keys-to-forget), things the machine keeps and lusid stops tracking.
 
 ## The `setup` function
 

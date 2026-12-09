@@ -9,12 +9,14 @@ Entry point: `plan()` in `src/lib.rs`.
 For each `.lusid` source:
 
 1. **Read** bytes from the [`Store`](../store).
-2. **Load** - parse + evaluate Rimu, project into a [`Plan`](src/model.rs) (name, version, params schema, setup function).
+2. **Load** - parse + evaluate Rimu, project into a [`Plan`](src/model.rs) (name, version, params schema, setup function, keys to forget).
 3. **Validate** user params against the plan's schema (via [`lusid-params`](../params)).
 4. **Evaluate** `setup(params, system)` to get a list of [`PlanItem`](src/model.rs)s.
 5. **Convert** each item:
    - `module: "@resource/<id>"` → leaf with typed [`ResourceParams`](../resource).
    - Otherwise → sibling `.lusid` path, recurse into a branch.
+
+`plan()` returns a `Described`: the tree, and the keys the plan names to forget ([`ForgetKey`](src/forget.rs)), those of the plan file and of each plan file it calls, each with its place. `check_forget` holds that no atom of the merged tree has one of them.
 
 The returned [`PlanTree<ResourceParams>`] preserves `id` / `requires` / `required_by` in [`PlanMeta`](src/tree.rs) (a `CausalityMeta<PlanNodeId>`) so downstream epoch scheduling can honour ordering.
 

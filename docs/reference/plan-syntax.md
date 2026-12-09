@@ -21,7 +21,7 @@ setup: (params, system) =>
       path: "/etc/hello.txt"
 ```
 
-A plan is a single Rimu object. Three top-level keys:
+A plan is a single Rimu object. Its top-level keys:
 
 | Key | Type | Required | What |
 | --- | --- | --- | --- |
@@ -29,6 +29,7 @@ A plan is a single Rimu object. Three top-level keys:
 | `version` | string | yes | Version, like a Cargo manifest. |
 | `params` | object or list (schema) | optional | Schema for params the plan accepts. See [param schema](#param-schema). |
 | `setup` | function `(params, system) => [items]` | yes | Returns the list of plan items. |
+| `forget` | list of keys | optional | Things the machine keeps and lusid stops tracking. See [keys to forget](#keys-to-forget). |
 
 ## Plan items
 
@@ -116,6 +117,36 @@ Every atom has a path, which says where it is declared: the ids of the plan call
 - An item of the root plan has its `id` alone as its path.
 - No `id` holds a `/`, so a written path reads one way.
 - A path holds no position. Dropping an item by a condition, or adding one, changes the path of no other atom, and two runs of one plan give every atom the same path.
+
+## Keys to forget
+
+lusid keeps a [managed set](./lusid-toml.md#set) on each machine: what it made there, changed or found. When a plan stops naming a thing lusid made, an apply [removes it, leaves it or keeps it waiting](./cli.md#what-the-description-stopped-naming), by its type. `forget` is how a plan says of one thing: leave it on the machine as it is, and track it no longer.
+
+```yaml
+name: "web"
+version: "0.1.0"
+
+forget:
+  - "file:/etc/nginx/conf.d/old.conf"
+  - "user:deploy"
+
+setup: (params, system) =>
+  - module: "@resource/apt"
+    id: "nginx"
+    params:
+      package: "nginx"
+```
+
+- **An entry is a key**, as a `[set]` line of a run and the refusal below write it: a resource type, a `:` and a name. An entry that is no key is a plan error at the entry, and so is a `forget` that is no list.
+- **An apply drops each such key from the set, and does nothing to the thing.** Nothing is read of it on the machine, no operation runs, and nobody is asked. It holds whatever lusid did first to the thing and whatever its type's undo would do: a file lusid made is not removed. A preview lists what an apply would drop, and writes nothing. The run says each in a `[set]` line of its own, and one that another set of the machine still holds in that set's line, with its name.
+- **A key the set does not hold is nothing to do, and nothing is said.** So an entry can stay in the plan after the apply that dropped it, and a plan that several machines share can name a key only some of them hold.
+- **A key that an item of the plan declares is a plan error**, at the entry: a plan that names a thing keeps it. Drop the item, or the entry. This holds across plan files: a key one file names to forget and another declares is refused too.
+- **Any plan file may hold a `forget`**, the root plan and each plan it calls. The keys of every file that is read count, for the whole run. A plan that is no longer called is not read, so its `forget` says nothing: move the entry to a plan that is.
+- **It is read with the plan file, before `setup` is called.** So an entry may be built from the stdlib, as a string is anywhere in a plan, and cannot read `params` or `system`. Write the key as the run printed it.
+- **A run of a part** (`--select`) drops only the keys the set recorded under its selection, as it reads no other entry of the set. A run of the whole plan drops the rest.
+- **A key the set does not hold is not checked against anything**, so a mistyped entry does nothing: the thing it was meant for goes by its type, and a made file is removed. Read the preview before the apply: the thing must stand in the `[set]` line of what the plan names to forget, and in no `[would remove]` line.
+- **It is the second road out of [a refused run](./cli.md#what-the-description-stopped-naming).** A run whose plan names none of the things its set records as made by lusid is refused. A made thing whose key the plan names to forget is not counted, as a thing dropped or as a thing kept: a plan that names each of them to forget goes on, and one that names some is held against the rest.
+- **To have lusid manage the thing again**, drop the entry and add the item. Where the thing is still there, lusid then finds it as wanted, or changes it, and does not read it as made.
 
 ## Module forms
 

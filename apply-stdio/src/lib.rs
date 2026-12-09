@@ -150,7 +150,10 @@ pub use unapproved::{Difference, Unapproved};
 ///
 /// From 50 on a run says which things lusid made it leaves on the
 /// machine and tracks no longer ([`Unnamed::left`]).
-pub const STREAM_VERSION: u32 = 50;
+///
+/// From 51 on a run says which keys its plan names to forget
+/// ([`Unnamed::named_to_forget`]).
+pub const STREAM_VERSION: u32 = 51;
 
 /// One line of the stream: an event, its place in the run's stream, and
 /// when it was written.
@@ -1345,9 +1348,19 @@ pub struct Unnamed {
     /// longer, and a preview lists what an apply would leave so.
     pub left: Vec<UnnamedKey>,
 
+    /// The things the plan names to forget, in its `forget`, in the
+    /// set's order, whatever lusid did first to each: none of them is in
+    /// any other list, and one that another set holds too is in
+    /// `held_by_others`, with that set's name, and not here. Each stays on
+    /// the machine as it is, with no probe and no operation. An apply
+    /// drops each key from the set, so lusid tracks the thing no longer,
+    /// and a preview lists what an apply would drop so. A key the plan
+    /// names to forget that the set does not hold is not here.
+    pub named_to_forget: Vec<UnnamedKey>,
+
     /// The things another set of the machine still holds, in the set's
-    /// order, whatever lusid did first to each: none of them is in the
-    /// three lists above. An apply drops each key from the run's set, and
+    /// order, whatever lusid did first to each and whether the plan
+    /// names one to forget: none of them is in the four lists above. An apply drops each key from the run's set, and
     /// the thing is never removed: it is the other description's still.
     /// A preview lists what an apply would drop.
     pub held_by_others: Vec<HeldByOthers>,
@@ -1461,14 +1474,15 @@ pub struct UnnamedKey {
 impl Unnamed {
     /// What a reader shows a person of it: one line where the machine
     /// has no set, and else one for each lot that holds a key: what is
-    /// forgotten, what waits, what is left, what another set holds and
-    /// what an apply removes.
+    /// forgotten, what waits, what is left, what the plan names to
+    /// forget, what another set holds and what an apply removes.
     pub fn words(&self) -> Vec<String> {
         let Self {
             no_set,
             forgotten,
             waiting,
             left,
+            named_to_forget,
             held_by_others,
             removing,
         } = self;
@@ -1507,6 +1521,15 @@ impl Unnamed {
                  the set, so lusid tracks them no longer: {}",
                 left.len(),
                 listed(left)
+            ));
+        }
+        if !named_to_forget.is_empty() {
+            words.push(format!(
+                "the plan names {} thing(s) to forget that its set holds, which stay on the \
+                 machine as they are, and which an apply drops from the set, so lusid tracks \
+                 them no longer: {}",
+                named_to_forget.len(),
+                listed(named_to_forget)
             ));
         }
         if !held_by_others.is_empty() {
@@ -4022,10 +4045,11 @@ mod tests {
                 paths: vec!["web/tools".parse().unwrap()],
             }],
             left: Vec::new(),
+            named_to_forget: Vec::new(),
             held_by_others: Vec::new(),
             removing: Vec::new(),
         };
-        let line = r#"{"SetHoldsUnnamed":{"no_set":false,"forgotten":[{"key":"file:/etc/motd","paths":["web/motd","base/motd"]}],"waiting":[{"key":"apt:curl","paths":["web/tools"]}],"left":[],"held_by_others":[],"removing":[]}}"#;
+        let line = r#"{"SetHoldsUnnamed":{"no_set":false,"forgotten":[{"key":"file:/etc/motd","paths":["web/motd","base/motd"]}],"waiting":[{"key":"apt:curl","paths":["web/tools"]}],"left":[],"named_to_forget":[],"held_by_others":[],"removing":[]}}"#;
         let event = AppUpdate::SetHoldsUnnamed(unnamed.clone());
         assert_eq!(serde_json::to_string(&event).unwrap(), line);
         let read: AppUpdate = serde_json::from_str(line).unwrap();
@@ -4067,7 +4091,7 @@ mod tests {
     #[test]
     fn a_view_fed_the_event_holds_a_thing_that_is_left_apart_from_the_forgotten_and_the_waiting_and_the_stream_s_version_rose()
      {
-        assert_eq!(STREAM_VERSION, 50);
+        const { assert!(STREAM_VERSION >= 50) };
         let of = |key: AtomKey, path: &str| UnnamedKey {
             key,
             paths: vec![path.parse().unwrap()],
@@ -4081,7 +4105,7 @@ mod tests {
             ],
             ..Unnamed::default()
         };
-        let line = r#"{"SetHoldsUnnamed":{"no_set":false,"forgotten":[{"key":"file:/etc/motd","paths":["web/motd"]}],"waiting":[{"key":"apt:curl","paths":["web/tools"]}],"left":[{"key":"user:deploy","paths":["web/deploy"]},{"key":"git:/srv/site","paths":["web/site"]}],"held_by_others":[],"removing":[]}}"#;
+        let line = r#"{"SetHoldsUnnamed":{"no_set":false,"forgotten":[{"key":"file:/etc/motd","paths":["web/motd"]}],"waiting":[{"key":"apt:curl","paths":["web/tools"]}],"left":[{"key":"user:deploy","paths":["web/deploy"]},{"key":"git:/srv/site","paths":["web/site"]}],"named_to_forget":[],"held_by_others":[],"removing":[]}}"#;
         let event = AppUpdate::SetHoldsUnnamed(unnamed.clone());
         assert_eq!(serde_json::to_string(&event).unwrap(), line);
         let read: AppUpdate = serde_json::from_str(line).unwrap();
@@ -4105,6 +4129,50 @@ mod tests {
         assert!(serde_json::from_str::<AppUpdate>(before).is_err());
     }
 
+    /// The fold keeps a key the plan names to forget beside the tree and
+    /// apart from every other list. The event reads back from its line
+    /// on the wire, its words say that the thing stays and that lusid
+    /// tracks it no longer, and the stream's version rose with the list.
+    #[test]
+    fn a_view_fed_the_event_holds_a_key_the_plan_names_to_forget_apart_from_every_other_list_and_the_stream_s_version_rose()
+     {
+        assert_eq!(STREAM_VERSION, 51);
+        let of = |key: AtomKey, path: &str| UnnamedKey {
+            key,
+            paths: vec![path.parse().unwrap()],
+        };
+        let unnamed = Unnamed {
+            forgotten: vec![of(key("/etc/motd"), "web/motd")],
+            left: vec![of(AtomKey::new("user", "deploy"), "web/deploy")],
+            named_to_forget: vec![
+                of(key("/etc/issue"), "web/issue"),
+                of(AtomKey::new("apt", "curl"), "web/tools"),
+            ],
+            ..Unnamed::default()
+        };
+        let line = r#"{"SetHoldsUnnamed":{"no_set":false,"forgotten":[{"key":"file:/etc/motd","paths":["web/motd"]}],"waiting":[],"left":[{"key":"user:deploy","paths":["web/deploy"]}],"named_to_forget":[{"key":"file:/etc/issue","paths":["web/issue"]},{"key":"apt:curl","paths":["web/tools"]}],"held_by_others":[],"removing":[]}}"#;
+        let event = AppUpdate::SetHoldsUnnamed(unnamed.clone());
+        assert_eq!(serde_json::to_string(&event).unwrap(), line);
+        let read: AppUpdate = serde_json::from_str(line).unwrap();
+
+        let v = AppView::default().update(read).unwrap();
+        let kept = v.set_holds_unnamed.expect("the view keeps the event");
+        assert_eq!(kept.named_to_forget, unnamed.named_to_forget);
+        assert_eq!(kept, unnamed);
+        assert_eq!(
+            unnamed.words()[2],
+            "the plan names 2 thing(s) to forget that its set holds, which stay on the machine \
+             as they are, and which an apply drops from the set, so lusid tracks them no \
+             longer: file:/etc/issue (web/issue), apt:curl (web/tools)",
+        );
+        assert_eq!(unnamed.words().len(), 3);
+
+        // A line of the version before, which held no such list, does
+        // not read: the version is what tells the two apart.
+        let before = r#"{"SetHoldsUnnamed":{"no_set":false,"forgotten":[],"waiting":[],"left":[],"held_by_others":[],"removing":[]}}"#;
+        assert!(serde_json::from_str::<AppUpdate>(before).is_err());
+    }
+
     /// The fold keeps what an apply removes, and what came of each
     /// removal, beside the tree: a removed key is in no tree, and the
     /// fold refuses none. Each event reads back from its line on the
@@ -4122,7 +4190,7 @@ mod tests {
             removing: vec![motd.clone()],
             ..Unnamed::default()
         };
-        let line = r#"{"SetHoldsUnnamed":{"no_set":false,"forgotten":[],"waiting":[],"left":[],"held_by_others":[],"removing":[{"key":"file:/etc/motd","paths":["web/motd"]}]}}"#;
+        let line = r#"{"SetHoldsUnnamed":{"no_set":false,"forgotten":[],"waiting":[],"left":[],"named_to_forget":[],"held_by_others":[],"removing":[{"key":"file:/etc/motd","paths":["web/motd"]}]}}"#;
         assert_eq!(
             serde_json::to_string(&AppUpdate::SetHoldsUnnamed(unnamed.clone())).unwrap(),
             line
@@ -4221,7 +4289,7 @@ mod tests {
             ],
             ..Unnamed::default()
         };
-        let line = r#"{"SetHoldsUnnamed":{"no_set":false,"forgotten":[],"waiting":[],"left":[],"held_by_others":[{"key":"file:/etc/motd","paths":["web/motd"],"sets":["wormfarm-nas"]},{"key":"file:/etc/issue","paths":["web/motd"],"sets":["infra","wormfarm-nas"]}],"removing":[]}}"#;
+        let line = r#"{"SetHoldsUnnamed":{"no_set":false,"forgotten":[],"waiting":[],"left":[],"named_to_forget":[],"held_by_others":[{"key":"file:/etc/motd","paths":["web/motd"],"sets":["wormfarm-nas"]},{"key":"file:/etc/issue","paths":["web/motd"],"sets":["infra","wormfarm-nas"]}],"removing":[]}}"#;
         let event = AppUpdate::SetHoldsUnnamed(unnamed.clone());
         assert_eq!(serde_json::to_string(&event).unwrap(), line);
         let read: AppUpdate = serde_json::from_str(line).unwrap();

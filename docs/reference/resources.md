@@ -217,10 +217,10 @@ A type's undo is one of three answers, read from the machine's [managed set](./l
 | `user`, `group` | Left. The user or the group stays as it is, and its entry is dropped. An item with `state: "absent"` is what removes one. |
 | `git` | Left. The checkout stays as it is, and its entry is dropped. |
 | `command` | Left. What its `install` did stays, and its entry is dropped. |
-| `apt`, `apt-repo`, `aur`, `directory`, `flatpak`, `flatpak-remote`, `pacman`, `podman`, `systemd` | None yet. The thing stays on the machine and in the set, and each run says that it waits. |
+| `apt`, `apt-repo`, `aur`, `directory`, `flatpak`, `flatpak-remote`, `pacman`, `podman`, `systemd` | None yet. The thing stays on the machine and in the set, and each run says that it waits, until the plan names its key in a [`forget`](./plan-syntax.md#keys-to-forget). |
 
 - **Only a thing lusid made has an undo.** A thing lusid found or changed is left as lusid last left it and forgotten. A file's `mode`, `user` and `group` are never made, so they have none.
-- **A thing that is left is still counted** by the refusal of a run that would remove [every thing lusid made](./cli.md#what-the-description-stopped-naming): a description that drops its last made thing is refused, whatever the thing's type.
+- **A thing that is left is still counted** by the refusal of a run that would remove [every thing lusid made](./cli.md#what-the-description-stopped-naming): a description that drops its last made thing is refused, whatever the thing's type, unless it names the thing's key in a [`forget`](./plan-syntax.md#keys-to-forget).
 - **A file is deleted whatever it holds now.** The set holds nothing of a file's content. So a file a person has edited since lusid wrote it is deleted as any made file is, and so is one a person put by hand at a path the set names as made. The ask shows each removal before it is made.
 - **A link at the path is removed, and never what it leads to.** The removal reads the path itself and follows no link, so a link whose target is missing is removed too.
 - **Nothing at the path is nothing to do.** The run says so and drops the thing from the set, with nothing asked.

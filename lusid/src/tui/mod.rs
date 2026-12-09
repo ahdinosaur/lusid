@@ -11381,6 +11381,54 @@ mod tests {
         says_it_is_left(&draw_screen(&mut app_after_run("apply web", events)));
     }
 
+    /// A run whose plan names a key to forget that its set holds shows
+    /// it in the `set` pane, from the event on and once the run is over:
+    /// that the thing is still on the machine, and that lusid tracks it
+    /// no longer.
+    #[test]
+    fn a_run_whose_plan_names_a_key_to_forget_has_a_pane_that_shows_it_live_and_once_the_run_is_over()
+     {
+        let unnamed = AppUpdate::SetHoldsUnnamed(lusid_apply_stdio::Unnamed {
+            named_to_forget: vec![lusid_apply_stdio::UnnamedKey {
+                key: "file:/etc/issue".parse().expect("a key"),
+                paths: vec!["web/issue".parse().expect("a path")],
+            }],
+            ..Default::default()
+        });
+        let mut events = web_apply_begins();
+        let first_probe = events
+            .iter()
+            .position(|event| matches!(event, AppUpdate::ResourceStatesNodeStart { .. }))
+            .expect("the first probe");
+        events.insert(first_probe, unnamed);
+        let says_it_is_forgotten = |shown: &str| {
+            let flat: String = shown
+                .lines()
+                .map(|line| line.trim_matches(|c| c == '│' || c == ' '))
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(
+                flat.contains("the plan names 1 thing(s) to forget that its set holds"),
+                "{shown}"
+            );
+            assert!(
+                flat.contains("so lusid tracks them no longer: file:/etc/issue (web/issue)"),
+                "{shown}"
+            );
+        };
+
+        let mut app = TuiApp::new("apply web".into());
+        for line in &stream_of(events.clone())[..=first_probe + 1] {
+            app.read_line(line).expect("the line is folded");
+        }
+        says_it_is_forgotten(&draw_screen(&mut app));
+
+        events.push(AppUpdate::RunEnded(RunEnding::Succeeded {
+            had_changes: true,
+        }));
+        says_it_is_forgotten(&draw_screen(&mut app_after_run("apply web", events)));
+    }
+
     /// A run whose set holds keys the plan stopped naming shows a
     /// forgotten key and a waiting one in the `set` pane, from the event
     /// on and once the run is over, under the plan file the set names
@@ -11398,6 +11446,7 @@ mod tests {
             forgotten: vec![key("file:/etc/motd", "web/motd")],
             waiting: vec![key("apt:curl", "web/tools")],
             left: Vec::new(),
+            named_to_forget: Vec::new(),
             held_by_others: vec![lusid_apply_stdio::HeldByOthers {
                 key: "file:/etc/issue".parse().expect("a key"),
                 paths: vec!["web/issue".parse().expect("a path")],

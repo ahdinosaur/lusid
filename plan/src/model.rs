@@ -459,6 +459,9 @@ pub struct Plan {
     pub params: Option<Spanned<ParamTypes>>,
     /// setup: (params, system) => list of PlanItem
     pub setup: Spanned<SetupFunction>,
+    /// The keys the plan file names to forget, as `forget` lists them:
+    /// each a thing the machine keeps and lusid is to track no longer.
+    pub forget: Vec<Spanned<AtomKey>>,
 }
 
 #[derive(Debug, Clone, Error, Display)]
@@ -475,6 +478,19 @@ pub enum PlanFromRimuError {
     SetupMissing,
     /// "setup" is not a function: {0}
     SetupNotAFunction(Spanned<SetupFunctionFromRimuError>),
+
+    /// Property "forget" must be a list of keys, each a string as "file:/etc/motd"
+    ForgetNotAList { span: Span },
+
+    /// "forget" list item must be a string, a key as "file:/etc/motd"
+    ForgetItemNotAString { item_span: Span },
+
+    /// Invalid "forget" list item: {error}
+    ForgetItemRefused {
+        #[source]
+        error: AtomKeyError,
+        item_span: Span,
+    },
 }
 
 impl PlanFromRimuError {
@@ -486,6 +502,9 @@ impl PlanFromRimuError {
             Self::Version(error) => Some(error.span()),
             Self::Params(error) => Some(innermost_span(error, ParamTypesFromRimuError::span)),
             Self::SetupNotAFunction(error) => Some(error.span()),
+            Self::ForgetNotAList { span } => Some(span.clone()),
+            Self::ForgetItemNotAString { item_span }
+            | Self::ForgetItemRefused { item_span, .. } => Some(item_span.clone()),
             Self::NotAnObject | Self::SetupMissing => None,
         }
     }
@@ -520,11 +539,36 @@ impl FromRimu for Plan {
         let setup = SetupFunction::from_rimu_spanned(setup_sp)
             .map_err(PlanFromRimuError::SetupNotAFunction)?;
 
+        let forget = match object.swap_remove("forget") {
+            None => Vec::new(),
+            Some(value) => {
+                let (value, span) = value.take();
+                let Value::List(items) = value else {
+                    return Err(PlanFromRimuError::ForgetNotAList { span });
+                };
+                let mut keys = Vec::with_capacity(items.len());
+                for item in items {
+                    let (item, item_span) = item.take();
+                    let Value::String(written) = item else {
+                        return Err(PlanFromRimuError::ForgetItemNotAString { item_span });
+                    };
+                    match written.parse::<AtomKey>() {
+                        Ok(key) => keys.push(Spanned::new(key, item_span)),
+                        Err(error) => {
+                            return Err(PlanFromRimuError::ForgetItemRefused { error, item_span });
+                        }
+                    }
+                }
+                keys
+            }
+        };
+
         Ok(Plan {
             name,
             version,
             params,
             setup,
+            forget,
         })
     }
 }
@@ -545,6 +589,62 @@ mod tests {
         let env = Rc::new(RefCell::new(rimu::Environment::new()));
         rimu::evaluate(&ast.expect("the test's Rimu has code"), env)
             .expect("the test's Rimu must evaluate")
+    }
+
+    /// A plan file's `forget` is a list of keys, each read as a key is
+    /// written, with its place. One that is no key is refused by name, at
+    /// its place, and so is a `forget` that is no list and an entry that
+    /// is no string. A plan file with no `forget` names none.
+    #[test]
+    fn a_plan_file_s_keys_to_forget_parse_and_one_that_is_no_key_is_refused_by_name() {
+        let plan = |forget: &str| {
+            let code = format!("name: \"web\"\nsetup: (params, system) => []\n{forget}");
+            let read = Plan::from_rimu(item_value(&code).into_inner());
+            (code, read)
+        };
+
+        let (code, read) = plan("forget:\n  - \"file:/etc/motd\"\n  - \"user:deploy\"\n");
+        let forget = read.expect("the plan reads").forget;
+        let written: Vec<(String, &str)> = forget
+            .iter()
+            .map(|key| (key.inner().to_string(), &code[key.span().range()]))
+            .collect();
+        assert_eq!(
+            written,
+            [
+                ("file:/etc/motd".to_owned(), "\"file:/etc/motd\""),
+                ("user:deploy".to_owned(), "\"user:deploy\""),
+            ]
+        );
+        let (_, read) = plan("");
+        assert!(read.expect("the plan reads").forget.is_empty());
+
+        let (code, read) = plan("forget:\n  - \"file:/etc/motd\"\n  - \"motd\"\n");
+        let error = read.expect_err("`motd` is no key");
+        let PlanFromRimuError::ForgetItemRefused { item_span, .. } = &error else {
+            panic!("expected ForgetItemRefused, got {error:?}");
+        };
+        assert_eq!(&code[item_span.range()], "\"motd\"");
+        assert_eq!(error.span(), Some(item_span.clone()));
+        assert_eq!(
+            error.to_string(),
+            "Invalid \"forget\" list item: invalid key \"motd\": no \":\" between a resource \
+             type and a name"
+        );
+
+        let (code, read) = plan("forget: \"file:/etc/motd\"\n");
+        let error = read.expect_err("a string is no list");
+        let PlanFromRimuError::ForgetNotAList { span } = &error else {
+            panic!("expected ForgetNotAList, got {error:?}");
+        };
+        assert_eq!(&code[span.range()], "\"file:/etc/motd\"");
+
+        let (code, read) = plan("forget: [7]\n");
+        let error = read.expect_err("a number is no key");
+        let PlanFromRimuError::ForgetItemNotAString { item_span } = &error else {
+            panic!("expected ForgetItemNotAString, got {error:?}");
+        };
+        assert_eq!(&code[item_span.range()], "7");
     }
 
     #[test]

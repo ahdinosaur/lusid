@@ -57,9 +57,10 @@ use lusid_ctx::{Context, ContextError, Paths, PathsError};
 use lusid_operation::{Operation, OperationApplyError};
 use lusid_params::{DotDotAfterSymlink, ParamsContext, resolve_by_text};
 use lusid_plan::{
-    self, Atom, EntryNamesNothing, KeyConflict, MergeCycle, MergeError, NothingNamed, PlanError,
-    PlanId, PlanMeta, PlanNameError, PlanNodeId, PlanPath, PlanTree, Selected, SelectionName,
-    SubItemScope, check_entries, map_plan_subitems, merge_atoms, plan, select,
+    self, Atom, Described, EntryNamesNothing, ForgetNamesAnAtom, KeyConflict, MergeCycle,
+    MergeError, NothingNamed, PlanError, PlanId, PlanMeta, PlanNameError, PlanNodeId, PlanPath,
+    PlanTree, Selected, SelectionName, SubItemScope, check_entries, check_forget,
+    map_plan_subitems, merge_atoms, plan, select,
 };
 pub use lusid_resource::HostSource;
 use lusid_resource::{
@@ -504,6 +505,13 @@ pub enum ApplyError {
     /// beside the one that holds it, or a key an atom of the plan has.
     #[error("{0}")]
     EntryNamesNothing(#[from] Box<EntryNamesNothing>),
+
+    /// A plan file names a key to forget that an item of the plan
+    /// declares. Raised where an entry that names nothing is, before any
+    /// probe and whatever the machine's set holds. The plan is mended
+    /// at the entry of `forget` the error points at, or at the item.
+    #[error("{0}")]
+    ForgetNamesAnAtom(#[from] Box<ForgetNamesAnAtom>),
 
     #[error(transparent)]
     Epoch(#[from] EpochError<PlanNodeId>),
@@ -1302,6 +1310,16 @@ fn error_ending(
             file: plan_id.name(),
             span: None,
         },
+        // The plan's, at the entry of `forget`.
+        ApplyError::ForgetNamesAnAtom(error) => {
+            match place(&error.forget.span, root, &read_source) {
+                Some((file, span)) => RunErrorKind::Plan { file, span },
+                None => RunErrorKind::Plan {
+                    file: error.forget.plan_id.name(),
+                    span: None,
+                },
+            }
+        }
         // Of no epoch: the removals are ahead of the first, which the
         // run had not begun, and each difference says it is a removal's.
         ApplyError::RemovalsNotAsApproved { differences } => RunErrorKind::NotAsApproved {
@@ -1360,6 +1378,7 @@ fn error_ending(
 /// plan last declared it and the other sets that hold it, what the
 /// refusal left as it was, and the two roads out.
 fn format_every_made_dropped(dropped: &[DroppedMade]) -> String {
+    debug_assert!(!dropped.is_empty(), "a run is refused for a key it dropped");
     let keys: Vec<String> = dropped
         .iter()
         .map(|dropped| {
@@ -1373,14 +1392,18 @@ fn format_every_made_dropped(dropped: &[DroppedMade]) -> String {
         })
         .collect();
     format!(
-        "the plan names none of the {} thing(s) its managed set records as made by lusid, as a \
-         description emptied by mistake would: {}. A run that would remove every thing lusid \
+        "the plan names none of the {} thing(s) that its managed set records as made by lusid \
+         and that it does not name to forget, as a description emptied by mistake would: {}. A run that would remove every thing lusid \
          made is refused: nothing was probed, nothing is forgotten, and the set is as it was. \
          There are two roads out. To have a thing removed, keep its item and say so in it, as \
-         a file's `state: \"absent\"` does. To have lusid leave a thing and forget it, a plan \
-         names the keys to forget, which no plan can do yet",
+         a file's `state: \"absent\"` does. To have lusid leave a thing and forget it, name \
+         its key in the plan file's `forget`, a list of keys beside `setup`, as `forget: \
+         [\"{}\"]`",
         dropped.len(),
-        keys.join("; ")
+        keys.join("; "),
+        dropped
+            .first()
+            .map_or_else(String::new, |dropped| dropped.key.to_string()),
     )
 }
 
@@ -1653,6 +1676,7 @@ async fn run(
         requires,
         atom_epochs,
         sources: _,
+        forget,
     } = read_plan(
         PlanSource {
             root_path: &root_path,
@@ -1716,6 +1740,7 @@ async fn run(
             tree: atoms,
             epochs: atom_epochs,
             requires,
+            forget,
         },
         cover,
         writes,
@@ -2006,6 +2031,9 @@ struct PlanRead {
     /// Each `host-path` source the plan's items read, in the order of the
     /// items, once for each that names it.
     sources: Vec<HostSource>,
+
+    /// The keys the plan names to forget, none of them an atom's.
+    forget: BTreeSet<AtomKey>,
 }
 
 /// Read a plan as far as a parse goes: load and evaluate it, validate its
@@ -2058,7 +2086,10 @@ async fn read_plan(
     let params_ctx = ParamsContext::new(root_path);
 
     // Parse + evaluate to a tree of resource params.
-    let resource_params = plan(plan_id, param_values, &params_ctx, store, system).await?;
+    let Described {
+        tree: resource_params,
+        forget,
+    } = plan(plan_id, param_values, &params_ctx, store, system).await?;
     debug!("Resource params: {resource_params:?}");
     send(AppUpdate::ResourceParams {
         resource_params: resource_params.clone(),
@@ -2125,6 +2156,11 @@ async fn read_plan(
     // An entry that names nothing is refused here, where the item that
     // holds it is known, and not by the epochs, which know a leaf alone.
     check_entries(&atoms)?;
+    // A key the plan names to forget and an item declares is refused
+    // here too, for a check and a run alike, whatever the machine's set
+    // holds.
+    check_forget(&atoms, &forget)?;
+    let forget = forget.into_iter().map(|forget| forget.key).collect();
 
     // Tag each leaf with its arena index, so that an epoch holds
     // `(arena_index, atom)` pairs. `enumerate_atoms` numbers the leaves as
@@ -2157,6 +2193,7 @@ async fn read_plan(
         requires,
         atom_epochs,
         sources,
+        forget,
     })
 }
 
@@ -3484,9 +3521,16 @@ mod tests {
              file:/etc/issue (web/issue), held too by the sets infra and nas. A run",
             "nothing was probed, nothing is forgotten, and the set is as it was",
             "say so in it, as a file's `state: \"absent\"` does",
-            "a plan names the keys to forget, which no plan can do yet",
+            "To have lusid leave a thing and forget it, name its key in the plan file's \
+             `forget`, a list of keys beside `setup`, as `forget: [\"file:/etc/motd\"]`",
         ] {
             assert!(message.contains(named), "{named:?} is named: {message}");
+        }
+        for unsaid in ["yet", "no plan can"] {
+            assert!(
+                !message.contains(unsaid),
+                "the second road is there: {message}"
+            );
         }
     }
 

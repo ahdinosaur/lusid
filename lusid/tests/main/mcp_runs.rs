@@ -364,6 +364,8 @@ fn the_events_tool_and_the_preview_tool_each_give_a_forgotten_key_and_a_waiting_
         "waiting_cut": null,
         "left": [],
         "left_cut": null,
+        "named_to_forget": [],
+        "named_to_forget_cut": null,
         "held_by_others": [],
         "held_by_others_cut": null,
         "removing": [],
@@ -436,6 +438,8 @@ fn the_events_tool_and_the_preview_tool_each_give_a_forgotten_key_and_a_waiting_
             "waiting_cut": null,
             "left": [],
             "left_cut": null,
+            "named_to_forget": [],
+            "named_to_forget_cut": null,
             "held_by_others": [],
             "held_by_others_cut": null,
             "removing": [],
@@ -475,6 +479,8 @@ fn the_events_tool_and_the_preview_tool_each_give_a_thing_that_is_left() {
         "waiting_cut": null,
         "left": [{ "key": "command:tool", "paths": ["tool"] }],
         "left_cut": null,
+        "named_to_forget": [],
+        "named_to_forget_cut": null,
         "held_by_others": [],
         "held_by_others_cut": null,
         "removing": [],
@@ -526,6 +532,89 @@ fn the_events_tool_and_the_preview_tool_each_give_a_thing_that_is_left() {
     assert_eq!(value(&after)["set_holds_unnamed"], Value::Null, "{server}");
 }
 
+/// A machine whose set holds two directories lusid made, under a plan
+/// that names neither any more and names the key of each to forget, so
+/// it is refused nothing. The preview tool's result lists both as named
+/// to forget, apart from what waits, and writes nothing. An apply then
+/// drops both entries, says in its plain log before its first probe that
+/// they are still on the machine and that lusid tracks them no longer,
+/// and the events tool gives its event as an entry with the keys. Both
+/// directories stand, and the next preview says nothing of the set.
+#[test]
+fn the_events_tool_and_the_preview_tool_each_give_a_key_the_plan_names_to_forget() {
+    let project = ScratchProject::new();
+    let target = project.target();
+    project.write_plan(&named_directories(&project, &["made", "other"]));
+    let applied = project.lusid(&["--no-tui", "apply", MACHINE, "--yes"]);
+    assert_eq!(applied.code, Some(0), "{applied}");
+    let key = |name: &str| format!("directory:{}/{name}", target.display());
+    project.write_plan(&format!(
+        "name: \"scratch\"\nversion: \"0.1.0\"\n\nforget:\n  - \"{}\"\n  - \"{}\"\n\n\
+         setup: (params, system) => []\n",
+        key("made"),
+        key("other")
+    ));
+    let listed = |name: &str| json!({ "key": key(name), "paths": [name] });
+    let unnamed = json!({
+        "no_set": false,
+        "forgotten": [],
+        "forgotten_cut": null,
+        "waiting": [],
+        "waiting_cut": null,
+        "left": [],
+        "left_cut": null,
+        "named_to_forget": [listed("made"), listed("other")],
+        "named_to_forget_cut": null,
+        "held_by_others": [],
+        "held_by_others_cut": null,
+        "removing": [],
+        "removing_cut": null,
+    });
+
+    for _ in 0..2 {
+        // A preview drops nothing: the next one lists the same.
+        let (previewed, server) = project.mcp(&["mcp"], async |client| {
+            crate::mcp::plan_preview(client, MACHINE).await
+        });
+        assert_eq!(server.code, Some(0), "{server}");
+        assert_eq!(value(&previewed)["set_holds_unnamed"], unnamed, "{server}");
+    }
+
+    let applied = project.lusid(&["--no-tui", "apply", MACHINE, "--yes"]);
+    assert_eq!(applied.code, Some(0), "{applied}");
+    let said = format!(
+        "[set] the plan names 2 thing(s) to forget that its set holds, which stay on the \
+         machine as they are, and which an apply drops from the set, so lusid tracks them no \
+         longer: {} (made), {} (other)",
+        key("made"),
+        key("other")
+    );
+    assert!(applied.stderr.contains(&said), "{applied}");
+    assert!(target.join("made").is_dir() && target.join("other").is_dir());
+
+    let (run, _) = project.records().pop().expect("the last record");
+    assert!(run.ends_with("-apply"), "{run}");
+    let results = every_result(&project, &run);
+    let said: Vec<&Value> = entries(&results)
+        .into_iter()
+        .filter(|entry| entry["event"] == "SetHoldsUnnamed")
+        .collect();
+    assert_eq!(said.len(), 1, "{results:?}");
+    let mut entry = said[0].clone();
+    let fields = entry.as_object_mut().expect("an entry is an object");
+    assert!(fields.remove("seq").is_some() && fields.remove("at").is_some());
+    let mut wanted = unnamed.clone();
+    wanted["event"] = json!("SetHoldsUnnamed");
+    wanted["shortened"] = json!([]);
+    assert_eq!(entry, wanted);
+
+    // The apply dropped the entries: the next preview has nothing to say.
+    let (after, server) = project.mcp(&["mcp"], async |client| {
+        crate::mcp::plan_preview(client, MACHINE).await
+    });
+    assert_eq!(value(&after)["set_holds_unnamed"], Value::Null, "{server}");
+}
+
 /// A machine with two sets: the run's own, which holds a directory
 /// lusid made under a plan that names it no more, and another
 /// description's, which holds that directory too. The preview tool's
@@ -569,6 +658,8 @@ fn the_events_tool_and_the_preview_tool_each_give_a_key_another_set_holds_with_t
         "waiting_cut": null,
         "left": [],
         "left_cut": null,
+        "named_to_forget": [],
+        "named_to_forget_cut": null,
         "held_by_others": [{ "key": made, "paths": ["made"], "sets": ["wormfarm-nas"] }],
         "held_by_others_cut": null,
         "removing": [],

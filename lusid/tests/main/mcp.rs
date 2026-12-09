@@ -1646,15 +1646,20 @@ fn a_preview_cut_to_its_bound_says_so_and_still_carries_the_digest_of_the_whole_
         json!({ "returned": entries.len(), "total": items })
     );
     let bytes = |entries: &[Value]| serde_json::to_string(entries).expect("encode").len();
+    // What the result says of the machine's set comes out of the list's
+    // room: here that the machine has no set yet.
+    let of_the_set = &value["set_holds_unnamed"];
+    assert_eq!(of_the_set["no_set"], true, "{run}");
+    let of_the_set = serde_json::to_string(of_the_set).expect("encode").len();
     assert!(
-        bytes(entries) <= MAX_LIST_BYTES,
+        bytes(entries) + of_the_set <= MAX_LIST_BYTES,
         "what is returned is within the bound"
     );
     // The entries are in the order of their keys, and the names are of one
     // length, so the entry left out first is no shorter than the last.
     let like_the_next = &entries[entries.len() - 1..];
     assert!(
-        bytes(entries) + 1 + bytes(like_the_next) - 2 > MAX_LIST_BYTES,
+        bytes(entries) + 1 + bytes(like_the_next) - 2 + of_the_set > MAX_LIST_BYTES,
         "one entry more would be over it"
     );
     // The digest and the counts are of all 400 atoms, and not of the
