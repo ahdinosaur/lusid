@@ -776,9 +776,9 @@ fn worker_in(dir: &Path, stdout: Stdio) -> Command {
 /// `sh` sets it and then becomes the worker, since a umask cannot be given
 /// to a process any other way without `unsafe`.
 fn worker_under(dir: &Path, stdout: Stdio, umask: Option<&str>) -> Command {
-    let worker = env!("CARGO_BIN_EXE_lusid-apply");
+    let worker = built_worker();
     let mut command = match umask {
-        None => Command::new(worker),
+        None => Command::new(&worker),
         Some(umask) => {
             let mut command = Command::new("/bin/sh");
             command
@@ -837,6 +837,32 @@ pub(crate) fn run_on_a_terminal(dir: &Path, plan: &str, args: &[&str]) -> (Optio
         output.status.code(),
         String::from_utf8_lossy(&output.stdout).into_owned(),
     )
+}
+
+/// Run the built worker over `plan` in `dir`, with `args` after the root
+/// and the plan, as the leader of a session of its own with no terminal,
+/// to its end.
+///
+/// The program `setsid` makes the session and then becomes the worker, so
+/// the worker leads its session and its process group and has no
+/// terminal, as one an SSH session's shell starts may. No test can make a
+/// process lead a session with no terminal without `setsid` or `unsafe`.
+pub(crate) fn run_leading_a_session(dir: &Path, plan: &str, args: &[&str]) -> Run {
+    let root = dir.join("project");
+    fs::create_dir_all(&root).expect("create the scratch project");
+    let plan_path = root.join("plan.lusid");
+    fs::write(&plan_path, plan).expect("write the plan file");
+    let worker = worker_command(dir, &root, &plan_path, args, Stdio::piped());
+    let worker = worker.as_std();
+    let mut command = Command::new("setsid");
+    // The exit code is the worker's, where `setsid` had to start it as a
+    // child of its own.
+    command
+        .arg("--wait")
+        .arg(worker.get_program())
+        .args(worker.get_args());
+    in_scratch(&mut command, dir, Stdio::piped());
+    read_run(wait_on(command, &[]))
 }
 
 /// `word` as one word of a shell's command line, whatever it holds.

@@ -590,11 +590,22 @@ mod tests {
         assert_eq!(all, vec![chunk("0123456789"), chunk("supersonic")]);
     }
 
-    /// The cut by length falls between the two bytes of `é`.
+    /// The cut by length falls inside a character of two, three or four
+    /// bytes, after each of its bytes but the last.
     #[tokio::test]
     async fn a_character_that_lies_across_a_cut_by_length_is_written_whole() {
-        let all = written("aaaaaaaaaaaaaaaéb".as_bytes(), &Redactor::empty(), SMALL).await;
-        assert_eq!(all, vec![chunk("aaaaaaaaaaaaaaa"), chunk("éb")]);
+        for character in ["é", "✓", "🦀"] {
+            for inside in 1..character.len() {
+                let before = "a".repeat(SMALL.chunk - inside);
+                let input = format!("{before}{character}b");
+                let all = written(input.as_bytes(), &Redactor::empty(), SMALL).await;
+                assert_eq!(
+                    all,
+                    vec![chunk(&before), chunk(&format!("{character}b"))],
+                    "{character} cut after {inside} of its bytes"
+                );
+            }
+        }
     }
 
     /// The first line of the secret ends a chunk, and is held back until

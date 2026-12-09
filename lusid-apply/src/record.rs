@@ -991,6 +991,90 @@ mod tests {
         assert!(!in_flight(&dir, &none));
     }
 
+    /// Set the mode of `path` to `bits`.
+    fn mode(path: &Path, bits: u32) {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(bits)).unwrap();
+    }
+
+    /// For a test of a read or a write that a mode refuses, which it does
+    /// to any user but root.
+    fn not_root() {
+        assert!(
+            !nix::unistd::geteuid().is_root(),
+            "a mode refuses nothing to root, so this test runs as another user"
+        );
+    }
+
+    /// An apply begins only where it can read that no apply is in flight:
+    /// the record of an earlier apply that cannot be read refuses it, by
+    /// that record's path, and is never taken for a run that is over. Mode
+    /// 000 stands in for a read that fails on a real machine, by an I/O
+    /// error or a process with no file descriptor left.
+    #[tokio::test]
+    async fn an_apply_is_refused_where_the_record_of_an_earlier_apply_cannot_be_read_and_names_it()
+    {
+        not_root();
+        let scratch = TempDir::new().unwrap();
+        let dir = scratch.path().join("runs");
+        let now = at("2026-12-06T02:36:43Z");
+        // Over: its record is let go as it is begun.
+        let (first, _) = begin(&dir, RunKind::Apply, now, 10).await.unwrap();
+        let first_record = record_path(&dir, &first);
+
+        // The mode is given back before any assertion, so that the
+        // scratch directory can be removed whatever this test finds.
+        mode(&first_record, 0o000);
+        let begun = begin(&dir, RunKind::Apply, now, 10).await;
+        mode(&first_record, 0o600);
+        let refusal = begun.map(drop).unwrap_err();
+
+        assert!(
+            matches!(
+                &refusal,
+                RecordError::InFlightUnread { path, source }
+                    if path == &first_record && source.kind() == io::ErrorKind::PermissionDenied
+            ),
+            "{refusal:?}"
+        );
+        assert_eq!(files_in(&dir), [format!("{first}.jsonl")]);
+    }
+
+    /// A record that cannot be created is the run's failure, at once: only
+    /// a name taken since the listing is passed over for a later one. A
+    /// directory that takes no new file once a run has begun in it, and so
+    /// holds the begin lock, stands in for a full filesystem or a quota
+    /// that is reached.
+    #[tokio::test]
+    async fn a_run_whose_record_cannot_be_created_is_refused_with_the_cause_and_tries_no_later_name()
+     {
+        not_root();
+        let scratch = TempDir::new().unwrap();
+        let dir = scratch.path().join("runs");
+        // A few milliseconds before the last a name can hold, so that a
+        // begin that passed over every name it cannot create runs out of
+        // names at once and is refused as `NoName`, and never hangs.
+        let now = at("9999-12-30T22:00:00.990Z");
+        let (first, _) = begin(&dir, RunKind::Parse, now, 10).await.unwrap();
+
+        // The mode is given back before any assertion, so that the
+        // scratch directory can be removed whatever this test finds.
+        mode(&dir, 0o500);
+        let begun = begin(&dir, RunKind::Apply, now, 10).await;
+        mode(&dir, 0o700);
+        let refusal = begun.map(drop).unwrap_err();
+
+        assert!(
+            matches!(
+                &refusal,
+                RecordError::Create { path, source }
+                    if path == &dir.join("99991230-220000-991-apply.jsonl")
+                        && source.kind() == io::ErrorKind::PermissionDenied
+            ),
+            "{refusal:?}"
+        );
+        assert_eq!(files_in(&dir), [format!("{first}.jsonl")]);
+    }
+
     #[tokio::test]
     async fn a_run_that_cannot_drop_an_older_record_is_refused_and_leaves_no_record_of_its_own() {
         let scratch = TempDir::new().unwrap();

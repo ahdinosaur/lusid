@@ -1170,6 +1170,85 @@ mod tests {
         assert!(out.is_empty());
     }
 
+    /// Set the mode of `path` to `bits`.
+    fn mode(path: &Path, bits: u32) {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(bits)).unwrap();
+    }
+
+    /// A listing, a show and a cancel of the run `run` in `dir`, and what
+    /// the show wrote.
+    async fn reads_of(dir: &Path, run: &str) -> ([Result<(), ReadError>; 3], Vec<u8>) {
+        let mut out = Vec::new();
+        let shown = show(
+            dir,
+            &name(run),
+            0,
+            None,
+            false,
+            |_| {},
+            Gone::never(),
+            &mut out,
+        )
+        .await;
+        let reads = [
+            list(dir).await.map(drop),
+            shown,
+            cancel(dir, &name(run)).await,
+        ];
+        (reads, out)
+    }
+
+    /// A records' directory or a record this user cannot read is never
+    /// read as no run or no record: a listing, a show and a cancel each
+    /// refuse it with the cause. Mode 000 stands in for what refuses such
+    /// a read on a real machine, an I/O error or a process with no file
+    /// descriptor left.
+    #[tokio::test]
+    async fn a_records_directory_or_a_record_that_cannot_be_read_is_refused_with_the_cause_and_never_read_as_none()
+     {
+        assert!(
+            !nix::unistd::geteuid().is_root(),
+            "mode 000 refuses no read to root, so this test runs as another user"
+        );
+        let dir = kept(
+            RUN,
+            &format!("{}{}", version_line(STREAM_VERSION), started_line(RUN)),
+        );
+        let record = dir.path().join(format!("{RUN}.jsonl"));
+
+        // Each mode is given back before any assertion, so that the
+        // scratch directory can be removed whatever this test finds.
+        mode(&record, 0o000);
+        let (reads, out) = reads_of(dir.path(), RUN).await;
+        mode(&record, 0o600);
+        assert!(out.is_empty(), "a record was shown");
+        for read in reads {
+            assert!(
+                matches!(
+                    &read,
+                    Err(ReadError::Read { path, source })
+                        if path == &record && source.kind() == io::ErrorKind::PermissionDenied
+                ),
+                "{read:?}"
+            );
+        }
+
+        mode(dir.path(), 0o000);
+        let (reads, out) = reads_of(dir.path(), RUN).await;
+        mode(dir.path(), 0o700);
+        assert!(out.is_empty(), "a record was shown");
+        for read in reads {
+            assert!(
+                matches!(
+                    &read,
+                    Err(ReadError::Records(RecordError::ReadDir { dir: named, source }))
+                        if named == dir.path() && source.kind() == io::ErrorKind::PermissionDenied
+                ),
+                "{read:?}"
+            );
+        }
+    }
+
     /// The line of `ResourcesStart` that carries the number `seq`.
     fn middle_line(seq: u64) -> String {
         format!(

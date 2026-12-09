@@ -36,8 +36,9 @@ use lusid_apply_stdio::{AppView, Sequenced};
 use crate::approved::{FIRES, ProgramThenCommand};
 use crate::harness::{
     Gate, Machine, Reading, Run, Say, Scratch, ScratchVarLib, Who, Worker, answer_line,
-    grants_root, guessed_yes, read_with, records, records_dir, run_on_a_terminal, start_read,
-    start_worker, start_worker_under, wait_for, wait_until_over, within_budget,
+    grants_root, guessed_yes, read_with, records, records_dir, run_leading_a_session,
+    run_on_a_terminal, start_read, start_worker, start_worker_under, wait_for, wait_until_over,
+    within_budget,
 };
 use crate::staged::{holds, one_directory_plan};
 
@@ -469,6 +470,20 @@ fn a_worker_told_to_carry_on_that_leads_a_process_group_and_has_a_terminal_is_re
         "no record is begun"
     );
     assert!(scratch.target_holds().is_empty(), "nothing is made");
+}
+
+/// The system refuses a new session to a worker that leads its process
+/// group, as one an SSH session's shell starts may. With no terminal it
+/// has none to leave, so it runs to its end.
+#[test]
+fn a_worker_told_to_carry_on_that_leads_a_session_with_no_terminal_runs_to_its_end() {
+    let scratch = Scratch::new();
+    let plan = one_directory_plan(&scratch.target());
+
+    let run = run_leading_a_session(scratch.dir.path(), &plan, &["--yes", "--carry-on"]);
+
+    assert_eq!(run.code, Some(0), "{run}");
+    assert_eq!(scratch.target_holds(), ["made"]);
 }
 
 #[test]
