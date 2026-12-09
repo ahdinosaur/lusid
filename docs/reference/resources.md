@@ -364,7 +364,9 @@ Create / source / link / remove a directory.
 
 `sudo: true` runs the create/copy/symlink/remove and any follow-up chmod/chown
 under `sudo -A` so an apply on this machine (which runs as the calling user)
-can land target paths under `/etc/`, `/var/`, etc. Requires passwordless sudo.
+can land target paths under `/etc/`, `/var/`, etc. Where `sudo` wants a
+password, the run asks for it once, as it starts: see
+[A step that needs root](./cli.md#a-step-that-needs-root).
 The state probes run under `sudo -A` too, so a path under a parent you cannot
 read (e.g. `/root/`) is still observed.
 

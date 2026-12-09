@@ -981,23 +981,25 @@ fn a_yes_that_holds_a_token_it_guessed_fed_before_the_ask_or_once_it_stands_and_
     fixture.needed_approval_with_nothing_of_the_epoch_applied(&run);
 }
 
-/// `--answers` says who answers a run's asks, so the worker refuses it
-/// before it writes a line beside each flag of a run that asks nothing.
+/// `--answers` says who answers a run's asks. A run that only parses asks
+/// nothing, so the worker refuses the flag beside it before it writes a
+/// line. A preview and an apply under `--yes` may each ask one thing, the
+/// password `sudo` wants, so the flag is taken beside both.
 #[test]
-fn answers_is_refused_beside_each_flag_of_a_run_that_asks_nothing() {
+fn answers_is_refused_beside_parse_only_which_asks_nothing_and_taken_beside_preview_and_beside_yes()
+{
     let scratch = Scratch::new();
     let plan = chain_plan(&scratch.target());
 
-    for args in [
-        &["--answers", "--yes"][..],
-        &["--answers", "--preview"],
-        &["--answers", "--parse-only"],
-    ] {
-        let (code, stdout) = run_refused(scratch.dir.path(), &plan, args);
-        assert_eq!(code, Some(2), "{args:?}");
-        assert_eq!(stdout, "", "{args:?}");
-    }
+    let (code, stdout) = run_refused(scratch.dir.path(), &plan, &["--answers", "--parse-only"]);
+    assert_eq!(code, Some(2));
+    assert_eq!(stdout, "");
     assert_eq!(scratch.target_holds(), [] as [&str; 0]);
+
+    for args in [&["--answers", "--preview"][..], &["--answers", "--yes"]] {
+        let run = scratch.run(&plan, args);
+        assert_eq!(run.code, Some(0), "{args:?}: {run}");
+    }
 }
 
 /// `--change-set-name` says what a change set is called, and names no

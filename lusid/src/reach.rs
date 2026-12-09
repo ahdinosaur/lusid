@@ -150,8 +150,16 @@ pub(crate) enum Approval {
     /// starts such an apply, which the terminal UI alone can.
     Asked { selection: Vec<SelectionName> },
 
-    /// The worker answers each ask itself, unseen: `--yes`.
-    Yes { selection: Vec<SelectionName> },
+    /// The worker answers each ask about a change itself, unseen: `--yes`.
+    ///
+    /// A yes is no password. Where `sudo` asks such a run for one, the
+    /// worker asks, and `answers` is whether whoever reads its stream can
+    /// show that ask and answer it: the worker is started as `--answers`
+    /// then, beside `--yes`, and reads the password's line from its stdin.
+    Yes {
+        selection: Vec<SelectionName>,
+        answers: bool,
+    },
 
     /// The change set a preview gave, which was approved whole. The worker
     /// applies each epoch it finds as the change set holds it, and stops
@@ -190,9 +198,16 @@ pub(crate) enum Mode {
     Parse,
 
     /// Probe every atom and change nothing: the worker's preview, whose
-    /// stream holds the change set. It asks nothing. `selection` is as an
-    /// [`Approval`] has it.
-    Preview { selection: Vec<SelectionName> },
+    /// stream holds the change set. It asks about no change. `selection`
+    /// is as an [`Approval`] has it.
+    ///
+    /// Where `sudo` asks a preview with a probe under it for a password,
+    /// the worker asks, and `answers` is whether whoever reads its stream
+    /// can show that ask and answer it, as [`Approval::Yes`] has it.
+    Preview {
+        selection: Vec<SelectionName>,
+        answers: bool,
+    },
 
     /// Read the records the machine keeps of its runs, and run no plan:
     /// the worker's reading mode, which the [`Read`] says what to read in.
@@ -215,9 +230,9 @@ impl Mode {
     fn selection(&self) -> &[SelectionName] {
         match self {
             Mode::Apply {
-                approval: Approval::Asked { selection } | Approval::Yes { selection },
+                approval: Approval::Asked { selection } | Approval::Yes { selection, .. },
             }
-            | Mode::Preview { selection } => selection,
+            | Mode::Preview { selection, .. } => selection,
             Mode::Apply {
                 approval: Approval::ChangeSet { .. },
             }
@@ -508,8 +523,13 @@ impl Job<'_> {
                 approval: Approval::Asked { .. },
             } => args.push("--answers".to_owned()),
             Mode::Apply {
-                approval: Approval::Yes { .. },
-            } => args.push("--yes".to_owned()),
+                approval: Approval::Yes { answers, .. },
+            } => {
+                args.push("--yes".to_owned());
+                if *answers {
+                    args.push("--answers".to_owned());
+                }
+            }
             Mode::Apply {
                 approval: Approval::ChangeSet { answers, name, .. },
             } => {
@@ -523,7 +543,12 @@ impl Job<'_> {
                 }
             }
             Mode::Parse => args.push("--parse-only".to_owned()),
-            Mode::Preview { .. } => args.push("--preview".to_owned()),
+            Mode::Preview { answers, .. } => {
+                args.push("--preview".to_owned());
+                if *answers {
+                    args.push("--answers".to_owned());
+                }
+            }
             Mode::Runs(_) => unreachable!("a read of the records returned above"),
         }
         // Each name is one word, passed on as it was given.

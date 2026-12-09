@@ -648,7 +648,11 @@ impl<V: DevVms> Server<V> {
         let identity_path = self.identity_path.clone();
         let mode = match extent {
             Extent::Parse => Mode::Parse,
-            Extent::Preview { selection } => Mode::Preview { selection },
+            // The reader of a tool's run answers no ask.
+            Extent::Preview { selection } => Mode::Preview {
+                selection,
+                answers: false,
+            },
         };
         let result = match way_in_to(&config, &machine_id, dev) {
             Ok(way) => {

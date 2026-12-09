@@ -411,6 +411,8 @@ pub(crate) struct Run {
     redactor: Redactor,
     /// Whether the machine is booted, as the worker was told.
     machine: Machine,
+    /// Whether the run may start `sudo`: [`Run::has_privileged_step`].
+    privileged: bool,
     stage: Stage,
 }
 
@@ -533,8 +535,11 @@ impl Run {
             operation_epochs_sent: 0,
             redactor,
             machine,
+            privileged: false,
             stage: Stage::Ended,
         };
+        // Read before the first epoch's atoms are taken.
+        run.privileged = run.may_start_sudo();
         if machine == Machine::Offline {
             let refused = run.refused_offline();
             if !refused.is_empty() {
@@ -551,6 +556,49 @@ impl Run {
         run.begin_epoch(0, &mut effects);
         run.debug_assert_end_is_said(false, &effects);
         (run, effects)
+    }
+
+    /// Whether the run has a privileged step: something it covers may
+    /// start `sudo`. The driver authenticates such a run to `sudo` before
+    /// it does the run's first effect, so before any probe and any ask
+    /// about a change, and asks nothing of `sudo` for any other run.
+    ///
+    /// It is read from the plan alone, and never from the machine: a
+    /// preview has one where an atom it covers is probed under `sudo`, and
+    /// an apply where an atom it covers is probed or changed under `sudo`,
+    /// or an `on_change` operation that such an atom can fire runs under
+    /// it ([`Resource::under_sudo`], [`Operation::under_sudo`]). So an
+    /// apply that finds nothing to change has one all the same. A run on
+    /// a machine that is not booted has none: nothing there is wrapped in
+    /// `sudo`.
+    pub(crate) fn has_privileged_step(&self) -> bool {
+        self.privileged
+    }
+
+    /// [`Run::has_privileged_step`], worked out from the epochs before
+    /// the first has begun.
+    fn may_start_sudo(&self) -> bool {
+        if self.machine == Machine::Offline {
+            return false;
+        }
+        let changes = !matches!(self.writes, Writes::Off);
+        let by_an_atom = self.epochs.iter().flatten().any(|(_, resource)| {
+            let under_sudo = resource.under_sudo();
+            under_sudo.probe || (changes && under_sudo.change)
+        });
+        let by_a_handler = changes
+            && self.latest_epoch_by_branch.keys().any(|branch| {
+                let handlers = &self.handler_branch_at(*branch).handlers;
+                handlers.iter().any(Operation::under_sudo)
+            });
+        by_an_atom || by_a_handler
+    }
+
+    /// Hold `redactor` in the place of the run's: the driver's, once it
+    /// has come to hold a secret the run was given after its start, as the
+    /// password `sudo` asked for.
+    pub(crate) fn redact_with(&mut self, redactor: Redactor) {
+        self.redactor = redactor;
     }
 
     /// Take one input, and return the effects it leads to, in order.
@@ -1954,6 +2002,10 @@ mod tests {
                     "-> end: needs approval of epoch {resource_epoch}, with {} differences",
                     differences.len()
                 ),
+                Effect::End(Ending::NeedsApproval {
+                    ask: EpochAsk::Sudo,
+                    ..
+                }) => unreachable!("the core asks for no password: the driver does, before it"),
             })
             .flat_map(|told| told.lines().map(str::to_owned).collect::<Vec<_>>())
             .collect()
@@ -4969,6 +5021,91 @@ mod tests {
             item("conf", vec![restarts_nginx(), handler_op()], &["/a"]),
             unit,
         ]))
+    }
+
+    /// Whether a run on `machine` of a plan of the one atom `wanted` has
+    /// a privileged step.
+    fn privileged_with(machine: Machine, wanted: Resource, writes: Writes) -> bool {
+        let PlanTree::Branch { meta, .. } = item("only", vec![], &[]) else {
+            unreachable!("an item is a branch");
+        };
+        let only = PlanTree::Branch {
+            meta,
+            children: vec![PlanTree::Leaf {
+                meta: PlanMeta::default(),
+                node: wanted.clone(),
+            }],
+        };
+        let (run, _): (Run, Vec<Effect<Failure>>) = Run::start(
+            atoms(plain_branch(vec![only])),
+            vec![vec![(2, wanted)]],
+            requires(&[]),
+            None,
+            writes,
+            Redactor::empty(),
+            machine,
+        );
+        run.has_privileged_step()
+    }
+
+    /// A file under `sudo: true`, which is probed and changed under `sudo`.
+    fn file_under_sudo() -> Resource {
+        Resource::File(FileResource::Present {
+            mode: None,
+            owner: Default::default(),
+            path: FilePath::new("/etc/a"),
+            sudo: true,
+        })
+    }
+
+    /// The driver authenticates a run to `sudo` before its first effect
+    /// where this says so, and starts no `sudo` for it where it does not.
+    #[test]
+    fn a_run_has_a_privileged_step_where_what_it_covers_is_probed_or_changed_under_sudo_and_a_preview_only_where_it_is_probed_under_it()
+     {
+        let system_unit = || unit("nginx.service", false);
+        let own_unit = || unit("syncthing.service", true);
+
+        // An item under `sudo: true`: its probe runs under `sudo`.
+        assert!(privileged_with(
+            Machine::Live,
+            file_under_sudo(),
+            Writes::Asked
+        ));
+        assert!(privileged_with(
+            Machine::Live,
+            file_under_sudo(),
+            Writes::Off
+        ));
+        // A type that is changed under `sudo` and probed without it.
+        assert!(privileged_with(Machine::Live, system_unit(), Writes::Asked));
+        assert!(!privileged_with(Machine::Live, system_unit(), Writes::Off));
+        // Neither.
+        assert!(!privileged_with(Machine::Live, file("/a"), Writes::Asked));
+        assert!(!privileged_with(Machine::Live, own_unit(), Writes::Asked));
+        // Nothing is wrapped in `sudo` on a machine that is not booted.
+        assert!(!privileged_with(
+            Machine::Offline,
+            file_under_sudo(),
+            Writes::Asked
+        ));
+        assert!(!privileged_with(
+            Machine::Offline,
+            system_unit(),
+            Writes::Off
+        ));
+    }
+
+    /// The plan of [`with_a_unit`] holds a file with no `sudo: true` whose
+    /// `on_change` restarts a unit of the system's, under `sudo`.
+    #[test]
+    fn an_apply_has_a_privileged_step_where_an_on_change_operation_it_can_fire_runs_under_sudo_and_a_preview_of_it_has_none()
+     {
+        let own_unit = || unit("syncthing.service", true);
+        let (apply, _) = with_a_unit(Machine::Live, own_unit(), Writes::Asked);
+        assert!(apply.has_privileged_step());
+        let (preview, _) = with_a_unit(Machine::Live, own_unit(), Writes::Off);
+        assert!(!preview.has_privileged_step());
     }
 
     const NOT_STARTED: &str = "ResourceLeftOffline systemd:nginx.service: \

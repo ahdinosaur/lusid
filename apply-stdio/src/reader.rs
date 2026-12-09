@@ -390,6 +390,64 @@ mod tests {
         );
     }
 
+    /// Version 39 holds no password's ask, and its worker reads a
+    /// password's line as a no. So a front end is told by the version,
+    /// at the stream's first line, whether its run can ask for a password
+    /// and read one, before it shows an ask or writes a line.
+    #[test]
+    fn a_stream_of_the_version_before_the_password_s_ask_is_refused_by_its_version_and_this_one_reads_the_ask_and_an_ending_at_it()
+     {
+        const BEFORE: u32 = 39;
+        const { assert!(STREAM_VERSION > BEFORE) };
+
+        let error = StreamReader::new()
+            .read(version_line(BEFORE).as_bytes())
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                StreamError::UnknownVersion { read, known }
+                    if read == BEFORE && known == STREAM_VERSION
+            ),
+            "{error:?}"
+        );
+
+        let mut reader = StreamReader::new();
+        reader
+            .read(version_line(STREAM_VERSION).as_bytes())
+            .unwrap();
+        let asks = reader
+            .read(
+                br#"{"seq":1,"at":"2026-12-06T02:36:43Z","event":{"SudoAsks":{"token":"a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5","prompt":"[sudo] password for me:"}}}"#,
+            )
+            .unwrap()
+            .expect("an event");
+        assert!(matches!(
+            asks.event,
+            AppUpdate::SudoAsks { prompt, .. } if prompt == "[sudo] password for me:"
+        ));
+        reader
+            .read(
+                br#"{"seq":2,"at":"2026-12-06T02:36:43Z","event":{"RunEnded":{"NeedsApproval":{"resource_epoch":0,"ask":"Sudo","differences":[]}}}}"#,
+            )
+            .unwrap()
+            .expect("an event");
+        assert_eq!(
+            reader.ending(),
+            Some(&RunEnding::NeedsApproval {
+                resource_epoch: 0,
+                ask: crate::EpochAsk::Sudo,
+                differences: Vec::new(),
+            })
+        );
+        assert!(
+            serde_json::from_str::<RunEnding>(
+                r#"{"Aborted":{"resource_epoch":0,"at":"SudoAsk","by":"No"}}"#
+            )
+            .is_ok()
+        );
+    }
+
     /// Version 27 holds nothing of what a run leaves on a machine that is
     /// not booted: the two events, the `left_offline` of a change set's
     /// answer and of its handler, and a unit's state with no `active`. A

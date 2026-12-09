@@ -1021,12 +1021,11 @@ pub async fn run(cli: Cli, config: Config) -> Result<(), AppError> {
             output,
         } => {
             let reached = Reached::read(&config, &machine, root)?;
-            let mode = Mode::Preview {
-                selection: select.select,
-            };
+            let renderer = pick(output);
+            let mode = preview_of(select.select, renderer.answers());
             let id = machine.machine_id;
             reached
-                .run(config, id, secrets_dir, identity_path, mode, pick(output))
+                .run(config, id, secrets_dir, identity_path, mode, renderer)
                 .await
         }
         Cmd::Apply {
@@ -1225,12 +1224,23 @@ fn approval(
                 name: file.to_string_lossy().into_owned(),
             }
         }
-        (None, true) => Approval::Yes { selection },
+        (None, true) => Approval::Yes {
+            selection,
+            answers: use_tui,
+        },
         (None, false) if !use_tui => return Err(AppError::NoApproval),
         (None, false) if step => Approval::Asked { selection },
         (None, false) => return Ok(ApplyFlow::PreviewFirst { selection }),
     };
     Ok(ApplyFlow::Start(approval))
+}
+
+/// The mode of a `preview` of the part of the plan `selection` names.
+/// `answers` is whether the renderer that shows the run answers
+/// ([`Renderer::answers`]): a preview asks about no change, and may ask for
+/// the password `sudo` wants, which only such a renderer can give.
+fn preview_of(selection: Vec<SelectionName>, answers: bool) -> Mode {
+    Mode::Preview { selection, answers }
 }
 
 /// `check`: read the plan of the machine `machine_id` names, or of every
@@ -3952,6 +3962,7 @@ mod tests {
             mode: Mode::Apply {
                 approval: Approval::Yes {
                     selection: Vec::new(),
+                    answers: false,
                 },
             },
         }
@@ -4038,6 +4049,7 @@ mod tests {
             Some("parse") => Mode::Parse,
             Some("preview") => Mode::Preview {
                 selection: Vec::new(),
+                answers: false,
             },
             _ => job().mode,
         };
@@ -5397,6 +5409,7 @@ setup: (params, system) =>
         let job = Job {
             mode: Mode::Preview {
                 selection: Vec::new(),
+                answers: false,
             },
             ..job()
         };
@@ -5622,6 +5635,43 @@ setup: (params, system) =>
         assert_eq!(lusid_apply::reads(checked).await.as_ref(), Ok(&reads));
     }
 
+    /// A preview and an apply under `--yes` ask about no change, and may
+    /// each ask for the password `sudo` wants. So their worker is told
+    /// that whoever started it answers wherever the renderer does, which
+    /// the terminal UI alone does, and is not told so by any other.
+    #[test]
+    fn a_preview_s_worker_and_an_apply_s_under_yes_are_started_with_answers_where_the_renderer_answers_and_without_it_where_it_does_not()
+     {
+        let line = |mode: Mode| {
+            let job = Job { mode, ..job() };
+            let command = job
+                .command("lusid-apply", "/project", Vec::new(), None, None)
+                .unwrap();
+            command.shell_line()
+        };
+        let renderers = [
+            (Renderer::pick(false, false, true), true),
+            (Renderer::pick(false, false, false), false),
+            (Renderer::pick(false, true, true), false),
+            (Renderer::pick(true, false, true), false),
+        ];
+        for (renderer, answers) in renderers {
+            assert_eq!(renderer.answers(), answers);
+
+            let preview = line(preview_of(Vec::new(), renderer.answers()));
+            let apply = match approval(None, true, false, renderer.answers(), Vec::new()) {
+                Ok(ApplyFlow::Start(approval)) => line(Mode::Apply { approval }),
+                _ => panic!("`--yes` starts an apply"),
+            };
+            let (preview_ends, apply_ends) = match answers {
+                true => (" --preview --answers", " --yes --answers"),
+                false => (" --set web --preview", " --set web --yes"),
+            };
+            assert!(preview.ends_with(preview_ends), "{preview}");
+            assert!(apply.ends_with(apply_ends), "{apply}");
+        }
+    }
+
     #[test]
     fn a_job_s_mode_is_the_worker_s_flag_and_the_run_s_verb() {
         // The mode, then the worker's arguments after its log level, then
@@ -5637,7 +5687,10 @@ setup: (params, system) =>
                 "apply web",
             ),
             (
-                apply(Approval::Yes { selection: whole() }),
+                apply(Approval::Yes {
+                    selection: whole(),
+                    answers: false,
+                }),
                 " --yes",
                 "apply web",
             ),
@@ -5645,6 +5698,7 @@ setup: (params, system) =>
             (
                 Mode::Preview {
                     selection: Vec::new(),
+                    answers: false,
                 },
                 " --preview",
                 "preview web",
@@ -5712,9 +5766,11 @@ setup: (params, system) =>
             }),
             approve(Approval::Yes {
                 selection: Vec::new(),
+                answers: false,
             }),
             Mode::Preview {
                 selection: Vec::new(),
+                answers: false,
             },
             Mode::Parse,
         ];
@@ -6331,6 +6387,7 @@ setup: (params, system) =>
             Mode::Parse,
             Mode::Preview {
                 selection: Vec::new(),
+                answers: false,
             },
         ];
         modes.extend(reads().into_iter().map(|(read, _)| Mode::Runs(read)));
@@ -6564,11 +6621,18 @@ setup: (params, system) =>
                 Mode::Apply {
                     approval: Approval::Yes {
                         selection: selection.clone(),
+                        answers: false,
                     },
                 },
                 " --yes",
             ),
-            (Mode::Preview { selection }, " --preview"),
+            (
+                Mode::Preview {
+                    selection,
+                    answers: false,
+                },
+                " --preview",
+            ),
         ];
         for (mode, flag) in cases {
             let job = Job { mode, ..job() };
@@ -7626,7 +7690,7 @@ setup: (params, system) =>
         let previewed = settle(false, false).expect("the preview's answer approves");
 
         assert!(
-            matches!(yes, ApplyFlow::Start(Approval::Yes { selection: held }) if held == selection)
+            matches!(yes, ApplyFlow::Start(Approval::Yes { selection: held, .. }) if held == selection)
         );
         assert!(
             matches!(asked, ApplyFlow::Start(Approval::Asked { selection: held }) if held == selection)

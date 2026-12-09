@@ -77,6 +77,20 @@ pub enum FlatpakOperation {
     RemoveRemote { name: String, user: bool },
 }
 
+impl FlatpakOperation {
+    /// Whether the operation runs `flatpak` under `sudo`: the system
+    /// installation, and never the user's own.
+    pub fn under_sudo(&self) -> bool {
+        match self {
+            FlatpakOperation::Install { user, .. }
+            | FlatpakOperation::Uninstall { user, .. }
+            | FlatpakOperation::AddRemote { user, .. }
+            | FlatpakOperation::ModifyRemote { user, .. }
+            | FlatpakOperation::RemoveRemote { user, .. } => !*user,
+        }
+    }
+}
+
 impl Display for FlatpakOperation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // Render the actual scope flag the command runs with so the user-

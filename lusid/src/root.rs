@@ -1331,6 +1331,7 @@ os = { type = "linux", linux = "debian", debian = 13 }
      {
         let approval = Approval::Yes {
             selection: Vec::new(),
+            answers: false,
         };
         let steps = steps_of(Mode::Apply { approval }).await;
 
@@ -1362,6 +1363,7 @@ os = { type = "linux", linux = "debian", debian = 13 }
     async fn a_preview_into_a_root_is_told_it_is_offline_too() {
         let steps = steps_of(Mode::Preview {
             selection: Vec::new(),
+            answers: false,
         })
         .await;
 

@@ -79,6 +79,30 @@ pub(crate) enum Say {
 
     /// This line as it stands, whatever the ask's token is.
     Line(String),
+
+    /// This text, with each [`TOKEN`] in it replaced by the token of the
+    /// ask it is said at: one line or several, as a front end that read
+    /// the ask could write them.
+    Holding(String),
+}
+
+/// What [`Say::Holding`] replaces with the token of the ask it is said
+/// at.
+pub(crate) const TOKEN: &str = "<token>";
+
+/// The line that gives `password` to the ask whose token is `token`, as a
+/// front end writes one.
+pub(crate) fn password_line(token: &str, password: &str) -> String {
+    format!(
+        "{}\n",
+        json!({ "token": token, "action": "password", "password": password })
+    )
+}
+
+/// What a front end says to give `password` to the password's ask it is
+/// said at.
+pub(crate) fn password(password: &str) -> Say {
+    Say::Holding(password_line(TOKEN, password))
 }
 
 /// One answer as a front end writes it: the line that holds `token`, as
@@ -1103,7 +1127,7 @@ pub(crate) fn start_read(dir: &Path, args: &[&str]) -> Worker {
 
 /// Start `command` and wait on it to its end, answering it as a front end
 /// that started it would: it reads each ask the worker writes, an
-/// `EpochReady`, and then writes the next of `answers` to the worker's
+/// `EpochReady` or a `SudoAsks`, and then writes the next of `answers` to the worker's
 /// stdin, with that ask's token where the answer is one that holds it.
 /// The stdin is closed once the last is written. With no answer it is
 /// closed at once.
@@ -1145,7 +1169,10 @@ fn wait_on(mut command: Command, answers: &[Say]) -> Output {
                     written.extend_from_slice(&line);
                     let ask = serde_json::from_slice::<Value>(&line)
                         .ok()
-                        .and_then(|line| line["event"].get("EpochReady").cloned());
+                        .and_then(|line| {
+                            let event = &line["event"];
+                            event.get("EpochReady").or(event.get("SudoAsks")).cloned()
+                        });
                     let Some(ask) = ask else {
                         continue;
                     };
@@ -1157,6 +1184,9 @@ fn wait_on(mut command: Command, answers: &[Say]) -> Output {
                             Say::No => answer_line(asked, "abort"),
                             Say::YesToAsk(nth) => answer_line(&tokens[*nth], "apply"),
                             Say::Line(line) => line.clone(),
+                            Say::Holding(text) => {
+                                text.replace(TOKEN, asked.as_str().expect("a token is a string"))
+                            }
                         };
                         // A worker that reads no answer may have ended by
                         // now, and a write to a pipe nobody reads is no
@@ -1227,10 +1257,31 @@ pub(crate) fn run_worker_with_programs(
     args: &[&str],
     programs: &[(&str, &str)],
 ) -> Run {
+    run_worker_with_programs_answering(dir, plan, args, programs, &[])
+}
+
+/// As [`run_worker_with_programs`], answered with `answers`, one at each
+/// ask, as [`run_worker`] is. With none its stdin is closed at once.
+pub(crate) fn run_worker_with_programs_answering(
+    dir: &Path,
+    plan: &str,
+    args: &[&str],
+    programs: &[(&str, &str)],
+    answers: &[Say],
+) -> Run {
     let root = dir.join("project");
     fs::create_dir_all(&root).expect("create the scratch project");
     let plan_path = root.join("plan.lusid");
     fs::write(&plan_path, plan).expect("write the plan file");
+    let mut command = worker_command(dir, &root, &plan_path, args, Stdio::piped());
+    command.env("PATH", path_with_programs(dir, programs));
+    read_run(wait_on(command, answers))
+}
+
+/// Put each of `programs` in a directory of their own inside `dir`, and
+/// return the `PATH` of a worker that finds them first, ahead of this
+/// machine's own.
+pub(crate) fn path_with_programs(dir: &Path, programs: &[(&str, &str)]) -> std::ffi::OsString {
     let bin = dir.join("bin");
     fs::create_dir_all(&bin).expect("create the stubs' directory");
     for (name, script) in programs {
@@ -1252,9 +1303,32 @@ pub(crate) fn run_worker_with_programs(
         path.push(":");
         path.push(rest);
     }
-    let mut command = worker_command(dir, &root, &plan_path, args, Stdio::piped());
-    command.env("PATH", path);
-    read_run(wait_on(command, &[]))
+    path
+}
+
+/// Read the stream `worker` writes on its stdout as far as its first event
+/// named `event`: the rest of the stream, what was read, and that event.
+pub(crate) fn read_as_far_as(
+    worker: &Worker,
+    event: &'static str,
+) -> (std::io::BufReader<Reading>, String, Value) {
+    use std::io::BufRead as _;
+
+    let stream = std::io::BufReader::new(worker.stdout());
+    within_budget("the run to write the event", move || {
+        let mut stream = stream;
+        let mut read = String::new();
+        loop {
+            let mut line = String::new();
+            let got = stream.read_line(&mut line).expect("read the stream");
+            assert_ne!(got, 0, "the run ended before it wrote {event}: {read}");
+            read.push_str(&line);
+            let line: Value = serde_json::from_str(&line).expect("a line is one JSON value");
+            if let Some(found) = line["event"].get(event) {
+                return (stream, read, found.clone());
+            }
+        }
+    })
 }
 
 /// Run the built worker as [`run_worker`] does, on a machine with no CA

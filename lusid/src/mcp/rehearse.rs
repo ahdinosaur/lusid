@@ -570,7 +570,12 @@ impl<V: DevVms> Server<V> {
         machine_id: String,
         selection: Vec<SelectionName>,
     ) -> Result<RunStart, NotStarted> {
-        let approval = Approval::Yes { selection };
+        // Nobody is asked, the password's ask among it: the run is read
+        // by no front end that answers.
+        let approval = Approval::Yes {
+            selection,
+            answers: false,
+        };
         let mode = Mode::Apply { approval };
         let (pass, passed) = tokio::sync::mpsc::unbounded_channel();
         let run = run_in(

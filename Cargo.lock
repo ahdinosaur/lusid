@@ -2722,6 +2722,7 @@ dependencies = [
  "lusid-plan",
  "lusid-resource",
  "lusid-tree",
+ "secrecy",
  "serde",
  "serde_json",
  "sha2 0.11.0",

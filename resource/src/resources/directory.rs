@@ -290,6 +290,23 @@ pub enum DirectoryResource {
     },
 }
 
+impl DirectoryResource {
+    /// Whether the atom's probe and its change shell out under `sudo`: its
+    /// item's `sudo: true`.
+    pub fn sudo(&self) -> bool {
+        match self {
+            DirectoryResource::Sourced { sudo, .. }
+            | DirectoryResource::Linked { sudo, .. }
+            | DirectoryResource::Present { sudo, .. }
+            | DirectoryResource::Absent { sudo, .. }
+            | DirectoryResource::KeepOnly { sudo, .. }
+            | DirectoryResource::Mode { sudo, .. }
+            | DirectoryResource::User { sudo, .. }
+            | DirectoryResource::Group { sudo, .. } => *sudo,
+        }
+    }
+}
+
 impl Display for DirectoryResource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {

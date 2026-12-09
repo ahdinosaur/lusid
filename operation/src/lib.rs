@@ -120,6 +120,29 @@ impl Operation {
         }
     }
 
+    /// Whether this operation starts `sudo` on a live machine: a run that
+    /// may run it has a privileged step, and authenticates to `sudo` as it
+    /// starts. Read from the operation alone, and an exhaustive `match`, so
+    /// that a new family says which it is on purpose. An AUR install is
+    /// one: its helper calls `sudo` itself.
+    pub fn under_sudo(&self) -> bool {
+        match self {
+            Operation::Apt(_)
+            | Operation::AptRepo(_)
+            | Operation::Aur(_)
+            | Operation::Pacman(_)
+            | Operation::User(_)
+            | Operation::Group(_) => true,
+            Operation::Git(_) => false,
+            Operation::Command(operation) => operation.sudo,
+            Operation::Podman(operation) => operation.under_sudo(),
+            Operation::Flatpak(operation) => operation.under_sudo(),
+            Operation::File(operation) => operation.under_sudo(),
+            Operation::Directory(operation) => operation.under_sudo(),
+            Operation::Systemd(operation) => operation.under_sudo(),
+        }
+    }
+
     /// Partition `operations` by family, merge each family via its [`OperationType::merge`]
     /// impl, and re-wrap in family order (apt, pacman, file, command, git).
     ///
@@ -572,5 +595,53 @@ fn partition_by_type(operations: impl IntoIterator<Item = Operation>) -> Operati
         systemd,
         user,
         group,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn operation(written: serde_json::Value) -> Operation {
+        serde_json::from_value(written).expect("the test's operation reads")
+    }
+
+    /// A run that may run one of these authenticates to `sudo` as it
+    /// starts: each family's answer, and each side of a family that has
+    /// two.
+    #[test]
+    fn an_operation_says_whether_it_starts_sudo() {
+        let under_sudo = [
+            json!({ "Apt": "Update" }),
+            json!({ "Pacman": "Upgrade" }),
+            json!({ "Aur": { "Install": { "packages": ["paru-bin"] } } }),
+            json!({ "AptRepo": { "EnsureKeyringsDir": { "path": "/etc/apt/keyrings" } } }),
+            json!({ "User": { "Delete": { "name": "deploy", "remove_home": false } } }),
+            json!({ "Group": { "Delete": { "name": "deploy" } } }),
+            json!({ "Command": { "command": "true", "executor": "shell", "sudo": true } }),
+            json!({ "Podman": { "Start": { "name": "redis", "sudo": true } } }),
+            json!({ "Flatpak": { "RemoveRemote": { "name": "flathub", "user": false } } }),
+            json!({ "File": { "Remove": { "path": "/etc/motd", "sudo": true } } }),
+            json!({ "Directory": { "Remove": { "path": "/etc/app", "sudo": true } } }),
+            json!({ "Systemd": { "Restart": { "name": "nginx.service", "user": false } } }),
+        ];
+        for written in under_sudo {
+            assert!(operation(written.clone()).under_sudo(), "{written}");
+        }
+
+        let as_the_worker = [
+            json!({ "Git": { "Fetch": { "path": "/srv/app" } } }),
+            json!({ "Command": { "command": "true", "executor": "shell" } }),
+            json!({ "Podman": { "Start": { "name": "redis" } } }),
+            json!({ "Flatpak": { "RemoveRemote": { "name": "flathub", "user": true } } }),
+            json!({ "File": { "Remove": { "path": "/home/me/.profile" } } }),
+            json!({ "Directory": { "Remove": { "path": "/home/me/app" } } }),
+            json!({ "Systemd": { "Restart": { "name": "syncthing.service", "user": true } } }),
+        ];
+        for written in as_the_worker {
+            assert!(!operation(written.clone()).under_sudo(), "{written}");
+        }
     }
 }

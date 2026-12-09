@@ -71,6 +71,7 @@ use lusid_system::{GetOsError, Os, System};
 use lusid_tree::{FlatTree, FlatTreeNode, Tree};
 use rimu::{SourceId, Span};
 use rimu_interop::{ToRimuError, to_rimu};
+use secrecy::ExposeSecret;
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::signal::unix::{SignalKind, signal};
@@ -78,9 +79,12 @@ use tokio::sync::{Mutex, watch};
 use tracing::{debug, info, warn};
 
 pub use crate::answers::AnswersError;
-use crate::answers::{Answered, Answers, Asked, Listener, Monotonic, Road, ask_token};
+use crate::answers::{
+    Answered, Answers, Asked, Listener, Monotonic, Password, Road, Wants, ask_token,
+};
 use crate::approval::Approved;
 pub use crate::approval::OtherPlan;
+use crate::askpass::{Authenticating, Step};
 pub use crate::check::{CheckOptions, Reads, Sound, Unread, check, reads};
 pub use crate::gone::{Gone, reader_gone};
 use crate::message::message_for_stream;
@@ -536,6 +540,25 @@ pub enum ApplyError {
         by: AbortedBy,
     },
 
+    /// The run has a privileged step, and the `sudo` it authenticates
+    /// with could not be started or read: `sudo` is not on this machine as
+    /// the worker finds it, or the system gave it no process. Nothing was
+    /// probed and nothing changed.
+    #[error(
+        "the run has a step that needs root, and could not start sudo to authenticate, before anything was probed or changed: {0}"
+    )]
+    SudoNotStarted(#[source] lusid_cmd::CommandError),
+
+    /// The run has a privileged step, and `sudo` did not grant it root as
+    /// the run started: the password it was given is wrong, `sudo` asked
+    /// for more than the one password a run gives, or this user may not
+    /// run a command as root. `said` is what `sudo` wrote. Nothing was
+    /// probed and nothing changed.
+    #[error(
+        "the run has a step that needs root, and sudo did not grant it, before anything was probed or changed. sudo said:\n{said}"
+    )]
+    SudoNotGranted { said: String },
+
     /// The worker cannot take the signals that stop a run, so the run did
     /// not go on: a signal would end it with no final event. The system
     /// refused the worker a signal's handler, which nothing of the plan or
@@ -609,6 +632,13 @@ fn format_aborted(resource_epoch: usize, total: usize, at: AbortedAt, by: Aborte
     let one_based = resource_epoch + 1;
     let prior_summary = prior_epochs_summary(resource_epoch);
     let of_this_epoch = match at {
+        AbortedAt::SudoAsk => {
+            return format!(
+                "aborted at the ask for the sudo password, before anything was probed: {}. \
+                 Nothing was changed. Re-run to be asked again.",
+                by.words(),
+            );
+        }
         AbortedAt::Probes | AbortedAt::Ask => "No operation of that epoch was run",
         AbortedAt::Operation { .. } => {
             "Each operation of that epoch before it ran to its end and stays applied, and none \
@@ -659,6 +689,11 @@ fn format_needs_approval(
              answer the ask. No operation of that epoch was run; {prior}. Apply again where \
              someone can answer.",
         ),
+        EpochAsk::Sudo => "the run has a step that needs root, sudo asked for a password, and \
+                           nobody was there to give it. Nothing was probed and nothing was \
+                           changed. Run again where someone can give the password, or on a \
+                           machine whose sudo asks this user for none."
+            .to_owned(),
     }
 }
 
@@ -1061,6 +1096,8 @@ fn error_ending(
         | ApplyError::FlushStdout(_)
         | ApplyError::Hold { .. }
         | ApplyError::Signals(_)
+        | ApplyError::SudoNotStarted(_)
+        | ApplyError::SudoNotGranted { .. }
         | ApplyError::Answers(_)
         | ApplyError::Record(_) => RunErrorKind::Environment,
 
@@ -1308,22 +1345,22 @@ async fn run(
     // cancel written then is read as the first epoch begins. It is
     // listened on to the end of the run, and removed with it. A run that
     // only parses steps no epoch, and has none.
+    //
+    // Whoever started the worker with `--answers` answers on its stdin,
+    // in every run that may ask: an apply's asks about a change, and the
+    // password's ask of an apply and of a preview, which `--yes` answers
+    // not.
     let road = || Road::open(records, &name);
+    let stdin = || answers.then(Answers::stdin).transpose();
     let heard = match &mode {
         Mode::ParseOnly => None,
-        Mode::Preview { .. } => Some(Answers::of(None, Some(road()?), Monotonic::start())),
         Mode::Apply {
             approval: Approval::Yes { .. },
-        } => Some(Answers::yes(Some(road()?))),
-        Mode::Apply {
+        } => Some(Answers::yes(stdin()?, Some(road()?))),
+        Mode::Preview { .. }
+        | Mode::Apply {
             approval: Approval::Asked { .. } | Approval::ChangeSet { .. },
-        } => {
-            let stdin = match answers {
-                true => Some(Answers::stdin()?),
-                false => None,
-            };
-            Some(Answers::of(stdin, Some(road()?), Monotonic::start()))
-        }
+        } => Some(Answers::of(stdin()?, Some(road()?), Monotonic::start())),
     };
     let listener = heard
         .map(|heard| Listener::start(heard, cancel_read))
@@ -1343,7 +1380,6 @@ async fn run(
     // plaintexts, so moving `secrets` into `ctx` after is safe.
     let secrets = Secrets::load(&secrets_dir, identity_path.as_deref(), guest_mode).await?;
     *redactor = secrets.redactor();
-    let redactor: &Redactor = redactor;
     ctx.set_secrets(secrets);
 
     let PlanRead {
@@ -1409,7 +1445,7 @@ async fn run(
 
     // From here the core decides and the driver does. The plan is loaded
     // and planned, so nothing below reads a plan file.
-    let (run, opening) = Run::start(
+    let (mut run, opening) = Run::start(
         atoms,
         atom_epochs,
         requires,
@@ -1425,10 +1461,18 @@ async fn run(
     // given both as it began.
     let listener = listener.expect("a run that steps its epochs listens on its road");
     let signalled = signalled.expect("a run that steps its epochs takes the signals");
-    let stops = Stops {
+    let mut stops = Stops {
         listener: &listener,
         signalled,
     };
+    // Before the run's first effect, so before any probe, any change and
+    // any ask about a change: a run that may start `sudo` authenticates
+    // to it once, and a password it is given joins the redactor for the
+    // rest of the run.
+    if run.has_privileged_step() {
+        authenticate(&mut stops, epochs_count, redactor).await?;
+        run.redact_with(redactor.clone());
+    }
     let ending = drive(run, opening, epochs_count, &mut ctx, redactor, stops).await?;
     // The road is removed before the final event is written.
     drop(listener);
@@ -1890,6 +1934,103 @@ fn stop_signalled() -> std::io::Result<watch::Receiver<bool>> {
     Ok(signalled)
 }
 
+/// Authenticate the run to `sudo`, once, before its first effect: start
+/// the one `sudo` a run authenticates with ([`Authenticating`]) and read
+/// it to its end.
+///
+/// - `sudo` that wants no password asks nothing, and neither does the run:
+///   no event is written.
+/// - `sudo` that wants one has its helper ask the run. The run writes the
+///   password's ask, [`AppUpdate::SudoAsks`], with a token of its own, and
+///   a front end that answers gives the password by a line that holds the
+///   token. `--yes` is no answer to it. The password joins `redactor`
+///   before it is handed over, so nothing that prints it later reaches
+///   the stream, and the run's own hold of it ends as it is handed over.
+/// - A refusal ends the run as aborted, and nobody there as one that
+///   needs approval, as at an ask about a change. A cancel and a signal
+///   are heard while the ask stands. In each the helper is given nothing,
+///   and `sudo` ends by itself, having run nothing.
+/// - `sudo` asks once of the run: where it asks again, as after a wrong
+///   password, it is given nothing, and the run ends as failed with what
+///   `sudo` said.
+///
+/// `total` is how many epochs the run has, for an ending's message.
+async fn authenticate(
+    stops: &mut Stops<'_>,
+    total: usize,
+    redactor: &mut Redactor,
+) -> Result<(), ApplyError> {
+    let aborted = |by| ApplyError::Aborted {
+        resource_epoch: 0,
+        total,
+        at: AbortedAt::SudoAsk,
+        by,
+    };
+    if let Some(by) = stops.asked().await {
+        return Err(aborted(by));
+    }
+    let mut sudo = Authenticating::start()
+        .await
+        .map_err(ApplyError::SudoNotStarted)?;
+    // How the ask ended, where it got no password.
+    let mut unanswered = None;
+    loop {
+        match sudo.next().await.map_err(ApplyError::SudoNotStarted)? {
+            Step::Ended { granted, said } => {
+                return match (unanswered, granted) {
+                    (Some(ended), _) => Err(ended),
+                    (None, true) => Ok(()),
+                    (None, false) => Err(ApplyError::SudoNotGranted { said }),
+                };
+            }
+            Step::Asks { .. } if !sudo.can_be_answered() => {
+                debug!("sudo asks again, and the run has given what it gives: nothing more");
+            }
+            Step::Asks { prompt } => {
+                info!("sudo wants a password: asking whoever is there to answer");
+                let token = ask_token()?;
+                stops.listener.stand().await;
+                emit(AppUpdate::SudoAsks {
+                    token: token.clone(),
+                    prompt,
+                })
+                .await?;
+                let asked = tokio::select! {
+                    biased;
+                    Ok(_) = stops.signalled.wait_for(|signalled| *signalled) => None,
+                    asked = stops.listener.ask(token, Wants::Password) => Some(asked),
+                };
+                let ended = match asked {
+                    Some(Asked::Password(Password(password))) => {
+                        redactor.hold(password.clone());
+                        sudo.give(password.expose_secret()).await;
+                        continue;
+                    }
+                    None => aborted(AbortedBy::Signal),
+                    Some(Asked::Cancel) => aborted(AbortedBy::Cancel),
+                    Some(Asked::Answered(Answered::No)) => aborted(AbortedBy::No),
+                    // A yes is no password: the listener reads one as no
+                    // answer, and gives none to this ask.
+                    Some(Asked::Answered(Answered::NotAnAnswer | Answered::Yes)) => {
+                        aborted(AbortedBy::NotAnAnswer)
+                    }
+                    Some(Asked::Answered(Answered::Nobody | Answered::Quiet)) => {
+                        info!("stopped: sudo wants a password, and nobody was there to give it");
+                        ApplyError::NeedsApproval {
+                            resource_epoch: 0,
+                            total,
+                            ask: EpochAsk::Sudo,
+                            differences: Vec::new(),
+                        }
+                    }
+                };
+                sudo.give_nothing();
+                unanswered = Some(ended);
+            }
+        }
+    }
+}
+
 /// The driver of a run. It does each effect the core asks for, in order,
 /// and feeds the core what came of it, until the run ends. `Ok` holds how
 /// the core ended the run. `Err` is an event that could not be written,
@@ -1977,7 +2118,7 @@ async fn drive(
                 let asked = tokio::select! {
                     biased;
                     Ok(_) = stops.signalled.wait_for(|signalled| *signalled) => None,
-                    asked = stops.listener.ask(token) => Some(asked),
+                    asked = stops.listener.ask(token, Wants::Approval) => Some(asked),
                 };
                 let input = match asked {
                     None => Input::Canceled {
@@ -1988,9 +2129,13 @@ async fn drive(
                     },
                     Some(Asked::Answered(Answered::Yes)) => Input::Approved,
                     Some(Asked::Answered(Answered::No)) => Input::Canceled { by: AbortedBy::No },
-                    Some(Asked::Answered(Answered::NotAnAnswer)) => Input::Canceled {
-                        by: AbortedBy::NotAnAnswer,
-                    },
+                    // A password is no answer to an ask about a change,
+                    // and the listener gives none to one.
+                    Some(Asked::Answered(Answered::NotAnAnswer) | Asked::Password(_)) => {
+                        Input::Canceled {
+                            by: AbortedBy::NotAnAnswer,
+                        }
+                    }
                     // An ask whose front ends went quiet ends as one
                     // nobody was there for: the listener's log says which.
                     Some(Asked::Answered(Answered::Nobody | Answered::Quiet)) => Input::Unanswered,
@@ -2906,6 +3051,55 @@ mod tests {
              No operation of that epoch was run; \
              epoch 1 has already been applied to the target. \
              Preview again, and apply that change set.",
+        );
+    }
+
+    /// The password's ask is no epoch's, and comes before the first.
+    #[test]
+    fn the_messages_of_a_run_that_ended_at_the_password_s_ask_name_no_epoch_and_say_nothing_was_changed()
+     {
+        let unanswered = format_needs_approval(0, 3, EpochAsk::Sudo, &[]);
+        assert_eq!(
+            unanswered,
+            "the run has a step that needs root, sudo asked for a password, and nobody was \
+             there to give it. Nothing was probed and nothing was changed. Run again where \
+             someone can give the password, or on a machine whose sudo asks this user for none."
+        );
+        let refused = format_aborted(0, 3, AbortedAt::SudoAsk, AbortedBy::No);
+        assert_eq!(
+            refused,
+            "aborted at the ask for the sudo password, before anything was probed: a front \
+             end said no. Nothing was changed. Re-run to be asked again."
+        );
+    }
+
+    /// `sudo`'s words reach the final event through the run's redactor,
+    /// which holds the password the run was given by then.
+    #[test]
+    fn a_run_that_sudo_did_not_grant_ends_as_failed_by_its_environment_with_what_sudo_said_redacted()
+     {
+        let error = ApplyError::SudoNotGranted {
+            said: "Sorry, try again.\nsudo: hunter2hunter2: 1 incorrect password attempt"
+                .to_owned(),
+        };
+        let redactor = redactor_of(&["hunter2hunter2"]);
+        let ending = error_ending(
+            &error,
+            Path::new("/project"),
+            &PlanId::Path(PathBuf::from("plan.lusid")),
+            |_| None,
+            &redactor,
+        );
+        let RunEnding::Failed { error } = &ending else {
+            panic!("{ending:?}");
+        };
+        assert_eq!(error.kind, RunErrorKind::Environment);
+        assert_eq!(ending.exit_code(), 2);
+        assert_eq!(
+            error.message,
+            "the run has a step that needs root, and sudo did not grant it, before anything \
+             was probed or changed. sudo said:\nSorry, try again.\nsudo: <redacted>: 1 incorrect \
+             password attempt"
         );
     }
 

@@ -195,6 +195,16 @@ pub enum PodmanResource {
     },
 }
 
+impl PodmanResource {
+    /// Whether the container is root's, reached under `sudo`: its item's
+    /// `sudo: true`.
+    pub fn sudo(&self) -> bool {
+        match self {
+            PodmanResource::Present { sudo, .. } | PodmanResource::Absent { sudo, .. } => *sudo,
+        }
+    }
+}
+
 impl Display for PodmanResource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let prefix = |sudo: bool| if sudo { "[sudo] " } else { "" };

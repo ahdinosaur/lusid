@@ -97,6 +97,7 @@ use lusid_plan::{Atom, PlanMeta, PlanPath, PlanTree, SelectionName};
 pub use lusid_resource::ChangeKind;
 use lusid_resource::{AtomKey, Resource, ResourceChange, ResourceParams, ResourceState};
 use lusid_tree::Tree;
+use secrecy::{SecretBox, zeroize::Zeroizing};
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
@@ -137,7 +138,7 @@ pub use unapproved::{Difference, Unapproved};
 ///
 /// The version says what a record holds of a secret file's content too:
 /// from 35 on, its length and nothing worked out from its bytes.
-pub const STREAM_VERSION: u32 = 39;
+pub const STREAM_VERSION: u32 = 40;
 
 /// One line of the stream: an event, its place in the run's stream, and
 /// when it was written.
@@ -485,6 +486,30 @@ pub enum AppUpdate {
         resource_epoch: usize,
         token: AskToken,
         summary: EpochSummary,
+    },
+
+    /// The password's ask: `sudo` wants a password of this run, and the run
+    /// asks a front end that answers for it. An apply or a preview that
+    /// has a privileged step authenticates to `sudo` before its first
+    /// probe, so before any change and before any
+    /// [`AppUpdate::EpochReady`], and sends this where `sudo` then asks: at
+    /// most once in a run. On a machine whose `sudo` asks nothing, and in a
+    /// run with no privileged step, it is never sent.
+    ///
+    /// `prompt` is what `sudo` asked with, as `[sudo] password for me:`,
+    /// for a front end to show. No event holds a password.
+    ///
+    /// It is answered by one [`SudoPassword`] line that holds `token`, or
+    /// refused by an [`AskAnswer`] that holds it and says `abort`, which
+    /// ends the run as [`RunEnding::Aborted`] at [`AbortedAt::SudoAsk`]. A
+    /// front end that shows it says so with a [`Beat`], as at any ask.
+    /// `--yes` answers it not: under it too the run reads the line. Where
+    /// nobody is there to answer, the run ends as
+    /// [`RunEnding::NeedsApproval`], with [`EpochAsk::Sudo`], before
+    /// anything is probed or changed.
+    SudoAsks {
+        token: AskToken,
+        prompt: String,
     },
 
     /// A run held to a change set, on a machine that is not booted, found
@@ -922,6 +947,87 @@ impl CancelRun {
     pub const LINE: &'static str = "{\"action\":\"cancel\"}\n";
 }
 
+/// The most bytes a line back to the worker holds, its newline among them:
+/// an answer, a beat, a cancel or a password's line. A write of no more
+/// reaches the run's road whole (`PIPE_BUF`, pipe(7)), and the worker reads
+/// a longer line as no answer, by either door.
+pub const LINE_MAX: usize = 4096;
+
+/// The line that answers the password's ask, [`AppUpdate::SudoAsks`]: the
+/// password `sudo` asked for. On the wire:
+/// `{"token":"9f86d081884c7d659a2feaa0c55ad015","action":"password","password":"<the password>"}`.
+///
+/// It travels the way an answer does, and names its ask by the ask's token,
+/// so only what has read the ask writes one. The worker hands the password
+/// to `sudo` and to nothing else: it is in no event, no record and no log,
+/// and the run's redactor holds it from then on. The worker drops one that
+/// holds another token than that of the ask it stands at, and one read
+/// while no ask stands, unread and unlogged.
+///
+/// A front end that will give no password refuses with an [`AskAnswer`]
+/// that holds the ask's token and says `abort`.
+///
+/// A line with a key more than these three is no password's line. It is
+/// built with [`SudoPassword::line`], which refuses one too long to send:
+/// this type is read, and never written as it is.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SudoPassword {
+    /// The `token` of the `SudoAsks` this answers.
+    pub token: AskToken,
+    /// That this is a password.
+    pub action: PasswordAction,
+    /// The password, which is zeroed as this is dropped.
+    pub password: SecretBox<String>,
+}
+
+/// The one thing a [`SudoPassword`] says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PasswordAction {
+    /// The line holds the password `sudo` asked for.
+    Password,
+}
+
+/// A password that makes a line longer than [`LINE_MAX`]: the worker would
+/// read such a line as no answer, so it is not written.
+#[derive(Debug, Error, PartialEq, Eq)]
+#[error(
+    "the password makes a line of {line} bytes, and a line to a run holds {LINE_MAX} at most: a password that long cannot be given to a run"
+)]
+pub struct PasswordTooLong {
+    /// How long the line would be, its newline among it.
+    pub line: usize,
+}
+
+impl SudoPassword {
+    /// The line that gives `password` to the ask that holds `token`, as it
+    /// is written, its newline at the end. It is zeroed as it is dropped.
+    /// Refused where it would be longer than [`LINE_MAX`], which a password
+    /// of more than some four thousand bytes makes it.
+    pub fn line(token: &AskToken, password: &str) -> Result<Zeroizing<String>, PasswordTooLong> {
+        #[derive(Serialize)]
+        struct Line<'a> {
+            token: &'a AskToken,
+            action: PasswordAction,
+            password: &'a str,
+        }
+        let line = Line {
+            token,
+            action: PasswordAction::Password,
+            password,
+        };
+        let mut line = Zeroizing::new(
+            serde_json::to_string(&line).expect("a token and two strings are written as JSON"),
+        );
+        line.push('\n');
+        if line.len() > LINE_MAX {
+            return Err(PasswordTooLong { line: line.len() });
+        }
+        Ok(line)
+    }
+}
+
 /// Where in its epoch a run stood as it was stopped, in
 /// [`RunEnding::Aborted`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -939,6 +1045,13 @@ pub enum AbortedAt {
     /// operation of the epoch before it ran to its end, and none after it
     /// ran.
     Operation { index: (usize, usize) },
+
+    /// At the password's ask, which the [`AppUpdate::SudoAsks`] before the
+    /// final event shows, or just before `sudo` was started for it: ahead
+    /// of the run's first probe, so nothing was probed and nothing
+    /// changed. The ending's `resource_epoch` is then 0, the epoch the run
+    /// had not begun.
+    SudoAsk,
 }
 
 /// What stopped a run that ended as [`RunEnding::Aborted`].
@@ -990,6 +1103,7 @@ impl AbortedAt {
             AbortedAt::Operation {
                 index: (epoch, nth),
             } => format!("before its operation {epoch}.{nth}"),
+            AbortedAt::SudoAsk => "before its probes, at the ask for the sudo password".to_owned(),
         }
     }
 }
@@ -1049,6 +1163,13 @@ pub enum EpochAsk {
     /// preview could not know, which nothing approved, and the handlers
     /// they fire. The rest of the epoch is as approved.
     Unknown,
+
+    /// The password's ask, [`AppUpdate::SudoAsks`], and no epoch's: `sudo`
+    /// wants a password of the run. No [`EpochSummary`] holds it. It is in
+    /// a [`RunEnding::NeedsApproval`] where nobody was there to give the
+    /// password, whose `resource_epoch` is then 0, the epoch the run had
+    /// not begun, and whose `differences` is empty.
+    Sudo,
 }
 
 impl EpochAsk {
@@ -1061,6 +1182,9 @@ impl EpochAsk {
         match self {
             EpochAsk::Unknown => Unapproved::named(differences),
             EpochAsk::Epoch => "nobody was there to answer the epoch's ask".to_owned(),
+            EpochAsk::Sudo => {
+                "sudo asked for a password, and nobody was there to give it".to_owned()
+            }
         }
     }
 }
@@ -1812,6 +1936,9 @@ impl AppView {
             // A reader that answers the ask keeps it, and the view holds
             // none.
             EpochReady { .. } => {}
+
+            // As an epoch's ask: a reader that answers keeps it.
+            SudoAsks { .. } => {}
 
             OperationsLeftOffline {
                 resource_epoch,
@@ -4222,6 +4349,13 @@ mod tests {
                 r#"{"EpochReady":{"resource_epoch":0,"token":"a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5","summary":{"ask":"Epoch","atoms_total":1,"atoms_changed":1,"handlers":[],"change_labels":[{"atom":"file:/a","kind":"Modified","summary":"change /a"}],"truncated_count":0}}}"#,
             ),
             (
+                AppUpdate::SudoAsks {
+                    token: AskToken::of([0xa5; AskToken::BYTES]),
+                    prompt: "[sudo] password for me:".into(),
+                },
+                r#"{"SudoAsks":{"token":"a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5","prompt":"[sudo] password for me:"}}"#,
+            ),
+            (
                 AppUpdate::UnknownsAppliedOffline {
                     resource_epoch: 3,
                     summary: EpochSummary {
@@ -4430,11 +4564,78 @@ mod tests {
         }
     }
 
+    /// A password's line names its ask as an answer does, and is told from
+    /// every other line back by its text. The password is in the line a
+    /// front end writes and in nothing a `Debug` prints.
+    #[test]
+    fn a_password_s_line_holds_the_token_of_its_ask_and_the_password_and_is_no_answer_no_beat_and_no_cancel()
+     {
+        use secrecy::ExposeSecret;
+
+        let token = AskToken::of([0x3c; AskToken::BYTES]);
+        let line = SudoPassword::line(&token, "hunter2 \"quoted\"").unwrap();
+        assert_eq!(
+            line.as_str(),
+            "{\"token\":\"3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c\",\"action\":\"password\",\"password\":\"hunter2 \\\"quoted\\\"\"}\n"
+        );
+        let read = serde_json::from_str::<SudoPassword>(&line).unwrap();
+        assert_eq!(read.token, token);
+        assert_eq!(read.password.expose_secret(), "hunter2 \"quoted\"");
+        assert!(!format!("{read:?}").contains("hunter2"), "{read:?}");
+        assert!(serde_json::from_str::<AskAnswer>(&line).is_err());
+        assert!(serde_json::from_str::<Beat>(&line).is_err());
+        assert!(serde_json::from_str::<CancelRun>(&line).is_err());
+        for no_password in [
+            r#"{"action":"password","password":"x"}"#,
+            r#"{"token":"3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c","action":"password"}"#,
+            r#"{"token":"3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c","action":"apply","password":"x"}"#,
+            r#"{"token":"3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c","action":"password","password":"x","x":1}"#,
+            r#"{"token":"3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c","action":"password","password":"x","password":"y"}"#,
+            r#"{"token":"3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c","action":"here"}"#,
+            CancelRun::LINE,
+        ] {
+            assert!(
+                serde_json::from_str::<SudoPassword>(no_password).is_err(),
+                "{no_password}"
+            );
+        }
+    }
+
+    /// The longest line is one the worker still reads, and one byte more
+    /// is refused where it would be written, by its length.
+    #[test]
+    fn a_password_that_makes_a_line_longer_than_a_line_can_be_is_refused_by_name() {
+        let token = AskToken::of([0x3c; AskToken::BYTES]);
+        let around = SudoPassword::line(&token, "").unwrap().len();
+        let longest = "x".repeat(LINE_MAX - around);
+        assert_eq!(
+            SudoPassword::line(&token, &longest).unwrap().len(),
+            LINE_MAX
+        );
+        let too_long = format!("{longest}x");
+        let refused = SudoPassword::line(&token, &too_long).unwrap_err();
+        assert_eq!(refused, PasswordTooLong { line: LINE_MAX + 1 });
+        let said = refused.to_string();
+        assert!(
+            said.contains("4097 bytes") && said.contains("4096 at most"),
+            "{said}"
+        );
+        assert!(!said.contains("xxxx"), "{said}");
+    }
+
     /// Where a run stood and what stopped it, in the words a reader puts
     /// after "aborted at epoch N, ".
     #[test]
     fn an_aborted_ending_says_where_the_run_stood_and_what_stopped_it() {
         assert_eq!(AbortedAt::Probes.words(), "before its probes");
+        assert_eq!(
+            AbortedAt::SudoAsk.words(),
+            "before its probes, at the ask for the sudo password"
+        );
+        assert_eq!(
+            EpochAsk::Sudo.unanswered(&[]),
+            "sudo asked for a password, and nobody was there to give it"
+        );
         assert_eq!(AbortedAt::Ask.words(), "at its ask");
         assert_eq!(
             AbortedAt::Operation { index: (3, 1) }.words(),

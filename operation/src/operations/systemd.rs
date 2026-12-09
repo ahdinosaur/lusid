@@ -22,6 +22,14 @@ pub enum SystemdOperation {
     Reload { name: String, user: bool },
 }
 
+impl SystemdOperation {
+    /// Whether `systemctl` runs under `sudo`: the system instance, and
+    /// never the user's own.
+    pub fn under_sudo(&self) -> bool {
+        !self.parts().2
+    }
+}
+
 impl Display for SystemdOperation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let (verb, name, user) = match self {

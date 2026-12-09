@@ -251,6 +251,19 @@ pub enum FileOperation {
     },
 }
 
+impl FileOperation {
+    /// Whether the operation shells out under `sudo`: its item's `sudo: true`.
+    pub fn under_sudo(&self) -> bool {
+        match self {
+            FileOperation::Write { sudo, .. }
+            | FileOperation::CreateSymlink { sudo, .. }
+            | FileOperation::Remove { sudo, .. }
+            | FileOperation::ChangeMode { sudo, .. }
+            | FileOperation::ChangeOwner { sudo, .. } => *sudo,
+        }
+    }
+}
+
 impl Display for FileOperation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let prefix = |sudo: bool| if sudo { "[sudo] " } else { "" };

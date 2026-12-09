@@ -399,6 +399,23 @@ pub enum FileResource {
     },
 }
 
+impl FileResource {
+    /// Whether the atom's probe and its change shell out under `sudo`: its
+    /// item's `sudo: true`.
+    pub fn sudo(&self) -> bool {
+        match self {
+            FileResource::Sourced { sudo, .. }
+            | FileResource::Linked { sudo, .. }
+            | FileResource::Secret { sudo, .. }
+            | FileResource::Present { sudo, .. }
+            | FileResource::Absent { sudo, .. }
+            | FileResource::Mode { sudo, .. }
+            | FileResource::User { sudo, .. }
+            | FileResource::Group { sudo, .. } => *sudo,
+        }
+    }
+}
+
 /// What the atom of one aspect of a file asks of it, which a write of the
 /// file is told so that it lands the file so: its mode, its user or its
 /// group.

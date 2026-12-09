@@ -73,10 +73,10 @@ use std::time::Duration;
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use lusid_apply_stdio::{
-    AckAction, Answer, AppUpdate, AppView, AppViewError, AskAnswer, AskToken, AtomAnswer,
-    BEAT_INTERVAL, Beat, ChangeSet, ChangeSetDiff, Differs, EpochAsk, EpochSummary, FiredHandler,
-    LeafState, OperationView, OutputStream, Phase, ResourcesNode, RunEnding, RunError,
-    RunErrorKind, RunKind, StreamError, StreamReader, Unapproved,
+    AbortedAt, AckAction, Answer, AppUpdate, AppView, AppViewError, AskAnswer, AskToken,
+    AtomAnswer, BEAT_INTERVAL, Beat, ChangeSet, ChangeSetDiff, Differs, EpochAsk, EpochSummary,
+    FiredHandler, LeafState, OperationView, OutputStream, Phase, ResourcesNode, RunEnding,
+    RunError, RunErrorKind, RunKind, StreamError, StreamReader, Unapproved,
 };
 use lusid_cmd::CommandError;
 use lusid_plan::{PlanMeta, PlanNodeId, PlanPath, SelectionName};
@@ -345,8 +345,10 @@ where
         };
         screen.app.asks_to_apply = true;
         screen.app.approved = approved;
+        // The screen is a front end that answers.
         let preview = Mode::Preview {
             selection: selection.clone(),
+            answers: true,
         };
         run(preview, &mut screen).await?;
 
@@ -612,6 +614,10 @@ fn left_as(
         Some(result) => result.and(stream_end.map_err(Into::into)),
     }
 }
+
+/// What this screen says, on its stderr page, as it refuses the
+/// password's ask.
+const SUDO_ASK_REFUSED: &str = "lusid: sudo asked for a password, which this screen cannot take yet, so it answered no and the run ends as aborted. Nothing was changed. Until the screen can, give the password to a worker started with --answers, on its stdin, or run where sudo asks this user for none.";
 
 /// Write `answer` as one JSON line on `stdin`, the stdin of a worker that
 /// was started with `--answers`, and flush: how a front end that answers
@@ -1409,6 +1415,17 @@ impl TuiApp {
                 );
                 self.pending_epoch = Some((*resource_epoch, token.clone(), summary.clone()));
             }
+            AppUpdate::SudoAsks { token, .. } => {
+                // Note(cc): this screen has no box to type a password in,
+                // so it refuses the ask and says why. Left with no word,
+                // the run would stand at the ask until it gave this screen
+                // up as quiet. Trigger: the screen's masked box.
+                self.pending_answer = Some(AskAnswer {
+                    token: token.clone(),
+                    action: AckAction::Abort,
+                });
+                self.push_stderr(SUDO_ASK_REFUSED.to_owned());
+            }
             AppUpdate::OperationsApplyEpochAdded { resource_epoch, .. } => {
                 // The epoch asked about is running, so the footer goes back
                 // to the status. An op epoch of another resource epoch
@@ -1514,6 +1531,7 @@ impl TuiApp {
             | AppUpdate::HandlersOwed { .. }
             | AppUpdate::HandlersSettled { .. }
             | AppUpdate::EpochReady { .. }
+            | AppUpdate::SudoAsks { .. }
             | AppUpdate::RunToldToStop { .. }
             | AppUpdate::ChangeSet(_)
             | AppUpdate::ResourceApplyFailed { .. }
@@ -2536,9 +2554,10 @@ impl<'a> Stop<'a> {
                 differences,
             }),
             // An epoch's own ask that nobody answered is of an apply held
-            // to no change set, which no fresh preview mends.
+            // to no change set, which no fresh preview mends, and neither
+            // does one mend a password nobody gave.
             RunEnding::NeedsApproval {
-                ask: EpochAsk::Epoch,
+                ask: EpochAsk::Epoch | EpochAsk::Sudo,
                 ..
             }
             | RunEnding::Succeeded { .. }
@@ -2683,7 +2702,8 @@ fn cancel_text() -> Text<'static> {
 /// The title of the pane that shows what the run asks about.
 fn ask_title(summary: &EpochSummary) -> &'static str {
     match summary.ask {
-        EpochAsk::Epoch => "apply this epoch?",
+        // No summary holds the password's ask: it is no epoch's.
+        EpochAsk::Epoch | EpochAsk::Sudo => "apply this epoch?",
         EpochAsk::Unknown => "a change the preview could not know",
     }
 }
@@ -2704,7 +2724,9 @@ fn ask_text(
 ) -> Text<'static> {
     let total = of_total(total);
     let head = match summary.ask {
-        EpochAsk::Epoch => format!("epoch {} of {total}: a yes applies", epoch + 1),
+        EpochAsk::Epoch | EpochAsk::Sudo => {
+            format!("epoch {} of {total}: a yes applies", epoch + 1)
+        }
         EpochAsk::Unknown => format!(
             "held to an approved change set: the rest of epoch {} of {total} is as approved, \
              and a yes applies what the preview could not know",
@@ -2976,6 +2998,25 @@ fn status_summary(app: &TuiApp, outcome: Option<&Result<(), TuiError>>) -> (Stri
                 failed,
             );
         }
+        // The password's ask is no epoch's: it comes before the first.
+        Some(RunEnding::Aborted {
+            at: AbortedAt::SudoAsk,
+            ..
+        }) => {
+            return (
+                "aborted at the ask for the sudo password".to_owned(),
+                Style::default().fg(Color::Yellow),
+            );
+        }
+        Some(RunEnding::NeedsApproval {
+            ask: EpochAsk::Sudo,
+            ..
+        }) => {
+            return (
+                "needs the sudo password, and nobody gave it".to_owned(),
+                Style::default().fg(Color::Yellow),
+            );
+        }
         Some(RunEnding::Aborted { resource_epoch, .. }) => {
             return (
                 format!("aborted at epoch {}", resource_epoch + 1),
@@ -3068,7 +3109,7 @@ fn status_summary(app: &TuiApp, outcome: Option<&Result<(), TuiError>>) -> (Stri
         )
     } else if let Some((_, _, summary)) = &app.pending_epoch {
         let status = match summary.ask {
-            EpochAsk::Epoch => "awaiting confirm",
+            EpochAsk::Epoch | EpochAsk::Sudo => "awaiting confirm",
             EpochAsk::Unknown => "awaiting confirm of a change the preview could not know",
         };
         (status.to_string(), Style::default().fg(Color::Yellow))
@@ -9649,7 +9690,7 @@ mod tests {
             panic!("a preview, then an apply: {started:?}");
         };
         assert!(
-            matches!(preview, Mode::Preview { selection } if *selection == web_selection()),
+            matches!(preview, Mode::Preview { selection, answers: true } if *selection == web_selection()),
             "{preview:?}"
         );
         let shown = &screens[0];
@@ -10091,7 +10132,7 @@ mod tests {
         };
         for preview in [first, again] {
             assert!(
-                matches!(preview, Mode::Preview { selection } if *selection == web_selection()),
+                matches!(preview, Mode::Preview { selection, answers: true } if *selection == web_selection()),
                 "{preview:?}"
             );
         }
@@ -11381,6 +11422,49 @@ mod tests {
             // Ahead of it, the beat the screen wrote as it showed the ask.
             assert_eq!(stdin, format!("{}{line}\n", beat_line(1)));
         }
+    }
+
+    /// Until the screen has a box to type a password in, it refuses the
+    /// password's ask at once, so that the run ends and does not stand at
+    /// an ask nobody can answer, and its stderr page says why.
+    #[tokio::test]
+    async fn a_screen_refuses_the_password_s_ask_with_a_no_that_holds_its_token_and_says_why() {
+        let mut screen = Screen::new();
+        let mut events = run_begins(RunKind::Apply, web_selection(), web_tree(), WEB_EPOCHS);
+        events.push(AppUpdate::SudoAsks {
+            token: token_of(7),
+            prompt: "[sudo] password for me:".into(),
+        });
+        events.push(AppUpdate::RunEnded(RunEnding::Aborted {
+            resource_epoch: 0,
+            at: AbortedAt::SudoAsk,
+            by: AbortedBy::No,
+        }));
+        let (left, stdin) = shown(&mut screen, async |hands| {
+            hands.writes(&stream_of(events)).await;
+            hands.sees("aborted at the ask for the sudo password").await;
+            hands.press(KeyCode::Char('q'));
+        })
+        .await;
+        assert!(
+            left.is_ok() || matches!(left, Err(TuiError::Left)),
+            "{left:?}"
+        );
+
+        let refusal = AskAnswer {
+            token: token_of(7),
+            action: AckAction::Abort,
+        };
+        let line = serde_json::to_string(&refusal).unwrap();
+        assert_eq!(stdin, format!("{line}\n"));
+        assert!(
+            screen
+                .app
+                .stderr_buffer
+                .contains("sudo asked for a password, which this screen cannot take yet"),
+            "{}",
+            screen.app.stderr_buffer
+        );
     }
 
     /// The beat of a screen that shows the ask [`token_of`] `byte`, as it

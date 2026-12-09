@@ -318,6 +318,7 @@ fn ask_word(ask: EpochAsk) -> &'static str {
     match ask {
         EpochAsk::Epoch => "epoch",
         EpochAsk::Unknown => "unknown",
+        EpochAsk::Sudo => "sudo-password",
     }
 }
 
@@ -487,6 +488,12 @@ enum EventEntry {
         atoms_total: usize,
         atoms_changed: usize,
         handlers_total: usize,
+    },
+
+    /// `sudo` asked the run for a password, with this prompt. The entry
+    /// leaves the ask's token out, and no entry holds a password.
+    SudoAsks {
+        prompt: String,
     },
 
     /// The changes an epoch applied with no approval, since the machine
@@ -759,6 +766,9 @@ fn event_entry(seq: u64, event: AppUpdate, shortened: &mut Vec<Shortened>) -> Ev
             atoms_total: summary.atoms_total,
             atoms_changed: summary.atoms_changed,
             handlers_total: summary.handlers.len(),
+        },
+        AppUpdate::SudoAsks { prompt, .. } => EventEntry::SudoAsks {
+            prompt: shorten("prompt", &prompt, shortened),
         },
         AppUpdate::UnknownsAppliedOffline {
             resource_epoch,
@@ -1669,6 +1679,30 @@ mod tests {
         );
         assert_eq!(the_rest["next"], 10);
         assert_eq!(the_rest["ended"]["how"], "failed");
+    }
+
+    #[test]
+    fn the_entry_of_the_password_s_ask_holds_sudo_s_prompt_and_no_token() {
+        let events = vec![
+            AppUpdate::StreamVersion { version: 40 },
+            AppUpdate::SudoAsks {
+                token: lusid_apply_stdio::AskToken::of([7; 16]),
+                prompt: "[sudo] password for me:".into(),
+            },
+            AppUpdate::RunEnded(RunEnding::NeedsApproval {
+                resource_epoch: 0,
+                ask: EpochAsk::Sudo,
+                differences: Vec::new(),
+            }),
+        ];
+
+        let read = read(&events, 0).expect("a result");
+
+        let asks = &read["events"][1];
+        assert_eq!(asks["event"], "SudoAsks", "{read}");
+        assert_eq!(asks["prompt"], "[sudo] password for me:", "{read}");
+        assert!(asks.get("token").is_none(), "{read}");
+        assert_eq!(read["ended"]["ask"], "sudo-password", "{read}");
     }
 
     /// The stream holds the start and the end of an output past its bound,

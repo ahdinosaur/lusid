@@ -1,25 +1,36 @@
 //! The probes that run a program under `sudo: true`, each run whole
-//! against a stub `sudo`, and the worker as the helper `sudo` asks for a
-//! password. The stub exits as `sudo(8)` says `sudo` does, so these hold
-//! what a run makes of an ending under `sudo`, and nothing of `sudo`
-//! itself. No test here has root.
+//! against a stub `sudo`, the worker as the helper `sudo` asks for a
+//! password, and a run that asks its front end for that password. The
+//! stub exits as `sudo(8)` says `sudo` does, so these hold what a run
+//! makes of an ending under `sudo`, and nothing of `sudo` itself. No test
+//! here has root, and none starts this machine's own `sudo`.
 
 use std::fs;
+use std::io::{Read as _, Write as _};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use serde_json::json;
+use serde_json::{Value, json};
 
 use lusid_apply_stdio::{AppUpdate, Sequenced};
 
 use crate::{
-    harness::{Run, Scratch, run_worker_with_programs, within_budget},
+    harness::{
+        Run, Say, Scratch, Worker, password, password_line, path_with_programs, read_as_far_as,
+        read_with, records, run_worker_with_programs, run_worker_with_programs_answering,
+        start_read, start_worker, wait_for, within_budget,
+    },
     preview::{answer, change_set},
 };
 
-/// A `sudo` that refuses: it starts nothing and exits 1, as `sudo` does
-/// where it wants a password and is given none, or its policy says no.
-const REFUSES: &str = "#!/bin/sh\necho 'sudo: a password is required' >&2\nexit 1\n";
+/// A `sudo` that grants the command a run authenticates with, `true`, and
+/// refuses every other: it starts nothing and exits 1, as `sudo` does
+/// where its policy says no to a command.
+const REFUSES: &str = "#!/bin/sh
+[ \"$2\" = true ] && exit 0
+echo 'sudo: a password is required' >&2
+exit 1
+";
 
 /// A `sudo` that grants and wants no password: it drops its `-A` and runs
 /// the command, whose exit is then its own, and runs no helper. A command
@@ -33,9 +44,10 @@ exec \"$@\"
 ";
 
 /// A `sudo` that grants on a machine where root's `PATH` holds `sh` and
-/// nothing else, so no `podman`, whatever this machine holds.
+/// `true` and nothing else, so no `podman`, whatever this machine holds.
 const GRANTS_WHERE_ROOT_HAS_ONLY_SH: &str = "#!/bin/sh
 shift
+[ \"$1\" = true ] && exit 0
 sh=$(command -v sh)
 PATH=/lusid-test-no-such-dir
 export PATH
@@ -57,37 +69,82 @@ exit 125
 /// What a real `sudo` hands its helper as the prompt, for a user `mikey`.
 const PROMPT: &str = "[sudo] password for mikey: ";
 
-/// A `sudo` that grants as [`GRANTS`] does, and first writes the program
+/// A `sudo` that grants as [`GRANTS`] does, and first appends the program
 /// the helper it was named leads to and the helper's mark, as it finds
-/// each in its environment, as the two lines of `named`. The helper is a
-/// link to the worker's binary for as long as the worker runs, which it
-/// does while its `sudo` does.
+/// each in its environment, as two lines of `named`, for each time it is
+/// started. The helper is a link to the worker's binary for as long as the
+/// worker runs, which it does while its `sudo` does.
 fn grants_and_writes_its_helper_to(named: &Path) -> String {
     GRANTS.replacen(
         "shift\n",
         &format!(
-            "shift\nprintf '%s\\n%s\\n' \"$(readlink -f \"${{SUDO_ASKPASS-}}\")\" \"${{LUSID_ASKPASS-}}\" > '{}'\n",
+            "shift\nprintf '%s\\n%s\\n' \"$(readlink -f \"${{SUDO_ASKPASS-}}\")\" \"${{LUSID_ASKPASS-}}\" >> '{}'\n",
             named.display()
         ),
         1,
     )
 }
 
-/// A `sudo` that wants a password, as sudo 1.9.16p2 was seen to: it runs
-/// the helper `SUDO_ASKPASS` names, once, with the prompt as its one
-/// argument, and reads the password from the helper's stdout. Where it
-/// reads none it runs nothing, says so in sudo's two lines and exits 1.
-/// Where it reads one it grants. It appends what the helper wrote on its
-/// stdout, in brackets, and how the helper exited to `asked`, a line for
-/// each time it asked.
-fn asks_and_writes_what_the_helper_said_to(asked: &Path) -> String {
+/// The password the stub `sudo` of [`wants_a_password`] grants on.
+const PASSWORD: &str = "rehearsal-hunter2";
+
+/// A `sudo` that wants a password, as sudo 1.9.16p2 was seen to:
+///
+/// - It runs the helper `SUDO_ASKPASS` names with the prompt as its one
+///   argument, and with its own stdin and stderr, and reads the password
+///   from the helper's stdout.
+/// - Where it reads none it runs nothing, says so and exits 1.
+/// - Where it reads a wrong one it says `Sorry, try again.` and asks again,
+///   three times at most.
+/// - Where it reads [`PASSWORD`] it grants, and keeps that for the process
+///   that started it: a later start by the same parent asks nothing.
+///
+/// It appends to `asked`, a line for each time it asked: what the helper
+/// wrote on its stdout, in brackets, how the helper exited, and the
+/// helper's mark. Its grants are files beside `asked`.
+fn wants_a_password(asked: &Path) -> String {
     format!(
         "#!/bin/sh
 [ \"$1\" = -A ] || {{ echo \"the stub sudo was not called with -A: $*\" >&2; exit 97; }}
 shift
+granted='{asked}'.granted.$PPID
+if [ ! -e \"$granted\" ]; then
+  [ -n \"${{SUDO_ASKPASS-}}\" ] || {{ echo 'sudo: no askpass program specified, try setting SUDO_ASKPASS' >&2; exit 1; }}
+  wrong=0
+  while :; do
+    password=$(\"$SUDO_ASKPASS\" '{PROMPT}')
+    echo \"[$password] $? ${{LUSID_ASKPASS-}}\" >> '{asked}'
+    if [ -z \"$password\" ]; then
+      echo 'sudo: no password was provided' >&2
+      if [ $wrong -eq 0 ]; then echo 'sudo: a password is required' >&2; else echo \"sudo: $wrong incorrect password attempt\" >&2; fi
+      exit 1
+    fi
+    [ \"$password\" = '{PASSWORD}' ] && break
+    wrong=$((wrong + 1))
+    [ $wrong -lt 3 ] || {{ echo 'sudo: 3 incorrect password attempts' >&2; exit 1; }}
+    echo 'Sorry, try again.' >&2
+  done
+  : > \"$granted\"
+fi
+exec \"$@\"
+",
+        asked = asked.display()
+    )
+}
+
+/// A `sudo` whose grant has run out by the run's second call of it: it
+/// grants the command a run authenticates with, `true`, and asks nothing
+/// for it, and at every other call asks as [`wants_a_password`] does, of a
+/// helper whose stdin is no pipe of the run's.
+fn asks_after_the_start_and_writes_what_the_helper_said_to(asked: &Path) -> String {
+    format!(
+        "#!/bin/sh
+[ \"$1\" = -A ] || {{ echo \"the stub sudo was not called with -A: $*\" >&2; exit 97; }}
+shift
+[ \"$1\" = true ] && exit 0
 [ -n \"${{SUDO_ASKPASS-}}\" ] || {{ echo 'sudo: no askpass program specified, try setting SUDO_ASKPASS' >&2; exit 1; }}
 password=$(\"$SUDO_ASKPASS\" '{PROMPT}' </dev/null)
-echo \"[$password] $?\" >> '{}'
+echo \"[$password] $? ${{LUSID_ASKPASS-}}\" >> '{}'
 [ -n \"$password\" ] || {{ echo 'sudo: no password was provided' >&2; echo 'sudo: a password is required' >&2; exit 1; }}
 exec \"$@\"
 ",
@@ -279,7 +336,7 @@ fn helper_said(prompt: &str) -> String {
 }
 
 #[test]
-fn under_a_sudo_that_wants_no_password_a_sudo_item_is_applied_and_the_helper_the_worker_named_is_never_run()
+fn under_a_sudo_that_wants_no_password_the_run_writes_no_ask_and_the_helper_the_worker_named_is_never_run()
  {
     let scratch = Scratch::where_a_program_runs();
     let named = scratch.dir.path().join("named");
@@ -291,43 +348,67 @@ fn under_a_sudo_that_wants_no_password_a_sudo_item_is_applied_and_the_helper_the
     assert_eq!(run.code, Some(0), "{run}");
     let succeeded = json!({ "RunEnded": { "Succeeded": { "had_changes": true } } });
     assert_eq!(run.events.last(), Some(&succeeded), "{run}");
-    // `sudo` was named the worker's own binary, with the mark that tells
-    // the worker `sudo` started it.
+    assert_eq!(run.events_named(ASKS).len(), 0, "{run}");
+    // `sudo` was named the worker's own binary at each start, with the
+    // mark that tells the worker `sudo` started it: first the one that has
+    // the helper read its stdin, for the start the run authenticates with,
+    // and then the one that has it answer nothing.
     let named = fs::read_to_string(&named).expect("the stub wrote what it was named");
     let worker = fs::canonicalize(worker()).expect("the built worker is there");
-    assert_eq!(named, format!("{}\n1\n", worker.display()), "{run}");
+    let named: Vec<&str> = named.lines().collect();
+    let (helpers, marks): (Vec<&str>, Vec<&str>) =
+        named.chunks(2).map(|start| (start[0], start[1])).unzip();
+    assert!(
+        helpers.iter().all(|helper| Path::new(helper) == worker),
+        "{named:?}"
+    );
+    assert_eq!(marks[0], "stdin", "{named:?}");
+    assert!(marks.len() > 1, "{named:?}");
+    assert!(marks[1..].iter().all(|mark| *mark == "1"), "{named:?}");
     // The helper writes a line wherever it runs, and the run holds none.
-    let said = helper_said(PROMPT);
-    assert!(!run.stdout.contains(&said), "{run}");
-    assert!(!run.stderr.contains(&said), "{run}");
+    for said in [helper_said(PROMPT), "sudo asks:".to_owned()] {
+        assert!(!run.stdout.contains(&said), "{run}");
+        assert!(!run.stderr.contains(&said), "{run}");
+    }
 }
 
+/// After the start a run gives no password and asks nobody: where `sudo`
+/// runs the helper again later, as when what it granted has run out, the
+/// helper answers nothing and the step fails by `sudo`'s own words.
 #[test]
-fn under_a_sudo_that_wants_a_password_the_helper_is_run_with_the_prompt_as_its_one_argument_and_answers_nothing()
- {
+fn where_sudo_asks_again_after_the_run_s_start_the_helper_answers_nothing_and_the_run_asks_nobody()
+{
     let scratch = Scratch::where_a_program_runs();
     let asked = scratch.dir.path().join("asked");
-    let sudo = asks_and_writes_what_the_helper_said_to(&asked);
+    let sudo = asks_after_the_start_and_writes_what_the_helper_said_to(&asked);
     let plan = format!("{PLAN}{COMMAND_INSTALL}");
 
-    let run = run_worker_with_programs(scratch.dir.path(), &plan, &["--yes"], &[("sudo", &sudo)]);
+    let run = run_worker_with_programs_answering(
+        scratch.dir.path(),
+        &plan,
+        &["--yes", "--answers"],
+        &[("sudo", &sudo)],
+        &[password(PASSWORD)],
+    );
 
-    // Asked once, at the run's first privileged step: the helper wrote no
-    // password and exited 1.
+    // Asked once, at the run's first privileged step after its start: the
+    // helper wrote no password and exited 1, under the mark that has it
+    // answer nothing.
     let asked = fs::read_to_string(&asked).expect("the stub asked the helper");
-    assert_eq!(asked, "[] 1\n", "{run}");
+    assert_eq!(asked, "[] 1 1\n", "{run}");
+    assert_eq!(run.events_named(ASKS).len(), 0, "{run}");
     // The helper names the prompt it was handed, in the step's error.
     let message = ending_error(&run)["message"].as_str().expect("a message");
     assert!(message.contains(&helper_said(PROMPT)), "{run}");
 }
 
 #[test]
-fn where_sudo_wants_a_password_a_preview_fails_in_the_probe_and_an_apply_at_the_operation_each_with_what_sudo_said()
+fn where_sudo_asks_again_after_the_run_s_start_a_preview_fails_in_the_probe_and_an_apply_at_the_operation_each_with_what_sudo_said()
  {
     // The probe of a `command` under `sudo: true` runs under `sudo`.
     let scratch = Scratch::where_a_program_runs();
     let asked = scratch.dir.path().join("asked");
-    let sudo = asks_and_writes_what_the_helper_said_to(&asked);
+    let sudo = asks_after_the_start_and_writes_what_the_helper_said_to(&asked);
     let run = run_worker_with_programs(
         scratch.dir.path(),
         &format!("{PLAN}{COMMAND_INSTALL}"),
@@ -339,10 +420,11 @@ fn where_sudo_wants_a_password_a_preview_fails_in_the_probe_and_an_apply_at_the_
     assert!(message.contains("sudo: a password is required"), "{run}");
 
     // The probe of a group runs no `sudo`, so the apply reaches the
-    // operation, which is the first thing of the run `sudo` is asked for.
+    // operation, which is the first thing after its start that `sudo` is
+    // asked for.
     let scratch = Scratch::where_a_program_runs();
     let asked = scratch.dir.path().join("asked");
-    let sudo = asks_and_writes_what_the_helper_said_to(&asked);
+    let sudo = asks_after_the_start_and_writes_what_the_helper_said_to(&asked);
     let run = run_worker_with_programs(
         scratch.dir.path(),
         &format!("{PLAN}{GROUP_PRESENT}"),
@@ -359,23 +441,527 @@ fn where_sudo_wants_a_password_a_preview_fails_in_the_probe_and_an_apply_at_the_
     );
     assert_eq!(run.events_named("OperationApplyStart").len(), 1, "{run}");
     let asked = fs::read_to_string(&asked).expect("the stub asked the helper");
-    assert_eq!(asked, "[] 1\n", "{run}");
+    assert_eq!(asked, "[] 1 1\n", "{run}");
     // An operation's output is streamed as it comes, so its error holds
     // the command and its exit, and the stream what `sudo` wrote.
     let message = error["message"].as_str().expect("a message");
     assert!(message.contains("sudo -A groupadd"), "{run}");
+    assert!(
+        printed(&run).contains("sudo: a password is required"),
+        "{run}"
+    );
+}
+
+/// Everything the operations of `run` printed, on both outputs, as the
+/// stream holds it.
+fn printed(run: &Run) -> String {
     let said: Vec<u8> = run
         .stdout
         .lines()
         .map(|line| serde_json::from_str::<Sequenced>(line).expect("a line of the stream"))
         .filter_map(|line| match line.event {
+            AppUpdate::OperationApplyStdout { stdout, .. } => Some(stdout),
             AppUpdate::OperationApplyStderr { stderr, .. } => Some(stderr),
             _ => None,
         })
         .flatten()
         .collect();
-    let said = String::from_utf8(said).expect("text");
-    assert!(said.contains("sudo: a password is required"), "{run}");
+    String::from_utf8(said).expect("text")
+}
+
+/// The event a run asks for the password with.
+const ASKS: &str = "SudoAsks";
+
+/// The event that says a probe has started, and the one that says an
+/// operation has.
+const PROBE_STARTS: &str = "ResourceStatesNodeStart";
+const OPERATION_STARTS: &str = "OperationApplyStart";
+
+/// Where the first event named `name` stands among those of `run`.
+fn first(run: &Run, name: &str) -> Option<usize> {
+    run.events
+        .iter()
+        .position(|event| event.get(name).is_some())
+}
+
+/// Run the worker over a plan of the one `item`, with `args`, on a machine
+/// whose `sudo` wants [`PASSWORD`], answered with `answers`: the run, and
+/// what the stub wrote of each time it asked its helper.
+fn where_sudo_asks(item: &str, args: &[&str], answers: &[Say]) -> (Run, String) {
+    let scratch = Scratch::where_a_program_runs();
+    let asked = scratch.dir.path().join("asked");
+    let sudo = wants_a_password(&asked);
+    let run = run_worker_with_programs_answering(
+        scratch.dir.path(),
+        &format!("{PLAN}{item}"),
+        args,
+        &[("sudo", &sudo)],
+        answers,
+    );
+    let asked = fs::read_to_string(&asked).unwrap_or_default();
+    (run, asked)
+}
+
+/// What the stub writes for a helper that handed it `password`, with the
+/// mark that has the helper read its stdin.
+fn handed(password: &str) -> String {
+    format!("[{password}] 0 stdin\n")
+}
+
+/// What the stub writes for a helper that was given nothing to hand over.
+const HANDED_NOTHING: &str = "[] 1 stdin\n";
+
+const SUCCEEDED_WITH_CHANGES: &str = r#"{"RunEnded":{"Succeeded":{"had_changes":true}}}"#;
+
+#[test]
+fn an_apply_with_a_sudo_item_writes_the_password_s_ask_before_any_operation_takes_the_password_from_its_stdin_hands_it_to_sudo_and_succeeds()
+ {
+    let (run, asked) = where_sudo_asks(
+        COMMAND_INSTALL,
+        &["--yes", "--answers"],
+        &[password(PASSWORD)],
+    );
+
+    assert_eq!(run.code, Some(0), "{run}");
+    let succeeded: Value = serde_json::from_str(SUCCEEDED_WITH_CHANGES).unwrap();
+    assert_eq!(run.events.last(), Some(&succeeded), "{run}");
+    // One ask, with sudo's prompt, ahead of every probe and operation.
+    let asks = run.events_named(ASKS);
+    assert_eq!(asks.len(), 1, "{run}");
+    assert_eq!(asks[0]["prompt"], PROMPT.trim_end(), "{run}");
+    let ask = first(&run, ASKS).expect("the ask");
+    assert!(
+        first(&run, PROBE_STARTS).is_some_and(|probe| ask < probe),
+        "{run}"
+    );
+    assert!(
+        first(&run, OPERATION_STARTS).is_some_and(|operation| ask < operation),
+        "{run}"
+    );
+    // `sudo` was handed that password, once: the probe and the install
+    // under `sudo` after it found what the first start was granted.
+    assert_eq!(asked, handed(PASSWORD), "{run}");
+}
+
+/// Attach to the one run of `scratch` as a front end that answers, through
+/// a worker in its reading mode, and read as far as the password's ask.
+fn attached_at_the_password_s_ask(scratch: &Scratch) -> (Worker, Value) {
+    let kept = records(scratch.dir.path());
+    assert_eq!(kept.len(), 1, "one record: {kept:?}");
+    let front_end = start_read(
+        scratch.dir.path(),
+        &["--show-run", &kept[0].0, "--follow", "--answers"],
+    );
+    let (_, _, ask) = read_as_far_as(&front_end, ASKS);
+    (front_end, ask)
+}
+
+/// Write `line` on the stdin of `worker`.
+fn say(worker: &mut Worker, line: &str) {
+    let stdin = worker.stdin.as_mut().expect("the stdin is a pipe");
+    stdin.write_all(line.as_bytes()).expect("write the line");
+    stdin.flush().expect("flush the line");
+}
+
+/// A worker started over a plan of the one `item` with `args`, on a
+/// machine whose `sudo` wants [`PASSWORD`], which has written the
+/// password's ask: the worker, the rest of its stream, the token of the
+/// ask, and where the stub writes what it asked.
+fn started_where_sudo_asks(
+    scratch: &Scratch,
+    item: &str,
+    args: &[&str],
+) -> (
+    Worker,
+    std::io::BufReader<crate::harness::Reading>,
+    String,
+    std::path::PathBuf,
+) {
+    let asked = scratch.dir.path().join("asked");
+    let sudo = wants_a_password(&asked);
+    let path = path_with_programs(scratch.dir.path(), &[("sudo", &sudo)]);
+    let path = path.into_string().expect("a PATH of text");
+    let worker = start_worker(
+        scratch.dir.path(),
+        &format!("{PLAN}{item}"),
+        args,
+        &[("PATH", path)],
+    );
+    let (stream, _, ask) = read_as_far_as(&worker, ASKS);
+    let token = ask["token"].as_str().expect("a token").to_owned();
+    (worker, stream, token, asked)
+}
+
+/// The rest of `stream`, to its end.
+fn the_rest(mut stream: std::io::BufReader<crate::harness::Reading>) -> String {
+    within_budget("the stream to end", move || {
+        let mut rest = String::new();
+        stream.read_to_string(&mut rest).expect("read the stream");
+        rest
+    })
+}
+
+/// The last event of the lines `stream` holds.
+fn last_event(stream: &str) -> Value {
+    let line = stream.lines().last().expect("a last line");
+    let mut line: Value = serde_json::from_str(line).expect("a line is one JSON value");
+    line["event"].take()
+}
+
+/// The starter holds its stdin open and says nothing, so someone is there,
+/// and the password comes by the run's road: a worker in its reading mode
+/// that follows the run passes the line on.
+#[test]
+fn an_apply_takes_the_password_by_its_road_from_a_reading_worker_started_with_answers_and_succeeds()
+{
+    let scratch = Scratch::where_a_program_runs();
+    let (starter, stream, token, asked) =
+        started_where_sudo_asks(&scratch, COMMAND_INSTALL, &["--yes", "--answers"]);
+    let (mut front_end, read) = attached_at_the_password_s_ask(&scratch);
+    assert_eq!(read["token"], token, "both read the one ask");
+
+    say(&mut front_end, &password_line(&token, PASSWORD));
+
+    let rest = the_rest(stream);
+    let succeeded: Value = serde_json::from_str(SUCCEEDED_WITH_CHANGES).unwrap();
+    assert_eq!(last_event(&rest), succeeded, "{rest}");
+    let (code, _, stderr) = wait_for(starter);
+    assert_eq!(code, Some(0), "{stderr}");
+    let asked = fs::read_to_string(&asked).expect("the stub asked the helper");
+    assert_eq!(asked, handed(PASSWORD), "{stderr}");
+    let (_, _, logged) = wait_for(front_end);
+    assert!(!logged.contains(PASSWORD), "{logged}");
+}
+
+/// Every record `dir` keeps, one after another.
+fn every_record(dir: &Path) -> String {
+    let kept = records(dir);
+    assert!(!kept.is_empty(), "a record is kept");
+    kept.into_iter().map(|(_, record)| record).collect()
+}
+
+/// The password is handed to `sudo` and to nothing else. A line that is a
+/// good answer, one that is no answer and holds it, and one that comes
+/// while no ask stands, each leave it out of the stream, the run's record
+/// and the worker's log at its most talkative.
+#[test]
+fn a_password_is_in_no_event_no_record_and_no_log_at_debug_for_a_good_answer_a_malformed_line_and_one_that_came_while_no_ask_stood()
+ {
+    let good = password(PASSWORD);
+    // Whole, and with a key more than a password's line holds.
+    let malformed = Say::Holding(format!(
+        "{}\n",
+        json!({ "token": crate::harness::TOKEN, "action": "password", "password": PASSWORD, "more": 1 })
+    ));
+    // No JSON at all.
+    let bare = Say::Line(format!("{PASSWORD}\n"));
+    // The second is read once the first has answered the ask, and the
+    // third names an ask the run never made.
+    let stray = Say::Holding(format!(
+        "{}{}{}",
+        password_line(crate::harness::TOKEN, PASSWORD),
+        password_line(crate::harness::TOKEN, PASSWORD),
+        password_line("00000000000000000000000000000000", PASSWORD),
+    ));
+    let cases = [
+        ("good", good, Some(0)),
+        ("malformed", malformed, Some(130)),
+        ("bare", bare, Some(130)),
+        ("stray", stray, Some(0)),
+    ];
+    for (case, said, code) in cases {
+        let scratch = Scratch::where_a_program_runs();
+        let asked = scratch.dir.path().join("asked");
+        let sudo = wants_a_password(&asked);
+        let run = run_worker_with_programs_answering(
+            scratch.dir.path(),
+            &format!("{PLAN}{COMMAND_INSTALL}"),
+            &["--yes", "--answers", "--log", "trace"],
+            &[("sudo", &sudo)],
+            &[said],
+        );
+
+        assert_eq!(run.code, code, "{case}: {run}");
+        assert_eq!(run.events_named(ASKS).len(), 1, "{case}: {run}");
+        assert!(!run.stdout.contains(PASSWORD), "{case}: the stream: {run}");
+        assert!(!run.stderr.contains(PASSWORD), "{case}: the log: {run}");
+        let record = every_record(scratch.dir.path());
+        assert!(!record.contains(PASSWORD), "{case}: the record: {record}");
+        // The log did run at its most talkative, and says of each line no
+        // more than that it came.
+        assert!(run.stderr.contains("DEBUG"), "{case}: {run}");
+        if case == "stray" {
+            assert!(
+                run.stderr.contains("dropped a password's line"),
+                "{case}: {run}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_run_with_no_privileged_step_starts_no_sudo() {
+    // A `sudo` that says it was started, and grants nothing.
+    let said = |started: &Path| {
+        format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\nexit 1\n",
+            started.display()
+        )
+    };
+    // An apply of a `command` with no `sudo: true`, and a preview of a
+    // group, whose probe reads the group database as the worker's user.
+    let cases = [
+        (FIRST.to_owned(), "--yes"),
+        (format!("{PLAN}{GROUP_PRESENT}"), "--preview"),
+    ];
+    for (plan, flag) in cases {
+        let scratch = Scratch::where_a_program_runs();
+        let started = scratch.dir.path().join("started");
+        let sudo = said(&started);
+
+        let run = run_worker_with_programs(scratch.dir.path(), &plan, &[flag], &[("sudo", &sudo)]);
+
+        assert_eq!(run.code, Some(0), "{flag}: {run}");
+        assert_eq!(run.events_named(ASKS).len(), 0, "{flag}: {run}");
+        assert!(!started.exists(), "{flag}: sudo was started: {run}");
+    }
+}
+
+#[test]
+fn a_preview_asks_for_the_password_before_its_first_privileged_probe_and_an_apply_before_its_first_change_and_before_any_ask_about_a_change()
+ {
+    let (preview, asked) = where_sudo_asks(
+        COMMAND_INSTALL,
+        &["--preview", "--answers"],
+        &[password(PASSWORD)],
+    );
+    assert_eq!(preview.code, Some(0), "{preview}");
+    assert_eq!(preview.events_named("ChangeSet").len(), 1, "{preview}");
+    let ask = first(&preview, ASKS).expect("the preview asks");
+    assert!(
+        first(&preview, PROBE_STARTS).is_some_and(|probe| ask < probe),
+        "{preview}"
+    );
+    assert_eq!(asked, handed(PASSWORD), "{preview}");
+
+    // An apply that asks about each epoch: the password first, then the
+    // epoch, then the change.
+    let (apply, asked) = where_sudo_asks(
+        COMMAND_INSTALL,
+        &["--answers"],
+        &[password(PASSWORD), Say::Yes],
+    );
+    assert_eq!(apply.code, Some(0), "{apply}");
+    let order = [ASKS, PROBE_STARTS, "EpochReady", OPERATION_STARTS]
+        .map(|name| first(&apply, name).unwrap_or_else(|| panic!("no {name}: {apply}")));
+    assert!(order.is_sorted(), "{order:?}: {apply}");
+    assert_eq!(apply.events_named(ASKS).len(), 1, "{apply}");
+    assert_eq!(asked, handed(PASSWORD), "{apply}");
+}
+
+/// Beside `--preview` and beside `--yes`, `--answers` means one thing:
+/// whoever started the worker answers the password's ask. `--yes` itself
+/// is no password.
+#[test]
+fn a_preview_started_with_answers_and_an_apply_under_yes_and_answers_take_the_password_on_their_stdin_and_yes_alone_answers_no_password_s_ask()
+ {
+    for flags in [&["--preview", "--answers"][..], &["--yes", "--answers"]] {
+        let (run, asked) = where_sudo_asks(COMMAND_INSTALL, flags, &[password(PASSWORD)]);
+        assert_eq!(run.code, Some(0), "{flags:?}: {run}");
+        assert_eq!(asked, handed(PASSWORD), "{flags:?}: {run}");
+    }
+
+    let (run, asked) = where_sudo_asks(COMMAND_INSTALL, &["--yes"], &[]);
+    assert_needs_the_password(&run);
+    assert_eq!(asked, HANDED_NOTHING, "{run}");
+}
+
+/// The run ended as one that needs approval at the password's ask, exit 4,
+/// with that ask as its last, and neither probed nor ran anything.
+fn assert_needs_the_password(run: &Run) {
+    assert_eq!(run.code, Some(4), "{run}");
+    let needs = json!({ "RunEnded": { "NeedsApproval": {
+        "resource_epoch": 0,
+        "ask": "Sudo",
+        "differences": [],
+    } } });
+    let mut events = run.events.clone();
+    assert_eq!(events.pop(), Some(needs), "{run}");
+    assert!(
+        events.pop().is_some_and(|ask| ask.get(ASKS).is_some()),
+        "{run}"
+    );
+    assert_started_nothing(run);
+}
+
+/// The run made no probe and ran no operation.
+fn assert_started_nothing(run: &Run) {
+    for name in [PROBE_STARTS, OPERATION_STARTS, "EpochReady"] {
+        assert_eq!(run.events_named(name).len(), 0, "{name}: {run}");
+    }
+}
+
+#[test]
+fn with_no_front_end_that_answers_a_run_that_sudo_asks_for_a_password_ends_as_needing_approval_with_no_operation_run()
+ {
+    // No `--answers`, and a starter that leaves at once.
+    for flags in [&["--yes"][..], &["--preview"], &["--yes", "--answers"]] {
+        let (run, asked) = where_sudo_asks(COMMAND_INSTALL, flags, &[]);
+        assert_needs_the_password(&run);
+        assert_eq!(asked, HANDED_NOTHING, "{flags:?}: {run}");
+        let message = run.stderr.lines().last().unwrap_or_default();
+        assert!(
+            message.contains("nobody was there to give it"),
+            "{flags:?}: {run}"
+        );
+    }
+}
+
+#[test]
+fn a_wrong_password_ends_the_run_as_failed_with_what_sudo_said_no_operation_run_and_one_ask_in_its_stream()
+ {
+    let (run, asked) = where_sudo_asks(
+        COMMAND_INSTALL,
+        &["--yes", "--answers"],
+        &[password("not-the-password")],
+    );
+
+    assert_eq!(run.code, Some(2), "{run}");
+    let error = ending_error(&run);
+    assert_eq!(error["kind"], "Environment", "{run}");
+    let message = error["message"].as_str().expect("a message");
+    for said in ["Sorry, try again.", "sudo: 1 incorrect password attempt"] {
+        assert!(message.contains(said), "{run}");
+    }
+    assert!(!message.contains("not-the-password"), "{run}");
+    assert!(!message.contains("sudo asks:"), "{run}");
+    assert_eq!(run.events_named(ASKS).len(), 1, "{run}");
+    assert_started_nothing(&run);
+    // `sudo` asked again, and was given nothing the second time.
+    assert_eq!(
+        asked,
+        format!("{}{HANDED_NOTHING}", handed("not-the-password")),
+        "{run}"
+    );
+}
+
+/// A no to the password's ask, and a yes, which is no password.
+#[test]
+fn a_refusal_to_give_the_password_ends_the_run_as_aborted_at_that_ask_and_so_does_a_yes() {
+    for (said, by) in [(Say::No, "No"), (Say::Yes, "NotAnAnswer")] {
+        let (run, asked) = where_sudo_asks(COMMAND_INSTALL, &["--yes", "--answers"], &[said]);
+
+        assert_eq!(run.code, Some(130), "{by}: {run}");
+        let aborted = json!({ "RunEnded": { "Aborted": {
+            "resource_epoch": 0,
+            "at": "SudoAsk",
+            "by": by,
+        } } });
+        assert_eq!(run.events.last(), Some(&aborted), "{by}: {run}");
+        assert_started_nothing(&run);
+        assert_eq!(asked, HANDED_NOTHING, "{by}: {run}");
+    }
+}
+
+/// A cancel is heard while the run waits on a password, as at any ask, and
+/// the `sudo` that waits ends: its helper is given nothing.
+#[test]
+fn a_cancel_ends_a_run_that_waits_on_a_password_as_aborted_and_ends_the_sudo_that_waits() {
+    let scratch = Scratch::where_a_program_runs();
+    let (starter, stream, _token, asked) =
+        started_where_sudo_asks(&scratch, COMMAND_INSTALL, &["--yes", "--answers"]);
+    let kept = records(scratch.dir.path());
+
+    let (code, _, stderr) = read_with(scratch.dir.path(), &["--cancel-run", &kept[0].0]);
+    assert_eq!(code, Some(0), "{stderr}");
+
+    let rest = the_rest(stream);
+    let aborted = json!({ "RunEnded": { "Aborted": {
+        "resource_epoch": 0,
+        "at": "SudoAsk",
+        "by": "Cancel",
+    } } });
+    assert_eq!(last_event(&rest), aborted, "{rest}");
+    // The starter's stdin was open all along.
+    let (code, _, stderr) = wait_for(starter);
+    assert_eq!(code, Some(130), "{stderr}");
+    let asked = fs::read_to_string(&asked).expect("the stub asked the helper");
+    assert_eq!(asked, HANDED_NOTHING, "{stderr}");
+}
+
+/// A `command` under `sudo: true` whose install prints [`PASSWORD`], and
+/// whose text does not hold it: what a plan names itself is the plan's.
+fn command_that_prints_the_password() -> String {
+    let (first, second) = PASSWORD.split_once('-').expect("the password has a `-`");
+    COMMAND_INSTALL.replace(
+        r#"install: "true""#,
+        &format!(r#"install: "printf 'the password is %s-%s, as given' {first} {second}""#),
+    )
+}
+
+#[test]
+fn a_command_that_prints_the_password_has_redacted_in_its_place_on_the_stream() {
+    let (run, _) = where_sudo_asks(
+        &command_that_prints_the_password(),
+        &["--yes", "--answers"],
+        &[password(PASSWORD)],
+    );
+
+    assert_eq!(run.code, Some(0), "{run}");
+    let printed = printed(&run);
+    assert!(
+        printed.contains("the password is <redacted>, as given"),
+        "{printed}: {run}"
+    );
+    assert!(!printed.contains(PASSWORD), "{printed}");
+    assert!(!run.stdout.contains(PASSWORD), "{run}");
+}
+
+/// The worker, started as `sudo` starts the helper of the one start a run
+/// authenticates with: the mark says the password is on its stdin, which
+/// holds `given` and then ends.
+fn as_sudo_starts_the_helper_that_reads_its_stdin(given: &str) -> std::process::Output {
+    let mut helper = Command::new(worker());
+    helper
+        .arg(PROMPT)
+        .env_clear()
+        .env("LUSID_ASKPASS", "stdin")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let given = given.to_owned();
+    within_budget("the helper to end", move || {
+        let mut helper = helper.spawn().expect("start the worker as the helper");
+        let mut stdin = helper.stdin.take().expect("the stdin is a pipe");
+        stdin.write_all(given.as_bytes()).expect("write the stdin");
+        drop(stdin);
+        helper.wait_with_output().expect("wait on the helper")
+    })
+}
+
+#[test]
+fn the_helper_of_the_start_a_run_authenticates_with_says_that_sudo_asks_and_prints_the_one_line_its_stdin_gives_or_nothing()
+ {
+    let asks = format!("lusid-apply: sudo asks: {}\n", PROMPT.trim_end());
+
+    // One line, and nothing past it.
+    let output =
+        as_sudo_starts_the_helper_that_reads_its_stdin("hunter2 and more\nthe next line\n");
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "hunter2 and more\n"
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stderr), asks);
+
+    // A stdin that ends with no whole line gives nothing: an empty line
+    // would read as a wrong password.
+    for nothing in ["", "no line end"] {
+        let output = as_sudo_starts_the_helper_that_reads_its_stdin(nothing);
+        assert_eq!(output.status.code(), Some(1), "{nothing:?}");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "", "{nothing:?}");
+        assert_eq!(String::from_utf8_lossy(&output.stderr), asks, "{nothing:?}");
+    }
 }
 
 /// The worker, started as `sudo` starts its helper: the mark in its

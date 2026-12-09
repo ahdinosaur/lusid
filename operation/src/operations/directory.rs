@@ -82,6 +82,21 @@ pub enum DirectoryOperation {
     },
 }
 
+impl DirectoryOperation {
+    /// Whether the operation shells out under `sudo`: its item's `sudo: true`.
+    pub fn under_sudo(&self) -> bool {
+        match self {
+            DirectoryOperation::Create { sudo, .. }
+            | DirectoryOperation::CreateSymlink { sudo, .. }
+            | DirectoryOperation::CopyTree { sudo, .. }
+            | DirectoryOperation::Remove { sudo, .. }
+            | DirectoryOperation::RemoveEntries { sudo, .. }
+            | DirectoryOperation::ChangeMode { sudo, .. }
+            | DirectoryOperation::ChangeOwner { sudo, .. } => *sudo,
+        }
+    }
+}
+
 /// Is `name` one entry of a directory: a single path component that is
 /// neither empty, `.` nor `..`, and holds no `/` and no NUL byte?
 ///

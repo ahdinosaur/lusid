@@ -389,6 +389,10 @@ pub(crate) fn digest(update: &AppUpdate, app: &AppView) -> Option<String> {
             summary.atoms_changed,
             summary.handlers.len(),
         )),
+        // As an epoch's ask: this log gives no password, so the run ends
+        // at the ask as one that needs approval, unless a front end that
+        // answers is attached to it.
+        AppUpdate::SudoAsks { prompt, .. } => Some(format!("[sudo asks] for a password: {prompt}")),
         AppUpdate::UnknownsAppliedOffline {
             resource_epoch,
             summary,
@@ -1892,6 +1896,39 @@ mod tests {
         assert_eq!(
             said(AbortedAt::Probes, AbortedBy::Signal),
             "run aborted at epoch 1, before its probes: a signal told its worker to stop"
+        );
+    }
+
+    /// The plain log gives no password, so it says that `sudo` asked, with
+    /// `sudo`'s own prompt, and then how the run ended at that ask.
+    #[test]
+    fn the_plain_log_says_that_sudo_asked_for_a_password_and_how_a_run_ended_at_that_ask() {
+        let asks = AppUpdate::SudoAsks {
+            token: AskToken::of([7; AskToken::BYTES]),
+            prompt: "[sudo] password for me:".into(),
+        };
+        assert_eq!(
+            digest(&asks, &AppView::default()).as_deref(),
+            Some("[sudo asks] for a password: [sudo] password for me:")
+        );
+
+        let unanswered = RunEnding::NeedsApproval {
+            resource_epoch: 0,
+            ask: EpochAsk::Sudo,
+            differences: Vec::new(),
+        };
+        assert_eq!(
+            digest(&ended(unanswered), &AppView::default()).unwrap(),
+            "run needs approval at epoch 1: sudo asked for a password, and nobody was there to give it"
+        );
+        let refused = RunEnding::Aborted {
+            resource_epoch: 0,
+            at: AbortedAt::SudoAsk,
+            by: AbortedBy::No,
+        };
+        assert_eq!(
+            digest(&ended(refused), &AppView::default()).unwrap(),
+            "run aborted at epoch 1, before its probes, at the ask for the sudo password: a front end said no"
         );
     }
 

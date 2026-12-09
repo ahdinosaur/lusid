@@ -68,6 +68,18 @@ pub enum PodmanOperation {
     },
 }
 
+impl PodmanOperation {
+    /// Whether the operation runs `podman` under `sudo`: root's containers.
+    pub fn under_sudo(&self) -> bool {
+        match self {
+            PodmanOperation::Create { sudo, .. }
+            | PodmanOperation::Start { sudo, .. }
+            | PodmanOperation::Stop { sudo, .. }
+            | PodmanOperation::Remove { sudo, .. } => *sudo,
+        }
+    }
+}
+
 impl Display for PodmanOperation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let prefix = |sudo: bool| if sudo { "[sudo] " } else { "" };

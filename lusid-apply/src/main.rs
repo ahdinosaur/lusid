@@ -22,7 +22,9 @@
 //!   no fact off its machine in its place. So is a run with no `--set`, or
 //!   one whose `--set` is no set's name. A run whose
 //!   `--system` declares another OS than the machine's exits `2` too, by
-//!   its final event, before any probe.
+//!   its final event, before any probe. So does a run with a step under
+//!   `sudo` that `sudo` did not grant root as it began, as where the
+//!   password it was given is wrong.
 //! - `3` where the change set of `--change-set` was not applied in full:
 //!   it was refused before any probe, or the run stopped at an epoch that
 //!   is not as it approved: the machine or the plan has changed since the
@@ -31,7 +33,10 @@
 //! - `4` where a run needs approval: it asked, and nobody was there to
 //!   answer. Nothing failed. Under `--change-set` the ask is about an atom
 //!   the preview could not probe that turns out to change: a fresh preview
-//!   can probe that atom, and its change set holds the change.
+//!   can probe that atom, and its change set holds the change. An apply
+//!   or a preview that has a step under `sudo` ends so too where `sudo`
+//!   asks for a password and nobody was there to give it, before any
+//!   probe.
 //! - `5` where `--show-run` or `--cancel-run` names a run this machine
 //!   keeps no record of.
 //! - `7` where `--cancel-run` names a run that is over.
@@ -242,15 +247,23 @@ struct Cli {
     /// change as one `ChangeSet` event, with its digest, before the final
     /// event. A probe is a read, but for a `@resource/command` item, whose
     /// probe runs the plan's own `is_installed`.
+    ///
+    /// One thing a preview may ask: where it covers an atom that is probed
+    /// under `sudo`, and `sudo` wants a password, it asks for that, before
+    /// its first probe (`--answers`).
     #[arg(long = "preview", conflicts_with_all = ["parse_only", "yes"])]
     preview: bool,
 
-    /// Answer every ask of the run yes, unseen: the apply still emits
+    /// Answer every ask about a change yes, unseen: the apply still emits
     /// `EpochReady` before each epoch that has something to do, and reads
-    /// no answer. Without this flag, and with no change set, it goes on
-    /// once a front end that is attached as one that answers says yes.
+    /// no answer to it. Without this flag, and with no change set, it goes
+    /// on once a front end that is attached as one that answers says yes.
     /// Where none is attached, the run ends there as one that needs
     /// approval, with exit code 4.
+    ///
+    /// A yes is no password: where `sudo` asks the run for one, this flag
+    /// answers nothing, and the run asks whoever is attached as one that
+    /// answers (`--answers`).
     #[arg(long = "yes", short = 'y')]
     yes: bool,
 
@@ -270,16 +283,27 @@ struct Cli {
     /// `{"token":"9f86d081884c7d659a2feaa0c55ad015","action":"apply"}` or
     /// `"abort"`. It is there until that stdin closes.
     ///
-    /// On a run that asks, an apply with no `--yes`, the answers are to
-    /// this run's asks. With `--show-run` and `--follow` they are to the
-    /// asks of the run that is followed, which this start passes on to it.
-    /// Refused beside `--from`: a front end that has not read a run from
-    /// its start has not seen what a yes would approve.
+    /// On an apply or a preview, the answers are to this run's asks: an
+    /// apply's asks about a change, which `--yes` answers in their place,
+    /// and the one ask every such run may make, for the password `sudo`
+    /// wants, `SudoAsks`. That one is answered by a line that holds its
+    /// `token` and the password, as
+    /// `{"token":"9f86d081884c7d659a2feaa0c55ad015","action":"password","password":"<the password>"}`,
+    /// and refused by an `"abort"`. So beside `--preview` and beside
+    /// `--yes` this flag means one thing: whoever started the worker
+    /// answers the password's ask. With `--show-run` and `--follow` the
+    /// answers are to the asks of the run that is followed, which this
+    /// start passes on to it. Refused beside `--from`: a front end that
+    /// has not read a run from its start has not seen what a yes would
+    /// approve.
     ///
     /// A run asks whoever is attached so when it asks. Where nobody is, or
     /// each who was has left with no answer, the run ends there as one
     /// that needs approval, with exit code 4. A no ends it as aborted.
-    #[arg(long = "answers", conflicts_with_all = ["parse_only", "preview", "yes", "list_runs", "from"])]
+    ///
+    /// SECURITY: no line read here is logged, at any level, and a password
+    /// is in no event and no record.
+    #[arg(long = "answers", conflicts_with_all = ["parse_only", "list_runs", "from"])]
     answers: bool,
 
     /// What whoever handed the change set over calls it: the file a person

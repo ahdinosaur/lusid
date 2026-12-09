@@ -62,6 +62,16 @@ impl Redactor {
         Self { secrets }
     }
 
+    /// Look for `secret` too, from here on: a plaintext that came to be
+    /// known after the redactor was made, as a password a run was given.
+    /// A clone made before this does not hold it. A secret whose
+    /// [`pattern`] is empty is left out: there is nothing of it to find.
+    pub fn hold(&mut self, secret: Secret) {
+        if !pattern(&secret).is_empty() {
+            self.secrets.push(secret);
+        }
+    }
+
     /// The patterns looked for, none of them empty.
     fn patterns(&self) -> impl Iterator<Item = &str> {
         self.secrets.iter().map(pattern)
@@ -220,6 +230,25 @@ mod tests {
             .map(|(k, v)| ((*k).to_owned(), secret_of(v)))
             .collect();
         Secrets::from_values(values)
+    }
+
+    #[test]
+    fn a_secret_held_after_the_redactor_was_made_is_replaced_and_an_empty_one_is_looked_for_nowhere()
+     {
+        let mut redactor = secrets_from(&[("api_key", "supersecretvalue")]).redactor();
+        let before = redactor.clone();
+        redactor.hold(secret_of("rehearsal\n"));
+        redactor.hold(secret_of(""));
+
+        assert_eq!(
+            redactor.redact("got rehearsal and supersecretvalue"),
+            "got <redacted> and <redacted>"
+        );
+        assert_eq!(redactor.redact("nothing here"), "nothing here");
+        assert_eq!(
+            before.redact("got rehearsal and supersecretvalue"),
+            "got rehearsal and <redacted>"
+        );
     }
 
     #[test]

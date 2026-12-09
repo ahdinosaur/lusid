@@ -39,7 +39,7 @@ The examples below show the `event` alone.
 The first line of every stream is the version:
 
 ```json
-{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":38}}}
+{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":40}}}
 ```
 
 `version` is [`STREAM_VERSION`](src/lib.rs), a whole number. It goes up by
@@ -58,7 +58,7 @@ its version and not misread: version 38 has no `OperationApplyOutputWithheld`,
 which said that the stream held nothing of what an operation printed, and no
 `ResourcePrepare`. A line back to the producer that a producer of the
 version before would misread raises it too, though no event changes: version
-39 has the beat, which a producer of 38 reads as a no. The version is the one
+39 has the beat, which a producer of 38 reads as a no. Version 40 has the password's ask, `SudoAsks`, with the line that answers it and the two words an ending holds for it, `SudoAsk` and `Sudo`: a reader of 39 refuses the event, and a producer of 39 reads a password's line as a no. The version is the one
 word the two ends exchange before a front end writes anything, so a front end
 that refuses a stream by it writes no line its producer cannot read. The
 stream may still
@@ -111,7 +111,7 @@ record's first line, the version, and then the line whose `seq` is the
 point and every line after it:
 
 ```json
-{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":38}}}
+{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":40}}}
 {"seq":7,"at":"2026-12-06T02:36:43.151Z","event":{"ResourceStatesNodeStart":{"atom":"apt:curl"}}}
 {"seq":8,"at":"2026-12-06T02:36:43.160Z","event":{"ResourceStatesNodeComplete":{"atom":"apt:curl","state":"..."}}}
 ```
@@ -317,6 +317,20 @@ Outline:
    - A run of the whole plan sends none. Neither does a run that ends
      before it has worked the part out, as one whose selection names
      nothing does.
+   `SudoAsks { token, prompt }` - the password's ask, sent at most once, after `PipelineInfo` and before `RunCovers` and the first probe, by an apply or a preview that has a step under `sudo` on a machine whose `sudo` wants a password:
+
+   ```json
+   {"SudoAsks":{"token":"9f86d081884c7d659a2feaa0c55ad015","prompt":"[sudo] password for me:"}}
+   ```
+
+   - Such a run authenticates to `sudo` before anything else it does on the machine. Where `sudo` asks nothing, the event is not sent, and a run with no step under `sudo` sends none either. [`lusid-apply`](../lusid-apply/README.md#the-passwords-ask) says which runs have such a step.
+   - `token` is the ask's own name, an `AskToken`, as an `EpochReady` holds one (4d). `prompt` is what `sudo` asked with, for a front end to show.
+   - **No event holds a password.** A front end that is attached as one that answers gives it by one line back, a `SudoPassword`, which holds the ask's token: `{"token":"9f86d081884c7d659a2feaa0c55ad015","action":"password","password":"<the password>"}`. A line with a key more than those three is no password's line. `SudoPassword::line` builds the line, and refuses one longer than a line can be, `LINE_MAX`, 4096 bytes: a password of some four thousand bytes.
+   - A front end refuses with an `AskAnswer` that holds the token and says `"abort"`, and the run ends as `Aborted`, with `at` as `"SudoAsk"`. One that says `"apply"` is no answer: a yes is no password, so `--yes` answers no such ask either.
+   - A front end that shows the ask says that it is there with a `Beat`, as at an `EpochReady`.
+   - With nobody there to answer, the run ends as `NeedsApproval`, with `ask` as `"Sudo"` (5), before any probe. Where the password is wrong, it ends as `Failed`, with the kind `Environment`, before any probe.
+   - The producer hands the password to `sudo` and keeps it out of every event, its record and its log. From then on its redactor holds it, so the output of an op and an error's message hold `<redacted>` in its place.
+
 4. Per resource epoch, in strict order:
 
    a. **Probe**: per-atom `ResourceStatesNodeStart { atom }` /
@@ -430,10 +444,10 @@ Outline:
      nothing, so it ends with `had_changes` `false` whatever its change set
      holds. `lusid-apply` exits 0.
    - `{"RunEnded":{"Aborted":{"resource_epoch":0,"at":"Ask","by":"No"}}}` - the run was stopped in that epoch, zero-based. `lusid-apply` exits 130. Nothing was cut in the middle: every probe and every op the stream says started has its end in the stream too. Epochs before it stay applied, and so do the ops of this epoch that ran.
-     - `at` is where in the epoch the run stood: `"Probes"`, before the epoch's probes, none of which was made; `"Ask"`, at the ask (4d), before any of the epoch's ops; or `{"Operation":{"index":[3,1]}}`, before the op at that index, which did not start, with each op of the epoch before it run to its end.
+     - `at` is where in the epoch the run stood: `"Probes"`, before the epoch's probes, none of which was made; `"Ask"`, at the ask (4d), before any of the epoch's ops; or `{"Operation":{"index":[3,1]}}`, before the op at that index, which did not start, with each op of the epoch before it run to its end. One more is of no epoch: `"SudoAsk"`, at the password's ask, before the run's first probe, with `resource_epoch` as 0: nothing was probed or changed.
      - `by` is what stopped it: `"No"`, a front end said no to the ask; `"NotAnAnswer"`, a front end wrote a line that is no answer while the ask stood, so nobody said no outright; `"Cancel"`, a cancel that named the run; or `"Signal"`, `SIGTERM` or `SIGINT` to the producer's process.
      - A cancel is one line, `{"action":"cancel"}` (`CancelRun`), written where an answer is written. It names no ask, and the producer takes it wherever the run stands. [`lusid-apply`](../lusid-apply/README.md#canceling-a-run) says who may send one, and what a run that is canceled does with what it has out.
-   - `{"RunEnded":{"NeedsApproval":{"resource_epoch":3,"ask":"Unknown","differences":[{"atom":"command:check","difference":{"WasUnknown":{}}}]}}}` - the run asked at that epoch, zero-based, and nobody was there to answer (4d), so it stopped before any op of the epoch. It is no failure and no abort. `ask` is which ask it was, and the `EpochReady` before this event shows what it asked. For `Unknown`, in a run that applies a change set, `differences` holds each atom the preview could not probe that turns out to change as `WasUnknown`, in the epoch's order, and after them each handler their changes fire as `Handlers`, in the shape a run that is not as approved holds its differences in, below. For `Epoch`, in an apply with no change set, `differences` is empty. Epochs before it stay applied. `lusid-apply` exits 4.
+   - `{"RunEnded":{"NeedsApproval":{"resource_epoch":3,"ask":"Unknown","differences":[{"atom":"command:check","difference":{"WasUnknown":{}}}]}}}` - the run asked at that epoch, zero-based, and nobody was there to answer (4d), so it stopped before any op of the epoch. It is no failure and no abort. `ask` is which ask it was, and the `EpochReady` before this event shows what it asked. For `Unknown`, in a run that applies a change set, `differences` holds each atom the preview could not probe that turns out to change as `WasUnknown`, in the epoch's order, and after them each handler their changes fire as `Handlers`, in the shape a run that is not as approved holds its differences in, below. For `Epoch`, in an apply with no change set, `differences` is empty. For `Sudo`, the password's ask, which the `SudoAsks` before this event shows, `resource_epoch` is 0 and `differences` is empty: nobody was there to give the password, and nothing was probed or changed. Epochs before it stay applied. `lusid-apply` exits 4.
    - `{"RunEnded":{"Failed":{"error":{"kind":"Secrets","message":"..."}}}}` -
      the run stopped on an error, at any step above, the first included: a
      plan that does not load ends the stream with this event, straight

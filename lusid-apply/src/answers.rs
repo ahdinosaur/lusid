@@ -26,6 +26,15 @@
 //! holds no token, or a key more than its token and its yes or no, is no
 //! answer.
 //!
+//! One ask is no ask about a change: the password's, which `sudo` makes of
+//! the run ([`Wants::Password`]). Its answer is a [`SudoPassword`] line that
+//! holds its token, and a no to it is an answer that says `abort`. A yes
+//! is no password, so `--yes` answers no such ask: the run reads its doors
+//! for it as any run does. No line a front end wrote is logged, whatever it
+//! reads as: any of them may hold a password, one that does not parse and
+//! one that came while no ask stood among them. A line's bytes are zeroed
+//! once it is read.
+//!
 //! A cancel is one line too, a [`CancelRun`], which names no ask
 //! ([`cancel`]). The run reads both doors from its start to its end, on a
 //! thread of its own ([`Listener`]), so a cancel is heard wherever the run
@@ -86,11 +95,18 @@ use nix::{
     sys::stat::Mode,
     unistd::{UnlinkatFlags, geteuid, mkfifoat, unlinkat},
 };
+use secrecy::{
+    ExposeSecret,
+    zeroize::{Zeroize, Zeroizing},
+};
 use thiserror::Error;
 use tokio::sync::{oneshot, watch};
 use tracing::{debug, info, warn};
 
-use lusid_apply_stdio::{AckAction, AskAnswer, AskToken, Beat, CancelRun, QUIET_LIMIT, RunName};
+use lusid_apply_stdio::{
+    AckAction, AskAnswer, AskToken, Beat, CancelRun, QUIET_LIMIT, RunName, SudoPassword,
+};
+use lusid_secrets::Secret;
 
 use crate::record::Held;
 
@@ -103,6 +119,9 @@ const ROAD_SUFFIX: &str = ".answers";
 /// answer, on the road and on the worker's stdin alike, however it was
 /// read.
 const LINE_MAX: usize = libc::PIPE_BUF;
+
+// A front end holds its lines to the length `lusid-apply-stdio` names.
+const _: () = assert!(LINE_MAX == lusid_apply_stdio::LINE_MAX);
 
 /// The name of the road of the run `run`, in the records' directory. It
 /// is built from a [`RunName`] alone, as a record's is, so it names a file
@@ -208,6 +227,47 @@ pub(crate) enum Answered {
     Quiet,
 }
 
+/// What an ask wants of whoever answers it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Wants {
+    /// A yes or a no to a change: an [`AskAnswer`]. `--yes` answers it.
+    Approval,
+
+    /// The password `sudo` asked for: a [`SudoPassword`], or an
+    /// [`AskAnswer`] that says `abort`, which refuses one. `--yes` is no
+    /// answer to it.
+    Password,
+}
+
+/// The ask a run stands at, as its front ends' lines are read for it: the
+/// token an answer names it by, and what it wants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Standing<'ask> {
+    token: &'ask AskToken,
+    wants: Wants,
+}
+
+impl<'ask> Standing<'ask> {
+    /// The ask that holds `token` and wants `wants`.
+    pub(crate) fn of(token: &'ask AskToken, wants: Wants) -> Self {
+        Self { token, wants }
+    }
+}
+
+/// A password a front end gave, as the run holds it for the moment it
+/// takes to hand over. Its bytes are zeroed when the last clone is dropped,
+/// and the run's redactor holds one. `Debug` prints nothing of it.
+#[derive(Debug, Clone)]
+pub(crate) struct Password(pub(crate) Secret);
+
+impl PartialEq for Password {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.expose_secret() == other.0.expose_secret()
+    }
+}
+
+impl Eq for Password {}
+
 /// A clock that only goes forward, which the time an ask has stood quiet
 /// is read off. The worker's is [`Monotonic`], and a test steps one of its
 /// own.
@@ -246,10 +306,13 @@ fn left_of_the_quiet(named: Duration, now: Duration) -> Option<Duration> {
 }
 
 /// What ended one wait on the front ends ([`Answers::attend`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Heard {
     /// The ask that stands was answered, or has nobody to answer it.
     Answered(Answered),
+
+    /// The ask that stands wants a password, and was given this one.
+    Password(Password),
 
     /// A cancel was read.
     Cancel,
@@ -261,7 +324,8 @@ pub(crate) enum Heard {
 
 /// Who a run hears from: whoever answers its asks, and whoever cancels it.
 pub(crate) struct Answers {
-    /// Every ask is answered yes, unseen: `--yes`.
+    /// Every ask about a change is answered yes, unseen: `--yes`. An ask
+    /// for a password is answered by a front end alone.
     yes: bool,
 
     /// The stdin the worker was started with, where whoever started it
@@ -276,14 +340,16 @@ pub(crate) struct Answers {
 }
 
 impl Answers {
-    /// Every ask is answered yes, and no answer is read. A cancel is still
-    /// read from `road`.
-    pub(crate) fn yes(road: Option<Road>) -> Self {
+    /// Every ask about a change is answered yes, and no answer to one is
+    /// read. A cancel is still read, and so is the answer to an ask for a
+    /// password, which a yes is not: on `stdin`, where whoever started the
+    /// worker answers there, and on `road`.
+    pub(crate) fn yes(stdin: Option<File>, road: Option<Road>) -> Self {
         Self {
             yes: true,
-            stdin: None,
+            stdin: stdin.map(Front::waited_for),
             road,
-            // Under `--yes` no ask waits, so the clock times nothing.
+            // Under `--yes` only the password's ask waits.
             clock: Box::new(Monotonic::start()),
         }
     }
@@ -310,8 +376,8 @@ impl Answers {
     }
 
     /// Read the front ends until something ends the wait. `asked` is the
-    /// token of the ask that stands, which the run has just written, and
-    /// `None` between asks.
+    /// ask that stands, which the run has just written, and `None` between
+    /// asks.
     ///
     /// - A cancel ends it, with or without an ask.
     /// - With an ask: an answer that holds its token, a line that is no
@@ -324,8 +390,8 @@ impl Answers {
     /// With no ask, every line that is no cancel is dropped, and kept for
     /// no later ask, and the wait has no limit. The wait blocks, so it is
     /// made off the runtime's own threads.
-    pub(crate) fn attend(&mut self, asked: Option<&AskToken>, wake: &PipeReader) -> Heard {
-        if self.yes && asked.is_some() {
+    pub(crate) fn attend(&mut self, asked: Option<Standing<'_>>, wake: &PipeReader) -> Heard {
+        if self.yes && asked.is_some_and(|asked| asked.wants == Wants::Approval) {
             return match self.hear(None) {
                 Took::Cancel => Heard::Cancel,
                 _ => Heard::Answered(Answered::Yes),
@@ -339,7 +405,7 @@ impl Answers {
     /// read `named`.
     fn attend_since(
         &mut self,
-        asked: Option<&AskToken>,
+        asked: Option<Standing<'_>>,
         mut named: Duration,
         wake: &PipeReader,
     ) -> Heard {
@@ -378,10 +444,11 @@ impl Answers {
     ///
     /// What was written is read before the clock is, so an answer or a
     /// beat that is in counts, however late the run comes to read it.
-    fn look(&mut self, asked: Option<&AskToken>, named: &mut Duration) -> Option<Heard> {
+    fn look(&mut self, asked: Option<Standing<'_>>, named: &mut Duration) -> Option<Heard> {
         loop {
             match self.hear(asked) {
                 Took::Answer(answer) => return Some(Heard::Answered(answer)),
+                Took::Password(password) => return Some(Heard::Password(password)),
                 Took::Cancel => return Some(Heard::Cancel),
                 // The line after it may say more, and so may the other
                 // door.
@@ -406,7 +473,7 @@ impl Answers {
     /// One look at both doors, with no wait: read what is there now, and
     /// say what it gave. [`Took::Open`] where nothing was said and someone
     /// is there, and [`Took::Closed`] where nobody is.
-    fn hear(&mut self, asked: Option<&AskToken>) -> Took {
+    fn hear(&mut self, asked: Option<Standing<'_>>) -> Took {
         let mut there = false;
         if let Some(stdin) = &mut self.stdin {
             match stdin.take(asked) {
@@ -473,10 +540,13 @@ fn poll_timeout(limit: Option<Duration>) -> PollTimeout {
 }
 
 /// What one look at a front end's lines gave.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Took {
     /// An answer to the ask that stands.
     Answer(Answered),
+
+    /// The password the ask that stands wants.
+    Password(Password),
 
     /// A cancel.
     Cancel,
@@ -533,13 +603,15 @@ impl Front {
 
     /// Read what is there now, with no wait, and say what it gave: of the
     /// ask whose token is `asked`, or with no ask standing.
-    fn take(&mut self, asked: Option<&AskToken>) -> Took {
+    fn take(&mut self, asked: Option<Standing<'_>>) -> Took {
         loop {
             if let Some(said) = said_in(&mut self.buffered, &mut self.overlong, asked) {
                 return said;
             }
-            let mut chunk = [0; LINE_MAX];
-            match self.read_now(&mut chunk) {
+            // A line may hold a password, so no copy of one outlives its
+            // read.
+            let mut chunk = Zeroizing::new([0; LINE_MAX]);
+            match self.read_now(chunk.as_mut_slice()) {
                 Ok(Some(0)) => return Took::Closed,
                 Ok(Some(read)) => self.buffered.extend_from_slice(&chunk[..read]),
                 Ok(None) => return Took::Open,
@@ -580,88 +652,152 @@ impl Front {
 
 /// Take the whole lines out of `buffered`, in order, as far as the first
 /// that says something to the run, and return what it said: a cancel, or
-/// an answer to the ask whose token is `asked`. `None` where no line that
-/// is in says anything. Never [`Took::Open`] or [`Took::Closed`].
+/// an answer to the ask `asked`. `None` where no line that is in says
+/// anything. Never [`Took::Open`] or [`Took::Closed`].
 ///
 /// - A cancel is one whether or not an ask stands.
-/// - An answer that holds another token than `asked` is dropped, and so is
-///   every answer while no ask stands: none is kept for a later ask.
-/// - A beat is told the same way: [`Took::Beat`] where it holds `asked`,
-///   and dropped where it holds another token or no ask stands.
-/// - A line that is neither is a no where an ask stands: consent is
+/// - An answer that holds another token than that of `asked` is dropped,
+///   and so is every answer while no ask stands: none is kept for a later
+///   ask.
+/// - A beat is told the same way: [`Took::Beat`] where it holds the token
+///   of `asked`, and dropped where it holds another or no ask stands.
+/// - A password's line is the answer to an ask that wants one
+///   ([`Wants::Password`]) and holds its token, and is dropped everywhere
+///   else. At such an ask an answer that says `abort` is a no, and one
+///   that says `apply` is no answer: a yes is no password.
+/// - A line that is none of these is a no where an ask stands: consent is
 ///   explicit, and anything else is not consent. With no ask it is
 ///   dropped, since outside an ask only a cancel stops a run.
 /// - A line longer than [`LINE_MAX`] is neither, whether its newline is in
 ///   yet or not, so that what a line is read as never turns on how many
 ///   reads it came in. `overlong` holds that such a line's newline is
 ///   still to come, so the rest of it is read as no line of its own.
-fn said_in(buffered: &mut Vec<u8>, overlong: &mut bool, asked: Option<&AskToken>) -> Option<Took> {
+///
+/// Nothing of a line is logged but its length, and neither is the error it
+/// failed to read with, which can quote the line: a line may hold a
+/// password whatever it reads as. Each line is zeroed once it is read, and
+/// so is `buffered` once it holds no part of one.
+fn said_in(
+    buffered: &mut Vec<u8>,
+    overlong: &mut bool,
+    asked: Option<Standing<'_>>,
+) -> Option<Took> {
+    let said = said_by_the_lines_of(buffered, overlong, asked);
+    if buffered.is_empty() {
+        // What a drained line leaves behind in the buffer's spare room.
+        buffered.zeroize();
+    }
+    said
+}
+
+/// [`said_in`], less the zeroing of a buffer that was read empty.
+fn said_by_the_lines_of(
+    buffered: &mut Vec<u8>,
+    overlong: &mut bool,
+    asked: Option<Standing<'_>>,
+) -> Option<Took> {
     loop {
         let line = match buffered.iter().position(|byte| *byte == b'\n') {
             Some(newline) => {
-                let line: Vec<u8> = buffered.drain(..=newline).collect();
+                let line: Zeroizing<Vec<u8>> = Zeroizing::new(buffered.drain(..=newline).collect());
                 if std::mem::take(overlong) {
                     continue;
                 }
                 (line.len() <= LINE_MAX).then_some(line)
             }
             None if *overlong => {
-                buffered.clear();
+                buffered.zeroize();
                 return None;
             }
             None if buffered.len() >= LINE_MAX => {
-                buffered.clear();
+                buffered.zeroize();
                 *overlong = true;
                 None
             }
             None => return None,
         };
         let Some(line) = line else {
-            if asked.is_some() {
-                warn!(
+            match asked {
+                Some(Standing {
+                    wants: Wants::Password,
+                    ..
+                }) => warn!(
+                    most = LINE_MAX,
+                    "a line a front end wrote is longer than a line can be, which is read as a no: a password that makes its line that long cannot be given to a run"
+                ),
+                Some(_) => warn!(
                     "a line a front end wrote is longer than an answer can be, which is read as a no"
-                );
-                return Some(Took::Answer(Answered::NotAnAnswer));
+                ),
+                None => {
+                    warn!(
+                        "dropped a line a front end wrote that is longer than a line can be: no ask stands"
+                    );
+                    continue;
+                }
             }
-            warn!(
-                "dropped a line a front end wrote that is longer than a line can be: no ask stands"
-            );
-            continue;
+            return Some(Took::Answer(Answered::NotAnAnswer));
         };
         if serde_json::from_slice::<CancelRun>(&line).is_ok() {
             return Some(Took::Cancel);
         }
+        let holds = asked.map(|asked| asked.token);
         if let Ok(beat) = serde_json::from_slice::<Beat>(&line) {
-            if asked == Some(&beat.token) {
+            if holds == Some(&beat.token) {
                 return Some(Took::Beat);
             }
             debug!(
                 holds = ?beat.token,
-                ?asked,
+                asked = ?holds,
                 "dropped a beat that does not hold the token of the ask the run stands at, or that came while none stands"
             );
             continue;
         }
+        if let Ok(given) = serde_json::from_slice::<SudoPassword>(&line) {
+            match asked {
+                Some(Standing {
+                    token,
+                    wants: Wants::Password,
+                }) if given.token == *token => {
+                    return Some(Took::Password(Password(Secret::new(given.password))));
+                }
+                _ => debug!(
+                    holds = ?given.token,
+                    asked = ?holds,
+                    "dropped a password's line that does not hold the token of an ask for a password the run stands at, or that came while none stands"
+                ),
+            }
+            continue;
+        }
         match (serde_json::from_slice::<AskAnswer>(&line), asked) {
-            (Ok(answer), Some(asked)) if answer.token == *asked => {
-                return Some(Took::Answer(match answer.action {
-                    AckAction::Apply => Answered::Yes,
-                    AckAction::Abort => Answered::No,
+            (Ok(answer), Some(asked)) if answer.token == *asked.token => {
+                return Some(Took::Answer(match (answer.action, asked.wants) {
+                    (AckAction::Apply, Wants::Approval) => Answered::Yes,
+                    (AckAction::Abort, _) => Answered::No,
+                    (AckAction::Apply, Wants::Password) => {
+                        warn!(
+                            "a front end said yes to the ask for a password, which is no password and is read as a no"
+                        );
+                        Answered::NotAnAnswer
+                    }
                 }));
             }
-            (Ok(answer), asked) => debug!(
+            (Ok(answer), _) => debug!(
                 holds = ?answer.token,
-                ?asked,
+                asked = ?holds,
                 "dropped an answer that does not hold the token of the ask the run stands at, or that came while none stands"
             ),
-            (Err(error), Some(_)) => {
-                let line = String::from_utf8_lossy(&line);
-                warn!(line = %line.trim(), %error, "a line a front end wrote is no answer, which is read as a no");
+            (Err(_), Some(_)) => {
+                warn!(
+                    bytes = line.len(),
+                    "a line a front end wrote is no answer, which is read as a no"
+                );
                 return Some(Took::Answer(Answered::NotAnAnswer));
             }
-            (Err(error), None) => {
-                let line = String::from_utf8_lossy(&line);
-                warn!(line = %line.trim(), %error, "dropped a line a front end wrote that is no answer and no cancel: no ask stands");
+            (Err(_), None) => {
+                warn!(
+                    bytes = line.len(),
+                    "dropped a line a front end wrote that is no answer and no cancel: no ask stands"
+                );
             }
         }
     }
@@ -732,7 +868,7 @@ impl Road {
     /// does not return at once for the ones that have gone (poll(2): a
     /// FIFO's read end keeps `POLLHUP` once its last writer has closed).
     /// `Err` is a road that could not be opened again.
-    fn take(&mut self, asked: Option<&AskToken>) -> io::Result<Took> {
+    fn take(&mut self, asked: Option<Standing<'_>>) -> io::Result<Took> {
         let took = self.front.take(asked);
         if let Took::Closed = took {
             // What was read with no newline before every front end was
@@ -740,7 +876,7 @@ impl Road {
             // writers' bytes never join: a part of a line that is still in
             // the pipe when the next writer writes does join that writer's
             // line, since a FIFO does not tell its writers apart.
-            self.front.buffered.clear();
+            self.front.buffered.zeroize();
             self.front.overlong = false;
             // The new read end is opened before the old one is closed, so
             // the FIFO is never without a reader, and what a front end
@@ -914,15 +1050,19 @@ enum Told {
     /// that an answer written from here on is still there for it.
     Stand(oneshot::Sender<()>),
 
-    /// The ask that holds this token is written: say what becomes of it.
-    Ask(AskToken, oneshot::Sender<Asked>),
+    /// The ask that holds this token is written, and wants this: say
+    /// what becomes of it.
+    Ask(AskToken, Wants, oneshot::Sender<Asked>),
 }
 
 /// What became of an ask, as the listener says it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Asked {
     /// It was answered, or has nobody to answer it.
     Answered(Answered),
+
+    /// It wanted a password, and was given this one.
+    Password(Password),
 
     /// A cancel was read, before the ask or while it stood.
     Cancel,
@@ -999,14 +1139,16 @@ impl Listener {
         }
     }
 
-    /// What becomes of the ask that holds `token`, which is written. It
-    /// waits for as long as someone is there and has not answered: a door
-    /// is open, and the ask was named within the last [`QUIET_LIMIT`].
-    /// With no listener the ask has nobody to answer it, and never a yes.
-    pub(crate) async fn ask(&self, token: AskToken) -> Asked {
+    /// What becomes of the ask that holds `token` and wants `wants`, which
+    /// is written. It waits for as long as someone is there and has not
+    /// answered: a door is open, and the ask was named within the last
+    /// [`QUIET_LIMIT`]. With no listener the ask has nobody to answer it,
+    /// and never a yes. [`Asked::Password`] is the answer to an ask that
+    /// wants one, and to no other.
+    pub(crate) async fn ask(&self, token: AskToken, wants: Wants) -> Asked {
         let nobody = Asked::Answered(Answered::Nobody);
         let (reply, answered) = oneshot::channel();
-        if !self.tell(Told::Ask(token, reply)) {
+        if !self.tell(Told::Ask(token, wants, reply)) {
             return nobody;
         }
         answered.await.unwrap_or(nobody)
@@ -1055,7 +1197,7 @@ fn listen(
                     continue;
                 }
                 Heard::Woken => {}
-                Heard::Answered(_) => unreachable!("no ask stands"),
+                Heard::Answered(_) | Heard::Password(_) => unreachable!("no ask stands"),
             }
         }
         // One byte for each thing told. None is a wake pipe that closed:
@@ -1087,13 +1229,14 @@ fn listen(
                 standing = true;
                 let _ = reply.send(());
             }
-            Told::Ask(token, reply) => {
+            Told::Ask(token, wants, reply) => {
                 standing = false;
                 let asked = if canceled {
                     Asked::Cancel
                 } else {
-                    match answers.attend(Some(&token), &wake) {
+                    match answers.attend(Some(Standing::of(&token, wants)), &wake) {
                         Heard::Answered(answered) => Asked::Answered(answered),
+                        Heard::Password(password) => Asked::Password(password),
                         Heard::Cancel => {
                             canceled = true;
                             say_canceled(says);
@@ -1123,11 +1266,14 @@ const TOO_LONG: &[u8] = b"a line too long to be an answer\n";
 /// more than [`LINE_MAX`] bytes is passed on as [`TOO_LONG`] and nothing
 /// of it, so no part of it reads as an answer. So is what `from` ends on
 /// where that is longer, as the run's own stdin reads it as a no.
+///
+/// Nothing of a line is logged, and the line in hand is zeroed once it is
+/// passed on: it may hold a password.
 pub(crate) fn pass_on(from: impl Read, mut road: File) {
     let mut from = io::BufReader::new(from);
-    let mut line = Vec::new();
+    let mut line = Zeroizing::new(Vec::new());
     loop {
-        line.clear();
+        line.zeroize();
         match read_line(&mut from, &mut line) {
             Ok(Line::Whole) => {}
             Ok(Line::TooLong) => {
@@ -1172,7 +1318,7 @@ fn read_line(from: &mut impl BufRead, line: &mut Vec<u8>) -> io::Result<Line> {
     }
     // Too long: read on to the line's end, a piece at a time.
     loop {
-        line.clear();
+        line.zeroize();
         let read = from.take(LINE_MAX as u64).read_until(b'\n', line)?;
         if line.ends_with(b"\n") || read < LINE_MAX {
             return Ok(Line::TooLong);
@@ -1215,7 +1361,7 @@ mod tests {
 
     impl Bounded {
         fn yes() -> Self {
-            Self::over(Answers::yes(None))
+            Self::over(Answers::yes(None, None))
         }
 
         fn of(stdin: Option<File>, road: Option<Road>) -> Self {
@@ -1244,6 +1390,15 @@ mod tests {
         /// As [`Bounded::heard_at`], for an ask written as the clock read
         /// `written`, where the test says when that was.
         fn heard(&mut self, ask: u8, written: Option<Duration>) -> Heard {
+            self.heard_wanting(ask, Wants::Approval, written)
+        }
+
+        /// What ends the wait at the ask `ask` for a password.
+        fn heard_for_a_password(&mut self, ask: u8) -> Heard {
+            self.heard_wanting(ask, Wants::Password, None)
+        }
+
+        fn heard_wanting(&mut self, ask: u8, wants: Wants, written: Option<Duration>) -> Heard {
             let mut answers = self
                 .answers
                 .take()
@@ -1252,9 +1407,10 @@ mod tests {
             let (done, waited) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
                 let asked = token(ask);
+                let asked = Standing::of(&asked, wants);
                 let heard = match written {
-                    Some(written) => answers.attend_since(Some(&asked), written, &wake.0),
-                    None => answers.attend(Some(&asked), &wake.0),
+                    Some(written) => answers.attend_since(Some(asked), written, &wake.0),
+                    None => answers.attend(Some(asked), &wake.0),
                 };
                 let _ = done.send((answers, wake, heard));
             });
@@ -1292,7 +1448,7 @@ mod tests {
                 .answers
                 .as_mut()
                 .expect("the last ask handed the answers back");
-            answers.hear(Some(&token(ask)))
+            answers.hear(Some(Standing::of(&token(ask), Wants::Approval)))
         }
 
         /// One look at the ask `ask`, as the run makes each time its wait
@@ -1304,7 +1460,7 @@ mod tests {
                 .answers
                 .as_mut()
                 .expect("the last ask handed the answers back");
-            answers.look(Some(&token(ask)), named)
+            answers.look(Some(Standing::of(&token(ask), Wants::Approval)), named)
         }
 
         /// Whether the run still reads its road.
@@ -1501,13 +1657,21 @@ mod tests {
         let mut overlong = false;
         let mut buffered = padded.as_bytes()[..100].to_vec();
         assert_eq!(
-            said_in(&mut buffered, &mut overlong, Some(&token(1))),
+            said_in(
+                &mut buffered,
+                &mut overlong,
+                Some(Standing::of(&token(1), Wants::Approval))
+            ),
             None,
             "no newline is in yet"
         );
         buffered.extend_from_slice(&padded.as_bytes()[100..]);
         assert_eq!(
-            said_in(&mut buffered, &mut overlong, Some(&token(1))),
+            said_in(
+                &mut buffered,
+                &mut overlong,
+                Some(Standing::of(&token(1), Wants::Approval))
+            ),
             Some(Took::Answer(Answered::NotAnAnswer))
         );
 
@@ -1516,7 +1680,11 @@ mod tests {
             format!("{:<width$}\n", YES.trim_end(), width = LINE_MAX - 1).into_bytes();
         assert_eq!(longest.len(), LINE_MAX);
         assert_eq!(
-            said_in(&mut longest, &mut overlong, Some(&token(1))),
+            said_in(
+                &mut longest,
+                &mut overlong,
+                Some(Standing::of(&token(1), Wants::Approval))
+            ),
             Some(Took::Answer(Answered::Yes))
         );
     }
@@ -2085,7 +2253,7 @@ mod tests {
     #[test]
     fn a_cancel_is_heard_by_a_run_under_yes_at_its_ask_and_between_asks() {
         let (dir, run, road) = a_road();
-        let mut answers = Bounded::over(Answers::yes(Some(road)));
+        let mut answers = Bounded::over(Answers::yes(None, Some(road)));
         assert_eq!(answers.next(0), Answered::Yes);
         assert!(!answers.canceled_between_asks());
 
@@ -2154,12 +2322,26 @@ mod tests {
             assert!(overlong, "the line's newline is still to come");
 
             buffered.extend_from_slice(tail.as_bytes());
-            assert_eq!(said_in(&mut buffered, &mut overlong, Some(&token(1))), None);
+            assert_eq!(
+                said_in(
+                    &mut buffered,
+                    &mut overlong,
+                    Some(Standing::of(&token(1), Wants::Approval))
+                ),
+                None
+            );
             assert!(!overlong);
 
             // The line after it is read as itself.
             buffered.extend_from_slice(tail.as_bytes());
-            assert!(said_in(&mut buffered, &mut overlong, Some(&token(1))).is_some());
+            assert!(
+                said_in(
+                    &mut buffered,
+                    &mut overlong,
+                    Some(Standing::of(&token(1), Wants::Approval))
+                )
+                .is_some()
+            );
         }
     }
 
@@ -2295,7 +2477,7 @@ mod tests {
     #[test]
     fn a_beat_by_the_road_is_dropped_by_a_run_under_yes() {
         let (dir, run, road) = a_road();
-        let mut answers = Bounded::over(Answers::yes(Some(road)));
+        let mut answers = Bounded::over(Answers::yes(None, Some(road)));
         let mut front_end = attach_at(dir.path(), &run)
             .unwrap()
             .expect("a road to attach to");
@@ -2341,6 +2523,207 @@ mod tests {
             answers.stands_at(1, &mut named),
             Some(Heard::Answered(Answered::Quiet))
         );
+    }
+
+    /// A password's line for the ask `ask`, as a front end writes one.
+    fn password_for(ask: u8, password: &str) -> String {
+        SudoPassword::line(&token(ask), password)
+            .unwrap()
+            .to_string()
+    }
+
+    /// The password `heard` holds.
+    fn given(heard: Heard) -> String {
+        match heard {
+            Heard::Password(Password(password)) => password.expose_secret().clone(),
+            other => panic!("the ask was ended by {other:?}"),
+        }
+    }
+
+    /// Everything logged on this thread while `run` runs, at every level.
+    fn logged<T>(run: impl FnOnce() -> T) -> (T, String) {
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct Kept(Arc<Mutex<Vec<u8>>>);
+
+        impl Write for Kept {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl tracing_subscriber::fmt::MakeWriter<'_> for Kept {
+            type Writer = Kept;
+
+            fn make_writer(&self) -> Kept {
+                self.clone()
+            }
+        }
+
+        let kept = Kept::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .with_writer(kept.clone())
+            .finish();
+        let returned = tracing::subscriber::with_default(subscriber, run);
+        let log = String::from_utf8(kept.0.lock().unwrap().clone()).unwrap();
+        (returned, log)
+    }
+
+    #[test]
+    fn a_password_s_line_that_holds_the_token_of_the_ask_for_one_is_its_answer_by_the_starter_s_stdin_and_by_the_road()
+     {
+        let (mut answers, mut starter) = answered_by_its_starter();
+        starter
+            .write_all(password_for(1, "hunter2 \"quoted\"").as_bytes())
+            .unwrap();
+        assert_eq!(given(answers.heard_for_a_password(1)), "hunter2 \"quoted\"");
+
+        let (dir, run, road) = a_road();
+        let mut answers = Bounded::over(of_a_road(road));
+        let road = attach_at(dir.path(), &run)
+            .unwrap()
+            .expect("a road to attach to");
+        pass_on(password_for(2, "by the road").as_bytes(), road);
+        assert_eq!(given(answers.heard_for_a_password(2)), "by the road");
+    }
+
+    /// A yes is no password: a run under `--yes` reads its doors at the
+    /// password's ask, by its stdin and by its road, and still answers
+    /// every ask about a change itself.
+    #[test]
+    fn under_yes_the_password_s_ask_is_answered_by_a_front_end_alone_and_an_ask_about_a_change_by_the_run()
+     {
+        let (stdin, mut starter) = starter();
+        let (dir, run, road) = a_road();
+        let mut answers = Bounded::over(Answers::yes(Some(stdin), Some(road)));
+
+        assert_eq!(answers.next(1), Answered::Yes);
+        starter
+            .write_all(password_for(2, "by stdin").as_bytes())
+            .unwrap();
+        assert_eq!(given(answers.heard_for_a_password(2)), "by stdin");
+        let by_the_road = attach_at(dir.path(), &run)
+            .unwrap()
+            .expect("a road to attach to");
+        pass_on(password_for(3, "by the road").as_bytes(), by_the_road);
+        assert_eq!(given(answers.heard_for_a_password(3)), "by the road");
+        assert_eq!(answers.next(4), Answered::Yes);
+
+        // With every door closed, nobody is there to give one.
+        drop(starter);
+        assert_eq!(
+            answers.heard_for_a_password(5),
+            Heard::Answered(Answered::Nobody)
+        );
+    }
+
+    /// One look at `lines` for the ask 1, which wants a password.
+    fn said_at_the_password_s_ask(lines: &str) -> Option<Took> {
+        let mut buffered = lines.as_bytes().to_vec();
+        let asked = token(1);
+        said_in(
+            &mut buffered,
+            &mut false,
+            Some(Standing::of(&asked, Wants::Password)),
+        )
+    }
+
+    #[test]
+    fn at_the_password_s_ask_an_abort_is_a_no_a_yes_and_a_line_too_long_are_no_answer_a_beat_keeps_it_and_a_password_for_another_ask_is_dropped()
+     {
+        assert_eq!(
+            said_at_the_password_s_ask(&no(1)),
+            Some(Took::Answer(Answered::No))
+        );
+        assert_eq!(
+            said_at_the_password_s_ask(&yes(1)),
+            Some(Took::Answer(Answered::NotAnAnswer))
+        );
+        assert_eq!(said_at_the_password_s_ask(&beat(1)), Some(Took::Beat));
+        assert_eq!(said_at_the_password_s_ask(&password_for(2, "x")), None);
+        assert_eq!(said_at_the_password_s_ask(&yes(2)), None);
+        // A password that makes its line longer than a line can be.
+        let too_long = format!(
+            "{{\"token\":\"{}\",\"action\":\"password\",\"password\":\"{}\"}}\n",
+            "01".repeat(AskToken::BYTES),
+            "x".repeat(LINE_MAX)
+        );
+        assert_eq!(
+            said_at_the_password_s_ask(&too_long),
+            Some(Took::Answer(Answered::NotAnAnswer))
+        );
+        // And an ask about a change takes no password for its answer.
+        let mut buffered = password_for(1, "x").into_bytes();
+        let asked = token(1);
+        assert_eq!(
+            said_in(
+                &mut buffered,
+                &mut false,
+                Some(Standing::of(&asked, Wants::Approval))
+            ),
+            None
+        );
+    }
+
+    /// Any line a front end wrote may hold a password: one that is a good
+    /// answer, one that fails to read, which the error of the read would
+    /// quote, and one that comes while no ask stands. The log says that
+    /// each came, and nothing of what it held.
+    #[test]
+    fn no_line_a_front_end_wrote_is_logged_whether_it_is_a_good_answer_fails_to_read_or_came_while_no_ask_stood()
+     {
+        const SECRET: &str = "hunter2-hunter2";
+        let whole = password_for(1, SECRET);
+        let lines = [
+            whole.clone(),
+            password_for(2, SECRET),
+            // Each fails to read, and an error of the read quotes it.
+            format!("{SECRET}\n"),
+            format!("\"{SECRET}\"\n"),
+            format!(
+                "{{\"token\":\"{0}\",\"action\":\"{SECRET}\"}}\n",
+                "01".repeat(16)
+            ),
+            format!("{{\"{SECRET}\":1}}\n"),
+            whole.replace("}\n", ",\"more\":1}\n"),
+            whole.replace("\"password\":", "\"password\":1,\"x\":"),
+            format!("{SECRET}{}\n", "x".repeat(LINE_MAX)),
+        ];
+        let asked = token(1);
+        let standing = [
+            None,
+            Some(Standing::of(&asked, Wants::Approval)),
+            Some(Standing::of(&asked, Wants::Password)),
+        ];
+        let ((), log) = logged(|| {
+            for line in &lines {
+                for asked in standing {
+                    let mut buffered = line.clone().into_bytes();
+                    let _ = said_in(&mut buffered, &mut false, asked);
+                    assert!(buffered.is_empty(), "{line}");
+                }
+            }
+        });
+
+        assert!(!log.contains(SECRET), "{log}");
+        assert!(!log.contains("hunter2"), "{log}");
+        // The log did hear of them.
+        for said in [
+            "dropped a password's line",
+            "is no answer, which is read as a no",
+            "dropped a line a front end wrote that is no answer and no cancel",
+            "longer than a line can be",
+        ] {
+            assert!(log.contains(said), "{said}: {log}");
+        }
     }
 
     /// The limit of the run's wait is what is left of the time, by the
@@ -2389,7 +2772,7 @@ mod tests {
             // it.
             assert!(listener.canceled().await);
             listener.stand().await;
-            assert_eq!(listener.ask(token(1)).await, Asked::Cancel);
+            assert_eq!(listener.ask(token(1), Wants::Approval).await, Asked::Cancel);
         };
         within_budget(looks).await;
 
@@ -2417,12 +2800,15 @@ mod tests {
             assert!(!listener.canceled().await);
             listener.stand().await;
             front_end.write_all(NO.as_bytes()).unwrap();
-            assert_eq!(listener.ask(token(1)).await, Asked::Answered(Answered::No));
+            assert_eq!(
+                listener.ask(token(1), Wants::Approval).await,
+                Asked::Answered(Answered::No)
+            );
 
             listener.stand().await;
             drop(front_end);
             assert_eq!(
-                listener.ask(token(2)).await,
+                listener.ask(token(2), Wants::Approval).await,
                 Asked::Answered(Answered::Nobody)
             );
         };
@@ -2470,7 +2856,7 @@ mod tests {
             // The run's asks hold tokens that nothing above could.
             for asked in 11..=14 {
                 assert_eq!(
-                    listener.ask(token(asked)).await,
+                    listener.ask(token(asked), Wants::Approval).await,
                     Asked::Answered(Answered::Nobody)
                 );
                 listener.stand().await;
@@ -2481,7 +2867,7 @@ mod tests {
                 .expect("a road to attach to");
             pass_on(NAMES_AN_EPOCH.as_bytes(), front_end);
             assert_eq!(
-                listener.ask(token(15)).await,
+                listener.ask(token(15), Wants::Approval).await,
                 Asked::Answered(Answered::NotAnAnswer)
             );
         };
@@ -2501,7 +2887,7 @@ mod tests {
         // The ask is told, and its answer is never waited for: so is an
         // ask a signal ends.
         let (reply, _unread) = oneshot::channel();
-        assert!(listener.tell(Told::Ask(token(1), reply)));
+        assert!(listener.tell(Told::Ask(token(1), Wants::Approval, reply)));
 
         let ended = tokio::task::spawn_blocking(move || drop(listener));
         tokio::time::timeout(BUDGET, ended)

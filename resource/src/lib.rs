@@ -258,6 +258,16 @@ impl Display for Resource {
     }
 }
 
+/// Where an atom starts `sudo`: [`Resource::under_sudo`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnderSudo {
+    /// Its probe runs under `sudo`.
+    pub probe: bool,
+
+    /// Its change runs under `sudo`, where it has one to make.
+    pub change: bool,
+}
+
 /// Dispatcher over every resource's observed `State`.
 ///
 /// Invariant: the variant always matches the originating `Resource` variant - see
@@ -727,6 +737,48 @@ impl Resource {
             Resource::Systemd(resource) => Systemd::offline(resource),
             Resource::User(resource) => User::offline(resource),
             Resource::Group(resource) => Group::offline(resource),
+        }
+    }
+
+    /// Where this atom starts `sudo` on a live machine: a run that covers
+    /// it then has a privileged step, and authenticates to `sudo` as it
+    /// starts. Read from the atom alone, never from the machine, and an
+    /// exhaustive `match`, so that a new type says which it is on purpose.
+    ///
+    /// A package, a user, a group and an apt repository are probed as the
+    /// worker's user and changed under `sudo`, always. An AUR package is
+    /// one of them: its helper calls `sudo` itself. A unit and a flatpak
+    /// are, but the user's own. An item with `sudo: true` is probed and
+    /// changed under `sudo`.
+    pub fn under_sudo(&self) -> UnderSudo {
+        let both = |sudo: bool| UnderSudo {
+            probe: sudo,
+            change: sudo,
+        };
+        let change = |sudo: bool| UnderSudo {
+            probe: false,
+            change: sudo,
+        };
+        match self {
+            Resource::Apt(_)
+            | Resource::AptRepo(_)
+            | Resource::Aur(_)
+            | Resource::Pacman(_)
+            | Resource::User(_)
+            | Resource::Group(_) => change(true),
+            Resource::Git(_) => change(false),
+            Resource::Systemd(resource) => change(!resource.user),
+            Resource::Flatpak(
+                FlatpakResource::Present { user, .. } | FlatpakResource::Absent { user, .. },
+            ) => change(!*user),
+            Resource::FlatpakRemote(
+                FlatpakRemoteResource::Present { user, .. }
+                | FlatpakRemoteResource::Absent { user, .. },
+            ) => change(!*user),
+            Resource::File(resource) => both(resource.sudo()),
+            Resource::Directory(resource) => both(resource.sudo()),
+            Resource::Podman(resource) => both(resource.sudo()),
+            Resource::Command(resource) => both(resource.sudo),
         }
     }
 
@@ -1371,6 +1423,62 @@ mod dispatch_tests {
 
     fn empty_span() -> Span {
         Span::new(SourceId::empty(), 0, 0)
+    }
+
+    /// A run that covers one of these authenticates to `sudo` as it
+    /// starts: each type's answer, and each side of a type that has two.
+    #[test]
+    fn an_atom_says_whether_its_probe_and_its_change_start_sudo() {
+        use serde_json::json;
+
+        let under_sudo = |written: serde_json::Value| {
+            let atom: Resource = serde_json::from_value(written.clone())
+                .unwrap_or_else(|error| panic!("{written}: {error}"));
+            let UnderSudo { probe, change } = atom.under_sudo();
+            (probe, change)
+        };
+        // Probed as the worker's user, and changed under `sudo`.
+        for written in [
+            json!({ "Apt": { "package": "curl" } }),
+            json!({ "Pacman": { "package": "curl" } }),
+            json!({ "Aur": { "package": "paru-bin" } }),
+            json!({ "AptRepo": {
+                "name": "docker",
+                "sources_path": "/etc/apt/sources.list.d/docker.sources",
+                "sources_content": "Types: deb",
+                "key_url": "https://download.docker.com/linux/debian/gpg",
+                "key_path": "/etc/apt/keyrings/docker.asc",
+            } }),
+            json!({ "User": { "Absent": { "name": "deploy", "remove_home": false } } }),
+            json!({ "Group": { "Absent": { "name": "deploy" } } }),
+            json!({ "Systemd": { "name": "nginx.service", "enabled": true, "active": true, "user": false } }),
+            json!({ "Flatpak": { "Absent": { "name": "org.gimp.GIMP", "user": false, "delete_data": false } } }),
+            json!({ "FlatpakRemote": { "Absent": { "name": "flathub", "user": false } } }),
+        ] {
+            assert_eq!(under_sudo(written.clone()), (false, true), "{written}");
+        }
+        // An item with `sudo: true`: both.
+        for written in [
+            json!({ "File": { "Absent": { "path": "/etc/motd", "sudo": true } } }),
+            json!({ "Directory": { "Absent": { "path": "/etc/app", "sudo": true } } }),
+            json!({ "Podman": { "Absent": { "name": "redis", "sudo": true } } }),
+            json!({ "Command": { "status": "Install", "is_installed": "false", "install": "true", "uninstall": null, "sudo": true } }),
+        ] {
+            assert_eq!(under_sudo(written.clone()), (true, true), "{written}");
+        }
+        // Neither.
+        for written in [
+            json!({ "File": { "Absent": { "path": "/home/me/.profile" } } }),
+            json!({ "Directory": { "Absent": { "path": "/home/me/app" } } }),
+            json!({ "Podman": { "Absent": { "name": "redis" } } }),
+            json!({ "Command": { "status": "Install", "is_installed": "false", "install": "true", "uninstall": null } }),
+            json!({ "Git": { "repo": "https://example.com/app.git", "path": "/srv/app", "version": null, "update": false, "force": false } }),
+            json!({ "Systemd": { "name": "syncthing.service", "enabled": true, "active": true, "user": true } }),
+            json!({ "Flatpak": { "Absent": { "name": "org.gimp.GIMP", "user": true, "delete_data": false } } }),
+            json!({ "FlatpakRemote": { "Absent": { "name": "flathub", "user": true } } }),
+        ] {
+            assert_eq!(under_sudo(written.clone()), (false, false), "{written}");
+        }
     }
 
     #[test]
